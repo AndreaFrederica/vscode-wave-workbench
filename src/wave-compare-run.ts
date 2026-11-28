@@ -372,28 +372,40 @@ export function createComparisonRunner(
       const pair = report.pairs[seed.pair];
       const signature = native.pairSettings?.[seed.pair];
       const installation = configFor(report.reference.path).get<string>("verdiHome") || process.env.VERDI_HOME || process.env.NOVAS_HOME;
-      const matches = new Map<string, { prefix: typeof compiled.commands; shift?: string; delimiter: string }>();
-      for (const selection of compiled.pairCommands) {
+      const declarations = compiled.pairCommands.filter(selection => {
         const reference = comparisonSelection(pair.reference).name;
         const requested = comparisonSelection(selection.reference).name;
-        if (!selection.pattern && (selection.scope ? !reference.toLowerCase().startsWith(requested.toLowerCase() + ".") :
-          reference.toLowerCase() !== requested.toLowerCase())) continue;
-        const prefix = compiled.commands.slice(0, selection.index).filter(row => row.command !== "cmpSetSignalPair");
-        const { shift, delimiter } = selection;
-        const selectionKey = JSON.stringify([prefix, shift, delimiter]);
-        if (matches.has(selectionKey)) continue;
-        const replay = await withNativeNCompareReport([
-          ...prefix, compiled.commands[selection.index], { command: "cmpCompare", args: [] },
-        ], installation, operation, filename => readNCompareReport(filename, operation, 10000));
-        if (!replay.differences.some(row => {
-          const names = replay.pairs[row.pair];
-          return row.nativeCode === seed.nativeCode && names.reference === pair.reference && names.candidate === pair.candidate &&
-            row.startFs === seed.startFs && row.endFsExclusive === seed.endFsExclusive &&
-            row.candidateStartFs === seed.candidateStartFs && row.candidateEndFsExclusive === seed.candidateEndFsExclusive &&
-            row.referenceValue === seed.referenceValue && row.candidateValue === seed.candidateValue &&
-            JSON.stringify(replay.nativeReport?.pairSettings?.[row.pair]) === JSON.stringify(signature);
-        })) continue;
-        matches.set(selectionKey, { prefix, shift, delimiter });
+        return selection.pattern || (selection.scope
+          ? reference.toLowerCase().startsWith(requested.toLowerCase() + ".")
+          : reference.toLowerCase() === requested.toLowerCase() &&
+            comparisonSelection(pair.candidate).name.toLowerCase() ===
+              comparisonSelection(selection.candidate).name.toLowerCase());
+      });
+      const matches = new Map<string, { prefix: typeof compiled.commands; shift?: string; delimiter: string }>();
+      const reproduces = (replay: ComparisonResult) => replay.differences.some(row => {
+        const names = replay.pairs[row.pair];
+        return row.nativeCode === seed.nativeCode && names.reference === pair.reference && names.candidate === pair.candidate &&
+          row.startFs === seed.startFs && row.endFsExclusive === seed.endFsExclusive &&
+          row.candidateStartFs === seed.candidateStartFs && row.candidateEndFsExclusive === seed.candidateEndFsExclusive &&
+          row.referenceValue === seed.referenceValue && row.candidateValue === seed.candidateValue &&
+          JSON.stringify(replay.nativeReport?.pairSettings?.[row.pair]) === JSON.stringify(signature);
+      });
+      // Try the declaration alone, then keep its preceding pairs if the
+      // native trigger cursor requires the original comparison order.
+      for (const keepPreviousPairs of [false, true]) {
+        for (const selection of declarations) {
+          const preceding = compiled.commands.slice(0, selection.index);
+          if (keepPreviousPairs && !preceding.some(row => row.command === "cmpSetSignalPair")) continue;
+          const prefix = keepPreviousPairs ? preceding : preceding.filter(row => row.command !== "cmpSetSignalPair");
+          const { shift, delimiter } = selection;
+          const selectionKey = JSON.stringify([prefix, shift, delimiter]);
+          if (matches.has(selectionKey)) continue;
+          const replay = await withNativeNCompareReport([
+            ...prefix, compiled.commands[selection.index], { command: "cmpCompare", args: [] },
+          ], installation, operation, filename => readNCompareReport(filename, operation, 10000));
+          if (reproduces(replay)) matches.set(selectionKey, { prefix, shift, delimiter });
+        }
+        if (matches.size) break;
       }
       if (matches.size !== 1) throw Error(matches.size ?
         "Several combined trigger settings reproduce this report row." :
@@ -404,8 +416,7 @@ export function createComparisonRunner(
         const differences: ComparisonResult["differences"] = [];
         const issues: ComparisonResult["issues"] = [];
         let truncated = false;
-        // nCompare can carry a trigger iterator from one pair into the next.
-        // Isolate each comparison so its result does not depend on the fan-in order.
+        // Give every upstream pair the same preceding trigger context.
         for (let first = 0; first < pairs.length; first += 4) {
           const outcomes = await Promise.allSettled(pairs.slice(first, first + 4).map(({ reference, candidate }) =>
             withNativeNCompareReport([
@@ -422,7 +433,12 @@ export function createComparisonRunner(
               continue;
             }
             truncated ||= outcome.value.truncated;
-            for (const row of outcome.value.differences) differences.push({ ...row, pair });
+            const requested = pairs[pair];
+            for (const row of outcome.value.differences) {
+              const names = outcome.value.pairs[row.pair];
+              if (names.reference === requested.reference && names.candidate === requested.candidate)
+                differences.push({ ...row, pair });
+            }
             for (const message of outcome.value.nativeReport?.messages ?? [])
               if (message.code === "101" || message.code === "201") issues.push({ pair, reason: message.text });
           }

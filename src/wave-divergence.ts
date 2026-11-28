@@ -2,7 +2,7 @@
 
 import type { ObservedContext } from "./wave-analysis-observations";
 import { comparisonSettingsFor, referenceWindowFor, type ComparisonResult } from "./wave-compare-run";
-import { comparisonSelection, type ComparisonProject } from "./wave-compare-project";
+import { comparisonSelection, zeroPeriodCondition, type ComparisonGroup, type ComparisonProject } from "./wave-compare-project";
 import type { VideTrace } from "./rtl-trace";
 import type { BackendProtocol } from "./shared/protocol";
 import { compareDutBoundary } from "./wave-dut-boundary";
@@ -17,6 +17,7 @@ import {
   firstDifferentIntermediate,
   type CompareSource,
   type ComparisonDifference,
+  type ComparisonMeasurements,
 } from "./wave-compare";
 
 const sides = ["reference", "candidate"] as const;
@@ -42,6 +43,7 @@ type TraceOptions = {
   sourceEvidence?: boolean;
   dutScope?: string;
   referenceDutScope?: string;
+  rankThroughCandidateFs?: string;
 };
 
 export function createComparisonTracer<Source extends CompareSource>(
@@ -181,6 +183,128 @@ function traceSources(side: Side, reply: TraceReply) {
 
 function compareTicks(a: bigint, b: bigint) {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export async function rankUpstreamWaveforms(
+  sources: Record<Side, CompareSource>,
+  pairs: Pair[],
+  settings: Omit<ComparisonGroup, "pairs">,
+  start: bigint,
+  end: bigint,
+  operation: AbortSignal,
+  eligible?: ReadonlySet<Pair>,
+  candidateCutoffFs?: bigint,
+) {
+  if (!pairs.length || eligible?.size === 0) return { reason: "noObservedUpstreamDifferences" } as const;
+  const { pairRules: _rules, nativeMaxErrorsPerSignal: _limit, timeWindows: _windows, ...options } = settings;
+  const measurements: ComparisonMeasurements = { samples: new Map(), candidateCutoffFs };
+  const startFs = String(start);
+  const endFs = String(end);
+  const compared = await compareWaveforms(sources.reference, sources.candidate, {
+    ...options, pairs, startFs, endFs,
+    ...(settings.timeWindows && zeroPeriodCondition(settings) && { timeWindows: [{ startFs, endFs }] }),
+  }, operation, 10000, measurements);
+  if (!compared.range) return { reason: "noCommonRankingWindow" } as const;
+  const sampling = compared.digitalSampling;
+  const coveredStart = BigInt(compared.range.startFs);
+  const coveredEnd = BigInt(compared.range.endFs);
+  const coverage = {
+    reference: compared.range, candidate: compared.candidateRange, sampling,
+    ...(compared.alignment.clockGap && { clockGap: true }),
+    ...(compared.alignment.unpairedTriggerSamples && { unpairedTriggerSamples: compared.alignment.unpairedTriggerSamples }),
+  };
+  if (compared.truncated || compared.alignment.clockHistoryTruncated || measurements.conditionHistoryGap)
+    return { reason: "incompleteRankingHistory", coverage, issues: compared.issues } as const;
+  const windows = measurements.strobeWindows ?? measurements.conditionWindows ??
+    [{ start: coveredStart, end: coveredEnd }];
+  let accumulated = 0n;
+  const durations = windows.map(({ start, end }) => {
+    const previous = accumulated;
+    accumulated += end - start;
+    return { start, end, previous };
+  });
+  const enabledBefore = (time: bigint) => {
+    let first = 0;
+    let last = durations.length;
+    while (first < last) {
+      const middle = (first + last) >>> 1;
+      if (durations[middle].end <= time) first = middle + 1;
+      else last = middle;
+    }
+    const window = durations[first];
+    return window ? window.previous + (time > window.start ? time - window.start : 0n) : accumulated;
+  };
+  const pairIssues = new Map<number, typeof compared.issues>();
+  for (const issue of compared.issues) {
+    const list = pairIssues.get(issue.pair) ?? [];
+    list.push(issue);
+    pairIssues.set(issue.pair, list);
+  }
+  const totals = pairs.map(() => ({ mismatch: 0n, through: coveredStart, orderedTicks: new Set<string>() }));
+  for (const row of compared.differences) {
+    if (candidateCutoffFs !== undefined && row.candidateSampleFs !== undefined &&
+        BigInt(row.candidateSampleFs) > candidateCutoffFs) continue;
+    const entry = totals[row.pair];
+    if (row.orderedChanges) {
+      entry.orderedTicks.add(row.startFs);
+    } else if (!measurements.samples.has(row.pair) && !measurements.strobeDurations?.has(row.pair)) {
+      const lo = BigInt(row.startFs) > entry.through ? BigInt(row.startFs) : entry.through;
+      const hi = BigInt(row.endFsExclusive) < coveredEnd ? BigInt(row.endFsExclusive) : coveredEnd;
+      if (hi > lo) {
+        entry.mismatch += enabledBefore(hi) - enabledBefore(lo);
+        entry.through = hi;
+      }
+    }
+  }
+  const unranked: { pair: Pair; issues: { reason: string }[];
+    exhausted?: typeof compared.conditionExhaustions }[] = [];
+  const candidates = totals.flatMap(({ mismatch, orderedTicks }, index) => {
+    const pair = pairs[index];
+    if (eligible && !eligible.has(pair)) return [];
+    const samples = measurements.samples.get(index);
+    const strobe = measurements.strobeDurations?.get(index);
+    const issues = pairIssues.get(index) ?? [];
+    const exhausted = compared.conditionExhaustions.filter(row => row.pair === index);
+    const exhaustion = exhausted.length ? { exhausted } : {};
+    const measured = samples ? BigInt(samples.compared) : strobe?.compared ?? accumulated;
+    const unmeasuredStrobes = settings.trigger && settings.condition &&
+      !strobe && !measurements.strobeWindows && !samples;
+    if (issues.some(issue => !samples || issue.reason !== "missingSample") ||
+        unmeasuredStrobes ||
+        compared.alignment.mode === "cycle" && !samples ||
+        measured === 0n && !orderedTicks.size && (samples || settings.condition)) {
+      unranked.push({ pair, ...exhaustion, issues: issues.length ? issues : [{
+        reason: unmeasuredStrobes ? "unmeasuredConditionalStrobes" : "noComparableSamples",
+      }] });
+      return [];
+    }
+    return [{
+      pair,
+      measure: samples?.measure ?? "durationFs",
+      total: measured,
+      mismatch: samples ? BigInt(samples.mismatched) : strobe?.mismatched ?? mismatch,
+      orderedTicks: orderedTicks.size,
+      ...exhaustion,
+      ...(samples && { missingSamples: samples.missing, unstableSamples: samples.unstable }),
+    }];
+  });
+  candidates.sort((left, right) => compareTicks(
+    right.mismatch * (left.total || 1n), left.mismatch * (right.total || 1n),
+  ) || right.orderedTicks - left.orderedTicks);
+  const first = candidates[0];
+  return {
+    coverage,
+    ...(first && candidates.every(row => row.measure === first.measure) && { measure: first.measure }),
+    ...(first && candidates.every(row => row.total === first.total && row.measure === first.measure) &&
+      { total: String(first.total) }),
+    candidates: candidates.map(({ mismatch, total, ...row }) => ({
+      ...row,
+      total: String(total),
+      mismatch: String(mismatch),
+      ...(total > 0n && { mismatchPpm: Number(mismatch * 1000000n / total) }),
+    })),
+    unranked,
+  } as const;
 }
 
 function observedCone(context: TraceContext) {
@@ -526,6 +650,7 @@ export async function traceComparisonDivergence(
     }))
     .sort((a, b) => a.priority - b.priority);
   const selected = ranked.slice(0, options.maxSignals ?? 64);
+  const zeroStrobe = zeroPeriodCondition(pairOptions);
   if (selected.length < ranked.length)
     issues.push({ reason: "faninSignalLimit" });
 
@@ -537,16 +662,22 @@ export async function traceComparisonDivergence(
     sampleSource?: "nativeDifferenceStart";
   }[] = [];
   if (selected.length) {
-    const { pairRules: _rules, analog: _analog, ...settings } = pairOptions;
-    const symptom = BigInt(seed.startFs);
+    const { pairRules: _rules, ...settings } = pairOptions;
+    const symptom = BigInt(seed.referenceSampleFs ?? seed.startFs);
     const runEnd = BigInt(referenceRange.endFs);
     const tolerance = cycles ? 0n : BigInt(settings.toleranceFs ?? "0");
-    const candidateSymptom = seed.changeOrders && seed.candidateStartFs !== undefined
+    const candidateSymptom = seed.candidateSampleFs !== undefined
+      ? BigInt(seed.candidateSampleFs) + offset
+      : seed.changeOrders && seed.candidateStartFs !== undefined
       ? BigInt(seed.candidateStartFs) + offset : symptom;
     const lastSymptom = symptom > candidateSymptom ? symptom : candidateSymptom;
-    const sampleEnd = lastSymptom + tolerance < runEnd ? lastSymptom + tolerance : runEnd;
+    // A zero-period condition that opens at the symptom needs its remaining
+    // gate history to establish the pairing. Check the read ticks below.
+    const sampleEnd = zeroStrobe ? runEnd : lastSymptom + tolerance < runEnd ? lastSymptom + tolerance : runEnd;
     const pairs = selected.map(({ pair }) => pair);
     const native = result.compareNativeFanIn;
+    const measuredStrobes: ComparisonMeasurements | undefined = zeroStrobe && !native
+      ? { samples: new Map() } : undefined;
     const compared = native ? await native(pairs, operation) : await compareWaveforms(
       sources.reference,
       sources.candidate,
@@ -558,6 +689,7 @@ export async function traceComparisonDivergence(
       },
       operation,
       10000,
+      measuredStrobes,
     );
     for (const issue of compared.issues)
       issues.push({
@@ -575,9 +707,17 @@ export async function traceComparisonDivergence(
       if (observedPairs.has(index)) continue;
       const item = selected[index];
       const lo = BigInt(difference.startFs);
-      if (lo > lastSymptom) break;
+      if (lo > lastSymptom && !zeroStrobe) break;
       const hi = BigInt(difference.endFsExclusive);
       if (native && hi < historyStart) continue;
+      const strobePoint = measuredStrobes?.samples.has(index);
+      if (zeroStrobe && sides.some(side => {
+        const sample = difference[side === "reference" ? "referenceSampleFs" : "candidateSampleFs"];
+        const selectedSample = seed[side === "reference" ? "referenceSampleFs" : "candidateSampleFs"];
+        const tick = side === "reference" ? "referenceTick" : "candidateTick";
+        return (sample === undefined ? BigInt(difference[tick]) * scales[side] : BigInt(sample)) >
+          (selectedSample === undefined ? BigInt(seed[tick]) * scales[side] : BigInt(selectedSample));
+      })) continue;
       const ordinal = firstIntermediate(difference);
       const orders = new Map<string, number>();
       if (difference.changeOrders || ordinal !== undefined && difference.orderedChanges) {
@@ -626,6 +766,10 @@ export async function traceComparisonDivergence(
             (mapped || difference.changeOrders ? observation.orderAtTick ?? 1 : observation.orderAtTick) === order
           );
         }
+        if (strobePoint)
+          return !observation.beforeTick &&
+            observation.tick === (side === "reference" ? difference.referenceTick : difference.candidateTick) &&
+            observation.value === (side === "reference" ? difference.referenceValue : difference.candidateValue);
         if (native && difference.nativeCode === 510) {
           const start = side === "reference" ? lo : BigInt(difference.candidateStartFs!) + offset;
           const end = side === "reference" ? hi : BigInt(difference.candidateEndFsExclusive!) + offset;
@@ -643,20 +787,24 @@ export async function traceComparisonDivergence(
             : difference.candidateValue)
         );
       });
-      if (native && difference.nativeCode === 510) {
+      const heldAnalog = settings.analog?.interpolation === "hold";
+      if (native && difference.nativeCode === 510 || heldAnalog || strobePoint ||
+          measuredStrobes?.strobeDurations?.has(index)) {
         for (const side of sides) {
           if (evidence.some(row => row.side === side) || difference.changeOrders?.[side] !== undefined) continue;
           const sideTick = side === "reference" ? difference.referenceTick : difference.candidateTick;
           const tick = BigInt(sideTick);
           const value = side === "reference" ? difference.referenceValue : difference.candidateValue;
-          const prior = item.observations.filter(row => row.side === side && row.value === value &&
+          const sameReal = (raw: string | undefined) => !!raw?.trim() && Number(raw) === Number(value);
+          const prior = item.observations.filter(row => row.side === side &&
+            (heldAnalog ? sameReal(row.value) : row.value === value) &&
             !row.beforeTick && !row.sampleOnly && BigInt(row.tick) < tick);
           if (!prior.length) continue;
           try {
             const descriptor = await findComparisonSignal(sources[side].backend, item.pair[side]);
             let last: [bigint, string] | undefined;
             for await (const event of readSignalEvents(sources[side], descriptor, tick, tick, operation)) last = event;
-            if (last && digitalValue(last[1], descriptor) === value) {
+            if (last && (heldAnalog && descriptor.real ? sameReal(last[1]) : digitalValue(last[1], descriptor) === value)) {
               const previousTick = String(last[0]);
               const held = prior.find(row => row.tick === previousTick);
               if (held) evidence.push({ ...held, heldAtTick: sideTick });
@@ -737,6 +885,22 @@ export async function traceComparisonDivergence(
         BigInt(b.difference.startFs),
       ) || a.priority - b.priority,
   );
+  let waveformRanking: Awaited<ReturnType<typeof rankUpstreamWaveforms>> | { error: string } | undefined;
+  if (options.rankThroughCandidateFs !== undefined) {
+    const end = cycles ? BigInt(seed.startFs) : BigInt(options.rankThroughCandidateFs) + offset;
+    const windowEnd = BigInt(referenceRange.endFs);
+    const candidates = upstream.map(({ pair }) => pair);
+    try {
+      waveformRanking = await rankUpstreamWaveforms(sources,
+        zeroStrobe ? selected.map(({ pair }) => pair) : candidates,
+        pairOptions, historyStart, zeroStrobe || end > windowEnd ? windowEnd : end, operation,
+        zeroStrobe ? new Set(candidates) : undefined,
+        zeroStrobe ? BigInt(options.rankThroughCandidateFs) : undefined);
+    } catch (error) {
+      operation.throwIfAborted();
+      waveformRanking = { error: String(error) };
+    }
+  }
   const coverage = contexts.map(({ side, signal, context }) => ({
     side,
     ...(comparisonSelection(names[side]).bits && { signal }),
@@ -751,6 +915,7 @@ export async function traceComparisonDivergence(
       projectedTransitions: projectedTransitions.sort((a, b) => sides.indexOf(a.side) - sides.indexOf(b.side)),
     }),
     earliestUpstream: upstream[0] ?? null,
+    ...(waveformRanking && { waveformRanking }),
     upstream,
     issues,
     coverage,

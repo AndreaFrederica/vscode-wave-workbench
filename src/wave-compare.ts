@@ -138,6 +138,7 @@ export interface ComparisonDifference {
   endFsExclusive: string;
   referenceTick: string;
   candidateTick: string;
+  referenceSampleFs?: string;
   candidateSampleFs?: string;
   candidateStartFs?: string;
   candidateEndFsExclusive?: string;
@@ -876,6 +877,20 @@ function clockSampleTime(clock: ClockSamples, cycle: number, scale: bigint) {
 }
 
 type TimeWindow = { start: bigint; end: bigint };
+export type ComparisonMeasurements = {
+  candidateCutoffFs?: bigint;
+  conditionWindows?: TimeWindow[];
+  conditionHistoryGap?: boolean;
+  strobeWindows?: TimeWindow[];
+  strobeDurations?: Map<number, { compared: bigint; mismatched: bigint }>;
+  samples: Map<number, {
+    measure: "analogSamples" | "pairedSamples";
+    compared: number;
+    mismatched: number;
+    missing: number;
+    unstable: number;
+  }>;
+};
 type ConditionSample = TimeWindow & { consumesNext?: boolean };
 type ConditionChange = { time: bigint; active: boolean; handoff?: boolean };
 
@@ -3629,6 +3644,7 @@ async function* compareStrobeWindows(
   extendedStarts?: ReadonlyMap<bigint, bigint>,
   heldThrough?: bigint,
   splitWindows = false,
+  measure?: (start: bigint, end: bigint, equal: boolean) => void,
 ): AsyncGenerator<Omit<ComparisonDifference, "pair" | "window">, {
   missing: boolean; exhaustedSide?: 0 | 1;
 }> {
@@ -3707,8 +3723,10 @@ async function* compareStrobeWindows(
         if (b.value.time >= rightEnd && a.value.time < leftEnd) outsideAtEntry = 1;
       }
       const next = min(end, min(a.done ? end : a.value.time, b.done ? end : b.value.time));
-      if (left === undefined || right === undefined) missing = true;
-      if (left !== undefined && right !== undefined && !sameValue(left, right, options)) {
+      const equal = left !== undefined && right !== undefined ? sameValue(left, right, options) : undefined;
+      if (equal === undefined) missing = true;
+      else measure?.(time, next, equal);
+      if (equal === false) {
         comparedMismatch = true;
         mismatchGate ??= windowGate;
         if (!active) active = {
@@ -3971,6 +3989,7 @@ async function* planWaveformGroup(
   options: ComparisonOptions,
   operation: AbortSignal,
   maxDifferences = 1000,
+  measurements?: ComparisonMeasurements,
 ) {
   const referenceScale = femtosecondsPerTick(reference.meta.scale);
   const candidateScale = femtosecondsPerTick(candidate.meta.scale);
@@ -5756,6 +5775,40 @@ async function* planWaveformGroup(
           unfiltered[exhaustionSide].points[0] > unfiltered[1 - exhaustionSide].points[0] };
     }));
   })();
+  if (measurements && options.condition && !options.trigger) {
+    measurements.conditionHistoryGap = enables.some(enable => !enable?.coversWindow);
+    measurements.conditionWindows = enables.flatMap((enable, index) => {
+      if (!enable) return [];
+      const { end } = windows[index];
+      const [left, right] = enable.traces.map(trace => conditionWindows(trace, end));
+      return intersectWindows(left, right);
+    });
+  }
+  const sampleCounts = (pair: number, measure: "analogSamples" | "pairedSamples") => {
+    if (!measurements) return undefined;
+    const existing = measurements.samples.get(pair);
+    if (existing) return existing;
+    const counts = { measure, compared: 0, mismatched: 0, missing: 0, unstable: 0 };
+    measurements.samples.set(pair, counts);
+    return counts;
+  };
+  const measureStrobe = (pair: number, start: bigint, end: bigint) => {
+    if (!measurements) return undefined;
+    measurements.strobeDurations ??= new Map();
+    const durations = measurements.strobeDurations.get(pair) ?? { compared: 0n, mismatched: 0n };
+    measurements.strobeDurations.set(pair, durations);
+    let through = start;
+    const cutoff = measurements.candidateCutoffFs;
+    const limit = cutoff === undefined ? end : min(end, cutoff + offset);
+    return (first: bigint, last: bigint, equal: boolean) => {
+      const stop = min(last, limit);
+      const duration = stop - max(first, through);
+      if (duration <= 0n) return;
+      through = stop;
+      durations.compared += duration;
+      if (!equal) durations.mismatched += duration;
+    };
+  };
   let truncated = false;
   const diagnosedZeroGateWindows = new Set<number>();
   const exhaustedSharedApertures = new Map<number, Omit<ConditionExhaustion, "pair" | "window">>();
@@ -5868,6 +5921,7 @@ async function* planWaveformGroup(
           leftSignal.real &&
           rightSignal.real &&
           options.analog &&
+          !options.trigger &&
           !clocks &&
           leftSignal.supported &&
           rightSignal.supported
@@ -5905,13 +5959,19 @@ async function* planWaveformGroup(
           );
           let active: ComparisonDifference | undefined;
           let missing = false;
+          const counts = sampleCounts(pair, "analogSamples");
+          const gates = enable?.traces;
+          const gateOffsets = [0, 0];
+          const gateActive = [false, false];
+          let mismatchSamples = 0;
           function flush() {
-            if (
-              active &&
-              hasDuration(active)
-            )
+            const terminalSample = gates && tolerance === 0n && active?.startFs === String(end);
+            if (active && (hasDuration(active) || terminalSample)) {
               differences.push(active);
+              if (counts) counts.mismatched += mismatchSamples;
+            }
             active = undefined;
+            mismatchSamples = 0;
           }
           try {
             let count = 0;
@@ -5921,6 +5981,20 @@ async function* planWaveformGroup(
                 break;
               }
               const [a, b] = await Promise.all([left.next(), right.next()]);
+              let nextGrid = min(durationEnd, time + step);
+              if (gates) {
+                for (const [side, changes] of gates.entries()) {
+                  while (changes[gateOffsets[side]]?.time <= time)
+                    gateActive[side] = changes[gateOffsets[side]++].active;
+                  const nextGate = changes[gateOffsets[side]];
+                  if (nextGate) nextGrid = min(nextGrid, nextGate.time);
+                }
+                if (!gateActive.every(Boolean)) {
+                  flush();
+                  continue;
+                }
+                if (active && BigInt(active.endFsExclusive) < time) flush();
+              }
               if (
                 a.done ||
                 b.done ||
@@ -5930,9 +6004,14 @@ async function* planWaveformGroup(
                 !Number.isFinite(b.value)
               ) {
                 missing = true;
+                if (counts) counts.missing++;
                 flush();
-              } else if (Math.abs(a.value - b.value) > absoluteTolerance) {
-                const next = String(min(durationEnd, time + step));
+                continue;
+              }
+              if (counts) counts.compared++;
+              if (Math.abs(a.value - b.value) > absoluteTolerance) {
+                if (counts) mismatchSamples++;
+                const next = String(nextGrid);
                 if (active) active.endFsExclusive = next;
                 else
                   active = {
@@ -6006,7 +6085,7 @@ async function* planWaveformGroup(
             };
             const comparisons = compareStrobeWindows(left, right, apertures, scales, options, operation,
               false, [], false, undefined, undefined, end, orderedStrobes ? append : undefined,
-              undefined, undefined, undefined, firstApertureHold);
+              undefined, undefined, undefined, firstApertureHold, false, measureStrobe(pair, windowStart, end));
             try {
               for (;;) {
                 const next = await comparisons.next();
@@ -6075,6 +6154,11 @@ async function* planWaveformGroup(
             }
           }
           const samples = selectedPoints.slice(0, count);
+          const counts = sampleCounts(pair, "pairedSamples");
+          const withinCutoff = (point: (typeof samples)[number]) =>
+            measurements?.candidateCutoffFs === undefined ||
+            point[1].read - offset <= measurements.candidateCutoffFs;
+          if (counts && unstable) counts.unstable += samples.filter(withinCutoff).length;
           const firstIndependentZeroPair = bothZero && independentZero && pair === 0;
           // The first pair can read a shared boundary inside the range. At
           // the terminal boundary it reads only the pending exhausted pair.
@@ -6096,8 +6180,10 @@ async function* planWaveformGroup(
           try {
             for (const [index, [golden, secondary]] of samples.entries()) {
               if (unstable) break;
+              const measured = counts && withinCutoff(samples[index]) ? counts : undefined;
               const [a, b] = await Promise.all([left!.next(), right!.next()]);
               if (a.done || b.done || a.value.value === undefined || b.value.value === undefined) {
+                if (measured) measured.missing++;
                 issues.push({ pair, reason: "missingSample" });
                 break;
               }
@@ -6111,7 +6197,12 @@ async function* planWaveformGroup(
                 ? firstDifferentIntermediate(referenceChanges, candidateChanges, a.value.value, b.value.value, options) ?? 0 : 0;
               const referenceValue = referenceChanges[change] ?? a.value.value;
               const candidateValue = candidateChanges[change] ?? b.value.value;
-              if (sameValue(referenceValue, candidateValue, options)) continue;
+              const equal = sameValue(referenceValue, candidateValue, options);
+              if (measured) {
+                measured.compared++;
+                if (!equal) measured.mismatched++;
+              }
+              if (equal) continue;
               // At a shifted terminal opening the existing mismatch owns
               // the report until the strobe advances past the selection.
               if (independentZero && offset !== 0n && golden.time === end && openingMismatch &&
@@ -6131,6 +6222,8 @@ async function* planWaveformGroup(
                 candidateEndFsExclusive: String((pair > 0 && (firstAperture || independentZero || !periodicGate && zeroSide === 1 || bothZero && zeroSide === 0)
                   ? phase : retainedEnd ?? secondary.end) - offset),
                 referenceTick: String(ticks[0][index]), candidateTick: String(ticks[1][index]),
+                referenceSampleFs: String(golden.read),
+                candidateSampleFs: String(secondary.read - offset),
                 referenceValue, candidateValue,
                 ...(sameTickChanges ? {
                   orderedChanges: { reference: referenceChanges, candidate: candidateChanges },
@@ -7067,7 +7160,8 @@ async function* planWaveformGroup(
           const samples = compareStrobeWindows(left, right, comparisonWindows, scales, options, operation, setupOnly,
             condition, sharedEnables, closingStrobe, cycleGateEnd, end, onGlitch, closingTimes, retainedEnd?.start,
             extendedStarts, overlapHeldThrough ?? sparseClock?.single?.heldThrough,
-            narrowClock !== undefined || pairedEnabledWindows !== undefined || laggingEnabledClock !== undefined);
+            narrowClock !== undefined || pairedEnabledWindows !== undefined || laggingEnabledClock !== undefined,
+            measureStrobe(pair, windowStart, end));
           try {
             for (;;) {
               const row = await samples.next();
@@ -7227,6 +7321,7 @@ async function* planWaveformGroup(
               candidateScale, candidateRule, { start: candidateStart, end: candidateStop }, operation),
           ];
           let missing = false;
+          const counts = sampleCounts(pair, "pairedSamples");
           let terminalMismatch = false;
           let reportedExhaustion = false;
           try {
@@ -7254,6 +7349,7 @@ async function* planWaveformGroup(
                 }
               }
               if (leftStability.length || rightStability.length) {
+                if (counts) counts.unstable++;
                 terminalMismatch = cycle === lastCycle;
                 for (const row of leftStability)
                   stabilityViolations.push({ ...row, pair, ...windowIdentity, side: "reference" });
@@ -7273,9 +7369,12 @@ async function* planWaveformGroup(
                 b.value.value === undefined
               ) {
                 missing = true;
+                if (counts) counts.missing++;
                 continue;
               }
+              if (counts) counts.compared++;
               if (sameValue(a.value.value, b.value.value, options)) continue;
+              if (counts) counts.mismatched++;
               terminalMismatch = cycle === lastCycle;
               const referenceTick = clocks[0].ticks[cycle];
               const candidateCycle = candidateFirst + cycle - firstCycle;
@@ -7568,6 +7667,8 @@ async function* planWaveformGroup(
           })();
         }
         const clippedWindows = clockComparisonWindows ?? overlaps;
+        if (measurements && clockComparisonWindows)
+          measurements.strobeWindows = clockComparisonWindows;
         const condition = clippedWindows
           ? clippedWindows.flatMap(({ start, end }) => [{ time: start, active: true }, { time: end, active: false }])
           : ordered && enable?.synchronized && (aggregate || nativePairLimit !== undefined) ? enable.traces[0] : undefined;
@@ -7892,6 +7993,7 @@ export async function compareWaveforms(
   options: ComparisonOptions,
   operation: AbortSignal,
   maxDifferences = 1000,
+  measurements?: ComparisonMeasurements,
 ): Promise<ComparisonOutput> {
   const sources = { reference, candidate };
   const checks: NCompareRuleCheck[] = [...options.ncompareRuleChecks ?? []];
@@ -7976,7 +8078,7 @@ export async function compareWaveforms(
   if (!options.groups) {
     if (!options.pairs.length && !options.pairRules?.length) throw Error("Specify signal pairs or comparison scope rules.");
     const settings = applyTimeWindows(options);
-    const plan = planWaveformGroup(reference, candidate, settings, operation, maxDifferences);
+    const plan = planWaveformGroup(reference, candidate, settings, operation, maxDifferences, measurements);
     await plan.next();
     const result = await finishWaveformGroup(plan, "first");
     if (reverseMixedZeroClockTies(settings, result.windows?.length ?? 1)) {

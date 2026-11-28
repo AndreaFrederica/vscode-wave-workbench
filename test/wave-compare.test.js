@@ -17,8 +17,8 @@ const { compileNamePattern, parseNameCaptures } = require("../dist/wave-compare-
 const { readNCompareRule } = require("../dist/wave-ncompare");
 const { withNativeNCompareReport } = require("../dist/wave-ncompare-native");
 const { readNCompareReport } = require("../dist/wave-ncompare-report");
-const { comparisonPlotRange, comparisonReport, createComparisonRunner } = require("../dist/wave-compare-run");
-const { traceComparisonDivergence } = require("../dist/wave-divergence");
+const { comparisonPlotRange, comparisonReport, comparisonSettingsFor, createComparisonRunner } = require("../dist/wave-compare-run");
+const { rankUpstreamWaveforms, traceComparisonDivergence } = require("../dist/wave-divergence");
 const { findWaveEvent, orderedWaveEvents } = require("../dist/wave-find-event");
 const { inspectStateMachine } = require("../dist/wave-fsm");
 const { firstUnknown } = require("../dist/wave-trace-unknown");
@@ -504,6 +504,7 @@ test("VCD projects replay shared and independent zero-period conditions", async 
   assert.equal(periodicGate.complete, true);
   assert.deepEqual(rows(periodicGate), [["tb.data", "3000000", "7000000", "5000000"]]);
   assert.equal(periodicGate.differences[0].candidateTick, "6");
+  assert.equal(periodicGate.differences[0].candidateSampleFs, "6000000");
   assert.deepEqual(periodicGate.conditionExhaustions, []);
 
   rules[1] = "cmpSetCmpOption -time (1ns,9ns) -glitch F";
@@ -522,6 +523,24 @@ test("VCD projects replay shared and independent zero-period conditions", async 
   assert.deepEqual(rows(independent), [["tb.data", "8000000", "8000000", "8000000"]]);
   assert.deepEqual(independent.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]),
     Array.from({ length: 3 }, () => ["reference", "8000000", "8000000"]));
+  const openSide = async side => {
+    const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"));
+    t.after(() => backend.dispose());
+    return { backend, meta: await backend.request("open", { path: path.join(directory, side + ".vcd") }) };
+  };
+  const [reference, candidate] = await Promise.all([openSide("reference"), openSide("candidate")]);
+  const ranking = await rankUpstreamWaveforms({ reference, candidate }, independent.pairs,
+    comparisonSettingsFor(independent, 0).options, 5000000n, 8000000n, operation(),
+    new Set([independent.pairs[0]]));
+  assert.equal(ranking.measure, "pairedSamples");
+  assert.deepEqual(ranking.candidates.map(row => [row.pair.reference, row.total, row.mismatch]),
+    [["tb.data", "1", "1"]]);
+  assert.equal(ranking.candidates[0].exhausted[0].side, "reference");
+  const beforeSample = await rankUpstreamWaveforms({ reference, candidate }, independent.pairs,
+    comparisonSettingsFor(independent, 0).options, 5000000n, 8000000n, operation(),
+    new Set([independent.pairs[0]]), 7999999n);
+  assert.deepEqual(beforeSample.candidates, []);
+  assert.equal(beforeSample.unranked[0].issues[0].reason, "noComparableSamples");
 
   rules[5] = 'cmpSetCmpTrigger SECONDARY -when {!"tb.clk"}';
   rules[1] = "cmpSetCmpOption -time (1ns,9ns) -glitch F";
@@ -3976,9 +3995,11 @@ test("analog comparison uses an explicit grid and keeps gaps without a linear en
     await writeFile(
       filename,
       "$timescale 1ns $end\n$scope module top $end\n" +
-        "$var real 1 ! voltage $end\n$upscope $end\n$enddefinitions $end\n" +
-        values
-          .flatMap(([time, value]) => ["#" + time, "r" + value + " !"])
+        "$var real 1 ! voltage $end\n$var wire 1 ? enable $end\n$upscope $end\n$enddefinitions $end\n" +
+        [...values.map(([time, value]) => [time, "r" + value + " !"]),
+          [0, "0?"], [1, "1?"], [4, "0?"], [6, "1?"], [8, "0?"]]
+          .sort(([left], [right]) => left - right)
+          .flatMap(([time, value]) => ["#" + time, value])
           .join("\n") +
         "\n#10\n",
     );
@@ -3996,23 +4017,77 @@ test("analog comparison uses an explicit grid and keeps gaps without a linear en
     [0, 0],
     [5, 0.9],
   ]);
-  const result = await compareWaveforms(
-    reference,
-    candidate,
-    {
-      pairs: [{ reference: "top.voltage", candidate: "top.voltage" }],
-      analog: {
-        sampleStepFs: "1000000",
-        interpolation: "linear",
-        absoluteTolerance: 0.15,
-        unit: "V",
-      },
+  const pairs = [{ reference: "top.voltage", candidate: "top.voltage" }];
+  const settings = {
+    analog: {
+      sampleStepFs: "1000000",
+      interpolation: "linear",
+      absoluteTolerance: 0.15,
+      unit: "V",
     },
-    operation(),
-  );
+  };
+  const result = await compareWaveforms(reference, candidate, { ...settings, pairs }, operation());
   assert.equal(result.firstDifference.startFs, "2000000");
   assert.equal(result.firstDifference.endFsExclusive, "6000000");
   assert(result.issues.some((issue) => issue.reason === "missingSample"));
+  const ranking = await rankUpstreamWaveforms({ reference, candidate }, pairs, settings, 0n, 10000000n, operation());
+  assert.equal(ranking.measure, "analogSamples");
+  assert.deepEqual(ranking.candidates, [{
+    pair: pairs[0], measure: "analogSamples", orderedTicks: 0, total: "6", mismatch: "4",
+    missingSamples: 5, unstableSamples: 0, mismatchPpm: 666666,
+  }]);
+  const gate = { expression: "top.enable == 1'b1" };
+  const gatedSettings = parseComparisonOptions({
+    ...settings, pairs, condition: { reference: gate, candidate: gate },
+  });
+  const gated = await rankUpstreamWaveforms({ reference, candidate }, pairs, gatedSettings, 0n, 10000000n, operation());
+  assert.deepEqual(gated.candidates, [{
+    pair: pairs[0], measure: "analogSamples", orderedTicks: 0, total: "3", mismatch: "2",
+    missingSamples: 2, unstableSamples: 0, mismatchPpm: 666666,
+  }]);
+  const terminal = await rankUpstreamWaveforms({ reference, candidate }, pairs,
+    gatedSettings, 0n, 2000000n, operation());
+  assert.equal(terminal.total, "2");
+  assert.equal(terminal.candidates[0].mismatch, "1");
+});
+
+test("ranking counts only overlapping enabled time and clips mismatches across disabled gaps", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-rank-gate-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  async function wave(side, changes) {
+    const filename = path.join(directory, side + ".vcd");
+    await writeFile(filename, [
+      "$timescale 1ns $end", "$scope module top $end", "$var wire 1 ! gate $end",
+      "$var wire 1 # data $end", "$upscope $end", "$enddefinitions $end", ...changes, "",
+    ].join("\n"));
+    const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"));
+    t.after(() => backend.dispose());
+    return { backend, meta: await backend.request("open", { path: filename }) };
+  }
+  const [reference, candidate] = await Promise.all([
+    wave("reference", ["#0", "0!", "0#", "#1", "1!", "#4", "0!", "#6", "1!", "#9", "0!", "#10"]),
+    wave("candidate", ["#0", "0!", "1#", "#2", "1!", "#3", "0!", "#5", "1!", "#8", "0!", "#10"]),
+  ]);
+  const pairs = [{ reference: "top.data", candidate: "top.data" }];
+  const gate = { expression: "top.gate == 1'b1" };
+  const ranking = await rankUpstreamWaveforms({ reference, candidate }, pairs, {
+    condition: { reference: gate, candidate: gate },
+  }, 0n, 10000000n, operation());
+  assert.equal(ranking.measure, "durationFs");
+  assert.equal(ranking.total, "3000000");
+  assert.deepEqual(ranking.candidates, [{
+    pair: pairs[0], measure: "durationFs", orderedTicks: 0, total: "3000000", mismatch: "3000000",
+    mismatchPpm: 1000000,
+  }]);
+  const strobe = { periodFs: "5000000", delayFs: "2000000", widthFs: "1000000" };
+  const combined = await rankUpstreamWaveforms({ reference, candidate }, pairs, {
+    condition: { reference: gate, candidate: gate },
+    trigger: { reference: strobe, candidate: strobe },
+  }, 0n, 10000000n, operation());
+  assert.deepEqual(combined.candidates, [{
+    pair: pairs[0], measure: "durationFs", orderedTicks: 0, total: "2000000", mismatch: "2000000",
+    mismatchPpm: 1000000,
+  }]);
 });
 
 test("first unknown keeps the same-tick order and the previous high impedance sample", async (t) => {

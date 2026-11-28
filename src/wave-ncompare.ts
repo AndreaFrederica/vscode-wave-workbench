@@ -410,7 +410,7 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
           const shared = { ...loneCondition, source: loneCondition.source ?? declared, noCase };
           const inherited: NonNullable<ComparisonGroup["condition"]> = { reference: shared, candidate: shared,
             ...(loneCondition.source && cycleTriggers.every(cycle => cycle?.periodFs === "0") && { declaredOn: declared }) };
-          if (zeroPeriodCondition({ ...settings, pairs: [], trigger, condition: inherited }))
+          if (zeroPeriodCondition({ ...settings, trigger, condition: inherited }))
             condition = inherited;
         }
         execution.mixedTriggers ||= Boolean(golden) !== Boolean(secondary) ||

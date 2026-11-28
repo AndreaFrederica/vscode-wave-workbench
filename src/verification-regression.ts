@@ -104,13 +104,14 @@ export async function diagnoseRegressionFailure(
   const signals = new Set(event.signals);
   const eligible = result.differences.flatMap((row, index) => {
     const { alignment } = comparisonSettingsFor(result, row.pair);
-    const time = alignment.mode === "cycle"
-      ? BigInt(row.candidateSampleFs ?? BigInt(row.candidateTick) * candidateScale)
+    const time = row.candidateSampleFs !== undefined ? BigInt(row.candidateSampleFs)
+      : alignment.mode === "cycle"
+      ? BigInt(row.candidateTick) * candidateScale
       : (row.candidateStartFs === undefined
         ? BigInt(row.startFs) - BigInt(alignment.candidateOffsetFs ?? "0")
         : BigInt(row.candidateStartFs));
-    return time <= cutoff ? [{ row, index }] : [];
-  });
+    return time <= cutoff ? [{ row, index, time }] : [];
+  }).sort((left, right) => left.time < right.time ? -1 : left.time > right.time ? 1 : 0);
   const matched = eligible.find(({ row }) => signals.has(result.pairs[row.pair].candidate));
   const selection = matched ?? eligible[0];
   const { candidateRange } = result;
@@ -140,15 +141,17 @@ export async function diagnoseRegressionFailure(
         : !coversFailure ? "failureOutsideComparison"
         : "noDifferenceAtOrBeforeFailure",
     };
-  const { row, index } = selection;
+  const { row, index, time } = selection;
   const selected = {
     reason: matched ? "recordedSignal" : "earliestComparedDifference",
     pair: result.pairs[row.pair],
+    candidateEvidenceFs: String(time),
     difference: row,
   };
   try {
     const traced = await trace(project, result, operation, {
       difference: index, sourceEvidence: true,
+      rankThroughCandidateFs: String(cutoff),
       dutScope: run.dutScope ?? triage.dutScope,
       referenceDutScope: run.referenceDutScope ?? triage.referenceDutScope,
     });
@@ -240,6 +243,7 @@ export async function diagnoseRegressionGroup(
         ...row, candidateFailureFs: report.candidateFailureFs,
         selected: report.selected, comparisonCoverage: report.coverage,
         earliestUpstream: report.divergence.earliestUpstream,
+        ...("waveformRanking" in report.divergence && { waveformRanking: report.divergence.waveformRanking }),
         ...("dutBoundary" in report.divergence && { dutBoundary: report.divergence.dutBoundary }),
         traceComplete: report.divergence.complete, traceIssues: report.divergence.issues,
         sourceCoverage, matchedChanges: matches.length,

@@ -3592,8 +3592,17 @@ for (const [simulator, fixture] of [
     assert.equal(traced.selected.reason, "recordedSignal");
     assert.equal(traced.selected.difference.startFs, "6000000");
     assert.equal(traced.divergence.earliestUpstream.pair.candidate, name("data_i"));
+    const ranking = traced.divergence.waveformRanking;
+    assert.equal(ranking.measure, "durationFs");
+    assert.equal(ranking.total, "6000000");
+    assert.equal(ranking.candidates[0].mismatchPpm, 833333);
+    assert.equal(ranking.candidates.find(row => row.pair.candidate === name("stage")).mismatch, "4000000");
     assert.equal(clocked.selected.difference.cycle, 1);
     assert.equal(clocked.divergence.earliestUpstream.pair.candidate, name("stage"));
+    const cycleRanking = clocked.divergence.waveformRanking;
+    assert.equal(cycleRanking.measure, "pairedSamples");
+    assert.equal(cycleRanking.total, "2");
+    assert.deepEqual(cycleRanking.candidates.map(row => [row.pair.candidate, row.mismatch]), [[name("stage"), "2"]]);
     assert.equal(untimed.reason, "unresolvedFailureTime");
     assert.equal(mismatched.reason, "comparisonRunMismatch");
     assert.equal(missing.reason, "missingComparison");
@@ -8486,6 +8495,8 @@ test("OpenTitan groups common RTL edits across VCS seeds with per-seed reference
   assert.deepEqual(report.runs.map(({ seed, candidateFailureFs }) => [seed, candidateFailureFs]),
     [["1", "375000000"], ["42", "275000000"]]);
   assert.deepEqual(report.omittedRuns, []);
+  assert.ok(report.runs.every(({ waveformRanking }) =>
+    waveformRanking.measure === "durationFs" && waveformRanking.candidates.length > 0));
   const boundary = report.runs[0].dutBoundary;
   assert.equal(boundary.assessment, "internalDivergenceWithPartialInputCoverage");
   assert.equal(boundary.inputCoverage, false);

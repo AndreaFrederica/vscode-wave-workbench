@@ -110,9 +110,11 @@ VCS 重建会解析 `-load` 的共享库路径和 `-cm_hier` 的覆盖率配置�
 
 DVsim 复用带覆盖率的 VCS 可执行文件时，重跑会把可用的编译模型复制到本次的 `simv.vdb`，排除历史测试记录，并将 VCS 运行时的 `-cm_dir` 指向这份数据库。重跑报告在 `coverage` 下给出数据库路径和模型复制状态。覆盖率采样项目仍取决于原运行参数。
 
-为候选运行配置 `comparison` 后，在失败记录的操作菜单选择 **Trace failure across both runs**。比较工程的两侧路径需分别指向清单中的 reference 和该候选运行。报告以候选运行原始时间为准，断言取 attempt 结束时间。原生记录使用自身时标，普通日志和结构化 tick 使用清单中的 `scale`。在失败时刻及之前，优先从记录列出的信号选择最早的差异，其次选择比较范围内最早的差异。报告展示两侧值、上游扇入证据、采样覆盖和截断信息。MCP 的 `wave_regression_triage` 省略 `failure` 时列出分组，传入 `failure.run` 和 `failure.record` 时返回该条失败的追踪报告。
+为候选运行配置 `comparison` 后，在失败记录的操作菜单选择 **Trace failure across both runs**。比较工程的两侧路径需分别指向清单中的 reference 和该候选运行。报告以候选运行原始时间为准，断言取 attempt 结束时间。原生记录使用自身时标，普通日志和结构化 tick 使用清单中的 `scale`。在失败时刻及之前，优先从记录列出的信号选择候选侧最早的差异，其次选择比较范围内候选侧最早的差异。已记录的取样时间作为判断依据。比较表保留触发区间，并额外显示与区间锚点不同的取样时间。报告展示两侧值、上游扇入证据、采样覆盖和截断信息。MCP 的 `wave_regression_triage` 省略 `failure` 时列出分组，传入 `failure.run` 和 `failure.record` 时返回该条失败的追踪报告。
 
 报告中的 `designChanges` 用 Git 比较两侧源码，并把变更区间与实际进入追踪的赋值、条件和未采样操作数的直接驱动关联起来。归档工程可在清单顶层填写 `referenceSourceRoot`，在候选运行填写 `sourceRoot`。工具按根目录相对路径配对文件，缺省使用工程所在的 Git 工作树或工程目录。**Open traced RTL changes** 可直接在 VS Code 打开配对文件的差异。报告保留源与仿真构建的匹配状态，以及仅有静态依赖的证据。
+
+单条失败追踪和失败组报告都会在 `waveformRanking` 中按波形差异比例排列已有传播证据的上游信号。时间对齐使用比较起点到失败时刻之间的差异持续时间，并受当前窗口限制。条件门控使用两侧同时使能的时段。时钟或周期触发与条件同时启用时，可测量的比较窗口以实际参与比较的持续时间计分。零周期条件规则按实际配对的取样点计分，带宽度的窗口按比较持续时间计分。排序保留上游比较的信号对顺序，并报告触发耗尽的位置。同 tick 有序变化差异单独统计，用于差异比例相同时的排序。按拍对齐和单独配置的时钟触发使用到选中差异为止的有效配对采样。模拟信号使用配置的采样网格、插值和容差，带条件时只计两侧同时使能的网格点。报告逐信号保留分母、缺样及稳定性检查未通过的样本数。仍缺少测量证据的触发组合及历史截断会在报告中标明。
 
 失败组内的 **Summarize shared RTL changes** 对每个运行追踪最早可定位时间的失败。如果该运行的记录均无时间，报告保留对应的证据缺口。MCP 可以用 `group` 传入分组报告的键，默认处理前 8 个运行，可通过 `maxRuns` 处理最多 32 个，报告会列出其余运行。候选运行可用 `reference` 和 `referenceSourceRoot` 指定同种子的基准工程与源码根目录。来自相同文件与基准位置且补丁内容相同的变更按支持运行数和种子数排序。可在清单顶层或候选运行填写 `dutScope` 以标注证据中的赋值实例与 DUT 的位置关系。
 
@@ -461,11 +463,13 @@ Workbench 还会在 VCS 已展开的层次中查找向选定集合写入的跨�
 
 集合元素以层次路径绑定到 task 或函数的 `ref` 参数时，Workbench 根据调用文本定位实参，在例程语句处采样对应波形。形参转传给内层 task 或函数时，采样也会跟踪可解析的绑定链。VCS 可以把命名实参按形参顺序提供给采样器。同一例程绑定不同集合时，各轨道仍按自己的路径读值。
 
-外部 C 代码通过 DPI 调用导出的 HDL task 或函数时，Workbench 也会发现例程并采样 VCS 报告的语句事件。可见的同 tick 写入取决于当前 VCS 构建交付的回调。
+外部 C 代码通过 DPI 调用导出的 HDL task 或函数时，Workbench 也会发现例程并采样 VCS 报告的语句事件。对于函数体或 task 体只有一条赋值的情况，自动采样还会使用 VCS 的调用帧入口。在进入下一次调用时可以读到前一次写入，槽末回调读取最终值。可见的同 tick 写入取决于当前 VCS 构建交付的回调。
 
 C 代码通过 VPI 立即修改集合时，可在每次写入成功后调用 `wave_workbench_pli_sample_collections()`。包含 [VCS PLI 头文件](native/vcs_pli_execution.h)，并在 VCS 构建中将注册 `wave_workbench_register_vpi` 的同一共享库加入链接输入。探针读取当前启用的集合轨道，结果沿用在线波形和离线归档的事件顺序。延时写入应在实际提交后采样。
 
-写入代码以 `.o` 或 `.a` 参与 `simv` 链接时，可加入 `native/vcs_vpi_write_wrap.c` 和 `-LDFLAGS '-Wl,--wrap=vpi_put_value'`，并链接当前 Workbench VPI 共享库。链接器会转接可重定向的 `vpi_put_value` 调用。封装在成功的立即写入后采样，调用方可以沿用原有源码。预先链接的共享库需要自己的观测入口。参见 [GNU ld 的 `--wrap` 说明](https://sourceware.org/binutils/docs/ld/Options.html#index-_002d_002dwrap_003dsymbol)。
+写入代码以 `.o` 或 `.a` 参与 `simv` 链接时，可加入 `native/vcs_vpi_write_wrap.c` 和 `-LDFLAGS '-Wl,--wrap=vpi_put_value'`，并链接当前 Workbench VPI 共享库。链接器会转接可重定向的 `vpi_put_value` 调用。封装在成功的立即写入后采样，调用方可以沿用原有源码。参见 [GNU ld 的 `--wrap` 说明](https://sourceware.org/binutils/docs/ld/Options.html#index-_002d_002dwrap_003dsymbol)。
+
+写入方是预先链接的 Linux 共享库时，可在 VCS 命令中把 `native/vcs_vpi_write_export.c` 和该共享库作为 `simv` 链接输入，并保留 Workbench VPI 库的注册和链接。该入口通过 `simv` 导出 `vpi_put_value`，让解析到此符号的共享库调用原 VCS API，并在成功的立即写入后采样。已绑定到特定库句柄的调用和延时提交需要各自的观测入口。选择一种链接接入方式即可。
 
 对于 VCS UCLI 无法读取的关联键拼写，例如键中含引号或反斜杠，使用浏览器选择 VPI 枚举到的成员。Workbench 通过实际元素句柄读取其中的数字、字符串和嵌套实数成员。删除的键在文本轨道显示为 `<unavailable>`，在实数轨道留下采样缺口。同名键重新插入后，轨道继续按该键采样。首次采集时实数成员需可读，Workbench 由此确定实数轨道类型。
 

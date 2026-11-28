@@ -198,7 +198,8 @@ export interface ComparisonOptions extends ComparisonGroup {
   ncompareRuleChecks?: NCompareRuleCheck[];
 }
 
-export function zeroPeriodCondition({ condition, trigger, digitalSampling }: ComparisonGroup) {
+export function zeroPeriodCondition({ condition, trigger, digitalSampling }:
+  Pick<ComparisonGroup, "condition" | "trigger" | "digitalSampling">) {
   if (!condition || !trigger) return;
   const { reference, candidate } = trigger;
   if (!("periodFs" in reference) || !("periodFs" in candidate) || reference.clockFilter || candidate.clockFilter)
@@ -666,8 +667,8 @@ export function parseComparisonOptions(
     result.trigger = { reference: read(trigger?.reference), candidate: read(trigger?.candidate) };
   }
   if (data.condition !== undefined) {
-    if (result.alignment || data.analog !== undefined || result.toleranceFs !== undefined)
-      throw Error("Comparison conditions require digital time comparison without additional alignment or tolerance.");
+    if (result.alignment || result.toleranceFs !== undefined)
+      throw Error("Comparison conditions require physical time without additional alignment or duration tolerance.");
     const read = (input: unknown): ComparisonCondition => {
       const value = input as Record<string, unknown> | null;
       const unit = value?.timeUnitFs === undefined ? undefined : comparisonInteger(value.timeUnitFs, "condition time unit");

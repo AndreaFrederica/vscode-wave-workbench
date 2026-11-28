@@ -6286,3 +6286,66 @@ DPI 导出的 HDL task 探针写入 111、112，VCS 在 HDL 侧读回 112。自�
 证据位于 `/tmp/ww-collection-link-wrap.4Zaiwm`。
 
 集中回归通过 361 项，失败 0 项，跳过 413 项。原有 C 侧探针和链接封装的两条回放测试均通过。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 731
+
+- [x] **预先链接的 Linux 共享库。** 可将 `native/vcs_vpi_write_export.c` 加入 VCS 的 `simv` 链接输入。测试共享库保留未定义的 `vpi_put_value` 动态符号，调用转至 `simv` 中的可选封装，由 VCS API 完成原写入。原始运行和检查点重跑在 4 ns 都按序捕获 121、122。VNC 用标准 `launch.json` 验证实时波形和重开的归档。见 `shared/writer-symbols.log`、`focused.log` 与 `desktop/verified.json`。
+- [x] **原生错误与动态加载。** 写入只读参数的探针收到与原生对照一致的错误级别 3 和空句柄。仿真运行中通过 `dlopen` 加载的独立夹具，其写入符号也绑定到 `simv`。HDL 末值校验通过，原始运行和检查点重跑均捕获 4 ns 的 121、122。见 `diagnostics/native.log`、`late/bindings.log`、`late/native.log` 和 `late/focused.log`。
+- [x] **单条赋值的 DPI 导出 task 增加调用帧采样。** VCS 探针在同一 tick 的第二次进入调用时读到第一次写入的 111。原生帧结束回调虽登记成功，在该夹具中没有交付，最终值由后续语句或槽末采样读取。打开帧采样后，实际采样日志表明 111 由第二次帧入口取得。对照构建在本次 UCLI 场景中也可经重复语句回调取得该值，批次 728 的独立语句回调探针仍记录了漏报。采用只有一条赋值的 task，原始与检查点重跑在 2 ns 都保留 111、112。VNC 重开归档验证相同序列。见 `single/native.log`、`callback-proof/raw.log`、`frame-control/raw.log`、`frame-fixed/focused.log` 与 `frame-desktop/desktop/verified.json`。
+- [ ] **覆盖边界。** 共享库入口只观测动态解析到 `simv` 封装的立即写入。通过专用库句柄调用以及延时提交仍各需可观测的提交点。帧入口和槽末之间的多次写入仍取决于中间回调。
+
+证据位于 `/tmp/ww-collection-shared.xa8cON`。本机 VCS T-2022.06-SP2 的标识符索引辅助进程在原生对照和可选封装的编译中均有崩溃记录，两个构建都生成了可执行的 `simv`。见 `shared/build.log` 及批次 730 的 `diagnostics/baseline/build.log`。
+
+提交 `88044ba` 的集中回归使用本机改版 Vide 和 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 362 项，失败 0 项，跳过 413 项。加入帧入口采样后，重建受影响的 VCS 夹具，定向回归通过 9 项，失败 0 项，跳过 1 项。见 `node.log`、`node.exit`、`frame-matrix/focused.log` 和 `frame-fixed/cc-check.log`。
+
+### 长期对齐批次 732
+
+- [x] **失败追踪中按波形差异程度排名。** 对照本机 RDA 手册第 75 页。单条失败和分组报告的 `waveformRanking` 对已有传播证据的上游信号排序。物理时间模式统计到失败时刻为止的差异持续时间，同刻有序差异单独计数。普通按拍模式统计到选中差异为止的配对采样。报告包含两侧范围、分母和缺样信号。
+- [x] **真实模拟器和原生波形对照。** 同一流水线的 VCS、Verilator 两次运行在 0–6 ns 范围内均得到 `data_i` 差异 5 ns、`stage` 差异 4 ns。按拍配对的两次采样中 `stage` 均有差异。Verdi T-2022.06-SP2 的 nCompare 在同一 VCS 录波和时间窗中报告相同的两段差异持续时间。
+- [x] **OpenTitan 分组和桌面。** VS Code 在 VNC 上打开 258 条失败的仲裁器分组，显示两个 VCS 种子的排名。`selected_hart[0:0]` 两次均排在最前，各有 5 ns 差异，源变更仍关联到第 408 行。桌面需要带仿真工程接口的 VIDE。
+- [ ] **原生排名及其它采样方式。** 本机 `autorca` 校验相同 OpenTitan DUTRCA 配置时仍无法签出 `VERDI-APEX-RT`，原生排名待对照。触发采样、条件门控和模拟采样的有效样本分母仍需实现。读取截断、时钟缺口和信号缺样均会在排名报告中显示。
+
+证据位于 `/tmp/ww-rda-similarity.Os53NM`，见 `vcs/reports.jsonl`、`verilator/reports.jsonl`、`data_i.nce`、`stage.nce`、`desktop/desktop-ready.json`、`desktop/desktop.png` 和 `oracle.log`。
+
+集中回归启用真实 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，使用重建后的 VCS 集合采样库，通过 366 项，失败 0 项，跳过 409 项。构建、类型检查和空白检查通过。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 733
+
+- [x] **门控和采样分母。** 回归失败报告使用两侧同时使能的时段计算门控排名。分子在同一使能范围内累计，可排除比较差异区间中跨过的禁用间隔。普通按拍和单独配置的触发比较按实际通过稳定性检查且双方有值的样本数排名。模拟比较按配置的插值、采样网格和容差统计，分开报告有效样本和缺样。
+- [x] **真实录波和桌面对照。** VCS 和 Verilator 的同一流水线在 0–6 ns 之内得出门控下 `stage` 差异 2 ns、时钟触发下 2 次有效样本均有差异。VNC 从失败分组入口显示两种排名。Verdi T-2022.06-SP2 的 nCompare 在 2、6 ns 报告相同的两个时钟触发差异，条件模式将 2–6 ns 输出为一个差异区间。Workbench 的门控排名统计同时使能的 2 ns。将 `data_i` 的建立时间设为 2 ns 后，排名报告列出 1 次有效差异和 1 次不稳定样本。真实 VCS 实数录波的独立采样测试比较 6 个网格样本，4 个超出容差，另外 5 个缺少线性插值端点。
+- [x] **实数传播与失败报告。** 另一份真实 VCS 录波从 2 ns 的 `sampled` 差异追到 `drive`。后台和 VNC 桌面回归报告在 0–6 ns 内按保持插值比较 7 个样本，6 个超出容差。
+- [ ] **覆盖边界。** 组合触发与条件、以及模拟信号的条件门控仍需测量有效样本。原生 DUTRCA 排名依赖批次 732 记录的许可证。
+
+证据位于 `/tmp/ww-rda-checked-samples.B6foWk`，见 `vcs/reports.jsonl`、`verilator/reports.jsonl`、`native/gated.nce`、`native/triggered.nce`、`stability.json`、`analog/score.json`、`analog-flow/reports.jsonl`、`desktop/report.json` 和 `desktop/desktop.png`。
+
+集中回归启用真实 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，通过 367 项，失败 0 项，跳过 409 项。构建、类型检查和空白检查通过。见 `node.log` 和 `node.exit`。实数桌面证据见 `desktop/analog-report.json` 和 `desktop/analog-desktop.png`。
+
+### 长期对齐批次 734
+
+- [x] **组合触发与条件的有效时间。** 排名从已有比较路径采集两侧均有值的实际比较时段。VCS 和 Verilator 的流水线录波用 1 ns 保持窗口与条件联合比较，`stage` 在两个有效窗口内均有差异，分母为 2 ns。VNC 从回归分组复现。Verdi T-2022.06-SP2 的 nCompare 将两次差异合并为 2–7 ns 报告区间，Workbench 排名使用实际窗口。相同夹具将建立和保持窗口都设为零时，原生报告无差异。
+- [x] **条件门控的实数传播。** 比较工程支持把数字条件应用到实数采样网格。真实 VCS 从 2 ns 输出差异追到 1 ns 写入、门开启时仍保持的 `drive` 值。后台和 VNC 都在 0–6 ns 内比较了三个使能样本，三个均超出容差。定向测试另外覆盖禁用期间的缺样、线性插值、以及选区结束时的单点差异。
+- [ ] **覆盖边界。** 依赖特殊重开、跨侧保持或补报的原生触发规则仍有未测量的比较路径。排名报告保留对应的未排名原因。原生 DUTRCA 排名对照仍依赖 `VERDI-APEX-RT`。
+
+证据位于 `/tmp/ww-rda-combined-measures.OAxwSs`，见 `vcs/reports.jsonl`、`verilator/reports.jsonl`、`analog-flow/reports.jsonl`、`native/hold-1.nce`、`native/hold-0.nce`、`desktop/vcs.json`、`desktop/analog-flow.json` 和对应截图。
+
+集中回归使用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，通过 367 项，失败 0 项，跳过 409 项。补齐工程读取和实数选区结束点后，重跑完整波形比较测试，通过 60 项，失败 0 项，跳过 14 项。构建、类型检查和空白检查通过。见 `node.log`、`node.exit` 和 `compare-final.log`。
+
+### 长期对齐批次 735
+
+- [x] **零周期条件排名。** 对实际执行的条件采样统计配对样本、差异、缺样和不稳定样本。首个带宽度的周期窗口按实际比较持续时间计分。排名复用上游比较的信号对顺序，保留读者的条件耗尽记录。定向测试覆盖从三对信号中选择一个排名项，以及读取原生风格的耗尽位置。
+- [x] **真实录波、传播与桌面。** 同一新夹具用 VCS T-2022.06-SP2 和 Verilator 5.054 录波。零周期独立条件在 3 ns 选择差异并追到 1 ns 写入的 `drive`，实际有效采样一笔，值有差异。零周期和 1 ns 宽度的周期触发组合累计 2 ns 有效差异。VNC 的失败分组报告复现两条结果。
+- [ ] **原生报告边界。** 同一 VCS 录波通过 Verdi nCompare 对照。独立条件在 3 ns 报告两条信号差异。混合周期规则的原生报告包含 6 ns 的参考侧锚点、3 ns 的候选侧锚点和两条 `533`，仍需对齐其跨侧取样和边界。原生 DUTRCA 排名对照继续受 `VERDI-APEX-RT` 许可证限制。
+
+证据位于 `/tmp/ww-rda-zero-strobe.R2VGxf`，见 `fresh-vcs/reports-final.jsonl`、`fresh-verilator/reports-final.jsonl`、`fresh-vcs/independent.nce`、`fresh-vcs/aperture.nce`、`desktop/fresh-vcs.json` 和 `desktop/fresh-vcs.png`。
+
+集中回归使用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具。固定构建复跑通过 367 项，失败 0 项，跳过 409 项。首轮在重建期间有一项 MCP 测试读到缺失模块，该项单独复验和集中复跑均通过。波形比较专项通过 60 项，失败 0 项，跳过 14 项。见 `node-final.log`、`mcp-retry.log` 和 `compare-final.log`。
+
+### 长期对齐批次 736
+
+- [x] **按实际候选取样筛选失败证据。** 零周期与周期条件联合规则的差异记录保留两侧区间和实际取样时间。回归失败诊断按候选实际取样时间设置边界，并按候选侧时间选择最早的差异。排名保留完整的触发配对上下文，只把截止时间内的候选采样纳入统计。
+- [x] **真实跨侧取样与界面。** VCS T-2022.06-SP2 和 Verilator 5.054 均复现候选侧 3 ns 条件锚点、4 ns 实际取样。3 ns 失败没有可选差异。4 ns 和 6 ns 失败均选中同一条差异，并追到 1 ns 的上游驱动，计入一笔有效采样。VNC 的比较表同时显示 3 ns 锚点与 4 ns 取样。
+- [ ] **原生报告边界。** 同一规则在 Verdi nCompare 中输出参考侧 0–8 ns、候选侧 3 ns 的差异，以及参考侧 0–8 ns 的 `533`。现有 `.nce` 只给出本例的报告锚点。独立执行时可从实际触发计划取得 4 ns 的瞬间。批次 735 的另一组跨侧保持规则仍待对齐，原生 DUTRCA 排名仍需许可证。
+
+证据位于 `/tmp/ww-rda-sample-cutoff.cmA3Ya`，见 `fresh-vcs/reports.jsonl`、`fresh-verilator/reports.jsonl`、两侧的 `comparison.jsonl`、`native/cross-side.nce`、`desktop/row.txt` 和 `desktop/comparison.png`。
+
+集中回归使用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，通过 367 项，失败 0 项，跳过 409 项。波形比较专项通过 60 项，失败 0 项，跳过 14 项。构建、类型检查和空白检查通过。见 `node.log`、`node.exit` 和 `compare-final.log`。

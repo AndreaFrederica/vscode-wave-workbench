@@ -88,6 +88,8 @@ function resultPage(result: ComparisonResult, nonce: string) {
         escape(pair.reference) +
         "</span>" +
         value("reference") +
+        (item.referenceSampleFs !== undefined && item.referenceSampleFs !== item.startFs
+          ? '<span class="candidate-time">取样 ' + escape(item.referenceSampleFs) + " fs</span>" : "") +
         "</td>" +
         '<td title="' +
         escape(pair.candidate) +
@@ -97,6 +99,8 @@ function resultPage(result: ComparisonResult, nonce: string) {
         value("candidate") +
         '<span class="candidate-time">' + escape(candidateTime + " fs") +
         (candidateNegative ? " · 负宽度" : "") + "</span>" +
+        (candidateSample !== undefined && candidateSample !== candidateStart
+          ? '<span class="candidate-time">取样 ' + escape(candidateSample) + " fs</span>" : "") +
         "</td></tr>"
       );
     })
