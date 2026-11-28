@@ -41,6 +41,30 @@ export interface DecoderInstance {
   pinnedFields?: string[];
   fieldRadix?: "hex" | "dec";
   options?: Record<string, Json>;
+  verificationLink?: ProtocolVerificationLink;
+}
+export interface ProtocolVerificationLink {
+  path: string;
+  fields: Record<string, string>;
+  tolerance: string;
+  start: string;
+  end: string;
+  scale: string;
+}
+
+export function validProtocolVerificationLink(value: unknown): value is ProtocolVerificationLink {
+  const link = value as ProtocolVerificationLink | undefined;
+  const tick = (value: unknown): value is string =>
+    typeof value === "string" && /^\d{1,20}$/.test(value);
+  if (!link || typeof link.path !== "string" || !/\.fsdb$/i.test(link.path) ||
+      !link.fields || typeof link.fields !== "object" || Array.isArray(link.fields) ||
+      !tick(link.tolerance) || !tick(link.start) || !tick(link.end) ||
+      BigInt(link.end) <= BigInt(link.start) ||
+      typeof link.scale !== "string" || !link.scale || link.scale.length > 32)
+    return false;
+  const fields = Object.entries(link.fields);
+  return fields.length > 0 && fields.length <= 16 && fields.every(([name, target]) =>
+    name.length > 0 && typeof target === "string" && target.length > 0);
 }
 export interface DecoderContext {
   scale: string;
@@ -255,6 +279,7 @@ export function validDecoderInstances(
         (!Number.isInteger(item.rowHeight) ||
           item.rowHeight < 24 ||
           item.rowHeight > 320)) ||
+      (item.verificationLink !== undefined && !validProtocolVerificationLink(item.verificationLink)) ||
       !item.bindings ||
       typeof item.bindings !== "object" ||
       Array.isArray(item.bindings) ||

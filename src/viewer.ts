@@ -3,14 +3,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import type { WaveTick } from "./shared/wave-tick";
 import type * as vscode from "vscode";
 import type { Backend } from "./backend";
 import type { WaveBackend } from "./backend-selection";
 import type { DesignSession } from "./kdb";
 import type { TclRunner } from "./tcl";
 import type { Metadata, Location, WaveState } from "./shared/protocol";
-import type { DesignView, TraceProjectSelection } from "./project";
+import type {
+  DesignView,
+  LiveEvidenceBinding,
+  TraceProjectSelection,
+} from "./project";
 import type { RtlProjectBinding } from "./rtl-project-binding";
+import type { TransactionTrackLayout, VirtualStreamDefinition } from "./wave-virtual-stream-project";
+import type { ProtocolSelection } from "./wave-transaction-selection";
 
 export interface WaveDocument extends vscode.CustomDocument {
   view?: WaveState;
@@ -21,7 +28,12 @@ export interface WaveDocument extends vscode.CustomDocument {
   traceProject?: TraceProjectSelection | null;
   savedTraceProject?: TraceProjectSelection | null;
   rtlBinding?: RtlProjectBinding;
+  liveEvidence?: LiveEvidenceBinding;
   savedRtlBinding?: RtlProjectBinding;
+  virtualStreams?: VirtualStreamDefinition[];
+  savedVirtualStreams?: VirtualStreamDefinition[];
+  transactionTrackLayouts?: TransactionTrackLayout[];
+  savedTransactionTrackLayouts?: TransactionTrackLayout[];
   backup?: {
     view: WaveState;
     kdb?: string;
@@ -33,12 +45,18 @@ export interface WaveDocument extends vscode.CustomDocument {
     savedTraceProject?: TraceProjectSelection | null;
     rtlBinding?: RtlProjectBinding;
     savedRtlBinding?: RtlProjectBinding;
+    virtualStreams?: VirtualStreamDefinition[];
+    savedVirtualStreams?: VirtualStreamDefinition[];
+    transactionTrackLayouts?: TransactionTrackLayout[];
+    savedTransactionTrackLayouts?: TransactionTrackLayout[];
     projectPath?: string;
   };
   dirty?: boolean;
 }
 
 export interface Viewer {
+  protocolSelections?: Map<string, (selection: ProtocolSelection) => void>;
+  transactionTimeListeners?: Set<() => void>;
   document: WaveDocument;
   panel: vscode.WebviewPanel;
   mountDock?: (view: vscode.WebviewView) => () => void;
@@ -53,7 +71,7 @@ export interface Viewer {
   sourceInstances: Map<string, string>;
   selectedScope: string;
   rtlCursor?: {
-    tick: number;
+    tick: WaveTick;
     displayFactor: number;
     displayScale: string | null;
   };

@@ -19,7 +19,8 @@ test('registered sidebar drives real Tcl/VCD, keeps per-wave variables, reveals 
     dispose() { this.listeners = []; }
   }
   const vscode={EventEmitter,Uri:{file:uri,joinPath:(u,...p)=>uri(path.join(u.fsPath,...p))},ViewColumn:{Two:2},extensions:{getExtension:()=>null},
-    debug:{registerDebugConfigurationProvider:()=>disposable,registerDebugAdapterDescriptorFactory:(type)=>{assert.ok(['wave-workbench-live','wave-workbench-tcl'].includes(type));return disposable;}},
+    languages:{registerCodeLensProvider:()=>disposable},
+    debug:{onDidChangeActiveDebugSession:()=>disposable,registerDebugConfigurationProvider:()=>disposable,registerDebugAdapterDescriptorFactory:(type)=>{assert.ok(['wave-workbench-live','wave-workbench-tcl'].includes(type));return disposable;}},
     workspace:{getConfiguration:()=>({get:key=>key==="autoSplit"?autoSplit:undefined})},
     window:{registerWebviewViewProvider:(id,p)=>{if(id==='waveWorkbench.control')sidebar=p;else assert.ok(['waveWorkbench.liveWave','waveWorkbench.panelWave','waveWorkbench.panelTcl'].includes(id));return disposable;},registerCustomEditorProvider:(_id,p)=>{provider=p;return disposable;},registerWebviewPanelSerializer:()=>disposable,createOutputChannel:()=>({append(){},appendLine(){},dispose(){}}),showErrorMessage:m=>{throw Error(m);}},
     commands:{registerCommand:(name,fn)=>{

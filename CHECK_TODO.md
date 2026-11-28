@@ -2,6 +2,8 @@
 
 [当前实现目标](IMPLEMENTATION_GOAL.md) 优先交付模拟波形和原理图。此清单记录验收、复核与需要实际环境的检查。功能实施见 [多引擎解码器计划](DECODER_PLAN.md) 与 [RTL Trace 实施计划](RTL_TRACE_PLAN.md)。
 
+[对照 Verdi 手册的分阶段 TODO](VERDI_GAP_TODO.md) 记录双运行比较、波形查看、因果追踪和在线调试的功能差距及验收用例。
+
 ## 扩展宿主
 
 - [x] 完成主入口与波形编辑器拆分。`extension.ts` 相对 `474d0df` 从 5,008 行减至 276 行，本轮 `wave-editor.ts` 从 809 行减至 455 行。独立模块负责 Webview 停靠切换、波形查询及解码器消息。桌面 VS Code 验证前台 MCP 执行 Tcl、波形搜索、解码规则目录、脉冲测量及停靠往返后恢复波形和标记。真实 VCS 回放的前台与静默 MCP 图、JSON 及 Markdown 报告逐字节一致。类型检查、构建及 Linux MCP IPC 冒烟通过。Node 153 项通过、70 项跳过，包含真实 AMS 样本。Playwright 43 项全部通过，包含分别补跑的真实 MAC、完整芯片 FPU、大型 Verilator FST 及 AMS。

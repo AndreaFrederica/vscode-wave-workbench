@@ -23,11 +23,26 @@ type Entry = {
   bytes: number;
   pages: Page[];
   runtime: ProtocolRuntime;
-  busy: boolean;
+  active?: Promise<void>;
   done: boolean;
 };
 const indexBytes = 16 * 1024 * 1024;
 const replyBytes = 4 * 1024 * 1024;
+
+async function waitForReplay(active: Promise<void>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let cancel: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    cancel = () => reject(signal.reason);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+  try {
+    await Promise.race([active, aborted]);
+    signal.throwIfAborted();
+  } finally {
+    signal.removeEventListener("abort", cancel!);
+  }
+}
 
 export class ProtocolIndex {
   private sessions = new WeakMap<Metadata, Map<string, Entry>>();
@@ -45,28 +60,30 @@ export class ProtocolIndex {
     let entries = this.sessions.get(meta);
     if (!entries) this.sessions.set(meta, (entries = new Map()));
     let entry = entries.get(key);
-    if (!entry || entry.busy || start < entry.floor) {
+    while (entry?.active) {
+      await waitForReplay(entry.active, signal);
+      entry = entries.get(key);
+    }
+    if (!entry || start < entry.floor) {
       const origin = BigInt(meta.start);
-      if (entry && !entry.busy) entry.runtime.dispose();
+      entry?.runtime.dispose();
       entry = {
         cursor: origin,
         floor: origin,
         bytes: 0,
         pages: [],
         runtime: open(),
-        busy: false,
         done: false,
       };
       entries.set(key, entry);
       if (entries.size > 4)
         for (const [oldKey, old] of entries)
-          if (oldKey !== key && !old.busy) {
+          if (oldKey !== key && !old.active) {
             old.runtime.dispose();
             entries.delete(oldKey);
             break;
           }
     }
-    entry.busy = true;
     const eof = BigInt(meta.end) + 1n;
     const result: DecodeResult = {
       transactions: [],
@@ -136,6 +153,9 @@ export class ProtocolIndex {
         if (old.last > entry!.floor) entry!.floor = old.last;
       }
     }
+    let finish: () => void;
+    entry.active = new Promise(resolve => { finish = resolve; });
+    let committed = true;
     try {
       for (const page of entry.pages) collect(page);
       // Read to the window edge, then continue only until all earlier
@@ -159,13 +179,17 @@ export class ProtocolIndex {
           limit,
           signal,
         )) {
+          committed = false;
           append(validateResult(await entry.runtime.decode(batch, signal)));
           entry.cursor = BigInt(batch.end);
+          committed = true;
           if (entry.cursor >= end && !entry.runtime.pendingBefore(end)) break;
         }
         if (entry.cursor === eof) {
+          committed = false;
           append(validateResult(await entry.runtime.flush(signal)));
           entry.done = true;
+          committed = true;
         }
         step *= 2n;
       }
@@ -180,12 +204,14 @@ export class ProtocolIndex {
       if (result.truncated) result.overview = overview;
       return structuredClone(result);
     } catch (error) {
-      if (entries.get(key) === entry) entries.delete(key);
-      entry.runtime.dispose();
+      if (!signal.aborted || !committed) {
+        entries.delete(key);
+        entry.runtime.dispose();
+      }
       throw error;
     } finally {
-      entry.busy = false;
-      if (entries.get(key) !== entry) entry.runtime.dispose();
+      entry.active = undefined;
+      finish!();
     }
   }
 }

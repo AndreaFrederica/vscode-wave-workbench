@@ -968,7 +968,8 @@ async function render(
             ? " trace-interface"
             : "") +
           (connection.control ? " control" : "") +
-          (connection.bidirectional ? " bidirectional" : ""),
+          (connection.bidirectional ? " bidirectional" : "") +
+          (connection.contention ? " contention" : ""),
         points: points.map(({ x, y }) => `${x},${y}`).join(" "),
         "data-from": connection.from,
         "data-to": connection.to,
@@ -1017,7 +1018,8 @@ async function render(
       return element;
     }
     const element = svg("g", {
-      class: "node " + node.kind + (roots.has(node.id) ? " root" : ""),
+      class: "node " + node.kind + (roots.has(node.id) ? " root" : "") +
+        (node.contention ? " contention" : ""),
       transform: `translate(${box.x},${box.y})`,
       tabindex: 0,
       role: "button",

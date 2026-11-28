@@ -16,6 +16,7 @@ import { createAnalysisObservations } from "./wave-analysis-observations";
 import { createAnalysisContext } from "./wave-analysis-context";
 import { createAnalysisDesign } from "./wave-analysis-design";
 import { createAnalysisTools } from "./wave-analysis-tools";
+import { createXCausePages } from "./wave-x-causes";
 import {
   traceExecutionComparisonReport,
   liveTraceReport,
@@ -39,6 +40,7 @@ export function createWaveAnalysis<V extends AnalysisView>(
   const bindings = createAnalysisBindings(host, projects);
   const observations = createAnalysisObservations(host, getLive, bindings);
   const evidence = createAnalysisContext(host, getLive, bindings, observations);
+  const xCausePages = createXCausePages();
   const design = createAnalysisDesign(
     host,
     traceProjectSelection,
@@ -81,6 +83,7 @@ export function createWaveAnalysis<V extends AnalysisView>(
         design,
         workspace,
         findView,
+        xCausePages,
         ensureDesign,
       ),
     dispose: projects.dispose,

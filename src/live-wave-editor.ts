@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { mkdtempSync, writeFileSync } from "node:fs";
+import { open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LiveTraceSession } from "./rtl-live-trace";
 import type { Viewer } from "./viewer";
 
-export function createLiveCapture(
-  session: LiveTraceSession,
-  dockOnOpen = false,
+function vcdHeader(
+  snapshot: NonNullable<ReturnType<LiveTraceSession["status"]>["snapshot"]>,
 ) {
-  const snapshot = session.status().snapshot;
-  if (!snapshot) throw Error("The simulation has no waveform samples.");
   const channels = Object.entries(snapshot.values).map(([path, bits]) => ({
     path,
     width: bits.length,
@@ -32,7 +30,10 @@ export function createLiveCapture(
     throw Error(
       "The sampled signal names, widths or timescale cannot be written to VCD.",
     );
-  const header = [`$timescale ${scale} $end`];
+  const header = [
+    `$timescale ${scale} $end`,
+    "$comment wave-workbench-live-slot-samples $end",
+  ];
   for (const [index, { path, width }] of channels.entries()) {
     const parts = path.split(".");
     const name = parts.pop()!;
@@ -40,13 +41,74 @@ export function createLiveCapture(
     header.push(`$var wire ${width} ${index} ${name} $end`);
     for (const _ of parts) header.push("$upscope $end");
   }
-  header.push("$enddefinitions $end", "#0", "");
+  header.push("$enddefinitions $end", "");
+  return { channels, scale, header: header.join("\n") };
+}
+
+export function createLiveCapture(
+  session: LiveTraceSession,
+  dockOnOpen = false,
+) {
+  const snapshot = session.status().snapshot;
+  if (!snapshot) throw Error("The simulation has no waveform samples.");
+  const { channels, header } = vcdHeader(snapshot);
   const filename = join(
     mkdtempSync(join(tmpdir(), "wave-live-editor-")),
     "Live Simulation.vcd",
   );
-  writeFileSync(filename, header.join("\n"), { flag: "wx", mode: 0o600 });
+  writeFileSync(filename, header + "#0\n", { flag: "wx", mode: 0o600 });
   return { filename, channels, session, dockOnOpen };
+}
+
+export async function exportLiveCapture(
+  session: LiveTraceSession,
+  filename: string,
+  operation: AbortSignal,
+) {
+  const status = session.status();
+  const { sampleStarts } = status;
+  const snapshot = status.timeSlotPaused || status.signalChangePaused
+    ? session.committedSnapshot() : status.snapshot;
+  const { firstTick } = session.waveUpdate();
+  if (
+    !snapshot ||
+    firstTick === undefined ||
+    !["paused", "exited"].includes(status.state)
+  )
+    throw Error("Pause or finish the simulation before saving its evidence.");
+  const { channels, header, scale } = vcdHeader(snapshot);
+  const file = await open(filename, "wx", 0o600);
+  let complete = false;
+  try {
+    await file.writeFile(header);
+    let start: string | undefined = firstTick;
+    while (start !== undefined) {
+      operation.throwIfAborted();
+      const page = await session.readWavePage(
+        BigInt(start),
+        BigInt(snapshot.tick),
+        128,
+        operation,
+      );
+      let text = "";
+      for (const { tick, values } of page.samples) {
+        text += "#" + tick + "\n";
+        for (const [index, channel] of channels.entries()) {
+          const bits = values[channel.path];
+          if (bits !== undefined) text += "b" + bits + " " + index + "\n";
+        }
+      }
+      await file.writeFile(text);
+      start = page.nextStart;
+    }
+    complete = true;
+  } finally {
+    await file.close();
+    if (!complete) await rm(filename, { force: true });
+  }
+  const capturedStarts = Object.fromEntries(channels.flatMap(({ path }) =>
+    sampleStarts[path] === undefined ? [] : [[path, sampleStarts[path]]]));
+  return { scale, start: firstTick, end: snapshot.tick, sampleStarts: capturedStarts };
 }
 
 export type LiveCapture = ReturnType<typeof createLiveCapture>;
@@ -78,6 +140,18 @@ export function bindLiveCapture(
       const status = session.status();
       const tick = status.snapshot?.tick;
       if (!tick || viewer.disposed) return;
+      const names = new Set(channels.map(({ path }) => path));
+      const added = [];
+      for (const [path, bits] of Object.entries(status.snapshot.values)) {
+        if (names.has(path)) continue;
+        const { signal, total } = await viewer.backend.request(
+          "addLiveSignal",
+          { path, live_width: bits.length },
+        );
+        channels.push({ path, width: bits.length });
+        viewer.meta = { ...viewer.meta, total };
+        added.push(signal);
+      }
       let start = BigInt(viewer.meta.end);
       let changed = false;
       let next: string | undefined;
@@ -95,9 +169,7 @@ export function bindLiveCapture(
             tick: sample.tick,
             values: channels.map(({ path, width }) => {
               const bits = sample.values[path];
-              return bits?.length === width
-                ? bits.toLowerCase()
-                : "x".repeat(width);
+              return bits?.length === width ? bits.toLowerCase() : null;
             }),
           })),
         });
@@ -112,7 +184,10 @@ export function bindLiveCapture(
           type: "liveSamples",
           end: viewer.meta.end,
           state: status.state,
+          ...(status.timeSlotPaused ? { timeSlotEntry: tick } : {}),
+          ...(status.signalChangePaused ? { signalChangeTick: tick } : {}),
           changed,
+          ...(added.length ? { added, total: viewer.meta.total } : {}),
         });
     } catch (error) {
       if (!abort.signal.aborted && !viewer.disposed) {

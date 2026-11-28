@@ -1,0 +1,13 @@
+library(example) {
+  cell(DFFPAIR) {
+    pin(CK0) { direction : input; }
+    pin(CK1) { direction : input; }
+    pin(D0) { direction : input; }
+    pin(D1) { direction : input; }
+    ff(IQ0, IQ0N) { clocked_on : "CK0"; next_state : "D0"; }
+    ff(IQ1, IQ1N) { clocked_on : "!CK1"; next_state : "D1"; }
+    pin(Q0) { direction : output; function : "IQ0"; }
+    pin(Q1) { direction : output; function : "IQ1"; }
+    pin(Q1N) { direction : output; function : "IQ1N"; }
+  }
+}

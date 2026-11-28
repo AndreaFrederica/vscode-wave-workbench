@@ -478,6 +478,250 @@ Set `WAVE_TEST_VCS_EQUAL_DRIVERS` to that directory and run
 At tick 2 the VCD records `x` and `1` in order. Both continuous assignments
 remain candidates for the final value, with their own source locations.
 
+## Trace X force and release recording
+
+Copy `x_cause_evidence_tb.sv` to a scratch directory and set `repo` to the Wave Workbench checkout. Use the same VCS run for the FSDB and the execution log.
+
+```sh
+printf '%s\n' x_cause_evidence_tb.sv > sources.f
+cc -std=c11 -D_GNU_SOURCE -shared -fPIC -I"$VCS_HOME/include" \
+  "$repo/native/vpi_execution.c" -o wave_vpi.so
+vcs -full64 -sverilog -kdb -debug_access+all -top x_cause_evidence_tb \
+  -load "$PWD/wave_vpi.so:wave_workbench_register_vpi" "$PWD/wave_vpi.so" \
+  -f sources.f -o simv
+./simv +wave_execution_events=raw.jsonl +wave_record_overrides \
+  +wave_statement_scope=x_cause_evidence_tb \
+  +wave_watch=x_cause_evidence_tb.forced \
+  +wave_watch=x_cause_evidence_tb.forced_net \
+  +wave_watch=x_cause_evidence_tb.skipped_force
+node "$repo/scripts/verilator-execution.mjs" seal-vpi trace.fsdb raw.jsonl sealed.jsonl
+```
+
+Open a waveform project that binds `trace.fsdb`, `simv.daidir` and `sources.f`.
+Use **Trace X Causes at Cursor with Execution Recording** and select
+`sealed.jsonl`, or pass it as `executionLog` to `wave_trace_x_causes`.
+Set `WAVE_TEST_VCS_X_FORCE_EXECUTION` and `WAVE_TEST_VCS_X_SAME_VALUE_EXECUTION`
+to this directory to run both MCP regressions.
+
+## Trace X delayed continuous drivers
+
+Build the same VPI library with `x_delay_tb.sv` as the top `x_delay_tb`.
+Use the following arguments in the VCS run that produces `trace.fsdb`.
+
+```sh
+./simv +fsdb+sequential +fsdb+delta +wave_execution_events=raw.jsonl \
+  +wave_record_drivers +wave_statement_scope=x_delay_tb \
+  +wave_watch=x_delay_tb.q +wave_watch=x_delay_tb.a +wave_watch=x_delay_tb.b
+node "$repo/scripts/verilator-execution.mjs" seal-vpi trace.fsdb raw.jsonl sealed.jsonl
+```
+
+The driver option also records force and release callbacks. At a recorded
+scalar X transition, it samples the effective values and strengths of the
+continuous drivers returned by VCS. Set `WAVE_TEST_VCS_X_DELAYED_CONTENTION`
+to the directory containing the waveform project and sealed log, then run
+`node --test --test-name-pattern='effective delayed driver values' test/mcp-headless.test.js`.
+
+For the packed-vector case use `x_vector_contention_tb.sv` and watch
+`x_vector_contention_tb.q` with `+wave_record_drivers`. The recording includes
+per-bit driver evidence for the vector changes. Set
+`WAVE_TEST_VCS_X_VECTOR_CONTENTION` to the waveform project directory and
+use the test name pattern `vector contention bits`.
+
+For two child output ports driving the same scalar net, use
+`x_port_drive_tb.sv` and watch `x_port_drive_tb.q` with the same driver option.
+Set `WAVE_TEST_VCS_X_PORT_DRIVE` to the waveform project directory and use
+the test name pattern `output ports of separate instances`.
+
+For a conducting bidirectional switch, use `x_tran_drive_tb.sv` and watch
+`x_tran_drive_tb.q` and `x_tran_drive_tb.remote`. Set
+`WAVE_TEST_VCS_X_SWITCH_DRIVE` to the waveform project directory and use
+the test name pattern `conducting bidirectional switch`.
+
+For the delayed-switch case use `x_delayed_tran_tb.sv`. Watch `q`, `remote`,
+and `enable` under the top `x_delayed_tran_tb`. The enable watch supplies
+the observed control history for the switch delay. Set
+`WAVE_TEST_VCS_X_DELAYED_SWITCH` to the project directory and use the test
+name pattern `actual conduction time`.
+
+For switches connected to net bits, use `x_bit_tran_tb.sv` and watch `q`,
+`remote`, `link`, and `enable` under `x_bit_tran_tb`. Set
+`WAVE_TEST_VCS_X_BIT_SWITCH` to the waveform project directory and use the
+test name pattern `selected net bits`. The fixture covers both range
+directions, a direct bit pair, and a path through a scalar net.
+With a fresh driver recording, also set `WAVE_TEST_VCS_X_SWITCH_ROUTES`
+to that directory and run the test matching `recorded switches` to verify
+the route and its source links.
+
+To test contention by time range, set `WAVE_TEST_VCS_X_VECTOR_CONTENTION`
+and `WAVE_TEST_VCS_X_ORDERED_CONTENTION` to the corresponding waveform
+project directories. Build `x_vector_contention_order_tb.sv` with the same
+VCS recording options, watch `x_vector_contention_order_tb.q`, and set
+`WAVE_TEST_VCS_X_VECTOR_CONTENTION_ORDER` to that project directory. Run
+the MCP tests with the name pattern `VCS contention range`. The fixtures
+cover a new X bit while another remains X, multiple onsets at the same tick,
+and the change number of a selected bit when another bit changes first.
+For changes in the drivers while the resolved net stays X, compile
+`x_held_driver_tb.sv`, run with `+wave_record_driver_changes` and
+`+wave_watch=x_held_driver_tb.q`, and set `WAVE_TEST_VCS_X_HELD_DRIVERS`
+to the sealed waveform project directory.
+For simultaneous changes on different bits of the same net, compile
+`x_held_vector_driver_tb.sv` and watch `x_held_vector_driver_tb.q` with
+the same options. Set `WAVE_TEST_VCS_X_HELD_VECTOR_DRIVERS` to that project.
+To check the timing of a delayed three-state gate while the net stays X,
+compile `x_held_primitive_driver_tb.sv`, watch `x_held_primitive_driver_tb.q`
+with the same options, and set `WAVE_TEST_VCS_X_HELD_PRIMITIVE_DRIVERS` to
+the sealed project directory.
+For a handoff between child instance outputs, compile
+`x_held_port_driver_tb.sv` and watch `x_held_port_driver_tb.q` with the same
+options. Set `WAVE_TEST_VCS_X_HELD_PORT_DRIVERS` to the sealed project
+directory.
+For a handoff between zero-delay bidirectional switches, compile
+`x_held_switch_driver_tb.sv` and watch `x_held_switch_driver_tb.q` with
+the same options. Set `WAVE_TEST_VCS_X_HELD_SWITCH_DRIVERS` to the sealed
+project directory.
+For fixed switch delays and an inertially rejected pulse, compile
+`x_held_delayed_switch_tb.sv` and watch `x_held_delayed_switch_tb.q` with
+`+wave_record_driver_changes`. Set `WAVE_TEST_VCS_X_HELD_DELAYED_SWITCH`
+to the sealed project directory.
+For fractional numeric and time-literal delays, compile
+`x_held_fractional_switch_tb.sv` and watch `x_held_fractional_switch_tb.q`,
+`x_held_fractional_switch_tb.first`, and `x_held_fractional_switch_tb.second`
+with `+wave_record_driver_changes`. The declaring module rounds delays
+to 100 ps and the FSDB records in 1 ps ticks. Set
+`WAVE_TEST_VCS_X_HELD_FRACTIONAL_SWITCH` to the sealed project directory.
+For overridden instance parameters and arithmetic delays, compile
+`x_held_expression_switch_tb.sv` and watch the `q`, `first`, and `second`
+signals under `x_held_expression_switch_tb.dut` with
+`+wave_record_driver_changes`. Set `WAVE_TEST_VCS_X_HELD_EXPRESSION_SWITCH`
+to the sealed project directory. Set
+`WAVE_TEST_VCS_X_HELD_EXPRESSION_SWITCH_INDEPENDENT` to the same directory
+to exercise the independent FSDB and KDB readers together.
+For run-time delay operands, compile `x_held_runtime_switch_tb.sv` and
+record its `q`, `first`, and `second` nets with the same options. Seal
+the default run for `WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_AFTER` and
+the run with `+delay_before_edge` for `WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_BEFORE`.
+The runs with `+delay_same_tick_before` and `+delay_same_tick_after` go in
+`WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_SAME_BEFORE` and
+`WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_SAME_AFTER` respectively.
+For a control edge at a pending switch deadline, compile
+`x_held_switch_deadline_tb.sv` and record `q`, `first`, and `second`
+with `+wave_record_driver_changes`. Seal the default, `+nba`,
+`+early_cancel`, and `+reverse` runs for
+`WAVE_TEST_VCS_X_SWITCH_DEADLINE_BLOCKING`, `WAVE_TEST_VCS_X_SWITCH_DEADLINE_NBA`,
+`WAVE_TEST_VCS_X_SWITCH_DEADLINE_CANCEL`, and `WAVE_TEST_VCS_X_SWITCH_DEADLINE_REVERSE`
+respectively.
+Seal `+repeat_closed` and `+repeat_open` runs for
+`WAVE_TEST_VCS_X_SWITCH_DEADLINE_REPEAT_CLOSED` and
+`WAVE_TEST_VCS_X_SWITCH_DEADLINE_REPEAT_OPEN`. Both observe the
+turn-on at 12.3 ns with ordered FSDB changes. The former stays closed
+when the first path opens at 16.2 ns. The latter opens at 15.6 ns.
+For delayed `X/Z` switch controls, compile `x_held_switch_xz_tb.sv` and
+record `q`, `first`, `second`, and `isolated` with
+`+wave_record_driver_changes`. Seal the default run for
+`WAVE_TEST_VCS_X_SWITCH_UNKNOWN_X`, the `+use_z` run for
+`WAVE_TEST_VCS_X_SWITCH_UNKNOWN_Z`, and the `+pending_unknown` run for
+`WAVE_TEST_VCS_X_SWITCH_UNKNOWN_PENDING`.
+For per-bit attribution on ascending and descending vectors, compile
+`x_vector_switch_xz_tb.sv` and record `descending`, `ascending`,
+`high_en`, and `low_en` with `+wave_record_driver_changes`. Seal the run
+for `WAVE_TEST_VCS_X_VECTOR_SWITCH_UNKNOWN`.
+For multiple indeterminate switches in one network, compile
+`x_network_switch_xz_tb.sv` and record `serial_net`, `middle`,
+`parallel_net`, `mixed_net`, `shared_net`, `bypass_net`, `unequal_net`,
+`near_en`, and `far_en` with
+`+wave_record_driver_changes`. Seal the run for
+`WAVE_TEST_VCS_X_SWITCH_UNKNOWN_NETWORK`.
+Run the same fixture with `+ordinary_only` or `+resistive_only` to
+isolate each of the two paths into `unequal_net` and the opposite-polarity
+paths into `mixed_net` and `unequal_mixed_net`. Include
+`unequal_mixed_net` in the watched signals.
+Also watch `fixed_equal_net`, `fixed_zero_net`, `fixed_one_net`,
+`fixed_remote_net`, `fixed_masked_net`, and `fixed_same_net`.
+The first four reach X with a definite local or remote drive still present.
+The last two stay at zero with a weaker opposite drive or a same-polarity
+drive behind the uncertain switch.
+Watch `contention_net`, `mixed_contention_net`, `held_mixed_net`,
+`contend`, and `held_contend` for
+definite contention in the presence of an uncertain branch. At 14 ns
+the strong pair in `contention_net` accounts for the observed X, and
+at 16 ns a third definite drive is added while the net stays X. The
+pull-strength pair in `mixed_contention_net` contends with a stronger
+uncertain path at 14 ns. The stronger path opens at 21.3 ns. For the
+opposite polarity, `held_mixed_net` enters X at 7 ns and gains the
+stronger uncertain path at 12.3 ns without a four-state value change.
+For an alternative resistive path, compile `x_alt_contention_tb.sv`
+with ordered FSDB dumping and watch `q`, `remote_zero`, and `en`.
+Seal the default run under `onset` and the `+held` run under `held`.
+Set `WAVE_TEST_VCS_X_ALT_CONTENTION` to their parent directory.
+Both runs verify the same remote driver at strong through the uncertain
+path and at pull through the definite resistive path.
+Compile `x_undelayed_control_tb.sv` with ordered FSDB dumping and record
+`high_net`, `low_net`, `held`, `near_en`, and `far_en`. Seal the
+run for `WAVE_TEST_VCS_X_UNDELAYED_CONTROL`. The active-high switch
+sees X and the active-low resistive switch sees Z, both at 10 ns.
+The known-open path remains excluded from `low_net` and `held`
+records its driver changes while the value stays X.
+Compile `x_correlated_switch_tb.sv` with ordered FSDB dumping and watch
+`series_net`, `middle`, `parallel_net`, `bypass`, `distinct_net`,
+`together_net`, `en`, `pair_en`, `highz_middle`, `highz_far`, `highz_one`,
+`highz_en`, and `highz_value`. Seal
+the run for `WAVE_TEST_VCS_X_CORRELATED_SWITCH`. The two opposed series
+switches share one control and have no joint binary assignment. The
+parallel control retains an alternative path through two active-low
+switches.
+The opposing drivers on `distinct_net` require incompatible assignments
+to one control. Both drivers on `together_net` can conduct when
+`pair_en` is 1.
+The high-impedance branch contributes no drive to the X at 10 ns.
+When it drives 0, both opposite-polarity paths explain the X at 14 ns.
+Rerun with `+hold_highz_x` and seal for `WAVE_TEST_VCS_X_HELD_SWITCH_STRENGTH`.
+The target stays X from 10 through 16 ns while its resolved strength changes
+at 13 ns and 15 ns.
+Include `held_down`, `held_up`, and `neighbor` in the same capture and
+use it for `WAVE_TEST_VCS_X_HELD_VECTOR_STRENGTH`. The adjacent known bits
+toggle at 11 and 14 ns while the held-X bits retain their driver sets.
+Add `+same_tick_highz` and seal for `WAVE_TEST_VCS_X_SAME_TICK_STRENGTH`.
+The blocking drive and nonblocking release both occur at 13 ns. The
+scalar and vector target bits stay X across both recorded drive changes.
+Also pass `+onset_tick_highz` and seal for `WAVE_TEST_VCS_X_ONSET_TICK_STRENGTH`.
+The target enters X at 10 ns before the NBA adds the second driver in the same tick.
+Use `+repeated_onset_tick` with the same watched signals for
+`WAVE_TEST_VCS_X_REPEATED_ONSET_STRENGTH`. The target enters X twice at
+10 ns, with a recorded driver change in each X episode.
+Add `+held_prefix_tick` to that run for `WAVE_TEST_VCS_X_HELD_PREFIX_STRENGTH`.
+The target enters X at 9 ns, before the first drive change and both value
+transitions at 10 ns.
+For two short switch pulses in a single slot, compile `x_delta_switch_tb.sv`
+with ordered FSDB dumping and record `q`, `first`, `second`, and `en`.
+Seal the run for `WAVE_TEST_VCS_X_DELTA_SWITCH`. At 10 ns, `second`
+enters X at changes 1 and 3 and returns to 1 at changes 2 and 4.
+The held X on `q` retains four ordered driver observations at 10 ns,
+covering both attachments and both removals of `second_path`. Re-record
+with the current VPI collector to include those observations.
+Compile the same fixture with `+define+WAVE_TEST_DELAYED_SWITCH` to
+exercise a 2 ns turn-on and a zero-delay turn-off. Seal the default run
+in `verified` and the `+cancel` run in `cancelled`. Point
+`WAVE_TEST_VCS_X_ASYMMETRIC_SWITCH` at their parent directory. The
+default run sees both driver changes at 12 ns. The cancellation run
+schedules the control reversal before the turn-on at the same tick.
+Compile `x_coincident_switch_tb.sv` and record `q`, `peer0`, `peer1`,
+`en0`, and `en1` to validate two coincident delays against both
+endpoints. Seal the default run in `verified` and `+cancel_second` in
+`cancelled`, and point `WAVE_TEST_VCS_X_COINCIDENT_SWITCH` to their
+parent. At 12 ns the default run sees four states on the held X.
+The cancellation run sees only the first path connect and disconnect.
+Compile `x_wide_switch_tb.sv` with ordered FSDB dumping and record
+`q`, `peer0` through `peer6`, and `en0` through `en6`. Seal the
+run for `WAVE_TEST_VCS_X_WIDE_SWITCH`. At 12 ns all seven paths close
+and reopen, yielding fourteen ordered observations on `q`.
+For strength-only endpoint changes, compile `x_strength_switch_tb.sv`
+and watch `q`, `peer`, `delayed_q`, `delayed_peer`, `bias`, and `en`.
+Seal the default run in `verified` and the `+inactive` run in
+`inactive_control`, with `WAVE_TEST_VCS_X_STRENGTH_SWITCH` pointing to
+their parent directory. Both peers remain X in the default run as their
+resolved strengths change from weak to strong and back. The inactive
+control reverses before VCS applies the switches.
+
 ## Concurrent VCS task calls
 
 Copy `concurrent_task_tb.sv` to a scratch directory and set `repo` to the
@@ -882,6 +1126,20 @@ Two rising edges reach tick 3 with `q=0101`. A signal breakpoint on
 with the hashes of `reference.vcd`, `simv` and the fixture's RTL, then
 pass this manifest and `sealed.jsonl` to `wave_live_trace`. The time graph
 can link callback 8 for `q` and its input `d` at callback 5.
+
+Build the sampled declaration fixture in a separate scratch directory.
+
+~~~sh
+cc -std=c11 -shared -fPIC -I"$VCS_HOME/include" "$repo/native/vpi_execution.c" -o wave_vpi.so
+"$VCS_HOME/bin/vcs" -full64 -sverilog +vpi -debug_access+all -top sampled_tb \
+  -load "$PWD/wave_vpi.so:wave_workbench_register_vpi" "$PWD/wave_vpi.so" \
+  "$repo/test/fixtures/trace/vpi_sampled_shapes_tb.sv" -o simv
+WAVE_TEST_VCS_SAMPLED_SHAPES="$PWD" node --test \
+  --test-name-pattern="declaration range of a dynamically sampled bus" "$repo/test/rtl-live-trace.test.js"
+~~~
+
+The test adds the descending bus at tick 1 and stops at tick 5 using
+its declared index along with a signed negative index.
 
 To include assignment entry, run the same executable with
 `+wave_statement_scope=clock_tb` and `+wave_execution_events=raw.jsonl`,
@@ -1920,3 +2178,39 @@ sequence against the VCD replay. The callback is captured at tick 1 and
 delivered to the recorder at the next slot boundary. RTL consumes the
 result at tick 3. Call `wave_workbench_observe_external` from the worker
 for source-mapped observations and join workers before the final drain.
+
+## VCS FSDB finalization and checkpoint restore
+
+Build the fixture with a reverse-enabled VCS and the Verdi FSDB dumper.
+
+~~~sh
+vcs -full64 -sverilog -debug_access+all+reverse \
+  -P "$VERDI_HOME/share/PLI/VCS/LINUX64/novas.tab" \
+  "$VERDI_HOME/share/PLI/VCS/LINUX64/pli.a" \
+  vcs_fsdb_stop_tb.sv -o simv
+~~~
+
+Set `WAVE_TEST_VCS_FSDB_STOP` to the resulting `simv` and `VERDI_HOME` to the
+Verdi installation when running `test/rtl-live-trace.test.js` from the repository
+root. The test copies both FSDB files on each DAP stop reply and converts
+the copies with Verdi. It restores into a separate working directory and
+checks that each waveform retains its earlier samples and records new
+ones, including when an original FSDB has been moved.
+
+## VCS assertion failures at the same tick
+
+Build `vcs_verification_timeline_tb.sv` with VCS using
+`-full64 -sverilog -debug_access+all+reverse`. Set
+`WAVE_TEST_VCS_ASSERTION_UNDO` to the resulting `simv` for the
+`test/rtl-live-trace.test.js` regression. Two assertions fail at 5 ns.
+The test checks their paths and reports after undo and after reopening
+the saved history with the assertion order reversed.
+
+## VCS constraint solver diagnostics after restore
+
+Build `vcs_solver_undo_tb.sv` with VCS using
+`-full64 -sverilog -debug_access+all+reverse`. Set
+`WAVE_TEST_VCS_SOLVER_UNDO` to the resulting `simv` for
+`test/rtl-live-trace.test.js`. The first randomize call at 10 ns has
+two conflicting constraints. The test verifies the same report after
+undo and redo both in the original session and after reopening an archive.

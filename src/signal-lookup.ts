@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import type { WaveTick } from "./shared/wave-tick";
 import type { Backend } from "./backend";
 import type { Signal } from "./shared/protocol";
 import { project } from "./shared/signals";
@@ -35,28 +36,44 @@ export function fsdbGenerateScope(scope: string) {
   );
 }
 
-async function exactSignal(backend: Backend, fullname: string) {
+async function exactSignal(backend: Backend, fullname: string, noCase = false) {
   const boundary = fullname.lastIndexOf(".");
   const alias =
     boundary < 0
       ? fullname
       : fsdbGenerateScope(fullname.slice(0, boundary)) +
         fullname.slice(boundary);
-  for (const query of new Set([fullname, alias])) {
-    const { signals } = await backend.request("search", { query });
-    const exact = signals.find(
-      (signal) => normalName(signal.scope + "." + signal.name, ".") === query,
-    );
-    if (exact) return exact;
+  const folded = new Map<string, Signal>();
+  for (const spelling of new Set([fullname, alias])) {
+    const query = spelling.toLowerCase();
+    let offset = 0;
+    for (;;) {
+      const { signals, total } = await backend.request("search", noCase
+        ? { query, offset, limit: 512, startsWith: true }
+        : { query: spelling, startsWith: true });
+      for (const signal of signals) {
+        const name = normalName(signal.scope + "." + signal.name, ".");
+        if (name === spelling) return signal;
+        if (noCase && name.toLowerCase() === query) folded.set(name, signal);
+      }
+      offset += signals.length;
+      if (!noCase || !signals.length || offset >= total) break;
+    }
   }
+  if (folded.size > 1) throw Error("Ambiguous dumped signal: " + fullname);
+  return folded.values().next().value;
 }
 
-async function lookupSignal(backend: Backend, normalized: string) {
-  const exact = await exactSignal(backend, normalized);
+export function findExactSignal(backend: Backend, name: string, noCase = false) {
+  return exactSignal(backend, normalName(name, "."), noCase);
+}
+
+async function lookupSignal(backend: Backend, normalized: string, noCase: boolean) {
+  const exact = await exactSignal(backend, normalized, noCase);
   if (exact) return exact;
   const bit = /^(.*)\[(-?\d+)\]$/.exec(normalized);
   if (bit) {
-    const s = await exactSignal(backend, bit[1]);
+    const s = await exactSignal(backend, bit[1], noCase);
     if (s) {
       const range = /\[\s*(-?\d+)\s*:\s*(-?\d+)\s*\]$/.exec(s.name),
         right = range ? Number(range[2]) : 0,
@@ -68,10 +85,10 @@ async function lookupSignal(backend: Backend, normalized: string) {
   }
 }
 
-async function findSignal(backend: Backend, name: string, delimiter = "/") {
+async function findSignal(backend: Backend, name: string, delimiter = "/", noCase = false) {
   const [signal] = name.startsWith("@virtual:")
     ? await backend.request("describe", { descriptors: [{ id: name }] })
-    : [await lookupSignal(backend, normalName(name, delimiter))];
+    : [await lookupSignal(backend, normalName(name, delimiter), noCase)];
   if (!signal) throw new Error(`Dumped signal not found: ${name}`);
   return signal;
 }
@@ -79,8 +96,8 @@ async function findSignal(backend: Backend, name: string, delimiter = "/") {
 async function findRtlSignals(backend: Backend, scope: string, name: string) {
   const aggregate = scope + "." + name.split("[", 1)[0];
   const signal =
-    (await lookupSignal(backend, scope + "." + name)) ||
-    (await lookupSignal(backend, aggregate + "." + name));
+    (await lookupSignal(backend, scope + "." + name, false)) ||
+    (await lookupSignal(backend, aggregate + "." + name, false));
   if (signal)
     return { signals: signal.supported ? [signal] : [], partial: false };
 
@@ -111,7 +128,7 @@ async function findRtlSignals(backend: Backend, scope: string, name: string) {
 async function readSignalsAt(
   backend: Backend,
   signals: Signal[],
-  time: number,
+  time: WaveTick,
 ) {
   const tick = String(time);
   const result = await backend.request("query", {
@@ -119,6 +136,7 @@ async function readSignalsAt(
     start: tick,
     end: tick,
     limit: 100000,
+    sampleOnly: true,
   });
   return signals.map((signal) => {
     const block = result[signal.id];
@@ -128,7 +146,7 @@ async function readSignalsAt(
   });
 }
 
-async function readSignalAt(backend: Backend, signal: Signal, time: number) {
+async function readSignalAt(backend: Backend, signal: Signal, time: WaveTick) {
   const [value] = await readSignalsAt(backend, [signal], time);
   return value;
 }

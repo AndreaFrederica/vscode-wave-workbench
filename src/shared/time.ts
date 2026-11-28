@@ -3,7 +3,19 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { parseDecimalRatio } from "./wave-tick";
+
 const UNITS = { s: 1, ms: 1e-3, us: 1e-6, ns: 1e-9, ps: 1e-12, fs: 1e-15 };
+
+export function timeScaleRatio(scale: string) {
+  const match = /^([\d.e+-]+)\s*(s|ms|us|ns|ps|fs)$/i.exec(scale);
+  const magnitude = match && parseDecimalRatio(match[1]);
+  if (!match || !magnitude || magnitude[0] === 0n)
+    throw Error(`Unsupported time scale ${scale}`);
+  const seconds = UNITS[match[2].toLowerCase() as keyof typeof UNITS];
+  const unitDenominator = BigInt(Math.round(1 / seconds));
+  return [magnitude[0], magnitude[1] * unitDenominator] as const;
+}
 
 export function normalizeRtlTimescale(value: string) {
   const match =

@@ -50,14 +50,29 @@ type InputProperty = {
   maximum?: number;
   minItems?: number;
   maxItems?: number;
-  items?: { type: string; minimum?: number };
+  items?: InputProperty;
+  properties?: Record<string, InputProperty>;
+  required?: string[];
   description?: string;
 };
 
-function validArgument(value: unknown, property: InputProperty) {
+function validArgument(value: unknown, property: InputProperty): boolean {
   if (property.type === "boolean") return typeof value === "boolean";
-  if (property.type === "object")
-    return !!value && typeof value === "object" && !Array.isArray(value);
+  if (property.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      return false;
+    const properties = property.properties;
+    return (
+      (!property.required ||
+        property.required.every((key) => Object.hasOwn(value, key))) &&
+      (!properties ||
+        Object.entries(value).every(
+          ([key, item]) =>
+            Object.hasOwn(properties, key) &&
+            validArgument(item, properties[key]),
+        ))
+    );
+  }
   if (property.type === "string")
     return (
       typeof value === "string" &&

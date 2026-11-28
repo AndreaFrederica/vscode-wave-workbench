@@ -1,3 +1,4 @@
+import { cursorRange } from "./shared/wave-tick";
 import { realValue } from "./shared/analog";
 // SPDX-License-Identifier: MPL-2.0
 
@@ -57,24 +58,23 @@ export async function readClip(
   )
     throw Error("start and end require an explicit range");
 
-  let start = view.start;
-  let end = view.end;
+  let start = BigInt(view.start);
+  let end = BigInt(view.end);
   if (range === "cursors") {
     if (view.cursorB === null) throw Error("Set both A and B cursors first");
-    start = Math.min(view.cursorA, view.cursorB);
-    end = Math.max(view.cursorA, view.cursorB);
+    const [first, last] = cursorRange(view.cursorA, view.cursorB);
+    start = BigInt(first);
+    end = BigInt(last);
   } else if (range === "explicit") {
     if (!/^\d+$/.test(options.start ?? "") || !/^\d+$/.test(options.end ?? ""))
       throw Error("Specify start and end as integer dump ticks");
-    start = Number(options.start);
-    end = Number(options.end);
+    start = BigInt(options.start!);
+    end = BigInt(options.end!);
   }
   if (
-    !Number.isSafeInteger(start) ||
-    !Number.isSafeInteger(end) ||
     start >= end ||
-    start < Number(source.meta.start) ||
-    end > Number(source.meta.end)
+    start < BigInt(source.meta.start) ||
+    end > BigInt(source.meta.end)
   )
     throw Error("Choose a non-empty range within the waveform time bounds");
 
@@ -114,7 +114,7 @@ export async function readClip(
     const block = blocks[signal.id];
     const events: [string, string][] = [];
     for (const [time, raw] of block.events) {
-      const tick = String(Math.max(start, Number(time)));
+      const tick = BigInt(time) < start ? String(start) : time;
       const value = WaveSignal.project(raw, signal);
       if (events.at(-1)?.[0] === tick) events[events.length - 1][1] = value;
       else if (
@@ -162,7 +162,7 @@ export async function readClip(
     eventLimitPerSignal: limit,
     truncated: traces.some((trace) => trace.truncated),
     markers: view.markers.filter(
-      (marker) => marker.time >= start && marker.time <= end,
+      (marker) => BigInt(marker.time) >= start && BigInt(marker.time) <= end,
     ),
   };
 }

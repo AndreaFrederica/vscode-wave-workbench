@@ -24,3 +24,28 @@ test('real Tcl: variables, loops, nested lists, source, persistence, errors and 
 test('value formats preserve bit order, signed values and partial unknown nibbles',()=>{
   assert.equal(formatValue('11110000',8,'2Com'),'-16');assert.equal(formatValue('11110000',8,'Hex'),'f0');assert.equal(formatValue('1',8,'Hex',true),'01');assert.equal(formatValue('1010xxxx',8,'Hex'),'ax');assert.equal(formatValue('zzzz',8,'Bin',true),'zzzzzzzz');
 });
+
+test("clock SDC parses Tcl variables without exposing waveform or host file commands", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-test-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, "external.sdc"),
+    "create_clock -name external -period 9 top.clk\n");
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "set period 4",
+    "create_clock -name local -period $period [get_ports clk]",
+    "set_false_path -from [get_clocks missing] -to [get_clocks local]",
+    "source external.sdc",
+  ].join("\n"));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (fullname === "top.clk") return { fullname, kind: "npiPort" };
+    },
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.clocks, [{ name: "local", targets: ["top.clk"], period: 4 }]);
+  assert.ok(result.issues.some(({ command, reason }) => command === "Tcl" && /invalid command name "source"/.test(reason)));
+  assert.ok(result.issues.some(({ command, reason }) => command === "set_false_path" && /Unbound clock selector: missing/.test(reason)));
+});

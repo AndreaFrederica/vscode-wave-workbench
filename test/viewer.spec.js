@@ -190,3 +190,127 @@ test('real FSDB/KDB webview: attach, browse elaborated design and resolve select
     await page.screenshot({path:'test-results/native-kdb-viewer.png'});
   }finally{wave.dispose();kdb.dispose();}
 });
+
+test("u64 cursor ticks keep distinct values, markers and trace requests after project restore", async ({ page }, testInfo) => {
+  const { createWaveEditorQueries } = require("../dist/wave-editor-queries");
+  const { editWaveView } = require("../dist/wave-view-tools");
+  const { readClip } = require("../dist/wave-clip");
+  const { restoreView } = require("../dist/view-state");
+  const ticks = ["9007199254740992", "9007199254740993", "9007199254740994"];
+  const filename = process.env.WAVE_TEST_U64_CURSOR || testInfo.outputPath("cursor.vcd");
+  if (!process.env.WAVE_TEST_U64_CURSOR) {
+    fs.mkdirSync(path.dirname(filename), { recursive: true });
+    fs.writeFileSync(filename, [
+      '$timescale 1ps $end', '$scope module u64_tick_tb $end', '$var wire 1 ! q $end',
+      '$upscope $end', '$enddefinitions $end', '#0', '0!', '#9007199254740991',
+      '1!', '#' + ticks[0], '0!', '#' + ticks[1], '1!', '#' + ticks[2], '0!',
+    ].join("\n") + "\n");
+  }
+  const fsdb = filename.endsWith(".fsdb");
+  const backend = new Backend(path.resolve(__dirname, fsdb ? "../bin/wave-backend" : "../bin/wave-backend-independent"), {
+    useVerdiLibraries: fsdb,
+  });
+  const requests = new Map();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  let sequence = 0;
+  let rtlCursor, trace;
+  try {
+    const meta = await backend.request("open", { path: filename });
+    const surface = {
+      async postMessage(data) {
+        await page.evaluate(data =>
+          window.dispatchEvent(new MessageEvent("message", { data })), data);
+        return true;
+      },
+    };
+    const view = {
+      backend, meta,
+      async ui(action, payload) {
+        const id = ++sequence;
+        const response = new Promise((resolve, reject) => requests.set(id, { resolve, reject }));
+        await surface.postMessage({ type: "ui", action, payload, id });
+        return response;
+      },
+    };
+    const receive = createWaveEditorQueries(view, { get: () => 20000 }, () => {});
+    await page.exposeFunction("bridge", async message => {
+      if (message.type === "ready")
+        return surface.postMessage({ type: "metadata", ...meta, title: "cursor.vcd" });
+      if (message.type === "rtlCursor") rtlCursor = message.tick;
+      if (message.type === "rtlTrace") trace = message;
+      if (message.type === "uiResult") {
+        const response = requests.get(message.id);
+        requests.delete(message.id);
+        if (message.error) response.reject(new Error(message.error));
+        else response.resolve(message.result);
+      }
+      await receive(backend, surface, message);
+    });
+    await page.addInitScript(() => {
+      window.acquireVsCodeApi = () => ({ getState: () => null, setState() {}, postMessage: window.bridge });
+    });
+    await page.route("http://wave.test/**", async route => {
+      const file = new URL(route.request().url()).pathname.slice(1) || "index.html";
+      const contentType = { "index.html": "text/html", "wave.js": "text/javascript", "wave.css": "text/css" }[file];
+      if (!contentType) return route.abort();
+      let body = fs.readFileSync(path.resolve(__dirname, file.endsWith(".js") ? "../dist/webview" : "../media", file), "utf8");
+      if (file === "index.html")
+        body = body.replaceAll("{{csp}}", "http://wave.test").replaceAll("{{nonce}}", "testnonce")
+          .replace("{{css}}", "/wave.css").replace("{{script}}", "/wave.js");
+      await route.fulfill({ body, contentType });
+    });
+    await page.goto("http://wave.test/");
+    await expect(page.locator("#backend")).toContainText(meta.backend);
+    const operation = new AbortController().signal;
+    const edit = (action, args) => editWaveView(view, { action, ...args }, operation);
+    const input = page.locator("#cursorAInput");
+    const row = page.locator(".row .value");
+    await edit("add", { signals: ["u64_tick_tb.q"] });
+    await edit("window", { start: ticks[0], end: ticks[2] });
+    await expect(page.locator("#range")).toContainText(ticks[0] + " → " + ticks[2]);
+    const canvas = page.locator("#canvas");
+    const bounds = await canvas.boundingBox();
+    await canvas.click({ position: { x: bounds.width / 2, y: 45 } });
+    await expect(input).toHaveValue(ticks[1]);
+    await expect(row).toHaveText("1");
+    for (const [index, tick] of ticks.entries()) {
+      await input.fill(tick);
+      await input.press("Tab");
+      await expect(input).toHaveValue(tick);
+      await expect(row).toHaveText(index === 1 ? "1" : "0");
+      await expect.poll(() => rtlCursor).toBe(tick);
+    }
+    const cursorB = page.locator("#cursorBInput");
+    await cursorB.fill(ticks[0]);
+    await cursorB.press("Tab");
+    await edit("cursor", { tick: ticks[1] });
+    await edit("marker", { name: "even", tick: ticks[0] });
+    await expect(page.locator("#cursorBInput")).toHaveValue(ticks[0]);
+    await expect(page.locator("#cursors")).toContainText("Δ: 1");
+    await clickTool(page, '[data-action="traceRecordedContext"]');
+    await expect.poll(() => trace?.tick).toBe(ticks[1]);
+    const state = JSON.parse(JSON.stringify(await view.ui("snapshot")));
+    expect([state.start, state.end]).toEqual([ticks[0], ticks[2]]);
+    expect([state.cursorA, state.cursorB, state.markers[0]]).toEqual([
+      ticks[1], ticks[0], { name: "even", time: ticks[0] },
+    ]);
+    const clip = await readClip(
+      { backend, meta, filename }, await view.ui("clipContext"), { range: "cursors" }, false,
+    );
+    expect([clip.start, clip.end, clip.traces[0].events]).toEqual([
+      ticks[0], ticks[1], [[ticks[0], "0"], [ticks[1], "1"]],
+    ]);
+    await edit("cursor", { tick: ticks[2] });
+    await edit("window", { start: "9007199254740991", end: ticks[1] });
+    await view.ui("restoreView", await restoreView(backend, state, meta));
+    await expect(page.locator("#range")).toContainText(ticks[0] + " → " + ticks[2]);
+    await expect(input).toHaveValue(ticks[1]);
+    await expect(row).toHaveText("1");
+    await clickTool(page, '[data-action="between"]');
+    await expect(page.locator("#range")).toContainText(ticks[0] + " → " + ticks[1]);
+    expect(errors).toEqual([]);
+  } finally {
+    backend.dispose();
+  }
+});

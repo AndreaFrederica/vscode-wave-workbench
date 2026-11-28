@@ -78,6 +78,10 @@ pub struct Location {
     parameter_value: Option<IntegerParameter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_range: Option<[i32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packed_signed: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    packed_dimensions: Vec<[i32; 2]>,
 }
 
 #[derive(Serialize)]
@@ -207,6 +211,11 @@ extern "C" {
         cb: LocationCallback,
         user: *mut c_void,
     ) -> i32;
+    fn wave_kdb_packed_struct(
+        name: *const c_char,
+        cb: extern "C" fn(*mut c_void, *const c_char, i32),
+        user: *mut c_void,
+    ) -> i32;
     fn wave_kdb_parent(
         name: *const c_char,
         cb: LocationCallback,
@@ -216,6 +225,11 @@ extern "C" {
         name: *const c_char,
         all: i32,
         cb: LocationCallback,
+        user: *mut c_void,
+    ) -> i32;
+    fn wave_kdb_signals(
+        name: *const c_char,
+        cb: extern "C" fn(*mut c_void, *const c_char),
         user: *mut c_void,
     ) -> i32;
 }
@@ -259,6 +273,8 @@ extern "C" fn location(
                 signed: value.is_signed,
             }),
             packed_range: None,
+            packed_signed: None,
+            packed_dimensions: Vec::new(),
         });
     }
 }
@@ -417,6 +433,19 @@ fn scan_ports(instance: &str) -> Result<(PortScan, bool), String> {
     Ok((scan, status == 2))
 }
 impl NativeKdb {
+    pub fn packed_struct(&self, name: &str) -> Result<serde_json::Value, String> {
+        extern "C" fn leaf(user: *mut c_void, path: *const c_char, width: i32) {
+            let leaves = unsafe { &mut *user.cast::<Vec<(String, i32)>>() };
+            leaves.push((string(path), width));
+        }
+        let name = CString::new(name).map_err(|_| "Invalid KDB hierarchy")?;
+        let mut leaves: Vec<(String, i32)> = Vec::new();
+        let status = unsafe {
+            wave_kdb_packed_struct(name.as_ptr(), leaf, (&mut leaves as *mut Vec<_>).cast())
+        };
+        Ok(if status == 0 { serde_json::Value::Null } else { serde_json::json!(leaves) })
+    }
+
     pub fn resolve(&mut self, name: &str) -> Result<serde_json::Value, String> {
         let mut results = lookup_locations(name, "resolve")?;
         for location in results
@@ -438,24 +467,45 @@ impl NativeKdb {
 
     fn fill_packed_range(&mut self, location: &mut Location) {
         if location.line <= 0
-            || !matches!(location.kind.as_str(), "npiNet" | "npiReg" | "npiBitVar")
+            || !matches!(location.kind.as_str(), "npiNet" | "npiReg" | "npiBitVar" | "npiPackedArrayVar" | "npiVarSelect")
         {
             return;
         }
-        location.packed_range = self.expression_reader().and_then(|reader| {
-            reader.checked_packed_range(
+        if let Some((range, dimensions, signed)) = self.expression_reader().and_then(|reader| {
+            reader.checked_packed_declaration(
                 &location.fullname,
                 &location.instance,
                 &location.file,
                 location.line as u32,
             )
-        });
+        }) {
+            location.packed_range = range;
+            location.packed_dimensions = dimensions;
+            location.packed_signed = signed;
+        }
     }
 
     pub fn ports(&mut self, instance: &str) -> Result<serde_json::Value, String> {
         let (mut scan, truncated) = scan_ports(instance)?;
         let mut links = scan.links;
         let mut constants = Vec::new();
+        if !truncated && !scan.gaps.is_empty() {
+            let gaps: Vec<_> = scan.gaps.iter().map(|gap|
+                (gap.instance.clone(), gap.signal.clone(), gap.direction)
+            ).collect();
+            if let Some((recovered, resolved)) = self.expression_reader()
+                .and_then(|reader| reader.resolve_port_gaps(instance, &gaps).ok())
+            {
+                for link in recovered {
+                    if !links.contains(&link) {
+                        links.push(link);
+                    }
+                }
+                scan.gaps.retain(|gap| !resolved.contains(&(
+                    gap.instance.clone(), gap.signal.clone(), gap.direction,
+                )));
+            }
+        }
         if !scan.expressions.is_empty() {
             let sites: Vec<_> = scan
                 .expressions
@@ -540,7 +590,7 @@ impl NativeKdb {
             return Err(error());
         }
         self.expressions = Some(PortExpressionSource::Unopened(path.to_owned()));
-        Ok(serde_json::json!({"attached":true,"backend":"native-npi-kdb","portLinks":true,"interfaceMembers":true}))
+        Ok(serde_json::json!({"attached":true,"backend":"native-npi-kdb","portLinks":true,"interfaceMembers":true,"packedStructs":true}))
     }
 }
 pub fn module_sources() -> Result<serde_json::Value, String> {
@@ -555,6 +605,21 @@ pub fn module_sources() -> Result<serde_json::Value, String> {
 }
 pub fn lookup(name: &str, mode: &str) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!(lookup_locations(name, mode)?))
+}
+
+pub fn signals(name: &str) -> Result<serde_json::Value, String> {
+    extern "C" fn collect(user: *mut c_void, name: *const c_char) {
+        let names = unsafe { &mut *(user.cast::<Vec<String>>()) };
+        names.push(string(name));
+    }
+    let name = CString::new(name).map_err(|_| "Invalid hierarchy name")?;
+    let mut names = Vec::<String>::new();
+    if unsafe { wave_kdb_signals(name.as_ptr(), collect, (&mut names as *mut Vec<String>).cast()) } == 0 {
+        return Err(error());
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(serde_json::json!(names))
 }
 
 fn lookup_locations(name: &str, mode: &str) -> Result<Vec<Location>, String> {

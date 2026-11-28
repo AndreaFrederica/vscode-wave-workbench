@@ -64,12 +64,24 @@ export async function simulationFilelistsCurrent(
   return true;
 }
 
-function filelistArguments(text: string) {
+export function filelistArguments(
+  text: string,
+  onArgument?: (start: number, end: number) => void,
+) {
   const argumentsList: string[] = [];
   let token = "";
   let quote = "";
+  let start = 0;
+  const finish = (end: number) => {
+    if (token) {
+      argumentsList.push(token);
+      onArgument?.(start, end);
+    }
+    token = "";
+  };
   for (let index = 0; index < text.length; index++) {
     const current = text[index];
+    if (!token && !quote) start = index;
     if (quote) {
       if (current === quote) quote = "";
       else if (current === "\\" && text[index + 1] === quote)
@@ -87,8 +99,7 @@ function filelistArguments(text: string) {
     ) {
       quote = current;
     } else if (/\s/.test(current)) {
-      if (token) argumentsList.push(token);
-      token = "";
+      finish(index);
     } else if (!token && (current === "#" || text.startsWith("//", index))) {
       const end = text.indexOf("\n", index);
       if (end < 0) break;
@@ -102,7 +113,7 @@ function filelistArguments(text: string) {
     }
   }
   if (quote) throw Error("Unterminated quote in simulation filelist.");
-  if (token) argumentsList.push(token);
+  finish(text.length);
   return argumentsList;
 }
 

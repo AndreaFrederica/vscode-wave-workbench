@@ -15,8 +15,14 @@ import {
   uartFrameLabel,
   type DecoderProfile,
 } from "./shared/decoders";
-import { scaleSeconds } from "./shared/time";
-import { decodeUart, uartBitTicks } from "./shared/uart";
+import { scaleSeconds, timeScaleRatio } from "./shared/time";
+import {
+  displayToWaveTick,
+  displayWaveTick,
+  waveTick,
+  type WaveTick,
+} from "./shared/wave-tick";
+import { decodeUartExact, uartBitTicks } from "./shared/uart";
 import { WAVE_ROW_HEIGHT, type Signal } from "./shared/protocol";
 import type { DecoderInstance, DecodeResult } from "./decoder-runtime/types";
 import * as fs from "node:fs";
@@ -31,6 +37,7 @@ wvSetCursor -begin|-end|time; wvSetMarker [-name name] time
 wvZoom start end; wvZoomAll; wvZoomIn; wvZoomOut; wvZoomCursorMarker
 wvSetRadix [-Unsigned|-2Com] -format Bin|Oct|Hex|Dec [signal...]
 wvGetSigValueByTime signal [-format Bin|Oct|Hex|UDec|2Com] [-time time] [-lz]
+wvGetSignalsByScope scope
 wvIsSignalExistInWaveform -signal signal
 wvSetWindowTimeUnit number s|ms|us|ns|ps|fs; wvGetWindowTimeUnit
 wvSearchNext / wvSearchPrev (current loaded window, transition search)
@@ -214,25 +221,24 @@ class WaveCommands<V extends CommandViewer = Viewer> {
       this.windowScale =
         (await viewer.ui("snapshot")).displayScale || viewer.meta.scale;
     const scale = this.windowScale;
+    const ratio = () => {
+      const [number, denominator] = timeScaleRatio(scale);
+      const [dumpNumber, dumpDenominator] = timeScaleRatio(viewer.meta.scale);
+      return [number * dumpDenominator, denominator * dumpNumber] as const;
+    };
     const ticks = (value: string) => {
-      const n =
-          (Number(value) * scaleSeconds(scale)) /
-          scaleSeconds(viewer.meta.scale),
-        t = Math.round(n);
+      const tick = displayToWaveTick(value.trim(), ratio());
       if (
-        !Number.isFinite(n) ||
-        !Number.isSafeInteger(t) ||
-        t < Number(viewer.meta.start) ||
-        t > Number(viewer.meta.end) ||
-        Math.abs(n - t) > 1e-5
+        tick === undefined ||
+        tick < BigInt(viewer.meta.start) ||
+        tick > BigInt(viewer.meta.end)
       )
         throw new Error(
           `Time ${value} is outside the dump or not representable in dump ticks`,
         );
-      return t;
+      return tick;
     };
-    const time = (t: number) =>
-      String((t * scaleSeconds(viewer.meta.scale)) / scaleSeconds(scale));
+    const time = (t: WaveTick) => displayWaveTick(t, ratio());
     const find = (name: string) =>
       findSignal(viewer.backend, name, text(o["-delim"]) || "/");
     const ui = (action: string, payload: unknown = {}) =>
@@ -277,17 +283,17 @@ class WaveCommands<V extends CommandViewer = Viewer> {
         count(o["-begin"] || o["-end"] ? 0 : 1);
         await ui("cursor", {
           time: o["-begin"]
-            ? Number(viewer.meta.start)
+            ? waveTick(BigInt(viewer.meta.start))
             : o["-end"]
-              ? Number(viewer.meta.end)
-              : ticks(args[0]),
+              ? waveTick(BigInt(viewer.meta.end))
+              : waveTick(ticks(args[0])),
         });
         return "1";
       }
       case "wvSetMarker": {
         count(1);
         await ui("marker", {
-          time: ticks(args[0]),
+          time: waveTick(ticks(args[0])),
           name: text(o["-name"]) || "B",
           keepView: !!o["-keepViewRange"],
         });
@@ -298,7 +304,7 @@ class WaveCommands<V extends CommandViewer = Viewer> {
         const start = ticks(args[0]),
           end = ticks(args[1]);
         if (start >= end) throw new Error("Zoom start must be before end");
-        await ui("window", { start, end });
+        await ui("window", { start: waveTick(start), end: waveTick(end) });
         return "1";
       }
       case "wvZoomAll":
@@ -337,11 +343,31 @@ class WaveCommands<V extends CommandViewer = Viewer> {
         });
         return "1";
       }
+      case "wvGetSignalsByScope": {
+        count(1);
+        const scope = normalName(args[0]);
+        const signals: string[] = [];
+        let total: number;
+        do {
+          const page = await viewer.backend.request("scopeSignals", {
+            query: scope,
+            offset: signals.length,
+            limit: 512,
+          });
+          total = page.total;
+          if (!page.signals.length) break;
+          for (const signal of page.signals) {
+            const name = WaveSignal.label({ ...signal, displayName: undefined });
+            signals.push(quote("/" + [signal.scope.replace(/\./g, "/"), name].filter(Boolean).join("/")));
+          }
+        } while (signals.length < total);
+        return signals.join(" ");
+      }
       case "wvGetSigValueByTime": {
         count(1);
         const signal = await find(args[0]),
           snapshot = o["-time"] ? null : await ui("snapshot");
-        const t = o["-time"] ? ticks(text(o["-time"])) : snapshot.cursorA;
+        const t = o["-time"] ? waveTick(ticks(text(o["-time"]))) : snapshot.cursorA;
         const raw = await readSignalAt(viewer.backend, signal, t);
         if (signal.real) return realLabel(raw);
         return raw == null
@@ -510,9 +536,9 @@ class WaveCommands<V extends CommandViewer = Viewer> {
         const bitTicks = uart && uartBitTicks(uart, viewer.meta.scale);
         if (uart && (!Number.isFinite(bitTicks) || bitTicks < 2))
           throw Error("UART baud rate exceeds the waveform's time resolution");
-        const through = uart
-          ? Math.min(Number(viewer.meta.end), Math.ceil(end + 13 * bitTicks))
-          : end;
+        const padding = uart ? BigInt(Math.ceil(13 * bitTicks)) : 0n;
+        const lastTick = BigInt(viewer.meta.end);
+        const through = end + padding < lastTick ? end + padding : lastTick;
         const block = (
           await viewer.backend.request("query", {
             signals: [signal.id],
@@ -522,25 +548,30 @@ class WaveCommands<V extends CommandViewer = Viewer> {
           })
         )[signal.id];
         if (uart) {
-          const displayRatio =
-            scaleSeconds(viewer.meta.scale) / scaleSeconds(scale);
           const last = block.truncated
-            ? Number(block.events.at(-1)?.[0])
+            ? BigInt(block.events.at(-1)?.[0] ?? viewer.meta.start)
             : through;
-          const frames = decodeUart(
+          const { frames: decoded, denominator } = decodeUartExact(
             uart,
             viewer.meta.scale,
             block.events,
             last,
             (raw) => WaveSignal.project(raw, signal),
-          ).filter((frame) => frame.end > start && frame.start <= end);
+          );
+          const frames = decoded.filter(
+            (frame) => frame.endNumerator > start * denominator && frame.start <= end,
+          );
+          const [displayNumerator, displayDenominator] = ratio();
           return JSON.stringify({
             signal: args[0],
             unit: scale,
             truncated: block.truncated || frames.length > limit,
             frames: frames.slice(0, limit).map((frame) => ({
-              start: String(frame.start * displayRatio),
-              end: String(frame.end * displayRatio),
+              start: displayWaveTick(frame.start, [displayNumerator, displayDenominator]),
+              end: displayWaveTick(frame.endNumerator, [
+                displayNumerator * denominator,
+                displayDenominator,
+              ]),
               word: frame.word,
               errors: frame.errors,
               label: uartFrameLabel(configured.decoder, frame),
@@ -555,11 +586,11 @@ class WaveCommands<V extends CommandViewer = Viewer> {
             const value = WaveSignal.project(raw, signal);
             return decode
               ? [
-                  time(Number(tick)),
+                  time(tick),
                   value,
                   decodeWord(configured.decoder, value, signal.width) ?? null,
                 ]
-              : [time(Number(tick)), value];
+              : [time(tick), value];
           }),
         });
       }

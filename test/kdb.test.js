@@ -756,6 +756,34 @@ test('Verdi NPI KDB: dynamic part-select inputs preserve width and index directi
   }
 });
 
+for (const [fixture, unresolved] of [
+  [process.env.WAVE_TEST_NPI_LIBERTY_WIDTH_KDB, false],
+  [process.env.WAVE_TEST_NPI_LIBERTY_UNRESOLVED_KDB, true],
+]) {
+  test('Verdi NPI KDB: sized slice recovery ' + (unresolved ? 'keeps other gaps' : 'works per scope'), {
+    skip: independent || !fixture,
+  }, async t => {
+    const session = new KdbSession(process.env.WAVE_WORKBENCH_VERDI_BACKEND || binary, process.env.VERDI_HOME);
+    t.after(() => session.dispose());
+    assert.equal((await session.open(fixture)).backend, 'native-npi-kdb');
+    const dut = 'clock_liberty_port_width_tb.dut';
+    const capture = dut + '.capture_slice';
+    for (const scope of [capture, dut]) {
+      const { links, gaps } = await session.scanPorts(scope);
+      const matches = links.filter(link => link.to.instance === capture && link.to.signal === 'D');
+      assert.equal(matches.length, 1);
+      assert.deepEqual(matches[0].from, { instance: dut, signal: 'signed_narrow', range: [1, 0] });
+      assert.deepEqual(matches[0].conversion, { fromWidth: 2, toWidth: 3, twoState: false });
+      assert.ok(!gaps.some(gap => gap.instance === capture && gap.signal === 'D'));
+      assert.equal(gaps.some(gap => gap.instance === dut &&
+        gap.signal === 'signed_narrow' && gap.direction === 'loads'), scope === dut && unresolved);
+      if (scope === dut && unresolved)
+        assert.ok(gaps.some(gap => gap.instance === dut + '.capture_unresolved' &&
+          gap.signal === 'D' && gap.direction === 'drivers'));
+    }
+  });
+}
+
 test('KDB: instance arrays split packed ports in declaration order', {
   skip: !process.env.WAVE_TEST_ARRAY_PORTS_KDB,
 }, async t => {

@@ -24,6 +24,8 @@ struct Endpoint {
     shape: Option<PortShape>,
     #[serde(skip)]
     select_index: Option<SelectIndex>,
+    #[serde(skip)]
+    target_select_index: Option<expressions::TargetSelectIndex>,
 }
 
 impl Endpoint {
@@ -36,6 +38,7 @@ impl Endpoint {
             range: None,
             shape: None,
             select_index: None,
+            target_select_index: None,
         }
     }
 
@@ -74,6 +77,8 @@ struct Link {
     conversion: Option<Conversion>,
     #[serde(rename = "selectIndex", skip_serializing_if = "Option::is_none")]
     select_index: Option<SelectIndex>,
+    #[serde(rename = "targetSelectIndex", skip_serializing_if = "Option::is_none")]
+    target_select_index: Option<expressions::TargetSelectIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expression: Option<expressions::PortExpression>,
 }
@@ -132,12 +137,14 @@ impl Conversion {
 }
 
 impl Link {
-    fn new(mut from: Endpoint, to: Endpoint, file: String, line: u32) -> Self {
+    fn new(mut from: Endpoint, mut to: Endpoint, file: String, line: u32) -> Self {
         let conversion = from
             .shape
             .zip(to.shape)
             .and_then(|(from, to)| Conversion::between(from.width(), to));
         let select_index = from.select_index.take();
+        let target_select_index = to.target_select_index.take()
+            .or_else(|| to.select_index.take().map(Into::into));
         Self {
             from: Some(from),
             to,
@@ -145,6 +152,7 @@ impl Link {
             line,
             conversion,
             select_index,
+            target_select_index,
             expression: None,
         }
     }
@@ -218,6 +226,46 @@ enum PortKey<'a> {
 }
 
 impl Session {
+    pub fn resolve_port_gaps(
+        &mut self,
+        query: &str,
+        gaps: &[(String, String, &'static str)],
+    ) -> io::Result<(Vec<serde_json::Value>, HashSet<(String, String, &'static str)>)> {
+        let scan = self.port_links(query)?;
+        if scan.truncated || scan.ports_incomplete {
+            return Ok(Default::default());
+        }
+        let requested: HashSet<_> = gaps.iter()
+            .map(|(instance, signal, direction)| (instance.as_str(), signal.as_str(), *direction))
+            .collect();
+        let unresolved: HashSet<_> = scan.gaps.iter().map(|gap| {
+            (gap.instance.as_str(), gap.signal.as_deref(), gap.direction)
+        }).collect();
+        // A gap describes a signal direction, so retain it if any connection is
+        // still unresolved in that direction.
+        let mut resolved = HashSet::new();
+        let mut links = Vec::new();
+        for link in &scan.links {
+            let Some(from) = &link.from else {
+                continue;
+            };
+            let load = (from.instance.as_str(), from.signal.as_str(), "loads");
+            let driver = (link.to.instance.as_str(), link.to.signal.as_str(), "drivers");
+            if !requested.contains(&load) || !requested.contains(&driver) {
+                continue;
+            }
+            for (instance, signal, direction) in [load, driver] {
+                if !unresolved.contains(&(instance, Some(signal), direction))
+                    && !unresolved.contains(&(instance, None, direction))
+                {
+                    resolved.insert((instance.to_owned(), signal.to_owned(), direction));
+                }
+            }
+            links.push(serde_json::json!(link));
+        }
+        Ok((links, resolved))
+    }
+
     pub fn resolve_input_ports(
         &mut self,
         query: &str,
@@ -507,9 +555,11 @@ impl Session {
                         }
                     }
                 }
-                let mut actual =
-                    self.port_actual(&view, unit, caller, expression, index, &mut internal)?;
-                if (array || !formal.input || formal.output)
+                let writable = formal.output && !formal.input && !array;
+                let mut actual = self.port_actual(
+                    &view, unit, caller, expression, index, &mut internal, writable,
+                )?;
+                if (array || formal.input == formal.output)
                     && actual
                         .as_ref()
                         .is_some_and(|actual| actual.select_index.is_some())
@@ -567,6 +617,7 @@ impl Session {
                                 line: position.line,
                                 conversion: Conversion::between(width, target_shape),
                                 select_index: None,
+                                target_select_index: None,
                                 expression: Some(expression),
                             });
                             return Ok(());
@@ -708,8 +759,9 @@ impl Session {
         expression: u64,
         formal: usize,
         internal: &mut Endpoint,
+        writable: bool,
     ) -> io::Result<Option<Endpoint>> {
-        let Some(endpoint) = self.port_operand(view, unit, caller, expression)? else {
+        let Some(endpoint) = self.port_operand(view, unit, caller, expression, writable)? else {
             return Ok(None);
         };
         if endpoint.shape.is_some() {
@@ -722,7 +774,8 @@ impl Session {
         if internal.shape.is_none()
             && (endpoint.bit.is_some()
                 || endpoint.range.is_some()
-                || endpoint.select_index.is_some())
+                || endpoint.select_index.is_some()
+                || endpoint.target_select_index.is_some())
         {
             return Ok(None);
         }
@@ -843,6 +896,7 @@ impl Session {
                     file: position.file.clone(),
                     line: position.line,
                     select_index: None,
+                    target_select_index: None,
                     expression: Some(expressions::PortExpression::extension(prefix, source)),
                 });
             }
@@ -881,7 +935,7 @@ impl Session {
         }
         *remaining -= 1;
         if view.uint(expression, 4)? & 0xffff80ff != 0x290023 {
-            let Some(member) = self.port_operand(view, unit, caller, expression)? else {
+            let Some(member) = self.port_operand(view, unit, caller, expression, false)? else {
                 return Ok(false);
             };
             let Some(shape) = member.shape.filter(|_| member.select_index.is_none()) else {
@@ -910,6 +964,7 @@ impl Session {
         unit: u32,
         caller: usize,
         expression: u64,
+        writable: bool,
     ) -> io::Result<Option<Endpoint>> {
         if let Some((mut endpoint, owner)) = self.direct_actual(view, unit, caller, expression)? {
             endpoint.shape = self
@@ -953,26 +1008,28 @@ impl Session {
                     }
                     _ => return Ok(None),
                 };
-                let Some((index, owner)) = self.direct_actual(view, unit, caller, index)? else {
-                    return Ok(None);
-                };
-                if self
-                    .resolve_value(owner, &index.signal)
-                    .ok()
-                    .as_ref()
-                    .and_then(PortShape::whole)
-                    .is_none()
-                {
+                if let Some((index, owner)) = self.direct_actual(view, unit, caller, index)? {
+                    if self.resolve_value(owner, &index.signal).ok()
+                        .as_ref().and_then(PortShape::whole).is_none()
+                    {
+                        return Ok(None);
+                    }
+                    endpoint.select_index = Some(SelectIndex {
+                        instance: index.instance,
+                        signal: index.signal,
+                        part,
+                    });
+                } else if writable {
+                    let Some((value, _)) = expressions::read(self, view, unit, caller, index)? else {
+                        return Ok(None);
+                    };
+                    endpoint.target_select_index = Some(value.into_target_index(part));
+                } else {
                     return Ok(None);
                 }
-                endpoint.select_index = Some(SelectIndex {
-                    instance: index.instance,
-                    signal: index.signal,
-                    part,
-                });
                 endpoint.shape = Some(PortShape {
                     bounds: (part.map_or(0, |part| part.width - 1), 0),
-                    two_state: false,
+                    two_state: actual.two_state,
                 });
                 return Ok(Some(endpoint));
             }

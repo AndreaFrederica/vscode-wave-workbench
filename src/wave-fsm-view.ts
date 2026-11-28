@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import type { WaveTick } from "./shared/wave-tick";
+import { randomBytes } from "node:crypto";
+import type * as vscode from "vscode";
+import type { Viewer } from "./viewer";
+import type { inspectStateMachine } from "./wave-fsm";
+import { orderedWaveEvents } from "./wave-find-event";
+import { editWaveView } from "./wave-view-tools";
+import type { ReportError } from "./wave-extension-types";
+
+export function showStateGraph(
+  code: typeof vscode,
+  viewer: Viewer,
+  result: Awaited<ReturnType<typeof inspectStateMachine>>,
+  report: ReportError,
+) {
+  const escape = (s: string) =>
+    s.replace(
+      /[&<>"']/g,
+      (c) =>
+        ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[c]!,
+    );
+  const names = new Map<string, string>(Object.entries(result.states));
+  const state = ({
+    bits,
+    label,
+    invalid,
+  }: {
+    bits: string;
+    label?: string;
+    invalid: boolean;
+  }) => {
+    if (invalid || !names.has(bits))
+      names.set(bits, (label ?? bits) + (invalid ? " (invalid)" : ""));
+    return (
+      '<span data-state="' +
+      escape(bits) +
+      '">' +
+      escape(names.get(bits)!) +
+      "</span>"
+    );
+  };
+  const edges = result.transitions
+    .map(
+      (edge) =>
+        "<li>" +
+        state(edge.from) +
+        ' <button type="button" data-tick="' +
+        edge.occurrence +
+        '" title="First occurrence at tick ' +
+        edge.occurrence +
+        '">→ ' +
+        edge.count +
+        "</button> " +
+        state(edge.to) +
+        "</li>",
+    )
+    .join("");
+  const sequences = result.matches
+    .map(
+      (match) =>
+        '<li><button type="button" data-tick="' +
+        match.end +
+        '">' +
+        match.start +
+        " → " +
+        match.end +
+        "</button></li>",
+    )
+    .join("");
+  const diagramStates = [...names.keys()];
+  const diagram =
+    diagramStates.length > 1 && diagramStates.length <= 24
+      ? {
+          states: diagramStates.map((bits) => ({
+            bits,
+            label: names.get(bits)!,
+          })),
+          edges: result.transitions.map(({ from, to, occurrence }) => ({
+            from: diagramStates.indexOf(from.bits),
+            to: diagramStates.indexOf(to.bits),
+            tick: occurrence,
+          })),
+        }
+      : undefined;
+  const panel = code.window.createWebviewPanel(
+    "waveWorkbench.stateGraph",
+    result.signal,
+    code.ViewColumn.Beside,
+    {
+      enableScripts: true,
+    },
+  );
+  const nonce = randomBytes(16).toString("hex");
+  panel.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
+    <style nonce="${nonce}">
+      body { padding:1.2rem; color:var(--vscode-foreground); }
+      ul { list-style:none; padding:0; }
+      li { padding:.35rem 0; }
+      span[data-state] { display:inline-block; background:var(--vscode-editorWidget-background); border:1px solid var(--vscode-widget-border); padding:.35rem .6rem; min-width:4rem; text-align:center; }
+      span.active { color:var(--vscode-badge-foreground); background:var(--vscode-badge-background); }
+      button { font:inherit; cursor:pointer; padding:.3rem .45rem; color:var(--vscode-button-secondaryForeground); background:var(--vscode-button-secondaryBackground); border:0; }
+      canvas { display:block; width:min(100%, 720px); height:auto; cursor:pointer; color:var(--vscode-foreground); }
+    </style></head><body>
+    <h2>${escape(result.signal)}</h2>
+    <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
+    ${diagram ? '<canvas id="diagram" width="760" height="480" aria-label="State transition diagram. The list below has the same transitions."></canvas>' : ""}
+    <h3>State transitions</h3><ul>${edges}</ul>
+    ${sequences ? "<h3>Sequence matches</h3><ul>" + sequences + "</ul>" : ""}
+    ${result.truncated ? "<p>Result limit reached.</p>" : ""}
+    <script nonce="${nonce}">
+      const host = acquireVsCodeApi();
+      const states = Array.from(document.querySelectorAll("[data-state]"));
+      const current = document.getElementById("current");
+      const canvas = document.getElementById("diagram");
+      const diagram = ${JSON.stringify(diagram ?? null).replace(/</g, "\\u003c")};
+      const paths = [];
+      function draw(active) {
+        for (const node of states) node.classList.toggle("active", node.dataset.state === active);
+        if (!canvas) return;
+        const ctx = canvas.getContext("2d");
+        const palette = getComputedStyle(document.body);
+        const fg = palette.getPropertyValue("--vscode-foreground").trim();
+        const accent = palette.getPropertyValue("--vscode-focusBorder").trim();
+        const nodeWidth = 116, nodeHeight = 30;
+        const nodes = diagram.states.map((entry, index) => {
+          const angle = 2 * Math.PI * index / diagram.states.length - Math.PI / 2;
+          return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
+        });
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.lineWidth = 1.4;
+        paths.length = 0;
+        for (const edge of diagram.edges) {
+          const from = nodes[edge.from], to = nodes[edge.to];
+          const dx = to.x - from.x, dy = to.y - from.y;
+          const length = Math.hypot(dx, dy);
+          const inset = Math.min(nodeWidth / 2 / Math.abs(dx), nodeHeight / 2 / Math.abs(dy), .42);
+          const x = to.x - dx * inset, y = to.y - dy * inset;
+          const cx = (from.x + to.x) / 2 - 22 * dy / length;
+          const cy = (from.y + to.y) / 2 + 22 * dx / length;
+          const curve = new Path2D();
+          curve.moveTo(from.x + dx * inset, from.y + dy * inset);
+          curve.quadraticCurveTo(cx, cy, x, y);
+          ctx.strokeStyle = from.bits === active ? accent : fg;
+          ctx.stroke(curve);
+          const angle = Math.atan2(y - cy, x - cx);
+          ctx.beginPath();
+          ctx.moveTo(x - 9 * Math.cos(angle - .45), y - 9 * Math.sin(angle - .45));
+          ctx.lineTo(x, y);
+          ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
+          ctx.stroke();
+          paths.push({curve, tick:edge.tick});
+        }
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "13px " + palette.fontFamily;
+        for (const node of nodes) {
+          ctx.fillStyle = palette.getPropertyValue("--vscode-editor-background").trim();
+          ctx.strokeStyle = node.bits === active ? accent : fg;
+          ctx.lineWidth = node.bits === active ? 3 : 1;
+          ctx.beginPath();
+          ctx.roundRect(node.x - nodeWidth / 2, node.y - nodeHeight / 2, nodeWidth, nodeHeight, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = fg;
+          ctx.fillText(node.label, node.x, node.y, nodeWidth - 10);
+        }
+      }
+      draw(${JSON.stringify(result.current?.bits ?? null)});
+      canvas?.addEventListener("click", event => {
+        const ctx = canvas.getContext("2d");
+        const rect = canvas.getBoundingClientRect();
+        const x = (event.clientX - rect.left) * canvas.width / rect.width;
+        const y = (event.clientY - rect.top) * canvas.height / rect.height;
+        ctx.lineWidth = 13;
+        const path = paths.find(({curve}) => ctx.isPointInStroke(curve, x, y));
+        if (path) host.postMessage({tick:path.tick});
+      });
+      document.addEventListener("click", event => {
+        const tick = event.target.closest("button")?.dataset.tick;
+        if (tick !== undefined) host.postMessage({tick});
+      });
+      window.addEventListener("message", ({data}) => {
+        current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
+        draw(data.bits);
+      });
+    </script></body></html>`;
+  const allowed = new Set([
+    ...result.matches.map(({ end }) => end),
+    ...result.transitions.map(({ occurrence }) => occurrence),
+  ]);
+  const controller = new AbortController();
+  let last: WaveTick | undefined;
+  let reading = false;
+  const timer = setInterval(async () => {
+    const cursor = viewer.rtlCursor?.tick;
+    if (
+      !panel.visible ||
+      viewer.disposed ||
+      cursor === undefined ||
+      cursor === last ||
+      reading
+    )
+      return;
+    last = cursor;
+    reading = true;
+    try {
+      const { stable } = await orderedWaveEvents(
+        viewer,
+        result.signal,
+        String(cursor),
+        controller.signal,
+        false,
+      );
+      if (!controller.signal.aborted)
+        await panel.webview.postMessage({
+          tick: cursor,
+          bits: stable,
+          label:
+            stable === undefined ? undefined : (names.get(stable) ?? stable),
+        });
+    } catch (error) {
+      if (!controller.signal.aborted) report(error);
+    } finally {
+      reading = false;
+    }
+  }, 200);
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick }) => {
+    if (!allowed.has(tick) || viewer.disposed) return;
+    try {
+      viewer.panel.reveal(viewer.panel.viewColumn, true);
+      await editWaveView(
+        viewer,
+        { action: "cursor", tick, reveal: true },
+        controller.signal,
+      );
+    } catch (error) {
+      if (!controller.signal.aborted) report(error);
+    }
+  });
+  panel.onDidDispose(() => {
+    controller.abort();
+    clearInterval(timer);
+    subscription.dispose();
+  });
+}

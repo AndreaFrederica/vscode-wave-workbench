@@ -2,8 +2,21 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <string>
+
+// Return a live snapshot at the entry point, with the supplied next event ordinal.
+void wave_workbench_set_statement_sampler(
+    std::function<std::string(std::uint64_t, std::uint64_t)> sampler);
 
 void wave_workbench_begin_slot(std::uint64_t tick);
+struct WaveWorkbenchExecutionCheckpoint {
+  std::uint64_t next_ordinal;
+  std::uint64_t next_external_ordinal;
+};
+bool wave_workbench_execution_checkpoint(WaveWorkbenchExecutionCheckpoint &state);
+void wave_workbench_restore_execution(std::uint64_t tick,
+                                       WaveWorkbenchExecutionCheckpoint state);
 struct WaveWorkbenchExternalStamp {
   std::uint64_t tick;
   std::uint64_t ordinal;

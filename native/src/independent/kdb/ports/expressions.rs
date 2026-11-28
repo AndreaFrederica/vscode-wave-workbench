@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{literals, values, IndexedPart, PortShape, Selection, Session, View, MAX_PORT_WIDTH};
+use super::{literals, values, IndexedPart, PortShape, SelectIndex, Selection, Session, View, MAX_PORT_WIDTH};
 use serde::Serialize;
 use std::{collections::BTreeSet, io};
 
@@ -13,6 +13,10 @@ pub(super) struct PortExpression {
 }
 
 impl PortExpression {
+    pub(super) fn into_target_index(self, part: Option<IndexedPart>) -> TargetSelectIndex {
+        TargetSelectIndex { operands: self.operands, value: self.value, part }
+    }
+
     pub(super) fn extension(width: u64, source: Option<(String, String, Option<i32>)>) -> Self {
         let (operands, value) = match source {
             Some((instance, signal, bit)) => {
@@ -50,6 +54,24 @@ impl PortExpression {
 struct Operand {
     instance: String,
     signal: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize)]
+pub(super) struct TargetSelectIndex {
+    operands: Vec<Operand>,
+    value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part: Option<IndexedPart>,
+}
+
+impl From<SelectIndex> for TargetSelectIndex {
+    fn from(index: SelectIndex) -> Self {
+        Self {
+            operands: vec![Operand { instance: index.instance, signal: index.signal }],
+            value: Value::Signal(0),
+            part: index.part,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize)]
@@ -136,7 +158,7 @@ impl Reader<'_> {
         self.remaining -= 1;
         if let Some(endpoint) = self
             .session
-            .port_operand(self.view, self.unit, self.caller, key)?
+            .port_operand(self.view, self.unit, self.caller, key, false)?
         {
             let Some(shape) = endpoint.shape else {
                 return Ok(None);

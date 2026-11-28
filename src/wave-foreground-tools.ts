@@ -10,12 +10,26 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
 
-import { isWaveform, type WaveBackend } from "./backend-selection";
+import { backendPlan, isWaveform, type WaveBackend } from "./backend-selection";
 import { loadDecoderProfiles } from "./decoder-config";
 import { type DecoderInstance } from "./decoder-runtime/types";
 import { serveWaveMcp } from "./mcp";
 import { isAnalysisTool } from "./wave-analysis";
 import { editWaveView } from "./wave-view-tools";
+import { createComparisonRunner } from "./wave-compare-run";
+import { createComparisonTracer } from "./wave-divergence";
+import { scanDutPorts } from "./wave-dut-boundary";
+import { findWaveEvent } from "./wave-find-event";
+import {
+  decoderVerificationResult,
+  verificationEventsTool,
+} from "./verification-events";
+import { compareTransactions } from "./wave-transaction-compare";
+import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
+import { inspectStateMachine } from "./wave-fsm";
+import { regressionTriageTool } from "./verification-regression";
+import { importDvsimRegressionTool } from "./regression-dvsim";
+import { regressionRerunTool } from "./regression-rerun";
 import {
   runWaveMath,
   type Operation,
@@ -47,6 +61,7 @@ import type { createWaveTcl } from "./wave-tcl";
 import type { createLiveDebugSession } from "./live-debug-session";
 
 function isLiveTool(name: string) {
+  if (name === "wave_vcs_ucli") return true;
   return (
     name === "wave_live_start" ||
     name === "wave_debug_request" ||
@@ -77,6 +92,7 @@ export function registerWaveForegroundTools(
     openWaveform,
     openProject,
     saveProject,
+    saveActiveProject,
     decodeWindow,
     decoderConfigPath,
     listWaveDecoders,
@@ -104,6 +120,7 @@ export function registerWaveForegroundTools(
     openWaveform: ReturnType<typeof createWaveFiles>["openWaveform"];
     openProject: ReturnType<typeof createWaveFiles>["openProject"];
     saveProject: ReturnType<typeof createWaveFiles>["saveProject"];
+    saveActiveProject: ReturnType<typeof createWaveFiles>["saveActiveProject"];
     decodeWindow: ReturnType<typeof createWaveDecoders>["decodeWindow"];
     decoderConfigPath: ReturnType<
       typeof createWaveDecoders
@@ -121,10 +138,26 @@ export function registerWaveForegroundTools(
   let automation: WaveToolHandler | undefined;
   if (workspace) {
     try {
+      const createVerificationBackend = (file: string) => backendPlan(
+        context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
+        file, (message) => output.append(message), "verdi",
+      ).createWave();
       const analysisTools = createAnalysisTools(workspace, (filename) =>
         filename
           ? [...viewers].find((viewer) => viewer.uri.fsPath === filename)
           : getCurrent(),
+      );
+      const comparison = createComparisonRunner(
+        context,
+        (filename) => vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(filename)),
+        (message) => output.append(message),
+      );
+      const traceComparison = createComparisonTracer<Viewer>(
+        (file) => /\.waveproj$/i.test(file) ? openProject(file) : openWaveform(file),
+        (source, args, operation) => analysisTools(
+          "wave_trace_context", { ...args, waveform: source.uri.fsPath }, operation,
+        ),
+        scanDutPorts,
       );
       const withTask =
         (
@@ -163,6 +196,10 @@ export function registerWaveForegroundTools(
       const createAutomation = () =>
         withTask(
           async function request(name, args, operation): Promise<unknown> {
+            if (name === "wave_trace_divergence") {
+              const { project, result } = await comparison.traceInput(path.resolve(workspace, String(args.project)), args, operation);
+              return traceComparison(project, result, operation, args);
+            }
             if (isAnalysisTool(name)) {
               const result = await analysisTools(name, args, operation);
               if (args.show === true) {
@@ -196,6 +233,47 @@ export function registerWaveForegroundTools(
             }
 
             if (isLiveTool(name)) return handleLiveTool(name, args, operation);
+            if (name === "wave_events")
+              return verificationEventsTool(workspace, args, operation, createVerificationBackend);
+            if (name === "wave_fsdb_transaction_compare")
+              return compareFsdbTransactions(workspace, args, operation, createVerificationBackend);
+            if (name === "wave_regression_triage")
+              return regressionTriageTool(
+                workspace, args, operation, createVerificationBackend,
+                comparison.run, traceComparison,
+              );
+            if (name === "wave_regression_import_dvsim")
+              return importDvsimRegressionTool(workspace, args, operation, createVerificationBackend);
+            if (name === "wave_regression_rerun") {
+              if (!vscode.workspace.isTrusted) throw Error("Regression reruns require a trusted workspace.");
+              return regressionRerunTool(workspace, args, operation, createVerificationBackend);
+            }
+            if (name === "wave_decoder_compare")
+              return compareTransactions(
+                args,
+                async (selection, signal) => {
+                  const filename = path.resolve(workspace, selection.waveform);
+                  const owner = [...viewers].find(
+                    (view) => !view.disposed && view.uri.fsPath === filename,
+                  );
+                  if (!owner)
+                    throw Error("Open the transaction waveform: " + filename);
+                  await owner.ready;
+                  return {
+                    result: await decodeWindow(
+                      owner,
+                      selection,
+                      selection.start,
+                      selection.end,
+                      signal,
+                    ),
+                    scale: owner.meta.scale,
+                  };
+                },
+                operation,
+              );
+            if (name === "wave_compare")
+              return comparison.fromTool(workspace, args, operation);
             if (name === "wave_list")
               return {
                 selected: getCurrent()?.uri.fsPath ?? null,
@@ -283,6 +361,14 @@ export function registerWaveForegroundTools(
               }
             }
             if (!viewer) throw Error("Open a waveform first");
+            if (name === "wave_find_event") {
+              await viewer.ready;
+              return findWaveEvent(viewer, args, operation);
+            }
+            if (name === "wave_fsm") {
+              await viewer.ready;
+              return inspectStateMachine(viewer, args, operation);
+            }
             if (name === "wave_close") {
               if (viewer.running)
                 throw Error("A Tcl script is running in this view.");
@@ -346,7 +432,7 @@ export function registerWaveForegroundTools(
               };
             }
             if (name === "wave_decoder_query") {
-              return decodeWindow(
+              const result = await decodeWindow(
                 viewer,
                 {
                   decoderId: String(args.decoderId),
@@ -356,6 +442,14 @@ export function registerWaveForegroundTools(
                 String(args.start),
                 String(args.end),
                 operation,
+              );
+              return decoderVerificationResult(
+                result,
+                workspace,
+                viewer.meta.scale,
+                args,
+                operation,
+                createVerificationBackend,
               );
             }
             if (name === "wave_decoder_attach") {
@@ -421,10 +515,8 @@ export function registerWaveForegroundTools(
                   : viewer.document.projectPath ||
                     viewer.uri.fsPath.replace(/\.[^.]+$/, "") + ".waveproj";
               const filename = await saveProject(viewer, destination);
-              if (viewer.panel.active && viewer.document.dirty)
-                await vscode.commands.executeCommand(
-                  "workbench.action.files.save",
-                );
+              if (filename && viewer.document.dirty)
+                await saveActiveProject(viewer);
               return { path: filename };
             }
             if (name !== "wave_tcl")

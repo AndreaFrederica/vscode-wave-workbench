@@ -3,6 +3,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { parseWaveTick, waveTick, type WaveTick } from "./shared/wave-tick";
 import type * as vscode from "vscode";
 import type { Viewer, WaveDocument } from "./viewer";
 import {
@@ -23,6 +24,7 @@ import { handleWaveOperation } from "./wave-editor-operations";
 import { createWaveEditorQueries } from "./wave-editor-queries";
 import { bindLiveCapture, type LiveCapture } from "./live-wave-editor";
 import type { createWaveSchematics } from "./wave-schematics";
+import { addWaveBreakpoint, manageWaveBreakpoints } from "./wave-breakpoints";
 
 interface EditorActions
   extends WaveEditorDecoderActions,
@@ -40,13 +42,17 @@ interface EditorActions
   >;
   output: vscode.OutputChannel;
   refreshSidebar(): void;
+  restoreVirtualStreams?(viewer: Viewer): Promise<void>;
   setCurrent(viewer: Viewer): void;
   dockWave(viewer: Viewer): Promise<void>;
   undockWave(viewer: Viewer): void;
   showTclConsole(viewer: Viewer): Promise<void>;
   removeCurrent(viewer: Viewer): void;
   scheduleEditorSync(editor?: vscode.TextEditor): void;
-  refreshTraceCursor(viewer: Viewer, tick: number): void;
+  refreshTraceCursor(viewer: Viewer, tick: WaveTick): void;
+  syncComparisonCursor?(viewer: Viewer, tick: WaveTick): void;
+  syncComparisonWindow?(viewer: Viewer, start: WaveTick, end: WaveTick): void;
+  syncProtocolBindings?(viewer: Viewer, view: WaveState): void;
   rememberFile(filename: string): Thenable<void>;
   applyDebugLayout(viewer: Viewer): Promise<void>;
   executeTcl(viewer: Viewer, script: string): Promise<unknown>;
@@ -184,6 +190,11 @@ function createWaveEditor(
     viewer.ready = new Promise((resolve) => {
       viewer.resolveReady = resolve;
     });
+    if (document.backup?.virtualStreams?.length || document.backup?.transactionTrackLayouts?.length) {
+      void viewer.ready.then(async (ready) => {
+        if (ready && !viewer.disposed) await actions.restoreVirtualStreams?.(viewer);
+      }).catch((error) => log(String(error) + "\n"));
+    }
     viewer.ui = (action, payload = {}) =>
       new Promise((resolve, reject) => {
         if (viewer.disposed) {
@@ -300,25 +311,44 @@ function createWaveEditor(
               unbindLive = bindLiveCapture(viewer, liveCapture, log);
             }
           });
+        } else if (msg.type === "reverseFromWaveform") {
+          setCurrent(viewer);
+          await vscode.commands.executeCommand("waveWorkbench.reverseFromWaveform", { tick: msg.tick, signal: msg.signal });
+        } else if (msg.type === "simulationBreakpoint" || msg.type === "manageSimulationBreakpoints") {
+          if (msg.type === "simulationBreakpoint")
+            await addWaveBreakpoint(vscode, viewer, { tick: msg.tick, signal: msg.signal });
+          else await manageWaveBreakpoints(vscode, viewer);
         } else if (msg.type === "rtlCursor") {
+          const tick = parseWaveTick(msg.tick);
           if (
             viewer.meta &&
-            Number.isSafeInteger(msg.tick) &&
-            msg.tick >= Number(viewer.meta.start) &&
-            msg.tick <= Number(viewer.meta.end) &&
+            tick !== undefined &&
+            tick >= BigInt(viewer.meta.start) &&
+            tick <= BigInt(viewer.meta.end) &&
             Number.isFinite(msg.displayFactor) &&
             msg.displayFactor > 0
           ) {
+            const time = waveTick(tick);
             viewer.rtlCursor = {
-              tick: msg.tick,
+              tick: time,
               displayFactor: msg.displayFactor,
               displayScale:
                 typeof msg.displayScale === "string" ? msg.displayScale : null,
             };
-            refreshTraceCursor(viewer, msg.tick);
+            refreshTraceCursor(viewer, time);
+            actions.syncComparisonCursor?.(viewer, time);
+            viewer.transactionTimeListeners?.forEach(listener => listener());
           }
         } else if (msg.type === "projectState" && msg.view) {
           document.view = msg.view;
+          viewer.transactionTimeListeners?.forEach(listener => listener());
+          actions.syncProtocolBindings?.(viewer, msg.view);
+          if (!msg.baseline)
+            actions.syncComparisonWindow?.(
+              viewer,
+              msg.view.start,
+              msg.view.end,
+            );
           updateSidebarTags(viewer, document.view);
           if (msg.baseline) {
             if (!document.dirty) document.savedView = document.view;

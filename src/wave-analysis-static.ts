@@ -18,6 +18,7 @@ import {
   declarationColumns,
   declaredSignalName,
   queryTrace,
+  traceSignalScope,
   UnresolvedTraceSignal,
   type TraceDirection,
   type TraceOptions,
@@ -26,8 +27,13 @@ import {
 } from "./rtl-trace";
 import { tracePackedSelection } from "./rtl-trace-observations";
 import {
+  comparisonSelection, coordinateEndpoint, packedCoordinateLayouts, packedCoordinatesAtOffset,
+} from "./wave-compare-project";
+import { findComparisonSignal } from "./wave-compare";
+import {
   expandInstanceTrace,
   seedModportAlias,
+  specializePackedCoordinates,
   type TraceModuleQuery,
   type TracePortQuery,
 } from "./rtl-trace-instances";
@@ -44,6 +50,7 @@ export type ProjectTrace = {
   signal: Signal;
   design: AnalysisView["kdb"];
   interfaceRange: [number, number] | undefined;
+  packedRoot?: { name: string; declaration: string; dimensions: [number, number][]; width: number };
   analysisProject: VideTraceProject | undefined;
 };
 
@@ -93,7 +100,6 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
     if (token?.isCancellationRequested)
       throw Error("The RTL trace was cancelled.");
     await viewer.ready;
-    let signal = await findSignal(viewer.backend, fullname, ".");
     const design = viewer.kdb;
     if (!design) throw Error("Attach a design database to the waveform first.");
     const cfg = host.workspace.getConfiguration("waveWorkbench", viewer.uri);
@@ -105,20 +111,61 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         binding,
         cfg.get("sourcePathMappings"),
       );
-    const mappedScope = mapPrefix(
-      signal.scope,
-      boundHierarchyMappings(binding, cfg.get("hierarchyMappings")),
-    );
-    const scope =
-      design.kind === "kdb" ? kdbGenerateScope(mappedScope) : mappedScope;
-    const name = declaredSignalName(signal.name);
+    const hierarchy = boundHierarchyMappings(binding, cfg.get("hierarchyMappings"));
+    const designScope = (dump: string) => {
+      const mapped = mapPrefix(dump, hierarchy);
+      return design.kind === "kdb" ? kdbGenerateScope(mapped) : mapped;
+    };
+    const requested = comparisonSelection(fullname);
+    const packedEndpoint = requested.coordinates;
+    const split = requested.name.lastIndexOf(".");
+    if (packedEndpoint && (split < 1 || packedEndpoint.points.length !== 1))
+      throw Error("Specify a single packed coordinate on a full signal path.");
+    let signal = packedEndpoint ? undefined : await findSignal(viewer.backend, fullname, ".");
+    const scope = designScope(signal?.scope ?? requested.name.slice(0, split));
+    const physicalName = signal ? declaredSignalName(signal.name) : "";
+    let name = packedEndpoint ? requested.name.slice(split + 1) : physicalName;
     let resolveFailure: unknown;
-    let record = await design.resolve(scope + "." + name).catch((error) => {
+    const resolve = (name: string) => design.resolve(scope + "." + name).catch((error) => {
       resolveFailure = error;
       return undefined;
     });
+    let record = await resolve(name);
+    let packedRoot: ProjectTrace["packedRoot"];
+    if (signal && !signal.real && signal.supported) {
+      const trailing = /(?:\[\s*-?\d+\s*\])+$/.exec(physicalName);
+      const indices = Array.from(trailing?.[0].matchAll(/\[\s*(-?\d+)\s*\]/g) ?? []);
+      const bases = [name, ...indices.map(index =>
+        physicalName.slice(0, trailing!.index + index.index)).reverse()];
+      const bitOffset = signal.bitOffset ?? 0;
+      const fragmentWidth = signal.sourceWidth ?? signal.width;
+      for (const [prefix, base] of bases.entries()) {
+        if (signal.bitOffset === undefined && prefix === 0) continue;
+        const declaration = prefix === 0 ? record : await resolve(base);
+        const dimensions = declaration?.packedDimensions;
+        if (!dimensions || dimensions.length < 2 || prefix >= dimensions.length ||
+            (signal.bitOffset === undefined && prefix !== dimensions.length - 1)) continue;
+        const point = [
+          ...indices.slice(indices.length - prefix).map(([, value]) => Number(value)),
+          ...packedCoordinatesAtOffset(dimensions.slice(prefix), bitOffset),
+        ];
+        const layout = packedCoordinateLayouts(dimensions, point)?.at(-1);
+        if (!layout) continue;
+        const dumpName = signal.scope + "." + base;
+        const endpoint = coordinateEndpoint(dumpName, dimensions, [point]);
+        const projected = await findComparisonSignal(viewer.backend, endpoint).catch(() => undefined);
+        if (projected?.id !== signal.id || projected.bitOffset !== bitOffset ||
+            projected.sourceWidth !== fragmentWidth) continue;
+        const first = layout.offset - bitOffset;
+        signal = { ...signal, packedRange: [first + fragmentWidth - 1, first] };
+        packedRoot = { name: dumpName, declaration: base, dimensions, width: layout.width };
+        record = declaration;
+        name = base;
+        break;
+      }
+    }
     let compound: Location[] | undefined;
-    if (!record || record.kind === "npiMpPort" || record.kind === "npiRefObj") {
+    if (signal && (!record || record.kind === "npiMpPort" || record.kind === "npiRefObj")) {
       if (design.interfaceMembers) {
         const members = await design
           .interfaceMembers(scope, name)
@@ -139,7 +186,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
       }
     }
     if (!record && resolveFailure) throw resolveFailure;
-    let declarationName = signal.name;
+    let declarationName = packedRoot ? name : signal?.name ?? name;
     if (
       record?.instance &&
       record.fullname.startsWith(record.instance + ".") &&
@@ -156,7 +203,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
       | VideTrace["assignments"][number]["location"]
       | undefined;
     let alias = record.interfaceRange;
-    if (compound) {
+    if (compound && signal) {
       const width = signal.sourceWidth ?? signal.width;
       const source = record.interfaceDeclaration;
       const partsWidth = compound.reduce(
@@ -210,7 +257,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         );
       signal = { ...signal, packedRange: alias };
     } else if (
-      alias &&
+      alias && signal &&
       alias[0] === alias[1] &&
       signal.width === 1 &&
       signal.bitOffset === undefined &&
@@ -502,7 +549,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
     )?.name;
     const elementIndex =
       element?.[1] === rootName && element ? Number(element[2]) : undefined;
-    const trace = await expandInstanceTrace(
+    let trace = await expandInstanceTrace(
       initial,
       instance,
       design,
@@ -518,7 +565,59 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         : undefined,
       queryModule,
     );
-    if (
+    const parameterized = trace.signals.filter(signal => signal.packedDimensionCount !== undefined);
+    const dimensions = new Map(trace.signals.flatMap(({ id, packedDimensions }) =>
+      packedDimensions ? [[id, packedDimensions] as const] : []));
+    if (parameterized.length && designMatches && !unverifiedVcsParameterPaths && !document.isDirty) {
+      for (const signal of parameterized) {
+        checkTraceSession();
+        const owner = traceSignalScope(signal, instance);
+        const object = await design.resolve(owner + "." + signal.name).catch(() => undefined);
+        const declaration = signal.declaration;
+        if (declaration && object?.file && object.instance === owner &&
+            object.packedDimensions?.length === signal.packedDimensionCount &&
+            object.line === declaration.range.start.line + 1 &&
+            sourceUri(object.file) === declaration.uri) {
+          const source = await host.workspace.openTextDocument(host.file(sourcePath(object.file)));
+          if (!source.isDirty) dimensions.set(signal.id, object.packedDimensions);
+        }
+      }
+      checkTraceSession();
+    }
+    if (parameterized.length || dimensions.size) trace = specializePackedCoordinates(trace, dimensions);
+    if (packedEndpoint) {
+      const root = trace.signals.find(({ id }) => id === trace.root);
+      const sourceDimensions = root?.packedDimensions;
+      const layoutDimensions = record.packedDimensions ?? (
+        designMatches && !unverifiedVcsParameterPaths && !document.isDirty &&
+        matchesTraceDeclaration(local, document.uri, line, character)
+          ? sourceDimensions : undefined
+      );
+      if (!layoutDimensions || (packedEndpoint.dimensions &&
+          JSON.stringify(packedEndpoint.dimensions) !== JSON.stringify(layoutDimensions)))
+        throw Error("Packed coordinate dimensions do not match the elaborated declaration: " + fullname);
+      const layout = packedCoordinateLayouts(layoutDimensions, packedEndpoint.points[0])?.at(-1);
+      if (!layout)
+        throw Error("Invalid packed trace coordinate: " + fullname);
+      const selected = await findComparisonSignal(
+        viewer.backend,
+        coordinateEndpoint(requested.name, layoutDimensions, packedEndpoint.points),
+      );
+      if (selected.bitOffset === undefined || selected.sourceWidth === undefined)
+        throw Error("Packed trace coordinate is unavailable: " + fullname);
+      const first = layout.offset - selected.bitOffset;
+      signal = { ...selected, packedRange: [first + selected.sourceWidth - 1, first] };
+      packedRoot = {
+        name: requested.name, declaration: name, dimensions: layoutDimensions, width: layout.width,
+      };
+    }
+    if (packedRoot) {
+      const root = trace.signals.find(({ id }) => id === trace.root);
+      if (root?.packedDimensions &&
+          JSON.stringify(root.packedDimensions) !== JSON.stringify(packedRoot.dimensions))
+        throw Error("Packed coordinate dimensions do not match the RTL declaration: " + fullname);
+      if (root) root.packedRange = [packedRoot.width - 1, 0];
+    } else if (
       record.packedRange &&
       !alias &&
       designMatches &&
@@ -542,12 +641,14 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         throw Error("RTL changed during the instance trace.");
     }
     checkTraceSession();
+    if (!signal) throw Error("Dumped signal not found: " + fullname);
     return {
       trace,
       instance,
       signal,
       design,
       interfaceRange: alias,
+      packedRoot,
       analysisProject: project,
     };
   }

@@ -20,6 +20,7 @@ class TclRunner {
     name: string,
     args: TclNode[],
     directory: string,
+    line?: number,
   ) => Promise<unknown>;
   log: (text: string) => void;
   child: ChildProcessWithoutNullStreams;
@@ -34,9 +35,11 @@ class TclRunner {
     {
       executable,
       log = (_text: string) => {},
+      mode = "wave",
     }: {
       executable?: string;
       log?: (text: string) => void;
+      mode?: "wave" | "sdc" | "ncompare";
     } = {},
   ) {
     this.dispatch = dispatch;
@@ -64,7 +67,7 @@ class TclRunner {
       }
     }
     if (bundled) env.TCL_LIBRARY = path.join(runtime, "lib", "tcl8.6");
-    this.child = spawn(executable, [path.join(__dirname, "tcl/bridge.tcl")], {
+    this.child = spawn(executable, [path.join(__dirname, "tcl/bridge.tcl"), mode], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env,
@@ -76,7 +79,7 @@ class TclRunner {
     readline
       .createInterface({ input: this.child.stdout })
       .on("line", async (line) => {
-        const [type, a, b, directory] = line.split("\t");
+        const [type, a, b, directory, sourceLine] = line.split("\t");
         if (type === "LOG") {
           log(decode(a));
           return;
@@ -87,6 +90,7 @@ class TclRunner {
               decode(a),
               JSON.parse(decode(b)),
               decode(directory),
+              sourceLine ? Number(sourceLine) : undefined,
             );
             if (!this.closed)
               this.child.stdin.write("OK\t" + encode(result ?? "") + "\n");

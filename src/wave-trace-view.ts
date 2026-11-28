@@ -3,6 +3,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import type { WaveTick } from "./shared/wave-tick";
 import type { Viewer } from "./viewer";
 import type { Signal, WaveState } from "./shared/protocol";
 import type * as vscode from "vscode";
@@ -54,6 +55,7 @@ import type {
   ReportError,
 } from "./wave-extension-types";
 import type { createWaveFiles } from "./wave-files";
+import type { createWaveSourceNavigation } from "./wave-source-navigation";
 import {
   continuationOptions,
   continueTraceBatch,
@@ -79,6 +81,7 @@ export function createWaveTraceView(
     report,
     restoreWaveformViewer,
     traceProjectSelection,
+    revealScope,
   }: {
     context: vscode.ExtensionContext;
     getCurrent: GetViewer;
@@ -92,6 +95,7 @@ export function createWaveTraceView(
     traceProjectSelection: (
       viewer: Viewer,
     ) => TraceProjectSelection | null | undefined;
+    revealScope?: ReturnType<typeof createWaveSourceNavigation>["revealScope"];
   },
 ) {
   const {
@@ -273,6 +277,15 @@ export function createWaveTraceView(
       continuation?.kind === "static"
         ? continuation.walk.remaining
         : (continuation?.walk.remaining.length ?? 0),
+      evidence && {
+        tick: evidence.tick,
+        ordered: evidence.provider?.sampling === "orderedChanges",
+        waveformSignals: new Map(
+          evidence.observations.flatMap(({ signal, waveformSignal }) =>
+            waveformSignal ? [[signal, waveformSignal] as const] : [],
+          ),
+        ),
+      },
     );
     traceExplorer.setMessage(
       [
@@ -414,7 +427,7 @@ export function createWaveTraceView(
     }
   }
 
-  function refreshTraceCursor(viewer: Viewer, tick: number) {
+  function refreshTraceCursor(viewer: Viewer, tick: WaveTick) {
     const session = traceContext;
     if (!session || session.viewer !== viewer || session.tick === String(tick))
       return;
@@ -480,7 +493,7 @@ export function createWaveTraceView(
       editor.selection = new vscode.Selection(position, position);
       editor.revealRange(new vscode.Range(position, position));
     },
-    async (subject, bit, waveformSignal) => {
+    async (subject, bit, waveformSignal, revealInstance) => {
       const selection = traceSelection;
       const viewer =
         traceViewer ?? (await restoreWaveformViewer(traceSnapshot?.waveform));
@@ -507,6 +520,18 @@ export function createWaveTraceView(
         if (!viewer.panel.visible)
           viewer.panel.reveal(viewer.panel.viewColumn, true);
         await viewer.ui("batchAdd", { signals: [signal] });
+        if (revealInstance && viewer.kdb && currentTrace()) {
+          const instance =
+            scope ||
+            mapPrefix(
+              signal.scope,
+              vscode.workspace
+                .getConfiguration("waveWorkbench", viewer.uri)
+                .get("hierarchyMappings"),
+            );
+          if (instance && instance !== viewer.selectedScope)
+            await revealScope?.(viewer, instance, currentTrace);
+        }
       } catch (error) {
         report(error);
       }

@@ -16,6 +16,8 @@ pub(super) struct Header {
     pub(super) dictionary: u64,
     pub(super) graph: u64,
     pub(super) window_count: u32,
+    pub(super) has_event_sequence: bool,
+    pub(super) has_glitches: bool,
 }
 
 impl Header {
@@ -58,6 +60,10 @@ impl Header {
             dictionary,
             graph,
             window_count,
+            // Sequence fields and the maximum number of stored glitches are
+            // independent. The region flag alone cannot identify either mode.
+            has_event_sequence: read_u32(&header, 0x8c4) >> 16 == 1,
+            has_glitches: matches!(read_u32(&header, 0x8bc) >> 16, 0 | 2..=254),
         })
     }
 }

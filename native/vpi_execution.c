@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+#define _POSIX_C_SOURCE 200809L
 #include "sv_vpi_user.h"
 #include "vcs_pli_execution.h"
 
@@ -17,17 +18,109 @@
 #endif
 
 enum {
-    MAX_WATCHES = 64, MAX_PACKED_WIDTH = 4096,
+    MAX_WATCHES = 64, MAX_PACKED_WIDTH = 4096, MAX_PACKED_DIMENSIONS = 8,
     MAX_STATEMENT_SCOPES = 16, MAX_STATEMENTS = 1024, MAX_STATEMENT_DEPTH = 64,
 };
+
+struct PackedRange {
+    int left;
+    int right;
+};
+
+struct WatchedDriverBit;
+struct WatchedDelayedSwitch;
 
 struct Watch {
     const char *path;
     const char *signal;
     int width;
+    int break_on_change;
+    int sample_on_change;
+    int reports_changes;
+    int has_shape;
+    int is_signed;
+    uint64_t driver_value_tick;
+    char driver_value;
+    struct WatchedDriverBit *driver_bits;
+    int driver_sample_pending;
+    int driver_forced;
+    size_t dimension_count;
+    struct PackedRange dimensions[MAX_PACKED_DIMENSIONS];
+    size_t unpacked_count;
+    int unpacked_two_state;
+    struct PackedRange unpacked_ranges[MAX_PACKED_DIMENSIONS];
     vpiHandle object;
     s_vpi_time time;
     s_vpi_value value;
+#ifdef WAVE_WORKBENCH_VCS_PROBES
+    uint64_t last_change_tick;
+    uint64_t last_change;
+    uint64_t prior_change;
+    char last_bits[MAX_PACKED_WIDTH + 1];
+#endif
+};
+
+struct WatchedDriverBit {
+    struct Watch *watch;
+    vpiHandle net;
+    uint64_t net_change_tick;
+    char value;
+    int registered;
+    int pending;
+    int switch_network;
+    char *settled_drivers;
+    char **slot_drivers;
+    size_t slot_driver_count;
+    struct WatchedDelayedSwitch *delayed_switches;
+};
+
+struct SwitchDelays;
+
+struct SwitchDelayOperand {
+    const struct SwitchDelays *delays;
+    vpiHandle expression;
+    uint64_t ticks;
+    int dynamic;
+    int valid;
+};
+
+struct SwitchDelays {
+    struct SwitchDelayOperand operand[2];
+    uint64_t module_ticks_per_unit;
+    int precision;
+};
+
+enum SwitchConduction {
+    SWITCH_UNOBSERVED = -1,
+    SWITCH_OPEN,
+    SWITCH_CLOSED,
+    SWITCH_INDETERMINATE,
+};
+
+struct WatchedDelayedSwitch {
+    struct WatchedDelayedSwitch *next;
+    struct WatchedDriverBit *bit;
+    char name[4097];
+    struct SwitchDelays delays;
+    int delay_unavailable;
+    int active_high;
+    enum SwitchConduction conduction;
+    enum SwitchConduction prior_conduction;
+    enum SwitchConduction requested;
+    int deadline_collision;
+    uint64_t effective_tick;
+    uint64_t due;
+    vpiHandle primitive;
+    vpiHandle timer;
+    s_vpi_time delay_time;
+};
+
+struct IndexedOverride {
+    int32_t base;
+    int width;
+    int direction;
+    size_t prefix_count;
+    int32_t prefix[MAX_PACKED_DIMENSIONS - 1];
 };
 
 struct Statement {
@@ -35,12 +128,19 @@ struct Statement {
     char *file;
     int line;
     size_t id;
-    const char *signal;
+    const struct Watch *watch;
+    size_t selection_depth;
+    int whole_width;
+    int lhs_unavailable;
+    int ambiguous_site;
     int blocking;
+    int override_type;
+    struct IndexedOverride indexed_override;
 };
 
 static struct Watch watches[MAX_WATCHES];
 static size_t watch_count;
+static size_t reported_watch_count;
 static struct Statement statements[MAX_STATEMENTS];
 static size_t statement_count;
 static const char *statement_scopes[MAX_STATEMENT_SCOPES];
@@ -50,11 +150,18 @@ static uint64_t ordinal;
 static int failed;
 static int ready;
 static int live;
+static int record_overrides;
+static int record_drivers;
+static int record_driver_changes;
 static int pending_advance;
 static int time_precision;
 static int dpi_execution;
 static int nba_execution;
 static s_vpi_time zero_delay = { .type = vpiSimTime };
+
+enum LivePhase { SLOT_COMPLETE, SLOT_ENTRY, SIGNAL_CHANGE };
+static int write_snapshot_at(int done, enum LivePhase phase, uint64_t event_ordinal);
+static void live_command_loop(enum LivePhase phase, uint64_t event_ordinal);
 
 static void recording_failed(const char *message, const char *detail) {
     if (!failed) {
@@ -97,6 +204,7 @@ struct ProbeTarget {
     int selected;
     int left;
     int right;
+    int indexed_tags;
 };
 static const struct ProbeTarget probe_targets[sizeof(probes) / sizeof(*probes)] =
 #ifdef WAVE_WORKBENCH_VCS_PROBE_TARGETS
@@ -481,9 +589,13 @@ void wave_workbench_blocking_write_part(
     const int64_t base = strtoll(index, &end, 10);
     const int too_wide = errno == ERANGE;
     const int unknown = index[0] && !index[1] && strchr("xXzZ", index[0]);
-    if (selection->selected != 2 || strcmp(probe->kind, "blocking") ||
+    const int uncertain_layout = selection->selected == 3 && !strcmp(index, "?");
+    const int valid_layout = selection->selected == 2 ||
+        (selection->selected == 3 && right == 0 && left == selection->right - 1);
+    if (!valid_layout || strcmp(probe->kind, "blocking") ||
         width != (size_t)llabs(selection->left) + 1 || value[width] ||
-        width > MAX_PACKED_WIDTH || (!unknown && (end == index || *end))) {
+        width > MAX_PACKED_WIDTH ||
+        (!uncertain_layout && !unknown && (end == index || *end))) {
         recording_failed("invalid blocking part selection for", probe->signal);
         return;
     }
@@ -495,7 +607,7 @@ void wave_workbench_blocking_write_part(
     const int64_t other = distant ? base : base + selection->left;
     const int64_t first = base < other ? base : other;
     const int64_t last = base < other ? other : base;
-    if (unknown || distant || first > high || last < low ||
+    if (uncertain_layout || unknown || distant || first > high || last < low ||
         first < INT32_MIN || last > INT32_MAX) {
         if (!committed) {
             const uint64_t evaluation = ordinal + 1;
@@ -821,6 +933,9 @@ void wave_workbench_branch(const char *site) {
 
 #ifdef WAVE_WORKBENCH_VCS_NBA_TAGS
 enum { MAX_PENDING_NBA = 4096 };
+#ifndef WAVE_WORKBENCH_NBA_INDEX_TAG_COUNT
+#define WAVE_WORKBENCH_NBA_INDEX_TAG_COUNT 1
+#endif
 
 struct NbaEvaluation {
     const struct Probe *probe;
@@ -834,13 +949,21 @@ struct NbaEvaluation {
     char value[];
 };
 
+struct NbaQueue {
+    struct NbaEvaluation *head;
+    struct NbaEvaluation *tail;
+};
+
 struct NbaTarget {
     const struct Probe *probe;
+    const struct Watch *watch;
     vpiHandle target;
     s_vpi_time time;
     s_vpi_value value;
-    struct NbaEvaluation *head;
-    struct NbaEvaluation *tail;
+    struct NbaQueue queues[WAVE_WORKBENCH_NBA_INDEX_TAG_COUNT];
+    unsigned tag_count;
+    uint64_t exhausted_at;
+    int exhausted;
     size_t count;
     int layout_known;
     int64_t left;
@@ -853,16 +976,52 @@ static size_t nba_target_count;
 static struct NbaTarget *nba_by_probe[sizeof(probes) / sizeof(*probes)];
 
 static const int *captured_range(const struct NbaEvaluation *evaluation) {
-    return probe_targets[evaluation->probe - probes].selected == 2
+    return probe_targets[evaluation->probe - probes].selected >= 2
         ? evaluation->range : NULL;
 }
 
-static void discard_nba(struct NbaTarget *target) {
-    struct NbaEvaluation *head = target->head;
-    target->head = head->next;
-    if (!target->head) target->tail = NULL;
+static void discard_nba(struct NbaTarget *target, struct NbaQueue *queue) {
+    struct NbaEvaluation *head = queue->head;
+    queue->head = head->next;
+    if (!queue->head) queue->tail = NULL;
     --target->count;
     free(head);
+}
+
+static unsigned nba_tag_for_range(const struct NbaTarget *target,
+                                  size_t offset, size_t width) {
+    if (target->tag_count == 1) return 0;
+    unsigned available = target->tag_count;
+    for (unsigned lane = 0; lane < target->tag_count; ++lane) {
+        const struct NbaEvaluation *pending = target->queues[lane].head;
+        if (pending && pending->offset == offset && pending->width == width)
+            return lane;
+        if (!pending && available == target->tag_count) available = lane;
+    }
+    return available;
+}
+
+static uint64_t coalesced_nba_change(const struct NbaTarget *target,
+                                     const struct NbaQueue *queue,
+                                     const struct NbaEvaluation *observed,
+                                     const char *target_bits) {
+    const struct Watch *watch = target->watch;
+    if (!watch || queue->head == observed ||
+        (target->exhausted && target->exhausted_at == watch->last_change_tick) ||
+        watch->last_change_tick != tick() || watch->last_change != ordinal ||
+        watch->last_change <= observed->token || watch->prior_change > observed->token ||
+        strcasecmp(watch->last_bits, target_bits))
+        return 0;
+    for (unsigned lane = 0; lane < target->tag_count; ++lane)
+        if (&target->queues[lane] != queue && target->queues[lane].head)
+            return 0;
+    // The target changed once after the last evaluation, immediately before
+    // its tag. A skipped evaluation that matches those bits makes the link ambiguous.
+    for (const struct NbaEvaluation *prior = queue->head; prior != observed; prior = prior->next)
+        if (strcmp(prior->probe->process, observed->probe->process) ||
+            !strncasecmp(target_bits + prior->offset, prior->value + prior->rhs_offset, prior->width))
+            return 0;
+    return watch->last_change;
 }
 
 static PLI_INT32 on_nba_tag(p_cb_data callback) {
@@ -875,8 +1034,10 @@ static PLI_INT32 on_nba_tag(p_cb_data callback) {
         recording_failed("invalid NBA observation tag for", target->probe->signal);
         return 0;
     }
-    const uint64_t token = (uint64_t)strtoull(bits, NULL, 2);
-    struct NbaEvaluation *observed = target->head;
+    const uint64_t encoded = (uint64_t)strtoull(bits, NULL, 2);
+    const uint64_t token = encoded / target->tag_count;
+    struct NbaQueue *queue = &target->queues[encoded % target->tag_count];
+    struct NbaEvaluation *observed = queue->head;
     while (observed && observed->token != token) observed = observed->next;
     if (!observed) {
         recording_failed("NBA tag has no recorded evaluation for", target->probe->signal);
@@ -890,22 +1051,25 @@ static PLI_INT32 on_nba_tag(p_cb_data callback) {
     const int matches = target_bits && strlen(target_bits) == (size_t)target->width &&
         offset + width <= (size_t)target->width &&
         !strncmp(target_bits + offset, written_bits, width);
-    while (target->head != observed) {
-        const struct NbaEvaluation *prior = target->head;
+    const uint64_t value_change = matches ? coalesced_nba_change(target, queue, observed, target_bits) : 0;
+    while (queue->head != observed) {
+        const struct NbaEvaluation *prior = queue->head;
         emit_probe_at(prior->probe, "assignment-unobserved", NULL, prior->token,
                       NULL, captured_range(prior), NULL, NULL);
-        discard_nba(target);
+        discard_nba(target, queue);
     }
     const int *attempt = captured_range(observed);
-    if (matches && observed->rhs_offset)
+    if (matches && (observed->rhs_offset || value_change))
         emit_probe_with_steps(observed->probe, "assignment-committed", written_bits,
-                              observed->token, "simulator-commit", observed->effective_range,
-                              NULL, NULL, NULL, 0, attempt, 0);
+                              observed->token, "simulator-commit",
+                              observed->rhs_offset ? observed->effective_range : attempt,
+                              NULL, NULL, NULL, 0, observed->rhs_offset ? attempt : NULL,
+                              value_change);
     else
         emit_probe_at(observed->probe, matches ? "assignment-committed" : "assignment-unobserved",
                       matches ? written_bits : NULL, observed->token,
                       matches ? "simulator-commit" : NULL, attempt, NULL, NULL);
-    discard_nba(target);
+    discard_nba(target, queue);
     return 0;
 }
 
@@ -915,7 +1079,7 @@ static uint64_t evaluate_nba(const char *site, const char *value, const char *in
     if (!probe) return 0;
     struct NbaTarget *target = nba_by_probe[probe - probes];
     const struct ProbeTarget *probe_target = &probe_targets[probe - probes];
-    const int dynamic = probe_target->selected == 2;
+    const int dynamic = probe_target->selected >= 2;
     const size_t width = strlen(value);
     const size_t expected = !target ? 0 : dynamic
         ? (size_t)llabs((int64_t)probe_target->left) + 1
@@ -967,6 +1131,18 @@ static uint64_t evaluate_nba(const char *site, const char *value, const char *in
         effective_range[1] = (int)(ascending ? effective_last : effective_first);
         effective_width = (size_t)(effective_last - effective_first + 1);
     }
+    const size_t offset = probe_target->selected
+        ? (size_t)llabs((int64_t)effective_range[0] - target->left) : 0;
+    const int *attempted = dynamic ? range : NULL;
+    const unsigned lane = nba_tag_for_range(target, offset, effective_width);
+    if (lane == target->tag_count) {
+        target->exhausted = 1;
+        target->exhausted_at = tick();
+        emit_probe_at(probe, "assignment-evaluated", value, 0, NULL, attempted, operands, guards);
+        emit_probe_at(probe, "assignment-unobserved", NULL, token, NULL, attempted, NULL, NULL);
+        // A zero token selects the original NBA without a tag in the generated RTL.
+        return 0;
+    }
     struct NbaEvaluation *pending = malloc(sizeof(*pending) + width + 1);
     if (!pending) {
         recording_failed("cannot retain NBA evaluation for", probe->signal);
@@ -977,19 +1153,20 @@ static uint64_t evaluate_nba(const char *site, const char *value, const char *in
     pending->token = token;
     memcpy(pending->range, range, sizeof(range));
     memcpy(pending->effective_range, effective_range, sizeof(effective_range));
-    pending->offset = probe_target->selected
-        ? (size_t)llabs((int64_t)effective_range[0] - target->left) : 0;
+    pending->offset = offset;
     pending->width = effective_width;
     // VCS truncates the evaluated RHS to the low bits of the in-range selection.
     pending->rhs_offset = width - effective_width;
     memcpy(pending->value, value, width + 1);
-    if (target->tail) target->tail->next = pending;
-    else target->head = pending;
-    target->tail = pending;
+    // Reuse a tag for successive writes to the same effective destination.
+    struct NbaQueue *queue = &target->queues[lane];
+    if (queue->tail) queue->tail->next = pending;
+    else queue->head = pending;
+    queue->tail = pending;
     ++target->count;
     emit_probe_at(probe, "assignment-evaluated", value, 0, NULL,
                   captured_range(pending), operands, guards);
-    return token;
+    return token * target->tag_count + lane;
 }
 
 unsigned long long wave_workbench_nba_evaluate(const char *site, const char *value) {
@@ -1054,6 +1231,7 @@ static int register_nba_targets(void) {
             const struct ProbeTarget *other = &probe_targets[nba_targets[i].probe - probes];
             if (!strcmp(nba_targets[i].probe->instance, probe->instance) &&
                 !strcmp(nba_targets[i].probe->signal, probe->signal) &&
+                other->indexed_tags == selection->indexed_tags &&
                 ((other->tag && selection->tag && !strcmp(other->tag, selection->tag)) ||
                   (!other->tag && !selection->tag))) {
                 target = &nba_targets[i];
@@ -1063,31 +1241,61 @@ static int register_nba_targets(void) {
         if (!target) {
             target = &nba_targets[nba_target_count++];
             target->probe = probe;
+            target->tag_count = selection->indexed_tags ? WAVE_WORKBENCH_NBA_INDEX_TAG_COUNT : 1;
             char name[8192];
             int length = snprintf(name, sizeof(name), "%s.%s", probe->instance, probe->signal);
-            if (length > 0 && (size_t)length < sizeof(name))
+            if (length > 0 && (size_t)length < sizeof(name)) {
                 target->target = vpi_handle_by_name(name, NULL);
+                for (size_t watch = 0; watch < watch_count; ++watch)
+                    if (!strcmp(name, watches[watch].path)) {
+                        target->watch = &watches[watch];
+                        break;
+                    }
+            }
             length = snprintf(name, sizeof(name), "%s.wave_workbench_nba_tag_%s",
                               probe->instance, probe->signal);
             if (selection->tag)
                 length = snprintf(name, sizeof(name), "%s.%s", probe->instance, selection->tag);
-            vpiHandle tag = length > 0 && (size_t)length < sizeof(name)
-                ? vpi_handle_by_name(name, NULL) : NULL;
-            if (!target->target || !tag || vpi_get(vpiSize, tag) != 64) {
+            if (!target->target || length <= 0 || (size_t)length >= sizeof(name)) {
                 recording_failed("NBA probe target or tag unavailable for", probe->instance);
                 return 0;
             }
             target->width = vpi_get(vpiSize, target->target);
             target->time.type = vpiSimTime;
             target->value.format = vpiBinStrVal;
-            s_cb_data cb = {
-                .reason = cbValueChange, .cb_rtn = on_nba_tag, .obj = tag,
-                .time = &target->time, .value = &target->value, .user_data = (PLI_BYTE8 *)target,
-            };
-            if (!vpi_register_cb(&cb)) {
-                recording_failed("NBA tag callback unavailable for", probe->instance);
+            for (unsigned lane = 0; lane < target->tag_count; ++lane) {
+                if (selection->indexed_tags) {
+                    const int suffix = snprintf(name + length, sizeof(name) - (size_t)length, "[%u]", lane);
+                    if (suffix <= 0 || (size_t)suffix >= sizeof(name) - (size_t)length) {
+                        recording_failed("NBA probe tag path too long for", probe->instance);
+                        return 0;
+                    }
+                }
+                vpiHandle tag = vpi_handle_by_name(name, NULL);
+                if (!tag || vpi_get(vpiSize, tag) != 64) {
+                    recording_failed("NBA probe tag unavailable for", probe->instance);
+                    return 0;
+                }
+                s_cb_data cb = {
+                    .reason = cbValueChange, .cb_rtn = on_nba_tag, .obj = tag,
+                    .time = &target->time, .value = &target->value, .user_data = (PLI_BYTE8 *)target,
+                };
+                if (!vpi_register_cb(&cb)) {
+                    recording_failed("NBA tag callback unavailable for", probe->instance);
+                    return 0;
+                }
+            }
+        }
+        if (selection->selected == 3) {
+            if (target->width != selection->right ||
+                (target->layout_known &&
+                 (target->left != target->width - 1 || target->right != 0))) {
+                recording_failed("NBA packed coordinate width differs from RTL for", probe->signal);
                 return 0;
             }
+            target->left = target->width - 1;
+            target->right = 0;
+            target->layout_known = 1;
         }
         if (selection->selected && !packed_layout(target)) {
             recording_failed("NBA packed range unavailable for", probe->signal);
@@ -1126,31 +1334,1743 @@ static const char *packed_value(const struct Watch *watch) {
     return bits;
 }
 
+static char sampled_values[MAX_WATCHES][MAX_PACKED_WIDTH + 1];
+
+static int read_sampled_values(void) {
+    for (size_t index = 0; index < watch_count; ++index) {
+        const char *bits = packed_value(&watches[index]);
+        if (!bits) return 0;
+        memcpy(sampled_values[index], bits, (size_t)watches[index].width + 1);
+    }
+    return 1;
+}
+
+static void write_sampled_values(FILE *stream) {
+    fputc('{', stream);
+    for (size_t index = 0; index < watch_count; ++index)
+        fprintf(stream, "%s\"%s\":\"%s\"", index ? "," : "",
+                watches[index].path, sampled_values[index]);
+    fputc('}', stream);
+}
+
+static void write_json_string(FILE *stream, const char *value);
+
+enum { MAX_RECORDED_DRIVERS = 32, MAX_RECORDED_DRIVER_BITS = 16, MAX_SLOT_DRIVER_SAMPLES = 16 };
+enum DriverKind { DRIVER_ASSIGN, DRIVER_PRIMITIVE, DRIVER_PORT };
+
+struct ContinuousDriverSample {
+    char file[4097];
+    char port[4097];
+    char net[4097];
+    int line;
+    char bit;
+    int strength;
+    int source_strength;
+    size_t net_index;
+    enum DriverKind kind;
+};
+
+static int sample_has_drive(const struct ContinuousDriverSample *sample) {
+    return sample->bit != 'z' && sample->strength > vpiHiZ;
+}
+
+static int read_driver_sample(vpiHandle driver, enum DriverKind kind, struct ContinuousDriverSample *result) {
+    s_vpi_value value = { .format = vpiStrengthVal };
+    vpi_get_value(driver, &value);
+    if (value.format != vpiStrengthVal || !value.value.strength) return 0;
+    const s_vpi_strengthval sample = *value.value.strength;
+    if (sample.logic != vpi0 && sample.logic != vpi1 && sample.logic != vpiZ) return 0;
+    const int strength = sample.logic == vpiZ ? vpiHiZ :
+        sample.logic == vpi0 ? sample.s0 : sample.s1;
+    if (strength != vpiHiZ && strength != vpiWeakDrive && strength != vpiPullDrive &&
+        strength != vpiStrongDrive && strength != vpiSupplyDrive) return 0;
+    result->bit = sample.logic == vpiZ ? 'z' : sample.logic == vpi0 ? '0' : '1';
+    result->strength = strength;
+    result->source_strength = strength;
+    result->kind = kind;
+    result->line = vpi_get(vpiLineNo, driver);
+    const char *file = vpi_get_str(vpiFile, driver);
+    if (!file || !*file || strlen(file) >= sizeof(result->file) || result->line < 1) return 0;
+    strcpy(result->file, file);
+    result->port[0] = '\0';
+    if (kind != DRIVER_ASSIGN) {
+        vpiHandle source = vpi_handle(kind == DRIVER_PORT ? vpiLowConn : vpiPrimitive, driver);
+        const char *name = source ? vpi_get_str(vpiFullName, source) : NULL;
+        const int valid = name && *name && strlen(name) < sizeof(result->port);
+        if (valid) strcpy(result->port, name);
+        if (source) vpi_free_object(source);
+        if (kind == DRIVER_PORT && !valid) return 0;
+    }
+    return 1;
+}
+
+static int collect_output_ports(vpiHandle net, vpiHandle *observed, size_t observed_count,
+                                vpiHandle *drivers, size_t capacity, size_t *count) {
+    vpiHandle owner = vpi_handle(vpiModule, net);
+    if (!owner) return 0;
+    vpiHandle modules = vpi_iterate(vpiModule, owner);
+    vpi_free_object(owner);
+    if (!modules) return 0;
+    // VCS can expose only one output port in vpiDriver even when several
+    // child instances connect outputs to this net.
+    for (vpiHandle module; (module = vpi_scan(modules));) {
+        vpiHandle ports = vpi_iterate(vpiPort, module);
+        for (vpiHandle port; ports && (port = vpi_scan(ports));) {
+            const int direction = vpi_get(vpiDirection, port);
+            if (direction != vpiOutput && direction != vpiInout) continue;
+            vpiHandle connection = vpi_handle(vpiHighConn, port);
+            if (!connection) continue;
+            const int connected = vpi_compare_objects(connection, net);
+            vpi_free_object(connection);
+            if (!connected) continue;
+            if (direction != vpiOutput || vpi_get(vpiSize, port) != 1 || *count >= capacity) {
+                vpi_free_object(ports);
+                vpi_free_object(modules);
+                return 0;
+            }
+            for (size_t index = 0; index < observed_count; ++index)
+                if (observed[index] && vpi_compare_objects(observed[index], port)) observed[index] = NULL;
+            drivers[(*count)++] = port;
+        }
+    }
+    for (size_t index = 0; index < observed_count; ++index)
+        if (observed[index]) return 0;
+    return 1;
+}
+
+enum { MAX_RECORDED_NETS = 16, MAX_RECORDED_ROUTE_TEXT = 512, MAX_SWITCH_SEARCH_NODES = 512 };
+
+struct UncertainSwitch {
+    char name[MAX_RECORDED_ROUTE_TEXT + 1];
+    char control[MAX_RECORDED_ROUTE_TEXT + 1];
+    char value;
+    char requires;
+    const char *kind;
+    char file[MAX_RECORDED_ROUTE_TEXT + 1];
+    int line;
+    size_t from;
+    size_t to;
+};
+
+struct SwitchBoundary {
+    char name[4097];
+    int invert;
+    const struct WatchedDelayedSwitch *settled_switches;
+    struct WatchedDelayedSwitch *candidates[MAX_RECORDED_NETS - 1];
+    size_t candidate_count;
+    unsigned int conducting_mask;
+    int at_slot_end;
+    int allow_indeterminate;
+    int open_indeterminate;
+    struct UncertainSwitch uncertain[MAX_RECORDED_NETS - 1];
+    size_t uncertain_count;
+};
+
+static int is_resolved_wire(vpiHandle net, int type) {
+    if (type != vpiNet && type != vpiNetBit) return 0;
+    vpiHandle owner = type == vpiNetBit ? vpi_handle(vpiParent, net) : net;
+    if (!owner) return 0;
+    const int net_type = vpi_get(vpiNetType, owner);
+    if (type == vpiNetBit) vpi_free_object(owner);
+    return net_type == vpiWire || net_type == vpiTri;
+}
+
+static int readable_switch_delay(vpiHandle expression, unsigned depth, int *dynamic) {
+    const int type = vpi_get(vpiType, expression);
+    if (type == vpiConstant || type == vpiParameter) return 1;
+    if (type == vpiRealVar || type == vpiTimeVar || type == vpiIntegerVar ||
+        type == vpiIntVar || type == vpiShortIntVar || type == vpiLongIntVar || type == vpiByteVar ||
+        type == vpiReg || type == vpiRegBit || type == vpiNet || type == vpiNetBit || type == vpiBitVar) {
+        *dynamic = 1;
+        return 1;
+    }
+    if (type != vpiOperation || !depth) return 0;
+    const int operation = vpi_get(vpiOpType, expression);
+    // Reading a delay must not execute a function or mutate simulator state.
+    if ((operation < vpiMinusOp || operation > vpiMultiConcatOp) &&
+        (operation < vpiArithLShiftOp || operation > vpiPowerOp)) return 0;
+    vpiHandle operands = vpi_iterate(vpiOperand, expression);
+    if (!operands) return 0;
+    for (vpiHandle operand; (operand = vpi_scan(operands));) {
+        const int readable = readable_switch_delay(operand, depth - 1, dynamic);
+        vpi_free_object(operand);
+        if (!readable) {
+            vpi_free_object(operands);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int switch_delay_integer(vpiHandle expression, uint64_t *duration) {
+    s_vpi_error_info error;
+    s_vpi_value value = { .format = vpiBinStrVal };
+    vpi_get_value(expression, &value);
+    if (vpi_chk_error(&error) || value.format != vpiBinStrVal || !value.value.str ||
+        !*value.value.str || value.value.str[strspn(value.value.str, "01")]) return 0;
+    // Decimal format retains the simulator's signedness for integral operations.
+    value = (s_vpi_value) { .format = vpiDecStrVal };
+    vpi_get_value(expression, &value);
+    if (vpi_chk_error(&error) || value.format != vpiDecStrVal || !value.value.str) return 0;
+    const char *digits = value.value.str + strspn(value.value.str, " ");
+    if (*digits < '0' || *digits > '9') return 0;
+    char *end;
+    errno = 0;
+    const uintmax_t magnitude = strtoumax(digits, &end, 10);
+    if (errno || *end || magnitude > UINT64_MAX) return 0;
+    *duration = (uint64_t)magnitude;
+    return 1;
+}
+
+static int read_switch_delay(vpiHandle expression, uint64_t module_ticks_per_unit, uint64_t *ticks) {
+    s_vpi_value value = { .format = vpiObjTypeVal };
+    s_vpi_error_info error;
+    vpi_get_value(expression, &value);
+    if (vpi_chk_error(&error)) return 0;
+    uint64_t duration;
+    switch (value.format) {
+    case vpiRealVal: {
+        const double delay = value.value.real;
+        if (!(delay >= 0 && delay < 0x1p64)) return 0;
+        duration = (uint64_t)delay;
+        if (delay == (double)duration) break;
+        // Round fractional durations in the declaring scope before converting to global ticks.
+        const double scaled = delay * (double)module_ticks_per_unit;
+        if (!(scaled < 0x1p64)) return 0;
+        duration = (uint64_t)scaled;
+        if (scaled - (double)duration >= 0.5) ++duration;
+        *ticks = duration;
+        return 1;
+    }
+    case vpiScalarVal:
+    case vpiIntVal:
+    case vpiShortIntVal:
+    case vpiLongIntVal:
+    case vpiVectorVal:
+    case vpiTimeVal:
+        if (!switch_delay_integer(expression, &duration)) return 0;
+        break;
+    default:
+        return 0;
+    }
+    if (duration > UINT64_MAX / module_ticks_per_unit) return 0;
+    *ticks = duration * module_ticks_per_unit;
+    return 1;
+}
+
+static void release_switch_delays(struct SwitchDelays *delays) {
+    for (size_t index = 0; index < 2; ++index)
+        if (delays->operand[index].expression) vpi_free_object(delays->operand[index].expression);
+}
+
+static int init_switch_operand(struct SwitchDelays *delays, int index, vpiHandle expression) {
+    struct SwitchDelayOperand *operand = &delays->operand[index];
+    operand->delays = delays;
+    operand->expression = expression;
+    return readable_switch_delay(expression, MAX_STATEMENT_DEPTH, &operand->dynamic);
+}
+
+static int switch_delay_expressions(vpiHandle delay, struct SwitchDelays *delays) {
+    if (vpi_get(vpiType, delay) != vpiOperation || vpi_get(vpiOpType, delay) != vpiListOp)
+        return init_switch_operand(delays, 1, delay);
+    vpiHandle operands = vpi_iterate(vpiOperand, delay);
+    vpi_free_object(delay);
+    if (!operands) return 0;
+    // The specification lists turn-on before turn-off.
+    for (int index = 1; index >= 0; --index) {
+        vpiHandle operand = vpi_scan(operands);
+        if (!operand) return 0;
+        if (!init_switch_operand(delays, index, operand)) {
+            vpi_free_object(operands);
+            return 0;
+        }
+    }
+    vpiHandle extra = vpi_scan(operands);
+    if (!extra) return 1;
+    vpi_free_object(extra);
+    vpi_free_object(operands);
+    return 0;
+}
+
+static int init_switch_delays(vpiHandle primitive, struct SwitchDelays *delays) {
+    vpiHandle module = vpi_handle(vpiModule, primitive);
+    if (!module) return 0;
+    const int unit = vpi_get(vpiTimeUnit, module);
+    const int precision = vpi_get(vpiTimePrecision, module);
+    vpi_free_object(module);
+    if (unit > 0 || time_precision < -15 || precision < time_precision || precision > unit) return 0;
+    delays->precision = precision;
+    delays->module_ticks_per_unit = 1;
+    for (int exponent = precision; exponent < unit; ++exponent) delays->module_ticks_per_unit *= 10;
+    vpiHandle delay = vpi_handle(vpiDelay, primitive);
+    return delay && switch_delay_expressions(delay, delays);
+}
+
+static int read_switch_operand(const struct SwitchDelayOperand *operand, uint64_t *ticks) {
+    const struct SwitchDelays *delays = operand->delays;
+    uint64_t duration;
+    if (!read_switch_delay(operand->expression, delays->module_ticks_per_unit, &duration)) return 0;
+    for (int exponent = time_precision; exponent < delays->precision; ++exponent) {
+        if (duration > UINT64_MAX / 10) return 0;
+        duration *= 10;
+    }
+    *ticks = duration;
+    return 1;
+}
+
+static int switch_delay_ticks(const struct SwitchDelays *delays, int conducting, uint64_t *ticks) {
+    const struct SwitchDelayOperand *operand = &delays->operand[conducting];
+    if (!operand->expression) operand = &delays->operand[1];
+    if (!operand->dynamic) return read_switch_operand(operand, ticks);
+    if (!operand->valid) return 0;
+    *ticks = operand->ticks;
+    return 1;
+}
+
+static int switch_boundary_at(const char *name, struct SwitchBoundary *boundary, int *conducting) {
+    if (!name || !*name || strlen(name) >= sizeof(boundary->name)) return 0;
+    if (*boundary->name && strcmp(boundary->name, name)) return 0;
+    strcpy(boundary->name, name);
+    if (boundary->invert) *conducting = !*conducting;
+    return 1;
+}
+
+static int delayed_switch_state(vpiHandle primitive, vpiHandle control, int enable,
+                                int *conducting, struct SwitchBoundary *boundary, uint64_t time) {
+    if (!control) return 0;
+    struct SwitchDelays delays = { 0 };
+    uint64_t duration;
+    const int valid = init_switch_delays(primitive, &delays) &&
+        !delays.operand[0].dynamic && !delays.operand[1].dynamic &&
+        switch_delay_ticks(&delays, *conducting, &duration);
+    release_switch_delays(&delays);
+    if (!valid) return 0;
+    if (!duration) return 1;
+    const char bit = enable == vpi1 ? '1' : '0';
+    for (size_t index = 0; index < watch_count; ++index) {
+        const struct Watch *watch = &watches[index];
+        if (watch->width != 1 || watch->driver_value != bit ||
+            !vpi_compare_objects(watch->object, control)) continue;
+        const uint64_t elapsed = time - watch->driver_value_tick;
+        if (elapsed < duration) return 0;
+        if (elapsed == duration)
+            return switch_boundary_at(vpi_get_str(vpiFullName, primitive), boundary, conducting);
+        return 1;
+    }
+    return 0;
+}
+
+static int sampled_switch_state(vpiHandle primitive, struct SwitchBoundary *boundary,
+                                uint64_t time, int *conducting) {
+    const char *name = vpi_get_str(vpiFullName, primitive);
+    for (const struct WatchedDelayedSwitch *entry = boundary->settled_switches; name && entry; entry = entry->next) {
+        if (strcmp(entry->name, name)) continue;
+        for (size_t index = 0; index < boundary->candidate_count; ++index) {
+            if (entry == boundary->candidates[index]) {
+                *conducting = (boundary->conducting_mask >> index) & 1u;
+                return 1;
+            }
+        }
+        if (entry->deadline_collision && (boundary->at_slot_end || entry->effective_tick != time)) return 0;
+        if (entry->conduction == SWITCH_INDETERMINATE ||
+            (entry->requested == SWITCH_INDETERMINATE && entry->conduction == SWITCH_UNOBSERVED))
+            return -1;
+        if (entry->conduction == SWITCH_UNOBSERVED) return 0;
+        if (!boundary->at_slot_end && (entry->effective_tick == time || (entry->timer && entry->due == time))) {
+            const int pending = entry->timer && entry->due == time;
+            const int previous = pending ? entry->conduction : entry->prior_conduction;
+            int next = pending ? entry->requested : entry->conduction;
+            if (previous == SWITCH_INDETERMINATE || next == SWITCH_INDETERMINATE) return -1;
+            if (previous < 0 || previous == next || !switch_boundary_at(entry->name, boundary, &next))
+                return 0;
+            *conducting = next;
+            return 1;
+        }
+        *conducting = entry->conduction;
+        return 1;
+    }
+    return 0;
+}
+
+static int try_indeterminate_switch(vpiHandle primitive, vpiHandle control, int enable,
+                                    struct SwitchBoundary *boundary, int *conducting, char requires) {
+    if (!boundary->allow_indeterminate || !control || (enable != vpiX && enable != vpiZ)) return 0;
+    const char *name = vpi_get_str(vpiFullName, primitive);
+    if (!name || !*name || strlen(name) > MAX_RECORDED_ROUTE_TEXT) return 0;
+    *conducting = !boundary->open_indeterminate;
+    for (size_t index = 0; index < boundary->uncertain_count; ++index)
+        if (!strcmp(boundary->uncertain[index].name, name)) return 1;
+    if (boundary->open_indeterminate || boundary->uncertain_count == MAX_RECORDED_NETS - 1)
+        return 0;
+    struct UncertainSwitch next = { 0 };
+    strcpy(next.name, name);
+    const char *signal = vpi_get_str(vpiFullName, control);
+    if (!signal || !*signal || strlen(signal) > MAX_RECORDED_ROUTE_TEXT) return 0;
+    strcpy(next.control, signal);
+    next.value = enable == vpiX ? 'x' : 'z';
+    next.requires = requires;
+    boundary->uncertain[boundary->uncertain_count++] = next;
+    return 1;
+}
+
+// Follow a switch only when its conduction can be checked at this callback.
+static int switch_peer(vpiHandle terminal, vpiHandle net, vpiHandle *peer, vpiHandle *switch_handle, int *resistive,
+                       struct SwitchBoundary *boundary, uint64_t time, vpiHandle *switch_control) {
+    vpiHandle primitive = vpi_handle(vpiPrimitive, terminal);
+    if (!primitive) return 0;
+    const int type = vpi_get(vpiType, primitive) == vpiSwitch ? vpi_get(vpiPrimType, primitive) : 0;
+    const int here = vpi_get(vpiTermIndex, terminal);
+    vpiHandle delay = type ? vpi_handle(vpiDelay, primitive) : NULL;
+    *resistive = type == vpiRtranPrim || type == vpiRtranif0Prim || type == vpiRtranif1Prim;
+    const int unconditional = type == vpiTranPrim || type == vpiRtranPrim;
+    const int active_high = type == vpiTranif1Prim || type == vpiRtranif1Prim;
+    const int active_low = type == vpiTranif0Prim || type == vpiRtranif0Prim;
+    const int valid = (!delay || !unconditional) && (here == 0 || here == 1) &&
+        (unconditional || active_high || active_low);
+    vpiHandle terms = valid ? vpi_iterate(vpiPrimTerm, primitive) : NULL;
+    int matched = 0;
+    int enable = vpiX;
+    vpiHandle remote = NULL;
+    vpiHandle control = NULL;
+    for (vpiHandle term; terms && (term = vpi_scan(terms));) {
+        const int index = vpi_get(vpiTermIndex, term);
+        if (index == 2) {
+            s_vpi_value value = { .format = vpiScalarVal };
+            vpi_get_value(term, &value);
+            if (value.format == vpiScalarVal) enable = value.value.scalar;
+            if (delay || !boundary ||
+                (boundary->allow_indeterminate && (enable == vpiX || enable == vpiZ)))
+                control = vpi_handle(vpiExpr, term);
+            continue;
+        }
+        vpiHandle connection = vpi_handle(vpiExpr, term);
+        if (!connection) continue;
+        if (index == 1 - here && is_resolved_wire(connection, vpi_get(vpiType, connection)) &&
+            vpi_get(vpiSize, connection) == 1) {
+            if (remote) vpi_free_object(remote);
+            remote = connection;
+            continue;
+        }
+        if (index == here) matched = vpi_compare_objects(connection, net);
+        vpi_free_object(connection);
+    }
+    const int known_control = enable == vpi0 || enable == vpi1;
+    int known = matched && remote && (unconditional || (!boundary ? control != NULL : known_control));
+    int conducting = !boundary || unconditional || enable == (active_high ? vpi1 : vpi0);
+    if (matched && remote && boundary && !unconditional) {
+        if (!delay && !known_control) {
+            known = try_indeterminate_switch(primitive, control, enable, boundary, &conducting,
+                                             active_high ? '1' : '0');
+        } else if (delay) {
+            const int sampled = sampled_switch_state(primitive, boundary, time, &conducting);
+            known = sampled > 0;
+            if (sampled < 0)
+                known = try_indeterminate_switch(primitive, control, enable, boundary, &conducting, 0);
+            if (sampled == 0 && known_control && !boundary->at_slot_end)
+                known = delayed_switch_state(primitive, control, enable, &conducting, boundary, time);
+        }
+    }
+    if (known && switch_control) *switch_control = control;
+    else if (control) vpi_free_object(control);
+    if (delay) vpi_free_object(delay);
+    if (known && conducting) {
+        *peer = remote;
+        *switch_handle = primitive;
+    } else {
+        vpi_free_object(primitive);
+        if (remote) vpi_free_object(remote);
+    }
+    return known;
+}
+
+struct DriverNetwork {
+    vpiHandle nets[MAX_RECORDED_NETS];
+    // Zero means no edge, one is nonresistive and two is resistive.
+    unsigned char edges[MAX_RECORDED_NETS][MAX_RECORDED_NETS];
+    vpiHandle switches[MAX_RECORDED_NETS][MAX_RECORDED_NETS];
+    size_t count;
+    unsigned int witnessed;
+};
+
+struct DriverRoutes {
+    char nets[MAX_RECORDED_NETS][MAX_RECORDED_ROUTE_TEXT + 1];
+    struct {
+        char name[MAX_RECORDED_ROUTE_TEXT + 1];
+        char file[MAX_RECORDED_ROUTE_TEXT + 1];
+        const char *kind;
+        int line;
+        size_t next;
+        char control[MAX_RECORDED_ROUTE_TEXT + 1];
+        char control_value;
+        char control_requires;
+    } hops[MAX_RECORDED_NETS];
+    struct UncertainSwitch alternatives[MAX_RECORDED_NETS - 1];
+    size_t alternative_count;
+    size_t count;
+    unsigned int hop_mask;
+    size_t uncertain_count;
+    struct DefiniteContention *definite;
+};
+
+struct DefiniteContention {
+    struct ContinuousDriverSample samples[MAX_RECORDED_DRIVERS];
+    struct DriverRoutes routes;
+    size_t count;
+};
+
+static const char *switch_kind(vpiHandle primitive);
+static int copy_vpi_string(char *target, size_t capacity, int property, vpiHandle object);
+
+static void record_uncertain_endpoints(struct SwitchBoundary *boundary, vpiHandle primitive,
+                                      size_t from, size_t to) {
+    if (!boundary->uncertain_count || boundary->open_indeterminate) return;
+    const char *name = vpi_get_str(vpiFullName, primitive);
+    for (size_t index = 0; name && index < boundary->uncertain_count; ++index) {
+        struct UncertainSwitch *candidate = &boundary->uncertain[index];
+        if (candidate->kind || strcmp(candidate->name, name)) continue;
+        candidate->from = from;
+        candidate->to = to;
+        candidate->kind = switch_kind(primitive);
+        candidate->line = vpi_get(vpiLineNo, primitive);
+        if (candidate->line < 1 ||
+            !copy_vpi_string(candidate->file, sizeof(candidate->file), vpiFile, primitive))
+            candidate->line = 0;
+        break;
+    }
+}
+
+static int append_continuous_drivers(struct DriverNetwork *network, size_t local,
+                                     struct ContinuousDriverSample *samples, size_t *count,
+                                     struct SwitchBoundary *boundary, uint64_t time) {
+    vpiHandle net = network->nets[local];
+    const int assignment_type = vpi_get(vpiType, net) == vpiNetBit ? vpiContAssignBit : vpiContAssign;
+    vpiHandle iterator = vpi_iterate(vpiDriver, net);
+    if (!iterator) return 0;
+    vpiHandle observed_ports[MAX_RECORDED_DRIVERS];
+    size_t observed_count = 0;
+    const size_t start = *count;
+    for (vpiHandle driver; (driver = vpi_scan(iterator));) {
+        const int driver_type = vpi_get(vpiType, driver);
+        enum DriverKind kind = DRIVER_ASSIGN;
+        if (driver_type == vpiPrimTerm && vpi_get(vpiDirection, driver) == vpiOutput)
+            kind = DRIVER_PRIMITIVE;
+        else if (driver_type == vpiPrimTerm && vpi_get(vpiDirection, driver) == vpiInout) {
+            vpiHandle peer = NULL;
+            vpiHandle switch_handle = NULL;
+            int resistive;
+            if (!switch_peer(driver, net, &peer, &switch_handle, &resistive, boundary, time, NULL)) {
+                vpi_free_object(iterator);
+                return 0;
+            }
+            if (!peer) continue;
+            size_t index = 0;
+            while (index < network->count && !vpi_compare_objects(network->nets[index], peer)) ++index;
+            if (index < network->count) {
+                vpi_free_object(peer);
+            } else if (network->count == MAX_RECORDED_NETS) {
+                vpi_free_object(peer);
+                vpi_free_object(switch_handle);
+                vpi_free_object(iterator);
+                return 0;
+            } else {
+                network->nets[network->count++] = peer;
+            }
+            record_uncertain_endpoints(boundary, switch_handle, local, index);
+            const unsigned char edge = resistive ? 2 : 1;
+            const unsigned char old_edge = network->edges[local][index];
+            if (!old_edge || edge < old_edge) {
+                if (old_edge) vpi_free_object(network->switches[local][index]);
+                network->edges[local][index] = network->edges[index][local] = edge;
+                network->switches[local][index] = network->switches[index][local] = switch_handle;
+            } else {
+                vpi_free_object(switch_handle);
+            }
+            continue;
+        }
+        else if (assignment_type == vpiContAssign && driver_type == vpiPort &&
+                 vpi_get(vpiDirection, driver) == vpiOutput && vpi_get(vpiSize, driver) == 1)
+            kind = DRIVER_PORT;
+        else if (driver_type != assignment_type) {
+            vpi_free_object(iterator);
+            return 0;
+        }
+        if (*count + observed_count >= MAX_RECORDED_DRIVERS) {
+            vpi_free_object(iterator);
+            return 0;
+        }
+        if (kind == DRIVER_PORT) {
+            observed_ports[observed_count++] = driver;
+        } else {
+            if (!read_driver_sample(driver, kind, &samples[*count])) {
+                vpi_free_object(iterator);
+                return 0;
+            }
+            ++*count;
+        }
+    }
+    if (observed_count) {
+        vpiHandle ports[MAX_RECORDED_DRIVERS];
+        size_t port_count = 0;
+        if (!collect_output_ports(net, observed_ports, observed_count, ports, MAX_RECORDED_DRIVERS - *count, &port_count))
+            return 0;
+        for (size_t index = 0; index < port_count; ++index) {
+            if (!read_driver_sample(ports[index], DRIVER_PORT, &samples[*count])) return 0;
+            ++*count;
+        }
+    }
+    const char *name = network->count > 1 ? vpi_get_str(vpiFullName, net) : NULL;
+    for (size_t index = start; index < *count; ++index) {
+        samples[index].net_index = local;
+        samples[index].net[0] = '\0';
+        if (name && *name && strlen(name) < sizeof(samples[index].net))
+            strcpy(samples[index].net, name);
+    }
+    return 1;
+}
+
+static int reduced_drive_strength(int strength) {
+    // IEEE 1800-2017 Table 28-8.
+    switch (strength) {
+    case vpiSupplyDrive:
+    case vpiStrongDrive: return vpiPullDrive;
+    case vpiPullDrive: return vpiWeakDrive;
+    case vpiLargeCharge:
+    case vpiWeakDrive: return vpiMediumCharge;
+    case vpiMediumCharge: return vpiSmallCharge;
+    default: return strength;
+    }
+}
+
+static const char *switch_kind(vpiHandle primitive) {
+    switch (vpi_get(vpiPrimType, primitive)) {
+    case vpiTranPrim: return "tran";
+    case vpiTranif0Prim: return "tranif0";
+    case vpiTranif1Prim: return "tranif1";
+    case vpiRtranPrim: return "rtran";
+    case vpiRtranif0Prim: return "rtranif0";
+    case vpiRtranif1Prim: return "rtranif1";
+    default: return NULL;
+    }
+}
+
+static int copy_vpi_string(char *target, size_t capacity, int property, vpiHandle object) {
+    const char *value = vpi_get_str(property, object);
+    if (!value || !*value || strlen(value) >= capacity) return 0;
+    strcpy(target, value);
+    return 1;
+}
+
+static void capture_driver_routes(const struct DriverNetwork *network, const size_t *parent,
+                                  const struct ContinuousDriverSample *samples, size_t count,
+                                  int prune_floating, struct DriverRoutes *routes) {
+    unsigned int retained = (1u << network->count) - 1u;
+    if (prune_floating) {
+        retained = 1;
+        for (size_t index = 0; index < count; ++index) {
+            if (sample_has_drive(&samples[index])) retained |= 1u << samples[index].net_index;
+        }
+        // Keep both endpoints of any edge outside the strength tree.
+        // Those branches could offer another route to a recorded driver.
+        for (size_t from = 0; from < network->count; ++from) {
+            for (size_t to = from + 1; to < network->count; ++to) {
+                if (network->edges[from][to] && parent[from] != to && parent[to] != from)
+                    retained |= (1u << from) | (1u << to);
+            }
+        }
+        for (size_t index = 1; index < network->count; ++index) {
+            if (!(retained & (1u << index))) continue;
+            for (size_t hop = parent[index]; hop; hop = parent[hop])
+                retained |= 1u << hop;
+        }
+    }
+    for (size_t index = 0; index < network->count; ++index) {
+        if (!(retained & (1u << index))) continue;
+        if (!copy_vpi_string(routes->nets[index], sizeof(routes->nets[index]), vpiFullName, network->nets[index]))
+            return;
+        if (!index) continue;
+        vpiHandle primitive = network->switches[index][parent[index]];
+        if (!primitive) return;
+        routes->hops[index].next = parent[index];
+        routes->hops[index].control_value = 0;
+        routes->hops[index].control_requires = 0;
+        routes->hops[index].kind = switch_kind(primitive);
+        if (!routes->hops[index].kind ||
+            !copy_vpi_string(routes->hops[index].name, sizeof(routes->hops[index].name), vpiFullName, primitive))
+            return;
+        routes->hops[index].line = vpi_get(vpiLineNo, primitive);
+        if (routes->hops[index].line < 1 ||
+            !copy_vpi_string(routes->hops[index].file, sizeof(routes->hops[index].file), vpiFile, primitive))
+            routes->hops[index].line = 0;
+    }
+    routes->count = network->count;
+    routes->hop_mask = retained & ~1u;
+}
+
+static void apply_switch_strengths(const struct DriverNetwork *network, struct ContinuousDriverSample *samples,
+                                   size_t count, int prune_floating, struct DriverRoutes *routes) {
+    unsigned int distance[MAX_RECORDED_NETS];
+    size_t parent[MAX_RECORDED_NETS] = { 0 };
+    for (size_t index = 0; index < network->count; ++index)
+        distance[index] = MAX_RECORDED_NETS * MAX_RECORDED_NETS;
+    distance[0] = 0;
+    // A resistive edge costs more than all hops of a simple path combined.
+    // Among equally strong paths prefer fewer hops.
+    for (size_t pass = 1; pass < network->count; ++pass) {
+        for (size_t from = 0; from < network->count; ++from) {
+            for (size_t to = 0; to < network->count; ++to) {
+                const unsigned char edge = network->edges[from][to];
+                if (!edge) continue;
+                const unsigned int candidate = distance[from] + 1 + (edge - 1) * MAX_RECORDED_NETS;
+                if (candidate < distance[to]) {
+                    distance[to] = candidate;
+                    parent[to] = from;
+                }
+            }
+        }
+    }
+    for (size_t index = 0; index < count; ++index) {
+        struct ContinuousDriverSample *sample = &samples[index];
+        if (!sample->net_index) continue;
+        const unsigned int reductions = distance[sample->net_index] / MAX_RECORDED_NETS;
+        if (!reductions && sample->strength == vpiSupplyDrive)
+            sample->strength = vpiStrongDrive;
+        for (unsigned int step = 0; step < reductions; ++step)
+            sample->strength = reduced_drive_strength(sample->strength);
+    }
+    if (routes) capture_driver_routes(network, parent, samples, count, prune_floating, routes);
+}
+
+static int collect_continuous_drivers(vpiHandle net, struct ContinuousDriverSample *samples,
+                                      size_t *count, struct SwitchBoundary *boundary, uint64_t time,
+                                      struct DriverRoutes *routes) {
+    struct DriverNetwork network = { .nets = { net }, .count = 1 };
+    int valid = 1;
+    for (size_t index = 0; index < network.count; ++index) {
+        if (!append_continuous_drivers(&network, index, samples, count, boundary, time)) {
+            valid = 0;
+            break;
+        }
+    }
+    if (valid && network.count > 1)
+        apply_switch_strengths(&network, samples, *count,
+                               boundary->uncertain_count && !boundary->open_indeterminate, routes);
+    for (size_t from = 0; from < network.count; ++from)
+        for (size_t to = from; to < network.count; ++to)
+            if (network.switches[from][to]) vpi_free_object(network.switches[from][to]);
+    for (size_t index = 1; index < network.count; ++index) vpi_free_object(network.nets[index]);
+    return valid;
+}
+
+static void strongest_drives(const struct ContinuousDriverSample *samples, size_t count, int strongest[2]) {
+    strongest[0] = strongest[1] = vpiHiZ;
+    for (size_t index = 0; index < count; ++index) {
+        const struct ContinuousDriverSample *sample = &samples[index];
+        if (sample->bit != 'z' && sample->strength > strongest[sample->bit - '0'])
+            strongest[sample->bit - '0'] = sample->strength;
+    }
+}
+
+static int matches_resolved_contention(const struct ContinuousDriverSample *samples, size_t count,
+                                       const s_vpi_strengthval *resolved) {
+    int strongest[2];
+    strongest_drives(samples, count, strongest);
+    return strongest[0] > vpiHiZ && strongest[0] == strongest[1] &&
+        strongest[0] == resolved->s0 && strongest[1] == resolved->s1;
+}
+
+static int switch_drive_strengths(vpiHandle net, struct SwitchBoundary *boundary, uint64_t time, int strongest[2]) {
+    struct ContinuousDriverSample samples[MAX_RECORDED_DRIVERS];
+    size_t count = 0;
+    if (!collect_continuous_drivers(net, samples, &count, boundary, time, NULL) || *boundary->name) return 0;
+    strongest_drives(samples, count, strongest);
+    return 1;
+}
+
+struct SwitchEndpoint {
+    vpiHandle net;
+    int minimum[2];
+    int maximum[2];
+};
+
+static int read_switch_endpoint(struct SwitchEndpoint *endpoint, vpiHandle net) {
+    s_vpi_value value = { .format = vpiStrengthVal };
+    vpi_get_value(net, &value);
+    if (value.format != vpiStrengthVal || !value.value.strength) return 0;
+    const s_vpi_strengthval *resolved = value.value.strength;
+    *endpoint = (struct SwitchEndpoint) {
+        .net = net, .minimum = { vpiHiZ, vpiHiZ }, .maximum = { vpiHiZ, vpiHiZ },
+    };
+    switch (resolved->logic) {
+    case vpiZ: return 1;
+    case vpiX:
+        if (resolved->s0 <= vpiHiZ || resolved->s0 != resolved->s1) return 0;
+        endpoint->minimum[0] = endpoint->maximum[0] = resolved->s0;
+        endpoint->minimum[1] = endpoint->maximum[1] = resolved->s1;
+        return 1;
+    case vpi0:
+    case vpi1: {
+        const int bit = resolved->logic == vpi1;
+        const int strength = bit ? resolved->s1 : resolved->s0;
+        if (strength <= vpiHiZ) return 0;
+        endpoint->minimum[bit] = endpoint->maximum[bit] = strength;
+        endpoint->maximum[!bit] = strength - 1;
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
+struct SwitchSearch {
+    struct SwitchBoundary *boundary;
+    struct SwitchEndpoint *endpoints;
+    size_t count;
+    uint64_t time;
+    unsigned int visited;
+    unsigned int solution;
+};
+
+static int search_switch_configurations(struct SwitchSearch *search, unsigned int closed, unsigned int undecided) {
+    if (++search->visited > MAX_SWITCH_SEARCH_NODES) return -1;
+    struct SwitchBoundary *boundary = search->boundary;
+    // Closing more edges can only add drivers or improve their best path.
+    // Compare the two extremal configurations before exploring this branch.
+    for (size_t index = 0; index < search->count; ++index) {
+        const struct SwitchEndpoint *endpoint = &search->endpoints[index];
+        int strengths[2];
+        boundary->conducting_mask = closed;
+        if (!switch_drive_strengths(endpoint->net, boundary, search->time, strengths)) return -1;
+        if (strengths[0] > endpoint->maximum[0] || strengths[1] > endpoint->maximum[1]) return 0;
+        if (undecided) {
+            boundary->conducting_mask = closed | undecided;
+            if (!switch_drive_strengths(endpoint->net, boundary, search->time, strengths)) return -1;
+        }
+        if (strengths[0] < endpoint->minimum[0] || strengths[1] < endpoint->minimum[1]) return 0;
+    }
+    if (!undecided) {
+        search->solution = closed;
+        return 1;
+    }
+    const unsigned int edge = undecided & (0u - undecided);
+    const unsigned int rest = undecided & ~edge;
+    const int open = search_switch_configurations(search, closed, rest);
+    if (open < 0 || open > 1) return open;
+    const int conducting = search_switch_configurations(search, closed | edge, rest);
+    return conducting < 0 ? -1 : open + conducting;
+}
+
+static int collect_switch_endpoints(const struct WatchedDelayedSwitch *entry, vpiHandle *nets, size_t *count) {
+    vpiHandle terms = vpi_iterate(vpiPrimTerm, entry->primitive);
+    if (!terms) return 0;
+    size_t endpoints = 0;
+    for (vpiHandle term; (term = vpi_scan(terms));) {
+        const int index = vpi_get(vpiTermIndex, term);
+        vpiHandle net = index == 0 || index == 1 ? vpi_handle(vpiExpr, term) : NULL;
+        vpi_free_object(term);
+        if (!net) continue;
+        ++endpoints;
+        if (endpoints > 2) {
+            vpi_free_object(net);
+            vpi_free_object(terms);
+            return 0;
+        }
+        size_t existing = 0;
+        while (existing < *count && !vpi_compare_objects(nets[existing], net)) ++existing;
+        if (existing == *count) nets[(*count)++] = net;
+        else vpi_free_object(net);
+    }
+    return endpoints == 2;
+}
+
+static int resolve_switch_deadlines(struct WatchedDelayedSwitch *entries, struct SwitchBoundary *boundary,
+                                   uint64_t time, vpiHandle witness) {
+    boundary->settled_switches = entries;
+    for (struct WatchedDelayedSwitch *entry = entries; entry; entry = entry->next) {
+        if (!entry->deadline_collision && (boundary->at_slot_end ||
+            (entry->effective_tick != time && (!entry->timer || entry->due != time)))) continue;
+        if (boundary->candidate_count == MAX_RECORDED_NETS - 1 || entry->delay_unavailable ||
+            entry->conduction == SWITCH_INDETERMINATE || entry->requested == SWITCH_INDETERMINATE) return 0;
+        boundary->candidates[boundary->candidate_count++] = entry;
+    }
+    if (!boundary->candidate_count && !witness) return 1;
+
+    vpiHandle nets[2 * (MAX_RECORDED_NETS - 1) + 1];
+    size_t count = 0;
+    if (witness) nets[count++] = witness;
+    int found = 0;
+    struct SwitchEndpoint endpoints[sizeof(nets) / sizeof(nets[0])];
+    for (size_t index = 0; index < boundary->candidate_count; ++index)
+        if (!collect_switch_endpoints(boundary->candidates[index], nets, &count)) goto done;
+    for (size_t index = 0; index < count; ++index)
+        if (!read_switch_endpoint(&endpoints[index], nets[index])) goto done;
+    struct SwitchSearch search = { .boundary = boundary, .endpoints = endpoints, .count = count, .time = time };
+    found = search_switch_configurations(&search, 0, (1u << boundary->candidate_count) - 1u) == 1;
+    boundary->conducting_mask = search.solution;
+done:
+    for (size_t index = witness ? 1 : 0; index < count; ++index) vpi_free_object(nets[index]);
+    return found;
+}
+
+static int annotate_uncertain_routes(struct DriverRoutes *routes, const struct SwitchBoundary *boundary,
+                                     const struct ContinuousDriverSample *samples, size_t count,
+                                     int fixed_strengths[2]) {
+    unsigned int uncertain = 0;
+    unsigned int mapped = 0;
+    for (size_t hop = 1; hop < routes->count; ++hop) {
+        if (!(routes->hop_mask & (1u << hop))) continue;
+        for (size_t index = 0; index < boundary->uncertain_count; ++index) {
+            const struct UncertainSwitch *candidate = &boundary->uncertain[index];
+            if (strcmp(routes->hops[hop].name, candidate->name)) continue;
+            strcpy(routes->hops[hop].control, candidate->control);
+            routes->hops[hop].control_value = candidate->value;
+            routes->hops[hop].control_requires = candidate->requires;
+            uncertain |= 1u << hop;
+            mapped |= 1u << index;
+            ++routes->uncertain_count;
+            break;
+        }
+    }
+    for (size_t index = 0; index < boundary->uncertain_count; ++index) {
+        if (mapped & (1u << index)) continue;
+        struct UncertainSwitch alternate = boundary->uncertain[index];
+        if (!alternate.kind || alternate.from >= routes->count || alternate.to >= routes->count) return 0;
+        const unsigned int retained = routes->hop_mask | 1u;
+        if (!(retained & (1u << alternate.from)) || !(retained & (1u << alternate.to))) continue;
+        if (alternate.from < routes->count && alternate.to < routes->count &&
+            alternate.to && routes->hops[alternate.to].next == alternate.from) {
+            const size_t parent = alternate.from;
+            alternate.from = alternate.to;
+            alternate.to = parent;
+        }
+        if (!alternate.from || alternate.from >= routes->count ||
+            routes->hops[alternate.from].next != alternate.to ||
+            !routes->hops[alternate.from].control_value) return 0;
+        // Strength resolution used the strongest available edge. Keep every
+        // observed parallel branch as a possible path with its original kind.
+        routes->alternatives[routes->alternative_count++] = alternate;
+    }
+    if (__builtin_popcount(routes->hop_mask) + routes->alternative_count >= MAX_RECORDED_NETS) return 0;
+    unsigned int used = 0;
+    fixed_strengths[0] = fixed_strengths[1] = vpiHiZ;
+    for (size_t index = 0; index < count; ++index) {
+        if (!sample_has_drive(&samples[index])) continue;
+        unsigned int path = 0;
+        for (size_t hop = samples[index].net_index; hop; hop = routes->hops[hop].next)
+            path |= 1u << hop;
+        const int bit = samples[index].bit - '0';
+        if (!(path & uncertain) && samples[index].strength > fixed_strengths[bit])
+            fixed_strengths[bit] = samples[index].strength;
+        used |= path;
+    }
+    return uncertain && (used & uncertain) == uncertain;
+}
+
+static size_t read_continuous_drivers(vpiHandle net, struct ContinuousDriverSample *samples, struct DriverRoutes *routes,
+                                      const struct WatchedDelayedSwitch *settled_switches, int at_slot_end) {
+    const uint64_t time = tick();
+    size_t count = 0;
+    struct SwitchBoundary boundary = {
+        .settled_switches = settled_switches, .at_slot_end = at_slot_end,
+        .allow_indeterminate = 1,
+    };
+    routes->count = 0;
+    routes->uncertain_count = 0;
+    routes->alternative_count = 0;
+    routes->definite = NULL;
+    if (!collect_continuous_drivers(net, samples, &count, &boundary, time, routes)) return 0;
+    if (boundary.uncertain_count) {
+        if (*boundary.name) return 0;
+        s_vpi_value value = { .format = vpiStrengthVal };
+        vpi_get_value(net, &value);
+        if (value.format != vpiStrengthVal || !value.value.strength) return 0;
+        const s_vpi_strengthval resolved = *value.value.strength;
+        int strongest[2];
+        strongest_drives(samples, count, strongest);
+        // VCS exposes the bounds of an ambiguous switch drive in reverse
+        // polarity order, including when both polarities can reach the net.
+        if (resolved.logic != vpiX || resolved.s0 != strongest[1] || resolved.s1 != strongest[0]) return 0;
+        struct ContinuousDriverSample open[MAX_RECORDED_DRIVERS];
+        size_t open_count = 0;
+        boundary.open_indeterminate = 1;
+        if (!collect_continuous_drivers(net, open, &open_count, &boundary, time, NULL) || *boundary.name)
+            return 0;
+        int definite[2];
+        strongest_drives(open, open_count, definite);
+        const int fixed_contention = definite[0] == definite[1] && definite[0] != vpiHiZ;
+        if (fixed_contention && definite[0] == resolved.s0 && definite[1] == resolved.s1) {
+            // The fixed pair must explain both observed strengths even when
+            // the uncertain routes are included in the strength envelope.
+            count = 0;
+            routes->count = 0;
+            return collect_continuous_drivers(net, samples, &count, &boundary, time, routes) ? count : 0;
+        }
+        if ((at_slot_end && !fixed_contention) || (strongest[0] == vpiHiZ && strongest[1] == vpiHiZ)) return 0;
+        if (definite[0] != definite[1]) {
+            // With the uncertain switches removed, a definite drive wins.
+            // An opposite drive must be able to reach at least that strength.
+            const int winner = definite[1] > definite[0];
+            if (strongest[!winner] < definite[winner]) return 0;
+        }
+        int fixed_strengths[2];
+        if (!annotate_uncertain_routes(routes, &boundary, samples, count, fixed_strengths)) return 0;
+        if (fixed_contention && (fixed_strengths[0] != definite[0] || fixed_strengths[1] != definite[1])) {
+            // With the shorter uncertain path open, drivers can still reach the
+            // target through a different route and with a different strength.
+            struct DefiniteContention *fixed = calloc(1, sizeof(*fixed));
+            if (!fixed) return 0;
+            if (!collect_continuous_drivers(net, fixed->samples, &fixed->count, &boundary, time, &fixed->routes) ||
+                *boundary.name || fixed->routes.count < 2) {
+                free(fixed);
+                return 0;
+            }
+            int rebuilt[2];
+            strongest_drives(fixed->samples, fixed->count, rebuilt);
+            if (rebuilt[0] != definite[0] || rebuilt[1] != definite[1]) {
+                free(fixed);
+                return 0;
+            }
+            routes->definite = fixed;
+        }
+        // The route tree excludes dead ends with only high-impedance samples.
+        // Preserve observations at the target and along the retained routes.
+        const unsigned int retained = routes->hop_mask | 1u;
+        size_t retained_count = 0;
+        for (size_t index = 0; index < count; ++index) {
+            if (retained & (1u << samples[index].net_index)) samples[retained_count++] = samples[index];
+        }
+        return retained_count;
+    }
+    if (*boundary.name) {
+        s_vpi_value value = { .format = vpiStrengthVal };
+        vpi_get_value(net, &value);
+        if (value.format != vpiStrengthVal || !value.value.strength) return 0;
+        const s_vpi_strengthval resolved = *value.value.strength;
+        if (resolved.logic != vpiX || !matches_resolved_contention(samples, count, &resolved)) return 0;
+        struct ContinuousDriverSample alternate[MAX_RECORDED_DRIVERS];
+        size_t alternate_count = 0;
+        boundary.invert = 1;
+        if (!collect_continuous_drivers(net, alternate, &alternate_count, &boundary, time, NULL) ||
+            matches_resolved_contention(alternate, alternate_count, &resolved)) return 0;
+    }
+    return count;
+}
+
+static void write_driver_samples(FILE *stream, const struct ContinuousDriverSample *samples, size_t count) {
+    fputc('[', stream);
+    for (size_t index = 0; index < count; ++index) {
+        fprintf(stream, "%s{\"value\":\"%c\",\"strength\":%d,\"line\":%d,\"file\":",
+                index ? "," : "", samples[index].bit, samples[index].strength, samples[index].line);
+        write_json_string(stream, samples[index].file);
+        if (samples[index].kind == DRIVER_PRIMITIVE) {
+            fputs(",\"kind\":\"primitive\"", stream);
+            if (*samples[index].port) {
+                fputs(",\"primitive\":", stream);
+                write_json_string(stream, samples[index].port);
+            }
+        }
+        if (samples[index].kind == DRIVER_PORT) {
+            fputs(",\"kind\":\"port\",\"port\":", stream);
+            write_json_string(stream, samples[index].port);
+        }
+        if (*samples[index].net) {
+            fputs(",\"net\":", stream);
+            write_json_string(stream, samples[index].net);
+        }
+        if (samples[index].source_strength != samples[index].strength)
+            fprintf(stream, ",\"sourceStrength\":%d", samples[index].source_strength);
+        fputc('}', stream);
+    }
+    fputc(']', stream);
+}
+
+static void write_driver_routes(FILE *stream, const struct DriverRoutes *routes) {
+    if (routes->count < 2 || !routes->hop_mask) return;
+    fputs(",\"switchRoutes\":[", stream);
+    const unsigned int first = routes->hop_mask & (0u - routes->hop_mask);
+    for (size_t index = 1; index < routes->count; ++index) {
+        const unsigned int hop = 1u << index;
+        if (!(routes->hop_mask & hop)) continue;
+        fputs(hop == first ? "{\"from\":" : ",{\"from\":", stream);
+        write_json_string(stream, routes->nets[index]);
+        fputs(",\"to\":", stream);
+        write_json_string(stream, routes->nets[routes->hops[index].next]);
+        fputs(",\"name\":", stream);
+        write_json_string(stream, routes->hops[index].name);
+        fputs(",\"kind\":", stream);
+        write_json_string(stream, routes->hops[index].kind);
+        if (routes->hops[index].control_value) {
+            fputs(",\"control\":", stream);
+            write_json_string(stream, routes->hops[index].control);
+            fprintf(stream, ",\"controlValue\":\"%c\"", routes->hops[index].control_value);
+            if (routes->hops[index].control_requires)
+                fprintf(stream, ",\"controlRequires\":\"%c\"", routes->hops[index].control_requires);
+        }
+        if (routes->hops[index].line) {
+            fprintf(stream, ",\"line\":%d,\"file\":", routes->hops[index].line);
+            write_json_string(stream, routes->hops[index].file);
+        }
+        fputc('}', stream);
+    }
+    for (size_t index = 0; index < routes->alternative_count; ++index) {
+        const struct UncertainSwitch *alternate = &routes->alternatives[index];
+        fputs(",{\"from\":", stream);
+        write_json_string(stream, routes->nets[alternate->from]);
+        fputs(",\"to\":", stream);
+        write_json_string(stream, routes->nets[alternate->to]);
+        fputs(",\"name\":", stream);
+        write_json_string(stream, alternate->name);
+        fputs(",\"kind\":", stream);
+        write_json_string(stream, alternate->kind);
+        fputs(",\"control\":", stream);
+        write_json_string(stream, alternate->control);
+        fprintf(stream, ",\"controlValue\":\"%c\"", alternate->value);
+        if (alternate->requires)
+            fprintf(stream, ",\"controlRequires\":\"%c\"", alternate->requires);
+        if (alternate->line) {
+            fprintf(stream, ",\"line\":%d,\"file\":", alternate->line);
+            write_json_string(stream, alternate->file);
+        }
+        fputc('}', stream);
+    }
+    fputc(']', stream);
+    if (routes->definite) {
+        const struct DefiniteContention *fixed = routes->definite;
+        fputs(",\"definiteContention\":{\"drivers\":", stream);
+        write_driver_samples(stream, fixed->samples, fixed->count);
+        write_driver_routes(stream, &fixed->routes);
+        fputc('}', stream);
+    }
+}
+
+static int64_t read_packed_range(vpiHandle range, struct PackedRange *bounds);
+
+static void write_continuous_drivers(FILE *stream, const struct Watch *watch, const char *bits) {
+    if (!is_resolved_wire(watch->object, vpi_get(vpiType, watch->object))) return;
+
+    struct ContinuousDriverSample samples[MAX_RECORDED_DRIVERS];
+    struct DriverRoutes routes;
+    if (watch->width == 1) {
+        const size_t count = read_continuous_drivers(watch->object, samples, &routes,
+            watch->driver_bits ? watch->driver_bits[0].delayed_switches : NULL, 0);
+        if (count >= 2 || (count && routes.uncertain_count)) {
+            fputs(",\"continuousDrivers\":", stream);
+            write_driver_samples(stream, samples, count);
+            write_driver_routes(stream, &routes);
+        }
+        free(routes.definite);
+        return;
+    }
+
+    struct PackedRange range;
+    if (read_packed_range(watch->object, &range) != watch->width) return;
+    const int step = range.left <= range.right ? 1 : -1;
+    size_t written = 0;
+    for (int offset = 0; offset < watch->width && written < MAX_RECORDED_DRIVER_BITS; ++offset) {
+        if (bits[offset] != 'x') continue;
+        vpiHandle bit = vpi_handle_by_index(watch->object, range.left + step * offset);
+        if (!bit) continue;
+        const size_t count = vpi_get(vpiType, bit) == vpiNetBit
+            ? read_continuous_drivers(bit, samples, &routes,
+                watch->driver_bits ? watch->driver_bits[offset].delayed_switches : NULL, 0) : 0;
+        vpi_free_object(bit);
+        if (count < 2 && (!count || !routes.uncertain_count)) continue;
+        fputs(written++ ? "," : ",\"continuousDriverBits\":[", stream);
+        fprintf(stream, "{\"offset\":%d,\"drivers\":", offset);
+        write_driver_samples(stream, samples, count);
+        write_driver_routes(stream, &routes);
+        free(routes.definite);
+        fputc('}', stream);
+    }
+    if (written) fputc(']', stream);
+}
+
 static int write_change(FILE *stream, const struct Watch *watch,
-                        const char *bits, uint64_t time, int framed) {
-    return fprintf(stream,
+                        const char *bits, uint64_t time, int framed, int with_sample) {
+    if (fprintf(stream,
                 "%s{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64
                 ",\"kind\":\"signal-value-changed\",\"instance\":\"%.*s\","
-                "\"signal\":\"%s\",\"value\":\"%s\"}%s\n",
+                "\"signal\":\"%s\",\"value\":\"%s\"",
                 framed ? "wave-workbench {\"execution\":" : "",
                 time, ordinal, (int)(watch->signal - watch->path - 1),
-                watch->path, watch->signal, bits, framed ? "}" : "") >= 0;
+                watch->path, watch->signal, bits) < 0) return 0;
+    if (record_drivers && !framed && strchr(bits, 'x')) {
+        char sampled_bits[MAX_PACKED_WIDTH + 1];
+        strcpy(sampled_bits, bits);
+        write_continuous_drivers(stream, watch, sampled_bits);
+    }
+    fputc('}', stream);
+    if (with_sample) {
+        fputs(",\"conditionValues\":", stream);
+        write_sampled_values(stream);
+    }
+    return fputs(framed ? "}\n" : "\n", stream) != EOF && !ferror(stream);
+}
+
+static char *driver_snapshot(struct WatchedDriverBit *bit, const struct ContinuousDriverSample *samples,
+                             size_t count, const struct DriverRoutes *routes) {
+    char *next = NULL;
+    size_t length = 0;
+    FILE *stream = open_memstream(&next, &length);
+    if (!stream) {
+        recording_failed("cannot compare settled drivers for", bit->watch->path);
+        return NULL;
+    }
+    write_driver_samples(stream, samples, count);
+    write_driver_routes(stream, routes);
+    const int written = !ferror(stream);
+    if (fclose(stream) != 0 || !written) {
+        free(next);
+        recording_failed("cannot compare settled drivers for", bit->watch->path);
+        return NULL;
+    }
+    return next;
+}
+
+static void write_driver_sample_header(const struct Watch *watch, uint64_t time, const char *bits) {
+    fprintf(recording, "{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64 ",\"kind\":\"contention-sampled\","
+            "\"instance\":\"%.*s\",\"signal\":\"%s\",\"value\":\"%s\"",
+            time, ordinal, (int)(watch->signal - watch->path - 1), watch->path, watch->signal, bits);
+}
+
+static void complete_driver_sample(void) {
+    if (fputs("}\n", recording) == EOF || ferror(recording))
+        recording_failed("cannot record changed drivers for", "");
+    else
+        ++ordinal;
+}
+
+static void flush_slot_drivers(struct WatchedDriverBit *bit, int offset, uint64_t time,
+                               const char *bits, const char *settled) {
+    const size_t count = bit->slot_driver_count;
+    if (settled && count > 1 && count <= MAX_SLOT_DRIVER_SAMPLES &&
+        !strcmp(settled, bit->slot_drivers[count - 1])) {
+        for (size_t index = 0; index < count; ++index) {
+            const struct Watch *watch = bit->watch;
+            write_driver_sample_header(watch, time, bits);
+            if (watch->width == 1) fputs(",\"continuousDrivers\":", recording);
+            else fprintf(recording, ",\"continuousDriverBits\":[{\"offset\":%d,\"drivers\":", offset);
+            fputs(bit->slot_drivers[index], recording);
+            if (watch->width > 1) fputs("}]", recording);
+            complete_driver_sample();
+        }
+    }
+    for (size_t index = 0; index < count && index < MAX_SLOT_DRIVER_SAMPLES; ++index)
+        free(bit->slot_drivers[index]);
+    bit->slot_driver_count = 0;
+}
+
+static PLI_INT32 on_settled_driver_change(p_cb_data callback) {
+    struct Watch *watch = (struct Watch *)callback->user_data;
+    watch->driver_sample_pending = 0;
+    if (failed || !ready || !recording) return 0;
+    const uint64_t time = tick();
+    const char *value = packed_value(watch);
+    if (!value) return 0;
+    char bits[MAX_PACKED_WIDTH + 1];
+    strcpy(bits, value);
+    size_t written = 0;
+    for (int offset = 0; offset < watch->width; ++offset) {
+        struct WatchedDriverBit *bit = &watch->driver_bits[offset];
+        if (!bit->pending) continue;
+        bit->pending = 0;
+        struct SwitchBoundary boundary = { .at_slot_end = 1 };
+        const int resolved_deadlines = !watch->driver_forced &&
+            resolve_switch_deadlines(bit->delayed_switches, &boundary, time, NULL);
+        if (resolved_deadlines)
+            for (size_t index = 0; index < boundary.candidate_count; ++index)
+                boundary.candidates[index]->conduction = (boundary.conducting_mask >> index) & 1u;
+        for (struct WatchedDelayedSwitch *entry = bit->delayed_switches; entry; entry = entry->next) {
+            if (!entry->deadline_collision) continue;
+            if (!resolved_deadlines) entry->conduction = SWITCH_UNOBSERVED;
+            entry->deadline_collision = 0;
+        }
+        if (watch->driver_forced || bits[offset] != 'x') {
+            flush_slot_drivers(bit, offset, time, bits, NULL);
+            free(bit->settled_drivers);
+            bit->settled_drivers = NULL;
+            continue;
+        }
+        if (!bit->switch_network && bit->net_change_tick == time) continue;
+        struct ContinuousDriverSample samples[MAX_RECORDED_DRIVERS];
+        struct DriverRoutes routes;
+        const size_t count = read_continuous_drivers(bit->net, samples, &routes, bit->delayed_switches, 1);
+        s_vpi_value resolved = { .format = vpiStrengthVal };
+        vpi_get_value(bit->net, &resolved);
+        if (count < 2 || resolved.format != vpiStrengthVal || !resolved.value.strength ||
+            resolved.value.strength->logic != vpiX ||
+            (!routes.uncertain_count && !matches_resolved_contention(samples, count, resolved.value.strength))) {
+            flush_slot_drivers(bit, offset, time, bits, NULL);
+            free(routes.definite);
+            continue;
+        }
+        if (bit->switch_network) {
+            char *next = driver_snapshot(bit, samples, count, &routes);
+            const int captured = next && bit->net_change_tick != time && bit->slot_driver_count > 1 &&
+                bit->slot_driver_count <= MAX_SLOT_DRIVER_SAMPLES &&
+                !strcmp(next, bit->slot_drivers[bit->slot_driver_count - 1]);
+            // Finish the combined settled record before writing separate snapshots.
+            if (captured && written) {
+                if (watch->width > 1) fputc(']', recording);
+                complete_driver_sample();
+                written = 0;
+            }
+            flush_slot_drivers(bit, offset, time, bits, captured ? next : NULL);
+            if (!next) {
+                free(routes.definite);
+                continue;
+            }
+            const int changed = !bit->settled_drivers || strcmp(bit->settled_drivers, next);
+            free(bit->settled_drivers);
+            bit->settled_drivers = next;
+            if (!changed || captured) {
+                free(routes.definite);
+                continue;
+            }
+        }
+        if (bit->net_change_tick == time || written == MAX_RECORDED_DRIVER_BITS) {
+            free(routes.definite);
+            continue;
+        }
+        if (!written) write_driver_sample_header(watch, time, bits);
+        if (watch->width == 1) {
+            fputs(",\"continuousDrivers\":", recording);
+        } else {
+            fputs(written ? "," : ",\"continuousDriverBits\":[", recording);
+            fprintf(recording, "{\"offset\":%d,\"drivers\":", offset);
+        }
+        write_driver_samples(recording, samples, count);
+        write_driver_routes(recording, &routes);
+        free(routes.definite);
+        if (watch->width > 1) fputc('}', recording);
+        ++written;
+    }
+    if (!written) return 0;
+    if (watch->width > 1) fputc(']', recording);
+    complete_driver_sample();
+    return 0;
+}
+
+static void schedule_driver_sample(struct WatchedDriverBit *bit) {
+    struct Watch *watch = bit->watch;
+    if (failed || !ready || !recording || !bit->registered) return;
+    bit->pending = 1;
+    if (watch->driver_sample_pending) return;
+    s_cb_data end_of_slot = {
+        .reason = cbReadOnlySynch, .cb_rtn = on_settled_driver_change,
+        .time = &zero_delay, .user_data = (PLI_BYTE8 *)watch,
+    };
+    vpiHandle registration = vpi_register_cb(&end_of_slot);
+    if (!registration)
+        recording_failed("settled driver callback unavailable for", watch->path);
+    else {
+        watch->driver_sample_pending = 1;
+        vpi_free_object(registration);
+    }
+}
+
+static PLI_INT32 on_driver_change(p_cb_data callback) {
+    schedule_driver_sample((struct WatchedDriverBit *)callback->user_data);
+    return 0;
+}
+
+static PLI_INT32 on_switch_endpoint_change(p_cb_data callback) {
+    struct WatchedDriverBit *bit = (struct WatchedDriverBit *)callback->user_data;
+    struct Watch *watch = bit->watch;
+    if (failed || !ready || !recording || !bit->registered || watch->driver_forced ||
+        bit->value != 'x' || !bit->settled_drivers || bit->slot_driver_count > MAX_SLOT_DRIVER_SAMPLES) return 0;
+    const uint64_t time = tick();
+    if (bit->net_change_tick == time) return 0;
+    // An endpoint change is observable after the simulator applies the switch.
+    // Check both the endpoint and the held net against their resolved strengths.
+    struct SwitchBoundary boundary = { 0 };
+    if (!resolve_switch_deadlines(bit->delayed_switches, &boundary, time, callback->obj)) return 0;
+    struct ContinuousDriverSample samples[MAX_RECORDED_DRIVERS];
+    struct DriverRoutes routes = { 0 };
+    size_t count = 0;
+    if (!collect_continuous_drivers(bit->net, samples, &count, &boundary, time, &routes) ||
+        count < 2 || *boundary.name) return 0;
+    s_vpi_value value = { .format = vpiStrengthVal };
+    vpi_get_value(bit->net, &value);
+    if (value.format != vpiStrengthVal || !value.value.strength || value.value.strength->logic != vpiX ||
+        !matches_resolved_contention(samples, count, value.value.strength)) return 0;
+    char *next = driver_snapshot(bit, samples, count, &routes);
+    if (!next) return 0;
+    const size_t index = bit->slot_driver_count;
+    const char *previous = index ? bit->slot_drivers[index - 1] : bit->settled_drivers;
+    if (!strcmp(previous, next) || index == MAX_SLOT_DRIVER_SAMPLES) {
+        if (strcmp(previous, next)) ++bit->slot_driver_count;
+        free(next);
+        return 0;
+    }
+    if (!bit->slot_drivers) bit->slot_drivers = calloc(MAX_SLOT_DRIVER_SAMPLES, sizeof(*bit->slot_drivers));
+    if (!bit->slot_drivers) {
+        free(next);
+        recording_failed("cannot allocate switch driver observations for", watch->path);
+        return 0;
+    }
+    bit->slot_drivers[bit->slot_driver_count++] = next;
+    schedule_driver_sample(bit);
+    return 0;
+}
+
+static int register_driver_callback(struct WatchedDriverBit *bit, vpiHandle object, int format,
+                                    PLI_INT32 (*observe)(p_cb_data)) {
+    s_vpi_value value = { .format = format };
+    s_cb_data change = {
+        .reason = cbValueChange, .cb_rtn = observe, .obj = object,
+        .time = &zero_delay, .value = &value, .user_data = (PLI_BYTE8 *)bit,
+    };
+    vpiHandle registration = vpi_register_cb(&change);
+    if (!registration) return 0;
+    vpi_free_object(registration);
+    return 1;
+}
+
+static PLI_INT32 on_delayed_switch_deadline(p_cb_data callback) {
+    struct WatchedDelayedSwitch *entry = (struct WatchedDelayedSwitch *)callback->user_data;
+    if (entry->timer) vpi_free_object(entry->timer);
+    entry->timer = NULL;
+    if (entry->conduction == entry->requested) return 0;
+    entry->prior_conduction = entry->conduction;
+    entry->conduction = entry->requested;
+    entry->effective_tick = tick();
+    schedule_driver_sample(entry->bit);
+    return 0;
+}
+
+static int update_delayed_switch(struct WatchedDelayedSwitch *entry, int value) {
+    if (entry->delay_unavailable) return 1;
+    const enum SwitchConduction target = value == vpi0 || value == vpi1
+        ? (value == (entry->active_high ? vpi1 : vpi0) ? SWITCH_CLOSED : SWITCH_OPEN)
+        : SWITCH_INDETERMINATE;
+    if (target == entry->requested) return 1;
+    const uint64_t time = tick();
+    const int pending_deadline = entry->timer && entry->due == time;
+    const int applied_deadline = entry->effective_tick == time;
+    if (entry->timer) {
+        if (!vpi_remove_cb(entry->timer)) return 0;
+        entry->timer = NULL;
+    }
+    entry->requested = target;
+    if (pending_deadline || applied_deadline) {
+        // Keep reconciling the same slot as controls reverse. The last edge
+        // also determines the deadline to retain if the switch still differs.
+        entry->deadline_collision = 1;
+        schedule_driver_sample(entry->bit);
+    }
+    if (target == entry->conduction && !entry->deadline_collision) return 1;
+    uint64_t duration, other;
+    // Consume the last delay observation before this edge. Reading the
+    // expression here can see a later assignment in the same VCS time slot.
+    const int use_both_delays = target == SWITCH_INDETERMINATE || entry->conduction == SWITCH_UNOBSERVED;
+    const int primary = target == SWITCH_INDETERMINATE ? SWITCH_OPEN : target;
+    if (!switch_delay_ticks(&entry->delays, primary, &duration) ||
+        (use_both_delays && !switch_delay_ticks(&entry->delays, 1 - primary, &other))) {
+        entry->conduction = -1;
+        entry->delay_unavailable = 1;
+        return 1;
+    }
+    if (use_both_delays && (target == SWITCH_INDETERMINATE ? other < duration : other > duration))
+        duration = other;
+    if (duration > UINT64_MAX - time) {
+        entry->conduction = -1;
+        entry->delay_unavailable = 1;
+        return 1;
+    }
+    if (!duration) {
+        if (entry->conduction != target) {
+            entry->prior_conduction = entry->conduction;
+            entry->effective_tick = time;
+        }
+        entry->conduction = target;
+        entry->deadline_collision = 0;
+        schedule_driver_sample(entry->bit);
+        return 1;
+    }
+    entry->due = time + duration;
+    entry->delay_time = (s_vpi_time) {
+        .type = vpiSimTime, .high = (uint32_t)(duration >> 32), .low = (uint32_t)duration,
+    };
+    s_cb_data timer = {
+        .reason = cbAfterDelay, .cb_rtn = on_delayed_switch_deadline,
+        .time = &entry->delay_time, .user_data = (PLI_BYTE8 *)entry,
+    };
+    entry->timer = vpi_register_cb(&timer);
+    return entry->timer != NULL;
+}
+
+static PLI_INT32 on_delayed_switch_control(p_cb_data callback) {
+    struct WatchedDelayedSwitch *entry = (struct WatchedDelayedSwitch *)callback->user_data;
+    if (!failed && ready && recording && entry->bit->registered &&
+        (!callback->value || callback->value->format != vpiScalarVal ||
+            !update_delayed_switch(entry, callback->value->value.scalar)))
+        recording_failed("cannot schedule delayed switch evidence for", entry->bit->watch->path);
+    return 0;
+}
+
+static PLI_INT32 on_switch_delay_change(p_cb_data callback) {
+    struct SwitchDelayOperand *operand = (struct SwitchDelayOperand *)callback->user_data;
+    operand->valid = read_switch_operand(operand, &operand->ticks);
+    return 0;
+}
+
+static int observe_switch_delays(struct SwitchDelays *delays) {
+    for (size_t index = 0; index < 2; ++index) {
+        struct SwitchDelayOperand *operand = &delays->operand[index];
+        if (!operand->dynamic) continue;
+        operand->valid = read_switch_operand(operand, &operand->ticks);
+        s_vpi_value value = { .format = vpiSuppressVal };
+        s_cb_data change = {
+            .reason = cbValueChange, .cb_rtn = on_switch_delay_change, .obj = operand->expression,
+            .time = &zero_delay, .value = &value, .user_data = (PLI_BYTE8 *)operand,
+        };
+        vpiHandle registration = vpi_register_cb(&change);
+        if (!registration) return 0;
+        vpi_free_object(registration);
+    }
+    return 1;
+}
+
+static int register_delayed_switch(struct WatchedDriverBit *bit, vpiHandle terminal, vpiHandle control,
+                                   int control_type) {
+    struct WatchedDelayedSwitch *entry = calloc(1, sizeof(*entry));
+    if (!entry) return 0;
+    vpiHandle primitive = vpi_handle(vpiPrimitive, terminal);
+    if (!primitive || !copy_vpi_string(entry->name, sizeof(entry->name), vpiFullName, primitive) ||
+        !init_switch_delays(primitive, &entry->delays)) {
+        if (primitive) vpi_free_object(primitive);
+        release_switch_delays(&entry->delays);
+        free(entry);
+        return 0;
+    }
+    const int type = vpi_get(vpiPrimType, primitive);
+    entry->primitive = primitive;
+    entry->active_high = type == vpiTranif1Prim || type == vpiRtranif1Prim;
+    entry->bit = bit;
+    entry->conduction = -1;
+    entry->requested = -1;
+    entry->effective_tick = UINT64_MAX;
+    s_vpi_value value = { .format = vpiScalarVal };
+    if (control_type != vpiConstant) {
+        s_cb_data change = {
+            .reason = cbValueChange, .cb_rtn = on_delayed_switch_control, .obj = control,
+            .time = &zero_delay, .value = &value, .user_data = (PLI_BYTE8 *)entry,
+        };
+        vpiHandle registration = vpi_register_cb(&change);
+        if (!registration) {
+            vpi_free_object(primitive);
+            release_switch_delays(&entry->delays);
+            free(entry);
+            return 0;
+        }
+        vpi_free_object(registration);
+    }
+    entry->next = bit->delayed_switches;
+    bit->delayed_switches = entry;
+    if (!observe_switch_delays(&entry->delays)) {
+        entry->delay_unavailable = 1;
+        return 0;
+    }
+    value.format = vpiScalarVal;
+    vpi_get_value(control, &value);
+    return value.format == vpiScalarVal && update_delayed_switch(entry, value.value.scalar);
+}
+
+static int register_switch_callbacks(struct WatchedDriverBit *bit, vpiHandle terminal, size_t local,
+                                     struct DriverNetwork *network) {
+    vpiHandle peer = NULL, primitive = NULL, control = NULL;
+    int resistive;
+    if (!switch_peer(terminal, network->nets[local], &peer, &primitive, &resistive, NULL, 0, &control))
+        return 0;
+    bit->switch_network = 1;
+    size_t index = 0;
+    while (index < network->count && !vpi_compare_objects(network->nets[index], peer)) ++index;
+    int valid = 1;
+    if (index < network->count) {
+        vpi_free_object(peer);
+    } else if (network->count < MAX_RECORDED_NETS) {
+        network->nets[network->count++] = peer;
+    } else {
+        vpi_free_object(peer);
+        valid = 0;
+    }
+    if (valid && control && local <= index) {
+        const int type = vpi_get(vpiType, control);
+        valid = type == vpiConstant || (vpi_get(vpiSize, control) == 1 &&
+            (type == vpiReg || type == vpiRegBit || type == vpiNet || type == vpiNetBit));
+        if (valid) {
+            vpiHandle delay = vpi_handle(vpiDelay, primitive);
+            if (delay) {
+                valid = register_delayed_switch(bit, terminal, control, type);
+                vpi_free_object(delay);
+            } else if (type != vpiConstant) {
+                valid = register_driver_callback(bit, control, vpiScalarVal, on_driver_change);
+            }
+            if (valid && type != vpiConstant && index && !(network->witnessed & (1u << index)) &&
+                register_driver_callback(bit, network->nets[index], vpiStrengthVal, on_switch_endpoint_change))
+                network->witnessed |= 1u << index;
+        }
+    }
+    if (control) vpi_free_object(control);
+    vpi_free_object(primitive);
+    return valid;
+}
+
+static int register_net_driver_changes(struct WatchedDriverBit *bit, size_t local, struct DriverNetwork *network,
+                                       size_t *driver_count) {
+    vpiHandle net = network->nets[local];
+    const int type = vpi_get(vpiType, net);
+    if (type != vpiNet && type != vpiNetBit) return 0;
+    const int expected = type == vpiNetBit ? vpiContAssignBit : vpiContAssign;
+    vpiHandle iterator = vpi_iterate(vpiDriver, net);
+    if (!iterator) return 0;
+    vpiHandle drivers[MAX_RECORDED_DRIVERS];
+    vpiHandle observed_ports[MAX_RECORDED_DRIVERS];
+    size_t count = 0;
+    size_t observed_count = 0;
+    for (vpiHandle driver; (driver = vpi_scan(iterator));) {
+        const int driver_type = vpi_get(vpiType, driver);
+        if (driver_type == vpiPrimTerm && vpi_get(vpiDirection, driver) == vpiInout) {
+            if (register_switch_callbacks(bit, driver, local, network)) continue;
+            vpi_free_object(iterator);
+            return 0;
+        }
+        const int primitive_output = driver_type == vpiPrimTerm && vpi_get(vpiDirection, driver) == vpiOutput;
+        const int port_output = type == vpiNet && driver_type == vpiPort &&
+            vpi_get(vpiDirection, driver) == vpiOutput && vpi_get(vpiSize, driver) == 1;
+        if ((driver_type != expected && !primitive_output && !port_output) ||
+            count + observed_count == MAX_RECORDED_DRIVERS) {
+            vpi_free_object(iterator);
+            return 0;
+        }
+        if (port_output) observed_ports[observed_count++] = driver;
+        else drivers[count++] = driver;
+    }
+    if (observed_count) {
+        size_t port_count = 0;
+        if (!collect_output_ports(net, observed_ports, observed_count, drivers + count,
+                                  MAX_RECORDED_DRIVERS - count, &port_count)) return 0;
+        count += port_count;
+    }
+    if (count > MAX_RECORDED_DRIVERS - *driver_count) return 0;
+    *driver_count += count;
+    for (size_t index = 0; index < count; ++index) {
+        const int port = vpi_get(vpiType, drivers[index]) == vpiPort;
+        vpiHandle object = port ? vpi_handle(vpiLowConn, drivers[index]) : drivers[index];
+        if (!object) return 0;
+        // VCS exposes individual child-side changes even when the parent net
+        // reports only one of its output-port drivers.
+        const int separate = !port || (vpi_get(vpiSize, object) == 1 && !vpi_compare_objects(object, net));
+        const int registered = separate &&
+            register_driver_callback(bit, object, port ? vpiScalarVal : vpiStrengthVal, on_driver_change);
+        if (port) vpi_free_object(object);
+        if (!registered) return 0;
+    }
+    return 1;
+}
+
+static void register_bit_driver_changes(struct WatchedDriverBit *bit) {
+    struct DriverNetwork network = { .nets = { bit->net }, .count = 1 };
+    size_t count = 0;
+    int valid = 1;
+    for (size_t index = 0; valid && index < network.count; ++index)
+        valid = register_net_driver_changes(bit, index, &network, &count);
+    for (size_t index = 1; index < network.count; ++index) vpi_free_object(network.nets[index]);
+    bit->registered = valid && (count >= 2 || (count == 1 && bit->switch_network));
+}
+
+static void register_driver_changes(struct Watch *watch) {
+    if (!is_resolved_wire(watch->object, vpi_get(vpiType, watch->object))) return;
+    struct PackedRange range = { 0, 0 };
+    if (watch->width > 1 && read_packed_range(watch->object, &range) != watch->width) return;
+    watch->driver_bits = calloc((size_t)watch->width, sizeof(*watch->driver_bits));
+    if (!watch->driver_bits) {
+        recording_failed("cannot allocate driver watches for", watch->path);
+        return;
+    }
+    const int step = range.left <= range.right ? 1 : -1;
+    for (int offset = 0; offset < watch->width; ++offset) {
+        struct WatchedDriverBit *bit = &watch->driver_bits[offset];
+        bit->watch = watch;
+        bit->net = watch->width == 1 ? watch->object :
+            vpi_handle_by_index(watch->object, range.left + step * offset);
+        if (bit->net) register_bit_driver_changes(bit);
+    }
 }
 
 static PLI_INT32 on_change(p_cb_data callback) {
-    const struct Watch *watch = (const struct Watch *)callback->user_data;
+    struct Watch *watch = (struct Watch *)callback->user_data;
     if (failed || !ready) return 0;
     const char *bits = packed_value(watch);
     if (!bits) return 0;
+    char event_bits[MAX_PACKED_WIDTH + 1];
+    const int with_sample = live && pending_advance && watch->sample_on_change;
+    if (with_sample) {
+        memcpy(event_bits, bits, (size_t)watch->width + 1);
+        bits = event_bits;
+        if (!read_sampled_values()) return 0;
+    }
     const uint64_t time = tick();
-    if ((recording && !write_change(recording, watch, bits, time, 0)) ||
-        (live && !write_change(stdout, watch, bits, time, 1)))
+    const uint64_t event_ordinal = ordinal;
+    if (record_drivers && watch->width == 1 && watch->driver_value != bits[0]) {
+        watch->driver_value = bits[0];
+        watch->driver_value_tick = time;
+    }
+    if (watch->driver_bits)
+        for (int offset = 0; offset < watch->width; ++offset) {
+            struct WatchedDriverBit *bit = &watch->driver_bits[offset];
+            if (bit->value == bits[offset]) continue;
+            bit->value = bits[offset];
+            bit->net_change_tick = time;
+            if (bit->switch_network) schedule_driver_sample(bit);
+        }
+    if ((recording && !write_change(recording, watch, bits, time, 0, 0)) ||
+        (live && !write_change(stdout, watch, bits, time, 1, with_sample)))
         recording_failed("cannot write value for", watch->path);
-    else
+    else {
         ++ordinal;
+#ifdef WAVE_WORKBENCH_VCS_NBA_TAGS
+        watch->prior_change = watch->last_change;
+        watch->last_change_tick = time;
+        watch->last_change = ordinal;
+        memcpy(watch->last_bits, bits, (size_t)watch->width + 1);
+#endif
+    }
 #ifdef WAVE_WORKBENCH_VCS_MODPORT_CALLBACKS
     if (!failed) observe_modport_change(watch, bits);
 #endif
+    if (!failed && live && pending_advance && watch->break_on_change &&
+        write_snapshot_at(0, SIGNAL_CHANGE, event_ordinal))
+        live_command_loop(SIGNAL_CHANGE, event_ordinal);
+    return 0;
+}
+
+static int register_watch_changes(struct Watch *watch) {
+    if (watch->reports_changes) return 1;
+    watch->time.type = vpiSimTime;
+    watch->value.format = vpiBinStrVal;
+    s_cb_data callback = {
+        .reason = cbValueChange, .cb_rtn = on_change, .obj = watch->object,
+        .time = &watch->time, .value = &watch->value,
+        .user_data = (PLI_BYTE8 *)watch,
+    };
+    watch->reports_changes = vpi_register_cb(&callback) != NULL;
+    return watch->reports_changes;
+}
+
+static PLI_INT32 on_override(p_cb_data callback) {
+    struct Watch *watch = (struct Watch *)callback->user_data;
+    if (failed || !ready || !recording) return 0;
+    watch->driver_forced = callback->reason == cbForce;
+    const char *bits = packed_value(watch);
+    if (!bits) return 0;
+    if (fprintf(recording,
+                "{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64
+                ",\"kind\":\"%s\",\"instance\":\"%.*s\",\"signal\":\"%s\",\"value\":\"%s\"}\n",
+                tick(), ordinal, callback->reason == cbForce ? "signal-forced" : "signal-released",
+                (int)(watch->signal - watch->path - 1), watch->path, watch->signal, bits) < 0)
+        recording_failed("cannot record force or release for", watch->path);
+    else
+        ++ordinal;
     return 0;
 }
 
@@ -1172,6 +3092,336 @@ struct InterfaceAccess {
     char signal[4097];
 };
 
+struct StatementIndex {
+    char bits[65];
+    int is_signed;
+};
+
+struct StatementSelection {
+    struct StatementIndex index;
+    struct StatementIndex prefix[MAX_PACKED_DIMENSIONS - 1];
+    size_t prefix_count;
+    int span_width;
+    int projected_width;
+    int width;
+    int direction;
+    int fixed_range;
+    int literal_part_operands;
+    int left;
+    int right;
+};
+
+static int is_statement_storage(int type) {
+    return type == vpiNet || type == vpiReg || type == vpiIntegerVar || type == vpiBitVar;
+}
+
+static int is_statement_bit_select(int type) {
+    return type == vpiBitSelect || type == vpiRegBit || type == vpiNetBit;
+}
+
+static const char *read_statement_bits(vpiHandle object, int maximum_width) {
+    const int width = vpi_get(vpiSize, object);
+    if (width <= 0 || width > maximum_width) return NULL;
+    s_vpi_value value = { .format = vpiBinStrVal };
+    vpi_get_value(object, &value);
+    const char *bits = value.value.str;
+    return bits && strlen(bits) == (size_t)width &&
+        strspn(bits, "01xzXZ") == (size_t)width ? bits : NULL;
+}
+
+static vpiHandle statement_index_handle(vpiHandle lhs) {
+    vpiHandle index = vpi_handle(vpiIndex, lhs);
+    if (!index) {
+        // VCS exposes the index of a projected packed reg through an iterator.
+        vpiHandle indices = vpi_iterate(vpiIndex, lhs);
+        if (indices) {
+            index = vpi_scan(indices);
+            if (index) vpi_free_object(indices);
+        }
+    }
+    return index;
+}
+
+static int statement_scalar_readable(vpiHandle object) {
+    if (!object) return 0;
+    const int type = vpi_get(vpiType, object);
+    if (is_statement_storage(type)) return !statement_index_handle(object);
+    return type == vpiConstant && vpi_get(vpiConstType, object) != vpiStringConst &&
+        vpi_get(vpiConstType, object) != vpiRealConst;
+}
+
+static const char *statement_bits(vpiHandle object, int maximum_width) {
+    return statement_scalar_readable(object) ? read_statement_bits(object, maximum_width) : NULL;
+}
+
+static int statement_index_expression(vpiHandle object, unsigned depth, unsigned *remaining, int *sign) {
+    if (!object || !depth || !*remaining) return 0;
+    --*remaining;
+    if (vpi_get(vpiType, object) != vpiOperation) {
+        if (!statement_scalar_readable(object)) return 0;
+        *sign = vpi_get(vpiSigned, object);
+        return *sign == 0 || *sign == 1;
+    }
+    int arity;
+    switch (vpi_get(vpiOpType, object)) {
+    case vpiMinusOp:
+    case vpiPlusOp:
+    case vpiBitNegOp:
+        arity = 1;
+        break;
+    case vpiAddOp:
+    case vpiSubOp:
+    case vpiMultOp:
+    case vpiBitAndOp:
+    case vpiBitOrOp:
+    case vpiBitXorOp:
+    case vpiBitXNorOp:
+        arity = 2;
+        break;
+    default:
+        return 0;
+    }
+    // Check the entire expression before reading it. A function, update, or
+    // unsupported operand anywhere in the tree makes the sample unavailable.
+    vpiHandle operands = vpi_iterate(vpiOperand, object);
+    if (!operands) return 0;
+    int signed_operands = 1;
+    for (int index = 0; index < arity; ++index) {
+        vpiHandle operand = vpi_scan(operands);
+        if (!operand) return 0;
+        int operand_sign;
+        if (!statement_index_expression(operand, depth - 1, remaining, &operand_sign)) {
+            vpi_free_object(operands);
+            return 0;
+        }
+        signed_operands &= operand_sign;
+    }
+    if (vpi_scan(operands)) {
+        vpi_free_object(operands);
+        return 0;
+    }
+    // VCS can omit vpiSigned on an operation. For these operators the
+    // expression is signed only when every operand is signed.
+    const int reported = vpi_get(vpiSigned, object);
+    *sign = reported == 0 || reported == 1 ? reported : signed_operands;
+    return 1;
+}
+
+static const char *statement_rhs_bits(vpiHandle object) {
+    if (!object) return NULL;
+    const int type = vpi_get(vpiType, object);
+    if ((is_statement_bit_select(type) || type == vpiPartSelect) &&
+        vpi_get(vpiConstantSelect, object) == 1) {
+        const vpiHandle parent = vpi_handle(vpiParent, object);
+        if (!parent || !is_statement_storage(vpi_get(vpiType, parent)) ||
+            statement_index_handle(parent)) return NULL;
+        return read_statement_bits(object, MAX_PACKED_WIDTH);
+    }
+    return statement_bits(object, MAX_PACKED_WIDTH);
+}
+
+static int statement_constant(vpiHandle object, int *result) {
+    if (!object || vpi_get(vpiType, object) != vpiConstant ||
+        vpi_get(vpiSize, object) > 32) return 0;
+    const char *bits = statement_bits(object, 32);
+    if (!bits || bits[strspn(bits, "01")]) return 0;
+    const int64_t magnitude = (int64_t)strtoull(bits, NULL, 2);
+    const int64_t value = *bits == '1' && vpi_get(vpiSigned, object) == 1
+        ? magnitude - (INT64_C(1) << strlen(bits)) : magnitude;
+    if (value < INT32_MIN || value > INT32_MAX) return 0;
+    *result = (int)value;
+    return 1;
+}
+
+static int sample_statement_index(vpiHandle object, struct StatementIndex *index) {
+    unsigned budget = 32;
+    if (!statement_index_expression(object, 8, &budget, &index->is_signed)) return 0;
+    const char *bits = read_statement_bits(object, 64);
+    if (!bits) return 0;
+    strcpy(index->bits, bits);
+    return 1;
+}
+
+static int sample_statement_prefix(vpiHandle lhs, size_t count, struct StatementIndex *prefix) {
+    while (count) {
+        lhs = vpi_handle(vpiParent, lhs);
+        if (!lhs || !sample_statement_index(statement_index_handle(lhs), &prefix[--count])) return 0;
+    }
+    return 1;
+}
+
+static void sample_statement_selection(vpiHandle lhs, size_t depth, struct StatementSelection *selection) {
+    if (!lhs || !depth ||
+        !sample_statement_prefix(lhs, depth - 1, selection->prefix)) return;
+    selection->prefix_count = depth - 1;
+    const int type = vpi_get(vpiType, lhs);
+    vpiHandle index = NULL;
+    vpiHandle width = NULL;
+    if (is_statement_bit_select(type) || type == vpiReg || type == vpiNet || type == vpiVarSelect) {
+        index = statement_index_handle(lhs);
+        if (statement_constant(index, &selection->left)) {
+            selection->right = selection->left;
+            selection->fixed_range = 1;
+            return;
+        }
+        selection->width = 1;
+        if (!is_statement_bit_select(type)) {
+            const int size = vpi_get(vpiSize, lhs);
+            if (size > 1 && size <= MAX_PACKED_WIDTH) selection->projected_width = size;
+        }
+    } else if (type == vpiIndexedPartSelect) {
+        index = vpi_handle(vpiBaseExpr, lhs);
+        width = vpi_handle(vpiWidthExpr, lhs);
+        const int direction = vpi_get(vpiIndexedPartSelectType, lhs);
+        selection->direction = direction == vpiPosIndexed ? 1 : direction == vpiNegIndexed ? -1 : 0;
+    } else if (type == vpiPartSelect) {
+        vpiHandle left = vpi_handle(vpiLeftRange, lhs);
+        vpiHandle right = vpi_handle(vpiRightRange, lhs);
+        const int literal_bounds = statement_constant(left, &selection->left) &&
+            statement_constant(right, &selection->right);
+        const int64_t span = literal_bounds ? llabs((int64_t)selection->left - selection->right) + 1 : 0;
+        const int size = vpi_get(vpiSize, lhs);
+        if (size > 0 && size <= MAX_PACKED_WIDTH) selection->span_width = size;
+        if (vpi_get(vpiConstantSelect, lhs) == 1 ||
+            (depth > 1 && span > 0 && span == size)) {
+            selection->fixed_range = span > 0 && span <= MAX_PACKED_WIDTH;
+            return;
+        }
+        if (depth > 1 && size == 0 && literal_bounds) {
+            // This handle can report either endpoints or base and width.
+            selection->literal_part_operands = 1;
+            return;
+        }
+        // VCS T-2022.06 exposes indexed selections as base and width on this handle.
+        // Resolve direction against the source assignment during replay.
+        index = left;
+        width = right;
+    }
+    if (width && !statement_constant(width, &selection->width)) return;
+    if (selection->width <= 0 || selection->width > MAX_PACKED_WIDTH) return;
+    if (!sample_statement_index(index, &selection->index)) *selection->index.bits = '\0';
+}
+
+static int read_override_coordinate(const char **cursor, int32_t *coordinate) {
+    const char *start = *cursor;
+    const char *digits = *start == '-' ? start + 1 : start;
+    if (*digits < '0' || *digits > '9') return 0;
+    char *end;
+    errno = 0;
+    const long value = strtol(start, &end, 10);
+    if (errno || value < INT32_MIN || value > INT32_MAX) return 0;
+    *coordinate = (int32_t)value;
+    *cursor = end;
+    return 1;
+}
+
+static void encode_override_coordinate(struct StatementIndex *index, int32_t coordinate) {
+    const uint32_t bits = (uint32_t)coordinate;
+    for (size_t bit = 0; bit < 32; ++bit)
+        index->bits[bit] = '0' + ((bits >> (31 - bit)) & 1);
+    index->bits[32] = '\0';
+    index->is_signed = 1;
+}
+
+static const char *skip_override_space(const char *cursor) {
+    while (isspace((unsigned char)*cursor)) ++cursor;
+    return cursor;
+}
+
+static int read_indexed_override(const char *cursor, int type, struct IndexedOverride *result) {
+    struct IndexedOverride parsed = { 0 };
+    while (*cursor == '[') {
+        cursor = skip_override_space(cursor + 1);
+        int32_t index;
+        if (!read_override_coordinate(&cursor, &index)) return 0;
+        cursor = skip_override_space(cursor);
+        if (*cursor == ']') {
+            if (parsed.prefix_count == MAX_PACKED_DIMENSIONS - 1) return 0;
+            parsed.prefix[parsed.prefix_count++] = index;
+            cursor = skip_override_space(cursor + 1);
+            continue;
+        }
+        if ((*cursor != '+' && *cursor != '-') || cursor[1] != ':') return 0;
+        parsed.base = index;
+        parsed.direction = *cursor == '+' ? 1 : -1;
+        cursor = skip_override_space(cursor + 2);
+        int32_t width;
+        if (!read_override_coordinate(&cursor, &width) || width <= 0 || width > MAX_PACKED_WIDTH) return 0;
+        cursor = skip_override_space(cursor);
+        if (*cursor != ']') return 0;
+        cursor = skip_override_space(cursor + 1);
+        if (type == vpiRelease) {
+            if (*cursor != ';' || *skip_override_space(cursor + 1)) return 0;
+        } else if (*cursor != '=') {
+            return 0;
+        }
+        parsed.width = (int)width;
+        *result = parsed;
+        return 1;
+    }
+    return 0;
+}
+
+static void find_decompiled_override(vpiHandle object, struct Statement *statement) {
+    // VCS can expose a constant indexed target in the decompiled statement
+    // even when vpiLhs is unavailable.
+    const char *text = vpi_get_str(vpiDecompile, object);
+    const char *keyword = statement->override_type == vpiForce ? "force" : "release";
+    const size_t length = strlen(keyword);
+    if (!text || strncmp(text, keyword, length) || !isspace((unsigned char)text[length])) return;
+    const char *lhs = skip_override_space(text + length);
+    const size_t scope_length = strlen(statement->scope);
+    for (size_t index = 0; index < watch_count; ++index) {
+        const struct Watch *watch = &watches[index];
+        const size_t name_length = strlen(watch->signal);
+        if (scope_length != (size_t)(watch->signal - watch->path - 1) ||
+            strncmp(watch->path, statement->scope, scope_length) ||
+            strncmp(lhs, watch->signal, name_length)) continue;
+        if (read_indexed_override(skip_override_space(lhs + name_length), statement->override_type,
+                                  &statement->indexed_override)) {
+            statement->watch = watch;
+            return;
+        }
+    }
+}
+
+static void sample_flattened_override_prefix(vpiHandle lhs, const struct Watch *watch,
+                                             struct StatementSelection *selection) {
+    if (!selection->fixed_range) return;
+    const int type = vpi_get(vpiType, lhs);
+    if (type != vpiPartSelect && !is_statement_bit_select(type)) return;
+    // VCS can skip the outer packed selections in vpiParent while retaining their
+    // exact constant indices in the select object's hierarchical name.
+    const char *name = vpi_get_str(vpiFullName, lhs);
+    const size_t base_length = strlen(watch->path);
+    if (!name || strncmp(name, watch->path, base_length)) return;
+    const char *suffix = name + base_length;
+    int32_t prefix[MAX_PACKED_DIMENSIONS - 1];
+    size_t count = 0;
+    while (*suffix == '[') {
+        ++suffix;
+        int32_t left;
+        if (!read_override_coordinate(&suffix, &left)) return;
+        int32_t right = left;
+        if (*suffix == ':') {
+            ++suffix;
+            if (!read_override_coordinate(&suffix, &right)) return;
+        }
+        if (*suffix != ']') return;
+        ++suffix;
+        if (*suffix == '\0') {
+            if (!count || left != selection->left || right != selection->right) return;
+            break;
+        }
+        if (left != right || count == MAX_PACKED_DIMENSIONS - 1) return;
+        prefix[count++] = left;
+    }
+    if (*suffix || !count) return;
+    for (size_t axis = 0; axis < count; ++axis)
+        encode_override_coordinate(&selection->prefix[axis], prefix[axis]);
+    selection->prefix_count = count;
+}
+
 static void resolve_interface_access(vpiHandle operand, struct InterfaceAccess *access) {
     const int type = operand ? vpi_get(vpiType, operand) : 0;
     vpiHandle port = type == vpiIODecl || type == vpiPort
@@ -1189,16 +3439,56 @@ static void resolve_interface_access(vpiHandle operand, struct InterfaceAccess *
 static int write_statement(FILE *stream, const struct Statement *statement,
                            uint64_t time, int framed,
                            const struct InterfaceAccess *read,
-                           const struct InterfaceAccess *write) {
+                           const struct InterfaceAccess *write,
+                           int lhs_unavailable,
+                           const char *rhs_sample,
+                           const char *target_sample,
+                           const struct StatementSelection *selection) {
     fprintf(stream, "%s{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64
-            ",\"kind\":\"assignment-entered\",\"instance\":\"%s\","
+            ",\"kind\":\"%s\",\"instance\":\"%s\","
             "\"statementId\":\"vcs-%zu\",\"writeKind\":\"%s\",\"statementSite\":{\"file\":",
             framed ? "wave-workbench {\"execution\":" : "",
-            time, ordinal, statement->scope, statement->id,
+            time, ordinal, statement->override_type == vpiForce ? "force-entered" :
+                statement->override_type == vpiRelease ? "release-entered" : "assignment-entered",
+            statement->scope, statement->id,
             statement->blocking ? "blocking" : "nonblocking");
     write_json_string(stream, statement->file);
-    fprintf(stream, ",\"line\":%d}", statement->line);
-    if (statement->signal) fprintf(stream, ",\"signal\":\"%s\"", statement->signal);
+    fprintf(stream, ",\"line\":%d", statement->line);
+    if (lhs_unavailable && statement->ambiguous_site) fputs(",\"ambiguous\":true", stream);
+    fputc('}', stream);
+    if (statement->watch) fprintf(stream, ",\"signal\":\"%s\"", statement->watch->signal);
+    if (lhs_unavailable) fputs(",\"lhsUnavailable\":true", stream);
+    if (rhs_sample) fprintf(stream, ",\"rhsSample\":\"%s\"", rhs_sample);
+    if (target_sample) fprintf(stream, ",\"targetValueAtEntry\":\"%s\"", target_sample);
+    if (statement->whole_width)
+        fprintf(stream, ",\"statementSelection\":{\"wholeWidth\":%d}", statement->whole_width);
+    else if (selection->fixed_range || selection->literal_part_operands ||
+             *selection->index.bits || selection->span_width) {
+        fputs(",\"statementSelection\":{", stream);
+        if (selection->fixed_range)
+            fprintf(stream, "\"range\":[%d,%d]", selection->left, selection->right);
+        else if (selection->literal_part_operands)
+            fprintf(stream, "\"partOperands\":[%d,%d]", selection->left, selection->right);
+        else if (*selection->index.bits) {
+            fprintf(stream, "\"indexBits\":\"%s\",\"signed\":%s,\"width\":%d",
+                    selection->index.bits, selection->index.is_signed ? "true" : "false", selection->width);
+            if (selection->direction)
+                fprintf(stream, ",\"direction\":\"%s\"", selection->direction > 0 ? "+:" : "-:");
+            if (selection->projected_width)
+                fprintf(stream, ",\"projectedWidth\":%d", selection->projected_width);
+        } else
+            fprintf(stream, "\"spanWidth\":%d", selection->span_width);
+        if (selection->prefix_count) {
+            fputs(",\"packedPrefix\":[", stream);
+            for (size_t i = 0; i < selection->prefix_count; ++i) {
+                const struct StatementIndex *index = &selection->prefix[i];
+                fprintf(stream, "%s{\"indexBits\":\"%s\",\"signed\":%s}",
+                        i ? "," : "", index->bits, index->is_signed ? "true" : "false");
+            }
+            fputc(']', stream);
+        }
+        fputc('}', stream);
+    }
     if (*read->instance || *write->instance) {
         const struct InterfaceAccess *accesses[] = { read, write };
         const char *directions[] = { "read", "write" };
@@ -1225,47 +3515,152 @@ static PLI_INT32 on_statement(p_cb_data callback) {
     const uint64_t time = tick();
     struct InterfaceAccess read = { { 0 }, { 0 } };
     struct InterfaceAccess write = { { 0 }, { 0 } };
-    resolve_interface_access(vpi_handle(vpiRhs, callback->obj), &read);
-    resolve_interface_access(vpi_handle(vpiLhs, callback->obj), &write);
-    if ((recording && !write_statement(recording, statement, time, 0, &read, &write)) ||
-        (live && !write_statement(stdout, statement, time, 1, &read, &write)))
+    vpiHandle rhs = vpi_handle(vpiRhs, callback->obj);
+    vpiHandle lhs = vpi_handle(vpiLhs, callback->obj);
+    if (!statement->override_type) {
+        resolve_interface_access(rhs, &read);
+        resolve_interface_access(lhs, &write);
+    }
+    struct StatementSelection selection = { 0 };
+    const struct IndexedOverride *override = &statement->indexed_override;
+    if (override->width) {
+        encode_override_coordinate(&selection.index, override->base);
+        selection.width = override->width;
+        selection.direction = override->direction;
+        selection.prefix_count = override->prefix_count;
+        for (size_t axis = 0; axis < override->prefix_count; ++axis)
+            encode_override_coordinate(&selection.prefix[axis], override->prefix[axis]);
+    } else if (statement->watch) {
+        sample_statement_selection(lhs, statement->selection_depth, &selection);
+        if (statement->override_type && statement->selection_depth == 1)
+            sample_flattened_override_prefix(lhs, statement->watch, &selection);
+    }
+    char target_sample[MAX_PACKED_WIDTH + 1] = { 0 };
+    if (statement->watch && !statement->watch->unpacked_count) {
+        const char *value = statement_bits(statement->watch->object, MAX_PACKED_WIDTH);
+        if (value) strcpy(target_sample, value);
+    }
+    const char *target = *target_sample ? target_sample : NULL;
+    const int lhs_unavailable = !lhs && statement->lhs_unavailable && !override->width;
+    const char *sample = statement->watch || (lhs_unavailable && !statement->ambiguous_site)
+        ? statement_rhs_bits(rhs) : NULL;
+    if ((recording && !write_statement(recording, statement, time, 0, &read, &write, lhs_unavailable, sample, target, &selection)) ||
+        (live && !write_statement(stdout, statement, time, 1, &read, &write, lhs_unavailable, sample, target, &selection)))
         recording_failed("cannot write assignment entry for", statement->scope);
     else
         ++ordinal;
     return 0;
 }
 
-static int write_snapshot(int done) {
+static void write_ranges(const struct PackedRange *ranges, size_t count) {
+    if (count == 1) {
+        fprintf(stdout, "\"range\":[%d,%d]", ranges[0].left, ranges[0].right);
+        return;
+    }
+    fputs("\"dimensions\":[", stdout);
+    for (size_t axis = 0; axis < count; ++axis)
+        fprintf(stdout, "%s[%d,%d]", axis ? "," : "", ranges[axis].left, ranges[axis].right);
+    fputc(']', stdout);
+}
+
+static int write_snapshot_at(int done, enum LivePhase phase, uint64_t event_ordinal) {
     static const char *units[] = { "s", "ms", "us", "ns", "ps", "fs" };
     static const int magnitudes[] = { 1, 10, 100 };
     const int unit = (2 - time_precision) / 3;
     // Buffer the frame until all reads pass so a VPI error cannot split it.
-    static char values[MAX_WATCHES][MAX_PACKED_WIDTH + 1];
-    for (size_t index = 0; index < watch_count; ++index) {
-        const char *bits = packed_value(&watches[index]);
-        if (!bits) return 0;
-        memcpy(values[index], bits, (size_t)watches[index].width + 1);
-    }
+    if (!read_sampled_values()) return 0;
     fprintf(stdout, "wave-workbench {\"snapshot\":{\"schemaVersion\":1,\"tick\":\"%" PRIu64
             "\",\"scale\":\"%d%s\",\"done\":%s,\"executionEvents\":%s,"
-            "\"valueChangeEvents\":true,\"statementEntryEvents\":%s,\"nbaCommitEvents\":%s,"
-            "\"modportCommitEvents\":%s,\"values\":{",
+            "\"valueChangeEvents\":true,\"signalChangeBreakpoints\":true,\"signalConditionSamples\":true,\"dynamicValueChangeEvents\":true,\"dynamicSignalChangeBreakpoints\":true,\"timeBreakpoints\":true,\"timeSlotEntryBreakpoints\":true,\"dynamicSampling\":true,\"sampleCatalogue\":true,\"statementEntryEvents\":%s,\"nbaCommitEvents\":%s,"
+            "\"modportCommitEvents\":%s,\"blockingCommitEvents\":%s,\"values\":",
             tick(), magnitudes[time_precision + 3 * unit], units[unit],
             done ? "true" : "false", dpi_execution ? "true" : "false",
             statement_count ? "true" : "false", nba_execution ? "true" : "false",
 #ifdef WAVE_WORKBENCH_VCS_MODPORT_CALLBACKS
-            "true");
+            "true",
+#else
+            "false",
+#endif
+#ifdef WAVE_WORKBENCH_VCS_BLOCKING_PARTS
+            dpi_execution ? "true" : "false");
 #else
             "false");
 #endif
-    for (size_t index = 0; index < watch_count; ++index)
-        fprintf(stdout, "%s\"%s\":\"%s\"", index ? "," : "",
-                watches[index].path, values[index]);
-    fputs("}}}\n", stdout);
+    write_sampled_values(stdout);
+    if (reported_watch_count < watch_count) {
+        int first = 1;
+        fputs(",\"sampleShapes\":{", stdout);
+        for (size_t index = reported_watch_count; index < watch_count; ++index) {
+            const struct Watch *watch = &watches[index];
+            if (!watch->has_shape) continue;
+            fprintf(stdout, "%s\"%s\":{\"signed\":%s", first ? "" : ",",
+                    watch->path, watch->is_signed ? "true" : "false");
+            if (watch->dimension_count) {
+                fputc(',', stdout);
+                write_ranges(watch->dimensions, watch->dimension_count);
+            }
+            if (watch->unpacked_count) {
+                fputs(",\"unpacked\":{", stdout);
+                write_ranges(watch->unpacked_ranges, watch->unpacked_count);
+                fprintf(stdout, ",\"twoState\":%s}", watch->unpacked_two_state ? "true" : "false");
+            }
+            fputc('}', stdout);
+            first = 0;
+        }
+        fputc('}', stdout);
+        reported_watch_count = watch_count;
+    }
+    fputc('}', stdout);
+    if (phase == SLOT_ENTRY) fputs(",\"timeSlotEntry\":true", stdout);
+    if (phase == SIGNAL_CHANGE) fprintf(stdout, ",\"signalChangePause\":%" PRIu64, event_ordinal);
+    fputs("}\n", stdout);
     return fflush(stdout) == 0 && !ferror(stdout);
 }
 
+static int write_snapshot(int done) {
+    return write_snapshot_at(done, SLOT_COMPLETE, 0);
+}
+
 static PLI_INT32 on_read_only(p_cb_data callback);
+static int watch_signal(const char *path, int slot_samples_only);
+static int valid_path(const char *path);
+
+static int sample_width(vpiHandle object) {
+    const int type = object ? vpi_get(vpiType, object) : 0;
+    if (type != vpiNet && type != vpiReg && type != vpiNetBit &&
+        type != vpiRegBit && type != vpiBitVar && type != vpiIntegerVar &&
+        type != vpiByteVar && type != vpiShortIntVar &&
+        type != vpiIntVar && type != vpiLongIntVar && type != vpiEnumVar &&
+        type != vpiPackedArrayVar && type != vpiPackedArrayNet &&
+        !(type == vpiStructVar && vpi_get(vpiPacked, object) == 1))
+        return 0;
+    const int width = vpi_get(vpiSize, object);
+    return width > 0 && width <= MAX_PACKED_WIDTH ? width : 0;
+}
+
+static void sample_catalogue(const char *name) {
+    vpiHandle scope = *name && valid_path(name) ? vpi_handle_by_name((PLI_BYTE8 *)name, NULL) : NULL;
+    size_t count = 0;
+    const int relations[] = { vpiNet, vpiReg, vpiVariables };
+    fputs("wave-workbench {\"sampleCandidates\":[", stdout);
+    for (size_t relation = 0; scope && relation < sizeof(relations) / sizeof(*relations) && count < 1500; ++relation) {
+        vpiHandle iterator = vpi_iterate(relations[relation], scope);
+        if (!iterator) continue;
+        vpiHandle object;
+        while ((object = vpi_scan(iterator))) {
+            if (!sample_width(object)) continue;
+            const char *path = vpi_get_str(vpiFullName, object);
+            if (!path || !*path || !valid_path(path)) continue;
+            fprintf(stdout, "%s\"%s\"", count ? "," : "", path);
+            if (++count == 1500) {
+                vpi_free_object(iterator);
+                break;
+            }
+        }
+    }
+    puts("]}");
+    fflush(stdout);
+}
 
 static PLI_INT32 on_next_slot(p_cb_data callback) {
     (void)callback;
@@ -1275,6 +3670,79 @@ static PLI_INT32 on_next_slot(p_cb_data callback) {
     if (!vpi_register_cb(&entry))
         recording_failed("read-only time-slot callback unavailable", "");
     return 0;
+}
+
+static PLI_INT32 on_breakpoint_time(p_cb_data callback) {
+    free((void *)callback->user_data);
+    return 0;
+}
+
+struct SlotEntry {
+    struct SlotEntry *next;
+    uint64_t tick;
+    s_vpi_time time;
+};
+static struct SlotEntry *slot_entries;
+
+static PLI_INT32 on_slot_entry(p_cb_data callback) {
+    struct SlotEntry *entry = (struct SlotEntry *)callback->user_data;
+    struct SlotEntry **cursor = &slot_entries;
+    while (*cursor && *cursor != entry) cursor = &(*cursor)->next;
+    if (*cursor) *cursor = entry->next;
+    const uint64_t target = entry->tick;
+    free(entry);
+    if (failed || !pending_advance) return 0;
+    if (tick() != target) {
+        recording_failed("VCS invoked a time breakpoint at the wrong tick", "");
+        return 0;
+    }
+    if (write_snapshot_at(0, SLOT_ENTRY, 0)) live_command_loop(SLOT_ENTRY, 0);
+    return 0;
+}
+
+static int schedule_breakpoint_time(const char *argument, int slot_entry) {
+    char *end = NULL;
+    errno = 0;
+    const uint64_t target = strtoull(argument, &end, 10);
+    const uint64_t current = tick();
+    if (errno || !isdigit((unsigned char)*argument) ||
+        strcmp(end, "\n") || target <= current)
+        return 0;
+    if (slot_entry) {
+        for (struct SlotEntry *it = slot_entries; it; it = it->next)
+            if (it->tick == target) return 1;
+        struct SlotEntry *entry = malloc(sizeof(*entry));
+        if (!entry) return 0;
+        *entry = (struct SlotEntry) {
+            .next = slot_entries, .tick = target,
+            .time = { .type = vpiSimTime, .high = (uint32_t)(target >> 32), .low = (uint32_t)target },
+        };
+        s_cb_data start = {
+            .reason = cbAtStartOfSimTime, .cb_rtn = on_slot_entry, .time = &entry->time,
+            .user_data = (PLI_BYTE8 *)entry,
+        };
+        if (!vpi_register_cb(&start)) {
+            free(entry);
+            return 0;
+        }
+        slot_entries = entry;
+        return 1;
+    }
+    const uint64_t delay = target - current;
+    s_vpi_time *time = malloc(sizeof(*time));
+    if (!time) return 0;
+    *time = (s_vpi_time) {
+        .type = vpiSimTime, .high = (uint32_t)(delay >> 32), .low = (uint32_t)delay,
+    };
+    s_cb_data entry = {
+        .reason = cbAfterDelay, .cb_rtn = on_breakpoint_time, .time = time,
+        .user_data = (PLI_BYTE8 *)time,
+    };
+    if (!vpi_register_cb(&entry)) {
+        free(time);
+        return 0;
+    }
+    return 1;
 }
 
 static PLI_INT32 on_read_only(p_cb_data callback) {
@@ -1287,24 +3755,95 @@ static PLI_INT32 on_read_only(p_cb_data callback) {
         pending_advance = 0;
         if (!write_snapshot(0)) return 0;
     }
-    char command[16];
+    live_command_loop(SLOT_COMPLETE, 0);
+    return 0;
+}
+
+static void live_command_loop(enum LivePhase phase, uint64_t event_ordinal) {
+    char command[4110];
     while (fgets(command, sizeof(command), stdin)) {
         if (!strcmp(command, "current\n")) {
-            if (!write_snapshot(0)) return 0;
+            if (!write_snapshot_at(0, phase, event_ordinal)) return;
+        } else if (!strncmp(command, "signals ", 8)) {
+            const size_t size = strlen(command);
+            if (size <= 9 || command[size - 1] != '\n') {
+                recording_failed("invalid live sampling catalogue command", "");
+                return;
+            }
+            command[size - 1] = '\0';
+            sample_catalogue(command + 8);
+        } else if (!strncmp(command, "sample ", 7)) {
+            const size_t size = strlen(command);
+            if (size <= 8 || command[size - 1] != '\n') {
+                recording_failed("invalid live sampling command", "");
+                return;
+            }
+            command[size - 1] = '\0';
+            char *path = malloc(size - 7);
+            if (path) memcpy(path, command + 7, size - 7);
+            const size_t previous_count = watch_count;
+            if (!path || !watch_signal(path, 1)) {
+                free(path);
+                puts("wave-workbench {\"sampleError\":\"VCS cannot sample this packed signal or the watch limit was reached.\"}");
+                fflush(stdout);
+                continue;
+            }
+            if (watch_count == previous_count) free(path);
+            if (!write_snapshot_at(0, phase, event_ordinal)) return;
+        } else if (!strncmp(command, "watch-change ", 13)) {
+            const char *argument = command + 13;
+            char *end = NULL;
+            errno = 0;
+            const unsigned long index = strtoul(argument, &end, 10);
+            if (errno || !isdigit((unsigned char)*argument) || strcmp(end, "\n") || index >= watch_count ||
+                !register_watch_changes(&watches[index])) {
+                puts("wave-workbench {\"sampleError\":\"VCS cannot register a live value-change callback for this signal.\"}");
+                fflush(stdout);
+                continue;
+            }
+            if (!write_snapshot_at(0, phase, event_ordinal)) return;
+        } else if (!strncmp(command, "condition-mask ", 15) || !strncmp(command, "break-mask ", 11)) {
+            const int change_pause = command[0] == 'b';
+            const char *argument = command + (change_pause ? 11 : 15);
+            char *end = NULL;
+            errno = 0;
+            const uint64_t mask = strtoull(argument, &end, 16);
+            if (errno || !isxdigit((unsigned char)*argument) || strcmp(end, "\n") ||
+                (watch_count < 64 && mask >> watch_count)) {
+                puts("wave-workbench {\"sampleError\":\"Invalid VCS condition sampling mask.\"}");
+                fflush(stdout);
+                continue;
+            }
+            for (size_t index = 0; index < watch_count; ++index) {
+                if (change_pause) watches[index].break_on_change = (mask >> index) & 1;
+                else watches[index].sample_on_change = (mask >> index) & 1;
+            }
+            if (!write_snapshot_at(0, phase, event_ordinal)) return;
+        } else if (!strncmp(command, "schedule ", 9) || !strncmp(command, "schedule-entry ", 15)) {
+            const int before = command[8] == '-';
+            if (!schedule_breakpoint_time(command + (before ? 15 : 9), before)) {
+                puts("wave-workbench {\"sampleError\":\"VCS could not schedule an exact simulation time breakpoint.\"}");
+                fflush(stdout);
+                continue;
+            }
+            if (!write_snapshot_at(0, phase, event_ordinal)) return;
         } else if (!strcmp(command, "advance\n")) {
+            if (phase != SLOT_COMPLETE) {
+                pending_advance = 1;
+                return;
+            }
             s_cb_data entry = {
                 .reason = cbNextSimTime, .cb_rtn = on_next_slot, .time = &zero_delay,
             };
             if (vpi_register_cb(&entry)) pending_advance = 1;
             else recording_failed("next time-slot callback unavailable", "");
-            return 0;
+            return;
         } else {
             recording_failed("invalid live simulation command", "");
-            return 0;
+            return;
         }
     }
     vpi_control(vpiFinish, 0);
-    return 0;
 }
 
 static PLI_INT32 on_end(p_cb_data callback) {
@@ -1334,48 +3873,122 @@ static int valid_path(const char *path) {
     return strlen(path) <= 4096;
 }
 
-static int watch_signal(const char *path) {
+static int64_t read_packed_range(vpiHandle range, struct PackedRange *bounds) {
+    vpiHandle left = vpi_handle(vpiLeftRange, range);
+    vpiHandle right = vpi_handle(vpiRightRange, range);
+    int64_t width = 0;
+    if (left && right) {
+        s_vpi_value bound = { .format = vpiIntVal };
+        vpi_get_value(left, &bound);
+        bounds->left = bound.value.integer;
+        vpi_get_value(right, &bound);
+        bounds->right = bound.value.integer;
+        width = llabs((int64_t)bounds->left - bounds->right) + 1;
+    }
+    if (left) vpi_free_object(left);
+    if (right) vpi_free_object(right);
+    return width;
+}
+
+static size_t read_declaration_ranges(vpiHandle object, int size, struct PackedRange *bounds) {
+    if (size <= 0) return 0;
+    vpiHandle iterator = vpi_iterate(vpiRange, object);
+    if (!iterator) return read_packed_range(object, &bounds[0]) == size ? 1 : 0;
+    size_t count = 0;
+    int64_t total = 1;
+    vpiHandle range;
+    while ((range = vpi_scan(iterator))) {
+        const int64_t width = count < MAX_PACKED_DIMENSIONS ? read_packed_range(range, &bounds[count]) : 0;
+        vpi_free_object(range);
+        if (width == 0 || width > size / total) {
+            vpi_free_object(iterator);
+            return 0;
+        }
+        total *= width;
+        ++count;
+    }
+    return total == size ? count : 0;
+}
+
+static void read_unpacked_element(struct Watch *watch, int type) {
+    const char *suffix = strchr(watch->signal, '[');
+    if (!suffix) return;
+    vpiHandle parent = vpi_handle(vpiParent, watch->object);
+    if (!parent) return;
+    if (vpi_get(vpiType, parent) == vpiRegArray &&
+        vpi_get(vpiArrayType, parent) == vpiStaticArray) {
+        const char *name = vpi_get_str(vpiFullName, parent);
+        if (name && strlen(name) == (size_t)(suffix - watch->path) &&
+            !strncmp(watch->path, name, (size_t)(suffix - watch->path))) {
+            const size_t count = read_declaration_ranges(parent, vpi_get(vpiSize, parent), watch->unpacked_ranges);
+            size_t axis = 0;
+            for (; axis < count && *suffix == '['; ++axis) {
+                char *end;
+                errno = 0;
+                const long index = strtol(suffix + 1, &end, 10);
+                const struct PackedRange bounds = watch->unpacked_ranges[axis];
+                if (errno || end == suffix + 1 || *end != ']' ||
+                    (index < bounds.left && index < bounds.right) ||
+                    (index > bounds.left && index > bounds.right)) break;
+                suffix = end + 1;
+            }
+            if (axis == count && *suffix == '\0') {
+                watch->unpacked_count = count;
+                watch->unpacked_two_state = type == vpiBitVar;
+            }
+        }
+    }
+    vpi_free_object(parent);
+}
+
+static void read_watch_shape(struct Watch *watch) {
+    const int type = vpi_get(vpiType, watch->object);
+    if (type != vpiNet && type != vpiReg && type != vpiBitVar &&
+        type != vpiIntegerVar && type != vpiByteVar && type != vpiShortIntVar &&
+        type != vpiIntVar && type != vpiLongIntVar &&
+        type != vpiPackedArrayVar && type != vpiPackedArrayNet)
+        return;
+    const int sign = vpi_get(vpiSigned, watch->object);
+    if (sign != 0 && sign != 1) return;
+    watch->has_shape = 1;
+    watch->is_signed = sign;
+    read_unpacked_element(watch, type);
+
+    watch->dimension_count = read_declaration_ranges(watch->object, watch->width, watch->dimensions);
+}
+
+static int watch_signal(const char *path, int slot_samples_only) {
     const char *separator = strrchr(path, '.');
     if (!separator || separator == path || !separator[1] || !valid_path(path)) {
-        recording_failed("invalid signal path", path);
+        if (!slot_samples_only) recording_failed("invalid signal path", path);
         return 0;
     }
     for (size_t index = 0; index < watch_count; ++index)
         if (!strcmp(path, watches[index].path)) return 1;
     if (watch_count == MAX_WATCHES) {
-        recording_failed("signal selection exceeds the callback budget", path);
+        if (!slot_samples_only) recording_failed("signal selection exceeds the callback budget", path);
         return 0;
     }
     vpiHandle object = vpi_handle_by_name((PLI_BYTE8 *)path, NULL);
-    int type = object ? vpi_get(vpiType, object) : 0;
-    if (type != vpiNet && type != vpiReg && type != vpiNetBit &&
-        type != vpiRegBit && type != vpiBitVar && type != vpiIntegerVar &&
-        type != vpiByteVar && type != vpiShortIntVar &&
-        type != vpiIntVar && type != vpiLongIntVar && type != vpiEnumVar) {
-        recording_failed("packed net or variable unavailable", path);
+    const int width = sample_width(object);
+    if (!width) {
+        if (!slot_samples_only) recording_failed("packed net or variable unavailable", path);
         return 0;
     }
-    const int width = vpi_get(vpiSize, object);
-    if (width < 1 || width > MAX_PACKED_WIDTH) {
-        recording_failed("packed width outside the supported range for", path);
-        return 0;
+    if (slot_samples_only) {
+        s_vpi_value initial = { .format = vpiBinStrVal };
+        vpi_get_value(object, &initial);
+        const char *bits = initial.value.str;
+        if (!bits || strlen(bits) != (size_t)width ||
+            bits[strspn(bits, "01xzXZ")] != '\0') return 0;
     }
     struct Watch *watch = &watches[watch_count];
     watch->path = path;
     watch->signal = separator + 1;
     watch->width = width;
     watch->object = object;
-    watch->time.type = vpiSimTime;
-    watch->value.format = vpiBinStrVal;
-    s_cb_data callback = {
-        .reason = cbValueChange,
-        .cb_rtn = on_change,
-        .obj = object,
-        .time = &watch->time,
-        .value = &watch->value,
-        .user_data = (PLI_BYTE8 *)watch,
-    };
-    if (!vpi_register_cb(&callback)) {
+    if (live) read_watch_shape(watch);
+    if (!slot_samples_only && !register_watch_changes(watch)) {
         recording_failed("value-change callback unavailable for", path);
         return 0;
     }
@@ -1402,17 +4015,36 @@ static void watch_assignment(vpiHandle object, const char *scope) {
     statement->line = line;
     statement->id = statement_count;
     statement->blocking = vpi_get(vpiBlocking, object);
+    const int type = vpi_get(vpiType, object);
+    statement->override_type = type == vpiForce || type == vpiRelease ? type : 0;
     vpiHandle lhs = vpi_handle(vpiLhs, object);
-    if (lhs) {
+    statement->lhs_unavailable = lhs == NULL;
+    for (size_t depth = 0; lhs && depth <= MAX_PACKED_DIMENSIONS; ++depth) {
         for (size_t index = 0; index < watch_count; ++index) {
             const struct Watch *watch = &watches[index];
             if (strlen(scope) == (size_t)(watch->signal - watch->path - 1) &&
                 !strncmp(watch->path, scope, strlen(scope)) &&
                 vpi_compare_objects(lhs, watch->object)) {
-                statement->signal = watch->signal;
+                statement->watch = watch;
+                statement->selection_depth = depth;
+                if (!depth && is_statement_storage(vpi_get(vpiType, lhs)))
+                    statement->whole_width = watch->width;
                 break;
             }
         }
+        if (statement->watch) break;
+        const int type = vpi_get(vpiType, lhs);
+        if (type != vpiPartSelect && type != vpiIndexedPartSelect && type != vpiVarSelect &&
+            !is_statement_bit_select(type) &&
+            !((type == vpiReg || type == vpiNet) && (depth || statement_index_handle(lhs)))) break;
+        lhs = vpi_handle(vpiParent, lhs);
+    }
+    if (statement->override_type && !statement->watch && statement->lhs_unavailable)
+        find_decompiled_override(object, statement);
+    if (statement->override_type && !statement->watch) {
+        free(statement->file);
+        memset(statement, 0, sizeof(*statement));
+        return;
     }
     s_cb_data entry = {
         .reason = cbStmt, .cb_rtn = on_statement, .obj = object,
@@ -1433,6 +4065,10 @@ static void visit_statement(vpiHandle statement, const char *scope, unsigned dep
         return;
     }
     switch (vpi_get(vpiType, statement)) {
+    case vpiForce:
+    case vpiRelease:
+        if (record_overrides && !live) watch_assignment(statement, scope);
+        break;
     case vpiAssignment:
         watch_assignment(statement, scope);
         break;
@@ -1499,6 +4135,15 @@ static void watch_statement_scope(const char *scope) {
         recording_failed("no supported procedural assignments in", scope);
 }
 
+static void write_statement_scopes(FILE *stream) {
+    fputs("\"statementScopes\":[", stream);
+    for (size_t index = 0; index < statement_scope_count; ++index) {
+        if (index) fputc(',', stream);
+        write_json_string(stream, statement_scopes[index]);
+    }
+    fputc(']', stream);
+}
+
 static int write_recording_header(void) {
     if (fprintf(recording, "{\"type\":\"vpi-capture\",\"timePrecision\":%d,",
                 time_precision) < 0)
@@ -1509,6 +4154,10 @@ static int write_recording_header(void) {
             WAVE_WORKBENCH_PROBES_SHA256) < 0)
         return 0;
 #endif
+    if (statement_scope_count && !dpi_execution) {
+        write_statement_scopes(recording);
+        fputc(',', recording);
+    }
     if (fprintf(recording, "\"observationCoverage\":{\"start\":\"%" PRIu64
                 "\",\"signals\":[", tick()) < 0)
         return 0;
@@ -1526,6 +4175,7 @@ static PLI_INT32 on_start(p_cb_data callback) {
     (void)callback;
     static const char output_arg[] = "+wave_execution_events=";
     static const char watch_arg[] = "+wave_watch=";
+    static const char stop_arg[] = "+wave_break_on_change=";
     static const char scope_arg[] = "+wave_statement_scope=";
     const char *live_mode = getenv("WAVE_WORKBENCH_VPI_LIVE");
     live = live_mode && !strcmp(live_mode, "1");
@@ -1535,9 +4185,21 @@ static PLI_INT32 on_start(p_cb_data callback) {
         return 0;
     }
     const char *output = NULL;
-    for (int index = 0; index < info.argc; ++index)
+    for (int index = 0; index < info.argc; ++index) {
         if (!strncmp(info.argv[index], output_arg, sizeof(output_arg) - 1))
             output = info.argv[index] + sizeof(output_arg) - 1;
+        if (!strcmp(info.argv[index], "+wave_record_overrides"))
+            record_overrides = 1;
+        if (!strcmp(info.argv[index], "+wave_record_drivers")) {
+            record_drivers = 1;
+            record_overrides = 1;
+        }
+        if (!strcmp(info.argv[index], "+wave_record_driver_changes")) {
+            record_driver_changes = 1;
+            record_drivers = 1;
+            record_overrides = 1;
+        }
+    }
     if (!output && !live) return 0;
 #ifdef WAVE_WORKBENCH_VCS_PROBES
     dpi_execution = 1;
@@ -1557,17 +4219,61 @@ static PLI_INT32 on_start(p_cb_data callback) {
     }
     for (int index = 0; index < info.argc; ++index) {
         if (!strncmp(info.argv[index], watch_arg, sizeof(watch_arg) - 1) &&
-            !watch_signal(info.argv[index] + sizeof(watch_arg) - 1))
+            !watch_signal(info.argv[index] + sizeof(watch_arg) - 1, 0))
             return 0;
     }
     if (!watch_count) {
         recording_failed("select at least one +wave_watch signal", "");
         return 0;
     }
+    if (recording && record_overrides) {
+        for (size_t watch = 0; watch < watch_count; ++watch) {
+            s_cb_data callback = {
+                .reason = cbForce, .cb_rtn = on_override, .obj = watches[watch].object,
+                .time = &watches[watch].time, .value = &watches[watch].value,
+                .user_data = (PLI_BYTE8 *)&watches[watch],
+            };
+            const vpiHandle force = vpi_register_cb(&callback);
+            callback.reason = cbRelease;
+            if (!force || !vpi_register_cb(&callback)) {
+                recording_failed("force or release callback unavailable for", watches[watch].path);
+                return 0;
+            }
+        }
+    }
+    int has_change_breakpoints = 0;
+    if (live) {
+        for (int index = 0; index < info.argc; ++index) {
+            if (strncmp(info.argv[index], stop_arg, sizeof(stop_arg) - 1)) continue;
+            const char *path = info.argv[index] + sizeof(stop_arg) - 1;
+            size_t watch = 0;
+            while (watch < watch_count && strcmp(path, watches[watch].path)) ++watch;
+            if (watch == watch_count) {
+                recording_failed("value-change breakpoint requires a watched signal", path);
+                return 0;
+            }
+            watches[watch].break_on_change = 1;
+            has_change_breakpoints = 1;
+        }
+    }
     for (int index = 0; index < info.argc && !failed; ++index)
         if (!strncmp(info.argv[index], scope_arg, sizeof(scope_arg) - 1))
             watch_statement_scope(info.argv[index] + sizeof(scope_arg) - 1);
     if (failed) return 0;
+    // A source location can stand in for a missing handle only if it identifies
+    // a single registered statement of this kind in the elaborated scope.
+    for (size_t i = 0; i < statement_count; ++i) {
+        struct Statement *statement = &statements[i];
+        if (!statement->lhs_unavailable) continue;
+        for (size_t j = 0; j < statement_count; ++j) {
+            const struct Statement *other = &statements[j];
+            if (i != j && statement->line == other->line && statement->blocking == other->blocking &&
+                !strcmp(statement->scope, other->scope) && !strcmp(statement->file, other->file)) {
+                statement->ambiguous_site = 1;
+                break;
+            }
+        }
+    }
 #ifdef WAVE_WORKBENCH_VCS_NBA_TAGS
     if (!register_nba_targets()) return 0;
 #endif
@@ -1575,12 +4281,39 @@ static PLI_INT32 on_start(p_cb_data callback) {
         recording_failed("cannot write recording header", output);
         return 0;
     }
+    if (recording && record_driver_changes)
+        for (size_t watch = 0; watch < watch_count; ++watch)
+            register_driver_changes(&watches[watch]);
     ready = 1;
     if (live) {
+        if (statement_scope_count && !dpi_execution) {
+            fputs("wave-workbench {", stdout);
+            write_statement_scopes(stdout);
+            fputs("}\n", stdout);
+        }
+#ifdef WAVE_WORKBENCH_VCS_PROBES
+        if (getenv("WAVE_WORKBENCH_LIVE_WRITE_PROBES")) {
+            fputs("wave-workbench {\"writeProbes\":[", stdout);
+            int first = 1;
+            for (size_t index = 0; index < sizeof(probes) / sizeof(*probes); ++index) {
+                const struct Probe *probe = &probes[index];
+                if ((!strcmp(probe->kind, "blocking") || !strcmp(probe->kind, "nonblocking")) &&
+                    *probe->signal && *probe->statement) {
+                    fprintf(stdout, "%s{\"instance\":\"%s\",\"signal\":\"%s\",\"statementId\":\"%s\"}",
+                            first ? "" : ",", probe->instance, probe->signal, probe->statement);
+                    first = 0;
+                }
+            }
+            fputs("]}\n", stdout);
+        }
+#endif
         if (time_precision < -15 || time_precision > 0)
             recording_failed("unsupported simulation time precision", "");
-        else
+        else {
             on_next_slot(NULL);
+            // Bind project breakpoints before the initial HDL writes.
+            if (!failed && has_change_breakpoints) live_command_loop(SLOT_ENTRY, 0);
+        }
     }
     return 0;
 }

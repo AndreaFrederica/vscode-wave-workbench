@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const { Backend } = require("../dist/backend");
 const { VerilatorDesign } = require("../dist/verilator");
 const { readWaveProject, saveWaveProject } = require("../dist/project");
@@ -12,6 +13,56 @@ const { restoreView } = require("../dist/view-state");
 
 const fixture = process.env.WAVE_TEST_VERILATOR;
 const stress = process.env.WAVE_TEST_VERILATOR_LARGE;
+
+test("Verilator live build verification rejects replaced artifacts before launch", async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-live-build-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const tree = path.join(directory, "Vtop.tree.json");
+  const metadata = path.join(directory, "Vtop.tree.meta.json");
+  const program = path.join(directory, "harness");
+  const manifest = path.join(directory, "live-build.json");
+  const legacyManifest = path.join(directory, "legacy-build.json");
+  const executionLog = path.join(directory, "execution-source.jsonl");
+  fs.writeFileSync(tree, JSON.stringify({
+    type: "NETLIST",
+    modulesp: [{ type: "MODULE", name: "top", level: 1 }],
+  }));
+  fs.writeFileSync(metadata, '{"files":{}}\n');
+  fs.writeFileSync(program, "original harness");
+  const header = JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: "fixture",
+    waveformSha256: "0".repeat(64), scale: "1ns", statements: {},
+  }) + "\n";
+  fs.writeFileSync(executionLog, header);
+  const seal = (output, ...args) => execFileSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
+    "seal-live-build", program, tree, output, ...args,
+  ]);
+  seal(manifest, "--execution-log", executionLog);
+  seal(legacyManifest);
+  const debugger_ = new AutomationDebugger({
+    root: directory,
+    active: () => undefined,
+    start: () => assert.fail("Mismatched artifacts reached the harness launch."),
+    stop: () => {},
+  });
+  t.after(() => debugger_.dispose());
+  const launch = (verilatorBuildManifest = manifest) => debugger_.request({
+    command: "launch",
+    arguments: { program, verilatorTree: metadata, verilatorBuildManifest, executionLog },
+  }, AbortSignal.timeout(5000));
+  await assert.rejects(launch(legacyManifest), /Seal the execution source map/);
+  fs.appendFileSync(executionLog, "\n");
+  await assert.rejects(launch(), /execution source map SHA-256/);
+  fs.writeFileSync(executionLog, header);
+  fs.appendFileSync(metadata, "\n");
+  await assert.rejects(launch, /elaboration metadata SHA-256/);
+  fs.writeFileSync(metadata, '{"files":{}}\n');
+  fs.writeFileSync(program, "different harness");
+  await assert.rejects(launch, /harness executable differs/);
+});
+
 const startBackend = () =>
   new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"), {
     useVerdiLibraries: false,
@@ -110,6 +161,69 @@ test("large Verilator FST pages past preview and seeds held signals at late seek
   const design = await VerilatorDesign.open(path.join(stress, "Vtop.tree.json"), meta.signals, [stress]);
   assert.equal((await design.children("TOP.top")).length, 256);
   assert.equal((await design.resolve(scope + ".flipped[63:0]")).instance, scope);
+});
+
+test("sampled Verilator declarations require an unambiguous path and matching width", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sampled-declarations-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "Vtop.tree.json");
+  const variable = (name, dtypep) => ({ type: "VAR", name, dtypep });
+  fs.writeFileSync(filename, JSON.stringify({
+    type: "NETLIST",
+    modulesp: [{
+      type: "MODULE", name: "top", level: 1,
+      stmtsp: [
+        variable("state", "asc"),
+        variable("matrix", "matrix"),
+        variable("shortMatrix", "matrix"),
+        variable("rows", "rows"),
+        variable("grid", "grid"),
+        variable("flags", "flags"),
+        { type: "GENBLOCK", name: "top", stmtsp: [variable("state", "signed")] },
+        { type: "GENBLOCK", name: "lane[0]", stmtsp: [variable("delta", "signed")] },
+      ],
+    }],
+    miscsp: [{ type: "TYPETABLE", typesp: [
+      { type: "BASICDTYPE", addr: "asc", keyword: "logic", range: "4:7" },
+      { type: "BASICDTYPE", addr: "signed", keyword: "logic", range: "-2:1", signed: true },
+      { type: "PACKARRAYDTYPE", addr: "matrix", declRange: "[2:3]", refDTypep: "element" },
+      { type: "BASICDTYPE", addr: "element", keyword: "logic", range: "-2:1" },
+      { type: "UNPACKARRAYDTYPE", addr: "rows", declRange: "[-1:1]", refDTypep: "matrix" },
+      { type: "UNPACKARRAYDTYPE", addr: "grid", declRange: "[2:1]", refDTypep: "rows" },
+      { type: "UNPACKARRAYDTYPE", addr: "flags", declRange: "[0:1]", refDTypep: "bits" },
+      { type: "BASICDTYPE", addr: "bits", keyword: "bit", range: "4:7" },
+    ] }],
+  }));
+  fs.writeFileSync(filename.replace(".tree.json", ".tree.meta.json"), '{"files":{}}');
+  const design = await VerilatorDesign.open(filename, [], [directory]);
+  t.after(() => design.dispose());
+  const shapes = design.liveSignalShapes({
+    "TOP.state": "0000",
+    "TOP.matrix": "10100011",
+    "TOP.shortMatrix": "0011",
+    "TOP.rows[-1]": "10010011",
+    "TOP.rows[0]": "0000",
+    "TOP.rows[2]": "01010101",
+    "TOP.grid[2][-1]": "10010011",
+    "TOP.grid[0][-1]": "10010011",
+    "TOP.grid[2]": "10010011",
+    "TOP.flags[1]": "1010",
+    "TOP.top.state": "0000",
+    "TOP.top.lane[0].delta": "0000",
+    "TOP.lane[0].delta": "0",
+    "TOP.lane[1].delta": "0000",
+  });
+  assert.deepEqual([...shapes], [
+    ["TOP.state", { signed: false, range: [4, 7] }],
+    ["TOP.matrix", { signed: false, dimensions: [[2, 3], [-2, 1]] }],
+    ["TOP.rows[-1]", { signed: false, dimensions: [[2, 3], [-2, 1]], unpacked: { range: [-1, 1], twoState: false } }],
+    ["TOP.grid[2][-1]", {
+      signed: false, dimensions: [[2, 3], [-2, 1]],
+      unpacked: { dimensions: [[2, 1], [-1, 1]], twoState: false },
+    }],
+    ["TOP.flags[1]", { signed: false, range: [4, 7], unpacked: { range: [0, 1], twoState: true } }],
+    ["TOP.top.lane[0].delta", { signed: true, range: [-2, 1] }],
+  ]);
 });
 
 test("module schematic uses elaborated port references and follows generated instances", async (t) => {

@@ -9,7 +9,7 @@ use std::{
 #[derive(Deserialize)]
 pub struct LiveSample {
     pub tick: String,
-    pub values: Vec<String>,
+    pub values: Vec<Option<String>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -31,6 +31,8 @@ pub struct Vcd {
     data: HashMap<String, Events>,
     pub end: u64,
     pub scale: String,
+    pub end_of_slot_capture: bool,
+    live_added: usize,
 }
 pub fn parse_vcd(text: &str) -> Result<Vcd, String> {
     let mut v = Vcd {
@@ -67,6 +69,9 @@ pub fn parse_vcd(text: &str) -> Result<Vcd, String> {
                     scopes.pop();
                 }
                 "$timescale" => v.scale = args.join(""),
+                "$comment" if args == ["wave-workbench-live-slot-samples"] => {
+                    v.end_of_slot_capture = true;
+                }
                 "$var" if args.len() >= 4 => {
                     let width: u32 = args[1].parse().map_err(|_| "Invalid VCD width")?;
                     if width > 65536 || width == 0 {
@@ -142,6 +147,38 @@ pub fn window(events: &[(u64, String)], start: u64, end: u64, limit: usize) -> (
 }
 
 impl Vcd {
+    pub fn add_live_signal(&mut self, path: &str, width: u32) -> Result<usize, String> {
+        let (scope, name) = path.rsplit_once('.').ok_or("Invalid live signal path")?;
+        if scope.is_empty()
+            || name.is_empty()
+            || !(1..=65536).contains(&width)
+            || self.signals.len() >= 512
+        {
+            return Err("Invalid live signal width, path or channel count".into());
+        }
+        if self
+            .signals
+            .iter()
+            .any(|signal| signal.scope == scope && signal.name == name)
+        {
+            return Err("The channel is already sampled".into());
+        }
+        let index = self.signals.len();
+        let id = format!("live-{index}");
+        self.signals.push(Signal {
+            id: id.clone(),
+            scope: scope.into(),
+            name: name.into(),
+            width,
+            supported: true,
+            real: false,
+            unit: None,
+        });
+        self.data.insert(id, Vec::new());
+        self.live_added += 1;
+        Ok(index)
+    }
+
     pub fn append_live(
         &mut self,
         file: &mut std::fs::File,
@@ -161,7 +198,10 @@ impl Vcd {
             if tick != end {
                 text.push_str(&format!("#{tick}\n"));
             }
-            for (signal, bits) in self.signals.iter().zip(sample.values) {
+            for (index, (signal, bits)) in self.signals.iter().zip(sample.values).enumerate() {
+                let Some(bits) = bits else {
+                    continue;
+                };
                 if bits.len() != signal.width as usize
                     || !bits.bytes().all(|c| matches!(c, b'0' | b'1' | b'x' | b'z'))
                 {
@@ -173,12 +213,16 @@ impl Vcd {
                     continue;
                 }
                 // A batch may revise the current slot. Retain its latest sample on normal queries.
-                text.push_str(&format!("b{bits} {}\n", signal.id));
+                // A dynamic channel has no declaration in the backing VCD.
+                if index < self.signals.len() - self.live_added {
+                    text.push_str(&format!("b{bits} {}\n", signal.id));
+                }
                 events.push((tick, bits));
             }
             end = tick;
         }
-        if text.is_empty() {
+        let changed = end != self.end || delta.values().any(|events| !events.is_empty());
+        if !changed {
             return Ok(false);
         }
         let original_size = file.metadata().map_err(|error| error.to_string())?.len();

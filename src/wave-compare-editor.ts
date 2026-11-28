@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import type { WaveTick } from "./shared/wave-tick";
+import { randomBytes } from "node:crypto";
+import { basename } from "node:path";
+import type * as vscode from "vscode";
+import { editWaveView } from "./wave-view-tools";
+import {
+  comparisonPlotRange,
+  comparisonReport,
+  createComparisonRunner,
+  comparisonSettingsFor,
+  referenceWindowFor,
+  type ComparisonResult,
+} from "./wave-compare-run";
+import {
+  comparisonSelection,
+  parseComparisonOptions,
+  saveComparisonProject,
+  type ComparisonProject,
+} from "./wave-compare-project";
+import { comparisonWaveSignal, comparisonWaveSignals, femtosecondsPerTick } from "./wave-compare";
+import { readNCompareRule } from "./wave-ncompare";
+import { mappedChangeOrders } from "./wave-ordered-projection";
+import { traceComparisonDivergence } from "./wave-divergence";
+import type { Viewer } from "./viewer";
+import type { createWaveFiles } from "./wave-files";
+import type { createWaveSourceNavigation } from "./wave-source-navigation";
+import type { createWaveTraceView } from "./wave-trace-view";
+import type { ReportError } from "./wave-extension-types";
+
+const escape = (value: string) =>
+  value.replace(
+    /[&<>"']/g,
+    (char) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        char
+      ]!,
+  );
+
+function resultPage(result: ComparisonResult, nonce: string) {
+  const failed = result.ruleDiagnostics?.length || result.nativeReport?.messages.some(item => item.code === "101");
+  const candidateScale = femtosecondsPerTick(result.candidate.scale);
+  const rows = result.differences
+    .map((item, index) => {
+      const pair = result.pairs[item.pair];
+      const { alignment } = comparisonSettingsFor(result, item.pair);
+      const offset = BigInt(alignment.candidateOffsetFs ?? "0");
+      const candidateSample = item.candidateSampleFs ?? (alignment.mode === "cycle"
+        ? String(BigInt(item.candidateTick) * candidateScale) : undefined);
+      const candidateStart = item.candidateStartFs ?? candidateSample ?? String(BigInt(item.startFs) - offset);
+      const candidateEnd = item.candidateEndFsExclusive ?? (candidateSample === undefined
+        ? String(BigInt(item.endFsExclusive) - offset) : candidateStart);
+      const referenceNegative = BigInt(item.endFsExclusive) < BigInt(item.startFs);
+      const candidateNegative = BigInt(candidateEnd) < BigInt(candidateStart);
+      const candidateTime = candidateStart === candidateEnd ? candidateStart : candidateStart + " → " + candidateEnd;
+      const value = (side: "reference" | "candidate") => {
+        const ordered = item.orderedChanges?.[side];
+        const stable =
+          side === "reference" ? item.referenceValue : item.candidateValue;
+        const order = item.changeOrders?.[side];
+        const evidence = item.nativeChangeEvidence?.[side];
+        return escape(ordered?.length ? ordered.join(" → ") : stable || "—") +
+          (order !== undefined ? (order === 0 ? " · 槽前" : " · 变化 " + order) :
+            evidence?.status === "ambiguous" ? " · 多个匹配变化" :
+            evidence?.status === "valueNotRecorded" ? " · 波形中无此值" :
+            evidence?.status === "unavailable" ? " · 变化序号不可用" : "");
+      };
+      return (
+        '<tr data-index="' +
+        index +
+        '">' +
+        '<td><button data-action="jump">' +
+        (item.cycle === undefined
+          ? item.startFs
+          : item.startFs + " · 拍 " + item.cycle) +
+        "</button>" + (item.nativeCode && item.nativeCode !== 510 ? " · " + item.nativeCode : "") + "</td>" +
+        "<td>" +
+        (item.orderedChanges && item.startFs === item.endFsExclusive
+          ? "同一时刻"
+          : item.cycle === undefined || item.endFsExclusive !== item.startFs
+            ? item.endFsExclusive
+            : "—") + (referenceNegative ? " · 负宽度" : "") +
+        "</td>" +
+        '<td title="' +
+        escape(pair.reference) +
+        '"><span class="signal">' +
+        escape(pair.reference) +
+        "</span>" +
+        value("reference") +
+        "</td>" +
+        '<td title="' +
+        escape(pair.candidate) +
+        '"><span class="signal">' +
+        escape(pair.candidate) +
+        "</span>" +
+        value("candidate") +
+        '<span class="candidate-time">' + escape(candidateTime + " fs") +
+        (candidateNegative ? " · 负宽度" : "") + "</span>" +
+        "</td></tr>"
+      );
+    })
+    .join("");
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
+    <style nonce="${nonce}">
+      body { color:var(--vscode-foreground); background:var(--vscode-editor-background); padding:1rem; }
+      header p, #status { color:var(--vscode-descriptionForeground); overflow-wrap:anywhere; }
+      .tools { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; margin:.65rem 0; }
+      [hidden] { display:none !important; }
+      button,input { font:inherit; padding:.3rem .5rem; border:1px solid var(--vscode-widget-border); }
+      input { color:var(--vscode-input-foreground); background:var(--vscode-input-background); width:100%; min-width:0; box-sizing:border-box; }
+      button { background:var(--vscode-button-secondaryBackground); color:var(--vscode-button-secondaryForeground); cursor:pointer; }
+      button:hover { background:var(--vscode-button-secondaryHoverBackground); }
+      th,td { text-align:left; padding:.4rem .6rem; border-bottom:1px solid var(--vscode-widget-border); }
+      td { overflow-wrap:anywhere; font-family:var(--vscode-editor-font-family); }
+      td:first-child button { white-space:nowrap; }
+      .signal { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; }
+      .candidate-time { display:block; font-size:.9em; }
+      table { width:100%; table-layout:fixed; border-collapse:collapse; }
+      @media (max-width:460px) {
+        th:nth-child(2),td:nth-child(2) { display:none; }
+        th:first-child { width:37%; }
+        th,td { padding:.35rem .25rem; }
+      }
+      tr.selected { background:var(--vscode-list-activeSelectionBackground); color:var(--vscode-list-activeSelectionForeground); }
+    </style></head><body>
+    <header><h2>波形比较</h2><p>基准 ${escape(result.reference.project)}<br>待测 ${escape(result.candidate.project)}</p></header>
+    <p>${failed ? "比较失败 · 比较信号 " + (result.nativeReport?.comparedSignals ?? 0) :
+      result.reason === "noOverlap" ? "两次运行没有重叠时间窗" :
+      result.differences.length + " 处差异" + (result.truncated ? "（结果已截断）" : "")}</p>
+    ${result.windows && result.windows.length > 1 ? "<details><summary>" + result.windows.length +
+      " 个已比较时间窗</summary><ul>" + result.windows.map(({ reference }) =>
+        "<li>" + escape(reference.startFs + "–" + reference.endFs + " fs") + "</li>").join("") +
+      "</ul></details>" : ""}
+    ${result.nativeReport ? "<p>Verdi nCompare 报告 · 比较信号 " + result.nativeReport.comparedSignals +
+      " · 差异记录 " + result.nativeReport.mismatches + "</p>" : result.groups ? "<p>使用各信号对的比较规则</p>" :
+      result.alignment.mode === "time" ? "<p>数字信号比较 · " + (result.digitalSampling === "ordered" ? "含同刻有序变化" : "槽末稳定值") + "</p>" : ""}
+    ${result.alignment.mode === "cycle" ? "<p>时钟边沿对齐 · 基准 " + result.alignment.referenceCycles + " 拍 · 待测 " + result.alignment.candidateCycles + " 拍" + (result.alignment.clockGap ? " · 比较覆盖不完整" : "") + "</p>" : ""}
+    <div class="tools"><input id="filter" aria-label="按信号、实例、时间或值筛选" placeholder="按信号、实例、时间或值筛选">
+    <button id="previous">上一个差异</button><button id="next">下一个差异</button>
+    ${rows ? '<button data-action="trace-divergence">追踪上游分叉</button>' : ""}
+    <button id="json">导出 JSON</button><button id="text">导出文本</button></div>
+    <div class="tools" id="actions" hidden>
+      <button data-action="jump">定位两边波形</button>
+      <button data-action="source-reference">基准源码</button><button data-action="source-candidate">待测源码</button>
+      <button data-action="trace-reference">追踪基准</button><button data-action="trace-candidate">追踪待测</button>
+    </div><p id="status" role="status"></p>
+    <table><thead><tr><th>基准开始 (fs)</th><th>基准结束，不含 (fs)</th><th>基准值</th><th>待测值和时间</th></tr></thead>
+    <tbody>${rows}</tbody></table>
+    ${result.stabilityViolations?.length
+      ? "<h3>稳定性违例</h3><ul>" + result.stabilityViolations.map((item, index) =>
+        '<li><button data-action="stability-jump" data-check="' + index + '">' +
+        escape((item.changeFs ?? item.startFs) + " fs") + "</button> " +
+        escape((item.side === "reference" ? "基准" : "待测") + " · " + result.pairs[item.pair][item.side] +
+          " · " + item.kind + " · " + item.startFs + "–" + item.endFs + " fs") + "</li>").join("") + "</ul>" : ""}
+    ${result.conditionExhaustions.length
+      ? "<h3>条件触发耗尽（533）</h3><ul>" + result.conditionExhaustions.map((item, index) =>
+        '<li><button data-action="condition-jump" data-check="' + index + '">' +
+        escape(item.startFs + " fs") + "</button> " +
+        escape((item.side === "reference" ? "基准" : "待测") + " · " + result.pairs[item.pair][item.side] +
+          " · " + item.startFs + "–" + item.endFs + " fs") + "</li>").join("") + "</ul>" : ""}
+    ${result.nativeReport?.messages.length ? "<h3>nCompare 消息</h3><ul>" + result.nativeReport.messages.map(item =>
+      "<li>" + escape([item.code, item.line, item.text].filter(part => part !== undefined).join(" · ")) + "</li>").join("") +
+      "</ul>" : ""}
+    ${result.ruleDiagnostics?.length ? "<h3>比较规则错误</h3><ul>" + result.ruleDiagnostics.map(item =>
+      "<li>" + escape([item.code, item.line === undefined ? undefined : "第 " + item.line + " 行",
+        item.side === undefined ? undefined : item.side === "reference" ? "基准" : "待测",
+        item.text].filter(part => part !== undefined).join(" · ")) +
+      "</li>").join("") + "</ul>" : ""}
+    ${
+      result.mappingIssues.length
+        ? "<h3>信号配对缺口</h3><ul>" +
+          result.mappingIssues
+            .map(
+              (issue) =>
+                "<li>" +
+                escape(
+                  [issue.rule + 1, issue.side, issue.signal, issue.reason]
+                    .filter(Boolean)
+                    .join(" · "),
+                ) +
+                "</li>",
+            )
+            .join("") +
+          "</ul>" +
+          (result.omittedMappingIssues
+            ? "<p>其余配对缺口 " + result.omittedMappingIssues + "</p>"
+            : "")
+        : ""
+    }
+    ${
+      result.issues.length
+        ? "<h3>比较缺口</h3><ul>" +
+          result.issues
+            .map(
+              (issue) =>
+                "<li>" +
+                escape(
+                  result.pairs[issue.pair].reference +
+                    " ↔ " +
+                    result.pairs[issue.pair].candidate +
+                    " · " +
+                    (issue.side ? issue.side + " · " : "") +
+                    issue.reason,
+                ) +
+                "</li>",
+            )
+            .join("") +
+          "</ul>"
+        : ""
+    }
+    <script nonce="${nonce}">
+      const host = acquireVsCodeApi();
+      const rows = Array.from(document.querySelectorAll("tbody tr"));
+      const actions = document.getElementById("actions");
+      let selected;
+      function select(row, action) {
+        if (!row) return;
+        selected?.classList.remove("selected");
+        selected = row;
+        row.classList.add("selected");
+        row.scrollIntoView({block:"nearest"});
+        actions.hidden = false;
+        host.postMessage({action, index:Number(row.dataset.index)});
+      }
+      document.getElementById("filter").oninput = (event) => {
+        const filter = event.target.value.toLowerCase().trim();
+        for (const row of rows) row.hidden = !row.textContent.toLowerCase().includes(filter);
+      };
+      function move(direction) {
+        const visible = rows.filter(row => !row.hidden);
+        const current = visible.indexOf(selected);
+        const index = current < 0 ? (direction > 0 ? 0 : visible.length - 1) : current + direction;
+        select(visible[index], "jump");
+      }
+      document.getElementById("previous").onclick = () => move(-1);
+      document.getElementById("next").onclick = () => move(1);
+      for (const format of ["json", "text"])
+        document.getElementById(format).onclick = () => host.postMessage({action:"export-" + format});
+      document.onclick = (event) => {
+        const button = event.target.closest("button[data-action]");
+        if (button?.dataset.check !== undefined)
+          host.postMessage({action: button.dataset.action, index: Number(button.dataset.check)});
+        else if (button) select(button.closest("tr") || selected || rows[0], button.dataset.action);
+      };
+      window.addEventListener("message", event => {
+        document.getElementById("status").textContent = event.data.message;
+      });
+    </script></body></html>`;
+}
+
+export function registerWaveComparison(
+  code: typeof vscode,
+  context: vscode.ExtensionContext,
+  files: Pick<
+    ReturnType<typeof createWaveFiles>,
+    "openWaveform" | "openProject"
+  >,
+  source: Pick<ReturnType<typeof createWaveSourceNavigation>, "openKdbSource">,
+  trace: Pick<ReturnType<typeof createWaveTraceView>, "showSignalTrace">,
+  traceContext: (
+    view: Viewer,
+    args: Record<string, unknown>,
+    operation: AbortSignal,
+  ) => Promise<unknown>,
+  log: (message: string) => void,
+  report: ReportError,
+) {
+  const panels = new Map<string, vscode.WebviewPanel>();
+  const linked = new Map<string, (viewer: Viewer, tick: WaveTick) => void>();
+  const rebound = new Map<string, (viewer: Viewer) => void>();
+  const windows = new Map<
+    string,
+    (viewer: Viewer, start: WaveTick, end: WaveTick) => void
+  >();
+  const runner = createComparisonRunner(
+    context,
+    (file) =>
+      code.workspace.getConfiguration("waveWorkbench", code.Uri.file(file)),
+    log,
+  );
+  const columns = [code.ViewColumn.One, code.ViewColumn.Two] as const;
+  async function pickChange(
+    entry: ComparisonResult["differences"][number],
+    side: "reference" | "candidate",
+  ) {
+    const evidence = entry.nativeChangeEvidence?.[side];
+    if (evidence?.status !== "ambiguous") return;
+    const tick = side === "reference" ? entry.referenceTick : entry.candidateTick;
+    const value = side === "reference" ? entry.referenceValue : entry.candidateValue;
+    return code.window.showQuickPick(evidence.orders.map(order => ({
+      label: order === 0 ? "槽前值" : "第 " + order + " 次变化",
+      description: "tick " + tick + " · " + value,
+      order,
+    })), { title: (side === "reference" ? "基准" : "待测") + " · 选择要追踪的匹配变化" });
+  }
+
+  function show(filename: string, project?: ComparisonProject) {
+    const existing = panels.get(filename);
+    if (existing) {
+      existing.reveal();
+      return;
+    }
+    const panel = code.window.createWebviewPanel(
+      "waveWorkbench.comparison",
+      basename(filename),
+      code.ViewColumn.Active,
+      { enableScripts: true, retainContextWhenHidden: true },
+    );
+    panels.set(filename, panel);
+    const controller = new AbortController();
+    let result: ComparisonResult | undefined;
+    let activePair: number | undefined;
+    let views: [Viewer, Viewer] | undefined;
+    let jumping = false;
+    const programmatic = new WeakMap<Viewer, string>();
+    const appliedWindow = new WeakMap<Viewer, string>();
+    rebound.set(filename, (viewer) => {
+      if (!views || jumping || viewer.disposed) return;
+      for (const side of [0, 1] as const) {
+        const previous = views[side];
+        if (previous.disposed && previous.uri.fsPath === viewer.uri.fsPath) {
+          views[side] = viewer;
+          return;
+        }
+      }
+    });
+    async function setCursor(viewer: Viewer, tick: string) {
+      if (viewer.rtlCursor && String(viewer.rtlCursor.tick) === tick) return;
+      programmatic.set(viewer, tick);
+      try {
+        await editWaveView(
+          viewer,
+          { action: "cursor", tick, reveal: true },
+          controller.signal,
+        );
+      } catch (error) {
+        if (programmatic.get(viewer) === tick) programmatic.delete(viewer);
+        throw error;
+      }
+    }
+    linked.set(filename, (viewer, tick) => {
+      if (programmatic.get(viewer) === String(tick)) {
+        programmatic.delete(viewer);
+        return;
+      }
+      const alignment = result && (activePair === undefined ? result.alignment :
+        comparisonSettingsFor(result, activePair).alignment);
+      if (
+        !views ||
+        !alignment ||
+        jumping ||
+        !views.includes(viewer) ||
+        alignment.mode === "cycle"
+      )
+        return;
+      const side = Number(views[1] === viewer);
+      const other = views[1 - side];
+      if (other.disposed || !other.panel.visible) return;
+      const offset = BigInt(alignment.candidateOffsetFs ?? "0");
+      const physical =
+        BigInt(tick) * femtosecondsPerTick(viewer.meta.scale) +
+        (side ? offset : 0n);
+      const destination = physical - (side ? 0n : offset);
+      if (destination < 0n) return;
+      const mapped = destination / femtosecondsPerTick(other.meta.scale);
+      if (mapped < BigInt(other.meta.start) || mapped > BigInt(other.meta.end))
+        return;
+      void setCursor(other, String(mapped)).catch((error) =>
+        log(String(error)),
+      );
+    });
+    windows.set(filename, (viewer, start, end) => {
+      const stamp = start + ":" + end;
+      if (appliedWindow.get(viewer) === stamp) return;
+      appliedWindow.set(viewer, stamp);
+      const alignment = result && (activePair === undefined ? result.alignment :
+        comparisonSettingsFor(result, activePair).alignment);
+      if (
+        !alignment ||
+        !views ||
+        jumping ||
+        !views.includes(viewer) ||
+        alignment.mode === "cycle" ||
+        BigInt(end) <= BigInt(start)
+      )
+        return;
+      const side = Number(views[1] === viewer);
+      const other = views[1 - side];
+      if (!other.panel.visible || other.disposed) return;
+      const scale = femtosecondsPerTick(viewer.meta.scale);
+      const targetScale = femtosecondsPerTick(other.meta.scale);
+      const offset =
+        BigInt(alignment.candidateOffsetFs ?? "0") * (side ? 1n : -1n);
+      const first = (BigInt(start) * scale + offset) / targetScale;
+      const last =
+        (BigInt(end) * scale + offset + targetScale - 1n) / targetScale;
+      const targetStart = String(
+        first < BigInt(other.meta.start) ? other.meta.start : first,
+      );
+      const targetEnd = String(
+        last > BigInt(other.meta.end) ? other.meta.end : last,
+      );
+      if (BigInt(targetStart) >= BigInt(targetEnd)) return;
+      const destination = targetStart + ":" + targetEnd;
+      if (appliedWindow.get(other) === destination) return;
+      appliedWindow.set(other, destination);
+      void editWaveView(
+        other,
+        { action: "window", start: targetStart, end: targetEnd },
+        controller.signal,
+      ).catch((error) => log(String(error)));
+    });
+    const messages = panel.webview.onDidReceiveMessage(
+      async ({ action, index }) => {
+        if (result && (action === "export-json" || action === "export-text")) {
+          const json = action === "export-json";
+          try {
+            const destination = await code.window.showSaveDialog({
+              filters: json ? { JSON: ["json"] } : { Text: ["txt"] },
+              defaultUri: code.Uri.file(
+                filename.replace(/\.(?:waveproj|nce)$/i, "") +
+                  (json ? ".json" : ".txt"),
+              ),
+            });
+            if (destination) {
+              const contents = json
+                ? JSON.stringify({ project: filename, ...result }, null, 2) +
+                  "\n"
+                : comparisonReport(result);
+              await code.workspace.fs.writeFile(
+                destination,
+                Buffer.from(contents),
+              );
+            }
+          } catch (error) {
+            report(error);
+          }
+          return;
+        }
+        if (
+          !result ||
+          !Number.isSafeInteger(index) ||
+          jumping ||
+          ![
+            "jump",
+            "stability-jump",
+            "condition-jump",
+            "source-reference",
+            "source-candidate",
+            "trace-reference",
+            "trace-candidate",
+            "trace-divergence",
+          ].includes(action)
+        )
+          return;
+        const entry = result.differences[index];
+        const stability = action === "stability-jump" ? result.stabilityViolations?.[index] : undefined;
+        const condition = action === "condition-jump" ? result.conditionExhaustions[index] : undefined;
+        const check = stability ?? condition;
+        const isCheck = action === "stability-jump" || action === "condition-jump";
+        if (isCheck ? !check : !entry) return;
+        jumping = true;
+        try {
+          const waveProjects = [result.reference.project, result.candidate.project];
+          const open = (side: 0 | 1) => {
+            const file = waveProjects[side];
+            return /\.waveproj$/i.test(file)
+              ? files.openProject(file, columns[side])
+              : files.openWaveform(file, { column: columns[side] });
+          };
+          if (check || action.startsWith("source-") || action.startsWith("trace-") && action !== "trace-divergence") {
+            const side = (check ? check.side === "candidate" : action.endsWith("candidate")) ? 1 : 0;
+            const sideName = side ? "candidate" : "reference";
+            const view = views?.[side] && !views[side].disposed ? views[side] : await open(side);
+            if (!view) return;
+            if (check) {
+              activePair = check.pair;
+              const signals = await comparisonWaveSignals(view.backend, result.pairs[check.pair][check.side]);
+              view.panel.reveal(columns[side], true);
+              await editWaveView(view, { action: "add", signals }, controller.signal);
+              const tick = stability?.changeTick ?? check.startTick;
+              if (tick !== undefined) await setCursor(view, tick);
+              return;
+            }
+            const path = await comparisonWaveSignal(view.backend, result.pairs[entry.pair][sideName]);
+            const selection = comparisonSelection(path);
+            if (action.startsWith("source")) {
+              await source.openKdbSource(view, selection.bits ? selection.name : path);
+              return;
+            }
+            let signal = path;
+            let tick = side ? entry.candidateTick : entry.referenceTick;
+            let changeOrder = entry.changeOrders?.[sideName];
+            const evidence = entry.nativeChangeEvidence?.[sideName];
+            if (evidence?.status === "ambiguous") {
+              const choice = await pickChange(entry, sideName);
+              if (!choice) return;
+              changeOrder = choice.order;
+            } else if (evidence?.status === "valueNotRecorded" || evidence?.status === "unavailable") {
+              throw Error(evidence.status === "unavailable" ? evidence.reason : "The original waveform does not contain the reported value at this tick.");
+            }
+            if (!view.kdb && !(await view.attachKdb())) return;
+            if (selection.bits) {
+              signal = selection.name;
+              if (changeOrder) {
+                const names = selection.bits.map(bit => selection.name + "[" + bit + "]");
+                const orders = await mappedChangeOrders(view, path, names, tick, changeOrder, controller.signal);
+                const choices = names.flatMap((label, index) => orders[index] ? [{ label, order: orders[index] }] : []);
+                const choice = choices.length > 1 ? await code.window.showQuickPick(choices, { title: "选择毛刺追踪位" }) : choices[0];
+                if (!choice) return;
+                signal = choice.label;
+                changeOrder = choice.order;
+              }
+            }
+            if (changeOrder === 0 && BigInt(tick) > BigInt(view.meta.start))
+              tick = String(BigInt(tick) - 1n);
+            await trace.showSignalTrace(
+              view,
+              signal,
+              "context",
+              tick,
+              undefined,
+              changeOrder || undefined,
+            );
+            return;
+          }
+          if (result.reference.path === result.candidate.path)
+            throw Error("Opening both comparison sides requires two distinct waveform files.");
+          if (!views?.every((view) => !view.disposed)) {
+            const left = await open(0);
+            if (!left) return;
+            const right = await open(1);
+            if (!right) return;
+            views = [left, right];
+          }
+          let names = result.pairs[entry.pair];
+          let focus = entry;
+          if (action === "trace-divergence") {
+            const [reference, candidate] = views;
+            const choices: { referenceChangeOrder?: number; candidateChangeOrder?: number } = {};
+            for (const side of ["reference", "candidate"] as const) {
+              if (entry.nativeChangeEvidence?.[side]?.status !== "ambiguous") continue;
+              const choice = await pickChange(entry, side);
+              if (!choice || controller.signal.aborted) return;
+              if (side === "reference") choices.referenceChangeOrder = choice.order;
+              else choices.candidateChangeOrder = choice.order;
+            }
+            await panel.webview.postMessage({ message: "正在追踪两次运行的上游分叉…" });
+            const traceInput = result.nativeReport ? (await runner.prepareNativeTrace(result, index, controller.signal, {
+              chooseRule: async () => (await code.window.showOpenDialog({
+                title: "选择原始 Verdi nCompare 规则",
+                filters: { "Verdi nCompare": ["ncr"] },
+                canSelectMany: false,
+              }))?.[0]?.fsPath,
+            })).result : result;
+            const divergence = await traceComparisonDivergence(
+              traceInput,
+              { reference, candidate },
+              (side, args, signal) =>
+                traceContext(
+                  side === "reference" ? reference : candidate,
+                  args,
+                  signal,
+                ),
+              controller.signal,
+              { difference: index, ...choices },
+            );
+            const status = divergence.complete ? "" : " · 追踪覆盖有限";
+            const reason = divergence.issues
+              .map((issue) => issue.reason)
+              .slice(0, 3)
+              .join(" · ");
+            await panel.webview.postMessage({
+              message:
+                (divergence.upstream.length
+                  ? "上游分叉候选 " + divergence.upstream.length
+                  : "未找到有采样证据的上游差异") +
+                status +
+                (reason ? " · " + reason : ""),
+            });
+            if (!divergence.upstream.length) return;
+            const choice = await code.window.showQuickPick(
+              divergence.upstream.map((item, position) => ({
+                label: (position === 0 ? "最早 · " : "") + item.pair.reference,
+                description:
+                  item.difference.startFs +
+                  " fs · " +
+                  (item.difference.orderedChanges?.reference.join(" → ") ||
+                    item.difference.referenceValue) +
+                  " ↔ " +
+                  (item.difference.orderedChanges?.candidate.join(" → ") ||
+                    item.difference.candidateValue),
+                detail: (item.sampleSource === "nativeDifferenceStart" ? "由原生差异起点采样 · " : "") +
+                  item.evidence[0].path.join(" → "),
+                item,
+              })),
+              {
+                title: "上游分叉" + status,
+                matchOnDescription: true,
+                matchOnDetail: true,
+              },
+            );
+            if (!choice || controller.signal.aborted) return;
+            names = choice.item.pair;
+            focus = choice.item.difference;
+          }
+          const ticks = [focus.referenceTick, focus.candidateTick];
+          const paths = await Promise.all([
+            comparisonWaveSignals(views[0].backend, names.reference),
+            comparisonWaveSignals(views[1].backend, names.candidate),
+          ]);
+          if (action === "jump" || action === "trace-divergence") {
+            activePair = entry.pair;
+            const { alignment } = comparisonSettingsFor(result, entry.pair);
+            const anchor = BigInt(focus.startFs);
+            const differenceEnd = BigInt(focus.endFsExclusive);
+            const range = referenceWindowFor(result, entry);
+            const window = range ? BigInt(range.endFs) - BigInt(range.startFs) : 0n;
+            await Promise.all(
+              views.map(async (view, side) => {
+                view.panel.reveal(columns[side], true);
+                await editWaveView(
+                  view,
+                  { action: "add", signals: paths[side] },
+                  controller.signal,
+                );
+                const scale = femtosecondsPerTick(view.meta.scale);
+                const offset = !side
+                  ? 0n
+                  : focus.cycle === undefined
+                    ? BigInt(alignment.candidateOffsetFs ?? "0")
+                    : anchor - BigInt(ticks[side]) * scale;
+                const localStart = side && focus.candidateStartFs !== undefined ? BigInt(focus.candidateStartFs) : anchor - offset;
+                const localEnd = side && focus.candidateEndFsExclusive !== undefined ? BigInt(focus.candidateEndFsExclusive) : differenceEnd - offset;
+                const plot = comparisonPlotRange(localStart, localEnd, window);
+                const start = plot.start / scale;
+                const end = (plot.end + scale - 1n) / scale;
+                const first =
+                  start < BigInt(view.meta.start)
+                    ? view.meta.start
+                    : String(start);
+                const last =
+                  end > BigInt(view.meta.end) ? view.meta.end : String(end);
+                if (BigInt(first) < BigInt(last))
+                  await editWaveView(
+                    view,
+                    { action: "window", start: first, end: last },
+                    controller.signal,
+                  );
+                await setCursor(view, ticks[side]);
+              }),
+            );
+            if (!controller.signal.aborted)
+              panel.reveal(code.ViewColumn.Three, true);
+          }
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            await panel.webview.postMessage({ message: String(error) });
+            report(error);
+          }
+        } finally {
+          jumping = false;
+        }
+      },
+    );
+    panel.onDidDispose(() => {
+      controller.abort();
+      messages.dispose();
+      panels.delete(filename);
+      linked.delete(filename);
+      rebound.delete(filename);
+      windows.delete(filename);
+    });
+    panel.webview.html = project ? "<p>正在比较波形…</p>" : "<p>正在读取 nCompare 报告…</p>";
+    void (project ? runner.run(project, controller.signal) : runner.runNativeReport(filename, controller.signal))
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        result = data;
+        panel.webview.html = resultPage(data, randomBytes(16).toString("hex"));
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        panel.webview.html = "<p>" + escape(String(error)) + "</p>";
+        report(error);
+      });
+  }
+
+  context.subscriptions.push(
+    { dispose: () => panels.forEach((panel) => panel.dispose()) },
+    code.commands.registerCommand("waveWorkbench.importNCompare", async (uri?: vscode.Uri) => {
+      try {
+        const input = uri ?? (await code.window.showOpenDialog({
+          title: "选择 Verdi nCompare 规则",
+          filters: { "Verdi nCompare": ["ncr"] },
+          canSelectMany: false,
+        }))?.[0];
+        if (!input) return;
+        const project = await readNCompareRule(input.fsPath);
+        const selection = await code.window.showSaveDialog({
+          defaultUri: code.Uri.file(input.fsPath.replace(/\.ncr$/i, "") + ".waveproj"),
+          filters: { "Wave Workbench": ["waveproj"] },
+        });
+        if (!selection) return;
+        const filename = /\.waveproj$/i.test(selection.fsPath) ? selection.fsPath : selection.fsPath + ".waveproj";
+        if ([project.reference, project.candidate, input.fsPath].includes(filename))
+          throw Error("Save the comparison to a separate project file.");
+        await saveComparisonProject(filename, project);
+        show(filename, project);
+      } catch (error) {
+        report(error);
+      }
+    }),
+    code.commands.registerCommand("waveWorkbench.newComparison", async () => {
+      try {
+        const choose = async (title: string) =>
+          (
+            await code.window.showOpenDialog({
+              title,
+              canSelectMany: false,
+              filters: {
+                "Waveform or project": [
+                  "waveproj",
+                  "fsdb",
+                  "fst",
+                  "vcd",
+                  "dsn",
+                ],
+              },
+            })
+          )?.[0]?.fsPath;
+        const reference = await choose("选择基准波形或工程");
+        if (!reference) return;
+        const candidate = await choose("选择待测波形或工程");
+        if (!candidate) return;
+        const input = await code.window.showInputBox({
+          prompt:
+            "输入信号路径，逗号分隔。使用 基准=待测 映射路径，使用 scope: 比较整个实例",
+          placeHolder:
+            "top.dut.ready,top.old.q=top.new.q,scope:top.old=top.new",
+          ignoreFocusOut: true,
+        });
+        if (!input) return;
+        const pairs = [];
+        const pairRules = [];
+        for (const entry of input.split(",")) {
+          const expression = entry.trim();
+          const scope = expression.startsWith("scope:");
+          const [reference, candidate = reference] = (
+            scope ? expression.slice(6) : expression
+          )
+            .split("=")
+            .map((part) => part.trim());
+          if (scope)
+            pairRules.push({
+              referenceScope: reference,
+              candidateScope: candidate,
+            });
+          else pairs.push({ reference, candidate });
+        }
+        const options = parseComparisonOptions({ pairs, pairRules });
+        const destination = (
+          await code.window.showSaveDialog({
+            filters: { "Wave Workbench": ["waveproj"] },
+          })
+        )?.fsPath;
+        if (!destination) return;
+        const filename = /\.waveproj$/i.test(destination)
+          ? destination
+          : destination + ".waveproj";
+        if (filename === reference || filename === candidate)
+          throw Error("Save the comparison project to a separate file.");
+        const project = { ...options, reference, candidate };
+        await saveComparisonProject(filename, project);
+        show(filename, project);
+      } catch (error) {
+        report(error);
+      }
+    }),
+  );
+  return {
+    show,
+    rebindViewer(viewer: Viewer) {
+      rebound.forEach((rebind) => rebind(viewer));
+    },
+    syncCursor(viewer: Viewer, tick: WaveTick) {
+      linked.forEach((sync) => sync(viewer, tick));
+    },
+    syncWindow(viewer: Viewer, start: WaveTick, end: WaveTick) {
+      windows.forEach((sync) => sync(viewer, start, end));
+    },
+  };
+}

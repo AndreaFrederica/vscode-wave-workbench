@@ -2,6 +2,7 @@
 
 import type { Annotation, DecoderProfile } from "./decoders";
 import type { TagColors, TagStyle } from "./tags";
+import type { WaveTick } from "./wave-tick";
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -52,7 +53,7 @@ export interface Signal {
 }
 export type AnalogScale =
   | { mode: "manual"; min: number; max: number }
-  | { mode: "window"; start: number; end: number }
+  | { mode: "window"; start: WaveTick; end: WaveTick }
   | { mode: "cursors" };
 
 export type OverviewBin = [
@@ -64,12 +65,13 @@ export type OverviewBin = [
 ];
 export interface Marker {
   name: string;
-  time: number;
+  time: WaveTick;
   color?: string;
 }
 export interface Block {
   events: [string, string][];
   truncated: boolean;
+  eventSequence?: (number | null)[];
 }
 export type QueryResult = Record<string, Block>;
 export interface Metadata {
@@ -81,6 +83,7 @@ export interface Metadata {
   backend: string;
   warnings?: string[];
   supportsOrderedHistory?: boolean;
+  supportsEventSequence?: boolean;
   axis?: "time" | "frequency" | "sweep";
   sweep?: { origin: number; step: number; name: string; unit?: string | null };
   title?: string;
@@ -108,6 +111,8 @@ export interface Location {
   instance: string;
   parameterValue?: { bits: string; signed: boolean };
   packedRange?: [number, number];
+  packedSigned?: boolean;
+  packedDimensions?: [number, number][];
   interfaceRange?: [number, number];
   interfaceWidth?: number;
   interfaceTwoState?: boolean;
@@ -125,6 +130,7 @@ export interface DesignPortEndpoint {
   range?: [number, number];
 }
 export interface IndexedPartSelect {
+  fixedBounds?: true;
   width: number;
   ascendingIndices: boolean;
 }
@@ -151,7 +157,17 @@ export type AssignmentValue =
   | { op: "fillUnknown"; args: "x" | "z" }
   | { op: "literal"; args: [string, boolean] }
   | { op: "select"; args: [number, number, number] }
+  | { op: "packedCoordinateSelect"; args: [number, number[]] }
+  | { op: "packedIndexedSelect"; args: [number, AssignmentValue[], [number, number][]?] }
+  | {
+      op: "packedPartSelect";
+      args: [number, AssignmentValue[], [number, number][] | null | undefined, AssignmentValue, IndexedPartSelect];
+    }
   | { op: "boundSelect"; args: [number, AssignmentValue, AssignmentValue] }
+  | {
+      op: "packedBoundSelect";
+      args: [number, AssignmentValue[], [number, number][] | null | undefined, AssignmentValue, AssignmentValue];
+    }
   | { op: "slice"; args: [AssignmentValue, number, number] }
   | { op: "bitSelect"; args: [number, AssignmentValue] }
   | {
@@ -213,7 +229,7 @@ export type DesignPortLink = {
   to: DesignPortEndpoint;
   file: string;
   line: number;
-  conversion?: { fromWidth: number; toWidth: number; twoState: boolean };
+  conversion?: { fromWidth: number; toWidth: number; twoState: boolean; signExtend?: boolean };
   targetSelectIndex?: {
     operands: DesignPortEndpoint[];
     value: AssignmentValue;
@@ -262,11 +278,12 @@ export interface TagState {
 }
 export interface WaveState {
   chosen: SavedSignal[];
-  start: number;
-  end: number;
-  cursorA: number;
-  cursorB: number | null;
+  start: WaveTick;
+  end: WaveTick;
+  cursorA: WaveTick;
+  cursorB: WaveTick | null;
   markers: Marker[];
+  simulationBreakpoints?: import("./simulation-breakpoints").SimulationBreakpoint[];
   markersVisible?: boolean;
   tooltipEnabled?: boolean;
   showInlineTags?: boolean;
@@ -334,6 +351,72 @@ export interface WaveCacheProjectUsage {
   disk: number;
 }
 export interface BackendProtocol {
+  fsdbTransactions: {
+    args: {
+      path: string;
+      limit?: number;
+      transactionQuery?: {
+        id?: string;
+        ids?: string[];
+        stream?: string;
+        streamsOnly?: boolean;
+        start?: string;
+        end?: string;
+        scaleFs?: string;
+        buildIndex?: boolean;
+        index?: unknown;
+        overviewBins?: number;
+        offset?: number;
+        orderKey?: string;
+      };
+    };
+    result: {
+      scale: string;
+      unreadable: number;
+      truncated: boolean;
+      finalized: boolean;
+      transactions: {
+        id: string;
+        stream: string;
+        label: string;
+        category: string;
+        start: string;
+        end: string | null;
+        attributes: { name: string; format: string; value: string }[];
+        callStacks?: Partial<Record<"begin" | "end", { index: number; file: string; line: number }[]>>;
+      }[];
+      relations: { name: string; master: string; slave: string }[];
+      relationNames?: string[] | null;
+      streams: string[];
+      visited: number;
+      index?: unknown;
+      indexUsed?: boolean;
+      idBatchApplied?: boolean;
+      overview?: number[] | null;
+      offset?: number | null;
+      orderKeys?: [id: string, value: [format: string, value: string] | null][] | null;
+    };
+  };
+  fsdbAssertions: {
+    args: {
+      path: string; limit?: number; offset?: number; keepAssertionCursor?: boolean;
+      assertionQuery?: { path: string; startFs: string };
+      assertionRecords?: readonly number[];
+    };
+    result: {
+      scale: string;
+      unreadable: number;
+      truncated: boolean;
+      finalized: boolean;
+      queryApplied?: boolean;
+      visited?: number;
+      nextOffset?: number | null;
+      cursorRetained?: boolean;
+      recordOffset?: number;
+      recordNumbers?: number[] | null;
+      attempts: { path: string; status: string; start: string; end: string }[];
+    };
+  };
   decoderInit: {
     args: {
       source: string;
@@ -362,8 +445,12 @@ export interface BackendProtocol {
     args: { path: string; cadenceShm?: boolean; liveVcd?: boolean };
     result: Metadata;
   };
+  addLiveSignal: {
+    args: { path: string; live_width: number };
+    result: { signal: Signal; total: number };
+  };
   appendLiveSamples: {
-    args: { samples: { tick: string; values: string[] }[] };
+    args: { samples: { tick: string; values: (string | null)[] }[] };
     result: { end: string; changed: boolean };
   };
   hdlLocations: { args: Record<string, never>; result: HdlLocation[] };
@@ -374,6 +461,9 @@ export interface BackendProtocol {
       end: string;
       limit?: number;
       preserveSameTick?: boolean;
+      includeEventSequence?: boolean;
+      /** Request only the stable value at start === end. Its tick can be the requested tick. */
+      sampleOnly?: boolean;
     };
     result: QueryResult;
   };
@@ -386,7 +476,7 @@ export interface BackendProtocol {
     result: Signal[];
   };
   search: {
-    args: { query: string; offset?: number; limit?: number };
+    args: { query: string; offset?: number; limit?: number; startsWith?: boolean };
     result: SearchResult;
   };
   scopeSignals: {
@@ -414,6 +504,7 @@ export interface BackendProtocol {
       portLinks?: boolean;
       interfaceMembers?: boolean;
       genericInterfaceTypes?: boolean;
+      packedStructs?: boolean;
     };
   };
   kdbPortLinks: {
@@ -443,6 +534,7 @@ export interface BackendProtocol {
     };
   };
   kdbResolve: { args: { query: string }; result: Location[] };
+  kdbPackedStruct: { args: { query: string }; result: [path: string, width: number][] | null };
   kdbInterfaceMember: { args: { query: string }; result: Location[] };
   kdbInterfaceUsers: { args: { query: string }; result: Location[] };
   kdbGenericInterfaceTypes: {
@@ -460,15 +552,16 @@ export interface BackendProtocol {
   kdbParent: { args: { query: string }; result: Location[] };
   kdbChildren: { args: { query: string }; result: Location[] };
   kdbScopes: { args: { query: string }; result: Location[] };
+  kdbSignals: { args: { query: string }; result: string[] };
   kdbInstances: { args: { query: string }; result: Location[] };
   kdbModuleSources: { args: Record<string, never>; result: string[] };
 }
 
 export interface ClipContext {
-  start: number;
-  end: number;
-  cursorA: number;
-  cursorB: number | null;
+  start: WaveTick;
+  end: WaveTick;
+  cursorA: WaveTick;
+  cursorB: WaveTick | null;
   selected: Signal[];
   displayed: Signal[];
   markers: Marker[];

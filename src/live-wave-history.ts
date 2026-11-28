@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
+import { appendFileSync, constants, mkdtempSync, rmSync } from "node:fs";
+import { copyFile, open, truncate, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LiveWaveSample, LiveWaveWindow } from "./shared/live-wave";
@@ -27,6 +27,13 @@ function upperBound<T>(
     else last = middle;
   }
   return first;
+}
+
+function sampleSize(sample: LiveWaveSample) {
+  let size = sample.tick.length + 32;
+  for (const [name, value] of Object.entries(sample.values))
+    size += (name.length + value.length) * 2 + 8;
+  return size;
 }
 
 export class LiveWaveHistory {
@@ -57,9 +64,7 @@ export class LiveWaveHistory {
 
   push(sample: LiveWaveSample) {
     if (this.failure || this.disposed) return;
-    let size = sample.tick.length + 32;
-    for (const [name, value] of Object.entries(sample.values))
-      size += (name.length + value.length) * 2 + 8;
+    const size = sampleSize(sample);
     const repeated = this.latest?.tick === sample.tick;
     if (repeated) {
       this.pending[this.pending.length - 1] = sample;
@@ -145,6 +150,10 @@ export class LiveWaveHistory {
       approximate: samples.length < this.index + 1,
       samples,
     };
+  }
+
+  get sampleCount() {
+    return this.index + 1;
   }
 
   private async readBlock(
@@ -276,6 +285,77 @@ export class LiveWaveHistory {
       };
     } finally {
       await file?.close();
+    }
+  }
+
+  async *before(tick: bigint, signal: AbortSignal) {
+    if (this.disposed || this.failure) throw Error(this.failure ?? "Live wave history is closed.");
+    const pending = this.pending.slice();
+    for (let index = pending.length - 1; index >= 0; index--) {
+      signal.throwIfAborted();
+      if (BigInt(pending[index].tick) < tick) yield pending[index];
+    }
+    const last = upperBound(this.blocks, tick - 1n, block => block.first);
+    if (last === 0) return;
+    const file = await open(join(this.directory!, "samples"), "r");
+    try {
+      for (let index = last - 1; index >= 0; index--) {
+        signal.throwIfAborted();
+        const block = await this.readBlock(file, this.blocks[index]);
+        for (let sample = block.length - 1; sample >= 0; sample--)
+          if (BigInt(block[sample].tick) < tick) yield block[sample];
+      }
+    } finally {
+      await file.close();
+    }
+  }
+
+  async prefix(tick: bigint, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (this.disposed || this.failure) throw Error(this.failure ?? "Live wave history is closed.");
+    const prefix = new LiveWaveHistory(this.chunkPoints, this.chunkBytes, this.overviewPoints);
+    try {
+      // Keep the final retained sample in the writable block, even at a disk block boundary.
+      const complete = upperBound(this.blocks, tick - 1n, block => block.last);
+      const previous = this.blocks[complete - 1];
+      const partial = this.blocks[complete];
+      let finalBlock = this.pending;
+      if (partial) {
+        const file = await open(join(this.directory!, "samples"), "r");
+        try { finalBlock = await this.readBlock(file, partial); }
+        finally { await file.close(); }
+      }
+      const end = upperBound(finalBlock, tick, sample => BigInt(sample.tick));
+      if (end === 0 || BigInt(finalBlock[end - 1].tick) !== tick)
+        throw Error("Cannot retain the waveform through a missing sample.");
+      if (previous) {
+        prefix.directory = mkdtempSync(join(tmpdir(), "wave-workbench-live-"));
+        prefix.offset = previous.offset + previous.length;
+        const file = join(prefix.directory, "samples");
+        await copyFile(join(this.directory!, "samples"), file, constants.COPYFILE_FICLONE);
+        await truncate(file, prefix.offset);
+        for (const block of this.blocks.slice(0, complete)) {
+          prefix.blocks.push(block);
+          prefix.index += block.count;
+        }
+        prefix.firstTick = this.firstTick;
+        prefix.overviewStride = this.overviewStride;
+        prefix.overview = this.overview.filter(item => item.index <= prefix.index);
+        prefix.overviewSize = prefix.overview.reduce((size, item) => size + item.size, 0);
+        for await (const sample of this.before(BigInt(finalBlock[0].tick), signal)) {
+          const size = sampleSize(sample);
+          prefix.tail.unshift({ size, sample });
+          prefix.tailSize += size;
+          if (prefix.tail.length === 128 || prefix.tailSize >= 256 * 1024) break;
+        }
+      }
+      signal.throwIfAborted();
+      for (const sample of finalBlock.slice(0, end)) prefix.push(sample);
+      if (prefix.failure) throw Error(prefix.failure);
+      return prefix;
+    } catch (error) {
+      prefix.dispose();
+      throw error;
     }
   }
 

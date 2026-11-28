@@ -13,7 +13,7 @@ import type {
   traceAssignmentCandidates,
   traceCursorWriters,
 } from "./rtl-trace-candidates";
-import type { AssignmentValue, IndexedPartSelect } from "./shared/protocol";
+import type { AssignmentValue, DesignPortLink, IndexedPartSelect } from "./shared/protocol";
 import { traceInteger } from "./rtl-trace-values";
 import { feedbackInGraph, temporalFeedback } from "./rtl-trace-feedback";
 import {
@@ -81,6 +81,8 @@ export interface VideTrace {
     instance?: string;
     signed?: boolean;
     packedRange?: [number, number];
+    packedDimensions?: [number, number][];
+    packedDimensionCount?: number;
     packedStruct?: Location;
     lexicalScope?: string[];
     selectedElement?: number;
@@ -109,6 +111,19 @@ export interface VideTrace {
     instance?: string;
     location: Location;
     process?: Location;
+    macroOperator?: {
+      name: string;
+      source: Location;
+      wrapperDefinitions?: Location[];
+      rewrite?: {
+        invocation?: string;
+        site?: { process: number; statement: number };
+        prefix: string;
+        lhs: string;
+        rhs: string;
+        suffix: string;
+      };
+    };
     targets: number[];
     hierarchicalTargets?: {
       signal: number;
@@ -139,6 +154,7 @@ export interface VideTrace {
     }[];
     guards?: {
       location: Location;
+      caseSelector?: Location;
       takenWhenTrue: boolean;
       expression?: GuardExpression | null;
     }[];
@@ -146,6 +162,10 @@ export interface VideTrace {
       selector: Location;
       body: Location;
       defaultBranch: boolean;
+      wrapBlock?: boolean;
+      moduleRead?: boolean;
+      localCaptureScope?: Location;
+      localCaptureIfPredicates?: Location[];
     }[];
     waitEntries?: Location[];
     standaloneWaitEntries?: Location[];
@@ -163,6 +183,8 @@ export interface VideTrace {
     }[];
     generateIndices?: Record<string, number>;
     hasUnresolvedOperands: boolean;
+    triggerResolved?: boolean;
+    latchProcess?: true;
     delayFreeContinuous?: true;
     initializationAtStart?: true;
     unresolvedControlOnly?: true;
@@ -172,6 +194,7 @@ export interface VideTrace {
     targetField?: { signal: number; field: string };
     fieldValue?: AssignmentValue;
     targetRange?: [number, number];
+    targetCoordinates?: number[];
     overlappingModportWrite?: true;
     targetIndex?: AssignmentValue;
     targetElementIndex?: AssignmentValue;
@@ -194,7 +217,7 @@ export interface VideTrace {
       indexedPart?: IndexedPartSelect;
       expression?: true;
       modportAlias?: true;
-      conversion?: { fromWidth: number; toWidth: number; twoState: boolean };
+      conversion?: DesignPortLink["conversion"];
     };
   }[];
   frontier: {
@@ -273,9 +296,18 @@ export interface VideAnalysisApi {
   openTraceProjectFile?: (manifestPath: string) => Promise<VideTraceProject>;
 }
 
+type VideSourceRange = { start: TracePosition["position"]; end: TracePosition["position"] };
+type VideSourceRangeRequest = { textDocument: { uri: string }; range: VideSourceRange };
+
 export interface VideTraceProject
   extends Pick<VideAnalysisApi, "traceDrivers" | "traceLoads"> {
   readonly closed: boolean;
+  macroExpansions?: (params: VideSourceRangeRequest, token?: vscode.CancellationToken) =>
+    Promise<Array<{ range: VideSourceRange; text: string }>>;
+  inactiveBranches?: (params: VideSourceRangeRequest, token?: vscode.CancellationToken) =>
+    Promise<VideSourceRange[] | null>;
+  constraintTokens?: (params: VideSourceRangeRequest & { name: string }, token?: vscode.CancellationToken) =>
+    Promise<Array<{ text: string; source: { uri: string; range: VideSourceRange } }> | null>;
   dispose(): void;
 }
 
@@ -336,9 +368,15 @@ export function traceSignalScope(
   fallback = "",
 ) {
   const scope = signal.instance ?? fallback;
-  const nested = signal.lexicalScope?.join(".");
-  if (!nested || scope === nested || scope.endsWith("." + nested)) return scope;
-  return scope ? scope + "." + nested : nested;
+  const nested = signal.lexicalScope;
+  if (!nested?.length) return scope;
+  if (!scope) return nested.join(".");
+  const components = scope.split(".");
+  for (let count = Math.min(components.length, nested.length); count > 0; count--)
+    if (components.slice(-count).every((name, index) =>
+      name === nested[index] || name.replace(/\[-?\d+\]$/, "") === nested[index]))
+      return [...components, ...nested.slice(count)].join(".");
+  return [...components, ...nested].join(".");
 }
 
 export function declarationColumns(line: string, signal: string) {
@@ -403,7 +441,7 @@ export function isDirectTracePort(
   );
 }
 
-export function packedStructPorts(trace: VideTrace) {
+export function packedStructPorts(trace: VideTrace, elaborated?: ReadonlySet<number>) {
   const signatures = new Map(
     trace.signals.flatMap(({ id, packedStruct }) =>
       packedStruct ? [[id, JSON.stringify(packedStruct)] as const] : [],
@@ -414,7 +452,7 @@ export function packedStructPorts(trace: VideTrace) {
     const [target] = assignment.targets;
     const source = assignment.inputs[0].signal;
     const signature = signatures.get(source);
-    return signature && signature === signatures.get(target)
+    return elaborated?.has(id) || signature && signature === signatures.get(target)
       ? [{ id, target, source }]
       : [];
   });
@@ -445,6 +483,20 @@ function portExpression(
         signal(base) +
         (left === right ? "[" + left + "]" : selectionText([left, right]))
       );
+    }
+    case "packedCoordinateSelect":
+      return signal(value.args[0]) + value.args[1].map(index => "[" + index + "]").join("");
+    case "packedIndexedSelect":
+      return signal(value.args[0]) + value.args[1].map(index => "[" + portExpression(index, names) + "]").join("");
+    case "packedPartSelect": {
+      const [base, prefix, , index, part] = value.args;
+      return signal(base) + prefix.map(item => "[" + portExpression(item, names) + "]").join("") +
+        "[" + portExpression(index, names) + (part.ascendingIndices ? " +: " : " -: ") + part.width + "]";
+    }
+    case "packedBoundSelect": {
+      const [base, prefix, , left, right] = value.args;
+      return signal(base) + prefix.map(item => "[" + portExpression(item, names) + "]").join("") +
+        "[" + portExpression(left, names) + ":" + portExpression(right, names) + "]";
     }
     case "boundSelect": {
       const [base, left, right] = value.args;
@@ -1107,6 +1159,7 @@ export function temporalMermaidPages(
         ? ""
         : " · value-change callback " + node.valueChangeOrdinal) +
       (node.restoredFromCallbacks ? " · restored from VPI" : "") +
+      (node.restoredFromCommits ? " · reconstructed from simulator commits" : "") +
       (node.compatibleModportComponent
         ? " · compatible modport component " +
           selectionText(node.compatibleModportComponent.range)
@@ -1248,6 +1301,7 @@ export const temporalGapLabels: Record<TemporalGap["reason"], string> = {
   noMatchingOperandChange: "No waveform change matches the operand evidence",
   projectedDependency: "Needs the full signal value",
   waveformBitsUnavailable: "Required bits were not captured in the waveform",
+  unprovenPackedIndexOrder: "Packed index changed at the evaluation tick without a proven sample order",
   unprovenTrigger: "Trigger edge unavailable",
   unprovenInitialOrder: "Startup sample available, evaluation order unknown",
   unrecordedTaskInput: "Task input requires a recorded invocation",
@@ -3041,7 +3095,7 @@ export function observationReport(
       const assignment = use && trace?.assignments[use.assignment];
       lines.push(
         "- " +
-          name(signal, bit) +
+          (gap.coordinate ? mermaidLabel(gap.coordinate) : name(signal, bit)) +
           " @ " +
           tick +
           " · " +
@@ -3156,7 +3210,10 @@ export function observationReport(
           "  - Target index " +
             (index.index ?? "unresolved") +
             " · " +
-            index.status,
+            index.status +
+            (index.status === "selected" && index.layout === "flattenedObserved"
+              ? " · Cross-row write consistent with waveform"
+              : ""),
         );
       if (candidate.targetElement)
         lines.push(
@@ -3407,6 +3464,11 @@ export function traceReport(
     );
     if (assignment.process)
       lines.push("  - Process " + safe(sourceLocation(assignment.process)));
+    if (assignment.macroOperator)
+      lines.push(
+        "  - Operator defined in " + safe(assignment.macroOperator.name) + " at " +
+          safe(sourceLocation(assignment.macroOperator.source)),
+      );
     if (assignment.instance)
       lines.push("  - Assignment instance " + safe(assignment.instance));
     if (assignment.overlappingModportWrite)

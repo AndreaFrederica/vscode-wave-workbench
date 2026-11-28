@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import type { ObservedContext } from "./wave-analysis-observations";
+import { comparisonSettingsFor, referenceWindowFor, type ComparisonResult } from "./wave-compare-run";
+import { comparisonSelection, type ComparisonProject } from "./wave-compare-project";
+import type { VideTrace } from "./rtl-trace";
+import type { BackendProtocol } from "./shared/protocol";
+import { compareDutBoundary } from "./wave-dut-boundary";
+import { mappedChangeOrders } from "./wave-ordered-projection";
+import {
+  compareWaveforms,
+  digitalValue,
+  femtosecondsPerTick,
+  findComparisonSignal,
+  readSignalEvents,
+  sameValue,
+  firstDifferentIntermediate,
+  type CompareSource,
+  type ComparisonDifference,
+} from "./wave-compare";
+
+const sides = ["reference", "candidate"] as const;
+type Side = (typeof sides)[number];
+type TraceContext = ObservedContext["context"];
+type TraceReply = {
+  context?: TraceContext;
+  assignments?: VideTrace["assignments"];
+  signals?: VideTrace["signals"];
+};
+type Trace = (
+  side: Side,
+  args: Record<string, unknown>,
+  operation: AbortSignal,
+) => Promise<unknown>;
+type TraceOptions = {
+  difference?: number;
+  referenceChangeOrder?: number;
+  candidateChangeOrder?: number;
+  startFs?: string;
+  maxDepth?: number;
+  maxSignals?: number;
+  sourceEvidence?: boolean;
+  dutScope?: string;
+  referenceDutScope?: string;
+};
+
+export function createComparisonTracer<Source extends CompareSource>(
+  open: (file: string, operation: AbortSignal) => Promise<Source | undefined>,
+  trace: (
+    source: Source,
+    args: Record<string, unknown>,
+    operation: AbortSignal,
+  ) => Promise<unknown>,
+  scanPorts?: (
+    source: Source,
+    scope: string,
+    operation: AbortSignal,
+  ) => Promise<BackendProtocol["kdbPortLinks"]["result"]>,
+) {
+  return async (
+    project: ComparisonProject,
+    result: ComparisonResult,
+    operation: AbortSignal,
+    options: TraceOptions = {},
+  ) => {
+    if (!result.differences.length)
+      return traceComparisonDivergence(result, undefined, undefined, operation, options);
+    if (result.reference.path === result.candidate.path)
+      throw Error("Dual-run tracing requires two distinct waveform files.");
+    const reference = await open(project.reference, operation);
+    operation.throwIfAborted();
+    const candidate = await open(project.candidate, operation);
+    operation.throwIfAborted();
+    if (!reference || !candidate) throw Error("Unable to open both comparison runs.");
+    const sources = { reference, candidate };
+    const divergence = await traceComparisonDivergence(
+      result, sources, (side, args, signal) => trace(sources[side], args, signal),
+      operation, options,
+    );
+    if (!options.dutScope || !scanPorts || !("scope" in divergence))
+      return divergence;
+    const referenceScope = options.referenceDutScope ?? options.dutScope;
+    try {
+      const dutBoundary = await compareDutBoundary(sources,
+        (side, scope, signal) => scanPorts(sources[side], scope, signal),
+        result, options.dutScope, referenceScope,
+        divergence.seed, divergence.scope.startFs, divergence.upstream, operation);
+      return { ...divergence, dutBoundary };
+    } catch (error) {
+      operation.throwIfAborted();
+      return { ...divergence, dutBoundary: {
+        scope: options.dutScope, referenceScope, assessment: "inconclusive", error: String(error),
+      } };
+    }
+  };
+}
+type Observation = {
+  signal: string;
+  tick: string;
+  beforeTick?: true;
+  sampleOnly?: true;
+  orderAtTick?: number;
+  value?: string;
+  structField?: true;
+  kind: string;
+  confidence: string;
+  path: string[];
+};
+type Pair = ComparisonResult["pairs"][number];
+type Evidence = Observation & { side: Side; heldAtTick?: string };
+export type DivergenceSource = {
+  side: Side;
+  instance?: string;
+  location: VideTrace["assignments"][number]["location"];
+  role: "driver" | "guard";
+  source?: string;
+  target?: string;
+  tick: string;
+  confidence: string;
+  support: "temporalEdge" | "unobservedOperand";
+};
+
+function traceSources(side: Side, reply: TraceReply) {
+  const { context, assignments, signals } = reply;
+  const graph = context?.temporalTrace;
+  if (!graph || !assignments) return [];
+  const name = ({ signal, bit }: (typeof graph.nodes)[number]) =>
+    context.waveformBindings?.[signal + ":" + (bit ?? "")];
+  const sites = new Map<string, DivergenceSource>();
+  const record = (site: DivergenceSource) => {
+    const { instance, location, role, source, target, tick, support } = site;
+    const key = JSON.stringify([instance, location, role, source, target, tick, support]);
+    const previous = sites.get(key);
+    if (!previous || previous.confidence === "possible") sites.set(key, site);
+  };
+  for (const edge of graph.edges) {
+    const target = graph.nodes[edge.target];
+    const from = graph.nodes[edge.source];
+    if (!target || !from) continue;
+    const source = name(from);
+    const targetName = name(target);
+    for (const index of [edge.assignment, ...(edge.alsoAssignments ?? [])]) {
+      const assignment = assignments[index];
+      if (!assignment) continue;
+      const add = (role: DivergenceSource["role"], location: DivergenceSource["location"]) => {
+        record({
+          side, location, role, instance: assignment.instance, source, target: targetName,
+          tick: target.tick, confidence: edge.confidence, support: "temporalEdge",
+        });
+      };
+      add("driver", assignment.location);
+      if (edge.role === "condition" || edge.kind === "control")
+        for (const guard of assignment.guards ?? []) add("guard", guard.location);
+    }
+  }
+  const drivers = new Map<number, VideTrace["assignments"]>();
+  for (const assignment of assignments)
+    for (const id of assignment.targets) {
+      const entries = drivers.get(id) ?? [];
+      entries.push(assignment);
+      drivers.set(id, entries);
+    }
+  const signalNames = new Map(signals?.map(({ id, name }) => [id, name]));
+  for (const { reason, signal, use, bit, tick } of graph.gaps) {
+    if (reason !== "unmapped" || !use) continue;
+    const consumer = graph.nodes[use.target];
+    if (!consumer) continue;
+    for (const driver of drivers.get(signal) ?? []) {
+      if (bit !== undefined && driver.targetRange &&
+        (bit < Math.min(...driver.targetRange) || bit > Math.max(...driver.targetRange)))
+        continue;
+      record({
+        side, location: driver.location, role: "driver", instance: driver.instance,
+        source: signalNames.get(signal), target: name(consumer), tick,
+        confidence: "possible", support: "unobservedOperand",
+      });
+    }
+  }
+  return [...sites.values()];
+}
+
+function compareTicks(a: bigint, b: bigint) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function observedCone(context: TraceContext) {
+  const graph = context.temporalTrace;
+  if (!graph?.nodes.length) return [];
+  const observations: Observation[] = [];
+  const structFields = new Set(context.waveformStructFields);
+  const incoming = new Map<number, typeof graph.edges>();
+  for (const edge of graph.edges) {
+    const list = incoming.get(edge.target) ?? [];
+    list.push(edge);
+    incoming.set(edge.target, list);
+  }
+  const name = (index: number) => {
+    const node = graph.nodes[index];
+    if (!node) return undefined;
+    const key = node.signal + ":" + (node.bit ?? "");
+    return context.waveformCoordinates?.[key] ?? context.waveformBindings?.[key];
+  };
+  const queue = (graph.rootNodes ?? [0]).map((index) => ({
+    index,
+    path: [name(index) ?? "(output)"],
+  }));
+  const visited = new Set(queue.map(({ index }) => index));
+  for (let index = 0; index < queue.length; index++) {
+    const parent = queue[index];
+    for (const edge of incoming.get(parent.index) ?? []) {
+      if (visited.has(edge.source)) continue;
+      visited.add(edge.source);
+      const node = graph.nodes[edge.source];
+      if (!node) continue;
+      const signal = name(edge.source);
+      const path = signal ? [signal, ...parent.path] : parent.path;
+      queue.push({ index: edge.source, path });
+      if (!signal || (node.beforeTick && node.orderAtTick !== undefined))
+        continue;
+      observations.push({
+        signal,
+        tick: node.tick,
+        beforeTick: node.beforeTick,
+        sampleOnly: node.sampleOnly,
+        orderAtTick: node.orderAtTick,
+        value: node.value,
+        ...(structFields.has(node.signal) && { structField: true }),
+        kind: edge.role === "condition" ? "control" : edge.kind,
+        confidence: edge.confidence,
+        path,
+      });
+    }
+  }
+  return observations;
+}
+
+function priority(evidence: Observation) {
+  if (!evidence.sampleOnly && evidence.orderAtTick !== undefined) return 0;
+  if (evidence.kind === "control") return 1;
+  if (evidence.kind === "data") return 2;
+  return 3;
+}
+
+export async function traceComparisonDivergence(
+  result: ComparisonResult,
+  sources: Record<Side, CompareSource> | undefined,
+  trace: Trace | undefined,
+  operation: AbortSignal,
+  options: TraceOptions = {},
+) {
+  const reported = result.differences[options.difference ?? 0];
+  const chosenOrders = { ...reported?.changeOrders };
+  for (const [side, order] of [["reference", options.referenceChangeOrder], ["candidate", options.candidateChangeOrder]] as const) {
+    if (order === undefined) continue;
+    const evidence = reported?.nativeChangeEvidence?.[side];
+    if (evidence?.status !== "ambiguous" || !evidence.orders.includes(order))
+      throw Error("Choose a recorded change order from the reported " + side + " candidates.");
+    chosenOrders[side] = order;
+  }
+  const hasSelection = options.referenceChangeOrder !== undefined || options.candidateChangeOrder !== undefined;
+  const seed = reported && hasSelection ? { ...reported, changeOrders: chosenOrders } : reported;
+  if (!seed || !result.range) {
+    if (options.difference !== undefined)
+      throw Error("The selected waveform difference is unavailable.");
+    return {
+      seed: null,
+      earliestUpstream: null,
+      upstream: [],
+      issues: result.issues,
+      ...(options.sourceEvidence && { sourceEvidence: [] as DivergenceSource[] }),
+      complete: result.complete,
+    };
+  }
+  if (!sources || !trace) throw Error("Open both comparison runs first.");
+  const referenceRange = referenceWindowFor(result, seed)!;
+  const { options: pairOptions, alignment } = comparisonSettingsFor(result, seed.pair);
+  const names = result.pairs[seed.pair];
+  if (options.startFs !== undefined && !/^-?\d{1,30}$/.test(options.startFs))
+    throw Error("The divergence start must be an integer in femtoseconds.");
+  const historyStart = BigInt(options.startFs ?? referenceRange.startFs);
+  if (
+    historyStart < BigInt(referenceRange.startFs) ||
+    historyStart > BigInt(seed.startFs)
+  )
+    throw Error(
+      "The divergence start must lie within the selected comparison window and precede or equal the difference.",
+    );
+  const cycles = alignment.mode === "cycle";
+  const offset = BigInt(alignment.candidateOffsetFs ?? "0");
+  const sideOffset = { reference: 0n, candidate: offset };
+  const firstIntermediate = (difference: ComparisonDifference) => {
+    const changes = difference.orderedChanges;
+    return (
+      changes &&
+      firstDifferentIntermediate(
+        changes.reference,
+        changes.candidate,
+        difference.referenceValue,
+        difference.candidateValue,
+        pairOptions,
+      )
+    );
+  };
+  const seedOrdinal = firstIntermediate(seed);
+  const mismatch = seed.changeOrders ? { reference: seed.referenceValue, candidate: seed.candidateValue }
+    : seedOrdinal === undefined ? undefined : {
+    reference: seed.orderedChanges?.reference[seedOrdinal] ?? seed.referenceValue,
+    candidate: seed.orderedChanges?.candidate[seedOrdinal] ?? seed.candidateValue,
+  };
+  const scales = {
+    reference: femtosecondsPerTick(sources.reference.meta.scale),
+    candidate: femtosecondsPerTick(sources.candidate.meta.scale),
+  };
+  const issues: { side?: Side; signal?: string; reason: string }[] = [];
+  const projectedTransitions: { side: Side; signal: string; orderAtTick: number }[] = [];
+  const contexts = (await Promise.all(
+    sides.map(async (side) => {
+      const nativeEvidence = seed.nativeChangeEvidence?.[side];
+      if (nativeEvidence && seed.changeOrders?.[side] === undefined) {
+        issues.push({ side, reason: nativeEvidence.status === "ambiguous" ?
+          "The reported value matches several changes at this tick (" + nativeEvidence.orders.join(", ") + ")." :
+          nativeEvidence.status === "unavailable" ? nativeEvidence.reason : "The reported value is unavailable." });
+        return [];
+      }
+      const selection = comparisonSelection(names[side]);
+      const signals = selection.bits?.flatMap((bit, index) =>
+        !mismatch || !sameValue(mismatch.reference[index], mismatch.candidate[index], pairOptions)
+          ? [selection.name + "[" + bit + "]"] : [],
+      ) ?? [names[side]];
+      if (signals.length > 32) issues.push({ side, reason: "mappedSeedBitLimit" });
+      const retained = signals.slice(0, 32);
+      const tick =
+        side === "reference" ? seed.referenceTick : seed.candidateTick;
+      const floor = BigInt(sources[side].meta.start);
+      const alignedStart = (historyStart - sideOffset[side]) / scales[side];
+      const lower = cycles
+        ? BigInt(
+            side === "reference"
+              ? alignment.referenceStartTick
+              : alignment.candidateStartTick,
+          )
+        : alignedStart;
+      const changes = seed.orderedChanges?.[side];
+      const changeOrder =
+        seed.changeOrders?.[side] ?? (seedOrdinal !== undefined && changes?.[seedOrdinal] !== undefined
+          ? seedOrdinal + 1
+          : undefined);
+      let projectedOrders: number[] | undefined;
+      if (selection.bits && mismatch && retained.length) {
+        try {
+          projectedOrders = changeOrder === 0 ? retained.map(() => 0) : await mappedChangeOrders(
+            sources[side], names[side], retained, tick, changeOrder, operation,
+          );
+        } catch (error) {
+          operation.throwIfAborted();
+          issues.push({ side, reason: "Mapped change order unavailable: " + String(error) });
+          return [];
+        }
+      }
+      const traces = [];
+      for (const [index, signal] of retained.entries()) {
+        const orderAtTick = projectedOrders?.[index];
+        if (orderAtTick !== undefined) {
+          projectedTransitions.push({ side, signal, orderAtTick });
+          if (orderAtTick === 0) continue;
+        }
+        try {
+          operation.throwIfAborted();
+          const at = BigInt(tick);
+          const traceTick = changeOrder === 0 && at > floor ? at - 1n : at;
+          const traceStart = lower < floor ? floor : lower > traceTick ? traceTick : lower;
+          const reply = (await trace(
+            side,
+            {
+              signal,
+              tick: String(traceTick),
+              historyStart: String(traceStart),
+              changeOrder: selection.bits ? orderAtTick : changeOrder || undefined,
+              maxDepth: options.maxDepth ?? 8,
+              maxSignals: 512,
+              maxAssignments: 1024,
+              maxTemporalNodes: 1024,
+              maxTemporalEdges: 4096,
+              output: "trace",
+            },
+            operation,
+          )) as TraceReply;
+          if (!reply.context?.temporalTrace)
+            issues.push({ side, signal: selection.bits && signal, reason: "noTemporalTrace" });
+          traces.push({
+            side,
+            signal,
+            context: reply.context,
+            sourceEvidence: options.sourceEvidence ? traceSources(side, reply) : [],
+          });
+        } catch (error) {
+          operation.throwIfAborted();
+          issues.push({
+            side,
+            signal: selection.bits && signal,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          traces.push({ side, signal, context: undefined, sourceEvidence: [] });
+        }
+      }
+      return traces;
+    }),
+  )).flat();
+  operation.throwIfAborted();
+  const pairsBySide = {
+    reference: new Map<string, Set<string>>(),
+    candidate: new Map<string, Set<string>>(),
+  };
+  const mappingsByBase = {
+    reference: new Map<string, Pair[]>(),
+    candidate: new Map<string, Pair[]>(),
+  };
+  const rangesBySide = {
+    reference: new Map<string, Promise<readonly [number, number] | undefined>>(),
+    candidate: new Map<string, Promise<readonly [number, number] | undefined>>(),
+  };
+  const declaredRange = (side: Side, signal: string) => {
+    let pending = rangesBySide[side].get(signal);
+    if (!pending) {
+      pending = findComparisonSignal(sources[side].backend, signal).then(
+        (descriptor) => descriptor.packedRange ?? comparisonSelection(descriptor.name).range ??
+          [descriptor.width - 1, 0] as const,
+        (error) => {
+          operation.throwIfAborted();
+          if (String(error.message).startsWith("Dumped signal not found:")) return undefined;
+          throw error;
+        },
+      );
+      rangesBySide[side].set(signal, pending);
+    }
+    return pending;
+  };
+  const scopes = { reference: options.referenceDutScope ?? options.dutScope, candidate: options.dutScope };
+  const canonicalBit = (name: string) => {
+    const selection = comparisonSelection(name);
+    return selection.range?.[0] === selection.range?.[1] && selection.range
+      ? selection.name + "[" + selection.range[0] + "]" : name;
+  };
+  for (const pair of result.pairs)
+    for (const side of sides) {
+      const otherSide = side === "reference" ? "candidate" : "reference";
+      const signal = canonicalBit(pair[side]);
+      const matches = pairsBySide[side].get(signal) ?? new Set<string>();
+      matches.add(canonicalBit(pair[otherSide]));
+      pairsBySide[side].set(signal, matches);
+      if (pair.reference !== pair.candidate) {
+        const { name: base } = comparisonSelection(signal);
+        const mappings = mappingsByBase[side].get(base) ?? [];
+        if (!mappings.some(existing => existing.reference === pair.reference && existing.candidate === pair.candidate))
+          mappings.push(pair);
+        mappingsByBase[side].set(base, mappings);
+      }
+    }
+  const candidates = new Map<
+    string,
+    { pair: Pair; observations: Evidence[] }
+  >();
+  for (const { side, context } of contexts) {
+    if (!context) continue;
+    const otherSide = side === "reference" ? "candidate" : "reference";
+    for (const observation of observedCone(context)) {
+      const signal = canonicalBit(observation.signal);
+      const known = pairsBySide[side].get(signal);
+      if (known && known.size !== 1) {
+        issues.push({
+          side,
+          signal: observation.signal,
+          reason: "ambiguousSignalMapping",
+        });
+        continue;
+      }
+      const prefix = scopes[side] && scopes[side] + ".";
+      const inferred = prefix && scopes[otherSide] && signal.startsWith(prefix)
+        ? scopes[otherSide] + "." + observation.signal.slice(prefix.length) : observation.signal;
+      const other = known?.values().next().value ?? inferred;
+      const fallback = { [side]: observation.signal, [otherSide]: other } as Pair;
+      const mapped: { pair: Pair; value?: string }[] = [];
+      const selection = comparisonSelection(signal);
+      const explicit = mappingsByBase[side].get(selection.name);
+      if (!known && explicit?.length) {
+        const observed = selection.range ?? await declaredRange(side, selection.name);
+        if (observed) {
+          const direction = observed[0] >= observed[1] ? 1 : -1;
+          for (const pair of explicit) {
+            const mapping = comparisonSelection(pair[side]);
+            const width = Math.abs(observed[0] - observed[1]) + 1;
+            const bits = observation.value;
+            if (mapping.bits) {
+              const offsets = mapping.bits.map(bit => (observed[0] - bit) * direction);
+              if (offsets.some(offset => offset < 0 || offset >= width)) continue;
+              const value = bits?.length === width ? offsets.map(offset => bits[offset]).join("") : undefined;
+              mapped.push({ pair, value });
+              continue;
+            }
+            const target = mapping.range ?? await declaredRange(side, selection.name);
+            if (!target) continue;
+            const from = (observed[0] - target[0]) * direction;
+            const to = (observed[0] - target[1]) * direction;
+            if (from < 0 || to < from || to >= width) continue;
+            const value = bits?.length === width ? bits.slice(from, to + 1) : undefined;
+            mapped.push({ pair, value });
+          }
+        }
+      }
+      for (const { pair, value } of mapped.length ? mapped : [{ pair: fallback, value: observation.value }]) {
+        if (
+          canonicalBit(pair.reference) === canonicalBit(names.reference) &&
+          canonicalBit(pair.candidate) === canonicalBit(names.candidate)
+        ) continue;
+        const key = JSON.stringify([pair.reference, pair.candidate]);
+        const entry = candidates.get(key) ?? { pair, observations: [] };
+        entry.observations.push({ ...observation, value, side });
+        candidates.set(key, entry);
+      }
+    }
+  }
+  const ranked = [...candidates.values()]
+    .map((item) => ({
+      ...item,
+      priority: Math.min(...item.observations.map(priority)),
+    }))
+    .sort((a, b) => a.priority - b.priority);
+  const selected = ranked.slice(0, options.maxSignals ?? 64);
+  if (selected.length < ranked.length)
+    issues.push({ reason: "faninSignalLimit" });
+
+  const upstream: {
+    pair: Pair;
+    difference: ComparisonDifference;
+    evidence: Evidence[];
+    priority: number;
+    sampleSource?: "nativeDifferenceStart";
+  }[] = [];
+  if (selected.length) {
+    const { pairRules: _rules, analog: _analog, ...settings } = pairOptions;
+    const symptom = BigInt(seed.startFs);
+    const runEnd = BigInt(referenceRange.endFs);
+    const tolerance = cycles ? 0n : BigInt(settings.toleranceFs ?? "0");
+    const candidateSymptom = seed.changeOrders && seed.candidateStartFs !== undefined
+      ? BigInt(seed.candidateStartFs) + offset : symptom;
+    const lastSymptom = symptom > candidateSymptom ? symptom : candidateSymptom;
+    const sampleEnd = lastSymptom + tolerance < runEnd ? lastSymptom + tolerance : runEnd;
+    const pairs = selected.map(({ pair }) => pair);
+    const native = result.compareNativeFanIn;
+    const compared = native ? await native(pairs, operation) : await compareWaveforms(
+      sources.reference,
+      sources.candidate,
+      {
+        ...settings,
+        pairs,
+        startFs: String(historyStart),
+        endFs: String(sampleEnd),
+      },
+      operation,
+      10000,
+    );
+    for (const issue of compared.issues)
+      issues.push({
+        side: issue.side,
+        signal: selected[issue.pair]?.pair[issue.side ?? "reference"],
+        reason: issue.reason,
+      });
+    if (compared.truncated) issues.push({ reason: "faninDifferenceLimit" });
+    if (compared.alignment.clockGap)
+      issues.push({ reason: "faninClockHistoryGap" });
+
+    const observedPairs = new Set<number>();
+    for (const difference of compared.differences) {
+      const index = difference.pair;
+      if (observedPairs.has(index)) continue;
+      const item = selected[index];
+      const lo = BigInt(difference.startFs);
+      if (lo > lastSymptom) break;
+      const hi = BigInt(difference.endFsExclusive);
+      if (native && hi < historyStart) continue;
+      const ordinal = firstIntermediate(difference);
+      const orders = new Map<string, number>();
+      if (difference.changeOrders || ordinal !== undefined && difference.orderedChanges) {
+        for (const side of sides) {
+          const endpoint = item.pair[side];
+          if (!comparisonSelection(endpoint).bits) continue;
+          const tick = side === "reference" ? difference.referenceTick : difference.candidateTick;
+          const signals = [...new Set(item.observations
+            .filter(observation => observation.side === side && observation.tick === tick && !observation.beforeTick)
+            .map(observation => observation.signal))];
+          if (!signals.length) continue;
+          try {
+            const selectedOrdinal = difference.changeOrders?.[side] ??
+              (ordinal !== undefined && difference.orderedChanges?.[side][ordinal] !== undefined ? ordinal + 1 : undefined);
+            const projected = selectedOrdinal === 0 ? signals.map(() => 0) :
+              await mappedChangeOrders(sources[side], endpoint, signals, tick, selectedOrdinal, operation);
+            signals.forEach((signal, index) => orders.set(side + "/" + signal, projected[index]));
+          } catch (error) {
+            operation.throwIfAborted();
+            issues.push({ side, signal: endpoint, reason: "Mapped change order unavailable: " + String(error) });
+          }
+        }
+      }
+      const evidence = item.observations.filter((observation) => {
+        const { side } = observation;
+        if (cycles)
+          return (
+            !observation.beforeTick &&
+            observation.tick ===
+              (side === "reference"
+                ? difference.referenceTick
+                : difference.candidateTick)
+          );
+        const instant =
+          BigInt(observation.tick) * scales[side] +
+          sideOffset[side] -
+          (observation.beforeTick ? 1n : 0n);
+        if (difference.changeOrders || difference.orderedChanges) {
+          const mapped = comparisonSelection(item.pair[side]).bits;
+          const order = mapped ? orders.get(side + "/" + observation.signal)
+            : difference.changeOrders?.[side] ?? (ordinal === undefined ? undefined : ordinal + 1);
+          return (
+            !observation.beforeTick && observation.tick ===
+              (side === "reference" ? difference.referenceTick : difference.candidateTick) &&
+            order !== undefined && order > 0 &&
+            (mapped || difference.changeOrders ? observation.orderAtTick ?? 1 : observation.orderAtTick) === order
+          );
+        }
+        if (native && difference.nativeCode === 510) {
+          const start = side === "reference" ? lo : BigInt(difference.candidateStartFs!) + offset;
+          const end = side === "reference" ? hi : BigInt(difference.candidateEndFsExclusive!) + offset;
+          const value = side === "reference" ? difference.referenceValue : difference.candidateValue;
+          return observation.value === value && instant >= start && (start === end ? instant === start : instant < end);
+        }
+        if (instant < lo || instant >= hi) return false;
+        if (instant !== lo || observation.orderAtTick === undefined)
+          return true;
+        // A recorded intermediate event at the interval start can precede its mismatch.
+        return (
+          observation.value ===
+          (side === "reference"
+            ? difference.referenceValue
+            : difference.candidateValue)
+        );
+      });
+      if (native && difference.nativeCode === 510) {
+        for (const side of sides) {
+          if (evidence.some(row => row.side === side) || difference.changeOrders?.[side] !== undefined) continue;
+          const sideTick = side === "reference" ? difference.referenceTick : difference.candidateTick;
+          const tick = BigInt(sideTick);
+          const value = side === "reference" ? difference.referenceValue : difference.candidateValue;
+          const prior = item.observations.filter(row => row.side === side && row.value === value &&
+            !row.beforeTick && !row.sampleOnly && BigInt(row.tick) < tick);
+          if (!prior.length) continue;
+          try {
+            const descriptor = await findComparisonSignal(sources[side].backend, item.pair[side]);
+            let last: [bigint, string] | undefined;
+            for await (const event of readSignalEvents(sources[side], descriptor, tick, tick, operation)) last = event;
+            if (last && digitalValue(last[1], descriptor) === value) {
+              const previousTick = String(last[0]);
+              const held = prior.find(row => row.tick === previousTick);
+              if (held) evidence.push({ ...held, heldAtTick: sideTick });
+            }
+          } catch (error) {
+            operation.throwIfAborted();
+            issues.push({ side, signal: item.pair[side], reason: String(error) });
+          }
+        }
+      }
+      if (evidence.length) {
+        upstream.push({
+          pair: item.pair,
+          difference,
+          evidence: evidence.slice(0, 16),
+          priority: Math.min(...evidence.map(priority)),
+        });
+        observedPairs.add(index);
+      }
+    }
+    if (native && seed.nativeCode === 510 && !seed.nativeChangeEvidence &&
+        !seed.changeOrders && BigInt(seed.endFsExclusive) > symptom &&
+        seed.candidateStartFs !== undefined && seed.candidateEndFsExclusive !== undefined &&
+        BigInt(seed.candidateEndFsExclusive) > BigInt(seed.candidateStartFs)) {
+      const unrecognized = new Set(compared.issues
+        .filter(({ reason }) => reason.startsWith("Can't find signal <"))
+        .map(({ pair }) => pair));
+      for (const index of unrecognized) {
+        if (observedPairs.has(index)) continue;
+        const item = selected[index];
+        if (!sides.every(side => item.observations.some(row =>
+          row.side === side && row.structField && row.signal === item.pair[side])))
+          continue;
+        try {
+          const sampled = await Promise.all(sides.map(async side => {
+            const sideTick = side === "reference" ? seed.referenceTick : seed.candidateTick;
+            const tick = BigInt(sideTick);
+            const descriptor = await findComparisonSignal(sources[side].backend, item.pair[side]);
+            let last: [bigint, string] | undefined;
+            for await (const event of readSignalEvents(sources[side], descriptor, tick, tick, operation)) last = event;
+            const value = last && digitalValue(last[1], descriptor);
+            const observed = item.observations.find(row => row.side === side && row.value === value &&
+              row.structField && row.signal === item.pair[side] && !row.beforeTick &&
+              last && row.tick === String(last[0]) && (!row.sampleOnly || row.tick === sideTick));
+            return { sideTick, value, observed };
+          }));
+          const [reference, candidate] = sampled;
+          if (!reference.value || !candidate.value || reference.value.length !== candidate.value.length ||
+              sameValue(reference.value, candidate.value, settings)) continue;
+          const evidence = sampled.flatMap(({ sideTick, observed }) => observed
+            ? [{ ...observed, ...(observed.tick !== sideTick && { heldAtTick: sideTick }) }]
+            : []);
+          if (evidence.length !== 2) continue;
+          upstream.push({
+            pair: item.pair,
+            difference: {
+              pair: index, window: seed.window,
+              startFs: seed.startFs, endFsExclusive: seed.startFs,
+              candidateStartFs: seed.candidateStartFs, candidateEndFsExclusive: seed.candidateStartFs,
+              referenceTick: reference.sideTick, candidateTick: candidate.sideTick,
+              referenceValue: reference.value, candidateValue: candidate.value,
+            },
+            evidence,
+            priority: Math.min(...evidence.map(priority)),
+            sampleSource: "nativeDifferenceStart",
+          });
+        } catch (error) {
+          operation.throwIfAborted();
+          issues.push({ signal: item.pair.reference, reason: String(error) });
+        }
+      }
+    }
+  }
+  upstream.sort(
+    (a, b) =>
+      compareTicks(
+        BigInt(a.difference.startFs),
+        BigInt(b.difference.startFs),
+      ) || a.priority - b.priority,
+  );
+  const coverage = contexts.map(({ side, signal, context }) => ({
+    side,
+    ...(comparisonSelection(names[side]).bits && { signal }),
+    sourceMatch: context?.sourceMatch,
+    temporal: context?.temporalTrace?.coverage,
+    historyStart: context?.historyStart,
+  }));
+  return {
+    seed: { pair: names, difference: seed },
+    ...(result.nativeReport?.resolvedRule && { nativeRule: result.nativeReport.resolvedRule }),
+    ...(mismatch && sides.some(side => comparisonSelection(names[side]).bits) && {
+      projectedTransitions: projectedTransitions.sort((a, b) => sides.indexOf(a.side) - sides.indexOf(b.side)),
+    }),
+    earliestUpstream: upstream[0] ?? null,
+    upstream,
+    issues,
+    coverage,
+    ...(options.sourceEvidence && {
+      sourceEvidence: contexts.flatMap(({ sourceEvidence }) => sourceEvidence),
+    }),
+    examinedSignals: selected.length,
+    scope: {
+      startFs: String(historyStart),
+      endFs: seed.startFs,
+      sampling: result.digitalSampling,
+    },
+    complete:
+      !result.issues.length &&
+      !result.mappingIssues.length &&
+      !alignment.clockGap &&
+      !issues.length &&
+      coverage.every(
+        ({ temporal }) => temporal?.status === "resolvedWithinWindow",
+      ),
+  };
+}

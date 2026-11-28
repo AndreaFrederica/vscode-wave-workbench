@@ -12,6 +12,7 @@ import {
   type backendPlan,
   type WaveBackend,
 } from "./backend-selection";
+import { hasVcsKdb } from "./kdb";
 import {
   findVerilatorTree,
   VerilatorDesign,
@@ -315,7 +316,7 @@ export function configureWaveDesign(
       !sourceIndex &&
       ((!isFsdb(document.uri.fsPath) &&
         (configuredTree || (await findVerilatorTree(document.uri.fsPath)))) ||
-        (fs.existsSync(sibling) ? sibling : null) ||
+        (hasVcsKdb(sibling) ? sibling : null) ||
         cfg.get<string>("kdbPath"));
     const database = savedDatabase || ownDesign || otherDesign;
     if (database && !viewer.kdb)

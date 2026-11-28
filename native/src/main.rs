@@ -5,18 +5,20 @@
 
 mod cache;
 mod derived;
+#[cfg(fsdb)]
+mod fsdb_assertions;
+#[cfg(fsdb)]
+mod kdb;
 mod overview;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
-mod shm_psfxl;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod psfxl_samples;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod psfxl_srr;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+mod shm_psfxl;
 mod spice_raw;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 mod vendor_wave;
-#[cfg(fsdb)]
-mod kdb;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -43,12 +45,15 @@ mod native {
         fn wave_close(p: *mut c_void);
         fn wave_scale(p: *mut c_void) -> *const c_char;
         fn wave_bound(p: *mut c_void, max: i32) -> u64;
+        fn wave_has_sequence(p: *mut c_void) -> i32;
         fn wave_query(
             p: *mut c_void,
             id: u32,
             start: u64,
             end: u64,
-            cb: extern "C" fn(*mut c_void, u64, *const c_char) -> i32,
+            ordered: i32,
+            include_sequence: i32,
+            cb: extern "C" fn(*mut c_void, u64, *const c_char, i64) -> i32,
             user: *mut c_void,
         ) -> i32;
     }
@@ -74,9 +79,10 @@ mod native {
     }
     struct Collector {
         events: Events,
+        sequence: Option<Vec<Option<u32>>>,
         limit: usize,
     }
-    extern "C" fn event(user: *mut c_void, time: u64, value: *const c_char) -> i32 {
+    extern "C" fn event(user: *mut c_void, time: u64, value: *const c_char, order: i64) -> i32 {
         unsafe {
             let c = &mut *(user as *mut Collector);
             if c.events.len() >= c.limit {
@@ -84,6 +90,9 @@ mod native {
             }
             c.events
                 .push((time, CStr::from_ptr(value).to_string_lossy().into_owned()));
+            if let Some(sequence) = &mut c.sequence {
+                sequence.push(u32::try_from(order).ok());
+            }
         }
         1
     }
@@ -93,20 +102,27 @@ mod native {
         pub start: u64,
         pub end: u64,
         pub scale: String,
+        pub ordered: bool,
+        pub event_sequence: bool,
     }
     impl Fsdb {
         pub fn open(path: &str) -> Result<Self, String> {
+            let glitch_recording =
+                wavebench_reader::fsdb_container::Container::glitch_recording(path).unwrap_or(false);
             let path = CString::new(path).map_err(|_| "Invalid path")?;
             let mut signals = vec![];
             let ptr = NonNull::new(unsafe {
                 wave_open(path.as_ptr(), signal, &mut signals as *mut _ as *mut c_void)
             })
             .ok_or("FSDB Reader failed to open file; check SDK compatibility/licensing")?;
+            let event_sequence = unsafe { wave_has_sequence(ptr.as_ptr()) != 0 };
             Ok(Self {
                 ptr,
                 signals,
                 start: unsafe { wave_bound(ptr.as_ptr(), 0) },
                 end: unsafe { wave_bound(ptr.as_ptr(), 1) },
+                ordered: event_sequence || glitch_recording,
+                event_sequence,
                 scale: unsafe {
                     CStr::from_ptr(wave_scale(ptr.as_ptr()))
                         .to_string_lossy()
@@ -120,9 +136,28 @@ mod native {
             start: u64,
             end: u64,
             limit: usize,
+            ordered: bool,
         ) -> Result<(Events, bool), String> {
+            let (block, truncated) = self.collect(id, start, end, limit, ordered, false)?;
+            Ok((block.events, truncated))
+        }
+        pub fn sequence_block(&self, id: &str, start: u64, end: u64, limit: usize) -> Result<Value, String> {
+            let (block, truncated) = self.collect(id, start, end, limit, true, true)?;
+            let events: Vec<_> = block.events.iter().map(|(tick, value)| (tick.to_string(), value)).collect();
+            Ok(json!({"events":events,"truncated":truncated,"eventSequence":block.sequence}))
+        }
+        fn collect(
+            &self,
+            id: &str,
+            start: u64,
+            end: u64,
+            limit: usize,
+            ordered: bool,
+            sequence: bool,
+        ) -> Result<(Collector, bool), String> {
             let mut c = Collector {
                 events: vec![],
+                sequence: sequence.then(Vec::new),
                 limit,
             };
             let result = unsafe {
@@ -131,6 +166,8 @@ mod native {
                     id.parse().map_err(|_| "Invalid id")?,
                     start,
                     end,
+                    i32::from(ordered),
+                    i32::from(sequence),
                     event,
                     &mut c as *mut _ as *mut c_void,
                 )
@@ -140,7 +177,7 @@ mod native {
                     "FSDB signal {id}: unsupported encoding or read failure ({result})"
                 ));
             }
-            Ok((c.events, result == 1))
+            Ok((c, result == 1))
         }
     }
     impl Drop for Fsdb {
@@ -155,6 +192,8 @@ struct IndependentFsdb {
     start: u64,
     end: u64,
     scale: String,
+    ordered: bool,
+    event_sequence: bool,
 }
 
 impl IndependentFsdb {
@@ -179,8 +218,23 @@ impl IndependentFsdb {
             start: session.container().start,
             end: session.container().end,
             scale: session.container().timescale.clone(),
+            ordered: session.container().has_event_sequence || session.container().has_glitches,
+            event_sequence: session.container().has_event_sequence,
             session: std::cell::RefCell::new(session),
         })
+    }
+
+    fn ordered_query(
+        &self,
+        id: &str,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<(Events, bool, Option<Vec<u32>>), String> {
+        self.session
+            .borrow_mut()
+            .query_ordered(id.parse().map_err(|_| "Invalid FSDB signal ID")?, start, end, limit)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -210,7 +264,11 @@ impl Database {
         }
     }
     fn open(path: &str, independent: bool, cadence_shm: bool) -> Result<Self, String> {
-        let kind = std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+        let kind = std::path::Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if kind == "wlf" {
             let converter = std::env::var_os("WAVE_WORKBENCH_WLF2VCD")
                 .ok_or("Set waveWorkbench.wlf2vcdPath to the installed Questa converter")?;
@@ -221,17 +279,22 @@ impl Database {
             let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
             let vcd = temp.path().join("trace.vcd");
             let status = std::process::Command::new(converter)
-                .arg("-o").arg(&vcd).arg(&input)
+                .arg("-o")
+                .arg(&vcd)
+                .arg(&input)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .status().map_err(|error| format!("Cannot run wlf2vcd: {error}"))?;
+                .status()
+                .map_err(|error| format!("Cannot run wlf2vcd: {error}"))?;
             if !status.success() {
                 return Err(format!("wlf2vcd failed: {status}"));
             }
             return Vcd::open(vcd).map(Self::Vcd);
         }
-        let is_psfxl_stub = kind == "tran" && [".psfxl", ".dat"].iter()
-            .any(|extension| std::path::Path::new(&format!("{path}{extension}")).is_file());
+        let is_psfxl_stub = kind == "tran"
+            && [".psfxl", ".dat"]
+                .iter()
+                .any(|extension| std::path::Path::new(&format!("{path}{extension}")).is_file());
         let raw_psfxl = kind == "dat" && path.to_ascii_lowercase().ends_with(".tran.dat");
         if cadence_shm {
             #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
@@ -254,8 +317,11 @@ impl Database {
                 Err(error) => {
                     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
                     if !independent && matches!(kind.as_str(), "shm" | "dsn" | "trn") {
-                        return vendor_wave::VendorWave::open(path, &kind).map(Self::Vendor)
-                            .map_err(|fallback| format!("SST2/PSFXL: {error}; Cadence SDK: {fallback}"));
+                        return vendor_wave::VendorWave::open(path, &kind)
+                            .map(Self::Vendor)
+                            .map_err(|fallback| {
+                                format!("SST2/PSFXL: {error}; Cadence SDK: {fallback}")
+                            });
                     }
                     return Err(error);
                 }
@@ -264,7 +330,22 @@ impl Database {
         if kind == "sweep" {
             return spice_raw::SpiceRaw::open_psf_sweep(path).map(Self::Raw);
         }
-        if matches!(kind.as_str(), "psfascii" | "tran" | "psfbin" | "psf" | "ac" | "dc" | "noise" | "info" | "pz" | "xf" | "stb" | "sparam" | "sp") {
+        if matches!(
+            kind.as_str(),
+            "psfascii"
+                | "tran"
+                | "psfbin"
+                | "psf"
+                | "ac"
+                | "dc"
+                | "noise"
+                | "info"
+                | "pz"
+                | "xf"
+                | "stb"
+                | "sparam"
+                | "sp"
+        ) {
             if matches!(kind.as_str(), "psfascii" | "tran") {
                 if let Ok(raw) = spice_raw::SpiceRaw::open_psf(path) {
                     return Ok(Self::Raw(raw));
@@ -324,8 +405,22 @@ impl Database {
             "scale": scale,
             "axis": if scale.ends_with("Hz") { "frequency" } else { "time" },
             "backend": backend,
-            "supportsOrderedHistory": matches!(self, Self::Vcd(_) | Self::Fst(_, _) | Self::Shm(_)),
+            "supportsOrderedHistory": match self {
+                Self::Vcd(wave) => !wave.end_of_slot_capture,
+                Self::Fst(_, _) | Self::Shm(_) => true,
+                Self::IndependentFsdb(wave) => wave.ordered,
+                #[cfg(fsdb)]
+                Self::Fsdb(v) => v.ordered,
+                _ => false,
+            },
         });
+        #[cfg(fsdb)]
+        if matches!(self, Self::Fsdb(wave) if wave.event_sequence) {
+            result["supportsEventSequence"] = json!(true);
+        }
+        if matches!(self, Self::IndependentFsdb(wave) if wave.event_sequence) {
+            result["supportsEventSequence"] = json!(true);
+        }
         if let Self::Raw(raw) = self {
             if let Some(axis) = &raw.sweep_axis {
                 result["axis"] = json!("sweep");
@@ -339,6 +434,15 @@ impl Database {
         }
         result
     }
+    fn can_read_ordered(&self) -> bool {
+        match self {
+            Self::Vcd(_) | Self::Shm(_) => true,
+            Self::IndependentFsdb(wave) => wave.ordered,
+            #[cfg(fsdb)]
+            Self::Fsdb(wave) => wave.ordered,
+            _ => false,
+        }
+    }
     fn read(&self, id: &str, start: u64, end: u64, limit: usize) -> Result<(Events, bool), String> {
         match self {
             Self::Shm(v) => v.query(id, start, end, limit),
@@ -351,7 +455,7 @@ impl Database {
                 .query(&[id], start, end, limit)?
                 .remove(0)),
             #[cfg(fsdb)]
-            Self::Fsdb(v) => v.query(id, start, end, limit),
+            Self::Fsdb(v) => v.query(id, start, end, limit, false),
             Self::IndependentFsdb(v) => v
                 .session
                 .borrow_mut()
@@ -375,7 +479,7 @@ struct Store {
     database: Database,
     cache: cache::Cache,
     ids: HashMap<String, Vec<usize>>,
-    search: Option<(String, Vec<usize>)>,
+    search: Option<(String, bool, Vec<usize>)>,
     scope_search: Option<(String, Vec<usize>)>,
     live_vcd: Option<std::fs::File>,
 }
@@ -418,11 +522,60 @@ impl Store {
         end: u64,
         limit: usize,
         preserve_same_tick: bool,
+        include_event_sequence: bool,
+        sample_only: bool,
     ) -> Result<Value, String> {
         if ids.len() > 64 || start > end || limit == 0 || limit > 100000 {
             return Err("Invalid query bounds (max 64 signals, 100000 events each)".into());
         }
         let mut output = serde_json::Map::new();
+        if sample_only && start == end && !preserve_same_tick {
+            if let Database::IndependentFsdb(reader) = &self.database {
+                if !ids.iter().any(|id| self.virtuals.contains_key(id)) {
+                    let mut session = reader.session.borrow_mut();
+                    for id in ids {
+                        let native_id = id.parse().map_err(|_| "Invalid FSDB signal ID")?;
+                        let value = session.sample(native_id, start).map_err(|error| error.to_string())?;
+                        let events: Vec<_> = value.into_iter().map(|value| (start.to_string(), value)).collect();
+                        output.insert(id.clone(), json!({"events": events, "truncated": false}));
+                        self.cache.stats.reads += 1;
+                    }
+                    return Ok(Value::Object(output));
+                }
+            }
+        }
+        if include_event_sequence && preserve_same_tick {
+            #[cfg(fsdb)]
+            if let Database::Fsdb(reader) = &self.database {
+                if reader.event_sequence && !ids.iter().any(|id| self.virtuals.contains_key(id)) {
+                    for id in ids {
+                        let signal = self.signal(id).ok_or("Unknown signal")?;
+                        if !signal.supported {
+                            return Err("Unsupported signal encoding".into());
+                        }
+                        output.insert(id.clone(), reader.sequence_block(id, start, end, limit)?);
+                        self.cache.stats.reads += 1;
+                    }
+                    return Ok(Value::Object(output));
+                }
+            }
+            if let Database::IndependentFsdb(reader) = &self.database {
+                if reader.ordered && !ids.iter().any(|id| self.virtuals.contains_key(id)) {
+                    for id in ids {
+                        let (events, truncated, sequence) = reader.ordered_query(id, start, end, limit)?;
+                        let events: Vec<_> =
+                            events.iter().map(|(tick, value)| (tick.to_string(), value)).collect();
+                        let mut block = json!({"events":events,"truncated":truncated});
+                        if let Some(sequence) = sequence {
+                            block["eventSequence"] = json!(sequence);
+                        }
+                        output.insert(id.clone(), block);
+                        self.cache.stats.reads += 1;
+                    }
+                    return Ok(Value::Object(output));
+                }
+            }
+        }
         let mut physical_blocks = HashMap::new();
         if let Database::Fst(reader, _) = &self.database {
             let mut missing = Vec::new();
@@ -473,7 +626,7 @@ impl Store {
                 Some(block) => block.clone(),
                 None if preserve_same_tick
                     && !self.virtuals.contains_key(id)
-                    && matches!(self.database, Database::Vcd(_) | Database::Shm(_)) =>
+                    && self.database.can_read_ordered() =>
                 {
                     let signal = self.signal(id).ok_or("Unknown signal")?;
                     if !signal.supported {
@@ -491,8 +644,18 @@ impl Store {
                         block
                     } else {
                         let (events, truncated) = match &self.database {
-                            Database::Vcd(wave) => wave.query_with_order(id, start, end, limit, true)?,
-                            Database::Shm(wave) => wave.query_with_order(id, start, end, limit, true)?,
+                            Database::Vcd(wave) => {
+                                wave.query_with_order(id, start, end, limit, true)?
+                            }
+                            Database::Shm(wave) => {
+                                wave.query_with_order(id, start, end, limit, true)?
+                            }
+                            Database::IndependentFsdb(wave) => {
+                                let (events, truncated, _) = wave.ordered_query(id, start, end, limit)?;
+                                (events, truncated)
+                            }
+                            #[cfg(fsdb)]
+                            Database::Fsdb(wave) => wave.query(id, start, end, limit, true)?,
                             _ => unreachable!(),
                         };
                         self.cache.stats.reads += 1;
@@ -536,6 +699,17 @@ impl Store {
             }
         }
         let mut overview = overview::Overview::new(start, end, bins, signal.real);
+        if let Database::IndependentFsdb(reader) = &self.database {
+            if !self.virtuals.contains_key(id) {
+                reader.session.borrow_mut().scan_stable(
+                    id.parse().map_err(|_| "Invalid FSDB signal ID")?,
+                    start,
+                    end,
+                    |tick, value| overview.value(tick, value.to_owned()),
+                ).map_err(|error| error.to_string())?;
+                return Ok(overview.finish());
+            }
+        }
         let mut cursor = start;
         loop {
             let (events, truncated) = if self.virtuals.contains_key(id) {
@@ -553,8 +727,10 @@ impl Store {
             if !truncated {
                 return Ok(overview.finish());
             }
-            cursor = last.filter(|&tick| tick >= cursor && tick < end)
-                .ok_or("Waveform overview could not advance")? + 1;
+            cursor = last
+                .filter(|&tick| tick >= cursor && tick < end)
+                .ok_or("Waveform overview could not advance")?
+                + 1;
         }
     }
 
@@ -616,12 +792,15 @@ impl Store {
             return Err("Maximum 4096 virtual definitions per waveform".into());
         }
         if definition.real == Some(true)
-            && self.virtuals.values()
+            && self
+                .virtuals
+                .values()
                 .filter(|v| v.signal.real)
                 .filter_map(|v| v.definition.samples.as_ref())
                 .map(Vec::len)
                 .sum::<usize>()
-                + definition.samples.as_ref().map_or(0, Vec::len) > 131_072
+                + definition.samples.as_ref().map_or(0, Vec::len)
+                > 131_072
         {
             return Err("Maximum 131072 derived real samples per waveform".into());
         }
@@ -801,11 +980,11 @@ impl Store {
         let found = &self.scope_search.as_ref().unwrap().1;
         json!({"scope":scope,"offset":offset,"total":found.len(),"signals":found.iter().skip(offset).take(limit).map(|&i|&self.database.signals()[i]).collect::<Vec<_>>()})
     }
-    fn search(&mut self, query: String, offset: usize, limit: usize) -> Value {
+    fn search(&mut self, query: String, offset: usize, limit: usize, starts_with: bool) -> Value {
         if self
             .search
             .as_ref()
-            .map(|(q, _)| q != &query)
+            .map(|(q, prefix, _)| q != &query || *prefix != starts_with)
             .unwrap_or(true)
         {
             let found = self
@@ -814,18 +993,35 @@ impl Store {
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
-                    query.is_empty()
-                        || format!("{}.{}", s.scope, s.name)
-                            .to_lowercase()
-                            .contains(&query)
+                    if query.is_empty() {
+                        true
+                    } else if starts_with {
+                        signal_name_starts_with(s, &query)
+                    } else {
+                        format!("{}.{}", s.scope, s.name).to_lowercase().contains(&query)
+                    }
                 })
                 .map(|(i, _)| i)
                 .collect();
-            self.search = Some((query, found));
+            self.search = Some((query, starts_with, found));
         }
-        let indices = &self.search.as_ref().unwrap().1;
+        let indices = &self.search.as_ref().unwrap().2;
         json!({"signals":indices.iter().skip(offset).take(limit).map(|&i|&self.database.signals()[i]).collect::<Vec<_>>(),"total":indices.len(),"offset":offset})
     }
+}
+
+fn signal_name_starts_with(signal: &Signal, query: &str) -> bool {
+    if !query.is_ascii() || !signal.scope.is_ascii() || !signal.name.is_ascii() {
+        return format!("{}.{}", signal.scope, signal.name)
+            .trim_start_matches('.')
+            .to_lowercase()
+            .starts_with(query);
+    }
+    let mut name = signal.scope.bytes()
+        .chain(std::iter::once(b'.'))
+        .chain(signal.name.bytes())
+        .skip_while(|&byte| byte == b'.');
+    query.bytes().all(|byte| name.next().is_some_and(|part| part.eq_ignore_ascii_case(&byte)))
 }
 #[derive(Deserialize)]
 struct Descriptor {
@@ -844,6 +1040,7 @@ struct Request {
     #[serde(rename = "liveVcd")]
     live_vcd: Option<bool>,
     samples: Option<Vec<wavebench_reader::vcd::LiveSample>>,
+    live_width: Option<u32>,
     signals: Option<Vec<String>>,
     start: Option<String>,
     end: Option<String>,
@@ -851,7 +1048,13 @@ struct Request {
     bins: Option<usize>,
     #[serde(rename = "preserveSameTick")]
     preserve_same_tick: Option<bool>,
+    #[serde(rename = "includeEventSequence")]
+    include_event_sequence: Option<bool>,
+    #[serde(rename = "sampleOnly")]
+    sample_only: Option<bool>,
     query: Option<String>,
+    #[serde(rename = "startsWith")]
+    starts_with: Option<bool>,
     offset: Option<usize>,
     descriptors: Option<Vec<Descriptor>>,
     bytes: Option<u64>,
@@ -860,14 +1063,31 @@ struct Request {
     definition: Option<derived::Definition>,
     name: Option<String>,
     names: Option<Vec<String>>,
+    #[cfg(fsdb)]
+    #[serde(rename = "transactionQuery")]
+    transaction_query: Option<fsdb_assertions::TransactionQuery>,
+    #[cfg(fsdb)]
+    #[serde(rename = "assertionQuery")]
+    assertion_query: Option<fsdb_assertions::AssertionQuery>,
+    #[cfg(fsdb)]
+    #[serde(rename = "assertionRecords")]
+    assertion_records: Option<Vec<u64>>,
+    #[cfg(fsdb)]
+    #[serde(rename = "keepAssertionCursor")]
+    keep_assertion_cursor: Option<bool>,
 }
 fn run(
     r: Request,
     db: &mut Option<Store>,
     independent_kdb: Option<&mut Option<wavebench_reader::independent::kdb::Session>>,
     #[cfg(fsdb)] native_kdb: &mut kdb::NativeKdb,
+    #[cfg(fsdb)] assertion_cursor: &mut Option<fsdb_assertions::AssertionCursor>,
 ) -> Result<Value, String> {
     let independent = independent_kdb.is_some();
+    #[cfg(fsdb)]
+    if r.method != "fsdbAssertions" {
+        assertion_cursor.take();
+    }
     match r.method.as_str() {
         method if independent && method.starts_with("kdb") => {
             let session = independent_kdb.unwrap();
@@ -879,7 +1099,9 @@ fn run(
                 let opened = wavebench_reader::independent::kdb::Session::open(&path)
                     .map_err(|err| err.to_string())?;
                 *session = Some(opened);
-                return Ok(json!({"attached":true, "backend":"rust-independent-kdb", "portLinks":true, "interfaceMembers":true, "genericInterfaceTypes":true}));
+                return Ok(
+                    json!({"attached":true, "backend":"rust-independent-kdb", "portLinks":true, "interfaceMembers":true, "genericInterfaceTypes":true}),
+                );
             }
             let query = if method == "kdbResolve" {
                 r.query.ok_or("Missing KDB hierarchy")?
@@ -893,6 +1115,22 @@ fn run(
                 .map_err(|err| err.to_string())
         }
         #[cfg(fsdb)]
+        "fsdbAssertions" => fsdb_assertions::read(
+            assertion_cursor,
+            &r.path.ok_or("Missing assertion FSDB path")?,
+            r.limit.unwrap_or(10000),
+            r.offset.unwrap_or(0),
+            r.assertion_query,
+            r.assertion_records,
+            r.keep_assertion_cursor.unwrap_or(false),
+        ),
+        #[cfg(fsdb)]
+        "fsdbTransactions" => fsdb_assertions::read_transactions(
+            &r.path.ok_or("Missing transaction FSDB path")?,
+            r.limit.unwrap_or(10000),
+            r.transaction_query.unwrap_or_default(),
+        ),
+        #[cfg(fsdb)]
         "kdbOpen" => native_kdb.open(&r.path.ok_or("Missing KDB directory")?),
         #[cfg(fsdb)]
         "kdbInstances" => kdb::lookup(&r.query.unwrap_or_default(), "instances"),
@@ -901,24 +1139,29 @@ fn run(
         #[cfg(fsdb)]
         "kdbResolve" => native_kdb.resolve(&r.query.ok_or("Missing hierarchy")?),
         #[cfg(fsdb)]
-        "kdbInterfaceMember" => native_kdb.interface_member(&r.query.ok_or("Missing interface member")?),
+        "kdbPackedStruct" => native_kdb.packed_struct(&r.query.ok_or("Missing hierarchy")?),
         #[cfg(fsdb)]
-        "kdbInterfaceUsers" => kdb::lookup(&r.query.ok_or("Missing interface member")?, "interfaceUsers"),
+        "kdbInterfaceMember" => {
+            native_kdb.interface_member(&r.query.ok_or("Missing interface member")?)
+        }
+        #[cfg(fsdb)]
+        "kdbInterfaceUsers" => kdb::lookup(
+            &r.query.ok_or("Missing interface member")?,
+            "interfaceUsers",
+        ),
         #[cfg(fsdb)]
         "kdbParent" => kdb::lookup(&r.query.unwrap_or_default(), "parent"),
         #[cfg(fsdb)]
         "kdbScopes" => kdb::lookup(&r.query.unwrap_or_default(), "scopes"),
+        #[cfg(fsdb)]
+        "kdbSignals" => kdb::signals(&r.query.ok_or("Missing design scope")?),
         #[cfg(fsdb)]
         "kdbChildren" => kdb::lookup(&r.query.unwrap_or_default(), "children"),
         #[cfg(fsdb)]
         "kdbPortLinks" => native_kdb.ports(&r.query.ok_or("Missing module instance")?),
         "open" => {
             let path = r.path.ok_or("Missing path")?;
-            let new = Database::open(
-                &path,
-                independent,
-                r.cadence_shm.unwrap_or(false),
-            )?;
+            let new = Database::open(&path, independent, r.cadence_shm.unwrap_or(false))?;
             let mut result = new.meta();
             let budget = db
                 .as_ref()
@@ -939,6 +1182,23 @@ fn run(
             }
             *db = Some(store);
             Ok(result)
+        }
+        "addLiveSignal" => {
+            let store = db.as_mut().ok_or("No open database")?;
+            if store.live_vcd.is_none() {
+                return Err("No open live capture".into());
+            }
+            let Database::Vcd(wave) = &mut store.database else {
+                return Err("No open live VCD".into());
+            };
+            let path = r.path.ok_or("Missing live signal path")?;
+            let index =
+                wave.add_live_signal(&path, r.live_width.ok_or("Missing live signal width")?)?;
+            let signal = &wave.signals[index];
+            store.ids.entry(signal.id.clone()).or_default().push(index);
+            store.search = None;
+            store.scope_search = None;
+            Ok(json!({"signal": signal, "total": wave.signals.len()}))
         }
         "appendLiveSamples" => {
             let store = db.as_mut().ok_or("No open database")?;
@@ -973,16 +1233,22 @@ fn run(
                 r.query.unwrap_or_default().to_lowercase(),
                 r.offset.unwrap_or(0),
                 r.limit.unwrap_or(1500).clamp(1, 1500),
+                r.starts_with.unwrap_or(false),
             ))
         }
         "cacheStats" => Ok(db.as_ref().ok_or("No open database")?.cache_stats()),
         "cacheConfigure" => {
             let store = db.as_mut().ok_or("No open database")?;
-            let budget = r.bytes.unwrap_or(cache::DEFAULT_BUDGET as u64)
-                .min(cache::MAX_BUDGET).min(isize::MAX as u64);
+            let budget = r
+                .bytes
+                .unwrap_or(cache::DEFAULT_BUDGET as u64)
+                .min(cache::MAX_BUDGET)
+                .min(isize::MAX as u64);
             store.cache.configure(budget as usize);
             let disk = r.psfxl_bytes.map(|bytes| bytes.min(cache::MAX_BUDGET));
-            let memory = r.psfxl_memory_bytes.map(|bytes| bytes.min(cache::MAX_BUDGET));
+            let memory = r
+                .psfxl_memory_bytes
+                .map(|bytes| bytes.min(cache::MAX_BUDGET));
             if let Database::Shm(reader) = &store.database {
                 reader.configure_cache(disk, memory);
             }
@@ -1046,7 +1312,11 @@ fn run(
                             // Resolve against the saved path after catalogue changes.
                             let shm_catalog = match &store.database {
                                 Database::Shm(_) => true,
-                                #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    target_arch = "x86_64",
+                                    target_env = "gnu"
+                                ))]
                                 Database::Vendor(wave) => wave.backend == "shm-lib",
                                 _ => false,
                             };
@@ -1060,9 +1330,9 @@ fn run(
                                     && (&signal.scope == scope
                                         || (d.id.starts_with("psfxl:") && signal.id == d.id))
                                     && &signal.name == name
-                                    && r.query.as_ref().is_none_or(|query| {
-                                        format!("{scope}.{name}") == *query
-                                    })
+                                    && r.query
+                                        .as_ref()
+                                        .is_none_or(|query| format!("{scope}.{name}") == *query)
                             })
                         })
                         .map(|s| json!(s))
@@ -1088,8 +1358,14 @@ fn run(
         }
         "overview" => db.as_mut().ok_or("No open database")?.overview(
             &r.name.ok_or("Missing signal ID")?,
-            r.start.ok_or("Missing start")?.parse().map_err(|_| "Invalid start")?,
-            r.end.ok_or("Missing end")?.parse().map_err(|_| "Invalid end")?,
+            r.start
+                .ok_or("Missing start")?
+                .parse()
+                .map_err(|_| "Invalid start")?,
+            r.end
+                .ok_or("Missing end")?
+                .parse()
+                .map_err(|_| "Invalid end")?,
             r.bins.unwrap_or(1),
         ),
         "query" => db.as_mut().ok_or("No open database")?.query(
@@ -1104,6 +1380,8 @@ fn run(
                 .map_err(|_| "Invalid end")?,
             r.limit.unwrap_or(20000),
             r.preserve_same_tick.unwrap_or(false),
+            r.include_event_sequence.unwrap_or(false),
+            r.sample_only.unwrap_or(false),
         ),
         _ => Err("Unknown method".into()),
     }
@@ -1111,7 +1389,10 @@ fn run(
 mod decoder;
 
 fn main() {
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--decoder-lua") {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--decoder-lua")
+    {
         if let Err(error) = decoder::run() {
             eprintln!("Lua decoder: {error}");
             std::process::exit(1);
@@ -1125,6 +1406,8 @@ fn main() {
     let mut kdb = None;
     #[cfg(fsdb)]
     let mut native_kdb = kdb::NativeKdb::default();
+    #[cfg(fsdb)]
+    let mut assertion_cursor = None;
     let stdin = io::stdin();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     for line in stdin.lock().lines() {
@@ -1138,6 +1421,8 @@ fn main() {
                     independent.then_some(&mut kdb),
                     #[cfg(fsdb)]
                     &mut native_kdb,
+                    #[cfg(fsdb)]
+                    &mut assertion_cursor,
                 ) {
                     Ok(result) => json!({"id":id,"result":result}),
                     Err(e) => json!({"id":id,"error":e}),

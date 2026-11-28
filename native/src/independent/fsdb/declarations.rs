@@ -15,6 +15,7 @@ use std::{
 };
 
 const PAGE: usize = 65536;
+const SCOPE_PAGE: usize = 1 << 20;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Declaration {
@@ -48,14 +49,29 @@ pub(super) fn declarations(
     let mut referenced = HashSet::new();
     let mut atoms = HashMap::<u32, Vec<Atom>>::new();
     let mut previous = None;
+    let mut virtual_base = 0;
     for ordinal in 0..file.container.snapshots.len() {
-        let scope_blocks = &file.container.snapshots[ordinal].scopes;
-        let [block] = scope_blocks.as_slice() else {
-            return Err(invalid("Expected one FSDB scope block per snapshot"));
-        };
-        let raw = file.block_at(block.offset, block.stored_bytes, Compression::Lzo1x)?;
-        let (scopes, footer) = scope_snapshot(&raw, &templates, (ordinal as u64) << 20, previous)?;
+        let blocks: Vec<_> = file.container.snapshots[ordinal]
+            .scopes
+            .iter()
+            .map(|block| (block.offset, block.stored_bytes))
+            .collect();
+        if !(1..=MAX_BLOCK / SCOPE_PAGE).contains(&blocks.len()) {
+            return Err(invalid("FSDB scope snapshot exceeds page budget"));
+        }
+        let mut raw = Vec::new();
+        for (index, &(offset, stored_bytes)) in blocks.iter().enumerate() {
+            let page = file.block_at(offset, stored_bytes, Compression::Lzo1x)?;
+            if page.is_empty() || page.len() > SCOPE_PAGE
+                || index + 1 < blocks.len() && page.len() != SCOPE_PAGE
+            {
+                return Err(invalid("Invalid FSDB scope page length"));
+            }
+            raw.extend(page);
+        }
+        let (scopes, footer) = scope_snapshot(&raw, &templates, virtual_base, previous)?;
         previous = Some(footer);
+        virtual_base += (blocks.len() * SCOPE_PAGE) as u64;
         for scope in scopes {
             let Some(offset) = scope.variables else {
                 continue;
@@ -115,6 +131,11 @@ fn scope_snapshot(
     virtual_base: u64,
     predecessor: Option<u64>,
 ) -> io::Result<(Vec<Scope>, u64)> {
+    // VCS +fsdb+delta can write an empty snapshot before the first dump.
+    // The next snapshot links to the terminator at offset three.
+    if virtual_base == 0 && predecessor.is_none() && raw == [0xfe, 4, 0x80, 0xff, 0x40, 0] {
+        return Ok((Vec::new(), 3));
+    }
     let mut cursor = Cursor::new(raw);
     cursor.expect(0xfe)?;
     cursor.expect(4)?;
@@ -130,24 +151,18 @@ fn scope_snapshot(
         let start = cursor.pos as u64;
         let code = cursor.byte()?;
         match code {
-            0 | 0x1f | 0x21 | 0x22 | 0x80 | 0xfa | 0xfb => {
+            0 | 3 | 7 | 0x1f..=0x22 | 0x80 | 0xfa | 0xfb => {
                 let parent = stack.last().map(|&index| &rows[index]);
-                let (name, template) = if matches!(code, 0 | 0x1f | 0x21 | 0x22 | 0x80) {
+                let (name, template) = if matches!(code, 0 | 3 | 7 | 0x1f..=0x22 | 0x80) {
                     if code == 0x80 {
                         cursor.expect(0)?;
                     }
                     let name = cursor.string()?;
                     let definition = cursor.string()?;
-                    if code == 0x1f
-                        && (parent.is_none()
-                            || !name
-                                .strip_suffix(']')
-                                .and_then(|name| name.rsplit_once('['))
-                                .is_some_and(|(base, index)| {
-                                    !base.is_empty() && index.parse::<i32>().is_ok()
-                                }))
-                    {
-                        return Err(invalid("Invalid FSDB interface array element scope"));
+                    if code == 0x1f && (parent.is_none() || name.is_empty() || definition.is_empty()) {
+                        return Err(invalid(format!(
+                            "Invalid FSDB interface scope {name} ({definition}) at {start}"
+                        )));
                     }
                     if matches!(code, 0x21 | 0x22)
                         && (parent.is_none() || !definition.contains("/."))
@@ -188,8 +203,9 @@ fn scope_snapshot(
                 if !matches!(
                     flags,
                     0 | 1 | 4 | 5 | 0xc | 0xd | 0x11 | 0x15 | 0x1d | 0x40 | 0x41 | 0x4c | 0x4d
+                        | 0x81 | 0x85 | 0x8d
                 ) {
-                    return Err(invalid(format!("Unrecognized FSDB scope flags {flags:#x}")));
+                    return Err(invalid(format!("Unrecognized FSDB scope flags {flags:#x} for {name} at {start}")));
                 }
                 let variables = if flags & 1 != 0 {
                     Some(cursor.uint(4)? as u32)
@@ -421,37 +437,41 @@ fn variable_groups(
                     0..=63 => {
                         let name = input.string()?;
                         let shape = input.byte()?;
-                        if shape & 0x50 != 0x10 {
+                        let assertion = shape == 0x64
+                            && matches!(tag, 0x24 | 0x30..=0x34 | 0x36 | 0x38 | 0x3e);
+                        let (id, width, hidden) = if assertion {
+                            input.expect(1)?;
+                            let id = input.uint(4)? as u32;
+                            if input.take(7)? != [3, 0, 0, 0, 0, 0, 0] {
+                                return Err(invalid("Unrecognized FSDB assertion declaration"));
+                            }
+                            (id, 2, false)
+                        } else if shape & 0x50 == 0x10 {
+                            let descriptor = if shape & 0x20 != 0 {
+                                input.byte()?
+                            } else {
+                                0x10
+                            };
+                            let widths = [0, 1, 2, 4];
+                            let left = input.uint(widths[(shape & 3) as usize])?;
+                            let right = input.uint(widths[(shape >> 2 & 3) as usize])?;
+                            let id = read_id(&mut input, descriptor, previous)?;
+                            if shape & 0x80 != 0 {
+                                input.uint(2)?;
+                            }
+                            (id, left.abs_diff(right) as usize + 1, descriptor & 4 != 0)
+                        } else {
                             return Err(invalid(format!(
                                 "Unrecognized FSDB literal shape {shape:#x} for {name}"
                             )));
-                        }
-                        let descriptor = if shape & 0x20 != 0 {
-                            input.byte()?
-                        } else {
-                            0x10
                         };
-                        let widths = [0, 1, 2, 4];
-                        let left = input.uint(widths[(shape & 3) as usize])?;
-                        let right = input.uint(widths[(shape >> 2 & 3) as usize])?;
-                        let id = read_id(&mut input, descriptor, previous)?;
-                        if shape & 0x80 != 0 {
-                            input.uint(2)?;
-                        }
                         let atom = Atom {
                             name,
-                            width: left.abs_diff(right) as usize + 1,
-                            supported: tag != 63,
+                            width,
+                            supported: !assertion && tag != 63,
                             real: tag == 3,
                         };
-                        (
-                            id,
-                            Variable::Literal {
-                                id,
-                                atom,
-                                hidden: descriptor & 4 != 0,
-                            },
-                        )
+                        (id, Variable::Literal { id, atom, hidden })
                     }
                     _ => {
                         return Err(invalid(format!(

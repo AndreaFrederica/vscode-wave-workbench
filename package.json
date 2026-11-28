@@ -67,9 +67,11 @@
               "backend": {
                 "enum": [
                   "harness",
-                  "vcs"
+                  "vcs",
+                  "vcs-ucli"
                 ],
-                "default": "harness"
+                "default": "harness",
+                "description": "Use the VPI sampler with vcs or the reverse-enabled native debugger with vcs-ucli."
               },
               "clock": {
                 "type": "string",
@@ -79,8 +81,113 @@
                 "type": "boolean",
                 "default": true
               },
+              "breakpointProject": {
+                "type": "string",
+                "description": "Saved .waveproj containing simulation breakpoints for this launch."
+              },
+              "vcsSignalBreakpointPause": {
+                "enum": ["end-of-slot", "value-change"],
+                "default": "end-of-slot",
+                "description": "Pause at individual project signal changes with backend vcs and a rebuilt VPI probe."
+              },
+              "checkpointPath": {
+                "type": "string",
+                "description": "Restore a Workbench checkpoint directory or, with vcs-ucli, a standalone VCS UCLI state file."
+              },
+              "vcsKeepFuture": {
+                "type": "boolean",
+                "default": false,
+                "description": "Keep later VCS checkpoints available after rewinding in a vcs-ucli session."
+              },
+              "vcsReverseContinueMode": {
+                "enum": ["recorded", "native"],
+                "default": "recorded",
+                "description": "For vcs-ucli, revisit recorded breakpoint hits or run backward with the current VCS breakpoints."
+              },
+              "vcsUndoHistory": {
+                "type": "boolean",
+                "default": false,
+                "description": "Keep native VCS checkpoints for undo and redo of recent simulation commands."
+              },
+              "vcsCheckpointDepth": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 50,
+                "description": "Set the native VCS user checkpoint capacity. Fresh sessions default to 10, and restored sessions use the saved capacity unless overridden."
+              },
+              "vcsGroupInheritedMembers": {
+                "type": "boolean",
+                "default": false,
+                "description": "Group inherited SystemVerilog object members under super in Variables and Watch."
+              },
+              "vcsAssertionBreakpoints": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Hierarchical VCS assertion paths to pause on when an assertion fails."
+              },
+              "vcsInvocationBreakpoints": {
+                "type": "array",
+                "maxItems": 64,
+                "description": "Pause on entry to a VCS task or function from a specific caller source line.",
+                "items": {
+                  "type": "object",
+                  "required": ["routine", "file", "line"],
+                  "properties": {
+                    "routine": { "type": "string", "description": "Qualified VCS routine name." },
+                    "file": { "type": "string", "description": "Caller source file, absolute or relative to the workspace." },
+                    "line": { "type": "integer", "minimum": 1, "description": "One-based caller line." },
+                    "entry": {
+                      "type": "object",
+                      "description": "Executable source location at the routine entry, for module tasks and functions that lack native routine breakpoints.",
+                      "required": ["file", "line"],
+                      "properties": {
+                        "file": { "type": "string", "description": "Routine source file, absolute or relative to the workspace." },
+                        "line": { "type": "integer", "minimum": 1, "description": "One-based executable entry line." }
+                      }
+                    }
+                  }
+                }
+              },
+              "vcsSolverBreakpoints": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1 },
+                "description": "VCS randomize call serial numbers to stop and inspect in the constraint solver."
+              },
+              "reverseReplay": {
+                "type": "boolean",
+                "default": false,
+                "description": "Enable reverse replay for a checkpoint-capable harness with reproducible inputs and a separate tick for each slot."
+              },
+              "externalServiceSocket": {
+                "type": "string",
+                "description": "Unix socket for a harness using recorded request and reply exchanges. Relative paths resolve from cwd."
+              },
+              "externalExchangeJournal": {
+                "type": "string",
+                "description": "Directory for durable external exchanges. Choose a new directory for the first launch and reuse it with checkpointPath."
+              },
+              "externalExchangeLookup": {
+                "type": "boolean",
+                "default": false,
+                "description": "Recover an unresolved journal request by looking up its recorded reply on a compatible external service."
+              },
+              "externalPushResume": {
+                "type": "boolean",
+                "default": false,
+                "description": "Reconnect numbered pushes from the durable cursor. Requires a journal and a service that repeats the same collection by journal ID and ordinal."
+              },
+              "replayCheckpointInterval": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 1024,
+                "description": "Number of sampled slots between temporary checkpoints for reverse replay."
+              },
               "waveformView": {
-                "enum": ["panel", "editor", "docked"],
+                "enum": [
+                  "panel",
+                  "editor",
+                  "docked"
+                ],
                 "default": "panel",
                 "description": "Show sampled signals in the compact live panel, the full editor beside the RTL source, or the full viewer in the bottom panel."
               },
@@ -92,6 +199,7 @@
               },
               "stimulusFiles": {
                 "type": "array",
+                "description": "Simulation input files relative to cwd. VCS checkpoint validation also accepts external DPI and PLI libraries here.",
                 "items": {
                   "type": "string"
                 }
@@ -114,6 +222,18 @@
                 "type": "string",
                 "description": "Optional VCS output recording path."
               },
+              "sourceDirectory": {
+                "type": "string",
+                "description": "Simulator build directory for relative statement source paths."
+              },
+              "verilatorTree": {
+                "type": "string",
+                "description": "Matching Verilator elaboration .tree.json for sampled signal declarations."
+              },
+              "verilatorBuildManifest": {
+                "type": "string",
+                "description": "Verify the harness executable, Verilator tree and metadata against this build manifest."
+              },
               "executionLog": {
                 "type": "string",
                 "description": "Execution recording from the matching build for source breakpoints."
@@ -122,6 +242,18 @@
           },
           "attach": {
             "properties": {
+              "breakpointProject": {
+                "type": "string",
+                "description": "Saved .waveproj containing simulation breakpoints to arm on attach."
+              },
+              "vcsSignalBreakpointPause": {
+                "enum": ["end-of-slot", "value-change"],
+                "description": "Set the pause mode for project signal breakpoints when attaching to a current VCS VPI probe."
+              },
+              "sourceDirectory": {
+                "type": "string",
+                "description": "Simulator build directory for relative statement source paths."
+              },
               "clock": {
                 "type": "string",
                 "description": "Sampled one-bit signal for rising-edge stepping."
@@ -129,6 +261,14 @@
               "stopOnEntry": {
                 "type": "boolean",
                 "default": true
+              },
+              "verilatorTree": {
+                "type": "string",
+                "description": "Matching Verilator elaboration .tree.json for sampled signal declarations."
+              },
+              "verilatorBuildManifest": {
+                "type": "string",
+                "description": "Verify the running harness executable, Verilator tree and metadata against this build manifest."
               },
               "executionLog": {
                 "type": "string",
@@ -232,6 +372,14 @@
         "title": "Wave Workbench: Open Execution Recording"
       },
       {
+        "command": "waveWorkbench.saveLiveEvidence",
+        "title": "Wave Workbench: Save Live Simulation Evidence…"
+      },
+      {
+        "command": "waveWorkbench.showLiveEvidence",
+        "title": "Wave Workbench: Show Simulation Evidence…"
+      },
+      {
         "command": "waveWorkbench.showLiveWave",
         "title": "%command.showLiveWave%"
       },
@@ -242,6 +390,78 @@
       {
         "command": "waveWorkbench.debugLiveTrace",
         "title": "Wave Workbench: Attach VS Code Debugger to Live RTL"
+      },
+      {
+        "command": "waveWorkbench.vcsNativeDebug",
+        "title": "Wave Workbench: VCS Native Debug…"
+      },
+      {
+        "command": "waveWorkbench.addLiveSampleSignal",
+        "title": "Wave Workbench: Add Live Sampled Signal…"
+      },
+      {
+        "command": "waveWorkbench.reverseFromWaveform",
+        "title": "Wave Workbench: Reverse Simulation from Waveform…"
+      },
+      {
+        "command": "waveWorkbench.reverseToSource",
+        "title": "Wave Workbench: Reverse Simulation to Source Line"
+      },
+      {
+        "command": "waveWorkbench.reverseToObjectCreation",
+        "title": "Wave Workbench: Reverse VCS Simulation to Object Creation…"
+      },
+      {
+        "command": "waveWorkbench.reverseToSelectedObjectCreation",
+        "title": "Go to Object Creation"
+      },
+      {
+        "command": "waveWorkbench.vcsGoToDeclaration",
+        "title": "Go to Declaration"
+      },
+      {
+        "command": "waveWorkbench.vcsToggleInheritedMembers",
+        "title": "Wave Workbench: Toggle Inherited Member Grouping"
+      },
+      {
+        "command": "waveWorkbench.vcsBrowseObjects",
+        "title": "Wave Workbench: Browse VCS Objects…"
+      },
+      {
+        "command": "waveWorkbench.vcsStepIntoThread",
+        "title": "Step into VCS Thread"
+      },
+      {
+        "command": "waveWorkbench.vcsThreadBreakpoints",
+        "title": "VCS Thread Breakpoints…"
+      },
+      {
+        "command": "waveWorkbench.undoSimulation",
+        "title": "Wave Workbench: Undo Last Simulation Command"
+      },
+      {
+        "command": "waveWorkbench.redoSimulation",
+        "title": "Wave Workbench: Redo Last Simulation Command"
+      },
+      {
+        "command": "waveWorkbench.vcsStepIntoSolver",
+        "title": "Wave Workbench: Step into VCS Constraint Solver"
+      },
+      {
+        "command": "waveWorkbench.vcsSolverExperiment",
+        "title": "Wave Workbench: VCS Constraint Solver…"
+      },
+      {
+        "command": "waveWorkbench.exportLiveOutput",
+        "title": "Wave Workbench: Export Buffered Simulation Output"
+      },
+      {
+        "command": "waveWorkbench.saveLiveCheckpoint",
+        "title": "Wave Workbench: Save Simulation Checkpoint"
+      },
+      {
+        "command": "waveWorkbench.vcsDebugCheckpoints",
+        "title": "Wave Workbench: VCS Simulation Checkpoints…"
       },
       {
         "command": "waveWorkbench.controlLiveTrace",
@@ -332,9 +552,113 @@
         "icon": "$(arrow-left)"
       },
       {
+        "command": "waveWorkbench.findDigitalEvent",
+        "title": "Wave Workbench: Find Digital Event…"
+      },
+      {
+        "command": "waveWorkbench.showOrderedEvents",
+        "title": "Wave Workbench: Show Changes at Cursor A…"
+      },
+      {
+        "command": "waveWorkbench.verificationTimeline",
+        "title": "Wave Workbench: Open Verification Timeline…"
+      },
+      {
+        "command": "waveWorkbench.browseTransactionWindow",
+        "title": "Wave Workbench: Browse FSDB Transactions in the Waveform Window…"
+      },
+      {
+        "command": "waveWorkbench.showFsdbTransactionTimeline",
+        "title": "Wave Workbench: Open FSDB Transaction Timeline…"
+      },
+      {
+        "command": "waveWorkbench.browseUvmHistory",
+        "title": "Wave Workbench: Browse Recorded UVM History…"
+      },
+      {
+        "command": "waveWorkbench.vcsUvmPhaseStates",
+        "title": "Wave Workbench: Show Live UVM Phase States…"
+      },
+      {
+        "command": "waveWorkbench.importDvsimRegression",
+        "title": "Wave Workbench: Import DVsim Regression…"
+      },
+      {
+        "command": "waveWorkbench.regressionTriage",
+        "title": "Wave Workbench: Triage Regression Failures…"
+      },
+      {
+        "command": "waveWorkbench.assertionOperations",
+        "title": "Wave Workbench: Inspect Assertion Operations…"
+      },
+      {
+        "command": "waveWorkbench.traceFirstUnknown",
+        "title": "Wave Workbench: Trace First Observed X…"
+      },
+      {
+        "command": "waveWorkbench.traceSharedUnknownSources",
+        "title": "Wave Workbench: Trace Shared X Sources…"
+      },
+      {
+        "command": "waveWorkbench.traceRecurringUnknownSources",
+        "title": "Wave Workbench: Trace Recurring X Sources…"
+      },
+      {
+        "command": "waveWorkbench.traceXCausesAtCursor",
+        "title": "Wave Workbench: Trace X Causes at Cursor…"
+      },
+      {
+        "command": "waveWorkbench.traceXCausesWithExecutionAtCursor",
+        "title": "Wave Workbench: Trace X Causes at Cursor with Execution Recording"
+      },
+      {
+        "command": "waveWorkbench.traceXCausesByDeclarationAtCursor",
+        "title": "Wave Workbench: Trace X Causes by Declaration at Cursor…"
+      },
+      {
+        "command": "waveWorkbench.traceContentionByTimeRange",
+        "title": "Wave Workbench: Find Bus Contention by Time Range…"
+      },
+      {
+        "command": "waveWorkbench.inspectClockDomains",
+        "title": "Wave Workbench: Inspect Clock Domains…"
+      },
+      {
+        "command": "waveWorkbench.inspectClockDomainsWithSdc",
+        "title": "Wave Workbench: Inspect Clock Domains with SDC…"
+      },
+      {
+        "command": "waveWorkbench.inspectFsm",
+        "title": "Wave Workbench: Inspect State Machine…"
+      },
+      {
+        "command": "waveWorkbench.protocolTransactionTable",
+        "title": "Wave Workbench: Open Protocol Transaction Table…"
+      },
+      {
+        "command": "waveWorkbench.compareProtocolTransactions",
+        "title": "Wave Workbench: Compare Protocol Transactions…"
+      },
+      {
+        "command": "waveWorkbench.compareFsdbTransactions",
+        "title": "Wave Workbench: Compare FSDB Transaction Streams…"
+      },
+      {
+        "command": "waveWorkbench.linkedTransactionTable",
+        "title": "Wave Workbench: Link Verification Records to Protocol Transactions…"
+      },
+      {
         "command": "waveWorkbench.setCursor",
         "title": "Wave Workbench: nWave: Set Cursor…",
         "icon": "$(location)"
+      },
+      {
+        "command": "waveWorkbench.addSimulationBreakpoint",
+        "title": "Wave Workbench: Set Simulation Breakpoint at Cursor A…"
+      },
+      {
+        "command": "waveWorkbench.manageSimulationBreakpoints",
+        "title": "Wave Workbench: Manage Simulation Breakpoints…"
       },
       {
         "command": "waveWorkbench.setMarker",
@@ -387,6 +711,14 @@
         "title": "%command.saveProject%"
       },
       {
+        "command": "waveWorkbench.newComparison",
+        "title": "Wave Workbench: New Waveform Comparison"
+      },
+      {
+        "command": "waveWorkbench.importNCompare",
+        "title": "Wave Workbench: Import Verdi nCompare Rule"
+      },
+      {
         "command": "waveWorkbench.openProject",
         "title": "%command.openProject%"
       },
@@ -401,7 +733,100 @@
       }
     ],
     "menus": {
+      "debug/callstack/context": [
+        {
+          "command": "waveWorkbench.vcsStepIntoThread",
+          "when": "debugType == wave-workbench-live && waveWorkbench.vcsSession && callStackItemType == thread && callStackItemStopped",
+          "group": "navigation"
+        },
+        {
+          "command": "waveWorkbench.vcsThreadBreakpoints",
+          "when": "debugType == wave-workbench-live && waveWorkbench.vcsSession && callStackItemType == thread && callStackItemStopped",
+          "group": "navigation"
+        }
+      ],
+      "debug/variables/context": [
+        {
+          "command": "waveWorkbench.vcsToggleInheritedMembers",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext == waveVcsObject",
+          "group": "3_view"
+        },
+        {
+          "command": "waveWorkbench.vcsGoToDeclaration",
+          "when": "debugType == wave-workbench-live && (debugProtocolVariableMenuContext == waveVcsObject || debugProtocolVariableMenuContext == waveVcsDeclaration)",
+          "group": "navigation"
+        },
+        {
+          "command": "waveWorkbench.reverseToSelectedObjectCreation",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext == waveVcsObject",
+          "group": "navigation"
+        }
+      ],
+      "debug/watch/context": [
+        {
+          "command": "waveWorkbench.vcsToggleInheritedMembers",
+          "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object$|class$|super · )/",
+          "group": "3_view"
+        },
+        {
+          "command": "waveWorkbench.vcsGoToDeclaration",
+          "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object|class|member|super)/",
+          "group": "navigation"
+        },
+        {
+          "command": "waveWorkbench.reverseToSelectedObjectCreation",
+          "when": "debugType == wave-workbench-live && variableType == 'VCS object'",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "waveWorkbench.vcsThreadBreakpoints",
+          "when": "inDebugMode && waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.vcsStepIntoThread",
+          "when": "false"
+        },
+        {
+          "command": "waveWorkbench.vcsBrowseObjects",
+          "when": "inDebugMode && debugType == wave-workbench-live"
+        },
+        {
+          "command": "waveWorkbench.vcsToggleInheritedMembers",
+          "when": "inDebugMode && debugType == wave-workbench-live"
+        },
+        {
+          "command": "waveWorkbench.vcsGoToDeclaration",
+          "when": "false"
+        },
+        {
+          "command": "waveWorkbench.reverseToSelectedObjectCreation",
+          "when": "false"
+        },
+        {
+          "command": "waveWorkbench.vcsStepIntoSolver",
+          "when": "debugState == stopped && waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.vcsSolverExperiment",
+          "when": "inDebugMode && debugType == wave-workbench-live"
+        },
+        {
+          "command": "waveWorkbench.undoSimulation",
+          "when": "inDebugMode && debugType == wave-workbench-live"
+        },
+        {
+          "command": "waveWorkbench.redoSimulation",
+          "when": "inDebugMode && debugType == wave-workbench-live"
+        }
+      ],
       "editor/context": [
+        {
+          "command": "waveWorkbench.reverseToSource",
+          "when": "inDebugMode && debugType == wave-workbench-live && (editorLangId == systemverilog || editorLangId == verilog)",
+          "group": "debug@6"
+        },
         {
           "command": "waveWorkbench.addSelection",
           "when": "editorLangId == systemverilog || editorLangId == verilog",
@@ -421,7 +846,7 @@
         },
         {
           "command": "waveWorkbench.openProject",
-          "when": "resourceExtname == .waveproj"
+          "when": "resourceExtname == .waveproj || resourceExtname == .ncr || resourceExtname == .nce"
         }
       ],
       "editor/title": [
@@ -598,6 +1023,24 @@
           "scope": "window",
           "description": "%setting.autoSplit%"
         },
+        "waveWorkbench.unfoldTransactionStreams": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show hierarchy rows when adding an FSDB stream that contains parent and child transactions."
+        },
+        "waveWorkbench.splitTransactionMessages": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "description": "Place messages and actions in separate rows when automatically unfolding FSDB transaction streams."
+        },
+        "waveWorkbench.transactionFullStreamNames": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Show full FSDB stream paths in transaction timeline track headings."
+        },
         "waveWorkbench.xceliumHome": {
           "type": "string",
           "scope": "machine",
@@ -648,7 +1091,11 @@
           "type": "string",
           "scope": "resource",
           "default": "auto",
-          "enum": ["auto", "independent", "cadence"],
+          "enum": [
+            "auto",
+            "independent",
+            "cadence"
+          ],
           "enumDescriptions": [
             "Prefer direct Rust reads. Try Cadence when the SHM or PSFXL waveform cannot be opened.",
             "Read SHM and PSFXL directly using Rust.",
@@ -732,6 +1179,13 @@
           "default": false,
           "scope": "window",
           "description": "%setting.mcpEnabled%"
+        },
+        "waveWorkbench.clockLibertyFiles": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "scope": "resource",
+          "description": "Liberty files used by clock domain analysis for cells without Verilog behavior. Paths are relative to the workspace or absolute."
         },
         "waveWorkbench.lzoLibraryPath": {
           "type": "string",

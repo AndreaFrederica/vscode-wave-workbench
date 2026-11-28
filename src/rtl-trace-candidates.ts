@@ -12,13 +12,17 @@ import {
 import { hasPackedSelection, packedDependencies } from "./rtl-trace-bits";
 import { temporalFeedback } from "./rtl-trace-feedback";
 import type {
+  NativeStatementWrite,
   RecordedTaskTransfer,
   ResolvedExternalStep,
 } from "./rtl-execution";
 import type { readTraceObservations } from "./rtl-trace-observations";
+import { coordinateEndpoint, packedCoordinatesAtOffset } from "./wave-compare-project";
 import {
   evaluateTraceValue,
   normalizeBits,
+  resolvePackedPartSelection,
+  resolvePackedSelection,
   sliceTraceBits,
   traceInteger,
   type TraceOperand,
@@ -35,7 +39,20 @@ export type TraceBindingIssue =
   | "declarationMismatch";
 type Observation = Evidence["observations"][number] & {
   partialRange?: readonly [number, number];
+  packedFragments?: Evidence["observations"];
 };
+type RhsTrim = { before: number; after: number };
+type TargetIndex =
+  | { status: "unresolved"; index?: undefined }
+  | { status: "outOfRange" | "differentBit"; index: string }
+  | {
+      status: "selected";
+      index: string;
+      inputs: number[];
+      targetRange?: [number, number];
+      rhsTrim?: RhsTrim;
+      layout?: "flattenedObserved";
+    };
 export type ObservedTraceWord = {
   id: number;
   array: number;
@@ -49,6 +66,7 @@ export type RecordedTraceField = {
   field: string;
   name: string;
   instance: string;
+  portAssignments?: number[];
 };
 type IndexedAssignment = {
   id: number;
@@ -67,6 +85,7 @@ type MissingReason =
   | "waveformBitsUnavailable"
   | "unprovenTrigger"
   | "unprovenInitialOrder"
+  | "unprovenPackedIndexOrder"
   | "unrecordedTaskInput";
 export type TemporalEdgeEvidence = {
   kind: TemporalInput["kind"];
@@ -97,6 +116,7 @@ export type TemporalEdgeEvidence = {
 export type TemporalGap = {
   signal: number;
   bit?: number;
+  coordinate?: string;
   tick: string;
   value?: string;
   reason:
@@ -148,6 +168,7 @@ export type RecordedCursorWrite = {
   tick: string;
   value: string;
   writer: RecordedWriter;
+  earlierWriters?: RecordedWriter[];
 };
 
 export type RecordedModportComponent = {
@@ -202,7 +223,7 @@ export function temporalTransitionKey({
 }
 type Truth = 0 | 1 | "x";
 
-function evaluateGuard(
+export function evaluateGuard(
   expr: GuardExpression,
   read: (signal: number) => TraceOperand | undefined,
 ): Truth | undefined {
@@ -279,20 +300,25 @@ function previousValue(observation: Observation, tick: string) {
   return previous ? previous.value : observation.initial?.value;
 }
 
-function valueAtStableTick(observation: Observation | undefined, tick: string) {
+function valueAtStableTick(
+  observation: Observation | undefined,
+  tick: string,
+  project: (bits: string | undefined) => string | undefined = bits => bits,
+) {
   if (!observation || observation.historyTruncated) return undefined;
   const { history, initial } = observation;
   const index = firstSampleAtOrAfter(history, tick);
-  const before = index === 0 ? initial?.value : history[index - 1].value;
+  const before = project(index === 0 ? initial?.value : history[index - 1].value);
   if (before === undefined) return undefined;
   for (let cursor = index; history[cursor]?.tick === tick; cursor++)
-    if (history[cursor].value !== before) return undefined;
+    if (project(history[cursor].value) !== before) return undefined;
   return before;
 }
 
-function stableOperand(observation: Observation | undefined, tick: string) {
+function stableOperand(observation: Observation | undefined, tick: string): TraceOperand | undefined {
   if (!observation || observation.projected || observation.real)
     return undefined;
+  const fragments = observation.packedFragments;
   if (observation.partialRange)
     return {
       width:
@@ -309,6 +335,24 @@ function stableOperand(observation: Observation | undefined, tick: string) {
     signed: observation.signed,
     range: observation.range,
     bits: valueAtStableTick(observation, tick),
+    readSlice: fragments && ((first, last) => {
+      let high = first;
+      let bits = "";
+      while (high >= last) {
+        const fragment = fragments.find(({ range }) =>
+          range && high <= range[0] && high >= range[1]);
+        if (!fragment?.range) return;
+        const low = Math.max(last, fragment.range[1]);
+        const value = valueAtStableTick(fragment, tick, raw => {
+          const sample = observedBits(raw, fragment);
+          return sample && sliceTraceBits(sample, fragment.range, high, low);
+        });
+        if (value === undefined) return;
+        bits += value;
+        high = low - 1;
+      }
+      return bits || undefined;
+    }),
   };
 }
 
@@ -326,7 +370,11 @@ function resolveTargetIndex(
   root: Observation,
   read: (id: number) => TraceOperand | undefined,
   part?: VideTrace["assignments"][number]["targetIndexedPart"],
-) {
+  observation?: {
+    assignment: VideTrace["assignments"][number];
+    change: Observation["history"][number];
+  },
+): TargetIndex | undefined {
   if (!expression) return undefined;
   const range = root.partialRange ?? root.range;
   if (
@@ -336,6 +384,92 @@ function resolveTargetIndex(
       : Math.abs(range[0] - range[1]) + 1 !== root.width)
   )
     return { status: "unresolved" as const };
+  if (expression.op === "packedIndexedSelect") {
+    const inputs = new Set<number>();
+    const result = resolvePackedSelection(expression, selector => {
+      const evaluated = evaluateTraceValue(selector, undefined, read);
+      for (const id of evaluated?.inputs ?? []) inputs.add(id);
+      return evaluated;
+    });
+    if (!result || result.unknown) return { status: "unresolved" as const };
+    const selection = result.range;
+    if (!selection)
+      return { status: "outOfRange" as const, index: result.point.join(",") };
+    const [high, low] = selection;
+    if (low < Math.min(...range) || high > Math.max(...range))
+      return { status: "unresolved" as const };
+    const index = String(low);
+    if (root.bit !== undefined && (root.bit < low || root.bit > high))
+      return { status: "differentBit" as const, index };
+    return { status: "selected" as const, index, inputs: [...inputs], targetRange: selection };
+  }
+  if (expression.op === "packedPartSelect") {
+    const inputs = new Set<number>();
+    const coordinates: bigint[] = [];
+    const samples = new Map<AssignmentValue, ReturnType<typeof evaluateTraceValue>>();
+    const sample = (selector: AssignmentValue) => {
+      if (samples.has(selector)) return samples.get(selector);
+      const value = evaluateTraceValue(selector, undefined, read);
+      for (const id of value?.inputs ?? []) inputs.add(id);
+      const coordinate = value && traceInteger(value.bits, value.signed);
+      if (coordinate !== undefined) coordinates.push(coordinate);
+      const result = coordinate === undefined ? undefined : value;
+      samples.set(selector, result);
+      return result;
+    };
+    const selected = resolvePackedPartSelection(expression, sample);
+    if (!selected) return { status: "unresolved" as const };
+    let written = selected;
+    let flattenedObserved = false;
+    if (selected.empty || selected.before || selected.after) {
+      const flattened = resolvePackedPartSelection(expression, sample, true);
+      if (!flattened) return { status: "unresolved" as const };
+      if (!flattened.empty && (selected.empty ||
+          flattened.range[0] !== selected.range[0] || flattened.range[1] !== selected.range[1])) {
+        const prior = observation && !root.historyTruncated &&
+          observedBits(previousValue(root, observation.change.tick), root);
+        const after = observation && observedBits(observation.change.value, root);
+        const containsBit = ([high, low]: [number, number], bit: number) => bit >= low && bit <= high;
+        if (prior && after && observation && root.range && (root.projected || !root.partialRange)) {
+          let changedOutsideRow = false;
+          let changedOutsideWrite = false;
+          for (let offset = 0; offset < after.length; offset++) {
+            if (after[offset] === prior[offset]) continue;
+            const bit = root.bit ?? root.range[0] + offset * (root.range[0] < root.range[1] ? 1 : -1);
+            changedOutsideRow ||= selected.empty || !containsBit(selected.range, bit);
+            changedOutsideWrite ||= !containsBit(flattened.range, bit);
+          }
+          if (flattened.empty === false && changedOutsideRow && !changedOutsideWrite &&
+              compareAssignmentValue(observation.assignment, root, observation.change,
+                read, flattened.range, [],
+                { before: flattened.before, after: flattened.after })?.match) {
+            written = flattened;
+            flattenedObserved = true;
+          }
+          if (changedOutsideRow && !flattenedObserved)
+            return { status: "unresolved" as const };
+        }
+        if (!flattenedObserved && (selected.empty ||
+            (root.bit !== undefined && containsBit(flattened.range, root.bit) &&
+              !containsBit(selected.range, root.bit))))
+          return { status: "unresolved" as const };
+      }
+    }
+    if (written.empty) return { status: "outOfRange" as const, index: coordinates.join(",") };
+    const [high, low] = written.range;
+    if (low < Math.min(...range) || high > Math.max(...range))
+      return { status: "unresolved" as const };
+    const index = String(low);
+    if (root.bit !== undefined && (root.bit < low || root.bit > high))
+      return { status: "differentBit" as const, index };
+    return {
+      status: "selected" as const, index, inputs: [...inputs], targetRange: written.range,
+      ...(written.before || written.after
+        ? { rhsTrim: { before: written.before, after: written.after } }
+        : {}),
+      ...(flattenedObserved ? { layout: "flattenedObserved" as const } : {}),
+    };
+  }
   const result = evaluateTraceValue(expression, undefined, read);
   const value = result && traceInteger(result.bits, result.signed);
   if (value === undefined) return { status: "unresolved" as const };
@@ -371,6 +505,7 @@ function compareAssignmentValue(
   read: (id: number) => TraceOperand | undefined,
   targetRange = assignment.targetRange,
   indexInputs: number[] = [],
+  trim?: RhsTrim,
 ) {
   const expression = assignment.value;
   if (
@@ -390,9 +525,12 @@ function compareAssignmentValue(
     root.projected && evaluatedRange
       ? Math.abs(evaluatedRange[0] - evaluatedRange[1]) + 1
       : observed.length;
-  const evaluated = evaluateTraceValue(expression, expectedWidth, read);
+  const evaluated = evaluateTraceValue(expression, expectedWidth +
+    (trim ? trim.before + trim.after : 0), read);
   if (!evaluated) return undefined;
-  const { bits, inputs } = evaluated;
+  const { inputs } = evaluated;
+  const bits = trim ? evaluated.bits.slice(trim.before, evaluated.bits.length - trim.after)
+    : evaluated.bits;
   const expected =
     root.bit === undefined
       ? bits
@@ -423,7 +561,10 @@ function compareSampleCombinations(
     read: (signal: number) => TraceOperand | undefined,
   ) => { match: boolean; inputs: number[] } | undefined,
   evidence: "procedural" | "recorded" | "continuous" = "procedural",
-  samplesBeforeOutput?: (signal: number) => readonly string[] | undefined,
+  order?: {
+    valueAtEvaluation?: (signal: number) => string | undefined;
+    valuesBeforeOutput?: (signal: number) => readonly string[] | undefined;
+  },
 ) {
   const alternatives: {
     signal: number;
@@ -460,7 +601,13 @@ function compareSampleCombinations(
       (evidence === "recorded" && !/^[01]+$/.test(before))
     )
       return;
-    const orderedSamples = samplesBeforeOutput?.(signal);
+    const evaluated = order?.valueAtEvaluation?.(signal);
+    if (evaluated !== undefined) {
+      if (!/^[01]+$/.test(evaluated)) return;
+      orderedStableSamples.set(signal, evaluated);
+      continue;
+    }
+    const orderedSamples = order?.valuesBeforeOutput?.(signal);
     const values = new Set([before]);
     for (const sample of samples) {
       const bits = observedBits(sample.value, observation);
@@ -533,6 +680,7 @@ function samplesMatchingRecordedRhs(
   observations: ReadonlyMap<number, Observation>,
   evaluation: RecordedWriter["evaluation"],
   signalNames: ReadonlyMap<number, VideTrace["signals"][number]>,
+  valueAtEvaluation: (signal: number) => string | undefined,
 ) {
   const value = evaluation?.value;
   const expression = assignment.value;
@@ -565,6 +713,7 @@ function samplesMatchingRecordedRhs(
       };
     },
     "recorded",
+    { valueAtEvaluation },
   );
   if (result?.matchingCombinations.length) return result;
 }
@@ -588,10 +737,14 @@ type AssignmentGuard = NonNullable<
 >[number];
 
 function readsGuard(input: TemporalInput, guard: AssignmentGuard) {
-  const { start, end } = guard.location.range;
+  return readsControlLocation(input, guard.location);
+}
+
+function readsControlLocation(input: TemporalInput, location: AssignmentGuard["location"]) {
+  const { start, end } = location.range;
   const { line, character } = input.location.range.start;
   return (
-    input.location.uri === guard.location.uri &&
+    input.location.uri === location.uri &&
     !!end &&
     (line > start.line ||
       (line === start.line && character >= start.character)) &&
@@ -599,7 +752,7 @@ function readsGuard(input: TemporalInput, guard: AssignmentGuard) {
   );
 }
 
-function guardSampleKey(guard: AssignmentGuard, operand: string) {
+export function guardSampleKey(guard: AssignmentGuard, operand: string) {
   const { line, character } = guard.location.range.start;
   return (
     "g" +
@@ -609,6 +762,15 @@ function guardSampleKey(guard: AssignmentGuard, operand: string) {
     (guard.takenWhenTrue ? "_" : "f_") +
     operand
   );
+}
+
+export function caseEntrySampleKey(
+  selector: NonNullable<AssignmentGuard["caseSelector"]>,
+  defaultBranch: boolean,
+  operand: string,
+) {
+  const { line, character } = selector.range.start;
+  return "c" + (line + 1) + "_" + (character + 1) + (defaultBranch ? "d_" : "_") + operand;
 }
 
 function recordedBranchValue(
@@ -653,21 +815,20 @@ function recordedBranchValue(
   for (const { selector, defaultBranch } of assignment.caseEntries ?? []) {
     const start = selector.range.start;
     if (
-      selector.uri === input.location.uri &&
-      start.line === line &&
-      start.character === character
+      readsControlLocation(input, selector) ||
+      assignment.guards?.some(guard =>
+        guard.caseSelector?.uri === selector.uri &&
+        guard.caseSelector.range.start.line === start.line &&
+        guard.caseSelector.range.start.character === start.character &&
+        readsGuard(input, guard))
     ) {
-      const key =
-        "c" +
-        (line + 1) +
-        "_" +
-        (character + 1) +
-        (defaultBranch ? "d_" : "_") +
-        signal.name;
+      const key = caseEntrySampleKey(selector, defaultBranch, signal.name);
       if (Object.hasOwn(values, key))
         return {
           value: values[key].toLowerCase(),
           tick: evaluation!.guardEntryTicks?.[key],
+          nextOrdinal: evaluation!.guardEntryNextOrdinals?.[key],
+          guardStart: start,
         };
     }
   }
@@ -1072,6 +1233,13 @@ function fullObservations(evidence: Evidence, trace: VideTrace) {
   );
   if (evidence.wholeRoot)
     observations.set(evidence.wholeRoot.signal, evidence.wholeRoot);
+  for (const { signal } of evidence.packedWaveformCoverage ?? []) {
+    const observation = observations.get(signal);
+    if (observation) observations.set(signal, {
+      ...observation,
+      packedFragments: evidence.packedFragments?.get(signal),
+    });
+  }
   // These source literals are stable operands, independent of the dump window.
   for (const signal of trace.signals ?? []) {
     const { id } = signal;
@@ -1232,6 +1400,7 @@ function evaluateCandidates(
       root,
       read,
       assignment.targetIndexedPart,
+      !multipleChangesAtTick ? { assignment, change } : undefined,
     );
     const indexStatus = targetIndex?.status;
     const index =
@@ -1254,7 +1423,7 @@ function evaluateCandidates(
         : compareAssignmentValue(assignment, root, change, read, targetRange, [
             ...(targetIndex?.status === "selected" ? targetIndex.inputs : []),
             ...(element?.inputs ?? []),
-          ]);
+          ], targetIndex?.status === "selected" ? targetIndex.rhsTrim : undefined);
     if (assignment.kind === "continuous" || assignment.kind === "port")
       return {
         assignment: id,
@@ -1447,6 +1616,7 @@ export function buildTemporalTrace(
   modportComponents?: ReadonlyMap<string, RecordedModportComponent>,
 ) {
   const observations = fullObservations(evidence, trace);
+  const incompletePackedSignals = new Map(evidence.packedWaveformCoverage?.map(row => [row.signal, row]));
   const signalNames = new Map(
     (trace.signals ?? []).map((signal) => [signal.id, signal]),
   );
@@ -1479,7 +1649,10 @@ export function buildTemporalTrace(
   function view(signal: number, bit?: number): Observation | undefined {
     if (signal === trace.root && rootView?.bit === bit && rootView?.projected)
       return rootView;
-    const whole = observations.get(signal);
+    const fragments = evidence.packedFragments?.get(signal);
+    const whole: Observation | undefined = bit === undefined || !fragments
+      ? observations.get(signal)
+      : fragments.find(({ range }) => range && bit >= range[1] && bit <= range[0]);
     if (!whole || bit === undefined || whole.projected) return whole;
     const key = selectionKey(signal, bit);
     const existing = views.get(key);
@@ -1549,7 +1722,8 @@ export function buildTemporalTrace(
       group.push(field);
       fieldsByBase.set(field.signal, group);
     }
-    for (const { id, target, source } of packedStructPorts(trace)) {
+    const elaborated = new Set(fields.flatMap(({ portAssignments }) => portAssignments ?? []));
+    for (const { id, target, source } of packedStructPorts(trace, elaborated)) {
       for (const field of fieldsByBase.get(target) ?? []) {
         const upstream = fieldsByName.get(source + ":" + field.field);
         if (
@@ -1608,6 +1782,7 @@ export function buildTemporalTrace(
     signal: number;
     bit?: number;
     compatibleModportComponent?: Omit<RecordedModportComponent, "assignment">;
+    nativeStatementWrite?: NativeStatementWrite;
     tick: string;
     value?: string;
     sampleOnly?: true;
@@ -1629,6 +1804,7 @@ export function buildTemporalTrace(
     recordedRhsCombinations?: { signal: number; bits: string }[][];
     valueChangeOrdinal?: number;
     restoredFromCallbacks?: true;
+    restoredFromCommits?: true;
     recordedWordChanges?: { ordinal: number; value: string }[];
     recordedTaskTransfer?: RecordedTaskTransfer;
   }[] = [];
@@ -1985,16 +2161,27 @@ export function buildTemporalTrace(
   const rootNodes: number[] = [];
   const historyBoundary = BigInt(evidence.historyStart ?? "0") - 1n;
   if (heldWrite) {
-    rootNodes.push(
-      add(trace.root, {
+    for (const writer of [heldWrite.writer, ...(heldWrite.earlierWriters ?? [])]) {
+      const id = add(trace.root, {
         tick: heldWrite.tick,
         value: heldWrite.value,
         bit: rootView?.bit,
         executionOnly: true,
         sameValueWrite: true,
-        recordedWriter: heldWrite.writer,
-      })!,
-    );
+        recordedWriter: writer,
+      });
+      if (id === undefined) {
+        recordGap({
+          signal: trace.root,
+          bit: rootView?.bit,
+          tick: heldWrite.tick,
+          value: heldWrite.value,
+          reason: "nodeBudget",
+        });
+        break;
+      }
+      rootNodes.push(id);
+    }
   }
   for (const { tick, value, orderAtTick, initialSample } of heldWrite
     ? []
@@ -2173,11 +2360,21 @@ export function buildTemporalTrace(
         });
         continue;
       }
+      const evaluation = writer?.evaluation;
+      const valueAtEvaluation = (signal: number) => {
+        if (!evaluation) return;
+        const observation = observations.get(signal);
+        const callbacks = callbacksAt(signal, undefined, evaluation.tick);
+        if (!observation || !callbacks) return;
+        const sample = callbacks.findLast(({ ordinal }) => ordinal < evaluation.ordinal);
+        return observedBits(sample?.value ?? previousValue(observation, evaluation.tick), observation);
+      };
       const recordedRhs = samplesMatchingRecordedRhs(
         assignment,
         observations,
-        writer?.evaluation,
+        evaluation,
         signalNames,
+        valueAtEvaluation,
       );
       if (
         recordedRhs &&
@@ -2235,12 +2432,12 @@ export function buildTemporalTrace(
             "continuous",
             outputCallback === undefined
               ? undefined
-              : (signal) =>
+              : { valuesBeforeOutput: (signal) =>
                   callbacksAt(signal, undefined, event.tick)
                     ?.filter(({ ordinal }) => ordinal < outputCallback)
                     .map(({ value }) =>
                       observedBits(value, observations.get(signal)!),
-                    ),
+                    ) },
           )
         : undefined;
       const compatibleRhs =
@@ -2371,25 +2568,68 @@ export function buildTemporalTrace(
         assignment.kind === "port" ||
         (candidate.status === "consistentWithObservations" &&
           candidate.value?.match);
+      const canResolvePackedIndex =
+        canResolveIndex ||
+        (candidate.status === "consistentWithObservations" &&
+          assignment.inputs.some(({ signal }) => incompletePackedSignals.has(signal)));
       type SelectorCache = Map<
         AssignmentValue,
         ReturnType<typeof evaluateTraceValue>
       >;
       const selectorCaches = {
         index: new Map() as SelectorCache,
+        packedIndex: new Map() as SelectorCache,
         shift: new Map() as SelectorCache,
         condition: new Map() as SelectorCache,
       };
       const conditionSignals = new Set<number>();
+      const recordedPackedSelectors = new Set<number>();
+      const unorderedPackedSelectors = new Set<number>();
       let selectorUsesSameTickSamples = false;
-      const evaluation = writer?.evaluation;
+      const readRecordedOperand = (id: number) => {
+        const signal = signalNames.get(id);
+        const value = recordedOperandValue(evaluation, assignment.instance, signal);
+        const observation = observations.get(id);
+        const range = signal?.packedRange ?? observation?.partialRange ?? span(id);
+        const width = range ? Math.abs(range[0] - range[1]) + 1
+          : observation?.projected ? undefined : observation?.width;
+        if (observation?.real || width === undefined || value?.length !== width) return;
+        const bits = normalizeBits(value, width);
+        return bits ? { bits, width, range, signed: signal?.signed ?? observation?.signed } : undefined;
+      };
+      if (evaluation?.operandValues && (recordedIndex?.op === "packedIndexedSelect" ||
+          recordedIndex?.op === "packedPartSelect")) {
+        const sampled = new Set<number>();
+        const readIndex = (selector: AssignmentValue) => {
+          const value = evaluateTraceValue(selector, undefined, readRecordedOperand);
+          for (const id of value?.inputs ?? []) sampled.add(id);
+          return value;
+        };
+        const part = recordedIndex.op === "packedPartSelect"
+          ? resolvePackedPartSelection(recordedIndex, readIndex, true) : undefined;
+        const selected = recordedIndex.op === "packedIndexedSelect"
+          ? resolvePackedSelection(recordedIndex, readIndex)?.range
+          : part && !part.empty
+            ? [part.range[0] + part.before, part.range[1] - part.after]
+            : undefined;
+        if (selected && recordedRange &&
+            selected[0] === recordedRange[0] && selected[1] === recordedRange[1]) {
+          for (const id of sampled) {
+            indexSignals.add(id);
+            recordedPackedSelectors.add(id);
+          }
+        }
+      }
       const resolveSelector =
-        canResolveIndex || evaluation?.operandValues
+        canResolvePackedIndex || evaluation?.operandValues || hasPackedSelection(assignment.value)
           ? (
               selector: AssignmentValue,
-              use: "index" | "shift" | "condition",
+              use: "index" | "packedIndex" | "shift" | "condition",
             ) => {
-              if (use === "index" && !canResolveIndex) return;
+              const stable = use === "packedIndex" ? canResolvePackedIndex : canResolveIndex;
+              const isIndex = use === "index" || use === "packedIndex";
+              const mayUseRecorded = use !== "index" && evaluation?.operandValues;
+              if (use === "index" && !stable) return;
               const cache = selectorCaches[use];
               if (cache.has(selector)) return cache.get(selector);
               const accessed = new Set<number>();
@@ -2403,47 +2643,36 @@ export function buildTemporalTrace(
                     sampleTick,
                   );
                   const sample = samples.find(({ signal }) => signal === id);
-                  return operand && sample
-                    ? { ...operand, bits: sample.bits }
-                    : operand;
+                  const bits = sample?.bits ?? (use === "packedIndex"
+                    ? valueAtEvaluation(id)
+                    : undefined);
+                  return operand && bits !== undefined ? { ...operand, bits } : operand;
                 });
               let evaluated =
-                use !== "index" && evaluation?.operandValues
+                mayUseRecorded
                   ? evaluateTraceValue(selector, undefined, (id) => {
                       accessed.add(id);
-                      const signal = signalNames.get(id);
-                      const value = recordedOperandValue(
-                        evaluation,
-                        assignment.instance,
-                        signal,
-                      );
-                      const observation = observations.get(id);
-                      if (observation?.real || value === undefined) return;
-                      const range =
-                        signal?.packedRange ??
-                        observation?.partialRange ??
-                        span(id);
-                      const width = range
-                        ? Math.abs(range[0] - range[1]) + 1
-                        : observation?.projected
-                          ? undefined
-                          : observation?.width;
-                      if (width === undefined || value.length !== width) return;
-                      const bits = normalizeBits(value, width);
-                      return (
-                        bits && {
-                          bits,
-                          width,
-                          range,
-                          signed: signal?.signed ?? observation?.signed,
-                        }
-                      );
+                      return readRecordedOperand(id);
                     })
                   : undefined;
-              if (!evaluated && canResolveIndex) evaluated = evaluate();
+              if (evaluated && use === "packedIndex")
+                for (const id of evaluated.inputs) recordedPackedSelectors.add(id);
+              if (!evaluated && (stable || (evaluation && use === "packedIndex")))
+                evaluated = evaluate();
+              if (!evaluated && use === "packedIndex") {
+                if (!stable) evaluate();
+                for (const id of accessed) {
+                  const observation = observations.get(id);
+                  if (!observation || observation.historyTruncated) continue;
+                  const prior = previousValue(observation, sampleTick);
+                  if (prior !== undefined && observation.history.some(
+                    sample => sample.tick === sampleTick && sample.value !== prior,
+                  )) unorderedPackedSelectors.add(id);
+                }
+              }
               if (
                 !evaluated &&
-                use !== "index" &&
+                !isIndex &&
                 observedRhs?.matchingCombinations.length
               ) {
                 let agreed: ReturnType<typeof evaluateTraceValue>;
@@ -2496,9 +2725,11 @@ export function buildTemporalTrace(
       ) {
         const width = Math.abs(targetRange[0] - targetRange[1]) + 1;
         const attempted = writer?.attemptedTargetRange;
+        const trim = candidate.targetIndex?.status === "selected" && !writer
+          ? candidate.targetIndex.rhsTrim : undefined;
         const evaluationWidth = attempted
           ? Math.abs(attempted[0] - attempted[1]) + 1
-          : width;
+          : width + (trim ? trim.before + trim.after : 0);
         const rhsRight =
           assignment.kind === "blocking" && attempted
             ? attempted[1]
@@ -2518,7 +2749,7 @@ export function buildTemporalTrace(
         if (event.bit !== undefined) {
           bitReads = dependencies(
             selectedAssignment,
-            Math.abs(event.bit - rhsRight),
+            Math.abs(event.bit - rhsRight) + (trim?.after ?? 0),
             resolveSelector,
             evaluationWidth,
           );
@@ -2550,7 +2781,7 @@ export function buildTemporalTrace(
                 continue;
               const reads = dependencies(
                 selectedAssignment,
-                Math.abs(bit - rhsRight),
+                Math.abs(bit - rhsRight) + (trim?.after ?? 0),
                 resolveSelector,
                 evaluationWidth,
               );
@@ -2681,6 +2912,12 @@ export function buildTemporalTrace(
               isPortIndex(assignment.port, input.signal)
             ? "index"
             : undefined;
+        if (unorderedPackedSelectors.has(input.signal)) recordGap({
+          signal: input.signal,
+          tick: sampleTick,
+          reason: "unprovenPackedIndexOrder",
+          use: { target, assignment: candidate.assignment, kind: input.kind },
+        });
         if (
           !role &&
           input.kind === "data" &&
@@ -2769,6 +3006,7 @@ export function buildTemporalTrace(
             : undefined);
         for (const bit of bits) {
           const upstream = view(input.signal, bit);
+          const packed = incompletePackedSignals.get(input.signal);
           const captured =
             capturedOperand === undefined
               ? undefined
@@ -2781,11 +3019,12 @@ export function buildTemporalTrace(
                     bit,
                   );
           const unavailableBits =
-            upstream?.partialRange &&
-            (bit === undefined ||
-              !upstream.range ||
-              bit < Math.min(...upstream.range) ||
-              bit > Math.max(...upstream.range));
+            (packed && (bit === undefined || !upstream)) ||
+            (upstream?.partialRange &&
+              (bit === undefined ||
+                !upstream.range ||
+                bit < Math.min(...upstream.range) ||
+                bit > Math.max(...upstream.range)));
           const projectedDependency =
             upstream?.projected && (bit === undefined || upstream.bit !== bit);
           const usableHistory =
@@ -2808,6 +3047,10 @@ export function buildTemporalTrace(
             recordGap({
               signal: input.signal,
               bit,
+              ...(unavailableBits && packed && bit !== undefined && sourceObservation?.waveformSignal && {
+                coordinate: coordinateEndpoint(sourceObservation.waveformSignal, packed.dimensions,
+                  [packedCoordinatesAtOffset(packed.dimensions, bit)]),
+              }),
               tick: inputTick,
               use,
               reason: unavailableBits
@@ -2821,21 +3064,27 @@ export function buildTemporalTrace(
             parameter || !usableHistory
               ? []
               : observed(input.signal, bit, inputTime);
+          let orderedData = false;
           const beforeOrdinal =
             selected && input.kind === "control"
               ? branch?.nextOrdinal
-              : packedIndex !== undefined && evaluation?.tick === inputTick
+              : evaluation?.tick === inputTick &&
+                  (input.kind === "trigger" || input.kind === "data" ||
+                    packedIndex !== undefined ||
+                    recordedPackedSelectors.has(input.signal))
                 ? evaluation.ordinal
                 : undefined;
           if (beforeOrdinal !== undefined && latest[0]?.tick === inputTick) {
             const callbacks = callbacksAt(input.signal, bit, inputTick);
-            if (callbacks)
+            if (callbacks) {
+              orderedData = input.kind === "data";
               latest = latest.filter(
                 ({ orderAtTick }) =>
                   callbacks[(orderAtTick ?? 1) - 1].ordinal < beforeOrdinal,
               );
-            if (callbacks && !latest.length)
-              latest = observed(input.signal, bit, inputTime - 1n);
+              if (!latest.length) latest = observed(input.signal, bit, inputTime - 1n);
+              else if (orderedData) latest = latest.slice(-1);
+            }
           }
           const concurrent = latest[0]?.tick === inputTick;
           let stableWithoutChange = false;
@@ -2898,7 +3147,7 @@ export function buildTemporalTrace(
               const { prior: _prior, ...sample } = prior;
               possibilities.push(sample);
             } else {
-              const stable = concurrent
+              const stable = concurrent || orderedData
                 ? previousValue(upstream, inputTick)
                 : valueAtStableTick(upstream, inputTick);
               if (stable !== undefined) {
@@ -2907,7 +3156,7 @@ export function buildTemporalTrace(
                   tick: inputTick,
                   value: stable,
                   sampleOnly: true,
-                  beforeTick: concurrent ? true : undefined,
+                  beforeTick: concurrent || orderedData ? true : undefined,
                 });
               } else if (concurrent && latest[0].initialSample) {
                 if (captured === undefined)
@@ -2923,6 +3172,8 @@ export function buildTemporalTrace(
                 recordMissing(input.signal, bit, inputTick, upstream, use);
               }
             }
+            if (orderedData && concurrent && possibilities.length > 1)
+              possibilities.splice(1);
           }
           const recordedSamples =
             input.kind === "data" &&
@@ -3056,13 +3307,13 @@ export function buildTemporalTrace(
                 const change = observed(input.signal, part.bit, inputTime).at(
                   -1,
                 );
-                if (!change)
-                  return (
-                    valueAtStableTick(
-                      view(input.signal, part.bit),
-                      inputTick,
-                    ) === part.value
-                  );
+                if (!change) {
+                  const stable = valueAtStableTick(view(input.signal, part.bit), inputTick);
+                  if (stable !== part.value || BigInt(part.tick) <= historyBoundary)
+                    return false;
+                  newerWrite = true;
+                  return true;
+                }
                 if (
                   change.value !== part.value ||
                   BigInt(part.tick) < BigInt(change.tick)
@@ -3191,7 +3442,7 @@ export function buildTemporalTrace(
               (selectorUsesSameTickSamples &&
                 !!bitReads &&
                 input.kind === "data") ||
-              (!sample.sampleOnly &&
+              (!orderedData && !sample.sampleOnly &&
                 !sample.executionOnly &&
                 sample.tick === inputTick &&
                 (input.kind !== "trigger" ||
@@ -3231,7 +3482,8 @@ export function buildTemporalTrace(
               ...(input.kind === "control" &&
               branch?.guardStart &&
               captured !== undefined &&
-              normalized === captured
+              (normalized === captured ||
+                (sample.branchEntrySample && sample.value === captured))
                 ? {
                     branchEntry: {
                       line: branch.guardStart.line + 1,

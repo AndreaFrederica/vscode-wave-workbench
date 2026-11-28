@@ -24,6 +24,7 @@ pub(super) struct ResolvedValue {
     pub position: Position,
     pub scope: bool,
     pub packed: Option<(i64, i64)>,
+    pub packed_dimensions: Vec<[i32; 2]>,
     pub two_state: bool,
     pub packed_signed: Option<bool>,
 }
@@ -110,7 +111,20 @@ impl Declarations {
             ("npiParameter", 1)
         } else if matches!(tag, 51..=53) && dtype == 2
             || tag == 53 && dtype == 1 && flags & 0x10 != 0
+            || tag == 51 && dtype == 3 && flags == 0x10
+            || tag == 52 && dtype == 3 && flags == 0x4810
         {
+            ("npiNet", 1)
+        } else if tag == 53 && dtype == 3 && flags == 0x810 {
+            // Explicit scalar tri port. Require the formal to refer back to this net.
+            let port = view.pointer_required(key + 56)?;
+            let direction = view.uint(key + 64, 4)? >> 16 & 127;
+            if !matches!(direction, 2..=4)
+                || view.uint(port, 1)? != 47
+                || view.pointer(port + 24)? != Some(key)
+            {
+                return Err(invalid("Invalid KDB tri port declaration"));
+            }
             ("npiNet", 1)
         } else if tag == 56 && dtype == 7 && matches!(view.uint(key + 64, 4)?, 0x820000 | 0x830000)
         {
@@ -134,6 +148,15 @@ impl Declarations {
                 return Err(invalid("Invalid KDB port direction"));
             }
             (if direction == 2 { "npiNet" } else { "npiReg" }, 1)
+        } else if tag == 56 && dtype == 2 && flags == 0x4200
+            && view.uint(key + 64, 4)? == 0x830000
+        {
+            // ANSI packed output reg. The net variant sets flag 0x10.
+            let port = view.pointer_required(key + 56)?;
+            if view.uint(port, 1)? != 47 || view.pointer(port + 24)? != Some(key) {
+                return Err(invalid("Invalid KDB port declaration"));
+            }
+            ("npiReg", 1)
         } else if matches!(tag, 55 | 56) && dtype == 15 && flags & 0x1000 != 0 {
             let mut slot = if tag == 56 {
                 72
@@ -181,7 +204,7 @@ impl Declarations {
             }
         } else {
             return Err(invalid(format!(
-                "Unrecognized KDB declaration storage for {name}"
+                "Unrecognized KDB declaration storage for {name} (tag {tag}, data type {dtype}, flags {flags:#x})"
             )));
         };
         let mut packed_slot = if lexical { 64 } else { 56 };
@@ -273,15 +296,23 @@ impl Declarations {
         let position = objects
             .declaration_position(owner.unit, key, header, sources)?
             .ok_or_else(|| invalid("KDB declaration source is unavailable"))?;
+        let packed_dimensions = if !aggregate && indices.len() == unpacked.len() && packed.len() > 1 {
+            packed.iter().map(|&(left, right)| {
+                Some([i32::try_from(left).ok()?, i32::try_from(right).ok()?])
+            }).collect::<Option<Vec<_>>>().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Ok(ResolvedValue {
             kind,
             position,
             scope,
             packed: packed_shape,
+            packed_dimensions,
             two_state: kind == "npiBitVar",
             // Simple packed net and logic declarations carry signedness in the header.
             packed_signed: (packed_shape.is_some()
-                && matches!(tag, 51..=53 | 55 | 56)
+                && matches!(tag, 51..=56)
                 && matches!(dtype, 2 | 7 | 8))
                 .then_some(header & 0x1000_0000 != 0),
         })

@@ -68,6 +68,7 @@ const signalOptions: Record<string, number> = {
   wvAddSignal: Infinity,
   wvDeleteSignal: Infinity,
   wvGetSigValueByTime: 0,
+  wvGetSignalsByScope: 0,
   wvSelectSignal: 0,
   wvSetRadix: Infinity,
 };

@@ -1,0 +1,2581 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { randomUUID } from "node:crypto";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { isVcsCheckpointDepth, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
+import { readWaveProject } from "./project";
+import { readSimulationBreakpoints, breakpointHitCondition } from "./shared/simulation-breakpoints";
+import { femtosecondsPerTick } from "./wave-compare";
+import { timeFs as parseTimeFs } from "./wave-time";
+import { waveformHash } from "./rtl-execution";
+import { parseLiveLaunch } from "./rtl-live-trace";
+import { readSolverDistribution, readSolverRelations, solverExpressionReferences, type readTemporarySolverConstraints, type SolverPackedMember } from "./vcs-solver-distribution";
+import { solverPackedFieldReferences } from "./vcs-solver-source";
+import { uvmCommonPhases, uvmPhaseStates, type UvmLivePhase } from "./verification-uvm-history";
+
+type Body = Record<string, unknown>;
+type Frame = {
+  native: number;
+  name: string;
+  file: string;
+  line: number;
+  column: number;
+  localsThread?: number;
+  stackTop?: number;
+  assertionScope?: string;
+};
+type SourceLocation = { file: string; line: number };
+type InvocationBreakpoint = SourceLocation & { routine: string; entry?: SourceLocation };
+const invocationBreakpointKey = ({ routine, file, line, entry }: InvocationBreakpoint) =>
+  JSON.stringify(["invocation", routine, file, line, ...(entry ? [entry.file, entry.line] : [])]);
+
+function readInvocationBreakpoints(value: unknown, root?: string): InvocationBreakpoint[] {
+  if (!Array.isArray(value) || value.length > 64)
+    throw Error("Set vcsInvocationBreakpoints to at most 64 task or function call sites.");
+  const location = (value: unknown, label: string): SourceLocation => {
+    const point = value as Partial<SourceLocation> | null | undefined;
+    const file = point?.file;
+    const line = point?.line;
+    if (typeof file !== "string" || !file.trim() || /[\0\r\n]/.test(file) ||
+        (root === undefined && !isAbsolute(file)) ||
+        typeof line !== "number" || !Number.isSafeInteger(line) || line <= 0)
+      throw Error("Specify a valid source file and positive line number for the VCS " + label + ".");
+    return { file: root === undefined ? file : resolve(root, file), line };
+  };
+  return value.map((point: unknown) => {
+    if (!point || typeof point !== "object") throw Error("Specify a VCS routine and its caller file and line.");
+    const { routine, entry } = point as Body;
+    if (typeof routine !== "string" || !routine.trim() || /[\0\r\n]/.test(routine))
+      throw Error("Specify a qualified VCS routine.");
+    return { routine, ...location(point, "caller"), ...(entry === undefined ? {} : { entry: location(entry, "entry") }) };
+  });
+}
+const nativeStopPattern = /\b(?:halted at breakpoint\s+|stop point\s*#)(\d+)\b/gi;
+type VcsBaseClass = { constructor: string; name: string; depth: number };
+type VcsObjectReference = { path: string; thread: number; baseClass?: VcsBaseClass; frame?: Frame };
+type VcsArrayRange = { first: number; last: number };
+type VcsArrayReference = { path: string; dimensions: VcsArrayRange[]; frame?: Frame; thread: number };
+const vcsArrayKind = "ARRAY(?:_DYNAMIC|_QUEUE)?";
+const vcsVariableType = new RegExp(
+  "^[\\t ]*(\\S+)[\\t ]+\\{((?:CLASS|" + vcsArrayKind + ")[\\t ][^\\n]*)\\}[\\t ]+([\\w$.[\\]-]+)[\\t ]*$", "gm",
+);
+const vcsValueType = new RegExp(
+  "^(?:\\{[^}\\n]+\\}|\\S+)[\\t ]+\\{((?:CLASS|" + vcsArrayKind + ")[\\t ][^\\n]*)\\}$", "m",
+);
+
+function vcsArrayDimensions(type: string): VcsArrayRange[] {
+  const sized = /^ARRAY_(?:DYNAMIC|QUEUE) (?:\{[^}]*\}|[^ {}\t]+) \{(\d+)\}/.exec(type);
+  if (sized) return Number(sized[1]) > 0 ? [{ first: 0, last: Number(sized[1]) - 1 }] : [];
+  const fixed = /^ARRAY (?:\{[^}]*\}|[^ {}\t]+) \{((?:\{-?\d+ -?\d+\}\s*)+)\}/.exec(type);
+  return fixed ? [...fixed[1].matchAll(/\{(-?\d+) (-?\d+)\}/g)]
+    .map(([, first, last]) => ({ first: Number(first), last: Number(last) })) : [];
+}
+
+function vcsPackedBitPath(signal: string, offset: number, type: string, selectionWidth = 1) {
+  const packed = /^(?:VECTOR|ARRAY_PACKED) (?:\{[^{}]*\}|[^ {}\t]+) \{((?:\{-?\d+ -?\d+\}\s*)+)\}/.exec(type);
+  if (!packed) throw Error("VCS did not report a packed range for breakpoint signal " + signal);
+  let remaining = BigInt(offset);
+  let selection = BigInt(selectionWidth);
+  const indices: string[] = [];
+  for (const [, first, last] of [...packed[1].matchAll(/\{(-?\d+) (-?\d+)\}/g)].reverse()) {
+    const left = BigInt(first);
+    const right = BigInt(last);
+    const direction = left < right ? -1n : 1n;
+    const width = (left - right) * direction + 1n;
+    const position = remaining % width;
+    if (selection === 1n) indices.unshift("[" + (right + direction * position) + "]");
+    else {
+      if (selection % width || position)
+        throw Error("Breakpoint bit selection does not match a VCS packed subvector of " + signal);
+      selection /= width;
+    }
+    remaining /= width;
+  }
+  if (remaining || selection !== 1n || !indices.length) throw Error("Breakpoint bit is outside VCS signal " + signal);
+  return signal + indices.join("");
+}
+
+type VcsHandle = { path: string; type: string; state: string; identity?: string };
+const firstObjectReference = 0x40000000;
+const nativeId = /^\d+$/;
+const cleanTime = /^\d{1,30}$/;
+const hitCheckpointLabel = "Wave Workbench breakpoint history";
+const motionCheckpointLabel = "Wave Workbench simulation history";
+const motionHistoryLimit = 8;
+const assertionPath = /^[\w$.[\]-]+$/;
+
+function readAssertionBreakpoints(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 64 ||
+      !value.every(path => typeof path === "string" && assertionPath.test(path)))
+    throw Error("Set vcsAssertionBreakpoints to at most 64 VCS assertion paths.");
+  return value;
+}
+
+function readSolverBreakpoints(value: unknown): number[] {
+  if (!Array.isArray(value) || value.length > 64 ||
+      !value.every(serial => Number.isSafeInteger(serial) && serial > 0))
+    throw Error("Set vcsSolverBreakpoints to at most 64 positive randomize call serial numbers.");
+  return value;
+}
+const watchObjectType = "VCS object";
+const unavailableFrame = "VCS cannot read local variables in this stack frame.";
+type AssertionStop = { path: string; report?: string };
+type SolverStop = { serial: number; report: string };
+type SolverPosition = SolverStop & { tick: string };
+export type ThreadBreakpoint = {
+  id: number;
+  threadId: number;
+  event: "enter" | "end" | "both";
+  condition?: string;
+  once?: boolean;
+  skip?: number;
+};
+type ThreadStop = { id: number; event: "enter" | "end" };
+type ThreadBreakpointDefinition = Omit<ThreadBreakpoint, "id">;
+function threadBreakpointKey(point: ThreadBreakpointDefinition) {
+  return JSON.stringify(["thread", point.threadId, point.event, point.condition ?? "", point.once ?? false, point.skip ?? 0]);
+}
+
+function projectTimeBreakpointKey(point: { kind: "absolute" | "relative" }) {
+  return JSON.stringify(["project-" + point.kind + "-time", point]);
+}
+
+function parseThreadBreakpoint(args: Body): ThreadBreakpointDefinition {
+  const { threadId, event, once = false, skip = 0 } = args;
+  if (event !== "enter" && event !== "end" && event !== "both")
+    throw Error("Choose VCS thread entry, exit, or both.");
+  if (typeof threadId !== "number" || !Number.isSafeInteger(threadId) || threadId <= 0)
+    throw Error("Choose a VCS thread.");
+  if (typeof once !== "boolean") throw Error("Set once to a boolean.");
+  if (typeof skip !== "number" || !Number.isInteger(skip) || skip < 0 || skip > 2147483646)
+    throw Error("Enter a skip count from 0 to 2147483646.");
+  if (args.condition !== undefined && (typeof args.condition !== "string" ||
+      args.condition.length > 4096 || /[\0\r\n]/.test(args.condition)))
+    throw Error("Enter a single-line VCS breakpoint condition.");
+  const condition = (args.condition as string | undefined)?.trim();
+  return { threadId, event, ...(condition && { condition }), ...(once && { once }), ...(skip && { skip }) };
+}
+
+type BreakpointHit = { checkpoint: string; tick: bigint; ids: number[]; assertions?: AssertionStop[]; solver?: SolverStop; threadStops?: ThreadStop[] };
+type HitPosition = { hit: BreakpointHit; atHit: boolean };
+const archiveFormat = "wave-workbench-vcs-checkpoint";
+type ArchivedCounts = [string, string | null][];
+type ArchivedTicks = [string, string[]][];
+type ArchivedHitHistory = {
+  hits: [string, string, string[]][];
+  paths: [string, string[]][];
+  positions: [string, string, boolean][];
+  assertions?: [string, AssertionStop[]][];
+  solvers?: [string, SolverStop][];
+  threadStops?: [string, [string, ThreadStop["event"]][]][];
+};
+type ArchivedMotionHistory = { checkpoints: string[]; index: number };
+
+function availableMotionHistory(history: ArchivedMotionHistory, live: ReadonlySet<string>): ArchivedMotionHistory | undefined {
+  const { checkpoints, index } = history;
+  if (!live.has(checkpoints[index])) return;
+  let start = index;
+  let end = index + 1;
+  while (start > 0 && live.has(checkpoints[start - 1])) start--;
+  while (end < checkpoints.length && live.has(checkpoints[end])) end++;
+  return { checkpoints: checkpoints.slice(start, end), index: index - start };
+}
+type LibraryDigests = [string, string][];
+type TemporaryConstraint = { object: string; expression: string };
+type Archive = {
+  format: typeof archiveFormat;
+  version: 1;
+  checkpoint: string;
+  checkpointDepth?: number;
+  programHash: string;
+  buildLibraries?: [string, string][];
+  runtime?: VcsRuntimeIdentity;
+  mappedLibraries?: LibraryDigests;
+  startupLibraries?: LibraryDigests;
+  tick: string;
+  scale: string;
+  counts: [string, string][];
+  hitTicks?: ArchivedTicks;
+  earlierCounts?: [string, ArchivedCounts][];
+  checkpointHitTicks?: [string, ArchivedTicks][];
+  breakpointHistory?: ArchivedHitHistory;
+  relativeTimeBreakpoints?: [string, string][];
+  motionHistory?: ArchivedMotionHistory;
+  manualSolverPositions?: [string, SolverPosition][];
+  temporaryConstraints?: [string, TemporaryConstraint][];
+  threadBreakpoints?: ThreadBreakpointDefinition[];
+  invocationBreakpoints?: InvocationBreakpoint[];
+  assertionBreakpoints?: string[];
+  solverBreakpoints?: number[];
+};
+
+async function vcsMappedLibraries(pid?: string): Promise<LibraryDigests | undefined> {
+  if (process.platform !== "linux" || !pid) return;
+  const maps = await readFile("/proc/" + pid + "/maps", "utf8").catch(error => {
+    if (["ENOENT", "EACCES", "EPERM"].includes(error.code)) return undefined;
+    throw error;
+  });
+  if (maps === undefined) return;
+  const mapped = new Map<string, bigint>();
+  for (const line of maps.split("\n")) {
+    const row = /^[\da-f]+-[\da-f]+\s+\S{2}x\S\s+[\da-f]+\s+[\da-f]+:[\da-f]+\s+(\d+)\s+(\/.*)$/.exec(line);
+    if (!row || row[1] === "0" || !/\.so(?:\.\d+)*(?: \(deleted\))?$/.test(row[2])) continue;
+    const path = row[2].replace(/\\012/g, "\n");
+    if (path.endsWith(" (deleted)"))
+      throw Error("A shared library mapped by VCS was replaced or deleted: " + path);
+    mapped.set(path, BigInt(row[1]));
+  }
+  const digests: LibraryDigests = [];
+  for (const path of [...mapped.keys()].sort()) {
+    const file = await stat(path, { bigint: true });
+    if (file.ino !== mapped.get(path)) throw Error("A shared library mapped by VCS changed: " + path);
+    digests.push([path, await waveformHash(path)]);
+  }
+  return digests;
+}
+
+function validLibraryDigests(value: unknown): value is LibraryDigests {
+  return Array.isArray(value) && value.every((entry: unknown) =>
+    Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" &&
+    isAbsolute(entry[0]) && typeof entry[1] === "string" && /^[a-f0-9]{64}$/.test(entry[1]),
+  ) && new Set(value.map(([path]) => path)).size === value.length;
+}
+
+type VcsRuntimeIdentity = { plusargs: readonly string[]; files: [string, string][] };
+
+async function vcsRuntimeIdentity(plusargs: readonly string[], files: readonly string[]): Promise<VcsRuntimeIdentity> {
+  const hashes: VcsRuntimeIdentity["files"] = [];
+  for (const file of files) {
+    try {
+      hashes.push([file, await waveformHash(file)]);
+    } catch (error) {
+      throw new Error("Cannot verify the VCS checkpoint dependency " + file + ".", { cause: error });
+    }
+  }
+  return { plusargs, files: hashes };
+}
+
+async function vcsBuildIdentity(program: string) {
+  const executable = await realpath(program);
+  const programHash = await waveformHash(executable);
+  const directory = executable + ".daidir";
+  const files = await readdir(directory, { recursive: true, withFileTypes: true }).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const libraries = files
+    .filter(file => !file.isDirectory() && /\.so(?:\.\d+)*$/.test(file.name))
+    .map(file => resolve(file.parentPath, file.name))
+    .sort();
+  const buildLibraries: [string, string][] = [];
+  for (const library of libraries)
+    buildLibraries.push([relative(directory, library), await waveformHash(library)]);
+  return { programHash, buildLibraries };
+}
+
+function validArchivedTicks(value: unknown, counts: ReadonlyMap<string, string | null>, end?: bigint) {
+  return Array.isArray(value) && value.every((entry: unknown) => {
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" ||
+        !Array.isArray(entry[1]) || counts.get(entry[0]) !== String(entry[1].length)) return false;
+    let previous = 0n;
+    for (const tick of entry[1]) {
+      if (typeof tick !== "string" || !cleanTime.test(tick)) return false;
+      const value = BigInt(tick);
+      if (value < previous || (end !== undefined && value > end)) return false;
+      previous = value;
+    }
+    return true;
+  });
+}
+
+async function readArchive(
+  path: string,
+  build: Awaited<ReturnType<typeof vcsBuildIdentity>>,
+  runtime: VcsRuntimeIdentity,
+): Promise<Archive> {
+  const archive = JSON.parse(await readFile(resolve(path, "manifest.json"), "utf8"));
+  if (archive?.format !== archiveFormat || archive.version !== 1 ||
+      typeof archive.checkpoint !== "string" || !nativeId.test(archive.checkpoint) ||
+      typeof archive.tick !== "string" || !cleanTime.test(archive.tick) ||
+      typeof archive.scale !== "string" ||
+      !Array.isArray(archive.counts) || !archive.counts.every((entry: unknown) =>
+        Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" &&
+        typeof entry[1] === "string" && nativeId.test(entry[1])))
+    throw Error("Invalid Wave Workbench VCS checkpoint archive.");
+  femtosecondsPerTick(archive.scale);
+  if (archive.checkpointDepth !== undefined && !isVcsCheckpointDepth(archive.checkpointDepth))
+    throw Error("Invalid VCS archived checkpoint capacity.");
+  if (archive.relativeTimeBreakpoints !== undefined &&
+      (!Array.isArray(archive.relativeTimeBreakpoints) || archive.relativeTimeBreakpoints.length > 512 ||
+        !archive.relativeTimeBreakpoints.every((entry: unknown) => Array.isArray(entry) && entry.length === 2 &&
+          typeof entry[0] === "string" && nativeId.test(entry[0]) &&
+          typeof entry[1] === "string" && entry[1].length <= 32768) ||
+        new Set(archive.relativeTimeBreakpoints.map(([id]: [string, string]) => id)).size !==
+          archive.relativeTimeBreakpoints.length))
+    throw Error("Invalid VCS archived relative time breakpoints.");
+  if (archive.threadBreakpoints !== undefined) {
+    if (!Array.isArray(archive.threadBreakpoints)) throw Error("Invalid VCS archived thread breakpoints.");
+    archive.threadBreakpoints = archive.threadBreakpoints.map((point: unknown) => {
+      if (!point || typeof point !== "object") throw Error("Invalid VCS archived thread breakpoint.");
+      return parseThreadBreakpoint(point as Body);
+    });
+  }
+  if (archive.invocationBreakpoints !== undefined)
+    archive.invocationBreakpoints = readInvocationBreakpoints(archive.invocationBreakpoints);
+  if (archive.assertionBreakpoints !== undefined)
+    archive.assertionBreakpoints = readAssertionBreakpoints(archive.assertionBreakpoints);
+  if (archive.solverBreakpoints !== undefined)
+    archive.solverBreakpoints = readSolverBreakpoints(archive.solverBreakpoints);
+  if (archive.hitTicks !== undefined &&
+      !validArchivedTicks(archive.hitTicks, new Map(archive.counts), BigInt(archive.tick)))
+    throw Error("Invalid VCS checkpoint hit history.");
+  if (archive.earlierCounts !== undefined &&
+      (!Array.isArray(archive.earlierCounts) || !archive.earlierCounts.every((item: unknown) =>
+        Array.isArray(item) && item.length === 2 && typeof item[0] === "string" &&
+        nativeId.test(item[0]) && item[0] !== archive.checkpoint && Array.isArray(item[1]) &&
+        item[1].every((entry: unknown) =>
+          Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" &&
+          (entry[1] === null || typeof entry[1] === "string" && nativeId.test(entry[1]))))))
+    throw Error("Invalid VCS archived checkpoint counts.");
+  if (archive.checkpointHitTicks !== undefined) {
+    const snapshots = new Map<string, ArchivedCounts>(archive.earlierCounts);
+    if (!Array.isArray(archive.checkpointHitTicks) || !archive.checkpointHitTicks.every((row: unknown) =>
+      Array.isArray(row) && row.length === 2 && typeof row[0] === "string" &&
+      snapshots.has(row[0]) && validArchivedTicks(row[1], new Map(snapshots.get(row[0]))),
+    )) throw Error("Invalid VCS archived branch hit history.");
+  }
+  if (archive.breakpointHistory !== undefined) {
+    const history = archive.breakpointHistory;
+    const isId = (id: unknown) => typeof id === "string" && nativeId.test(id);
+    if (!history || !Array.isArray(history.hits) || !history.hits.every((row: unknown) =>
+      Array.isArray(row) && row.length === 3 && isId(row[0]) &&
+      typeof row[1] === "string" && cleanTime.test(row[1]) &&
+      Array.isArray(row[2]) && row[2].every((key: unknown) => typeof key === "string")) ||
+      !Array.isArray(history.paths) || !history.paths.every((row: unknown) =>
+        Array.isArray(row) && row.length === 2 && isId(row[0]) && Array.isArray(row[1]) && row[1].every(isId)) ||
+      !Array.isArray(history.positions) || !history.positions.every((row: unknown) =>
+        Array.isArray(row) && row.length === 3 && isId(row[0]) && isId(row[1]) && typeof row[2] === "boolean"))
+      throw Error("Invalid VCS archived breakpoint order.");
+    if (history.assertions !== undefined) {
+      const hits = new Set(history.hits.map(([id]: [string]) => id));
+      if (!Array.isArray(history.assertions) || !history.assertions.every((row: unknown) =>
+        Array.isArray(row) && row.length === 2 && hits.has(row[0]) && Array.isArray(row[1]) &&
+        row[1].every(stop => typeof stop?.path === "string" && assertionPath.test(stop.path) &&
+          (stop.report === undefined || typeof stop.report === "string"))))
+        throw Error("Invalid VCS archived assertion stops.");
+    }
+    if (history.solvers !== undefined) {
+      const hits = new Set(history.hits.map(([id]: [string]) => id));
+      if (!Array.isArray(history.solvers) || !history.solvers.every((row: unknown) =>
+        Array.isArray(row) && row.length === 2 && hits.has(row[0]) &&
+        Number.isSafeInteger(row[1]?.serial) && row[1].serial > 0 && typeof row[1].report === "string"))
+        throw Error("Invalid VCS archived constraint solver stops.");
+    }
+    if (history.threadStops !== undefined) {
+      const hits = new Map<string, string[]>(history.hits.map(([id, , keys]: [string, string, string[]]) => [id, keys]));
+      const definitions = new Set<string>(archive.threadBreakpoints?.map(threadBreakpointKey));
+      if (!Array.isArray(history.threadStops) || !history.threadStops.every((row: unknown) =>
+        Array.isArray(row) && row.length === 2 && hits.has(row[0]) && Array.isArray(row[1]) &&
+        row[1].every(entry => Array.isArray(entry) && entry.length === 2 && definitions.has(entry[0]) &&
+          hits.get(row[0])?.includes(entry[0]) && (entry[1] === "enter" || entry[1] === "end"))))
+        throw Error("Invalid VCS archived thread stops.");
+    }
+  }
+  if (archive.manualSolverPositions !== undefined) {
+    const saved = new Set([archive.checkpoint, ...new Map(archive.earlierCounts).keys()]);
+    if (!Array.isArray(archive.manualSolverPositions) || !archive.manualSolverPositions.every((row: unknown) =>
+      Array.isArray(row) && row.length === 2 && saved.has(row[0]) &&
+      Number.isSafeInteger(row[1]?.serial) && row[1].serial > 0 && typeof row[1].report === "string" &&
+      typeof row[1].tick === "string" && cleanTime.test(row[1].tick) &&
+      (row[0] !== archive.checkpoint || row[1].tick === archive.tick)) ||
+      new Map(archive.manualSolverPositions).size !== archive.manualSolverPositions.length)
+      throw Error("Invalid VCS archived manual solver positions.");
+  }
+  if (archive.motionHistory !== undefined) {
+    const history = archive.motionHistory;
+    const saved = new Set(new Map(archive.earlierCounts).keys());
+    if (!history || !Array.isArray(history.checkpoints) || !history.checkpoints.length ||
+        history.checkpoints.length > motionHistoryLimit + 1 ||
+        !history.checkpoints.every((id: unknown) => typeof id === "string" && saved.has(id)) ||
+        new Set(history.checkpoints).size !== history.checkpoints.length ||
+        !Number.isInteger(history.index) || history.index < 0 || history.index >= history.checkpoints.length)
+      throw Error("Invalid VCS archived simulation command history.");
+  }
+  if (archive.temporaryConstraints !== undefined &&
+      (!Array.isArray(archive.temporaryConstraints) || !archive.temporaryConstraints.every((entry: unknown) =>
+        Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" &&
+        /^wave_workbench_[a-f0-9]{32}$/.test(entry[0]) && typeof entry[1]?.object === "string" &&
+        assertionPath.test(entry[1].object) && typeof entry[1].expression === "string" &&
+        /^(?=.*\S)[^\0\r\n]{1,4096}$/.test(entry[1].expression))))
+    throw Error("Invalid VCS archived temporary constraints.");
+  if (archive.programHash !== build.programHash)
+    throw Error("The VCS checkpoint was saved with a different simulation executable.");
+  if (archive.buildLibraries !== undefined &&
+      JSON.stringify(archive.buildLibraries) !== JSON.stringify(build.buildLibraries))
+    throw Error("The VCS checkpoint was saved with different simulation libraries in the .daidir directory.");
+  if (archive.runtime !== undefined) {
+    if (JSON.stringify(archive.runtime?.plusargs) !== JSON.stringify(runtime.plusargs))
+      throw Error("The VCS checkpoint was saved with different simulation plusargs.");
+    if (JSON.stringify(archive.runtime?.files) !== JSON.stringify(runtime.files))
+      throw Error("The VCS checkpoint was saved with different stimulusFiles dependencies.");
+  }
+  if (archive.mappedLibraries !== undefined) {
+    if (!validLibraryDigests(archive.mappedLibraries))
+      throw Error("Invalid VCS checkpoint mapped-library records.");
+    for (const [file, digest] of archive.mappedLibraries) {
+      if (await waveformHash(file).catch(() => undefined) !== digest)
+        throw Error("A shared library mapped by the saved VCS simulation changed or is missing: " + file);
+    }
+  }
+  if (archive.startupLibraries !== undefined) {
+    const savedLibraries = new Map(archive.mappedLibraries);
+    if (!validLibraryDigests(archive.startupLibraries) ||
+        archive.startupLibraries.some(([file, digest]: [string, string]) => savedLibraries.get(file) !== digest))
+      throw Error("Invalid VCS checkpoint startup-library records.");
+  }
+  const archiveFiles = await Promise.all(["state.ses", "state.ses.data", "state.ses.ucli"].map(
+    name => stat(resolve(path, name)),
+  ));
+  if (archiveFiles.some(file => !file.isFile()) ||
+      !(await stat(resolve(path, "state.ses.checkpoints"))).isDirectory())
+    throw Error("The VCS checkpoint archive is incomplete.");
+  return archive;
+}
+
+export class VcsDebugSession {
+  private readonly ucli: VcsUcliSession;
+  private readonly lifetime = new AbortController();
+  private readonly breakpoints = new Map<string, Map<string, string>>();
+  private readonly assertionBreakpoints = new Map<string, string>();
+  private readonly solverBreakpoints = new Map<string, number>();
+  private readonly threadBreakpoints = new Map<string, ThreadBreakpoint>();
+  private readonly invocationBreakpoints = new Map<number, InvocationBreakpoint>();
+  private solverRevision = 0;
+  private solverVariables = new Map<string, string>();
+  private solverRelationTree = false;
+  private solverComparisonObject?: string;
+  private solverPackedMembers: SolverPackedMember[] = [];
+  private solverTemporaryRelations: ReturnType<typeof readTemporarySolverConstraints> = [];
+  private readonly temporaryConstraints = new Map<string, TemporaryConstraint>();
+  private restoredConstraintPosition = false;
+  private editedTemporaryConstraints = false;
+  private readonly projectBreakpoints = new Set<string>();
+  private readonly projectBreakpointKeys = new Map<string, string>();
+  private readonly relativeTimeBreakpoints = new Map<string, string>();
+  private breakpointHistory: BreakpointHit[] = [];
+  private readonly checkpointCounts = new Map<string, VcsCheckpointCounts>();
+  private readonly checkpointPositions = new Map<string, HitPosition>();
+  private readonly manualSolverPositions = new Map<string, SolverPosition>();
+  private manualSolverPosition?: SolverPosition;
+  private readonly checkpointHitPaths = new Map<string, BreakpointHit[]>();
+  private hitPosition?: HitPosition;
+  private hitPath: BreakpointHit[] = [];
+  private keepFuture = false;
+  private reverseContinueMode: "recorded" | "native" = "recorded";
+  private recordMotionHistory = false;
+  private motionHistory: string[] = [];
+  private motionIndex = -1;
+  private archiveCounts = new Map<string, string>();
+  private archiveHitTicks = new Map<string, string[]>();
+  private archiveEarlierCounts = new Map<string, Map<string, string | null>>();
+  private archiveCheckpointHitTicks = new Map<string, Map<string, string[]>>();
+  private archiveHitsByBreakpoint = new Map<string, BreakpointHit[]>();
+  private archiveThreadStops = new Map<string, { hit: BreakpointHit; event: ThreadStop["event"] }[]>();
+  private archiveBase?: string;
+  private program = "";
+  private buildIdentity?: Awaited<ReturnType<typeof vcsBuildIdentity>>;
+  private runtimeIdentity?: VcsRuntimeIdentity;
+  private simulatorPid?: string;
+  private startupLibraries?: LibraryDigests;
+  private archiveLibraries?: LibraryDigests;
+  private programDirectory: string;
+  private running = false;
+  private requests: Promise<unknown> = Promise.resolve();
+  private configured = false;
+  private stopOnEntry = true;
+  private defaultSignals: string[] = [];
+  private tick = "0";
+  private scale = "1fs";
+  private current?: Frame;
+  private currentThread = 1;
+  private stoppedAssertion?: string;
+  private nativeThreadStack?: Frame[];
+  private moduleFrameReads = false;
+  private svtbFrameReads = false;
+  private frames: Frame[] = [];
+  private nativeThreads = new Set<number>();
+  private watchedObjects = new Map<string, VcsObjectReference>();
+  private objectReferences = new Map<number, VcsObjectReference>();
+  private arrayReferences = new Map<number, VcsArrayReference>();
+  private nextObjectReference = firstObjectReference;
+  private objectBrowsePause = 0;
+  private groupInheritedMembers = false;
+
+  constructor(
+    private readonly root: string,
+    private readonly event: (name: string, body?: Body) => void,
+    private readonly end: () => void,
+  ) {
+    this.ucli = new VcsUcliSession(root, message =>
+      this.event("output", { category: "console", output: message + "\n" }));
+    this.programDirectory = root;
+  }
+
+  async launch(args: Body) {
+    if (typeof args.program !== "string" || !args.program.trim())
+      throw Error("Choose the VCS simv executable.");
+    if (args.vcsReverseContinueMode !== undefined) {
+      const mode = args.vcsReverseContinueMode;
+      if (mode !== "recorded" && mode !== "native")
+        throw Error("Set vcsReverseContinueMode to recorded or native.");
+      this.reverseContinueMode = mode;
+    }
+    const requestedDepth = args.vcsCheckpointDepth;
+    if (requestedDepth !== undefined && !isVcsCheckpointDepth(requestedDepth))
+      throw Error("Set vcsCheckpointDepth to an integer from 2 to 50.");
+    this.groupInheritedMembers = args.vcsGroupInheritedMembers === true;
+    const configuredInvocations = args.vcsInvocationBreakpoints == null ? undefined
+      : readInvocationBreakpoints(args.vcsInvocationBreakpoints, this.root);
+    const checkpoint = args.checkpointPath;
+    if (checkpoint !== undefined && (typeof checkpoint !== "string" || !checkpoint.trim()))
+      throw Error("Specify a VCS saved-state file.");
+    this.program = resolve(this.root, args.program);
+    const archivePath = typeof checkpoint === "string" ? resolve(this.root, checkpoint) : undefined;
+    const isArchive = archivePath !== undefined && (await stat(archivePath)).isDirectory();
+    const settings = parseLiveLaunch({
+      workingDirectory: args.cwd, plusargs: args.plusargs, stimulusFiles: args.stimulusFiles,
+    });
+    const cwd = resolve(this.root, settings.workingDirectory ?? ".");
+    const files = [...new Set(settings.stimulusFiles?.map(file => resolve(cwd, file)))].sort();
+    const build = isArchive || checkpoint === undefined ? await vcsBuildIdentity(this.program) : undefined;
+    const runtime = build ? await vcsRuntimeIdentity(settings.plusargs ?? [], files) : undefined;
+    const archive = isArchive && build && runtime ? await readArchive(archivePath, build, runtime) : undefined;
+    const invocationPoints = configuredInvocations ?? archive?.invocationBreakpoints ?? [];
+    const project = typeof args.breakpointProject === "string"
+      ? await readWaveProject(resolve(this.root, args.breakpointProject)) : undefined;
+    const projectItems = readSimulationBreakpoints(project?.view.simulationBreakpoints).filter(point => point.enabled);
+    const relativeDelays = new Map(projectItems.flatMap(point => point.kind === "relative" && point.timeFs !== "0"
+      ? [[projectTimeBreakpointKey(point), point.timeFs] as const] : []));
+    const archivedRelativeTimes = new Map(archive?.relativeTimeBreakpoints?.filter(([, key]) => relativeDelays.has(key)));
+    let restoredRelativeTimes: ReadonlySet<string> | undefined;
+    this.buildIdentity = build;
+    this.runtimeIdentity = runtime;
+    if (args.vcsKeepFuture !== undefined && typeof args.vcsKeepFuture !== "boolean")
+      throw Error("Set vcsKeepFuture to a boolean.");
+    if (args.vcsUndoHistory !== undefined && typeof args.vcsUndoHistory !== "boolean")
+      throw Error("Set vcsUndoHistory to a boolean.");
+    this.recordMotionHistory = args.vcsUndoHistory === true;
+    this.keepFuture = args.vcsKeepFuture === true || this.recordMotionHistory;
+    this.programDirectory =
+      typeof args.sourceDirectory === "string"
+        ? resolve(this.root, args.sourceDirectory)
+        : dirname(resolve(this.root, args.program));
+    this.stopOnEntry = args.stopOnEntry !== false;
+    const assertions = readAssertionBreakpoints(args.vcsAssertionBreakpoints ?? archive?.assertionBreakpoints ?? []);
+    const solvers = readSolverBreakpoints(args.vcsSolverBreakpoints ?? archive?.solverBreakpoints ?? []);
+    if (args.signals !== undefined) {
+      if (
+        !Array.isArray(args.signals) ||
+        args.signals.length > 64 ||
+        !args.signals.every(
+          (name) => typeof name === "string" && /^[\w$.[\]-]+$/.test(name),
+        )
+      )
+        throw Error("Set signals to at most 64 VCS hierarchical paths.");
+      this.defaultSignals = [...new Set(args.signals as string[])];
+    }
+    await this.ucli.invoke(
+      {
+        action: "open",
+        program: args.program,
+        cwd: args.cwd,
+        plusargs: args.plusargs,
+        checkpointPath: archive ? undefined : checkpoint,
+        reverse: archive !== undefined || checkpoint === undefined,
+        keepFuture: this.keepFuture,
+        interruptible: true,
+      },
+      this.lifetime.signal,
+    );
+    if ((archive || checkpoint === undefined) && !this.ucli.status().reverseStep)
+      throw Error(
+        "Reverse debugging requires a VCS -debug_access+reverse build and runtime license.",
+      );
+    await this.refresh();
+    if (this.ucli.status().checkpoint)
+      this.startupLibraries = await vcsMappedLibraries(this.simulatorPid);
+    if (archive && archivePath) {
+      const startup = archive.startupLibraries;
+      if (startup && this.startupLibraries) {
+        const saved = new Map(startup);
+        const launched = new Map(this.startupLibraries);
+        const mismatch = startup.find(([file, digest]) => launched.get(file) !== digest) ??
+          this.startupLibraries.find(([file]) => !saved.has(file));
+        if (mismatch)
+          throw Error("The VCS checkpoint was saved with different startup libraries: " + mismatch[0]);
+      }
+      this.startupLibraries = startup ?? this.startupLibraries;
+      this.archiveLibraries = archive.mappedLibraries;
+      restoredRelativeTimes = await this.ucli.importCheckpointArchive(
+        resolve(archivePath, "state.ses"), archive.checkpoint, this.keepFuture, this.lifetime.signal,
+        new Map([...archivedRelativeTimes].map(([id, key]) => [id, relativeDelays.get(key)!])),
+      );
+      if (archive.temporaryConstraints?.length) {
+        await this.ucli.detectRestoredSolver(this.lifetime.signal);
+        const live = this.ucli.status().solverActive
+          ? new Set((await this.call("solverTemporaryBlocks")).split("\n"))
+          : undefined;
+        for (const [block, details] of archive.temporaryConstraints) {
+          if (!live || live.has(block)) this.temporaryConstraints.set(block, details);
+        }
+        this.restoredConstraintPosition = !live;
+        this.editedTemporaryConstraints = true;
+      }
+      this.archiveCounts = new Map(archive.counts);
+      this.archiveHitTicks = new Map(archive.hitTicks);
+      this.archiveBase = archive.checkpoint;
+      this.checkpointCounts.set(archive.checkpoint, new Map());
+      this.archiveEarlierCounts = new Map(archive.earlierCounts?.map(
+        ([id, counts]) => [id, new Map(counts)],
+      ));
+      this.archiveCheckpointHitTicks = new Map(archive.checkpointHitTicks?.map(
+        ([id, ticks]) => [id, new Map(ticks)],
+      ));
+      for (const id of this.archiveEarlierCounts.keys()) this.checkpointCounts.set(id, new Map());
+      for (const [id, position] of archive.manualSolverPositions ?? []) this.manualSolverPositions.set(id, position);
+      this.manualSolverPosition = this.manualSolverPositions.get(archive.checkpoint);
+      if (archive.breakpointHistory)
+        this.loadArchivedHitHistory(archive.breakpointHistory, archive.checkpoint);
+      const live = await this.pruneBreakpointHistory();
+      if (this.recordMotionHistory && archive.motionHistory) {
+        const history = availableMotionHistory(archive.motionHistory, live);
+        if (history) {
+          this.motionHistory = history.checkpoints;
+          this.motionIndex = history.index;
+        }
+        if (history?.checkpoints.length !== archive.motionHistory.checkpoints.length)
+          this.event("output", { category: "console", output: "VCS retained only part of the saved simulation command history.\n" });
+      }
+      await this.refresh();
+    }
+    const checkpointDepth = isVcsCheckpointDepth(requestedDepth) ? requestedDepth : archive?.checkpointDepth;
+    if (checkpointDepth !== undefined)
+      await this.ucli.configureCheckpointDepth(checkpointDepth, this.lifetime.signal);
+    if (archive && (archive.tick !== this.tick || archive.scale !== this.scale))
+      throw Error("VCS did not restore the saved simulation position.");
+    for (const point of archive?.threadBreakpoints ?? []) {
+      const restored = await this.setThreadBreakpoint(point, true);
+      await this.bindArchivedBreakpoint(threadBreakpointKey(point), String(restored.id));
+    }
+    for (const [key, point] of new Map(invocationPoints.map(point => [invocationBreakpointKey(point), point]))) {
+      const id = point.entry
+        ? await this.call("atSource", { path: point.entry.file, line: String(point.entry.line) })
+        : await this.call("atTask", { path: point.routine });
+      if (!nativeId.test(id)) throw Error("VCS did not bind the invocation breakpoint for " + point.routine + ".");
+      this.invocationBreakpoints.set(Number(id), point);
+      this.bindArchivedHits(key, id);
+    }
+    for (const path of new Set<string>(assertions)) {
+      const id = await this.call("atAssertion", { path });
+      if (!nativeId.test(id)) throw Error("VCS did not bind assertion " + path + ".");
+      this.assertionBreakpoints.set(id, path);
+      this.bindArchivedHits(JSON.stringify(["assertion", path]), id);
+    }
+    for (const serial of new Set<number>(solvers)) {
+      const id = await this.call("atSolver", { serial: String(serial) });
+      if (!nativeId.test(id)) throw Error("VCS did not bind randomize call " + serial + ".");
+      this.solverBreakpoints.set(id, serial);
+      this.bindArchivedHits(JSON.stringify(["solver", serial]), id);
+    }
+    if (this.ucli.status().checkpoint && this.tick === "0") {
+      const checkpoints = await this.call("checkpoints");
+      for (const entry of checkpoints.matchAll(/^\s*(\d+):\s*Time\s*:\s*0\s+\w+\s+Descr\s*:\s*automatic time checkpoint\s*$/gm))
+        this.checkpointCounts.set(entry[1], new Map());
+    }
+    if (projectItems.length) {
+      for (const item of projectItems) {
+        if (item.kind === "source") {
+          const hitCondition = breakpointHitCondition(item);
+          const runtimeFile = resolve(cwd, item.file);
+          const file = args.sourceDirectory === undefined && existsSync(runtimeFile)
+            ? runtimeFile : this.file(item.file);
+          const id = await this.call("atSource", {
+            path: file, line: String(item.line),
+            instance: item.instance, condition: item.condition, hitCondition,
+            objectPath: item.objectPath, objectId: item.objectId,
+            ...(item.columns ? { startColumn: String(item.columns[0]), endColumn: String(item.columns[1]) } : {}),
+            ...(item.macro ? { macroIndex: String(item.macro.index), macroOffset: String(item.macro.offset) } : {}),
+            ...(hitCondition ? { trackHitCount: true } : {}),
+          });
+          if (!nativeId.test(id)) throw Error("VCS did not bind source breakpoint " + file + ":" + item.line);
+          this.projectBreakpoints.add(id);
+          const key = JSON.stringify(["project-source", item]);
+          this.projectBreakpointKeys.set(id, key);
+          await this.bindArchivedBreakpoint(key, id);
+        } else if (item.kind === "signal") {
+          let signal = item.signal;
+          if (item.bitOffset !== undefined) {
+            const type = await this.call("packedSignalType", { path: item.signal });
+            if (item.partSelect) {
+              const left = vcsPackedBitPath(item.signal, item.bitOffset + item.bitWidth! - 1, type);
+              const right = vcsPackedBitPath(item.signal, item.bitOffset, type);
+              const boundary = left.lastIndexOf("[");
+              if (left.slice(0, boundary) !== right.slice(0, right.lastIndexOf("[")))
+                throw Error("Breakpoint part-select crosses a packed dimension of " + item.signal);
+              signal = left.slice(0, -1) + ":" + right.slice(right.lastIndexOf("[") + 1);
+            } else {
+              signal = vcsPackedBitPath(item.signal, item.bitOffset, type, item.bitWidth);
+            }
+          }
+          const hitCondition = breakpointHitCondition(item);
+          const id = await this.call("atSignal", { path: signal, edge: item.edge,
+            condition: item.condition, hitCondition, ...(hitCondition ? { trackHitCount: true } : {}) });
+          if (!nativeId.test(id)) throw Error("VCS did not bind signal breakpoint " + signal);
+          this.projectBreakpoints.add(id);
+          const key = JSON.stringify(["project-signal", item]);
+          this.projectBreakpointKeys.set(id, key);
+          await this.bindArchivedBreakpoint(key, id);
+        } else {
+          const relative = item.kind === "relative";
+          if (relative && item.timeFs === "0") continue;
+          const key = projectTimeBreakpointKey(item);
+          const savedId = relative
+            ? [...archivedRelativeTimes].find(([, savedKey]) => savedKey === key)?.[0]
+            : undefined;
+          let id: string;
+          if (savedId !== undefined) {
+            archivedRelativeTimes.delete(savedId);
+            // Allocate a disabled ID for earlier hits of a consumed native stop.
+            id = restoredRelativeTimes?.has(savedId)
+              ? savedId : await this.call("atTime", { time: "0fs", disabled: true });
+          } else {
+            id = await this.call("atTime", {
+              time: this.timeArgument(item.timeFs), relative,
+              repeat: item.kind === "relative" && item.repeat,
+              condition: item.condition, once: item.once, skip: item.skip === undefined ? undefined : String(item.skip),
+            });
+          }
+          if (!nativeId.test(id)) throw Error("VCS did not bind time breakpoint at " + item.timeFs + " fs");
+          this.projectBreakpoints.add(id);
+          this.projectBreakpointKeys.set(id, key);
+          if (relative) this.relativeTimeBreakpoints.set(id, key);
+          this.bindArchivedHits(key, id);
+        }
+      }
+    }
+  }
+
+  get supportsStepBack() {
+    return this.ucli.status().reverseStep;
+  }
+
+  private timeFs() {
+    return BigInt(this.tick) * femtosecondsPerTick(this.scale);
+  }
+
+  private timeArgument(timeFs: unknown) {
+    if (typeof timeFs !== "string" || !cleanTime.test(timeFs))
+      throw Error("Specify the simulation time as integer femtoseconds.");
+    const quantization = femtosecondsPerTick(this.scale);
+    if (BigInt(timeFs) % quantization)
+      throw Error("The selected time falls between two VCS ticks.");
+    return timeFs + "fs";
+  }
+
+  private async call(action: string, args: Body = {}) {
+    const outcome = await this.ucli.invoke(
+      { action, ...args },
+      this.lifetime.signal,
+    );
+    if (!("output" in outcome) || outcome.output === undefined)
+      throw Error("The VCS command returned no reply.");
+    return outcome.output;
+  }
+
+  private async refresh() {
+    const fields = new Map(
+      (await this.call("position")).split("\n").flatMap((line) => {
+        const entry = /^(\w+):\s*(.*)$/.exec(line);
+        return entry ? [[entry[1], entry[2].trim()] as const] : [];
+      }),
+    );
+    const tick = fields.get("time");
+    const scale = fields.get("timePrecision")?.replace(/\s+/g, "");
+    if (!tick || !cleanTime.test(tick) || !scale)
+      throw Error(
+        "VCS did not report the current simulation time and precision.",
+      );
+    this.tick = tick;
+    this.scale = scale;
+    const pid = fields.get("pid");
+    this.simulatorPid = pid && /^[1-9]\d*$/.test(pid) ? pid : undefined;
+    const file = fields.get("activeFile");
+    const frame = fields.get("activeFrame") ?? "";
+    this.current = file
+      ? {
+          native: nativeId.test(frame) ? Number(frame) : -1,
+          file: this.file(file),
+          line: Number(fields.get("activeLine") ?? 0),
+          column: Number(fields.get("startCol") ?? 0),
+          name: fields.get("activeScope") || "VCS simulation",
+        }
+      : undefined;
+    this.currentThread = Number(fields.get("activeThread")) || 1;
+    this.stoppedAssertion = undefined;
+    this.nativeThreadStack = undefined;
+    this.moduleFrameReads = false;
+    const domain = fields.get("activeDomain");
+    this.svtbFrameReads = (domain === "TB" || domain === "RandomizeCall") && fields.get("hasTB") === "1" &&
+      nativeId.test(frame) && Number(fields.get("activeThread")) > 0;
+    const pureVerilog = fields.get("activeDomain") === "Verilog" && fields.get("hasTB") === "0";
+    if (this.current && this.current.line > 0 && !nativeId.test(frame) &&
+        (pureVerilog || [...this.invocationBreakpoints.values()].some(point => this.isSourceEntry(point, this.current)))) {
+      const { thread, frames } = await this.currentNativeThread().catch(() => ({ thread: undefined, frames: [] }));
+      const top = frames[0];
+      if (thread && top?.name === this.current.name && top.file === this.current.file) {
+        this.current.native = top.native;
+        this.currentThread = thread;
+        this.nativeThreadStack = frames;
+        this.moduleFrameReads = pureVerilog;
+      }
+    }
+    this.frames = [];
+    this.nativeThreads.clear();
+    this.watchedObjects.clear();
+    this.objectReferences.clear();
+    this.arrayReferences.clear();
+    this.objectBrowsePause++;
+  }
+
+  private file(file: string) {
+    return resolve(this.programDirectory, file);
+  }
+
+  private parseStack(output: string): Frame[] {
+    return [...output.matchAll(/^\s*(\d+)\s*:\s*-line\s+(\d+)\s+-file\s+(.+?)\s+-scope\s+(.*)$/gm)]
+      .reverse().map(row => ({
+        native: Number(row[1]), name: row[4].trim(), file: this.file(row[3].replace(/^\{(.*)\}$/, "$1")),
+        line: Number(row[2]), column: 0,
+      }));
+  }
+
+  private isSourceEntry(point: InvocationBreakpoint, position?: Frame) {
+    return point.entry && position?.name === point.routine &&
+      position.file === point.entry.file && position.line === point.entry.line;
+  }
+
+  private async currentNativeThread() {
+    const output = await this.call("threads");
+    const current = /^thread #(\d+)\s*:[^\r\n]*\bCURRENT\s*$/m.exec(output);
+    if (!current) return { thread: undefined, frames: [] };
+    const description = output.slice(current.index + current[0].length).split(/^thread #\d+/m, 1)[0];
+    return { thread: Number(current[1]), frames: this.parseStack(description) };
+  }
+
+  private selectActiveFrame() {
+    return this.nativeThreadStack || this.svtbFrameReads
+      ? this.call("thread", { thread: String(this.currentThread) })
+      : this.call("activeScope");
+  }
+
+  private async runToBreakpoint(action: string, args: Body) {
+    for (;;) {
+      const motion = await this.ucli.invoke({ action, ...args }, this.lifetime.signal);
+      if (!("output" in motion) || motion.output === undefined)
+        throw Error("The VCS command returned no reply.");
+      const output = motion.output;
+      const solverLocation = "solverActive" in motion && motion.solverActive && "location" in motion
+        ? motion.location : undefined;
+      const ids = [...new Set([...output.matchAll(nativeStopPattern)].map(match => Number(match[1])))];
+      const candidates = ids.filter(id => this.invocationBreakpoints.has(id));
+      if (!candidates.length || /\b(?:INT-2|UCLI-REV-(?:RS|START))\b/.test(output)) return { output, ids, solverLocation };
+
+      const needsEntryStack = candidates.some(id => this.invocationBreakpoints.get(id)?.entry);
+      if (!needsEntryStack) await this.call("activeScope");
+      let stack = this.parseStack(await this.call("stack"));
+      if (!stack.length && needsEntryStack) stack = (await this.currentNativeThread()).frames;
+      const [routine, caller] = stack;
+      const remaining = ids.filter(id => {
+        const point = this.invocationBreakpoints.get(id);
+        return !point || (routine?.name === point.routine && caller?.file === point.file && caller.line === point.line);
+      });
+      // Only continue uninterrupted run operations. A statement step can pause
+      // at the same position even when the invocation breakpoint did not match.
+      if (remaining.length || !["run", "runToTime", "reverseContinue"].includes(action))
+        return { output, ids: remaining, solverLocation };
+    }
+  }
+
+  private stopped(reason: string, hitBreakpointIds?: number[], assertions?: AssertionStop[],
+    restored = false, solver?: SolverStop, threadStops?: ThreadStop[]) {
+    this.stoppedAssertion = assertions?.[0]?.path;
+    for (const stop of assertions ?? []) {
+      const label = restored ? "Recorded assertion failure" : "Assertion failure";
+      this.event("output", { category: "console", output: label + " · " + stop.path + "\n" +
+        (stop.report ? stop.report + "\n" : "") });
+    }
+    if (solver) {
+      const label = restored ? "Recorded constraint solver stop" : "Constraint solver stop";
+      this.event("output", { category: "console", output: label + " · randomize #" + solver.serial + "\n" +
+        solver.report + "\n" });
+    }
+    const threadLabels = hitBreakpointIds?.flatMap(id => {
+      const stop = this.threadBreakpoints.get(String(id));
+      if (!stop) return [];
+      const event = threadStops?.find(hit => hit.id === id)?.event ?? stop.event;
+      const label = event === "enter" ? " entered" : event === "end" ? " ended" : " breakpoint";
+      return ["VCS thread " + stop.threadId + label];
+    });
+    const text = solver ? "Constraint solver · randomize #" + solver.serial :
+      [...assertions?.map(stop => stop.path) ?? [], ...threadLabels ?? []].join(", ");
+    this.event("stopped", {
+      reason,
+      threadId: this.currentThread,
+      allThreadsStopped: true,
+      description: "VCS · " + this.tick + " × " + this.scale,
+      ...(hitBreakpointIds?.length ? { hitBreakpointIds } : {}),
+      ...(text ? { text } : {}),
+    });
+  }
+
+  private activeBreakpointIds() {
+    return new Set([...this.projectBreakpoints, ...this.assertionBreakpoints.keys(), ...this.solverBreakpoints.keys(),
+      ...this.threadBreakpoints.keys(),
+      ...[...this.invocationBreakpoints.keys()].map(String),
+      ...[...this.breakpoints.values()].flatMap(file => [...file.values()])]);
+  }
+
+  private get tracksHitPath() {
+    return this.keepFuture || this.archiveBase !== undefined;
+  }
+
+  private loadArchivedHitHistory(history: ArchivedHitHistory, base: string) {
+    const hits = new Map<string, BreakpointHit>();
+    const assertions = new Map(history.assertions);
+    const solvers = new Map(history.solvers);
+    for (const [checkpoint, tick, keys] of history.hits) {
+      const hit = { checkpoint, tick: BigInt(tick), ids: [],
+        assertions: assertions.get(checkpoint), solver: solvers.get(checkpoint) };
+      hits.set(checkpoint, hit);
+      for (const key of new Set(keys)) {
+        const matching = this.archiveHitsByBreakpoint.get(key) ?? [];
+        matching.push(hit);
+        this.archiveHitsByBreakpoint.set(key, matching);
+      }
+    }
+    this.breakpointHistory = [...hits.values()];
+    for (const [checkpoint, stops] of history.threadStops ?? []) {
+      const hit = hits.get(checkpoint);
+      if (!hit) continue;
+      for (const [key, event] of stops) {
+        const archived = this.archiveThreadStops.get(key) ?? [];
+        archived.push({ hit, event });
+        this.archiveThreadStops.set(key, archived);
+      }
+    }
+    for (const [checkpoint, path] of history.paths)
+      this.checkpointHitPaths.set(checkpoint, path.flatMap(id => hits.get(id) ?? []));
+    for (const [checkpoint, hitId, atHit] of history.positions) {
+      const hit = hits.get(hitId);
+      if (hit) this.checkpointPositions.set(checkpoint, { hit, atHit });
+    }
+    this.hitPosition = this.checkpointPositions.get(base);
+    this.hitPath = this.checkpointHitPaths.get(base) ?? [];
+  }
+
+  private bindArchivedHits(key: string, id: string) {
+    for (const hit of this.archiveHitsByBreakpoint.get(key) ?? []) hit.ids.push(Number(id));
+    this.archiveHitsByBreakpoint.delete(key);
+    for (const { hit, event } of this.archiveThreadStops.get(key) ?? [])
+      (hit.threadStops ??= []).push({ id: Number(id), event });
+    this.archiveThreadStops.delete(key);
+  }
+
+  private async bindArchivedBreakpoint(key: string, id: string) {
+    this.bindArchivedHits(key, id);
+    for (const [checkpoint, counts] of this.archiveEarlierCounts) {
+      const saved = counts.get(key);
+      if (saved === undefined) continue;
+      const snapshot = this.checkpointCounts.get(checkpoint);
+      if (snapshot) this.checkpointCounts.set(checkpoint,
+        this.ucli.bindCheckpointCount(snapshot, id, saved === null ? undefined : BigInt(saved)));
+      const ticks = this.archiveCheckpointHitTicks.get(checkpoint)?.get(key);
+      if (ticks) await this.ucli.bindArchiveCheckpointTicks(checkpoint, id, ticks, this.lifetime.signal);
+    }
+    const saved = this.archiveCounts.get(key);
+    if (saved === undefined) return;
+    await this.ucli.restoreArchiveBreakpointCount(id, BigInt(saved), this.archiveHitTicks.get(key), this.lifetime.signal);
+    this.archiveCounts.delete(key);
+    this.archiveHitTicks.delete(key);
+    if (this.archiveBase)
+      await this.recordCheckpointCounts(this.archiveBase, await this.ucli.checkpointBreakpointCounts(this.lifetime.signal));
+  }
+
+  private async pruneBreakpointHistory() {
+    const checkpoints = (await this.call("checkpoints")).split("\n");
+    const live = new Set(checkpoints.flatMap(line => /^\s*(\d+):/.exec(line)?.[1] ?? []));
+    const expired = [...this.checkpointCounts.keys()].filter(checkpoint => !live.has(checkpoint));
+    for (const checkpoint of expired) {
+      this.checkpointCounts.delete(checkpoint);
+      this.checkpointHitPaths.delete(checkpoint);
+      this.archiveEarlierCounts.delete(checkpoint);
+      this.archiveCheckpointHitTicks.delete(checkpoint);
+    }
+    if (this.tracksHitPath)
+      await this.ucli.forgetCheckpointTimelines(expired, this.lifetime.signal);
+    for (const checkpoint of this.checkpointPositions.keys())
+      if (!live.has(checkpoint)) this.checkpointPositions.delete(checkpoint);
+    for (const checkpoint of this.manualSolverPositions.keys())
+      if (!live.has(checkpoint)) this.manualSolverPositions.delete(checkpoint);
+    const available = new Set(checkpoints.flatMap(line => {
+      const entry = /^\s*(\d+):.*\bDescr\s*:\s*(.+)$/.exec(line);
+      return entry?.[2] === hitCheckpointLabel ? [entry[1]] : [];
+    }));
+    this.breakpointHistory = this.breakpointHistory.filter(hit => available.has(hit.checkpoint));
+    return live;
+  }
+
+  private async saveCheckpoint(label: unknown) {
+    const counts = await this.ucli.checkpointBreakpointCounts(this.lifetime.signal);
+    const checkpoint = await this.call("checkpoint", { label });
+    if (nativeId.test(checkpoint)) {
+      await this.recordCheckpointCounts(checkpoint, counts);
+      if (this.manualSolverPosition) this.manualSolverPositions.set(checkpoint, this.manualSolverPosition);
+    }
+    return checkpoint;
+  }
+
+  private async recordCheckpointCounts(checkpoint: string, counts: VcsCheckpointCounts) {
+    if (this.tracksHitPath) await this.ucli.saveCheckpointTimeline(checkpoint, this.lifetime.signal);
+    this.checkpointCounts.set(checkpoint, counts);
+  }
+
+  private async saveMotionPosition() {
+    const checkpoint = await this.saveCheckpoint(motionCheckpointLabel);
+    if (!nativeId.test(checkpoint)) throw Error("VCS did not return a simulation history checkpoint.");
+    if (this.hitPosition) this.checkpointPositions.set(checkpoint, this.hitPosition);
+    this.checkpointHitPaths.set(checkpoint, this.hitPath);
+    return checkpoint;
+  }
+
+  private async discardMotionPositions(positions: string[]) {
+    if (!positions.length) return;
+    const live = await this.pruneBreakpointHistory();
+    for (const checkpoint of positions) {
+      if (live.has(checkpoint)) await this.call("deleteCheckpoint", { checkpoint });
+    }
+    await this.pruneBreakpointHistory();
+  }
+
+  private async navigateMotionHistory(offset: number) {
+    if (!this.recordMotionHistory) throw Error("Enable vcsUndoHistory in the VCS launch configuration.");
+    const index = this.motionIndex + offset;
+    const checkpoint = this.motionHistory[index];
+    if (!checkpoint) throw Error(offset < 0 ? "No simulation command to undo." : "No simulation command to redo.");
+    if (!(await this.pruneBreakpointHistory()).has(checkpoint))
+      throw Error("VCS no longer retains the selected simulation history checkpoint.");
+    const position = this.checkpointPositions.get(checkpoint);
+    const reply = await this.move("rewind", { checkpoint }, "goto", position?.atHit ? position.hit : undefined, false);
+    this.motionIndex = index;
+    return reply;
+  }
+
+  private async recordNativeStopCheckpoint(previous: Set<string>, stopIds: number[]) {
+    const output = await this.call("checkpoints");
+    const currentTime = String(this.timeFs());
+    const candidates = [...output.matchAll(
+      /^[\t ]*(\d+):[\t ]*Time[\t ]*:[\t ]*(\d+(?:\.\d+)?[\t ]*(?:fs|ps|ns|us|ms|s))[\t ]+Descr[\t ]*:[\t ]*stop at (\d+), hit #\d+[\t ]*$/gm,
+    )].filter(([, checkpoint, time, stopId]) => {
+      if (previous.has(checkpoint) || !stopIds.includes(Number(stopId))) return false;
+      try {
+        return parseTimeFs(time) === currentTime;
+      } catch {
+        return false;
+      }
+    });
+    if (candidates.length !== 1) return;
+    const [, checkpoint] = candidates[0];
+    const counts = await this.ucli.checkpointBreakpointCounts(this.lifetime.signal);
+    await this.recordCheckpointCounts(checkpoint, counts);
+    if (this.hitPosition) this.checkpointPositions.set(checkpoint, this.hitPosition);
+    this.checkpointHitPaths.set(checkpoint, this.hitPath);
+  }
+
+  private async saveBreakpointHit(ids: number[], assertions: AssertionStop[], solver?: SolverStop, threadStops?: ThreadStop[]) {
+    if (!ids.length || !this.ucli.status().checkpoint) return;
+    const enabled = this.activeBreakpointIds();
+    const tracked = ids.filter(id => enabled.has(String(id)));
+    if (!tracked.length) return;
+    try {
+      await this.pruneBreakpointHistory();
+      const checkpoint = await this.saveCheckpoint(hitCheckpointLabel);
+      if (!nativeId.test(checkpoint)) throw Error("VCS did not return a breakpoint checkpoint ID.");
+      const hit = { checkpoint, tick: BigInt(this.tick), ids: tracked,
+        ...(assertions.length ? { assertions } : {}), solver, threadStops };
+      this.breakpointHistory.push(hit);
+      this.hitPosition = { hit, atHit: true };
+      if (this.tracksHitPath) {
+        this.hitPath = [...this.hitPath.slice(-15), hit];
+        this.checkpointHitPaths.set(checkpoint, this.hitPath);
+      }
+      if (this.breakpointHistory.length > 16) {
+        const expired = this.breakpointHistory.shift()!;
+        await this.call("deleteCheckpoint", { checkpoint: expired.checkpoint });
+        this.checkpointCounts.delete(expired.checkpoint);
+        this.checkpointHitPaths.delete(expired.checkpoint);
+        if (this.tracksHitPath)
+          await this.ucli.forgetCheckpointTimelines([expired.checkpoint], this.lifetime.signal);
+      }
+    } catch (error) {
+      this.event("output", { category: "stderr", output: "VCS breakpoint history: " + String(error) + "\n" });
+    }
+  }
+
+  private async reverseContinue() {
+    if (this.reverseContinueMode === "recorded" && this.breakpointHistory.length) {
+      await this.pruneBreakpointHistory();
+      const enabled = this.activeBreakpointIds();
+      const position = this.hitPosition;
+      const path = this.tracksHitPath
+        ? this.hitPath.filter(hit => this.breakpointHistory.includes(hit))
+        : this.breakpointHistory;
+      const currentIndex = position ? path.indexOf(position.hit) : -1;
+      const history = currentIndex === -1
+        ? path.filter(hit => hit.tick < BigInt(this.tick))
+        : path.slice(0, currentIndex + (position?.atHit ? 0 : 1));
+      const previous = history.findLast(hit => hit.ids.some(id => enabled.has(String(id))));
+      if (previous)
+        return this.move("rewind", { checkpoint: previous.checkpoint }, "breakpoint", previous);
+    }
+    return this.move("reverseContinue", {}, "pause");
+  }
+
+  private async move(action: string, args: Body, reason: string, recordedHit?: BreakpointHit,
+    recordMotion = this.recordMotionHistory) {
+    this.archiveCounts.clear();
+    this.archiveHitTicks.clear();
+    this.archiveEarlierCounts.clear();
+    this.archiveCheckpointHitTicks.clear();
+    this.archiveHitsByBreakpoint.clear();
+    this.archiveThreadStops.clear();
+    if (recordMotion && this.motionIndex < 0) {
+      this.motionHistory.push(await this.saveMotionPosition());
+      this.motionIndex = 0;
+    }
+    const forward = ["run", "runToTime", "step", "next", "stepSolver"].includes(action);
+    this.solverVariables.clear();
+    this.restoredConstraintPosition = false;
+    const previousCheckpoints = this.keepFuture && forward
+      ? await this.pruneBreakpointHistory()
+      : undefined;
+    this.running = true;
+    const previousTick = this.tick;
+    const previousFrame = this.current;
+    const previousThread = this.currentThread;
+    const previousPosition = this.hitPosition;
+    this.hitPosition = undefined;
+    this.manualSolverPosition = undefined;
+    this.event("continued", {
+      threadId: this.currentThread,
+      allThreadsContinued: true,
+    });
+    try {
+      const { output, ids: stops, solverLocation } = await this.runToBreakpoint(action, args);
+      if (output)
+        this.event("output", { category: "console", output: output + "\n" });
+      await this.refresh();
+      let ids = stops;
+      const reachedStart = /\bUCLI-REV-(?:RS|START)\b/.test(output);
+      const interrupted = /\bINT-2\b/.test(output);
+      if (action === "rewind" && !interrupted) {
+        const checkpoint = String(args.checkpoint);
+        const counts = this.checkpointCounts.get(checkpoint);
+        if (counts) {
+          await this.ucli.restoreCheckpointBreakpointCounts(
+            counts, this.lifetime.signal, this.tracksHitPath ? checkpoint : undefined,
+          );
+        } else if (BigInt(this.tick) <= BigInt(previousTick)) {
+          await this.restoreCountsAtCurrentTick(false);
+        } else if (await this.ucli.markBreakpointCountGap(BigInt(previousTick), this.lifetime.signal)) {
+          this.reportUnrestoredBreakpointCounts();
+        }
+        this.hitPosition = this.checkpointPositions.get(checkpoint);
+        if (this.tracksHitPath)
+          this.hitPath = this.checkpointHitPaths.get(checkpoint) ??
+            this.hitPath.filter(hit => hit.tick < BigInt(this.tick));
+        if (this.checkpointCounts.size || this.checkpointPositions.size)
+          await this.pruneBreakpointHistory();
+      } else if (action.startsWith("reverse")) {
+        const atStart = action === "reverseToTimePoint" && !interrupted && !ids.length &&
+          BigInt(previousTick) > BigInt(this.tick) && args.time === this.timeFs() + "fs";
+        await this.restoreCountsAtCurrentTick(atStart);
+        if (this.tracksHitPath) this.hitPath = this.hitPath.filter(hit => hit.tick < BigInt(this.tick));
+      }
+      let assertions: AssertionStop[] = [];
+      let solver: SolverStop | undefined;
+      if (action === "rewind" && !interrupted) {
+        const position = this.manualSolverPositions.get(String(args.checkpoint));
+        if (position?.tick === this.tick) {
+          this.manualSolverPosition = position;
+          solver = position;
+        }
+      }
+      let threadStops: ThreadStop[] = [...output.matchAll(/stop point\s*#(\d+)[^\r\n]*\breason:\s*(Enter Thread|End Of Thread)\s*#(\d+)\b/gi)]
+        .flatMap(([, id, event, thread]) => this.threadBreakpoints.get(id)?.threadId === Number(thread)
+          ? [{ id: Number(id), event: /^enter/i.test(event) ? "enter" : "end" }]
+          : []);
+      if (recordedHit && !interrupted) {
+        if (BigInt(this.tick) !== recordedHit.tick)
+          throw Error("VCS did not restore the recorded breakpoint time.");
+        this.hitPosition = { hit: recordedHit, atHit: true };
+        const enabled = this.activeBreakpointIds();
+        ids = recordedHit.ids.filter(id => enabled.has(String(id)));
+        assertions = recordedHit.assertions ?? [];
+        solver = recordedHit.solver;
+        threadStops = recordedHit.threadStops ?? [];
+      } else if (!interrupted && forward) {
+        // A successful forward move to a different location keeps the last
+        // recorded hit behind the cursor, even if simulation time is unchanged.
+        if (previousPosition && (
+          !previousPosition.atHit || previousTick !== this.tick || previousThread !== this.currentThread ||
+          previousFrame?.file !== this.current?.file || previousFrame?.line !== this.current?.line ||
+          previousFrame?.column !== this.current?.column || previousFrame?.name !== this.current?.name
+        )) this.hitPosition = { hit: previousPosition.hit, atHit: false };
+        for (const id of new Set(ids)) {
+          const path = this.assertionBreakpoints.get(String(id));
+          if (!path) continue;
+          const report = await this.call("assertionReport", { path }).catch(() => undefined);
+          assertions.push({ path, report });
+        }
+        const solverBreakpoint = ids.map(id => this.solverBreakpoints.get(String(id))).find(serial => serial !== undefined);
+        if (action === "stepSolver" && solverLocation) {
+          const serial = /(?:^|\s)serial:(\d+)(?=\s|$)/m.exec(solverLocation)?.[1];
+          if (serial) {
+            solver = await this.readSolverStop(Number(serial), solverLocation);
+            this.manualSolverPosition = { ...solver, tick: this.tick };
+          }
+        } else if (solverBreakpoint !== undefined) {
+          solver = await this.captureSolverStop(solverBreakpoint);
+        }
+        await this.saveBreakpointHit(ids, assertions, solver, threadStops);
+        if (previousCheckpoints && ids.length)
+          await this.recordNativeStopCheckpoint(previousCheckpoints, ids);
+      }
+      if (recordMotion) {
+        // Keep the redo branch available until a new movement has succeeded.
+        const checkpoint = await this.saveMotionPosition();
+        const expired = this.motionHistory.splice(this.motionIndex + 1);
+        this.motionHistory.push(checkpoint);
+        if (this.motionHistory.length > motionHistoryLimit + 1)
+          expired.push(...this.motionHistory.splice(0, this.motionHistory.length - motionHistoryLimit - 1));
+        this.motionIndex = this.motionHistory.length - 1;
+        await this.discardMotionPositions(expired);
+      }
+      const missedThread = args.thread !== undefined && String(this.currentThread) !== args.thread;
+      if (missedThread && !interrupted && !reachedStart && !ids.length)
+        this.event("output", { category: "console", output:
+          "VCS stopped in thread " + this.currentThread + " while stepping thread " + args.thread + ".\n" });
+      this.stopped(
+        interrupted
+          ? "pause"
+          : reachedStart
+            ? "entry"
+            : ids.length
+              ? "breakpoint"
+              : missedThread ? "pause" : reason,
+        ids,
+        assertions,
+        recordedHit !== undefined || (action === "rewind" && this.manualSolverPosition !== undefined),
+        solver,
+        threadStops,
+      );
+      return {
+        tick: this.tick,
+        scale: this.scale,
+        timeFs: String(this.timeFs()),
+        output,
+        allThreadsContinued: true,
+      };
+    } catch (error) {
+      this.lifetime.signal.throwIfAborted();
+      if (forward && error instanceof VcsUcliExited && error.code === 0 && error.signal === null) {
+        // VS Code may tear down the adapter on termination. Reply to the
+        // outstanding run request before delivering the terminal events.
+        setImmediate(() => {
+          this.event("exited", { exitCode: 0 });
+          this.end();
+        });
+        return { allThreadsContinued: true };
+      }
+      if (this.recordMotionHistory) {
+        const expired = this.motionHistory.splice(0);
+        this.motionIndex = -1;
+        await this.discardMotionPositions(expired).catch(() => undefined);
+      }
+      if (!this.ucli.status().active) this.end();
+      else {
+        try {
+          await this.refresh();
+          this.stopped("pause");
+        } catch {
+          this.dispose();
+          this.end();
+        }
+      }
+      throw error;
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async restoreCountsAtCurrentTick(atStart: boolean) {
+    const exact = await this.ucli.restoreBreakpointCountsBefore(
+      BigInt(this.tick), atStart, this.lifetime.signal,
+    );
+    if (!exact) this.reportUnrestoredBreakpointCounts();
+  }
+
+  private reportUnrestoredBreakpointCounts() {
+    this.event("output", { category: "stderr", output: "VCS breakpoint counts could not be restored at this position.\n" });
+  }
+
+  private async setBreakpoints(args: Body) {
+    const file = (args.source as { path?: unknown } | undefined)?.path;
+    if (typeof file !== "string") return { breakpoints: [] };
+    const key = this.file(file);
+    const retained = this.breakpoints.get(key) ?? new Map<string, string>();
+    this.breakpoints.set(key, retained);
+    const points = Array.isArray(args.breakpoints)
+      ? (args.breakpoints as Body[])
+      : [];
+    const requested = points.map(point => {
+      const line = Number(point?.line);
+      try {
+        if (point.column !== undefined)
+          throw Error("VCS UCLI source breakpoints use line numbers.");
+        if (point.logMessage !== undefined && typeof point.logMessage !== "string")
+          throw Error("Enter a VCS UCLI log message as text.");
+        if (point.condition !== undefined && typeof point.condition !== "string")
+          throw Error("Enter a VCS UCLI breakpoint condition as text.");
+        if (point.hitCondition !== undefined && typeof point.hitCondition !== "string")
+          throw Error("Enter a VCS UCLI breakpoint hit count as text.");
+        let condition = typeof point.condition === "string" ? point.condition.trim() : "";
+        let objectPath: string | undefined;
+        if (/^\$object\b/.test(condition)) {
+          const selector = /^\$object\s*==\s*([\w$.[\]-]+)(?:\s*&&\s*(\S[^\r\n]*))?$/.exec(condition);
+          if (!selector) throw Error("Use $object == path, optionally followed by && and a VCS condition.");
+          objectPath = selector[1];
+          condition = selector[2] ?? "";
+        }
+        const hitCondition = typeof point.hitCondition === "string" ? point.hitCondition.trim() : "";
+        const logMessage = typeof point.logMessage === "string" ? point.logMessage : undefined;
+        return {
+          line, condition, hitCondition, logMessage, objectPath,
+          identity: JSON.stringify([line, condition, hitCondition, logMessage, objectPath]),
+        };
+      } catch (error) {
+        return { line, verified: false, message: String(error) };
+      }
+    });
+    const identities = new Set(requested.map(point => point.identity));
+    for (const [identity, breakpoint] of retained) {
+      if (identities.has(identity)) continue;
+      try {
+        await this.call("deleteBreakpoint", { breakpoint });
+      } catch (error) {
+        // A native one-shot breakpoint is removed as soon as VCS stops on it.
+        if (!/\bUCLI-009\b/.test(String(error))) throw error;
+      }
+      retained.delete(identity);
+    }
+    const breakpoints = [];
+    for (const point of requested) {
+      if (point.identity === undefined) {
+        breakpoints.push(point);
+        continue;
+      }
+      const { line, condition, hitCondition, logMessage, objectPath, identity } = point;
+      try {
+        let id = retained.get(identity);
+        if (id === undefined) {
+          id = await this.call("atSource", {
+            path: key, line: String(line),
+            ...(condition ? { condition } : {}),
+            ...(hitCondition ? { hitCondition } : {}),
+            ...(hitCondition ? { trackHitCount: true } : {}),
+            ...(logMessage === undefined ? {} : { logMessage }),
+            ...(objectPath === undefined ? {} : { objectPath }),
+          });
+          if (!nativeId.test(id)) throw Error("VCS did not bind this line.");
+          retained.set(identity, id);
+          await this.bindArchivedBreakpoint(JSON.stringify([key, identity]), id);
+        }
+        breakpoints.push({ id: Number(id), line, verified: true });
+      } catch (error) {
+        breakpoints.push({ line, verified: false, message: String(error) });
+      }
+    }
+    return { breakpoints };
+  }
+
+  private async threads() {
+    const output = await this.call("threads");
+    const threads = [...output.matchAll(/^thread #(\d+)\s*:\s*(.*)$/gm)].map(
+      (row) => ({
+        id: Number(row[1]),
+        name: "VCS thread " + row[1] + " · " + row[2].trim(),
+      }),
+    );
+    this.nativeThreads = new Set(threads.map(({ id }) => id));
+    if (!this.nativeThreads.has(this.currentThread))
+      threads.unshift({ id: this.currentThread, name: "VCS simulation" });
+    return { threads };
+  }
+
+  private async requireThread(thread: unknown): Promise<string> {
+    await this.threads();
+    if (typeof thread !== "number" || !this.nativeThreads.has(thread))
+      throw Error("The selected VCS thread is no longer available.");
+    return String(thread);
+  }
+
+  private async setThreadBreakpoint(args: Body, restored = false) {
+    const definition = parseThreadBreakpoint(args);
+    const { threadId, event, condition, once = false, skip = 0 } = definition;
+    const key = threadBreakpointKey(definition);
+    const existing = [...this.threadBreakpoints.values()].find(row => threadBreakpointKey(row) === key);
+    if (existing) return existing;
+    // A restored native session can retain earlier checkpoints where an ended thread still exists.
+    const thread = restored ? String(threadId) : await this.requireThread(threadId);
+    const hitCondition = once || skip ? (once ? "" : ">= ") + (skip + 1) : undefined;
+    const id = await this.call("atThread", { thread, event, condition, hitCondition, trackHitCount: true });
+    if (!nativeId.test(id)) throw Error("VCS did not return a thread breakpoint ID.");
+    const breakpoint = { id: Number(id), ...definition };
+    this.threadBreakpoints.set(id, breakpoint);
+    return breakpoint;
+  }
+
+  private async stack(args: Body) {
+    const requestedThread = Number(args.threadId);
+    if (requestedThread !== this.currentThread && !this.nativeThreads.size)
+      await this.threads();
+    if (requestedThread > 1 && requestedThread !== this.currentThread && !this.nativeThreads.has(requestedThread))
+      return { stackFrames: [], totalFrames: 0 };
+    const thread = this.nativeThreads.has(requestedThread) ? requestedThread : this.currentThread;
+    let frames: Frame[];
+    if (this.nativeThreadStack) {
+      frames = thread === this.currentThread ? this.nativeThreadStack.map(frame => ({ ...frame }))
+        : this.parseStack(await this.call("threadStack", { thread: String(thread) }));
+    } else if (this.svtbFrameReads) {
+      frames = this.parseStack(await this.call("threadStack", { thread: String(thread) }));
+    } else {
+      if (thread === this.currentThread)
+        await this.selectActiveFrame();
+      else if (this.nativeThreads.has(thread))
+        await this.call("thread", { thread: String(thread) });
+      frames = this.parseStack(await this.call("stack"));
+    }
+    if (!frames.length && thread === this.currentThread && this.stoppedAssertion && (this.current?.native ?? -1) < 0) {
+      // Assertion callbacks can report an unrelated source line with no native frame.
+      const path = this.stoppedAssertion;
+      const location = /(?:^|\n)([0-9a-f]+) ([1-9]\d*)$/.exec(
+        await this.call("declaration", { path }).catch(() => ""),
+      );
+      if (location) frames = [{
+        native: -1, name: path, file: this.file(Buffer.from(location[1], "hex").toString("utf8")),
+        line: Number(location[2]), column: 0, assertionScope: path.slice(0, path.lastIndexOf(".")),
+      }];
+    }
+    const found = frames.length ? frames : this.current ? [this.current] : [];
+    const top = frames[0];
+    const current = this.current;
+    // VCS can put a scope's declaration line in stack even at a statement stop.
+    if (thread === this.currentThread && current && current.line > 0 &&
+        top?.file === current.file && top.name === current.name) {
+      top.line = current.line;
+      top.column = current.column;
+    }
+    const frameBase = this.frames.length + 1;
+    this.frames.push(...found.map((frame, index) => {
+      if ((this.moduleFrameReads || this.svtbFrameReads) && top)
+        return { ...frame, localsThread: thread, stackTop: top.native };
+      return index === 0 ? { ...frame, localsThread: thread } : frame;
+    }));
+    return {
+      stackFrames: found.map((frame, index) => ({
+        id: frameBase + index,
+        name: frame.name,
+        line: frame.line,
+        column: frame.column,
+        source: { path: frame.file, name: basename(frame.file) },
+      })),
+      totalFrames: found.length,
+    };
+  }
+
+  private isActiveFrame(frame: Frame) {
+    return frame.localsThread === this.currentThread &&
+      frame.native >= 0 && frame.native === this.current?.native && frame.name === this.current.name;
+  }
+
+  private selectableFrameThread(frame?: Frame) {
+    if (!frame || frame.stackTop === undefined ||
+        frame.native < 0 || frame.native > frame.stackTop || this.isActiveFrame(frame))
+      return undefined;
+    if (this.moduleFrameReads) return frame.localsThread;
+    if (this.svtbFrameReads && (frame.localsThread === this.currentThread && frame.native > 0 ||
+        (frame.native === frame.stackTop && frame.name === this.current?.name && frame.file === this.current.file)))
+      return frame.localsThread;
+    return undefined;
+  }
+
+  private async readSelectedFrame<T>(frame: Frame, thread: number, read: () => Promise<T>) {
+    try {
+      await this.call("thread", { thread: String(thread) });
+      const up = (frame.stackTop ?? frame.native) - frame.native;
+      if (up > 0) await this.call("stackUp", { count: String(up) });
+      const selection = await this.call("position");
+      const field = (key: string) => new RegExp("^" + key + ":[ \\t]*(.*)$", "m").exec(selection)?.[1].trim();
+      if (field("thread") !== String(thread) || field("frame") !== String(frame.native) || field("scope") !== frame.name)
+        throw Error(unavailableFrame);
+      return await read();
+    } finally {
+      await this.selectActiveFrame();
+    }
+  }
+
+  private async staticReference(path: string, scope = false) {
+    const quotedIndex = path.indexOf('["');
+    const staticPath = !scope && quotedIndex !== -1 ? path.slice(0, quotedIndex) : path;
+    if (!assertionPath.test(staticPath)) return false;
+    const output = await this.call("staticReference", { path: staticPath, scope }).catch(() => "");
+    return /^WW_STATIC_REFERENCE 1$/m.test(output);
+  }
+
+  private async expressionPath(expression: string, frameId: unknown) {
+    if (frameId === undefined) return expression;
+    const frame = this.frames[Number(frameId) - 1];
+    if (frame && this.isActiveFrame(frame)) {
+      await this.selectActiveFrame();
+      return expression;
+    }
+    if (frame && await this.staticReference(expression)) return expression;
+    const scope = frame?.assertionScope ?? frame?.name;
+    if (scope && await this.staticReference(scope, true)) {
+      const path = scope + "." + expression;
+      if (await this.staticReference(path)) return path;
+    }
+    throw Error(unavailableFrame);
+  }
+
+  private async evaluateFrameValue(expression: string, frameId: unknown) {
+    const frame = this.frames[Number(frameId) - 1];
+    const thread = this.selectableFrameThread(frame);
+    if (frame && thread !== undefined) {
+      const result = await this.readSelectedFrame(frame, thread, () => this.call("get", { path: expression }));
+      return { result };
+    }
+    const path = await this.expressionPath(expression, frameId);
+    return { result: await this.call("get", { path }), path };
+  }
+
+  private objectReference(path: string, thread: number, baseClass?: VcsBaseClass, frame?: Frame) {
+    const reference = this.nextObjectReference++;
+    this.objectReferences.set(reference, { path, thread, baseClass, frame });
+    return reference;
+  }
+
+  private arrayReference(array: VcsArrayReference) {
+    const reference = this.nextObjectReference++;
+    this.arrayReferences.set(reference, array);
+    const { first, last } = array.dimensions[0];
+    return { variablesReference: reference, indexedVariables: Math.abs(last - first) + 1 };
+  }
+
+  private async arrayMembers(array: VcsArrayReference, args: Body) {
+    if (args.filter === "named") return { variables: [] };
+    const [{ first, last }, ...dimensions] = array.dimensions;
+    const size = Math.abs(last - first) + 1;
+    const start = Math.max(0, Math.trunc(Number(args.start)) || 0);
+    const requested = Math.trunc(Number(args.count)) || size;
+    const count = Math.max(0, Math.min(requested, size - start));
+    const direction = first <= last ? 1 : -1;
+    const variables = [];
+    const read = async () => {
+      for (let offset = 0; offset < count; offset += 256) {
+        const indices = Array.from({ length: Math.min(256, count - offset) },
+          (_, index) => first + direction * (start + offset + index));
+        if (dimensions.length) {
+          for (const index of indices) {
+            const name = "[" + index + "]";
+            const path = array.path + name;
+            const reference = this.arrayReference({ ...array, path, dimensions });
+            variables.push({ name, value: "Array (" + reference.indexedVariables + ")", ...reference });
+          }
+        } else {
+          const output = await this.call("arrayElements", { path: array.path, indices: indices.join(" ") });
+          const values = [...output.matchAll(/^WW_ARRAY ([0-9a-f]*):([0-9a-f]*)$/gm)];
+          for (const [position, index] of indices.entries()) {
+            const name = "[" + index + "]";
+            const [, encodedValue, encodedPath] = values[position] ?? [];
+            const value = encodedValue === undefined ? "Unavailable" : Buffer.from(encodedValue, "hex").toString("utf8");
+            const element = array.path + name;
+            const objectPath = encodedPath ? Buffer.from(encodedPath, "hex").toString("utf8") : undefined;
+            let path: string | undefined;
+            if (objectPath && assertionPath.test(objectPath)) path = array.frame ? element : objectPath;
+            variables.push({
+              ...this.objectVariable(name, value, path, array.thread, array.frame),
+              evaluateName: path ?? element,
+            });
+          }
+        }
+      }
+      return { variables };
+    };
+    if (array.frame) return this.readSelectedFrame(array.frame, array.thread, read);
+    await this.selectActiveFrame();
+    return read();
+  }
+
+  private async browseObjectScope(path: unknown, members = false, locals = false) {
+    const output = await this.call("browseObjects", { path, members, locals });
+    const scopes = new Map<string, string>();
+    const objects: VcsHandle[] = [];
+    for (const line of output.split("\n")) {
+      if (!/^(?:[0-9a-f]{2})+(?::(?:[0-9a-f]{2})*){2,4}$/.test(line)) continue;
+      const [kind, path, type, state, identity] = line.split(":").map(field => Buffer.from(field, "hex").toString("utf8"));
+      if (!assertionPath.test(path)) continue;
+      if (kind === "scope") scopes.set(path, type);
+      if (kind === "object") objects.push({ path, type, state, identity: identity || undefined });
+    }
+    return {
+      scopes: [...scopes].map(([path, type]) => ({ path, type })),
+      objects, truncated: /number of results has reached the maximum/i.test(output),
+      localThread: Number(/^WW_VCS_LOCAL_THREAD (\d+)$/m.exec(output)?.[1]) || undefined,
+    };
+  }
+
+  private async scanObjectReferences(object: VcsObjectReference, extraScopes: string[]) {
+    const identity = await this.call("objectIdentity", { path: object.path });
+    if (!identity) throw Error("The selected handle has no VCS object ID.");
+    const scopes = new Set<string | undefined>([undefined, ...extraScopes]);
+    const scannedObjects = new Set<string>();
+    const matches = new Map<string, number | undefined>([[object.path, undefined]]);
+    const pending: { path?: string; members?: boolean; locals?: boolean; thread?: number }[] =
+      [...scopes].map(path => ({ path }));
+    pending.push({ locals: true });
+    let truncated = false;
+    let unavailable = 0;
+    let inspected = 0;
+    for (const entry of pending) {
+      if (inspected >= 512) {
+        truncated = true;
+        break;
+      }
+      inspected++;
+      let listing: Awaited<ReturnType<VcsDebugSession["browseObjectScope"]>>;
+      try {
+        listing = await this.browseObjectScope(entry.path, entry.members, entry.locals);
+      } catch (error) {
+        this.lifetime.signal.throwIfAborted();
+        if (!entry.path && !entry.locals) throw error;
+        unavailable++;
+        continue;
+      }
+      truncated ||= listing.truncated;
+      const addScope = (path: string) => {
+        if (scopes.has(path)) return;
+        scopes.add(path);
+        pending.push({ path });
+      };
+      for (const { path } of listing.scopes) addScope(path);
+      const localThread = listing.localThread ?? entry.thread;
+      if (localThread) this.nativeThreads.add(localThread);
+      for (const handle of listing.objects) {
+        if (handle.identity === identity) matches.set(handle.path, localThread);
+        if (!handle.identity) {
+          if (handle.state !== "null") unavailable++;
+          continue;
+        }
+        const owner = /^\\([\w$.\[\]-]+)::/.exec(handle.identity)?.[1];
+        if (owner) addScope(owner);
+        // An upcast handle and a concrete handle of the same object can expose different members.
+        const view = handle.identity + "\0" + handle.type;
+        if (!scannedObjects.has(view)) {
+          scannedObjects.add(view);
+          pending.push({ path: handle.path, members: true, thread: localThread });
+        }
+      }
+    }
+    return {
+      identity, inspected, truncated, unavailable,
+      references: [...matches.keys()].sort().map(path => ({
+        path, thread: matches.get(path), reference: this.objectReference(path, matches.get(path) ?? object.thread),
+      })),
+    };
+  }
+
+  private objectVariable(name: string, value: string, path: string | undefined, thread: number, frame?: Frame) {
+    if (!path) return { name, value, variablesReference: 0 };
+    if (value === "()") return {
+      name, value, evaluateName: path, variablesReference: 0,
+      __vscodeVariableMenuContext: "waveVcsDeclaration",
+    };
+    return {
+      name,
+      value,
+      evaluateName: path,
+      variablesReference: this.objectReference(path, thread, undefined, frame),
+      ...(!frame && this.ucli.status().checkpoint
+        ? { type: watchObjectType, __vscodeVariableMenuContext: "waveVcsObject" }
+        : { __vscodeVariableMenuContext: "waveVcsDeclaration" }),
+    };
+  }
+
+  private async objectMembers(reference: number) {
+    const object = this.objectReferences.get(reference);
+    if (!object) return { variables: [] };
+    if (!object.frame && this.nativeThreads.has(object.thread))
+      await this.call("thread", { thread: String(object.thread) });
+    const depth = object.baseClass?.depth ?? 0;
+    const output = object.frame
+      ? await this.readSelectedFrame(object.frame, object.thread,
+          () => this.call("frameObjectMembers", { path: object.path }))
+      : await this.call("objectMembers", {
+          path: object.path,
+          inheritanceDepth: this.groupInheritedMembers ? String(depth) : undefined,
+        });
+    const variables = output.split("\n").flatMap<Body>(line => {
+      if (!/^(?:[0-9a-f]*:){4}3[012]$/.test(line)) return [];
+      const [name, value, type, path, inspectable] = line.split(":").map(field => Buffer.from(field, "hex").toString("utf8"));
+      if (inspectable === "2") return [{
+        name, value, type: "VCS super · " + type,
+        variablesReference: this.objectReference(object.path, object.thread, {
+          constructor: path, name: type, depth: depth + 1,
+        }),
+        __vscodeVariableMenuContext: "waveVcsDeclaration",
+      }];
+      const memberPath = assertionPath.test(path) ? path : undefined;
+      const dimensions = vcsArrayDimensions(type);
+      if (memberPath && dimensions.length) return [{
+        name, value, evaluateName: memberPath,
+        ...this.arrayReference({ path: memberPath, dimensions, thread: object.thread, frame: object.frame }),
+      }];
+      const variable = this.objectVariable(
+        name, value, inspectable === "1" ? memberPath : undefined, object.thread, object.frame,
+      );
+      return [{
+        type: memberPath ? "VCS member · " + type : type,
+        ...(memberPath ? { __vscodeVariableMenuContext: "waveVcsDeclaration" } : {}),
+        ...variable,
+        evaluateName: memberPath,
+      }];
+    });
+    return { variables };
+  }
+
+  private async evaluateWatch(expression: string, frameId: unknown) {
+    this.watchedObjects.delete(expression);
+    const frame = this.frames[Number(frameId) - 1];
+    const thread = frame ? this.currentThread : undefined;
+
+    // VS Code keeps the previous type on errors or when an evaluate response omits it.
+    let result: string;
+    let resolvedPath: string | undefined;
+    try {
+      ({ result, path: resolvedPath } = await this.evaluateFrameValue(expression, frameId));
+    } catch (error) {
+      return { result: String(error instanceof Error ? error.message : error), type: "Unavailable", variablesReference: 0 };
+    }
+    const selectedThread = this.selectableFrameThread(frame);
+    const valuePath = resolvedPath ?? expression;
+    const readType = () => this.call("valueType", { path: valuePath });
+    const type = result.startsWith("(") && result !== "()"
+      ? vcsValueType.exec(await (frame && selectedThread !== undefined
+          ? this.readSelectedFrame(frame, selectedThread, readType) : readType()).catch(() => ""))?.[1]
+      : undefined;
+    const dimensions = type ? vcsArrayDimensions(type) : [];
+    if (dimensions.length) return {
+      result, type: "VCS array",
+      ...this.arrayReference({
+        path: valuePath, dimensions, thread: selectedThread ?? this.currentThread,
+        frame: selectedThread === undefined ? undefined : frame,
+      }),
+    };
+    if (frame && selectedThread !== undefined && result.startsWith("(") && result !== "()") {
+      if (type?.startsWith("CLASS ")) {
+        const variablesReference = this.objectReference(expression, selectedThread, undefined, frame);
+        this.watchedObjects.set(expression, { path: expression, thread: selectedThread, frame });
+        return { result, type: "VCS class", variablesReference };
+      }
+    }
+    if (resolvedPath !== undefined && thread !== undefined && result.startsWith("(") && result !== "()") {
+      const info = await this.call("watchObjectPath", { path: resolvedPath }).catch(() => "");
+      const path = /^(?:\{[^}\n]+\}|\S+)[\t ]+\{CLASS[\t ]+[^\n]*\}[\t ]+(\{[\w$.[\]-]+\}|[\w$.[\]-]+)[\t ]*$/m
+        .exec(info)?.[1].replace(/^\{|\}$/g, "");
+      if (path) {
+        const variablesReference = this.objectReference(path, thread);
+        this.watchedObjects.set(expression, { path, thread });
+        return { result, type: this.ucli.status().checkpoint ? watchObjectType : "VCS class", variablesReference };
+      }
+    }
+    return { result, type: "Value", variablesReference: 0 };
+  }
+
+  request(command: string, args: Body): Promise<Body | undefined> {
+    if (command === "pause" && this.running) {
+      if (this.ucli.interrupt()) return Promise.resolve(undefined);
+      return Promise.reject(
+        Error("Wait until VCS is executing the run or step command."),
+      );
+    }
+    const reply = this.requests.then(() => {
+      this.lifetime.signal.throwIfAborted();
+      return this.handleRequest(command, args);
+    });
+    this.requests = reply.catch(() => undefined);
+    return reply;
+  }
+
+  private async handleRequest(
+    command: string,
+    args: Body,
+  ): Promise<Body | undefined> {
+    switch (command) {
+      case "configurationDone":
+        if (this.configured)
+          throw Error("The simulation is already configured.");
+        this.configured = true;
+        if (this.stopOnEntry) return;
+        return this.move("run", {}, "pause");
+      case "setBreakpoints":
+        return this.setBreakpoints(args);
+      case "breakpointLocations":
+        return { breakpoints: [] };
+      case "setExceptionBreakpoints":
+        return { breakpoints: [] };
+      case "threads":
+        return this.threads();
+      case "stackTrace":
+        return this.stack(args);
+      case "scopes":
+        return {
+          scopes: [
+            { name: "Simulation", variablesReference: 1, expensive: false },
+            ...(this.defaultSignals.length
+              ? [{ name: "Signals", variablesReference: 2, expensive: false }]
+              : []),
+            ...(this.frames[Number(args.frameId) - 1] && this.frames[Number(args.frameId) - 1].assertionScope === undefined
+              ? [
+                  {
+                    name: "Locals",
+                    variablesReference: Number(args.frameId) + 2,
+                    expensive: false,
+                  },
+                ]
+              : []),
+          ],
+        };
+      case "variables": {
+        const ref = Number(args.variablesReference);
+        const array = this.arrayReferences.get(ref);
+        if (array) return this.arrayMembers(array, args);
+        if (ref >= firstObjectReference) return this.objectMembers(ref);
+        const frame = this.frames[ref - 3];
+        const variableTypes = new Map<string, { type: string; path: string }>();
+        let selectedThread: number | undefined;
+        let values: [string, string][];
+        if (ref === 1)
+          values = [
+            ["tick", this.tick],
+            ["scale", this.scale],
+          ];
+        else if (ref === 2) {
+          values = [];
+          for (const name of this.defaultSignals)
+            values.push([
+              name,
+              await this.call("get", { path: name }).catch(() => "Unavailable"),
+            ]);
+        } else {
+          if (!frame || frame.assertionScope !== undefined) return { variables: [] };
+          const active = this.isActiveFrame(frame);
+          selectedThread = this.selectableFrameThread(frame);
+          if (active) await this.selectActiveFrame();
+          else if (selectedThread === undefined && !await this.staticReference(frame.name, true)) return {
+            variables: [{ name: "Locals", value: unavailableFrame, variablesReference: 0 }],
+          };
+          const scope = active || selectedThread !== undefined ? {} : { path: frame.name };
+          const read = async () => {
+            const output = await this.call("variables", scope);
+            const types = output ? await this.call("variableObjectPaths", scope).catch(() => "") : "";
+            return { output, types };
+          };
+          const { output, types } = selectedThread === undefined ? await read()
+            : await this.readSelectedFrame(frame, selectedThread, read);
+          values = output.split("\n").flatMap((line) => {
+            const entry = /^(\S+)\s+(.*)$/.exec(line.trim());
+            return entry ? [[entry[1], entry[2]]] : [];
+          });
+          for (const [, name, type, path] of types.matchAll(vcsVariableType)) {
+            variableTypes.set(name, { type, path: selectedThread === undefined ? path : name });
+          }
+        }
+        return {
+          variables: values.map(([name, value]) => {
+            const variable = variableTypes.get(name);
+            const thread = selectedThread ?? this.currentThread;
+            const selection = selectedThread === undefined ? undefined : frame;
+            const dimensions = variable ? vcsArrayDimensions(variable.type) : [];
+            if (variable && dimensions.length) return {
+              name, value, evaluateName: variable.path,
+              ...this.arrayReference({ path: variable.path, dimensions, thread, frame: selection }),
+            };
+            const path = variable?.type.startsWith("CLASS ") ? variable.path : undefined;
+            return this.objectVariable(name, value, path, thread, selection);
+          }),
+        };
+      }
+      case "evaluate": {
+        const expression = String(args.expression ?? "").trim();
+        if (args.context === "watch" && expression !== "$tick" && expression !== "$timeFs")
+          return this.evaluateWatch(expression, args.frameId);
+        const result =
+          expression === "$tick"
+            ? this.tick
+            : expression === "$timeFs"
+              ? String(this.timeFs())
+              : (await this.evaluateFrameValue(expression, args.frameId)).result;
+        return { result, variablesReference: 0, ...(args.context === "watch" ? { type: "Value" } : {}) };
+      }
+      case "continue":
+        return this.move("run", {}, "pause");
+      case "waveVcsStepIntoSolver":
+        return this.move("stepSolver", {}, "step");
+      case "next":
+      case "stepIn":
+      case "stepBack": {
+        const action = command === "stepIn" ? "step" : command === "stepBack" ? "reverseStep" : "next";
+        const thread = args.threadId;
+        if (thread === undefined)
+          return this.move(action, {}, "step");
+        if (thread === this.currentThread) {
+          if (action === "reverseStep") {
+            await this.threads();
+            if (this.nativeThreads.has(thread)) return this.move(action, { thread: String(thread) }, "step");
+          }
+          return this.move(action, {}, "step");
+        }
+        return this.move(action, { thread: await this.requireThread(thread) }, "step");
+      }
+      case "reverseContinue":
+        return this.reverseContinue();
+      case "waveRunToTime":
+      case "waveReverseToTime": {
+        const time = this.timeArgument(args.timeFs);
+        const reverse = command === "waveReverseToTime";
+        if (
+          reverse
+            ? BigInt(String(args.timeFs)) >= this.timeFs()
+            : BigInt(String(args.timeFs)) <= this.timeFs()
+        )
+          throw Error("Choose a time in the requested simulation direction.");
+        return this.move(
+          reverse ? "reverseToTimePoint" : "runToTime",
+          { time },
+          "goto",
+        );
+      }
+      case "waveReverseToSignal":
+        return this.move(
+          "reverseToSignal",
+          { path: args.signal, edge: args.edge ?? "change" },
+          "breakpoint",
+        );
+      case "waveReverseToSource":
+        return this.move(
+          "reverseToSource",
+          { line: String(args.line), path: args.path },
+          "goto",
+        );
+      case "waveVcsToggleInheritedMembers":
+        this.groupInheritedMembers = !this.groupInheritedMembers;
+        for (const [reference, object] of this.objectReferences) {
+          if (object.baseClass) this.objectReferences.delete(reference);
+        }
+        this.event("invalidated", { areas: ["variables"] });
+        return { grouped: this.groupInheritedMembers };
+      case "waveVcsBrowseObjects": {
+        const scope = args.scope;
+        const reference = args.variablesReference;
+        const object = reference === undefined ? undefined : this.objectReferences.get(Number(reference));
+        if (reference !== undefined && (!object || object.baseClass))
+          throw Error("The selected class object is no longer available at the current pause.");
+        if (object?.frame) throw Error("VCS Object Browser requires an object from the active frame.");
+        if (object && this.nativeThreads.has(object.thread))
+          await this.call("thread", { thread: String(object.thread) });
+        const listing = await this.browseObjectScope(object?.path ?? scope, !!object);
+        return {
+          ...listing,
+          objects: listing.objects.map(handle => ({
+            ...handle, reference: this.objectReference(handle.path, object?.thread ?? this.currentThread),
+          })),
+          tick: this.tick, scale: this.scale, pause: this.objectBrowsePause,
+          canReverse: this.ucli.status().checkpoint,
+        };
+      }
+      case "waveVcsObjectReferences": {
+        const object = this.objectReferences.get(Number(args.variablesReference));
+        if (!object || object.baseClass)
+          throw Error("The selected class object is no longer available at the current pause.");
+        if (object.frame) throw Error("VCS object reference scanning requires an object from the active frame.");
+        const scopes = args.scopes ?? [];
+        if (!Array.isArray(scopes) || scopes.length > 128 ||
+            !scopes.every(path => typeof path === "string" && assertionPath.test(path)))
+          throw Error("Specify up to 128 VCS scopes for the reference scan.");
+        if (this.nativeThreads.has(object.thread))
+          await this.call("thread", { thread: String(object.thread) });
+        return this.scanObjectReferences(object, scopes);
+      }
+      case "waveVcsDeclaration": {
+        const reference = Number(args.variablesReference);
+        const object = reference >= firstObjectReference
+          ? this.objectReferences.get(reference)
+          : typeof args.watchExpression === "string"
+            ? this.watchedObjects.get(args.watchExpression)
+            : undefined;
+        if ((reference >= firstObjectReference || typeof args.watchExpression === "string") && !object)
+          throw Error("The selected variable is unavailable at the current pause.");
+        const frame = object?.frame ?? this.frames[reference - 3];
+        const frameThread = this.selectableFrameThread(frame);
+        const thread = object?.thread ?? frame?.localsThread;
+        if (frameThread === undefined && thread !== undefined && this.nativeThreads.has(thread))
+          await this.call("thread", { thread: String(thread) });
+        const baseClass = args.memberPath === undefined ? object?.baseClass : undefined;
+        const location = /(?:^|\n)([0-9a-f]+) ([1-9]\d*)$/;
+        const definition = baseClass
+          ? location.exec(await this.call("classDeclaration", { path: baseClass.constructor }).catch(() => ""))
+          : null;
+        const match = definition ?? location.exec(baseClass
+          ? await this.call("classConstructorDeclaration", { path: baseClass.constructor })
+          : frame && frameThread !== undefined
+            ? await this.readSelectedFrame(frame, frameThread,
+                () => this.call("declaration", { path: args.memberPath ?? object?.path }))
+            : await this.call("declaration", { path: args.memberPath ?? object?.path }));
+        if (!match) throw Error("VCS did not report a source declaration for this variable.");
+        const file = this.file(Buffer.from(match[1], "hex").toString("utf8"));
+        return { file, line: Number(match[2]), ...(baseClass && !definition ? { className: baseClass.name } : {}) };
+      }
+      case "waveReverseToObjectCreation": {
+        let objectPath = args.objectPath;
+        let object: VcsObjectReference | undefined;
+        if (typeof args.watchExpression === "string") {
+          object = this.watchedObjects.get(args.watchExpression.trim());
+          if (!object) throw Error("The Watch expression has no class object at the current pause.");
+        } else if (args.variablesReference !== undefined) {
+          object = this.objectReferences.get(Number(args.variablesReference));
+          if (!object || object.path !== objectPath || object.baseClass)
+            throw Error("The selected class object is no longer available at the current pause.");
+        }
+        if (object) {
+          if (object.frame) throw Error("VCS reverse object creation requires an object from the active frame.");
+          if (this.nativeThreads.has(object.thread))
+            await this.call("thread", { thread: String(object.thread) });
+          objectPath = object.path;
+        }
+        return this.move("reverseToObjectCreation", {
+          path: args.path, objectPath, objectId: args.objectId,
+        }, "goto");
+      }
+      case "waveSetVcsRoutineBreakpoint": {
+        const id = await this.call("atTask", { path: args.path, condition: args.condition, hitCondition: "1" });
+        if (!nativeId.test(id)) throw Error("VCS did not return a routine breakpoint ID.");
+        return { id: Number(id) };
+      }
+      case "waveVcsThreadBreakpoints":
+        return { breakpoints: [...this.threadBreakpoints.values()] };
+      case "waveSetVcsThreadBreakpoint":
+        return this.setThreadBreakpoint(args);
+      case "waveRemoveVcsThreadBreakpoint": {
+        const id = String(args.id);
+        const breakpoint = this.threadBreakpoints.get(id);
+        if (!breakpoint) throw Error("The VCS thread breakpoint is no longer available.");
+        try {
+          await this.call("deleteBreakpoint", { breakpoint: id });
+        } catch (error) {
+          if (!breakpoint.once || this.ucli.status().checkpoint || !/\bUCLI-009\b/.test(String(error))) throw error;
+        }
+        this.threadBreakpoints.delete(id);
+        return { id: Number(id) };
+      }
+      case "waveVcsUvmPhaseStates": {
+        const phases: UvmLivePhase[] = [];
+        const optional = async (action: string, path: string, options: Body = {}) => {
+          try {
+            return (await this.call(action, { path, ...options })).trim();
+          } catch (error) {
+            if (!/UCLI-CMD-UNKNOWN-OBJ|UCLI-CMD-NULL-OBJ|Invalid object|Null object/i.test(String(error)))
+              throw error;
+            return "";
+          }
+        };
+        const read = (path: string) => optional("get", path, { radix: "decimal" });
+        const state = (raw: string) => uvmPhaseStates.get(Number(raw)) ?? "Unknown (" + raw + ")";
+        const catalog = (await this.call("uvmPhaseCatalog")).trim().split("\n");
+        const catalogStatus = /^WW_UVM_CATALOG ([01])$/.exec(catalog[0]);
+        const decode = (value: string) => Buffer.from(value, "hex").toString("utf8");
+        let catalogTruncated = catalogStatus?.[1] === "1";
+        if (catalogStatus) {
+          for (const line of catalog.slice(1)) {
+            const row = /^WW_UVM_PHASE (\d+):(\d+):([0-9a-f]+):([0-9a-f]+):([0-9a-f]*)$/.exec(line);
+            if (!row) {
+              catalogTruncated = true;
+              continue;
+            }
+            const [, id, raw, phase, domain, schedule] = row;
+            phases.push({ id, state: state(raw), phase: decode(phase), domain: decode(domain),
+              ...(schedule && { schedule: decode(schedule) }) });
+          }
+        }
+        if (!phases.length) {
+          for (const phase of uvmCommonPhases) {
+            const path = "uvm_pkg." + phase + "_ph";
+            const raw = await read(path + ".m_state");
+            if (!nativeId.test(raw)) continue;
+            const id = await read(path + ".m_inst_id");
+            phases.push({ phase, domain: "common", state: state(raw), ...(nativeId.test(id) && { id }) });
+          }
+        }
+        let current: UvmLivePhase | undefined;
+        for (const object of ["phase", "this"]) {
+          if (!/\bCLASS\\? uvm_phase\b/.test(await optional("valueType", object)) ||
+              await read(object + ".m_phase_type") !== "1") continue;
+          const phase = await read(object + ".m_leaf_name");
+          const id = await read(object + ".m_inst_id");
+          const raw = await read(object + ".m_state");
+          const schedulePath = [];
+          let domain: string | undefined;
+          for (let depth = 1; depth <= 8; depth++) {
+            const parent = object + ".m_parent".repeat(depth);
+            const kind = await read(parent + ".m_phase_type");
+            if (!kind) break;
+            if (kind === "3") schedulePath.unshift(await read(parent + ".m_leaf_name"));
+            if (kind === "4") {
+              domain = await read(parent + ".m_leaf_name");
+              break;
+            }
+          }
+          if (phase && domain && nativeId.test(id) && nativeId.test(raw)) {
+            const objectionId = await read(object + ".phase_done.m_inst_id");
+            const objectionName = nativeId.test(objectionId) ? await read(object + ".phase_done.m_leaf_name") : "";
+            current = {
+              phase, domain, id, state: state(raw),
+              ...(schedulePath.length > 0 && { schedule: schedulePath.join("."), schedulePath }),
+              ...(objectionName && { objection: { name: objectionName, id: objectionId } }),
+            };
+            break;
+          }
+        }
+        if (current?.domain === "common" && !phases.some(row => row.phase === current.phase)) {
+          phases.push(current);
+        }
+        return { tick: this.tick, scale: this.scale, phases, ...(current && { current }),
+          ...(catalogStatus && { catalog: { truncated: catalogTruncated } }) };
+      }
+      case "waveSaveCheckpoint":
+        return this.saveCheckpointArchive(args.path);
+      case "waveCheckpoint": {
+        const checkpoint = await this.saveCheckpoint(args.label ?? "Wave Workbench");
+        if (this.hitPosition && nativeId.test(checkpoint))
+          this.checkpointPositions.set(checkpoint, this.hitPosition);
+        if (this.tracksHitPath && nativeId.test(checkpoint))
+          this.checkpointHitPaths.set(checkpoint, this.hitPath);
+        return { checkpoint };
+      }
+      case "waveCheckpoints":
+        return { output: (await this.call("checkpoints")).split("\n")
+          .filter(line => ![hitCheckpointLabel, motionCheckpointLabel]
+            .some(label => line.trimEnd().endsWith("Descr : " + label))).join("\n") };
+      case "waveUndoSimulation":
+        return this.navigateMotionHistory(-1);
+      case "waveRedoSimulation":
+        return this.navigateMotionHistory(1);
+      case "waveSolverConstraint": {
+        const { mode, object, block, id } = args;
+        this.solverVariables.clear();
+        const output = await this.call("solverConstraint", { mode, object, block, id });
+        this.event("output", { category: "console", output:
+          "VCS constraint " + mode + " · " + object + "." + block + " expression " + id +
+          "\n" + output + "\n" });
+        return { output };
+      }
+      case "waveSolverTemporaryConstraints":
+        return { constraints: [...this.temporaryConstraints].map(([block, details]) => ({ block, ...details })) };
+      case "waveSolverAddConstraint": {
+        const { object, expression } = args;
+        if (typeof object !== "string" || typeof expression !== "string")
+          throw Error("Specify a class object path and a constraint expression.");
+        const block = "wave_workbench_" + randomUUID().replaceAll("-", "");
+        this.solverVariables.clear();
+        const output = await this.call("solverAddConstraint", { object, block, expression });
+        if (output.trim() !== "ok") throw Error(output || "VCS did not confirm adding the constraint.");
+        this.temporaryConstraints.set(block, { object, expression });
+        this.editedTemporaryConstraints = true;
+        this.event("output", { category: "console", output:
+          "Temporary VCS constraint added · " + object + "." + block + "\n" + expression + "\n" });
+        return { block, object, expression };
+      }
+      case "waveSolverRemoveConstraint": {
+        const { block } = args;
+        const details = typeof block === "string" ? this.temporaryConstraints.get(block) : undefined;
+        if (!details || typeof block !== "string") throw Error("The temporary constraint is unavailable in this session.");
+        this.solverVariables.clear();
+        const output = await this.call("solverRemoveConstraint", { object: details.object, block });
+        if (output.trim() !== "ok") throw Error(output || "VCS did not confirm removing the constraint.");
+        this.temporaryConstraints.delete(block);
+        this.event("output", { category: "console", output:
+          "Temporary VCS constraint removed · " + details.object + "." + block + "\n" });
+        return { block };
+      }
+      case "waveSolverRerandomizeOnce": {
+        const revision = ++this.solverRevision;
+        this.solverVariables.clear();
+        this.solverPackedMembers = [];
+        this.solverTemporaryRelations = [];
+        this.solverRelationTree = true;
+        const result = await this.ucli.invoke({ action: "solverRerandomizeOnce", object: args.object }, this.lifetime.signal);
+        if (!("comparison" in result) || !result.comparison)
+          throw Error("VCS did not return a solver comparison.");
+        const { comparison, output, reportedVariables, packedMembers } = result;
+        this.solverComparisonObject = comparison.object;
+        if (!comparison.failed) {
+          this.solverPackedMembers = packedMembers;
+          const reported = new Set(reportedVariables);
+          for (const name of reported) this.solverVariables.set(name, name);
+          for (const { name } of comparison.fields) {
+            let ancestor = name;
+            while (!reported.has(ancestor) && /\.[A-Za-z_][\w$]*$/.test(ancestor))
+              ancestor = ancestor.slice(0, ancestor.lastIndexOf("."));
+            this.solverVariables.set(name, reported.has(ancestor) ? ancestor : name);
+          }
+          if ([...this.temporaryConstraints.values()].some(details => details.object === comparison.object)) {
+            try {
+              const changes = await this.ucli.invoke({ action: "solverTemporaryBlocks" }, this.lifetime.signal);
+              this.solverTemporaryRelations = changes.temporaryBlocks?.filter(block =>
+                this.temporaryConstraints.get(block.name)?.object === comparison.object) ?? [];
+            } catch (error) {
+              this.lifetime.signal.throwIfAborted();
+              this.event("output", { category: "console", output: "VCS temporary constraint report unavailable · " + error + "\n" });
+            }
+          }
+        }
+        this.event("output", { category: "console", output:
+          "VCS single re-randomization · " + comparison.object + "\n" + output + "\n" });
+        return { ...comparison, revision };
+      }
+      case "waveSolverRerandomize": {
+        const revision = ++this.solverRevision;
+        this.solverVariables.clear();
+        this.solverPackedMembers = [];
+        this.solverTemporaryRelations = [];
+        this.solverRelationTree = false;
+        this.solverComparisonObject = undefined;
+        const result = await this.ucli.invoke({
+          action: "solverRerandomize", samples: args.samples, object: args.object, sourceDirectory: this.programDirectory,
+        }, this.lifetime.signal);
+        if (!("distribution" in result) || result.distribution === undefined)
+          throw Error("VCS did not return solver distribution data.");
+        const { distribution, output, original, object, packedLayouts } = result;
+        this.solverComparisonObject = object;
+        this.event("output", { category: "console", output: "VCS re-randomization · " + args.samples + " requested samples\n" +
+          (output ? output + "\n" : "") + (distribution || "VCS returned no solution samples.") + "\n" });
+        try {
+          for (const { name, queryVariable } of readSolverDistribution(distribution, packedLayouts))
+            this.solverVariables.set(name, queryVariable ?? name);
+          this.solverPackedMembers = packedLayouts.flatMap(layout => layout.members.filter(member =>
+            this.solverVariables.get(member.name) === layout.root));
+        } catch {
+          // The native text remains available for formats without a supported table layout.
+        }
+        return { output, distribution, original, revision, ...(object ? { packedLayouts } : {}) };
+      }
+      case "waveSolverRelations": {
+        const { revision, variable } = args;
+        if (typeof variable !== "string") throw Error("Select a solver variable.");
+        const queryVariable = this.solverVariables.get(variable);
+        if (revision !== this.solverRevision || !queryVariable)
+          throw Error("This view is from an earlier solver state. Re-randomize to inspect the current constraints.");
+        const result = await this.ucli.invoke({
+          action: "solverRelations", variable: queryVariable, field: variable, object: this.solverComparisonObject,
+        }, this.lifetime.signal);
+        if (!("constraints" in result) || result.constraints === undefined)
+          throw Error("VCS did not return constraint relationships.");
+        const relations = readSolverRelations(result.constraints, result.related, result.solvedTogether);
+        const packedMembers = this.solverPackedMembers;
+        const packedField = packedMembers.some(member => member.name === variable);
+        if (result.unfiltered || packedField) {
+          const sources = new Map<string, string | undefined>();
+          const blocks: typeof relations.blocks = [];
+          for (const block of relations.blocks) {
+            let declaration;
+            if (packedField && block.line > 0 && block.expressions.some(text => text.includes(">>"))) {
+              const file = this.file(block.file);
+              if (!sources.has(file)) sources.set(file, await readFile(file, "utf8").catch(() => undefined));
+              const source = sources.get(file);
+              if (source !== undefined) {
+                const lines = source.split("\n");
+                if (block.line <= lines.length) {
+                  let start = 0;
+                  for (let index = 0; index < block.line - 1; index++) start += lines[index].length + 1;
+                  declaration = { source, name: block.name, start, end: start + lines[block.line - 1].length };
+                }
+              }
+            }
+            const expressions = block.expressions.filter(text => solverPackedFieldReferences(text, variable, packedMembers, declaration));
+            if (expressions.length) blocks.push({ ...block, expressions });
+          }
+          relations.blocks = blocks;
+        }
+        for (const block of relations.blocks) block.file = this.file(block.file);
+        if (this.solverRelationTree) {
+          for (const { name } of relations.variables) {
+            if (!this.solverVariables.has(name)) this.solverVariables.set(name, name);
+          }
+        }
+        const temporaryConstraints = this.solverTemporaryRelations.flatMap(({ name, expressions }) => {
+          const matches = expressions.filter(({ text }) => solverExpressionReferences(text, variable));
+          return matches.length ? [{ name, expressions: matches }] : [];
+        });
+        const temporaryRelated = new Set<string>();
+        for (const { expressions } of temporaryConstraints) {
+          for (const { text, enabled } of expressions) {
+            if (!enabled) continue;
+            for (const [candidate, nativeName] of this.solverVariables) {
+              if (nativeName === candidate && candidate !== queryVariable && solverExpressionReferences(text, candidate))
+                temporaryRelated.add(candidate);
+            }
+          }
+        }
+        const declaration = result.declaration && { ...result.declaration, file: this.file(result.declaration.file) };
+        return { ...relations, queryVariable, temporaryConstraints, temporaryRelated: [...temporaryRelated], declaration,
+          ...(packedMembers.length ? { packedMembers } : {}) };
+      }
+      case "waveRestoreCheckpoint": {
+        const checkpoint = String(args.checkpoint);
+        if (!nativeId.test(checkpoint) || !(await this.pruneBreakpointHistory()).has(checkpoint))
+          throw Error("The selected VCS checkpoint is no longer available.");
+        return this.move("rewind", { checkpoint }, "goto");
+      }
+      case "waveSimulationPosition":
+        return {
+          tick: this.tick,
+          scale: this.scale,
+          timeFs: String(this.timeFs()),
+        };
+      case "pause":
+        this.stopped("pause");
+        return;
+      default:
+        throw Error("Unsupported VCS debug request: " + command);
+    }
+  }
+
+  configurationComplete() {
+    if (!this.stopOnEntry) return;
+    const hit = this.hitPosition?.atHit ? this.hitPosition.hit : undefined;
+    const enabled = this.activeBreakpointIds();
+    const ids = hit?.ids.filter(id => enabled.has(String(id)));
+    if (hit && (ids?.length || hit.assertions?.length || hit.solver || hit.threadStops?.length)) {
+      this.stopped("entry", ids, hit.assertions, true, hit.solver, hit.threadStops);
+    } else if (this.manualSolverPosition) {
+      this.stopped("entry", undefined, undefined, true, this.manualSolverPosition);
+    } else {
+      this.stopped("entry");
+    }
+  }
+
+  private async captureSolverStop(serial: number): Promise<SolverStop> {
+    const entered = await this.ucli.invoke({ action: "stepSolver" }, this.lifetime.signal);
+    if (!("solverActive" in entered) || !entered.solverActive)
+      throw Error("VCS did not enter the solver for randomize #" + serial + ".");
+    await this.refresh();
+    return this.readSolverStop(serial, entered.location);
+  }
+
+  private async readSolverStop(serial: number, location: string) {
+    const sections = [location];
+    for (const action of ["solverStats", "solverInconsistent", "solverVariables"]) {
+      try {
+        sections.push(await this.call(action));
+      } catch (error) {
+        this.lifetime.signal.throwIfAborted();
+        sections.push(String(error));
+      }
+    }
+    return { serial, report: sections.filter(Boolean).join("\n\n") };
+  }
+
+  private async saveCheckpointArchive(value: unknown) {
+    if (typeof value !== "string" || !value.trim()) throw Error("Choose a new VCS checkpoint directory.");
+    const path = resolve(this.root, value);
+    const operation = this.lifetime.signal;
+    const build = await vcsBuildIdentity(this.program);
+    if (JSON.stringify(build) !== JSON.stringify(this.buildIdentity))
+      throw Error("The VCS simulation build changed after launch. Start a new session before saving a checkpoint.");
+    const runtime = this.runtimeIdentity;
+    if (!runtime) throw Error("A reverse-enabled VCS session is required to save a checkpoint.");
+    const currentRuntime = await vcsRuntimeIdentity(runtime.plusargs, runtime.files.map(([file]) => file));
+    if (JSON.stringify(currentRuntime.files) !== JSON.stringify(runtime.files))
+      throw Error("A VCS stimulusFiles dependency changed after launch. Start a new session before saving.");
+    const mappedLibraries = new Map(await vcsMappedLibraries(this.simulatorPid));
+    // Native checkpoint restore can replace file-backed mappings with anonymous mappings.
+    for (const [file, digest] of [...(this.archiveLibraries ?? []), ...(this.startupLibraries ?? [])]) {
+      const current = mappedLibraries.get(file) ?? await waveformHash(file).catch(() => undefined);
+      if (current !== digest)
+        throw Error("A VCS shared library dependency changed or is missing: " + file);
+      mappedLibraries.set(file, digest);
+    }
+    const nativeCounts = await this.ucli.archiveBreakpointCounts(operation);
+    const counts: Archive["counts"] = [];
+    const hitTicks: NonNullable<Archive["hitTicks"]> = [];
+    const earlierCounts: NonNullable<Archive["earlierCounts"]> = [];
+    const checkpointHitTicks: NonNullable<Archive["checkpointHitTicks"]> = [];
+    const keys = this.breakpointArchiveKeys();
+    if (this.editedTemporaryConstraints) {
+      // VCS can leave a partial session file while exporting these internal solver checkpoints.
+      const checkpoints = await this.call("checkpoints");
+      const internal = [...checkpoints.matchAll(
+        /^[\t ]*(\d+):[^\r\n]*\bDescr\s*:\s*after (?:constraints|re-randomize)[\t ]*$/gm,
+      )].map(row => row[1]).filter(id => !this.checkpointCounts.has(id));
+      for (const checkpoint of internal) await this.call("deleteCheckpoint", { checkpoint });
+      if (internal.length)
+        this.event("output", { category: "console",
+          output: "Removed VCS internal solver checkpoints before saving the session.\n" });
+    }
+    const live = await this.pruneBreakpointHistory();
+    const motionHistory = availableMotionHistory({ checkpoints: this.motionHistory, index: this.motionIndex }, live);
+    let temporaryConstraints: NonNullable<Archive["temporaryConstraints"]> = [];
+    if (this.temporaryConstraints.size && this.ucli.status().solverActive) {
+      const active = new Set((await this.call("solverTemporaryBlocks")).split("\n"));
+      temporaryConstraints = [...this.temporaryConstraints].filter(([block]) => active.has(block));
+    } else if (this.restoredConstraintPosition) {
+      temporaryConstraints = [...this.temporaryConstraints];
+    }
+    for (const [checkpoint, snapshot] of this.checkpointCounts) {
+      const entries: ArchivedCounts = [];
+      const timelines: ArchivedTicks = [];
+      for (const [number, key] of keys) {
+        const id = String(number);
+        const count = this.ucli.checkpointCountForBreakpoint(snapshot, id);
+        if (count === undefined) continue;
+        entries.push([key, count === null ? null : String(count)]);
+        if (this.tracksHitPath && count !== null && count > 0n) {
+          const ticks = await this.ucli.archiveBreakpointTicks(id, count, operation, checkpoint);
+          if (ticks?.length) timelines.push([key, ticks]);
+        }
+      }
+      earlierCounts.push([checkpoint, entries]);
+      if (timelines.length) checkpointHitTicks.push([checkpoint, timelines]);
+    }
+    for (const [id, count] of nativeCounts) {
+      const key = keys.get(Number(id));
+      if (key === undefined) continue;
+      counts.push([key, String(count)]);
+      const ticks = await this.ucli.archiveBreakpointTicks(id, count, operation);
+      if (ticks?.length) hitTicks.push([key, ticks]);
+    }
+    await mkdir(path, { mode: 0o700 });
+    try {
+      const { checkpoint, retained, depth } = await this.ucli.exportCheckpointArchive(resolve(path, "state.ses"), operation);
+      const manualSolverPositions = new Map(this.manualSolverPositions);
+      if (this.manualSolverPosition) manualSolverPositions.set(checkpoint, this.manualSolverPosition);
+      const archive: Archive = {
+        format: archiveFormat, version: 1, checkpoint, ...build, runtime, tick: this.tick, scale: this.scale,
+        ...(depth !== undefined ? { checkpointDepth: depth } : {}),
+        ...(mappedLibraries.size ? { mappedLibraries: [...mappedLibraries] } : {}),
+        ...(this.startupLibraries ? { startupLibraries: this.startupLibraries } : {}),
+        counts, ...(hitTicks.length ? { hitTicks } : {}),
+        ...(earlierCounts.length ? { earlierCounts } : {}),
+        ...(checkpointHitTicks.length ? { checkpointHitTicks } : {}),
+        ...(this.breakpointHistory.length ? { breakpointHistory: this.archiveHitHistory(checkpoint, keys) } : {}),
+        ...(this.relativeTimeBreakpoints.size ? { relativeTimeBreakpoints: [...this.relativeTimeBreakpoints] } : {}),
+        ...(motionHistory ? { motionHistory } : {}),
+        ...(manualSolverPositions.size ? { manualSolverPositions: [...manualSolverPositions] } : {}),
+        ...(temporaryConstraints.length ? { temporaryConstraints } : {}),
+        ...(this.threadBreakpoints.size ? { threadBreakpoints: [...this.threadBreakpoints.values()].map(({ id, ...point }) => point) } : {}),
+        ...(this.invocationBreakpoints.size ? { invocationBreakpoints: [...this.invocationBreakpoints.values()] } : {}),
+        ...(this.assertionBreakpoints.size ? { assertionBreakpoints: [...this.assertionBreakpoints.values()] } : {}),
+        ...(this.solverBreakpoints.size ? { solverBreakpoints: [...this.solverBreakpoints.values()] } : {}),
+      };
+      await writeFile(resolve(path, "manifest.json"), JSON.stringify(archive, null, 2) + "\n", {
+        flag: "wx", mode: 0o600,
+      });
+      if (retained) {
+        await this.recordCheckpointCounts(checkpoint, await this.ucli.checkpointBreakpointCounts(operation));
+        if (this.hitPosition) this.checkpointPositions.set(checkpoint, this.hitPosition);
+        if (this.manualSolverPosition) this.manualSolverPositions.set(checkpoint, this.manualSolverPosition);
+        if (this.tracksHitPath) this.checkpointHitPaths.set(checkpoint, this.hitPath);
+      }
+      return { path, tick: this.tick, scale: this.scale };
+    } catch (error) {
+      await rm(path, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  private breakpointArchiveKeys() {
+    const keys = new Map<number, string>();
+    for (const [id, path] of this.assertionBreakpoints) keys.set(Number(id), JSON.stringify(["assertion", path]));
+    for (const [id, serial] of this.solverBreakpoints) keys.set(Number(id), JSON.stringify(["solver", serial]));
+    for (const [id, key] of this.projectBreakpointKeys) keys.set(Number(id), key);
+    for (const [file, breakpoints] of this.breakpoints)
+      for (const [identity, id] of breakpoints) keys.set(Number(id), JSON.stringify([file, identity]));
+    for (const point of this.threadBreakpoints.values()) keys.set(point.id, threadBreakpointKey(point));
+    for (const [id, point] of this.invocationBreakpoints) keys.set(id, invocationBreakpointKey(point));
+    return keys;
+  }
+
+  private archiveHitHistory(base: string, keys: ReadonlyMap<number, string>): ArchivedHitHistory {
+    const hits: ArchivedHitHistory["hits"] = this.breakpointHistory.map(hit =>
+      [hit.checkpoint, String(hit.tick), hit.ids.flatMap(id => keys.get(id) ?? [])],
+    );
+    const positions = new Map(this.checkpointPositions);
+    for (const hit of this.breakpointHistory) positions.set(hit.checkpoint, { hit, atHit: true });
+    if (this.hitPosition) positions.set(base, this.hitPosition);
+    const checkpoints = [...this.checkpointCounts.keys(), base];
+    const paths: ArchivedHitHistory["paths"] = checkpoints.map(checkpoint => {
+      const path = this.tracksHitPath
+        ? checkpoint === base ? this.hitPath : this.checkpointHitPaths.get(checkpoint) ?? []
+        : this.breakpointHistory.filter(hit => BigInt(hit.checkpoint) <= BigInt(checkpoint));
+      return [checkpoint, path.map(hit => hit.checkpoint)];
+    });
+    const assertions: NonNullable<ArchivedHitHistory["assertions"]> = this.breakpointHistory.flatMap(hit =>
+      hit.assertions?.length ? [[hit.checkpoint, hit.assertions]] : []);
+    const solvers: NonNullable<ArchivedHitHistory["solvers"]> = this.breakpointHistory.flatMap(hit =>
+      hit.solver ? [[hit.checkpoint, hit.solver]] : []);
+    const threadStops: NonNullable<ArchivedHitHistory["threadStops"]> = [];
+    for (const hit of this.breakpointHistory) {
+      const stops = (hit.threadStops ?? []).flatMap<[string, ThreadStop["event"]]>(({ id, event }) => {
+        const key = keys.get(id);
+        return key === undefined ? [] : [[key, event]];
+      });
+      if (stops.length) threadStops.push([hit.checkpoint, stops]);
+    }
+    return { hits, paths, positions: [...positions].map(([id, position]) =>
+      [id, position.hit.checkpoint, position.atHit]), ...(assertions.length ? { assertions } : {}),
+      ...(solvers.length ? { solvers } : {}), ...(threadStops.length ? { threadStops } : {}) };
+  }
+
+  dispose() {
+    this.lifetime.abort();
+    this.ucli.dispose();
+  }
+
+  async close() {
+    const closing = this.ucli.close();
+    this.lifetime.abort();
+    await closing;
+  }
+}

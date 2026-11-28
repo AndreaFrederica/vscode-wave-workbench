@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { cursorRange, type WaveTick } from "../shared/wave-tick";
 import { localize } from "../shared/localization";
 import {
   measurementAcceptsSignal,
@@ -30,10 +31,10 @@ interface Bounds {
 
 interface View {
   meta: Metadata | null;
-  start: number;
-  end: number;
-  cursorA: number;
-  cursorB: number | null;
+  start: WaveTick;
+  end: WaveTick;
+  cursorA: WaveTick;
+  cursorB: WaveTick | null;
 }
 
 export function measurementPanel(
@@ -60,12 +61,14 @@ export function measurementPanel(
     const { meta, start, end, cursorA, cursorB } = view();
     if (!meta) return;
     if (card.operation === "cursors" || gate.value === "auto") {
-      if (cursorB !== null && cursorA !== cursorB)
+      if (cursorB !== null && cursorA !== cursorB) {
+        const [first, last] = cursorRange(cursorA, cursorB);
         return {
-          start: String(Math.min(cursorA, cursorB)),
-          end: String(Math.max(cursorA, cursorB)),
-          reverse: card.operation === "cursors" && cursorA > cursorB,
+          start: String(first),
+          end: String(last),
+          reverse: card.operation === "cursors" && first === cursorB,
         };
+      }
       if (card.operation === "cursors") return;
     }
     return {

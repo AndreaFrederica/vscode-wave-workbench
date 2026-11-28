@@ -263,7 +263,8 @@ impl Templates {
     pub(super) fn atoms(&self, key: u32) -> io::Result<Vec<Atom>> {
         let mut atoms = Vec::new();
         for variable in &self.scope(key)?.variables {
-            self.expand(&variable.name, variable.value, &mut Vec::new(), &mut atoms)?;
+            self.expand(&variable.name, variable.value, &mut Vec::new(), &mut atoms)
+                .map_err(|error| invalid(format!("FSDB scope template {key} variable {}: {error}", variable.name)))?;
         }
         Ok(atoms)
     }
@@ -413,7 +414,7 @@ fn range_width(ranges: &Ranges, initial: usize) -> io::Result<usize> {
 
 fn primitive_width(dtype: u8) -> io::Result<usize> {
     match dtype {
-        0 | 4 => Ok(1),
+        0 | 4 | 20 => Ok(1),
         6 | 18 => Ok(64),
         8 | 10 => Ok(32),
         12 => Ok(16),

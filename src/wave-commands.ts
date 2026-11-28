@@ -8,6 +8,7 @@ import type * as vscode from "vscode";
 
 import {
   backendChoices,
+  backendPlan,
   backendSetting,
   isFsdb,
   isShm,
@@ -15,21 +16,103 @@ import {
   type WaveBackend,
 } from "./backend-selection";
 import { quote } from "./commands";
+import { label } from "./shared/signals";
+import type { Signal } from "./shared/protocol";
+import { findWaveEvent, orderedWaveEvents } from "./wave-find-event";
+import { addWaveBreakpoint, manageWaveBreakpoints } from "./wave-breakpoints";
+import {
+  decoderVerificationResult,
+  readVerificationEvents,
+  type VerificationEvent,
+} from "./verification-events";
+import { uvmFactoryTypePair, uvmHistoryStream, uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity } from "./verification-uvm-history";
+import { liveDebugType } from "./live-debug";
+import { diagnoseRegressionFailure, diagnoseRegressionGroup, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
+import { rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
+import { importDvsimRegression } from "./regression-dvsim";
+import { createComparisonRunner } from "./wave-compare-run";
+import { femtosecondsPerTick } from "./wave-compare";
+import { parseComparisonOptions, type ComparisonOptions } from "./wave-compare-project";
+import { createComparisonTracer } from "./wave-divergence";
+import { scanDutPorts } from "./wave-dut-boundary";
+import { firstUnknown } from "./wave-trace-unknown";
+import { appendUnknownTraceSummary, type UnknownContinuation, type UnknownFanin, type UnknownTraceSummary } from "./wave-analysis-tools";
+import { xCauseReasonLabel, type contentionByTimeRange, type XCausePage } from "./wave-x-causes";
+import type { applyClockSdc } from "./wave-clock-sdc";
+import { editWaveView } from "./wave-view-tools";
+
+import { inspectStateMachine } from "./wave-fsm";
+import { showStateGraph } from "./wave-fsm-view";
+import {
+  formatFsdbTransactionComparison,
+  readTransactionComparisonOptions,
+  transactionComparisonOptions,
+  transactionComparisonTable,
+  transactionTable,
+} from "./wave-transaction-table";
+import { compareTransactions } from "./wave-transaction-compare";
+import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
+import { linksFor, showTransactionRelations } from "./wave-transaction-relations";
+import { onTransactionSelected, resolveProtocolSelection, selectTransaction, transactionRecording, type ProtocolSelection, type TransactionSelection } from "./wave-transaction-selection";
+import {
+  prepareVirtualStream, showTransactionTimeline, virtualStreamClock, virtualStreamScope,
+  type TransactionTimelineClock, type TransactionTimelineOrdering, type TransactionTimelineTab,
+  type TransactionTrackSource,
+} from "./wave-transaction-timeline";
+import type {
+  TransactionScope, TransactionTrackConditions, TransactionTrackRef, TransactionTrackText, VerdiTransactionRows, VirtualStreamDefinition,
+} from "./wave-virtual-stream-project";
+import { isHierarchyRowMode, isVerdiHierarchyMode, separatesTransactionMessages } from "./wave-virtual-stream-project";
+import { transactionDisplayRows, transactionHierarchyRows } from "./wave-transaction-display-rows";
+import { readNativeVerdiTransactionRows, verifyVerdiTransactionRows } from "./wave-verdi-transaction-rows";
+import { waveformHash } from "./rtl-execution";
+import { validDecoderInstances, type DecoderInstance } from "./decoder-runtime/types";
+import type { WaveState } from "./shared/protocol";
+import { cursorRange, parseWaveTick, type WaveTick } from "./shared/wave-tick";
+import type { createWaveDecoders } from "./wave-decoders";
+import { basename, dirname, resolve } from "node:path";
+import { resolveBoundSource } from "./rtl-project-binding";
 
 import type { GetViewer, ReportError } from "./wave-extension-types";
+import type { Viewer } from "./viewer";
 import type { createWaveFiles } from "./wave-files";
 import type { createWaveClipExport } from "./wave-clip-export";
 import type { createWaveSourceNavigation } from "./wave-source-navigation";
 import type { createWaveTcl } from "./wave-tcl";
+import type { createWaveTraceView } from "./wave-trace-view";
+import type { createWaveSchematics } from "./wave-schematics";
 
 type VSCodeApi = typeof vscode;
 
+async function revealAssertionAttempt(
+  viewer: Parameters<typeof editWaveView>[0],
+  event: VerificationEvent,
+) {
+  const { nativeTime } = event;
+  if (!nativeTime?.end) return;
+  const scale = femtosecondsPerTick(viewer.meta.scale);
+  const toTick = (value: string) => {
+    const time = BigInt(value) * BigInt(nativeTime.scaleFs);
+    const tick = time / scale;
+    if (time % scale === 0n && Number.isSafeInteger(Number(tick)) &&
+        tick >= BigInt(viewer.meta.start) && tick <= BigInt(viewer.meta.end))
+      return String(tick);
+  };
+  const start = toTick(nativeTime.start);
+  const end = toTick(nativeTime.end);
+  const operation = AbortSignal.timeout(30000);
+  if (start !== undefined && end !== undefined && start !== end)
+    await editWaveView(viewer, { action: "marker", tick: start, name: "Assertion start" }, operation);
+  if (end !== undefined)
+    await editWaveView(viewer, { action: "cursor", tick: end, reveal: true }, operation);
+}
 export function registerWaveCommands(
   vscode: VSCodeApi,
   {
     context,
     getCurrent,
     report,
+    projectChanges,
     showCache,
     applyDebugLayout,
     openWaveform,
@@ -39,10 +122,21 @@ export function registerWaveCommands(
     chooseClipExport,
     executeTcl,
     runScript,
+    showSignalTrace,
+    traceUnknownSummary,
+    traceUnknownFanin,
+    traceXCauses,
+    traceContentionRange,
+    showContentionSchematic,
+    traceContext,
+    clockDomains,
+    decodeWindow,
+    openVcsFailure,
   }: {
     context: vscode.ExtensionContext;
     getCurrent: GetViewer;
     report: ReportError;
+    projectChanges: vscode.EventEmitter<vscode.CustomDocumentContentChangeEvent<Viewer["document"]>>;
     showCache: () => void;
     applyDebugLayout: ReturnType<
       typeof createWaveSourceNavigation
@@ -56,8 +150,1065 @@ export function registerWaveCommands(
     >["chooseClipExport"];
     executeTcl: ReturnType<typeof createWaveTcl>["executeTcl"];
     runScript: ReturnType<typeof createWaveTcl>["runScript"];
+    showSignalTrace: ReturnType<typeof createWaveTraceView>["showSignalTrace"];
+    traceUnknownSummary: (
+      viewer: Viewer,
+      args: { signals: string[]; tick: string; maxOnsetsPerSignal?: number; resumeFrom?: UnknownContinuation[] },
+      operation: AbortSignal,
+    ) => Promise<UnknownTraceSummary>;
+    traceUnknownFanin: (
+      viewer: Viewer,
+      args: { signal: string; tick: string; changeOrder?: number; mode: "active" | "all" },
+      operation: AbortSignal,
+    ) => Promise<UnknownFanin>;
+    traceXCauses: (viewer: Viewer, args: Record<string, unknown>, operation: AbortSignal) => Promise<XCausePage>;
+    traceContentionRange: (viewer: Viewer, args: Record<string, unknown>, operation: AbortSignal) =>
+      ReturnType<typeof contentionByTimeRange>;
+    showContentionSchematic: ReturnType<typeof createWaveSchematics>["showContentionSchematic"];
+    traceContext: (
+      viewer: Viewer,
+      args: Record<string, unknown>,
+      operation: AbortSignal,
+    ) => Promise<unknown>;
+    clockDomains: (
+      viewer: Viewer,
+      operation: AbortSignal,
+      sdc?: string,
+    ) => Promise<ReturnType<typeof applyClockSdc>>;
+    decodeWindow: ReturnType<typeof createWaveDecoders>["decodeWindow"];
+    openVcsFailure: (path: string, run: string, record: number, operation: AbortSignal) => Promise<unknown>;
   },
 ) {
+  const transactionSelections = new vscode.EventEmitter<TransactionSelection>();
+  context.subscriptions.push(transactionSelections);
+  const createVerificationBackend = (file: string) => backendPlan(
+    context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
+    file, (message) => console.debug(message), "verdi",
+  ).createWave();
+  type ProtocolBinding = { signature: string; dispose(): void };
+  const protocolBindings = new WeakMap<Viewer, Map<string, ProtocolBinding>>();
+  function syncProtocolBindings(viewer: Viewer, view: WaveState) {
+    if (!viewer.meta || viewer.disposed) return;
+    const instances = validDecoderInstances(view.decoderInstances) ? view.decoderInstances : [];
+    const configured = instances.filter(instance => instance.verificationLink);
+    let active = protocolBindings.get(viewer);
+    if (!active) {
+      if (!configured.length) return;
+      const bindings = new Map<string, ProtocolBinding>();
+      active = bindings;
+      protocolBindings.set(viewer, bindings);
+      viewer.panel.onDidDispose(() => {
+        for (const binding of bindings.values()) binding.dispose();
+        bindings.clear();
+      });
+    }
+    for (const [id, entry] of active) {
+      if (configured.some(instance => instance.instanceId === id)) continue;
+      entry.dispose();
+      active.delete(id);
+    }
+    for (const instance of configured) {
+      const id = instance.instanceId!;
+      const { verificationLink, decoderId, engine, bindings, signalRule, options } = instance;
+      const signature = JSON.stringify([verificationLink, decoderId, engine, bindings, signalRule, options, viewer.meta.scale]);
+      const previous = active.get(id);
+      if (previous?.signature === signature) continue;
+      previous?.dispose();
+      active.set(id, startProtocolBinding(viewer, instance, signature));
+    }
+  }
+
+  function startProtocolBinding(viewer: Viewer, instance: DecoderInstance, signature: string): ProtocolBinding {
+    const link = instance.verificationLink!;
+    const id = instance.instanceId!;
+    const controller = new AbortController();
+    const origin = Symbol();
+    const recording = transactionRecording(link.path);
+    const listeners = viewer.protocolSelections ??= new Map();
+    let active: AbortController | undefined;
+    const lookup = (selection: ProtocolSelection | { id: string }) => {
+      if (viewer.disposed || controller.signal.aborted) return;
+      active?.abort();
+      const request = active = new AbortController();
+      const operation = AbortSignal.any([controller.signal, request.signal, AbortSignal.timeout(30000)]);
+      void (async () => {
+        const meta = viewer.meta;
+        const time = BigInt(link.tolerance) * femtosecondsPerTick(link.scale);
+        const scale = femtosecondsPerTick(meta.scale);
+        if (time % scale !== 0n) throw Error("Verification link is not aligned with the waveform scale.");
+        if (transactionRecording(link.path) !== recording) throw Error("The linked FSDB changed. Reopen the waveform project.");
+        const pair = await resolveProtocolSelection(
+          selection,
+          { start: BigInt(meta.start), end: BigInt(meta.end) + 1n },
+          link.fields,
+          time / scale,
+          (start, end) => decodeWindow(viewer, instance, start, end, operation),
+          transactionQuery => readVerificationEvents(link.path, {
+            scale: meta.scale, kind: "transaction", backend: createVerificationBackend, transactionQuery,
+          }, operation),
+          operation,
+        );
+        operation.throwIfAborted();
+        if (viewer.disposed || viewer.meta !== meta) return;
+        if (transactionRecording(link.path) !== recording) throw Error("The linked FSDB changed while it was being read.");
+        if (!pair) return;
+        if ("key" in selection) {
+          selectTransaction(transactionSelections, recording, pair.id, origin);
+          return;
+        }
+        viewer.panel.reveal(viewer.panel.viewColumn, true);
+        await viewer.ui("selectProtocolTransaction", { instanceId: id, key: pair.key,
+          start: pair.transaction.start, end: pair.transaction.end });
+      })().catch(error => {
+        if (!controller.signal.aborted && !request.signal.aborted && !viewer.disposed)
+          report(error instanceof Error ? error : Error(String(error)));
+      });
+    };
+    const incoming = onTransactionSelected(transactionSelections.event, recording, origin, id => lookup({ id }));
+    listeners.set(id, lookup);
+    return { signature, dispose() {
+      controller.abort();
+      incoming.dispose();
+      if (listeners.get(id) === lookup) listeners.delete(id);
+    } };
+  }
+  const comparison = createComparisonRunner(
+    context,
+    (file) => vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
+    (message) => console.debug(message),
+  );
+  const traceComparison = createComparisonTracer(
+    (file) => /\.waveproj$/i.test(file) ? openProject(file) : openWaveform(file),
+    traceContext,
+    scanDutPorts,
+  );
+
+  function verificationSource(viewer: Viewer, recording: string, source: string) {
+    const configuration = vscode.workspace.getConfiguration("waveWorkbench", viewer.uri);
+    return resolveBoundSource(
+      source,
+      dirname(recording),
+      viewer.document.rtlBinding,
+      configuration.get("sourcePathMappings"),
+    );
+  }
+
+  async function browseNativeTransaction(
+    viewer: Viewer,
+    recording: Awaited<ReturnType<typeof readVerificationEvents>>,
+    selected: VerificationEvent,
+    uvmStreams?: readonly string[],
+    scope?: TransactionScope,
+  ) {
+    const byId = new Map(recording.events.flatMap((event) =>
+      event.nativeTransaction ? [[event.nativeTransaction.id, event] as const] : [],
+    ));
+    let details = recording;
+    let current = selected;
+    const syncRecording = transactionRecording(recording.filename);
+    while (current.nativeTransaction && !viewer.disposed) {
+      const { id, stream, label: title, attributes, callStacks } = current.nativeTransaction;
+      selectTransaction(transactionSelections, syncRecording, id);
+      const active = vscode.debug.activeDebugSession;
+      const phaseRoutine = active?.type === liveDebugType && active.configuration.backend === "vcs-ucli" &&
+        current.uvmHistory?.kind === "phase"
+        ? uvmPhaseBreakpoint(current.attributes)
+        : undefined;
+      const phaseIdentity = current.uvmHistory?.kind === "phase"
+        ? uvmPhaseIdentity(current.attributes)
+        : undefined;
+      const factoryTypes = current.uvmHistory?.kind === "factory"
+        ? uvmFactoryTypePair(current.attributes)
+        : undefined;
+      const objectionStreams = phaseIdentity && uvmStreams
+        ? uvmObjectionStreams(uvmStreams, current.attributes?.phase) : [];
+      const items: (vscode.QuickPickItem & {
+        tick?: string;
+        related?: VerificationEvent;
+        transactionId?: string;
+        details?: true;
+        navigator?: true;
+        timeline?: true;
+        frame?: { file: string; line: number };
+        phaseBreakpoint?: true;
+        objectionStream?: string;
+      })[] = [];
+      for (const [boundary, tick] of [["start", current.tick], ["end", current.endTick]]) {
+        if (tick !== undefined &&
+            BigInt(tick) >= BigInt(viewer.meta.start) && BigInt(tick) <= BigInt(viewer.meta.end))
+          items.push({ label: "Go to " + boundary + " · " + tick, tick });
+      }
+      items.push({ label: "Recorded attributes", description: String(attributes.length), details: true });
+      items.push({ label: "Open transaction relations", navigator: true });
+      items.push({ label: "Open FSDB transaction timeline", timeline: true });
+      if (phaseRoutine) items.push({
+        label: "Set one-shot breakpoint at phase entry",
+        description: [current.attributes?.domain, current.attributes?.schedule, current.attributes?.phase]
+          .filter(Boolean).join("."),
+        phaseBreakpoint: true,
+      });
+      if (phaseIdentity) {
+        for (const event of recording.events) {
+          if (event === current || event.path !== stream || uvmPhaseIdentity(event.attributes) !== phaseIdentity)
+            continue;
+          items.push({
+            label: "Phase transition · " + event.message,
+            description: event.tick ?? "Untimed",
+            related: event,
+          });
+        }
+      }
+      if (factoryTypes) {
+        for (const event of recording.events) {
+          if (event === current || event.path !== stream || uvmFactoryTypePair(event.attributes) !== factoryTypes)
+            continue;
+          const label = event.message?.startsWith("CREATE ") ? "Creation with these types"
+            : event.message?.startsWith("SET ") ? "Override with these types" : undefined;
+          if (!label) continue;
+          const instance = event.attributes?.instance;
+          items.push({
+            label: label + " · " + (instance || event.message),
+            description: event.tick ?? "Untimed",
+            related: event,
+          });
+        }
+      }
+      for (const stream of objectionStreams)
+        items.push({
+          label: "Browse objections recorded for phase name",
+          description: uvmHistoryStream(stream)?.subject,
+          objectionStream: stream,
+        });
+      for (const boundary of ["begin", "end"] as const) {
+        for (const frame of callStacks?.[boundary] ?? []) {
+          items.push({
+            label: (boundary === "begin" ? "Begin frame " : "End frame ") + frame.index,
+            description: frame.file + ":" + frame.line,
+            frame,
+          });
+        }
+      }
+      for (const relation of "relations" in details ? details.relations ?? [] : []) {
+        const master = relation.master === id;
+        if (!master && relation.slave !== id) continue;
+        const target = master ? relation.slave : relation.master;
+        const related = byId.get(target);
+        const name = relation.name.replaceAll("_", "-");
+        const role = name === "parent-child" ? (master ? "Child" : "Parent")
+          : name === "succ-predecessor" ? (master ? "Successor" : "Predecessor")
+          : relation.name + (master ? " · Slave" : " · Master");
+        items.push({
+          label: role + " · " + (related?.nativeTransaction?.label || target),
+          description: related?.nativeTransaction?.stream ?? "Load transaction from FSDB",
+          related,
+          transactionId: target,
+        });
+      }
+      const choice = await vscode.window.showQuickPick(items, {
+        title: (title || stream) + " · " + id,
+        matchOnDescription: true,
+      });
+      if (!choice || viewer.disposed) return;
+      if (choice.related) {
+        current = choice.related;
+        details = recording;
+      } else if (choice.transactionId !== undefined) {
+        details = await readVerificationEvents(recording.filename, {
+          backend: createVerificationBackend,
+          kind: "transaction",
+          scale: viewer.meta.scale,
+          transactionQuery: { id: choice.transactionId },
+        }, AbortSignal.timeout(30000));
+        current = details.events[0];
+      } else if (choice.phaseBreakpoint && phaseRoutine && active && vscode.debug.activeDebugSession === active) {
+        await active.customRequest("waveSetVcsRoutineBreakpoint", phaseRoutine);
+        void vscode.window.showInformationMessage("Set a VCS breakpoint at phase entry.");
+        return;
+      } else if (choice.objectionStream) {
+        const history = await readVerificationEvents(recording.filename, {
+          backend: createVerificationBackend,
+          kind: "transaction",
+          scale: viewer.meta.scale,
+          transactionQuery: { stream: choice.objectionStream },
+        }, AbortSignal.timeout(30000));
+        if (viewer.disposed) return;
+        const event = await vscode.window.showQuickPick(history.events.map(event => ({
+          label: (event.tick ?? "Untimed") + " · " + event.message,
+          description: String(event.attributes?.source ?? ""),
+          event,
+        })), {
+          title: "Recorded objections · " + String(current.attributes?.phase),
+          matchOnDescription: true,
+          placeHolder: history.truncated ? "Recording truncated" : undefined,
+        });
+        if (viewer.disposed) return;
+        if (event) {
+          await browseNativeTransaction(viewer, history, event.event, undefined, { stream: choice.objectionStream });
+          return;
+        }
+      } else if (choice.navigator) {
+        await openTransactionRelations(viewer, recording.filename, id);
+        return;
+      } else if (choice.timeline) {
+        openNativeTimeline(viewer, recording, id, scope);
+        return;
+      } else if (choice.details) {
+        const document = await vscode.workspace.openTextDocument({
+          language: "json",
+          content: JSON.stringify(current, null, 2),
+        });
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+        return;
+      } else if (choice.frame) {
+        const { file, line } = choice.frame;
+        const document = await vscode.workspace.openTextDocument(
+          verificationSource(viewer, recording.filename, file),
+        );
+        const position = new vscode.Position(line - 1, 0);
+        await vscode.window.showTextDocument(document, {
+          selection: new vscode.Range(position, position),
+        });
+        return;
+      } else if (choice.tick !== undefined) {
+        viewer.panel.reveal(viewer.panel.viewColumn, true);
+        await editWaveView(viewer, { action: "cursor", tick: choice.tick, reveal: true }, AbortSignal.timeout(30000));
+        return;
+      }
+    }
+  }
+
+  async function openTransactionRelations(viewer: Viewer, file: string, id: string) {
+    await showTransactionRelations(vscode, file, id, viewer.meta.scale, createVerificationBackend,
+      async (event, boundary) => {
+        const tick = boundary === "start" ? event.tick : event.endTick;
+        if (viewer.disposed || tick === undefined || BigInt(tick) < BigInt(viewer.meta.start) ||
+            BigInt(tick) > BigInt(viewer.meta.end))
+          throw Error("This transaction boundary is outside the open waveform.");
+        viewer.panel.reveal(viewer.panel.viewColumn, true);
+        await editWaveView(viewer, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(30000));
+      }, error => report(error instanceof Error ? error : Error(String(error))), transactionSelections);
+  }
+
+  const transactionMarkOwners = new WeakMap<Viewer, symbol>();
+  const transactionTabs = new WeakMap<Viewer, Set<TransactionTimelineTab>>();
+  const transactionRestorations = new WeakMap<Viewer, AbortController>();
+
+  function openNativeTimeline(
+    viewer: Viewer,
+    recording: Awaited<ReturnType<typeof readVerificationEvents>>,
+    id?: string,
+    scope?: TransactionScope,
+    column?: vscode.ViewColumn,
+  ) {
+    const partial = recording.truncated || recording.invalid > 0 ||
+      recording.coverage?.finalized === false || (recording.coverage?.unaligned ?? 0) > 0;
+    const filename = recording.filename;
+    const saved = !scope && trackLayout(viewer, filename);
+    const existing = saved && [...(transactionTabs.get(viewer) ?? [])].find(tab =>
+      tab.restoreTracks && resolve(tab.filename) === resolve(filename) &&
+      tab.recording === transactionRecording(filename));
+    if (existing && id === undefined) {
+      existing.reveal();
+      return;
+    }
+    const tab = transactionTimeline(viewer, filename, scope, partial).show(recording.events, column, id);
+    if (saved && tab.restoreTracks) {
+      void tab.restoreTracks(saved, new AbortController().signal).catch(error => {
+        if (!viewer.disposed) report(error);
+      });
+    }
+  }
+
+  function transactionTimeline(viewer: Viewer, filename: string, scope?: TransactionScope, partial = false) {
+    const { scale, axis, start, end } = viewer.meta;
+    const open = transactionTabs.get(viewer) ?? new Set<TransactionTimelineTab>();
+    transactionTabs.set(viewer, open);
+    const version = transactionRecording(filename);
+    const scopeKey = (item?: TransactionScope) =>
+      JSON.stringify([item?.stream, item?.start, item?.end, scale]);
+    let clock: TransactionTimelineClock | undefined;
+    if (axis !== "frequency" && axis !== "sweep" && BigInt(start) < BigInt(end)) {
+      const listeners = viewer.transactionTimeListeners ??= new Set();
+      clock = {
+        bounds: { start: String(start), end: String(end) },
+        scale,
+        current() {
+          const view = viewer.document.view;
+          const first = view?.start ?? start;
+          const last = view?.end ?? end;
+          return {
+            start: String(first),
+            end: String(last),
+            cursor: String(viewer.rtlCursor?.tick ?? view?.cursorA ?? first),
+          };
+        },
+        subscribe(change) {
+          listeners.add(change);
+          return { dispose() { listeners.delete(change); } };
+        },
+        apply(change) {
+          if (viewer.disposed || viewer.meta.scale !== scale)
+            return Promise.reject(Error("The synchronized waveform is unavailable."));
+          const args = "cursor" in change ? { action: "cursor", tick: change.cursor }
+            : { action: "window", ...change };
+          return editWaveView(viewer, args, AbortSignal.timeout(30000));
+        },
+        ...(partial || scope?.start !== undefined ? {
+          async readWindow(range, signal) {
+            const operation = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
+            const result = await readVerificationEvents(filename, {
+              backend: createVerificationBackend,
+              kind: "transaction",
+              scale,
+              transactionQuery: { ...range, stream: scope?.stream },
+            }, operation);
+            let overview;
+            if (result.truncated) {
+              const density = await readVerificationEvents(filename, {
+                backend: createVerificationBackend,
+                kind: "transaction",
+                scale,
+                transactionQuery: { ...range, stream: scope?.stream, overviewBins: 128 },
+              }, operation);
+              if ("transactionOverview" in density && density.transactionOverview?.length)
+                overview = {
+                  counts: density.transactionOverview,
+                  partial: density.truncated || density.invalid > 0 || density.coverage?.finalized === false,
+                };
+            }
+            return {
+              events: result.events,
+              overview,
+              partial: result.truncated || result.invalid > 0 ||
+                result.coverage?.finalized === false || (result.coverage?.unaligned ?? 0) > 0,
+            };
+          },
+          async readPage(range, offset, limit, signal) {
+            const result = await readVerificationEvents(filename, {
+              backend: createVerificationBackend,
+              kind: "transaction",
+              scale,
+              limit,
+              transactionQuery: { ...range, stream: scope?.stream, offset },
+            }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+            if (!("transactionOffset" in result) || result.transactionOffset !== offset)
+              throw Error("The FSDB reader does not support paging transaction windows.");
+            return { events: result.events, more: result.truncated };
+          },
+        } : {}),
+      };
+    }
+    function newMark() {
+      const owner = Symbol();
+      return (event?: VerificationEvent) => {
+        if (viewer.disposed) return;
+        const start = parseWaveTick(event?.tick);
+        const timed = scale === viewer.meta.scale && start !== undefined &&
+          viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep";
+        if (timed) transactionMarkOwners.set(viewer, owner);
+        else {
+          if (transactionMarkOwners.get(viewer) !== owner) return;
+          transactionMarkOwners.delete(viewer);
+        }
+        void viewer.ui("markTransactionBoundaries", timed ? { start: String(start), end: event?.endTick } : {})
+          .catch(error => { if (!viewer.disposed) report(error); });
+      };
+    }
+    async function keys(orderKey: string, signal: AbortSignal, query?: TransactionScope) {
+      const result = await readVerificationEvents(filename, {
+        backend: createVerificationBackend, kind: "transaction", scale,
+        transactionQuery: { ...query, orderKey },
+      }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+      if (!("transactionOrderKeys" in result) || !result.transactionOrderKeys)
+        throw Error("The FSDB reader does not support querying transaction keys.");
+      return {
+        keys: result.transactionOrderKeys,
+        partial: result.truncated || result.invalid > 0 || result.coverage?.finalized === false,
+        scaleFs: result.coverage?.scaleFs,
+      };
+    }
+    function assertCurrent() {
+      if (viewer.disposed || viewer.meta.scale !== scale)
+        throw Error("The synchronized waveform is unavailable.");
+      if (transactionRecording(filename) !== version)
+        throw Error("The FSDB recording changed. Reopen the timeline.");
+    }
+    async function readTransactionCatalog(signal?: AbortSignal) {
+      assertCurrent();
+      const timeout = AbortSignal.timeout(30000);
+      const catalog = await readVerificationEvents(filename, {
+        backend: createVerificationBackend, kind: "transaction",
+        transactionQuery: { streamsOnly: true },
+      }, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      assertCurrent();
+      signal?.throwIfAborted();
+      return catalog;
+    }
+    async function listStreams(signal?: AbortSignal) {
+      const catalog = await readTransactionCatalog(signal);
+      return "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
+    }
+    async function pickStreams(title: string, signal?: AbortSignal) {
+      const streams = await listStreams(signal);
+      const cancellation = new vscode.CancellationTokenSource();
+      const cancel = () => cancellation.cancel();
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        const picked = await vscode.window.showQuickPick(streams, {
+          canPickMany: true, title,
+        }, cancellation.token);
+        signal?.throwIfAborted();
+        assertCurrent();
+        return picked;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+        cancellation.dispose();
+      }
+    }
+    const ordering: TransactionTimelineOrdering = {
+      keys: (orderKey, signal) => keys(orderKey, signal, scope),
+      async details(ids, signal) {
+        const result = await readVerificationEvents(filename, {
+          backend: createVerificationBackend, kind: "transaction", scale,
+          limit: ids.length, transactionQuery: { ids },
+        }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+        return result.events;
+      },
+    };
+    async function prepare(definition: VirtualStreamDefinition, signal: AbortSignal, preview = true, rowIds?: Set<string>) {
+      assertCurrent();
+      return prepareVirtualStream(filename, definition, {
+        ...ordering, keys: (key, signal) => keys(key, signal, definition.scope),
+      }, clock, assertCurrent, signal, preview, rowIds);
+    }
+    function virtualDefinitions() {
+      return (viewer.document.virtualStreams ?? []).filter(definition =>
+        resolve(definition.recording ?? viewer.uri.fsPath) === resolve(filename));
+    }
+    function displayDefinition(ref: TransactionTrackRef) {
+      const [kind, name] = ref;
+      return kind === "virtual" ? virtualDefinitions().find(definition => definition.name === name) :
+        { name, scope: { stream: name }, expressions: ["1"] };
+    }
+    async function messageTransactions(definition: VirtualStreamDefinition, signal: AbortSignal, included?: ReadonlySet<string>) {
+      const types = await keys("type", signal, definition.scope);
+      signal.throwIfAborted();
+      assertCurrent();
+      if (types.partial) throw Error("Cannot separate messages with incomplete transaction type coverage.");
+      const ids = new Set<string>();
+      let other = false;
+      for (const [id, type] of types.keys) {
+        if (included && !included.has(id)) continue;
+        if (type?.[1] === "Message" || type?.[1] === "Action") ids.add(id);
+        else other = true;
+      }
+      return { ids, mixed: ids.size > 0 && other };
+    }
+    async function readParentKeys(definition: VirtualStreamDefinition, signal: AbortSignal) {
+      const result = await keys("parents", signal, definition.scope);
+      signal.throwIfAborted();
+      assertCurrent();
+      if (result.partial) throw Error("Cannot assign hierarchy rows with incomplete parent transaction IDs.");
+      return result;
+    }
+    const nativeRows = new Map<string, VerdiTransactionRows>();
+    async function assignDisplayRows(ref: TransactionTrackRef, definition: VirtualStreamDefinition, signal: AbortSignal,
+      parentKeys?: Awaited<ReturnType<typeof readParentKeys>>) {
+      const nativeLayout = isVerdiHierarchyMode(ref[3]);
+      const members = ref[0] === "virtual" ? await prepare(definition, signal, false) : undefined;
+      const [starts, ends, parents] = await Promise.all([
+        keys("start", signal, definition.scope), keys("end", signal, definition.scope),
+        isHierarchyRowMode(ref[3]) && !nativeLayout ? parentKeys ?? readParentKeys(definition, signal) : undefined,
+      ]);
+      signal.throwIfAborted();
+      assertCurrent();
+      if (starts.partial || ends.partial || members?.partial || starts.scaleFs !== ends.scaleFs ||
+          !parseWaveTick(starts.scaleFs))
+        throw Error("Cannot assign display rows with incomplete transaction timing.");
+      const included = members && new Set(members.stream.ids);
+      const messageIds = separatesTransactionMessages(ref[3]) && !nativeLayout ?
+        (await messageTransactions(definition, signal, included)).ids : undefined;
+      const startKeys = included ? starts.keys.filter(([id]) => included.has(id)) : starts.keys;
+      if (nativeLayout) {
+        const mode = ref[3];
+        if (!isVerdiHierarchyMode(mode)) throw Error("Expected a Verdi row layout.");
+        const sha256 = await waveformHash(filename);
+        signal.throwIfAborted();
+        assertCurrent();
+        const home = vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(filename)).get<string>("verdiHome") ||
+          process.env.VERDI_HOME || process.env.NOVAS_HOME;
+        const ids = new Set(startKeys.map(([id]) => id));
+        const previous = trackLayout(viewer, filename)?.verdiRows?.find(row =>
+          row.stream === ref[1] && row.mode === mode && row.waveformSha256 === sha256);
+        const rows = previous ? verifyVerdiTransactionRows(previous.rows, ids) :
+          await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: "Reading Verdi transaction rows · " + ref[1], cancellable: true,
+          }, async (progress, token) => {
+            const cancellation = new AbortController();
+            const listener = token.onCancellationRequested(() => cancellation.abort());
+            if (token.isCancellationRequested) cancellation.abort();
+            try {
+              const operation = AbortSignal.any([signal, cancellation.signal]);
+              return await readNativeVerdiTransactionRows(filename, ref[1], ids, separatesTransactionMessages(mode),
+                home, operation, count => progress.report({ message: count + " / " + ids.size + " transactions" }));
+            } finally {
+              listener.dispose();
+            }
+          });
+        signal.throwIfAborted();
+        assertCurrent();
+        if (rows.length) nativeRows.set(JSON.stringify([ref[1], mode]), {
+          stream: ref[1], mode, waveformSha256: sha256, rows: rows.map(row => [...row]),
+        });
+        return { rows, verdiRowCount: rows.length, scaleFs: starts.scaleFs,
+          starts: new Map(starts.keys), ends: new Map(ends.keys) };
+      }
+      const hierarchy = parents && transactionHierarchyRows(startKeys, ends.keys, parents.keys, messageIds);
+      const rows = hierarchy?.rows ?? transactionDisplayRows(startKeys, ends.keys, messageIds);
+      return { rows, verdiRowCount: hierarchy?.verdiRowCount, scaleFs: starts.scaleFs,
+        starts: new Map(starts.keys), ends: new Map(ends.keys) };
+    }
+    const displayRowCache = new Map<string, Awaited<ReturnType<typeof assignDisplayRows>>>();
+    async function displayRows(ref: TransactionTrackRef, definition: VirtualStreamDefinition, signal: AbortSignal,
+      parentKeys?: Awaited<ReturnType<typeof readParentKeys>>) {
+      assertCurrent();
+      signal.throwIfAborted();
+      const key = JSON.stringify([ref[0], ref[3], definition]);
+      const cached = displayRowCache.get(key);
+      if (cached) return cached;
+      const assigned = await assignDisplayRows(ref, definition, signal, parentKeys);
+      displayRowCache.set(key, assigned);
+      return assigned;
+    }
+    function displayRowLabel(ref: TransactionTrackRef) {
+      if (ref[2] === undefined) return ref[1];
+      const description = ref[3] === "messages" ? "Separate messages · Row " :
+        ref[3] === "verdi-hierarchy-messages" ? "Verdi hierarchy with separate messages · Row " :
+        ref[3] === "verdi-hierarchy" ? "Verdi hierarchy row " :
+        ref[3] === "hierarchy-messages" ? "Hierarchy with separate messages · Row " :
+        ref[3] === "hierarchy" ? "Hierarchy row " : "Display row ";
+      return ref[1] + " · " + description + (ref[2] + 1);
+    }
+    function show(events: VerificationEvent[], column?: vscode.ViewColumn, id?: string,
+      virtual?: Awaited<ReturnType<typeof prepareVirtualStream>>,
+    ) {
+      return showTransactionTimeline(vscode, filename, events, transactionSelections,
+        id => openTransactionRelations(viewer, filename, id),
+        async (id, signal) => {
+          const result = await readVerificationEvents(filename, {
+            backend: createVerificationBackend, kind: "transaction", scale,
+            transactionQuery: { id },
+          }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+          return result.events[0];
+        },
+        error => report(error instanceof Error ? error : Error(String(error))),
+        newMark(), id, virtual?.partial ?? partial, virtual?.clock ?? clock,
+        virtual ? { ...ordering, keys: (key, signal) => keys(key, signal) } : ordering, {
+        open,
+        scope: virtual ? virtualStreamScope(virtual.stream.definition.name) : scopeKey(scope),
+        stream: virtual ? undefined : scope?.stream,
+        nativeScope: scope,
+        column,
+        pickStreams,
+        async pickTracks(selected, signal) {
+          const streams = await listStreams(signal);
+          const refs: TransactionTrackRef[] = [
+            ...streams.map((stream): TransactionTrackRef => ["native", stream]),
+            ...virtualDefinitions().map((definition): TransactionTrackRef => ["virtual", definition.name]),
+          ];
+          const available = new Map(refs.map(ref => [JSON.stringify(ref), ref]));
+          const current = new Set(selected.map(ref => JSON.stringify(ref)));
+          for (const ref of selected) {
+            const key = JSON.stringify(ref);
+            if (!available.has(key)) available.set(key, ref);
+          }
+          const items = [...available].map(([key, ref]) => ({
+            ref, key, label: displayRowLabel(ref),
+            description: ref[0] === "virtual" ? "Virtual stream" : "Native stream",
+            picked: current.has(key),
+          }));
+          const picked = await vscode.window.showQuickPick(items, {
+            canPickMany: true, title: "Choose tracks for the transaction timeline",
+          });
+          if (!picked || signal.aborted) return;
+          const keys = new Set(picked.map(item => item.key));
+          return [...selected.filter(ref => keys.has(JSON.stringify(ref))),
+            ...picked.filter(item => !current.has(item.key)).map(item => item.ref)];
+        },
+        async countDisplayRows(ref, signal, mode) {
+          const definition = displayDefinition(ref);
+          if (!definition) throw Error("Stream is unavailable in this recording.");
+          const sample: TransactionTrackRef = mode ? [ref[0], ref[1], 0, mode] : ref;
+          return (await displayRows(sample, definition, signal)).rows.length;
+        },
+        async hierarchyLayout(ref, signal, mode = "hierarchy") {
+          const definition = displayDefinition(ref);
+          if (!definition) return;
+          if (isVerdiHierarchyMode(mode)) {
+            const row: TransactionTrackRef = [ref[0], ref[1], 0, mode];
+            const { rows } = await displayRows(row, definition, signal);
+            return { rowCount: rows.length, verdiRowCount: rows.length };
+          }
+          const parents = await readParentKeys(definition, signal);
+          const ids = new Set(parents.keys.map(([id]) => id));
+          if (!parents.keys.some(([, entry]) => entry?.[1].split(",").some(id => ids.has(id)))) return;
+          const row: TransactionTrackRef = [ref[0], ref[1], 0, mode];
+          const layout = await displayRows(row, definition, signal, parents);
+          return { rowCount: layout.rows.length, verdiRowCount: layout.verdiRowCount ?? 0 };
+        },
+        async hasMixedMessageRows(ref, signal) {
+          const definition = displayDefinition(ref);
+          if (!definition) return false;
+          const members = ref[0] === "virtual" ? await prepare(definition, signal, false) : undefined;
+          if (members?.partial) throw Error("Cannot check message rows with incomplete transaction coverage.");
+          return (await messageTransactions(definition, signal, members && new Set(members.stream.ids))).mixed;
+        },
+        async readRelationNames(signal) {
+          const catalog = await readTransactionCatalog(signal);
+          return "transactionRelationNames" in catalog ? catalog.transactionRelationNames ?? [] : [];
+        },
+        async readRelatedTracks(id, roles, signal) {
+          assertCurrent();
+          const operation = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
+          const records = new Map<string, VerificationEvent>();
+          const links = new Map<string, ReturnType<typeof linksFor>>();
+          const attempted = new Set<string>();
+          let incomplete = false;
+          const read = (ids: string[]) => readVerificationEvents(filename, {
+            backend: createVerificationBackend, kind: "transaction", scale,
+            limit: ids.length, transactionQuery: ids.length === 1 ? { id: ids[0] } : { ids },
+          }, operation);
+          const collect = (result: Awaited<ReturnType<typeof read>>, requested: string[]) => {
+            incomplete ||= Boolean(result.truncated || result.invalid || result.coverage?.finalized === false);
+            const expected = new Set(requested);
+            const relations = "relations" in result ? result.relations ?? [] : [];
+            for (const event of result.events) {
+              const native = event.nativeTransaction;
+              if (!native?.stream || !expected.delete(native.id)) continue;
+              records.set(native.id, event);
+              links.set(native.id, linksFor(native.id, relations));
+            }
+            incomplete ||= expected.size > 0;
+          };
+          async function readOne(target: string) {
+            try {
+              collect(await read([target]), [target]);
+            } catch (error) {
+              operation.throwIfAborted();
+              if (!(error instanceof Error) || !error.message.startsWith("FSDB transaction ID not found or unreadable:"))
+                throw error;
+              incomplete = true;
+            }
+          }
+          async function load(ids: Iterable<string>) {
+            const pending = [...new Set(ids)].filter(target => !attempted.has(target));
+            for (const target of pending) attempted.add(target);
+            for (let offset = 0; offset < pending.length; offset += 512) {
+              const batch = pending.slice(offset, offset + 512);
+              if (batch.length === 1) {
+                await readOne(batch[0]);
+                continue;
+              }
+              const result = await read(batch);
+              if ("idBatchApplied" in result && result.idBatchApplied) collect(result, batch);
+              else for (const target of batch) await readOne(target);
+            }
+          }
+          const adjacent = (target: string, role: string) =>
+            (links.get(target) ?? []).filter(link => link.role === role).map(link => link.id);
+          await load([id]);
+          if (!records.has(id)) throw Error("The selected transaction could not be read.");
+          const targets = new Set<string>();
+          for (const role of roles) {
+            if (role === "All ancestors" || role === "All descendants") {
+              const incoming = role === "All ancestors";
+              const directions = incoming ? ["Parent", "Predecessor"] : ["Child", "Successor"];
+              // A Verdi ancestor or descendant path follows one relation family throughout.
+              for (const direction of directions) {
+                const seen = new Set([id]);
+                let frontier = [id];
+                while (frontier.length) {
+                  const next = new Set(frontier.flatMap(target => adjacent(target, direction))
+                    .filter(target => !seen.has(target)));
+                  for (const target of next) {
+                    seen.add(target);
+                    targets.add(target);
+                  }
+                  await load(next);
+                  frontier = [...next];
+                }
+              }
+            } else if (role === "Siblings") {
+              const parents = adjacent(id, "Parent");
+              await load(parents);
+              for (const parent of parents)
+                for (const sibling of adjacent(parent, "Child")) targets.add(sibling);
+            } else if (role.startsWith("From ") || role.startsWith("To ")) {
+              const from = role.startsWith("From ");
+              const name = role.slice(from ? 5 : 3);
+              const endpoint = from ? "Master" : "Slave";
+              for (const link of links.get(id) ?? [])
+                if (link.role === endpoint && link.name === name) targets.add(link.id);
+            } else {
+              for (const target of adjacent(id, role)) targets.add(target);
+            }
+          }
+          targets.delete(id);
+          await load(targets);
+          operation.throwIfAborted();
+          assertCurrent();
+          return {
+            endpoints: [...targets].flatMap(target => {
+              const event = records.get(target);
+              return event ? [event] : [];
+            }),
+            incomplete,
+          };
+        },
+        async readTracks(refs, signal) {
+          const sources: TransactionTrackSource[] = [];
+          const nativeNames = refs.some(([kind]) => kind === "native") ? new Set(await listStreams(signal)) : new Set();
+          for (const ref of refs) {
+            signal.throwIfAborted();
+            const [kind, name, row] = ref;
+            let label = displayRowLabel(ref);
+            const definition = kind === "virtual" || nativeNames.has(name) ? displayDefinition(ref) : undefined;
+            try {
+              if (!definition) throw Error("Stream is unavailable in this recording.");
+              let rowIds: Set<string> | undefined;
+              let reader: TransactionTimelineClock | undefined;
+              if (row !== undefined) {
+                const assigned = await displayRows(ref, definition, signal);
+                rowIds = assigned.rows[row] ?? new Set<string>();
+                const ids = [...rowIds];
+                if (clock) reader = virtualStreamClock(clock, ids, {
+                  keys: ids.map(id => [id, assigned.starts.get(id) ?? null]),
+                  partial: false, scaleFs: assigned.scaleFs,
+                }, {
+                  keys: ids.map(id => [id, assigned.ends.get(id) ?? null]),
+                  partial: false, scaleFs: assigned.scaleFs,
+                }, ordering.details, false);
+                if (ref[3] === undefined && assigned.rows.length === 1 && row === 0 && !refs.some(ref =>
+                  ref[0] === kind && ref[1] === name && ref[2] === undefined)) label = name;
+              } else {
+                reader = kind === "virtual" ? (await prepare(definition, signal, false)).clock :
+                  transactionTimeline(viewer, filename, { stream: name }, true).clock;
+              }
+              if (!reader?.readWindow) throw Error("Stream is unavailable in this recording.");
+              sources.push({
+                ref, label, transactionIds: rowIds, readWindow: reader.readWindow, readPage: reader.readPage,
+                async filter(expressions, signal) {
+                  const input = { ...definition, expressions: kind === "virtual" ?
+                    [...definition.expressions, ...expressions] : expressions };
+                  const filtered = await prepare(input, signal, false, rowIds);
+                  if (!filtered.clock?.readWindow) throw Error("Stream timing is unavailable.");
+                  return filtered.clock;
+                },
+              });
+            } catch (error) {
+              signal.throwIfAborted();
+              sources.push({ ref, label, async readWindow() { throw error; } });
+            }
+          }
+          assertCurrent();
+          return sources;
+        },
+        saveTracks(refs, conditions, collapsed, text) {
+          saveTrackLayout(viewer, filename, refs, conditions, collapsed, text, [...nativeRows.values()]);
+        },
+        async createVirtualStream(definition, column, signal) {
+          const baseline = transactionRestorations.get(viewer);
+          const saved = () => viewer.document.virtualStreams ?? [];
+          const exists = () => saved().some(item => item.name === definition.name);
+          if (exists()) throw Error("A virtual stream with this name already exists.");
+          const entry = { ...definition, recording: filename === viewer.uri.fsPath ? undefined : filename };
+          const result = await prepare(entry, signal);
+          signal.throwIfAborted();
+          if (baseline !== transactionRestorations.get(viewer))
+            throw Error("The waveform project changed. Create the virtual stream again.");
+          if (exists()) throw Error("A virtual stream with this name already exists.");
+          if (!result.stream.ids.length)
+            throw Error(result.partial ? "No matching transactions in the available data." : "No matching transactions.");
+          changeVirtualStreams(viewer, [...saved(), entry]);
+          show(result.events, column, undefined, result);
+        },
+        async reopenVirtualStreams(column, signal) {
+          const definitions = viewer.document.virtualStreams;
+          if (!definitions?.length) {
+            void vscode.window.showInformationMessage("No FSDB virtual streams in this project.");
+            return;
+          }
+          const selected = await vscode.window.showQuickPick(definitions.map(definition => ({
+            label: definition.name, description: definition.recording, definition,
+          })), { title: "Open FSDB virtual stream" });
+          if (selected && !signal.aborted && viewer.document.virtualStreams?.includes(selected.definition))
+            await reopenVirtualStream(viewer, selected.definition, column, signal);
+        },
+        removeVirtualStream(name) {
+          const definitions = viewer.document.virtualStreams;
+          if (definitions?.some(definition => definition.name === name)) {
+            const remaining = definitions.filter(definition => definition.name !== name);
+            changeVirtualStreams(viewer, remaining.length ? remaining : undefined);
+          }
+          for (const tab of [...open]) if (tab.virtual === name) tab.dispose();
+        },
+        async openStreams(column) {
+          const picked = await pickStreams("Open FSDB transaction streams in tabs");
+          for (const stream of picked ?? []) {
+            assertCurrent();
+            const next = { ...scope, stream };
+            const existing = [...open].find(tab => tab.recording === version && tab.scope === scopeKey(next));
+            if (existing) {
+              existing.reveal();
+              continue;
+            }
+            const result = await readVerificationEvents(filename, {
+              backend: createVerificationBackend, kind: "transaction", scale, transactionQuery: next,
+            }, AbortSignal.timeout(30000));
+            assertCurrent();
+            const alreadyOpen = [...open].find(tab => tab.recording === version && tab.scope === scopeKey(next));
+            if (alreadyOpen) alreadyOpen.reveal();
+            else openNativeTimeline(viewer, result, undefined, next, column);
+          }
+        },
+      }, virtual?.stream);
+    }
+    return { clock, prepare, show };
+  }
+
+  function trackLayout(viewer: Viewer, filename: string) {
+    const path = resolve(filename);
+    return viewer.document.transactionTrackLayouts?.find(layout =>
+      resolve(layout.recording ?? viewer.uri.fsPath) === path);
+  }
+
+  function saveTrackLayout(
+    viewer: Viewer, filename: string, tracks: TransactionTrackRef[], conditions?: TransactionTrackConditions[],
+    collapsed?: TransactionTrackRef[], text?: TransactionTrackText | null, nativeRows: VerdiTransactionRows[] = [],
+  ) {
+    const document = viewer.document;
+    const previous = trackLayout(viewer, filename);
+    const keys = new Set(tracks.map(track => JSON.stringify(track)));
+    const savedConditions = conditions ?? previous?.conditions?.filter(item =>
+      !item.track || keys.has(JSON.stringify(item.track)));
+    const savedCollapsed = collapsed ?? previous?.collapsed?.filter(ref => keys.has(JSON.stringify(ref)));
+    const streams = new Set(tracks.map(([kind, name]) => JSON.stringify([kind, name])));
+    const chosenText = text === undefined ? previous?.text : text;
+    const savedText = chosenText && {
+      ...chosenText, streams: chosenText.streams.filter(entry => streams.has(JSON.stringify(entry.stream))),
+    };
+    const nativeByStream = new Map([...(previous?.verdiRows ?? []), ...nativeRows].map(entry =>
+      [JSON.stringify([entry.stream, entry.mode]), entry]));
+    const savedNativeRows = [...nativeByStream.values()].filter(entry =>
+      tracks.some(ref => ref[0] === "native" && ref[1] === entry.stream && ref[3] === entry.mode));
+    if (JSON.stringify(previous?.tracks ?? []) === JSON.stringify(tracks) &&
+        JSON.stringify(previous?.conditions ?? []) === JSON.stringify(savedConditions ?? []) &&
+        JSON.stringify(previous?.collapsed ?? []) === JSON.stringify(savedCollapsed ?? []) &&
+        JSON.stringify(previous?.text ?? null) === JSON.stringify(savedText ?? null) &&
+        JSON.stringify(previous?.verdiRows ?? []) === JSON.stringify(savedNativeRows)) return;
+    const remaining = (document.transactionTrackLayouts ?? []).filter(layout => layout !== previous);
+    if (tracks.length || savedConditions?.length || savedText) remaining.push({
+      recording: resolve(filename) === resolve(viewer.uri.fsPath) ? undefined : filename,
+      tracks,
+      ...(savedConditions?.length && { conditions: savedConditions }),
+      ...(savedCollapsed?.length && { collapsed: savedCollapsed }),
+      ...(savedText && { text: savedText }),
+      ...(savedNativeRows.length && { verdiRows: savedNativeRows }),
+    });
+    document.transactionTrackLayouts = remaining.length ? remaining : undefined;
+    document.dirty = true;
+    projectChanges.fire({ document });
+  }
+
+  async function restoreTrackLayouts(viewer: Viewer, signal: AbortSignal) {
+    const layoutFiles = new Set<string>();
+    for (const layout of viewer.document.transactionTrackLayouts ?? []) {
+      if (signal.aborted || viewer.disposed) return;
+      const filename = layout.recording ?? viewer.uri.fsPath;
+      layoutFiles.add(resolve(filename));
+      try {
+        const version = transactionRecording(filename);
+        let tab = [...(transactionTabs.get(viewer) ?? [])].find(item => item.restoreTracks &&
+          resolve(item.filename) === resolve(filename) && item.recording === version);
+        if (!tab) {
+          const result = await readVerificationEvents(filename, {
+            backend: createVerificationBackend, kind: "transaction", scale: viewer.meta.scale,
+          }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+          if (viewer.disposed || signal.aborted) return;
+          if (transactionRecording(filename) !== version) throw Error("The FSDB recording changed.");
+          const partial = result.truncated || result.invalid > 0 || result.coverage?.finalized === false ||
+            (result.coverage?.unaligned ?? 0) > 0;
+          tab = transactionTimeline(viewer, filename, undefined, partial)
+            .show(result.events, viewer.panel.viewColumn === vscode.ViewColumn.One ?
+              vscode.ViewColumn.Two : undefined);
+        }
+        await tab.restoreTracks?.(layout, signal);
+      } catch (error) {
+        if (!signal.aborted && !viewer.disposed)
+          report(Error("Cannot restore FSDB track layout: " + (error instanceof Error ? error.message : String(error))));
+      }
+    }
+    if (signal.aborted || viewer.disposed) return;
+    for (const tab of transactionTabs.get(viewer) ?? []) {
+      if (tab.restoreTracks && !layoutFiles.has(resolve(tab.filename)))
+        await tab.restoreTracks({ tracks: [] }, signal);
+    }
+  }
+
+  function changeVirtualStreams(viewer: Viewer, definitions: VirtualStreamDefinition[] | undefined) {
+    const document = viewer.document;
+    document.virtualStreams = definitions;
+    document.dirty = true;
+    projectChanges.fire({ document });
+  }
+
+  async function reopenVirtualStream(
+    viewer: Viewer, definition: VirtualStreamDefinition, column: vscode.ViewColumn | undefined,
+    signal: AbortSignal,
+  ) {
+    const filename = definition.recording ?? viewer.uri.fsPath;
+    if (!isFsdb(filename)) throw Error("Select an FSDB transaction recording.");
+    const version = transactionRecording(filename);
+    const existing = () => [...(transactionTabs.get(viewer) ?? [])].find(tab =>
+      tab.recording === version && tab.virtual === definition.name);
+    const open = existing();
+    if (open) {
+      open.reveal();
+      return;
+    }
+    const timeline = transactionTimeline(viewer, filename);
+    const result = await timeline.prepare(definition, signal);
+    if (signal.aborted || viewer.disposed || !viewer.document.virtualStreams?.includes(definition)) return;
+    const alreadyOpen = existing();
+    if (alreadyOpen) alreadyOpen.reveal();
+    else timeline.show(result.events, column, undefined, result);
+  }
+
+  async function restoreVirtualStreams(viewer: Viewer) {
+    transactionRestorations.get(viewer)?.abort();
+    const operation = new AbortController();
+    transactionRestorations.set(viewer, operation);
+    for (const tab of [...(transactionTabs.get(viewer) ?? [])]) if (tab.virtual) tab.dispose();
+    for (const definition of viewer.document.virtualStreams ?? []) {
+      if (viewer.disposed || operation.signal.aborted) return;
+      try {
+        await reopenVirtualStream(viewer, definition, viewer.panel.viewColumn === vscode.ViewColumn.One ?
+          vscode.ViewColumn.Two : undefined, operation.signal);
+      } catch (error) {
+        if (!operation.signal.aborted && !viewer.disposed)
+          report(Error("Cannot restore FSDB virtual stream " + definition.name + ": " +
+            (error instanceof Error ? error.message : String(error))));
+      }
+    }
+    await restoreTrackLayouts(viewer, operation.signal);
+  }
+
+  function closeVirtualStreamTabs(viewer: Viewer) {
+    transactionRestorations.get(viewer)?.abort();
+    for (const tab of [...(transactionTabs.get(viewer) ?? [])]) if (tab.virtual) tab.dispose();
+  }
+
   for (const [id, handler] of Object.entries({
     debugLayout: () => applyDebugLayout(getCurrent(), true),
     configureLayout: async () => {
@@ -155,6 +1306,1879 @@ export function registerWaveCommands(
     zoomOut: () => executeTcl(getCurrent(), "wvZoomOut"),
     nextEdge: () => executeTcl(getCurrent(), "wvSearchNext"),
     previousEdge: () => executeTcl(getCurrent(), "wvSearchPrev"),
+    traceFirstUnknown: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA, selected } = (await viewer.ui("clipContext")) as {
+        cursorA: number;
+        selected: Signal[];
+      };
+      const signals = selected
+        .filter((signal) => signal.supported && !signal.real)
+        .map((signal) =>
+          [signal.scope, label({ ...signal, displayName: undefined })]
+            .filter(Boolean)
+            .join("."),
+        );
+      const signal =
+        signals.length === 1
+          ? signals[0]
+          : await vscode.window.showQuickPick(signals, {
+              title: "Find first observed X through cursor A",
+            });
+      if (!signal) return;
+      const operation = AbortSignal.timeout(30000);
+      const event = await firstUnknown(
+        viewer,
+        signal,
+        undefined,
+        String(cursorA),
+        operation,
+      );
+      if (!event) {
+        void vscode.window.showInformationMessage(
+          "No entrance into X was observed through cursor A.",
+        );
+        return;
+      }
+      await editWaveView(
+        viewer,
+        { action: "cursor", tick: event.tick, reveal: true },
+        operation,
+      );
+      if (!viewer.disposed && (viewer.kdb || (await viewer.attachKdb())))
+        await showSignalTrace(
+          viewer,
+          signal,
+          "context",
+          event.tick,
+          undefined,
+          event.changeOrder,
+        );
+    },
+    traceXCausesByDeclarationAtCursor: () =>
+      vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration"),
+    traceContentionByTimeRange: async (options?: { from: string; to: string; executionLog?: string }) => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA, cursorB, start, end, selected } = (await viewer.ui("clipContext")) as {
+        cursorA: WaveTick; cursorB: WaveTick | null; start: WaveTick; end: WaveTick; selected: Signal[];
+      };
+      const signals = selected.filter(signal => signal.supported && !signal.real)
+        .map(signal => [signal.scope, label({ ...signal, displayName: undefined })].filter(Boolean).join("."));
+      if (!signals.length) throw Error("Select a dumped digital signal.");
+      const signal = signals.length === 1 ? signals[0] : await vscode.window.showQuickPick(signals, {
+        title: "Select a net for contention analysis",
+      });
+      if (!signal || viewer.disposed) return;
+
+      if (!options) {
+        const bounds = cursorB === null ? [start, end] : cursorRange(cursorA, cursorB);
+        const from = await vscode.window.showInputBox({
+          title: "Contention by time range", prompt: "First tick", value: String(bounds[0]),
+          validateInput: value => validateTick(value, BigInt(viewer.meta.start), BigInt(viewer.meta.end)),
+        });
+        if (from === undefined) return;
+        const to = await vscode.window.showInputBox({
+          title: "Contention by time range", prompt: "Last tick", value: String(bounds[1]),
+          validateInput: value => validateTick(value, BigInt(from), BigInt(viewer.meta.end)),
+        });
+        if (to === undefined) return;
+        const evidence = await vscode.window.showQuickPick([
+          { label: "Use execution recording…", recorded: true },
+          { label: "Use waveform and RTL", recorded: false },
+        ], { title: "Contention evidence" });
+        if (!evidence) return;
+        const executionLog = evidence.recorded ? (await vscode.window.showOpenDialog({
+          openLabel: "Use Execution Recording", filters: { "Execution recordings": ["jsonl"] },
+          canSelectMany: false,
+        }))?.[0]?.fsPath : undefined;
+        if (evidence.recorded && !executionLog) return;
+        options = { from, to, executionLog };
+      }
+      if (viewer.disposed) return;
+      const query = { signal, ...options };
+      const scan = (resumeFrom?: { tick: string; changeOrder?: number; driverSample?: true }) => vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title: "Scanning contention", cancellable: true,
+      }, async (_progress, token) => {
+        const controller = new AbortController();
+        const subscription = token.onCancellationRequested(() => controller.abort());
+        try {
+          return await traceContentionRange(viewer, { ...query, resumeFrom },
+            AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]));
+        } catch (error) {
+          if (!controller.signal.aborted) throw error;
+        } finally {
+          subscription.dispose();
+        }
+      });
+      type Report = NonNullable<Awaited<ReturnType<typeof scan>>>;
+      type Item = vscode.QuickPickItem & { cause?: Report["incidents"][number]; more?: true };
+      const schematicButton = { iconPath: new vscode.ThemeIcon("type-hierarchy"), tooltip: "Open contention schematic" };
+      let page = await scan();
+      const items: Item[] = [];
+      while (page && !viewer.disposed) {
+        const confirmed = [...page.incidents, ...(page.driverChanges ?? []), ...(page.indeterminateSwitches ?? [])];
+        items.push(...confirmed.map(cause => ({
+          label: cause.signal,
+          description: [
+            `tick ${cause.tick}`, cause.changeOrder && `change ${cause.changeOrder}`,
+            cause.driverSampleOrder && `driver observation ${cause.driverSampleOrder}`,
+            cause.afterChangeOrder === 0 && "Before the first value change",
+            ("carriedIntoRangeAt" in cause && cause.carriedIntoRangeAt) &&
+              `X still present at range start ${cause.carriedIntoRangeAt}`,
+            page?.driverChanges?.includes(cause) && "Drivers changed while X",
+            (cause.reason === "indeterminateSwitch" || cause.reason === "mixedContention") &&
+              xCauseReasonLabel(cause.reason),
+            cause.binaryBlockedDrivers?.length && "Conflicting binary switch controls",
+            cause.binaryBlockedDriverPairs?.length && "Opposite drivers cannot conduct together",
+          ].filter(Boolean).join(" · "),
+          detail: cause.continuousDrivers?.map(driver =>
+            [driver.port ?? driver.primitive ?? driver.net, `${basename(driver.file)}:${driver.line} = ${driver.value}`].filter(Boolean).join(" · ")).join(" · "),
+          buttons: cause.continuousDrivers?.length ? [schematicButton] : undefined,
+          cause,
+        })), ...page.unresolved.map(({ tick, changeOrder, signals, gaps }) => ({
+          label: `Unresolved X at tick ${tick}${changeOrder ? ` · change ${changeOrder}` : ""}`,
+          detail: [...signals, ...gaps].join(" · "),
+        })));
+        if (page.driverHistoryGap) items.push({ label: "Driver evidence gap", detail: page.driverHistoryGap });
+        items.sort(({ cause: left }, { cause: right }) => {
+          if (!left || !right) return Number(!left) - Number(!right);
+          return BigInt(left.tick) < BigInt(right.tick) ? -1 : BigInt(left.tick) > BigInt(right.tick) ? 1 :
+            (left.changeOrder ?? left.afterChangeOrder ?? Number.MAX_SAFE_INTEGER) -
+              (right.changeOrder ?? right.afterChangeOrder ?? Number.MAX_SAFE_INTEGER) ||
+            Number(left.changeOrder === undefined) - Number(right.changeOrder === undefined);
+        });
+        const { choice, schematic } = await pick([
+          ...items,
+          ...(page.nextOnset ? [{ label: "$(arrow-down) Load more occurrences", more: true } as const] : []),
+          ...(!items.length && !page.nextOnset ? [{ label: "No contention found in the time range" }] : []),
+        ], `${signal} · Contention from ${options.from} to ${options.to}`);
+        if (!choice || viewer.disposed) return;
+        if (choice.cause) {
+          const { signal, tick, changeOrder } = choice.cause;
+          await editWaveView(viewer, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(10000));
+          if ((schematic || choice.cause.driverSampleOrder) && choice.cause.continuousDrivers)
+            showContentionSchematic(viewer, { ...choice.cause, continuousDrivers: choice.cause.continuousDrivers });
+          else if (!viewer.disposed && (viewer.kdb || (await viewer.attachKdb())))
+            await showSignalTrace(viewer, signal, "context", tick, undefined, changeOrder);
+          return;
+        }
+        if (!choice.more || !page.nextOnset) return;
+        page = await scan(page.nextOnset);
+      }
+
+      function pick(entries: Item[], title: string) {
+        return new Promise<{ choice?: Item; schematic?: true }>(resolve => {
+          const menu = vscode.window.createQuickPick<Item>();
+          menu.title = title;
+          menu.matchOnDetail = true;
+          menu.items = entries;
+          menu.onDidAccept(() => {
+            resolve({ choice: menu.selectedItems[0] });
+            menu.hide();
+          });
+          menu.onDidTriggerItemButton(({ item }) => {
+            resolve({ choice: item, schematic: true });
+            menu.hide();
+          });
+          menu.onDidHide(() => {
+            resolve({});
+            menu.dispose();
+          });
+          menu.show();
+        });
+      }
+
+      function validateTick(value: string, lower: bigint, upper: bigint) {
+        const tick = parseWaveTick(value);
+        return tick !== undefined && tick >= lower && tick <= upper
+          ? undefined : `Enter an integer tick from ${lower} to ${upper}.`;
+      }
+    },
+    traceXCausesWithExecutionAtCursor: async (executionLog?: string) => {
+      const recording = executionLog ?? (await vscode.window.showOpenDialog({
+        openLabel: "Use Execution Recording",
+        filters: { "Execution recordings": ["jsonl"] },
+        canSelectMany: false,
+      }))?.[0]?.fsPath;
+      if (recording)
+        await vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration", recording);
+    },
+    traceXCausesAtCursor: async (presentation?: "declaration", executionLog?: string) => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA, selected } = (await viewer.ui("clipContext")) as {
+        cursorA: number | string;
+        selected: Signal[];
+      };
+      const signals = selected.filter(signal => signal.supported && !signal.real)
+        .map(signal => [signal.scope, label({ ...signal, displayName: undefined })].filter(Boolean).join("."));
+      const signal = signals.length === 1 ? signals[0] : await vscode.window.showQuickPick(signals, {
+        title: "Select an X signal at cursor A",
+      });
+      if (!signal || viewer.disposed) return;
+      const tick = String(cursorA);
+      const events = await orderedWaveEvents(viewer, signal, tick, AbortSignal.timeout(30000));
+      let changeOrder: number | undefined;
+      if (events.ordered && !events.truncated && events.changes.length > 1) {
+        const event = await vscode.window.showQuickPick([
+          { label: "End-of-tick value · " + (events.stable ?? "unavailable"), order: undefined },
+          ...events.changes.map(change => ({
+            label: "Change " + change.order + " · " + (change.value ?? "unavailable"),
+            order: change.order,
+          })),
+        ], { title: signal + " @ " + tick + " ticks" });
+        if (!event || viewer.disposed) return;
+        changeOrder = event.order;
+      }
+      let page = await traceXCauses(viewer, { signal, tick, changeOrder, maxCauses: 1, presentation, executionLog },
+        AbortSignal.timeout(60000));
+      const title = `${signal} · X causes at ${tick}${changeOrder === undefined ? "" : " · change " + changeOrder}`;
+      const rows = [...page.causes];
+      const strengthNames: Record<number, string> = { 1: "high-Z", 2: "small", 4: "medium",
+        8: "weak", 16: "large", 32: "pull", 64: "strong", 128: "supply" };
+      const driverDetail = ({ continuousDrivers }: XCausePage["causes"][number]) =>
+        continuousDrivers?.slice(0, 4).map(driver =>
+          [driver.port ?? driver.primitive ?? driver.net, `${basename(driver.file)}:${driver.line} = ${driver.value}`,
+            driver.sourceStrength && `${strengthNames[driver.sourceStrength]} → ${strengthNames[driver.strength]}`]
+            .filter(Boolean).join(" · ")).join(" · ");
+      while (!viewer.disposed) {
+        const choice = await vscode.window.showQuickPick<vscode.QuickPickItem & {
+          cause?: XCausePage["causes"][number];
+        }>([
+          ...rows.map(cause => {
+            const site = cause.sameValueForce ?? cause.sameValueAssignment;
+            return {
+              label: cause.signal,
+              description: [cause.members || cause.evidence === "declarationRange" ? `declaration change at ${cause.tick}` : cause.tick, cause.value,
+                cause.outputBits?.length ? `output bits ${cause.outputBits.join(", ")}` : undefined,
+                xCauseReasonLabel(cause.reason),
+                cause.binaryBlockedDrivers?.length && "Conflicting binary switch controls",
+                cause.binaryBlockedDriverPairs?.length && "Opposite drivers cannot conduct together",
+                cause.recordedOverride &&
+                  `Recorded ${cause.recordedOverride.kind} at ${cause.recordedOverride.tick}`,
+                cause.sameValueAssignment &&
+                  `Same-value assignment entered at ${cause.sameValueAssignment.tick}`,
+                cause.sameValueForce && `Same-value force at ${cause.sameValueForce.tick}`,
+                cause.evidence === "temporalCandidate" ? "possible" : undefined,
+                cause.evidence === "declarationRange" ? "Declaration range only" : undefined]
+                .filter(Boolean).join(" · "),
+              detail: site ? `${site.file}:${site.line}` : driverDetail(cause),
+              cause,
+            };
+          }),
+          ...(page.continuationCursor ? [{ label: "Trace next X cause" }] : []),
+          ...page.gaps.map(gap => ({ label: gap, description: "Evidence gap" })),
+        ], { title, matchOnDescription: true });
+        if (!choice || viewer.disposed) return;
+        if (choice.cause) {
+          const { members } = choice.cause;
+          const cause = members && members.length > 1
+            ? (await vscode.window.showQuickPick(members.map(member => ({
+              label: member.signal,
+              description: [member.tick, member.value, member.sameValueForce &&
+                `Same-value force at ${member.sameValueForce.tick}`].filter(Boolean).join(" · "),
+              detail: member.sameValueForce ? `${member.sameValueForce.file}:${member.sameValueForce.line}` : driverDetail(member),
+              member,
+            })), { title: `${choice.cause.signal} · Select source bit transition` }))?.member
+            : members?.[0] ?? choice.cause;
+          if (!cause || viewer.disposed) return;
+          await editWaveView(viewer, { action: "cursor", tick: cause.tick, reveal: true }, AbortSignal.timeout(10000));
+          if ((cause.reason === "indeterminateSwitch" || cause.reason === "mixedContention") && cause.continuousDrivers)
+            showContentionSchematic(viewer, { ...cause, continuousDrivers: cause.continuousDrivers });
+          else if (cause.evidence !== "declarationRange" && (viewer.kdb || (await viewer.attachKdb())))
+            await showSignalTrace(viewer, cause.signal, "context", cause.tick, undefined, cause.changeOrder);
+          return;
+        }
+        if (choice.label === "Trace next X cause" && page.continuationCursor) {
+          page = await traceXCauses(viewer, { continuationCursor: page.continuationCursor, maxCauses: 1 },
+            AbortSignal.timeout(60000));
+          rows.push(...page.causes);
+        }
+      }
+    },
+    traceRecurringUnknownSources: () =>
+      vscode.commands.executeCommand("waveWorkbench.traceSharedUnknownSources", true),
+    traceSharedUnknownSources: async (recurring?: boolean) => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA, selected } = (await viewer.ui("clipContext")) as {
+        cursorA: number;
+        selected: Signal[];
+      };
+      const signals = selected
+        .filter((signal) => signal.supported && !signal.real)
+        .map((signal) =>
+          [signal.scope, label({ ...signal, displayName: undefined })]
+            .filter(Boolean)
+            .join("."),
+        );
+      if (signals.length < 2 || signals.length > 32)
+        throw Error("Select 2–32 dumped digital signals.");
+      const query = { signals, tick: String(cursorA), ...(recurring === true && { maxOnsetsPerSignal: 8 }) };
+      let summary = await traceUnknownSummary(viewer, query, AbortSignal.timeout(60000));
+      type Cause = UnknownTraceSummary["possibleCauses"][number];
+      type Item = vscode.QuickPickItem & {
+        transition?: { tick: string; changeOrder?: number } | null;
+        children?: Item[];
+        loadMore?: true;
+        save?: true;
+      };
+      const faninButton = { iconPath: new vscode.ThemeIcon("list-tree"), tooltip: "Add fan-in signals to waveform" };
+      const causeEntry = (cause: Cause): Item => ({
+          label: [cause.instance, cause.signal].filter(Boolean).join("."),
+          description: [
+            cause.tick,
+            cause.changeOrder === undefined ? undefined : `change ${cause.changeOrder}`,
+            cause.value,
+            cause.kinds.join(", "),
+          ].filter(Boolean).join(" · "),
+          detail: cause.symptoms.join(", "),
+          transition: cause,
+          buttons: [faninButton],
+      });
+      const entries = (): Item[] => [
+        ...(summary.causeGroups?.map(group => group.occurrences.length === 1
+        ? causeEntry(group.occurrences[0])
+        : {
+          label: [group.instance, group.signal].filter(Boolean).join("."),
+          description: `${group.occurrences.length} occurrences · ${group.kinds.join(", ")}`,
+          detail: [...new Set(group.occurrences.flatMap(cause => cause.symptoms))].join(", "),
+          children: group.occurrences.map(causeEntry),
+        } satisfies Item) ?? summary.possibleCauses.map(causeEntry)),
+        ...summary.symptoms.map(({ signal, firstUnknown, coverage, error, pessimism, onsets, truncated }) => ({
+          label: signal,
+          description: onsets?.length
+            ? `${onsets.length} X onsets${truncated ? " · more available" : ""}` : firstUnknown?.tick ?? "",
+          detail: error ?? (pessimism
+            ? `Possible X pessimism · ${pessimism.observed.toUpperCase()} → ${pessimism.binaryCompletions.toUpperCase()} across binary completions`
+            : firstUnknown === null ? "No X transition observed" : coverage?.reasons.join(", ") || "Observed X"),
+          transition: firstUnknown,
+          children: onsets && onsets.length > 1 ? onsets.map(({ observed, error: onsetError }) => ({
+            label: signal,
+            description: [observed.tick, observed.changeOrder === undefined ? undefined : `change ${observed.changeOrder}`, observed.value]
+              .filter(Boolean).join(" · "),
+            detail: onsetError,
+            transition: observed,
+            buttons: [faninButton],
+          })) : undefined,
+          buttons: firstUnknown && !(onsets && onsets.length > 1) ? [faninButton] : undefined,
+        })),
+        ...(summary.nextOnsets?.length ? [{ label: "$(arrow-down) Load more X onsets", loadMore: true } as const] : []),
+        { label: "$(save) Save X trace results…", save: true },
+      ];
+      const pick = (items: Item[], title: string, placeHolder?: string) =>
+        new Promise<{ item: Item; addFanin?: true } | undefined>(resolve => {
+          const menu = vscode.window.createQuickPick<Item>();
+          menu.title = title;
+          menu.placeholder = placeHolder;
+          menu.matchOnDetail = true;
+          menu.items = items;
+          menu.onDidAccept(() => {
+            const item = menu.selectedItems[0];
+            if (item) resolve({ item });
+            menu.hide();
+          });
+          menu.onDidTriggerItemButton(({ item }) => {
+            resolve({ item, addFanin: true });
+            menu.hide();
+          });
+          menu.onDidHide(() => {
+            resolve(undefined);
+            menu.dispose();
+          });
+          menu.show();
+        });
+      const pickSummary = () => pick(entries(),
+        summary.complete ? "Observed X sources" : "Observed X sources · partial evidence");
+      let selectedEvent = await pickSummary();
+      while (selectedEvent?.item.loadMore && summary.nextOnsets?.length && !viewer.disposed) {
+        const resumeFrom = summary.nextOnsets;
+        const page = await vscode.window.withProgress({
+          location: vscode.ProgressLocation.Notification, title: "Tracing more X onsets", cancellable: true,
+        }, async (_progress, token) => {
+          const controller = new AbortController();
+          const cancellation = token.onCancellationRequested(() => controller.abort());
+          try {
+            return await traceUnknownSummary(viewer, { ...query, resumeFrom },
+              AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]));
+          } catch (error) {
+            if (!controller.signal.aborted) report(error);
+          } finally {
+            cancellation.dispose();
+          }
+        });
+        if (viewer.disposed) return;
+        if (page) summary = appendUnknownTraceSummary(summary, page);
+        selectedEvent = await pickSummary();
+      }
+      if (!selectedEvent || viewer.disposed) return;
+      if (selectedEvent.item.save) {
+        const destination = await vscode.window.showSaveDialog({
+          defaultUri: vscode.Uri.file(resolve(dirname(viewer.uri.fsPath), "x-trace-results.json")),
+          filters: { "JSON report": ["json"] },
+          saveLabel: "Save X trace results",
+        });
+        if (destination) {
+          const data = { waveform: viewer.uri.fsPath, scale: viewer.meta.scale, throughTick: String(cursorA), ...summary };
+          await vscode.workspace.fs.writeFile(destination, Buffer.from(JSON.stringify(data, null, 2) + "\n"));
+        }
+        return;
+      }
+      if (selectedEvent.item.children) {
+        selectedEvent = await pick(selectedEvent.item.children, selectedEvent.item.label,
+          "Select an occurrence to trace");
+      }
+      if (!selectedEvent?.item.transition || viewer.disposed) return;
+      const { item, addFanin } = selectedEvent;
+      const { tick, changeOrder } = selectedEvent.item.transition;
+      if (addFanin) {
+        const action = await vscode.window.showQuickPick([
+          { label: "Add active fan-in signals", mode: "active" as const },
+          { label: "Add all fan-in signals", mode: "all" as const },
+        ], { title: item.label });
+        if (!action || viewer.disposed) return;
+        const timeout = AbortSignal.timeout(30000);
+        const fanin = await traceUnknownFanin(viewer, { signal: item.label, tick, changeOrder, mode: action.mode }, timeout);
+        if (viewer.disposed) return;
+        if (fanin.signals.length) {
+          await editWaveView(viewer, { action: "add", signals: fanin.signals }, timeout);
+          await editWaveView(viewer, { action: "cursor", tick, reveal: true }, timeout);
+          viewer.panel.reveal(viewer.panel.viewColumn, true);
+        }
+        if (!fanin.signals.length || !fanin.complete)
+          void vscode.window.showInformationMessage([
+            `${fanin.signals.length} fan-in signals in waveform`,
+            ...(fanin.possible.length ? [`${fanin.possible.length} possible`] : []),
+            ...(fanin.unmapped.length ? [`${fanin.unmapped.length} unmapped`] : []),
+            ...(!fanin.complete ? ["partial trace evidence"] : []),
+          ].join(" · "));
+        return;
+      }
+      await editWaveView(
+        viewer,
+        { action: "cursor", tick, reveal: true },
+        AbortSignal.timeout(10000),
+      );
+      if (viewer.kdb || (await viewer.attachKdb()))
+        await showSignalTrace(viewer, item.label, "context", tick, undefined, changeOrder);
+    },
+    inspectClockDomainsWithSdc: async () => {
+      const sdc = (await vscode.window.showOpenDialog({
+        filters: { "Synopsys Design Constraints": ["sdc"] },
+        canSelectMany: false,
+      }))?.[0];
+      if (sdc) await vscode.commands.executeCommand("waveWorkbench.inspectClockDomains", sdc);
+    },
+    inspectClockDomains: async (sdc?: vscode.Uri) => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const result = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: "Extracting clock domains", cancellable: true },
+        async (_progress, token) => {
+          const controller = new AbortController();
+          const subscription = token.onCancellationRequested(() => controller.abort());
+          try {
+            return await clockDomains(viewer, controller.signal, sdc?.fsPath);
+          } finally {
+            subscription.dispose();
+          }
+        },
+      );
+      if (viewer.disposed) return;
+      const domainsById = new Map(result.domains.map((domain) => [domain.id, domain]));
+      const sdcClocks = new Map<string, (NonNullable<typeof result.constraints>["clocks"])[number]>();
+      for (const clock of result.constraints?.clocks ?? []) sdcClocks.set(clock.name, clock);
+      const groups = result.sourceGroups.map((group) => ({
+          label: group.source,
+          description: group.edge + " · " +
+            (group.storageCountComplete ? "" : "known ") + group.flipFlopCount + " flip-flops" +
+            (group.latchBitCount ? " · " + group.latchBitCount + " latch bits" : ""),
+          detail: [group.resolveType, ...(group.sdcClockNames ?? []).map((name) => {
+            const clock = sdcClocks.get(name);
+            if (!clock?.generated || clock.period === undefined || !clock.waveform) return name;
+            return name + " (SDC period " + clock.period + ", edges " + clock.waveform.join(" ") + ")";
+          }), ...group.parentClockGroups].join(" · "),
+          group,
+        }));
+      const importIssues = result.constraints?.issues ?? [];
+      const option = await vscode.window.showQuickPick(
+        [...groups, ...(importIssues.length ? [{
+          label: "SDC import issues",
+          description: String(importIssues.length),
+          detail: result.constraints?.filename,
+        }] : [])],
+        {
+          title: result.complete ? "Clock domains" : "Clock domains · partial coverage",
+          placeHolder: result.domains.length ? "Choose a clock domain" :
+            result.issues[0]?.message ?? "No register clocks found",
+          matchOnDetail: true,
+        },
+      );
+      if (!option) return;
+      if (!("group" in option)) {
+        await vscode.window.showQuickPick(importIssues.map(({ command, reason }) => ({
+          label: command,
+          detail: reason,
+        })), { title: "SDC import issues", matchOnDetail: true });
+        return;
+      }
+      const domain = option;
+      const domainIds = new Set(domain.group.clocks);
+      type ClockMember = (typeof result.domains)[number]["members"][number];
+      const members = new Map<string, ClockMember>();
+      for (const id of domain.group.clocks)
+        for (const member of domainsById.get(id)?.members ?? [])
+          members.set(member.signal, member);
+      const memberBySignal = new Map(result.domains.flatMap(({ members }) =>
+        members.map((member) => [member.signal, member] as const)));
+      const target = await vscode.window.showQuickPick(
+        [
+          ...result.crossings.filter(({ from, to }) => domainIds.has(from) || domainIds.has(to))
+            .map(({ source, destination, path, synchronizer, sdc }) => ({
+              label: source + " → " + destination,
+              description: synchronizer
+                ? synchronizer.stages.length + "-stage synchronizer candidate"
+                : "Crossing candidate",
+              detail: [
+                ...(sdc?.falsePathRules.length ? ["SDC false path"] : []),
+                ...(sdc?.conditionalFalsePathRules?.length ? ["SDC conditional false path"] : []),
+                ...(sdc?.exceptionPrecedence ?? []).map(({ check, transition, outcomes, unresolved }) => {
+                  const labels = outcomes.map(({ kind, rule }) => {
+                    if (kind === "default") return "default";
+                    const label = { falsePath: "false path", maxDelay: "max delay", minDelay: "min delay", multicycle: "multicycle" }[kind];
+                    return label + " " + rule;
+                  });
+                  return "SDC " + check + " " + transition + " " + (unresolved ? "unresolved" : labels.join(" / "));
+                }),
+                ...(sdc?.timingExceptions ?? []).map(({ exception, timing, conditional }) => {
+                  const checks = [...new Set(timing.map(({ check }) => check))];
+                  const value = exception.kind === "multicycle"
+                    ? "Multicycle " + checks.map((check) =>
+                        check === "hold" ? exception.defaultHoldCycles ?? exception.cycles : exception.cycles,
+                      ).join("/") + (exception.relativeTo ? " " + exception.relativeTo : "")
+                    : (exception.kind === "maxDelay" ? "Max delay " : "Min delay ") + exception.delay;
+                  return "SDC " + value + " (" + checks.join("/") + (conditional ? ", conditional" : "") + ")";
+                }),
+                ...(sdc?.falsePathPaths ?? []).flatMap(({ rule, matching, unmatched, complete }) => [
+                  ...(matching ? ["Rule " + rule + " matches " + matching.join(" → ")] : []),
+                  ...(unmatched ? ["Rule " + rule + " misses " + unmatched.join(" → ")] : []),
+                  ...(!complete ? ["Rule " + rule + " path search limit reached"] : []),
+                ]),
+                ...(sdc?.relations ?? []),
+                [...path, ...(synchronizer?.stages.slice(1) ?? [])].join(" → "),
+              ].join(" · "),
+              member: memberBySignal.get(destination),
+            })),
+          ...[...members.values()].map((member) => ({
+            label: member.signal,
+            description: "Register signal",
+            detail: member.location.uri,
+            member,
+          })),
+        ],
+        { title: domain.label, matchOnDetail: true, matchOnDescription: true },
+      );
+      if (!target?.member) return;
+      const { location } = target.member;
+      const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(location.uri));
+      const start = new vscode.Position(location.range.start.line, location.range.start.character);
+      await vscode.window.showTextDocument(document, { selection: new vscode.Range(start, start) });
+    },
+    importDvsimRegression: async (directory?: vscode.Uri, destination?: vscode.Uri, rerunWaves?: "fsdb") => {
+      const input = directory ?? (await vscode.window.showOpenDialog({
+        title: "Select a DVsim configuration directory", canSelectFolders: true, canSelectFiles: false,
+      }))?.[0];
+      if (!input) return;
+      const output = destination ?? (await vscode.window.showOpenDialog({
+        title: "Select a directory for the regression manifest", canSelectFolders: true, canSelectFiles: false,
+      }))?.[0];
+      if (!output) return;
+      let referenceDirectory: string | undefined;
+      let comparison: ComparisonOptions | undefined;
+      let filelist: string | undefined;
+      let referenceFilelist: string | undefined;
+      let rebuildVcs = false;
+      if (!directory) {
+        const build = await vscode.window.showQuickPick(["Use existing VCS build", "Rebuild from DVsim compile log"], {
+          title: "DVsim rerun build",
+        });
+        if (!build) return;
+        rebuildVcs = build === "Rebuild from DVsim compile log";
+        const mode = await vscode.window.showQuickPick(["Use recorded DVsim settings", "Capture FSDB on reruns"], {
+          title: "DVsim rerun waveform",
+        });
+        if (!mode) return;
+        rerunWaves = mode === "Capture FSDB on reruns" ? "fsdb" : undefined;
+        const pairing = await vscode.window.showQuickPick(["Import one configuration", "Pair with a DVsim reference"], {
+          title: "DVsim reference runs",
+        });
+        if (!pairing) return;
+        if (pairing === "Pair with a DVsim reference") {
+          referenceDirectory = (await vscode.window.showOpenDialog({
+            title: "Select the reference DVsim configuration directory",
+            canSelectFolders: true, canSelectFiles: false,
+          }))?.[0]?.fsPath;
+          if (!referenceDirectory) return;
+          const input = await vscode.window.showInputBox({
+            title: "Signals to compare in both runs",
+            prompt: "Separate full signal paths with spaces, or leave this blank to pair the runs for browsing.",
+          });
+          if (input === undefined) return;
+          const signals = input.trim().split(/\s+/).filter(Boolean);
+          if (signals.length)
+            comparison = parseComparisonOptions({ pairs: signals.map(signal => ({ reference: signal, candidate: signal })) });
+        }
+        const sources = await vscode.window.showQuickPick(["Use current trace settings", "Select simulator filelists"], {
+          title: "DVsim RTL sources",
+        });
+        if (!sources) return;
+        if (sources === "Select simulator filelists") {
+          const selectFilelist = async (side: string) => (await vscode.window.showOpenDialog({
+            title: "Select the " + side + " simulator filelist", canSelectMany: false,
+          }))?.[0]?.fsPath;
+          filelist = await selectFilelist("candidate");
+          if (!filelist) return;
+          if (referenceDirectory) {
+            referenceFilelist = await selectFilelist("reference");
+            if (!referenceFilelist) return;
+          }
+        }
+      }
+      const result = await importDvsimRegression(input.fsPath, output.fsPath,
+        { rerunWaves, rebuildVcs, referenceDirectory, comparison, filelist, referenceFilelist },
+        AbortSignal.timeout(60000), createVerificationBackend);
+      await vscode.commands.executeCommand("waveWorkbench.regressionTriage", vscode.Uri.file(result.manifest));
+    },
+    regressionTriage: async (manifest?: vscode.Uri) => {
+      const uri = manifest ?? (
+        await vscode.window.showOpenDialog({
+          title: "Open a regression evidence manifest",
+          filters: { "Regression manifest": ["json"] },
+        })
+      )?.[0];
+      if (!uri) return;
+      const grouped = await summarizeVerificationRegression(
+        uri.fsPath,
+        AbortSignal.timeout(60000),
+        createVerificationBackend,
+      );
+      const selectedGroup = (
+        await vscode.window.showQuickPick(
+          grouped.groups.map((group) => ({
+            label: group.label,
+            description: group.failureCount + " failures" + (group.category ? " · " + group.category : ""),
+            group,
+          })),
+          {
+            title: "Regression failures",
+            placeHolder: grouped.gaps.length
+              ? grouped.gaps.length + " evidence gaps"
+              : "Select a failure group",
+          },
+        )
+      )?.group;
+      if (!selectedGroup) return;
+      const result = await indexVerificationRegressionGroup(
+        uri.fsPath, selectedGroup.key, AbortSignal.timeout(60000), createVerificationBackend,
+      );
+      if (!result)
+        throw Error("The selected failure group is no longer present.");
+      const runs = new Map(result.runs.map(run => [run.name, run]));
+      const failureItem = (failure: Group["failures"][number]) => {
+        const run = runs.get(failure.run)!;
+        return {
+          label: failure.run,
+          description: "Seed " + run.seed + (run.referenceRun ? " · Reference " + run.referenceRun : ""),
+          detail: "Record " + failure.event.record + " · " + failure.file,
+          run,
+          failure,
+        };
+      };
+      const summary = { label: "Summarize shared RTL changes" };
+      const rerunGroup = { label: "Rerun a representative of this group", groupRerun: true as const };
+      const pageSize = 100;
+      const canRerunGroup = vscode.workspace.isTrusted && result.groupRuns.some(run => runs.get(run)?.rerun);
+      const jump = { label: "Find failure by record number…", jump: true as const };
+      type SelectedFailure = ReturnType<typeof failureItem> | typeof summary | typeof rerunGroup;
+      let failure: SelectedFailure | undefined;
+      let pageStart = 0;
+      while (!failure) {
+        const pageEnd = Math.min(pageStart + pageSize, result.total);
+        const lastPageStart = Math.floor((result.total - 1) / pageSize) * pageSize;
+        const navigation = [
+          ...(pageStart > 0 ? [{ label: "Previous page", page: pageStart - pageSize }] : []),
+          ...(pageEnd < result.total ? [{ label: "Next page", page: pageEnd }] : []),
+          ...(pageEnd < lastPageStart ? [{ label: "Last page", page: lastPageStart }] : []),
+        ];
+        const page = await result.page(pageStart, pageSize, AbortSignal.timeout(60000));
+        const selected = await vscode.window.showQuickPick<SelectedFailure | typeof jump | (typeof navigation)[number]>(
+          [
+            ...page.map(failureItem),
+            ...navigation,
+            ...(result.total > pageSize ? [jump] : []),
+            summary,
+            ...(canRerunGroup ? [rerunGroup] : []),
+          ],
+          {
+            title: result.label + " · " + (pageStart + 1) + "–" + pageEnd + " / " + result.total,
+            matchOnDetail: true, matchOnDescription: true,
+          },
+        );
+        if (!selected) return;
+        if ("page" in selected) {
+          pageStart = selected.page;
+        } else if ("jump" in selected) {
+          const findRecord = (value: string) => {
+            const match = /^(?:(.+):)?(\d+)$/.exec(value.trim());
+            if (!match) return;
+            const [, run, record] = match;
+            return result.find(Number(record), run);
+          };
+          const input = await vscode.window.showInputBox({
+            prompt: "Enter a record number or run:record if the number appears in multiple runs",
+            validateInput: value => findRecord(value) ? undefined : "Enter a unique failure record in this group.",
+          });
+          if (input !== undefined) {
+            const found = findRecord(input);
+            if (found) failure = failureItem(await found(AbortSignal.timeout(60000)));
+          }
+        } else {
+          failure = selected;
+        }
+      }
+      if (!failure) return;
+      if (!("run" in failure)) {
+        const report = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: failure.label, cancellable: true },
+          async (_progress, token) => {
+            const controller = new AbortController();
+            const listener = token.onCancellationRequested(() => controller.abort());
+            try {
+              if (token.isCancellationRequested) return;
+              const triage = await triageVerificationRegression(
+                uri.fsPath, controller.signal, createVerificationBackend, selectedGroup.key,
+              );
+              const group = triage.groups[0];
+              if (!group) throw Error("The selected failure group is no longer present.");
+              if ("groupRerun" in failure)
+                return await rerunRegressionGroups(triage, [group], controller.signal, createVerificationBackend);
+              return await diagnoseRegressionGroup(triage, group, comparison.run, traceComparison, controller.signal);
+            } catch (error) {
+              if (!controller.signal.aborted) throw error;
+            } finally {
+              listener.dispose();
+            }
+          },
+        );
+        if (report) {
+          const document = "statusFile" in report
+            ? await vscode.workspace.openTextDocument(report.statusFile)
+            : await vscode.workspace.openTextDocument({
+                language: "json",
+                content: JSON.stringify(report, null, 2),
+              });
+          await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+        }
+        return;
+      }
+      const source = failure.failure.event.source;
+      const choices: {
+        label: string; file?: string; line?: number; diff?: true; rerun?: true; checkpoint?: true;
+        vcs?: true; assertionRerun?: true;
+      }[] = [
+        ...(failure.run.project ? [{ label: "Open candidate", file: failure.run.project }] : []),
+        ...((failure.run.reference ?? result.reference)
+          ? [{ label: "Open reference", file: failure.run.reference ?? result.reference }] : []),
+        ...(failure.run.comparison
+          ? [
+              {
+                label: "Open waveform comparison",
+                file: failure.run.comparison,
+              },
+            ]
+          : []),
+        {
+          label: "Open failure evidence",
+          file: failure.failure.file,
+          line: failure.failure.event.record,
+        },
+      ];
+      const diagnostic = failure.failure.event.diagnostic;
+      const assertion = failure.failure.event.kind === "assertion";
+      if ((diagnostic || assertion) && failure.run.vcsDebug && vscode.workspace.isTrusted)
+        choices.unshift({
+          label: assertion ? "Debug VCS assertion failure"
+            : diagnostic?.type === "constraint" ? "Open VCS constraint solver" : "Debug VCS null object access",
+          vcs: true,
+        });
+      if (source)
+        choices.push({
+          label: "Open failure source",
+          file: resolveRegressionSource(failure.run, source.file, dirname(failure.run.project ?? failure.failure.file)),
+          line: source.line,
+        });
+      const diagnostics: typeof choices = [
+        { label: "Trace failure across both runs" },
+        { label: "Open traced RTL changes", diff: true },
+      ];
+      if (failure.run.rerun && vscode.workspace.isTrusted) {
+        choices.push({ label: "Rerun and collect evidence", rerun: true });
+        const recipe = failure.run.rerun as {
+          vcsCheckpointLeadFs?: unknown; vcsSvaScope?: unknown; waveform?: unknown; rda?: unknown;
+        };
+        if (assertion && (recipe.vcsSvaScope || recipe.rda || /\.fsdb$/i.test(String(recipe.waveform ?? ""))))
+          choices.unshift({ label: "Rerun and analyze assertion attempt", rerun: true, assertionRerun: true });
+        if (recipe.vcsCheckpointLeadFs !== undefined)
+          choices.push({ label: "Rerun and save a VCS checkpoint", rerun: true, checkpoint: true });
+      }
+      const choice = await vscode.window.showQuickPick<(typeof choices)[number]>(
+        failure.run.comparison ? [...diagnostics, ...choices] : choices,
+        {
+          title: failure.run.name + " · seed " + failure.run.seed,
+        },
+      );
+      if (!choice) return;
+      if (choice.vcs) {
+        const details = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: choice.label, cancellable: true },
+          async (_progress, token) => {
+            const controller = new AbortController();
+            const listener = token.onCancellationRequested(() => controller.abort());
+            try {
+              if (!token.isCancellationRequested)
+                return await openVcsFailure(uri.fsPath, failure.run.name, failure.failure.event.record, controller.signal);
+            } finally {
+              listener.dispose();
+            }
+          },
+        );
+        if (details) {
+          const document = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(details, null, 2) });
+          await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+        }
+        return;
+      }
+      if (choice.rerun) {
+        const rerun = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: choice.label, cancellable: true },
+          async (_progress, token) => {
+            const controller = new AbortController();
+            const listener = token.onCancellationRequested(() => controller.abort());
+            try {
+              return await rerunVerificationRegression(
+                uri.fsPath, failure.run.name, controller.signal,
+                choice.checkpoint ? {
+                  record: failure.failure.event.record, backend: createVerificationBackend,
+                } : undefined,
+                createVerificationBackend,
+                choice.assertionRerun ? failure.failure.event.record : undefined,
+              );
+            } finally {
+              listener.dispose();
+            }
+          },
+        );
+        if (choice.assertionRerun && rerun.status === "collected" && rerun.waveProject) {
+          const viewer = await openProject(rerun.waveProject);
+          const evidence = rerun.assertionEvidence;
+          if (viewer && evidence?.status === "matched" && "candidates" in evidence) {
+            const signals = rerun.expressionEvidence?.signals;
+            if (signals?.length)
+              await editWaveView(viewer, { action: "add", signals }, AbortSignal.timeout(30000));
+            const [attempt] = evidence.candidates;
+            if (attempt) await revealAssertionAttempt(viewer, attempt);
+          }
+        }
+        const document = await vscode.workspace.openTextDocument(rerun.statusFile);
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+        return;
+      }
+      if (choice.file === undefined) {
+        const report = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: choice.label },
+          () => diagnoseRegressionFailure(
+            result, failure.failure, comparison.run, traceComparison, AbortSignal.timeout(60000),
+          ),
+        );
+        if (choice.diff && "designChanges" in report && report.designChanges.matches.length) {
+          const match = await vscode.window.showQuickPick(
+            report.designChanges.matches.map((change) => ({
+              label: change.file,
+              description: "Line " + Math.max(1, change.hunk.candidate.start),
+              detail: change.evidence.every(({ support }) => support === "unobservedOperand")
+                ? "Static driver of an unsampled operand"
+                : "Driver or guard in the temporal trace",
+              change,
+            })),
+            { title: "Traced RTL changes", matchOnDescription: true },
+          );
+          if (match) {
+            const { paths, hunk, file } = match.change;
+            const line = Math.max(0, hunk.candidate.start - 1);
+            await vscode.commands.executeCommand("vscode.diff",
+              vscode.Uri.file(paths.reference), vscode.Uri.file(paths.candidate),
+              file + " (reference ↔ candidate)",
+              { selection: new vscode.Range(line, 0, line, 0) },
+            );
+          }
+          return;
+        }
+        const document = await vscode.workspace.openTextDocument({
+          language: "json",
+          content: JSON.stringify(report, null, 2),
+        });
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+        return;
+      }
+      if (choice.line !== undefined && isFsdb(choice.file)) {
+        const viewer = await openWaveform(choice.file);
+        const event = failure.failure.event;
+        const end = event.nativeTime?.end;
+        if (viewer && event.kind === "assertion")
+          await revealAssertionAttempt(viewer, event);
+        else if (viewer && end !== undefined && Number.isSafeInteger(Number(end)) &&
+            BigInt(end) >= BigInt(viewer.meta.start) && BigInt(end) <= BigInt(viewer.meta.end))
+          await editWaveView(viewer, { action: "cursor", tick: end, reveal: true }, AbortSignal.timeout(30000));
+        const document = await vscode.workspace.openTextDocument({
+          language: "json",
+          content: JSON.stringify(event, null, 2),
+        });
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+      }
+      else if (choice.line === undefined) await openProject(choice.file);
+      else {
+        const document = await vscode.workspace.openTextDocument(choice.file);
+        const position = new vscode.Position(choice.line - 1, 0);
+        await vscode.window.showTextDocument(document, {
+          selection: new vscode.Range(position, position),
+        });
+      }
+    },
+    protocolTransactionTable: async (withVerification?: boolean) => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const view: WaveState = await viewer.ui("snapshot");
+      const decoders = view.decoderInstances ?? [];
+      if (!decoders.length)
+        throw Error("Add a protocol decoder to the waveform first.");
+      const selected = await vscode.window.showQuickPick(
+        decoders.map((instance) => ({
+          label: instance.instanceId ?? instance.decoderId,
+          description: instance.decoderId,
+          instance,
+        })),
+        { title: "Protocol transaction table in the current time window" },
+      );
+      if (!selected || viewer.disposed) return;
+      const correlation: Record<string, unknown> = {};
+      if (withVerification === true) {
+        const uri = (
+          await vscode.window.showOpenDialog({
+            title: "Select verification records for this waveform",
+            filters: { "Verification records": ["fsdb", "jsonl", "log", "txt"] },
+          })
+        )?.[0];
+        if (!uri) return;
+        const fields = await vscode.window.showInputBox({
+          title: "Map verification attributes to protocol fields",
+          placeHolder: '{"source_id":"source","address":"address"}',
+          prompt: 'Use "$start":"$start" to match the start tick, "$start":"$accept" for the TL-UL A handshake, or "$label":"$kind" to match the FSDB label and decoder kind.',
+        });
+        if (!fields) return;
+        const tolerance = await vscode.window.showInputBox({
+          title: "Allowed time distance in waveform ticks",
+          value: "0",
+          validateInput: (input) =>
+            /^\d{1,20}$/.test(input)
+              ? undefined
+              : "Enter a nonnegative decimal tick count.",
+        });
+        if (tolerance === undefined) return;
+        Object.assign(correlation, {
+          verificationPath: uri.fsPath,
+          verificationFields: JSON.parse(fields),
+          verificationToleranceTicks: tolerance,
+        });
+      }
+      const operation = AbortSignal.timeout(30000);
+      const decoded = await decodeWindow(
+        viewer,
+        selected.instance,
+        String(view.start),
+        String(view.end),
+        operation,
+      );
+      const result = await decoderVerificationResult(
+        decoded,
+        dirname(viewer.uri.fsPath),
+        viewer.meta.scale,
+        correlation,
+        operation,
+        createVerificationBackend,
+      );
+      const panel = vscode.window.createWebviewPanel(
+        "waveWorkbench.transactionTable",
+        selected.label,
+        vscode.ViewColumn.Beside,
+        { enableScripts: true },
+      );
+      panel.webview.html = transactionTable(selected.label, result);
+      const verification = result.verification;
+      const instanceId = selected.instance.instanceId;
+      if (instanceId && verification && isFsdb(verification.filename)) {
+        const updated: WaveState = await viewer.ui("setProtocolVerificationLink", {
+          instanceId,
+          link: {
+            path: verification.filename,
+            fields: correlation.verificationFields,
+            tolerance: correlation.verificationToleranceTicks,
+            start: String(view.start),
+            end: String(view.end),
+            scale: viewer.meta.scale,
+          },
+        });
+        syncProtocolBindings(viewer, updated);
+      }
+      const subscription = panel.webview.onDidReceiveMessage(
+        async ({ row, record, point, channels }) => {
+          if (Number.isSafeInteger(channels) && channels >= 0 && channels < 4000) {
+            const points = result.transactions[channels]?.points;
+            if (points?.length)
+              await panel.webview.postMessage({ row: channels, points });
+            return;
+          }
+          if (
+            Number.isSafeInteger(record) &&
+            result.verification?.links.some((link) => link.record === record)
+          ) {
+            try {
+              const native = result.verification.events.find((event) => event.record === record && event.nativeTransaction);
+              if (native) {
+                await browseNativeTransaction(viewer, result.verification, native);
+                return;
+              }
+              const document = await vscode.workspace.openTextDocument(
+                result.verification.filename,
+              );
+              const position = new vscode.Position(record - 1, 0);
+              await vscode.window.showTextDocument(document, {
+                selection: new vscode.Range(position, position),
+              });
+            } catch (error) {
+              report(error);
+            }
+            return;
+          }
+          if (
+            !Number.isSafeInteger(row) ||
+            row < 0 ||
+            row >= 4000 ||
+            viewer.disposed
+          )
+            return;
+          const transaction = result.transactions[row];
+          if (!transaction) return;
+          try {
+            viewer.panel.reveal(viewer.panel.viewColumn, true);
+            const operation = AbortSignal.timeout(30000);
+            const tick =
+              Number.isSafeInteger(point) && point >= 0
+                ? transaction.points?.[point]?.tick
+                : transaction.start;
+            if (tick === undefined) return;
+            await editWaveView(
+              viewer,
+              { action: "cursor", tick, reveal: true },
+              operation,
+            );
+            await editWaveView(
+              viewer,
+              {
+                action: "add",
+                signals: [
+                  ...new Set(Object.values(selected.instance.bindings)),
+                ],
+              },
+              operation,
+            );
+          } catch (error) {
+            report(error);
+          }
+        },
+      );
+      panel.onDidDispose(() => {
+        subscription.dispose();
+      });
+    },
+    compareProtocolTransactions: async (referenceFile?: vscode.Uri) => {
+      const candidate = getCurrent();
+      if (!candidate) throw Error("Open the candidate waveform first.");
+      const pickDecoder = async (viewer: typeof candidate, description: string) => {
+        const view: WaveState = await viewer.ui("snapshot");
+        const options = view.decoderInstances ?? [];
+        if (!options.length) throw Error("Add a protocol decoder to the " + description + " waveform.");
+        const instance = options.length === 1 ? options[0] : (await vscode.window.showQuickPick(
+          options.map((instance) => ({
+            label: instance.instanceId ?? instance.decoderId,
+            description: instance.decoderId,
+            instance,
+          })),
+          { title: "Select the " + description + " protocol decoder" },
+        ))?.instance;
+        if (!instance) return;
+        return {
+          ...instance,
+          waveform: viewer.uri.fsPath,
+          start: String(view.start),
+          end: String(view.end),
+        };
+      };
+      const right = await pickDecoder(candidate, "candidate");
+      if (!right) return;
+      const file = referenceFile ?? (await vscode.window.showOpenDialog({
+        title: "Open the reference waveform project",
+        filters: { "Waveform projects": ["waveproj"] },
+      }))?.[0];
+      if (!file || candidate.disposed) return;
+      const reference = await openProject(file.fsPath);
+      if (!reference || reference === candidate || candidate.disposed)
+        throw Error("Choose a project with a different reference waveform.");
+      const left = await pickDecoder(reference, "reference");
+      if (!left) return;
+      const fields = await vscode.window.showInputBox({
+        title: "Transaction identity fields",
+        prompt: "Enter comma-separated protocol field names.",
+        placeHolder: "id,address",
+        validateInput: (value) => value.split(",").some((entry) => entry.trim())
+          ? undefined : "Enter at least one identity field.",
+      });
+      if (fields === undefined) return;
+      const identity = fields.split(",").map((field) => field.trim()).filter(Boolean);
+      const result = await compareTransactions(
+        { reference: left, candidate: right, identity },
+        async (selection, signal) => {
+          const viewer = selection === left ? reference : candidate;
+          return {
+            result: await decodeWindow(viewer, selection, selection.start, selection.end, signal),
+            scale: viewer.meta.scale,
+          };
+        },
+        AbortSignal.timeout(30000),
+      );
+      const panel = vscode.window.createWebviewPanel(
+        "waveWorkbench.transactionComparison", "Protocol comparison",
+        vscode.ViewColumn.Beside, { enableScripts: true },
+      );
+      panel.webview.html = transactionComparisonTable(result);
+      const subscription = panel.webview.onDidReceiveMessage(async ({ row, side }) => {
+        if (!Number.isSafeInteger(row) || row < 0 ||
+            (side !== "reference" && side !== "candidate")) return;
+        const transaction = result.rows[row]?.[side];
+        if (!transaction) return;
+        const viewer = side === "reference" ? reference : candidate;
+        if (viewer.disposed) return;
+        const bindings = side === "reference" ? left.bindings : right.bindings;
+        try {
+          const operation = AbortSignal.timeout(30000);
+          viewer.panel.reveal(viewer.panel.viewColumn, true);
+          await editWaveView(viewer, { action: "cursor", tick: transaction.start, reveal: true }, operation);
+          await editWaveView(viewer, { action: "add", signals: [...new Set(Object.values(bindings))] }, operation);
+        } catch (error) {
+          report(error);
+        }
+      });
+      panel.onDidDispose(() => subscription.dispose());
+    },
+    compareFsdbTransactions: async (configuration?: Record<string, unknown>) => {
+      const interactive = configuration === undefined;
+      let scales = { reference: "", candidate: "" };
+      const pickStream = async (side: string) => {
+        const file = (await vscode.window.showOpenDialog({
+          title: "Open the " + side + " FSDB recording",
+          filters: { FSDB: ["fsdb"] },
+        }))?.[0];
+        if (!file) return;
+        const catalog = await readVerificationEvents(file.fsPath, {
+          backend: createVerificationBackend, kind: "transaction",
+          transactionQuery: { streamsOnly: true },
+        }, AbortSignal.timeout(30000));
+        const streams = "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
+        if (!streams.length) throw Error("No transaction streams in " + file.fsPath);
+        const stream = await vscode.window.showQuickPick(streams, {
+          title: "Select the " + side + " transaction stream",
+        });
+        if (stream) return { path: file.fsPath, stream, streams,
+          scale: (catalog.coverage?.scaleFs ?? "1") + "fs" };
+      };
+      if (!configuration) {
+        const reference = await pickStream("reference");
+        if (!reference) return;
+        const candidate = await pickStream("candidate");
+        if (!candidate) return;
+        const mode = await vscode.window.showQuickPick(
+          ["Recorded attributes", "Recorded attributes and a related record"],
+          { title: "Match transactions by" },
+        );
+        if (!mode) return;
+        const fieldNames = (value: string) => value.split(",").map(name => name.trim()).filter(Boolean);
+        const identity = await vscode.window.showInputBox({
+          title: "Transaction identity attributes",
+          placeHolder: "source_id, address",
+          validateInput: value => mode === "Recorded attributes" && !fieldNames(value).length
+            ? "Enter at least one identity attribute." : undefined,
+        });
+        if (identity === undefined) return;
+        scales = { reference: reference.scale, candidate: candidate.scale };
+        configuration = {
+          reference: { path: reference.path, stream: reference.stream },
+          candidate: { path: candidate.path, stream: candidate.stream },
+          identity: fieldNames(identity),
+          caseSensitive: false,
+          maxDifferences: 500,
+        };
+        if (mode === "Recorded attributes and a related record") {
+          const relation = await vscode.window.showInputBox({
+            title: "Recorded relation name", placeHolder: "parent-child",
+            validateInput: value => value.trim() ? undefined : "Enter the recorded relation name.",
+          });
+          if (!relation) return;
+          const direction = await vscode.window.showQuickPick(["master", "slave"], {
+            title: "Role of the selected transaction in the relation",
+          });
+          if (!direction) return;
+          const referenceStream = await vscode.window.showQuickPick(reference.streams, {
+            title: "Reference stream of the other endpoint",
+          });
+          if (!referenceStream) return;
+          const candidateStream = await vscode.window.showQuickPick(candidate.streams, {
+            title: "Candidate stream of the other endpoint",
+          });
+          if (!candidateStream) return;
+          const attributes = await vscode.window.showInputBox({
+            title: "Identity attributes on the related record", placeHolder: "sequence_id",
+            validateInput: value => fieldNames(value).length ? undefined : "Enter an identity attribute.",
+          });
+          if (attributes === undefined) return;
+          configuration.relationIdentity = {
+            name: relation.trim(), direction, referenceStream, candidateStream,
+            attributes: fieldNames(attributes),
+          };
+        }
+      }
+      const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
+      let options = configuration;
+      const run = (options: Record<string, unknown>, signal: AbortSignal) =>
+        compareFsdbTransactions(workspace, options, signal, createVerificationBackend);
+      let result = interactive ? undefined : await run(options, AbortSignal.timeout(60000));
+      if (result) scales = { reference: result.referenceScale, candidate: result.candidateScale };
+      const panel = vscode.window.createWebviewPanel(
+        "waveWorkbench.fsdbTransactionComparison", "FSDB transaction comparison",
+        vscode.ViewColumn.Beside, { enableScripts: true },
+      );
+      let selected = 0;
+      let editing = interactive;
+      let reading: AbortController | undefined;
+      const origin = Symbol();
+      let synchronize = true;
+      let selectedCells: Array<"reference" | "candidate"> = [];
+      let matchingRow: number | undefined;
+      const recordingKeys = (comparison: NonNullable<typeof result>) => ({
+        reference: transactionRecording(comparison.reference.path),
+        candidate: transactionRecording(comparison.candidate.path),
+      });
+      let recordings = result && recordingKeys(result);
+      const render = () => {
+        panel.webview.html = editing || !result
+          ? transactionComparisonOptions(options, scales, Boolean(result))
+          : transactionComparisonTable(result, selected, { synchronize, selectedCells, matchingRow });
+      };
+      const sync = transactionSelections.event(({ recording, id, origin: sender }) => {
+        if (sender === origin || !synchronize || editing || !result || !recordings ||
+            (recordings.reference !== recording && recordings.candidate !== recording)) return;
+        const sides = (["reference", "candidate"] as const).filter(side => recordings?.[side] === recording);
+        const index = result.rows.findIndex(row => sides.some(side => row[side]?.native.id === id));
+        matchingRow = undefined;
+        selectedCells = [];
+        if (index >= 0) {
+          const entry = result.rows[index];
+          selectedCells = sides.filter(side => entry[side]?.native.id === id);
+          if (entry.differences.length)
+            selected = result.rows.slice(0, index).filter(row => row.differences.length).length;
+          else matchingRow = index;
+        }
+        render();
+      });
+      render();
+      const subscription = panel.webview.onDidReceiveMessage(async ({ action, values, index, row, side }) => {
+        try {
+          if (editing) {
+            if (action === "back") {
+              reading?.abort();
+              reading = undefined;
+              if (!result) panel.dispose();
+              else {
+                editing = false;
+                render();
+              }
+            }
+            if (action !== "compare" || reading || !values || typeof values !== "object") return;
+            const controller = new AbortController();
+            reading = controller;
+            const timer = setTimeout(() => controller.abort(), 60000);
+            try {
+              const next = readTransactionComparisonOptions(options, values, scales.reference);
+              const compared = await run(next, controller.signal);
+              if (reading !== controller) return;
+              recordings = recordingKeys(compared);
+              result = compared;
+              options = { ...next, reference: result.reference, candidate: result.candidate };
+              scales = { reference: result.referenceScale, candidate: result.candidateScale };
+              selected = 0;
+              selectedCells = [];
+              matchingRow = undefined;
+              editing = false;
+              render();
+            } catch (error) {
+              if (reading === controller) await panel.webview.postMessage({
+                action: "comparisonError",
+                message: controller.signal.aborted ? "Comparison timed out." :
+                  error instanceof Error ? error.message : String(error),
+              });
+            } finally {
+              clearTimeout(timer);
+              if (reading === controller) reading = undefined;
+            }
+            return;
+          }
+          if (!result) return;
+          if (action === "synchronize") {
+            synchronize = values === true;
+            selectedCells = [];
+            matchingRow = undefined;
+            render();
+            return;
+          }
+          if ((action === "options" || action === "navigate") && Number.isSafeInteger(index) &&
+              index >= 0 && (index === 0 || index < result.rows.filter(row => row.differences.length).length)) {
+            selected = index;
+            selectedCells = [];
+            matchingRow = undefined;
+            editing = action === "options";
+            render();
+            return;
+          }
+          if (action === "export") {
+            const snapshot = result;
+            const settings = options;
+            const destination = await vscode.window.showSaveDialog({
+              defaultUri: vscode.Uri.file(resolve(dirname(snapshot.reference.path), "transaction-comparison.txt")),
+              filters: { "Text report": ["txt"], "JSON report": ["json"] },
+              saveLabel: "Save transaction comparison",
+            });
+            if (destination) {
+              const format = /\.json$/i.test(destination.path) ? "json" : "text";
+              await vscode.workspace.fs.writeFile(
+                destination, Buffer.from(formatFsdbTransactionComparison(snapshot, settings, format), "utf8"),
+              );
+            }
+            return;
+          }
+          if (!Number.isSafeInteger(row) || row < 0 ||
+              (side !== "reference" && side !== "candidate")) return;
+          const transaction = result.rows[row]?.[side];
+          if (!transaction) return;
+          if (result.rows[row].differences.length) {
+            selected = result.rows.slice(0, row).filter(entry => entry.differences.length).length;
+            matchingRow = undefined;
+          } else matchingRow = row;
+          selectedCells = [side];
+          if (synchronize && recordings)
+            selectTransaction(transactionSelections, recordings[side], transaction.native.id, origin);
+          render();
+          if (action === "select") return;
+          const viewer = await openWaveform(result[side].path);
+          if (!viewer) return;
+          if (action === "relations") {
+            await openTransactionRelations(viewer, result[side].path, transaction.native.id);
+            return;
+          }
+          const scale = femtosecondsPerTick(viewer.meta.scale);
+          const time = BigInt(transaction.start) * femtosecondsPerTick(
+            side === "reference" ? result.referenceScale : result.candidateScale,
+          );
+          if (time % scale !== 0n) throw Error("The transaction start does not align with the waveform time axis.");
+          await editWaveView(viewer, {
+            action: "cursor", tick: String(time / scale), reveal: true,
+          }, AbortSignal.timeout(30000));
+        } catch (error) {
+          report(error);
+        }
+      });
+      panel.onDidDispose(() => {
+        reading?.abort();
+        reading = undefined;
+        subscription.dispose();
+        sync.dispose();
+      });
+    },
+    linkedTransactionTable: () =>
+      vscode.commands.executeCommand(
+        "waveWorkbench.protocolTransactionTable",
+        true,
+      ),
+    inspectFsm: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA, selected } = (await viewer.ui("clipContext")) as {
+        cursorA: number;
+        selected: Signal[];
+      };
+      const signals = selected.filter(
+        (signal) => signal.supported && !signal.real,
+      );
+      const signal =
+        signals.length === 1
+          ? signals[0]
+          : (
+              await vscode.window.showQuickPick(
+                signals.map((signal) => ({
+                  label: label(signal),
+                  description: signal.scope,
+                  signal,
+                })),
+                { title: "Choose a state signal" },
+              )
+            )?.signal;
+      if (!signal) return;
+      const stateRules =
+        signal.decoder?.width === signal.width
+          ? signal.decoder.rules
+          : undefined;
+      const mask = (1n << BigInt(signal.width)) - 1n;
+      const savedStates = Object.fromEntries(
+        stateRules?.flatMap((rule) =>
+          !rule.branches?.length &&
+          !rule.label.includes("{") &&
+          BigInt(rule.mask) === mask
+            ? [
+                [
+                  BigInt(rule.value).toString(2).padStart(signal.width, "0"),
+                  rule.label,
+                ],
+              ]
+            : [],
+        ) ?? [],
+      );
+      const mapping = await vscode.window.showInputBox({
+        title: "State encodings",
+        prompt:
+          "Enter a JSON object, or leave it empty to use four-state values.",
+        placeHolder: '{"00":"RESET","01":"IDLE","10":"BUSY"}',
+        ...(Object.keys(savedStates).length
+          ? { value: JSON.stringify(savedStates) }
+          : {}),
+      });
+      if (mapping === undefined) return;
+      const sequence = await vscode.window.showInputBox({
+        title: "State sequence",
+        prompt: "Separate consecutive state names or bit patterns with commas.",
+      });
+      if (sequence === undefined) return;
+      const result = await inspectStateMachine(
+        viewer,
+        {
+          signal: [signal.scope, label({ ...signal, displayName: undefined })]
+            .filter(Boolean)
+            .join("."),
+          tick: String(cursorA),
+          states: mapping.trim() ? JSON.parse(mapping) : undefined,
+          sequence: sequence
+            .split(",")
+            .map((field) => field.trim())
+            .filter(Boolean),
+        },
+        AbortSignal.timeout(30000),
+      );
+      if (!viewer.disposed) showStateGraph(vscode, viewer, result, report);
+    },
+    browseTransactionWindow: (recordingUri?: vscode.Uri) =>
+      vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, true),
+    showFsdbTransactionTimeline: (recordingUri?: vscode.Uri) =>
+      vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "native-table"),
+    browseUvmHistory: (recordingUri?: vscode.Uri) =>
+      vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-history"),
+    verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "uvm-history" | "native-table") => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open the matching waveform first.");
+      const windowed = mode === true;
+      const uvm = mode === "uvm-history";
+      const nativeTable = mode === "native-table";
+      const file = recordingUri ?? (
+        await vscode.window.showOpenDialog({
+          title: uvm ? "Open an FSDB UVM recording" :
+            windowed ? "Open an FSDB transaction recording" : "Open the verification timeline recording",
+          filters: windowed || uvm || nativeTable ? { "FSDB": ["fsdb"] } : { "Verification records": ["fsdb", "jsonl", "log", "txt"] },
+        })
+      )?.[0];
+      if (!file) return;
+      if (nativeTable && !isFsdb(file.fsPath)) throw Error("Select an FSDB transaction recording.");
+      let transactionQuery: TransactionScope | undefined;
+      let uvmStreams: string[] | undefined;
+      if (uvm) {
+        if (!isFsdb(file.fsPath)) throw Error("Select an FSDB UVM recording.");
+        const catalog = await readVerificationEvents(file.fsPath, {
+          backend: createVerificationBackend, transactionQuery: { streamsOnly: true },
+        }, AbortSignal.timeout(30000));
+        if (viewer.disposed) return;
+        const streams = "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
+        uvmStreams = streams;
+        const items = streams.flatMap(stream => {
+          const history = uvmHistoryStream(stream);
+          return history ? [{
+            label: history.kind + " · " + history.subject,
+            description: stream,
+            stream,
+          }] : [];
+        });
+        if (!items.length) {
+          void vscode.window.showInformationMessage("No recorded UVM history streams in this FSDB.");
+          return;
+        }
+        const selected = await vscode.window.showQuickPick(items, { title: "Recorded UVM history streams" });
+        if (!selected || viewer.disposed) return;
+        transactionQuery = { stream: selected.stream };
+      }
+      if (windowed) {
+        if (!isFsdb(file.fsPath)) throw Error("Select an FSDB transaction recording.");
+        if (viewer.meta.axis === "frequency" || viewer.meta.axis === "sweep")
+          throw Error("Open a time-domain waveform first.");
+        const view: WaveState = await viewer.ui("snapshot");
+        const start = parseWaveTick(view.start);
+        const end = parseWaveTick(view.end);
+        if (start === undefined || end === undefined || start >= end)
+          throw Error("Choose a nonempty waveform window with exact integer ticks.");
+        const catalog = await readVerificationEvents(file.fsPath, {
+          backend: createVerificationBackend,
+          transactionQuery: { streamsOnly: true },
+        }, AbortSignal.timeout(30000));
+        if (viewer.disposed) return;
+        const streams = "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
+        if (!streams.length) {
+          void vscode.window.showInformationMessage("No transaction streams in the selected FSDB.");
+          return;
+        }
+        const selected = await vscode.window.showQuickPick([
+          { label: "All transaction streams", stream: undefined },
+          ...streams.map((stream) => ({ label: stream, stream })),
+        ], { title: "Transactions in waveform ticks " + view.start + " – " + view.end });
+        if (!selected || viewer.disposed) return;
+        transactionQuery = { stream: selected.stream, start: String(view.start), end: String(view.end) };
+      }
+      const controller = new AbortController();
+      const recording = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: "Reading verification events",
+          cancellable: true,
+        },
+        async (_, token) => {
+          const dispose = token.onCancellationRequested(() =>
+            controller.abort(),
+          );
+          try {
+            return await readVerificationEvents(
+              file.fsPath,
+              { scale: viewer.meta.scale, backend: createVerificationBackend, transactionQuery,
+                ...(nativeTable && { kind: "transaction" as const }) },
+              controller.signal,
+            );
+          } finally {
+            dispose.dispose();
+          }
+        },
+      );
+      const { events, truncated, invalid, coverage } = recording;
+      if (viewer.disposed) return;
+      if (nativeTable) {
+        openNativeTimeline(viewer, recording);
+        return;
+      }
+      if (!events.length) {
+        void vscode.window.showInformationMessage(
+          coverage && !coverage.complete
+            ? "No matching verification events. The recording has incomplete coverage."
+            : "No verification events in the selected file.",
+        );
+        return;
+      }
+      const chosen = await vscode.window.showQuickPick(
+        events.map((event) => ({
+          label:
+            ((event.nativeTransaction ? event.tick : event.endTick ?? event.tick) ?? "Untimed") +
+            " · " +
+            [
+              event.result ?? event.severity ?? (uvm ? event.uvmHistory?.kind : event.kind),
+              uvm ? event.uvmHistory?.subject : event.path,
+              event.attempt,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          description: event.message,
+          detail: [
+            event.sequence,
+            Object.entries(event.attributes ?? {})
+              .map(([key, value]) => key + "=" + value)
+              .join(", "),
+            event.nativeTime && event.nativeTime.start + " → " +
+              (event.nativeTime.end ?? "Open") + " × " + event.nativeTime.scaleFs + " fs",
+            "Record " + event.record,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          event,
+        })),
+        {
+          title: uvm ? "Recorded UVM history" : "Verification timeline",
+          matchOnDescription: true,
+          matchOnDetail: true,
+          placeHolder:
+            events.length +
+            " events" +
+            (truncated ? " · truncated" : "") +
+            (invalid ? " · " + invalid + " invalid records" : "") +
+            (coverage && !coverage.complete ? " · partial recording coverage" : ""),
+        },
+      );
+      if (!chosen || viewer.disposed) return;
+      const event = chosen.event;
+      if (event.nativeTransaction) {
+        await browseNativeTransaction(viewer, recording, event, uvmStreams, transactionQuery);
+        return;
+      }
+      if (event.uvmFactorySnapshot) {
+        const document = await vscode.workspace.openTextDocument({
+          language: "json",
+          content: JSON.stringify(event, null, 2),
+        });
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+        return;
+      }
+      const tick = event.endTick ?? event.tick;
+      const inWaveform =
+        tick !== undefined &&
+        BigInt(tick) >= BigInt(viewer.meta.start) &&
+        BigInt(tick) <= BigInt(viewer.meta.end) &&
+        Number.isSafeInteger(Number(tick));
+      if (inWaveform) {
+        viewer.panel.reveal(viewer.panel.viewColumn, true);
+        await editWaveView(
+          viewer,
+          { action: "cursor", tick, reveal: true },
+          controller.signal,
+        );
+        for (const signal of event.signals ?? [])
+          await editWaveView(
+            viewer,
+            { action: "add", signals: [signal] },
+            controller.signal,
+          ).catch(report);
+      }
+      if (event.source) {
+        const document = await vscode.workspace.openTextDocument(
+          verificationSource(viewer, file.fsPath, event.source.file),
+        );
+        const position = new vscode.Position(event.source.line - 1, (event.source.column ?? 1) - 1);
+        await vscode.window.showTextDocument(document, {
+          selection: new vscode.Range(position, position),
+        });
+      }
+      if (event.result === "fail" && inWaveform && event.signals?.length) {
+        const signal = await vscode.window.showQuickPick(event.signals, {
+          title: "Trace a failed assertion signal",
+        });
+        if (
+          signal &&
+          !viewer.disposed &&
+          (viewer.kdb || (await viewer.attachKdb()))
+        )
+          await showSignalTrace(viewer, signal, "context", tick);
+      }
+    },
+    findDigitalEvent: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA, selected } = (await viewer.ui("clipContext")) as {
+        cursorA: number;
+        selected: Signal[];
+      };
+      const inputs = selected.filter(
+        (signal) => signal.supported && !signal.real,
+      );
+      const candidates = inputs.map((signal) => ({
+        label: [signal.scope, label({ ...signal, displayName: undefined })]
+          .filter(Boolean)
+          .join("."),
+        signal,
+      }));
+      const picked =
+        candidates.length <= 1
+          ? candidates
+          : await vscode.window.showQuickPick(candidates, {
+              title: "Find a digital event",
+              placeHolder: "Select up to 16 signals",
+              canPickMany: true,
+            });
+      if (!picked?.length) return;
+      if (picked.length > 16) throw Error("Select up to 16 signals.");
+      const conditions = [];
+      for (const item of picked) {
+        const width = item.signal.width;
+        const entry = await vscode.window.showInputBox({
+          title: item.label,
+          prompt:
+            "A " + width + "-bit value or transition using 0, 1, X, Z and ?",
+          placeHolder: "Value or FROM -> TO",
+          validateInput(input) {
+            const values = input.trim().split(/\s*->\s*/);
+            return values.length <= 2 &&
+              values.every(
+                (value) => value.length === width && /^[01xz?]+$/i.test(value),
+              )
+              ? undefined
+              : "Enter a value or transition that matches the signal width.";
+          },
+        });
+        if (entry === undefined) return;
+        const values = entry.trim().split(/\s*->\s*/);
+        conditions.push({
+          signal: item.label,
+          value: values.at(-1),
+          from: values.length === 2 ? values[0] : undefined,
+        });
+      }
+      const direction = await vscode.window.showQuickPick(
+        ["Next", "Previous"],
+        { title: "Search from cursor A" },
+      );
+      if (!direction) return;
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: "Searching waveform",
+          cancellable: true,
+        },
+        async (_, token) => {
+          const controller = new AbortController();
+          const cancellation = token.onCancellationRequested(() =>
+            controller.abort(),
+          );
+          try {
+            const event = await findWaveEvent(
+              viewer,
+              {
+                conditions,
+                direction: direction.toLowerCase(),
+                tick: String(cursorA),
+              },
+              controller.signal,
+            );
+            if (event && !viewer.disposed) {
+              const time = Number(event.tick);
+              if (!Number.isSafeInteger(time))
+                throw Error(
+                  "The event tick exceeds the viewer's exact cursor range: " +
+                    event.tick,
+                );
+              await viewer.ui("cursor", { time, reveal: true });
+            } else if (!controller.signal.aborted)
+              void vscode.window.showInformationMessage(
+                "No matching waveform event.",
+              );
+          } catch (error) {
+            if (!controller.signal.aborted) throw error;
+          } finally {
+            cancellation.dispose();
+          }
+        },
+      );
+    },
+    showOrderedEvents: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA, selected } = (await viewer.ui("clipContext")) as {
+        cursorA: number;
+        selected: Signal[];
+      };
+      const names = selected
+        .filter((signal) => signal.supported && !signal.real)
+        .map((signal) =>
+          [signal.scope, label({ ...signal, displayName: undefined })]
+            .filter(Boolean)
+            .join("."),
+        );
+      const signal =
+        names.length === 1
+          ? names[0]
+          : await vscode.window.showQuickPick(names, {
+              title: "Select a signal at cursor A",
+            });
+      if (!signal) return;
+      const events = await orderedWaveEvents(
+        viewer,
+        signal,
+        String(cursorA),
+        AbortSignal.timeout(30000),
+      );
+      const rows = events.changes.map((change) => ({
+        label:
+          (change.order === undefined ? "Sample" : "Change " + change.order) +
+          " · " +
+          (change.value ?? "unavailable"),
+        order: change.order,
+      }));
+      const choice = await vscode.window.showQuickPick(
+        [
+          {
+            label: "End-of-tick value · " + (events.stable ?? "unavailable"),
+            order: undefined,
+          },
+          ...(events.ordered ? rows : []),
+        ],
+        {
+          title: signal + " @ " + events.tick + " ticks",
+          placeHolder: events.truncated
+            ? "Same-tick history exceeds the query limit."
+            : events.ordered
+              ? "Select a change to trace its observed order."
+              : "Only the final sample is available for this reader.",
+        },
+      );
+      if (
+        choice &&
+        !viewer.disposed &&
+        (viewer.kdb || (await viewer.attachKdb()))
+      )
+        await showSignalTrace(
+          viewer,
+          signal,
+          "context",
+          events.tick,
+          undefined,
+          choice.order,
+        );
+    },
+    addSimulationBreakpoint: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      await addWaveBreakpoint(vscode, viewer);
+    },
+    manageSimulationBreakpoints: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      await manageWaveBreakpoints(vscode, viewer);
+    },
     setCursor: async () => {
       const value = await vscode.window.showInputBox({
         title: "nWave Set Cursor",
@@ -225,4 +3249,5 @@ export function registerWaveCommands(
       }
     }),
   );
+  return { syncProtocolBindings, restoreVirtualStreams, closeVirtualStreamTabs };
 }

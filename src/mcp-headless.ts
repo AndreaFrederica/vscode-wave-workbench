@@ -20,6 +20,7 @@ import { WaveCommands } from "./commands";
 import { parse } from "jsonc-parser";
 import { createWaveAnalysis, isAnalysisTool } from "./wave-analysis";
 import { headlessTraceHost } from "./headless-vide";
+import { hasVcsKdb } from "./kdb";
 
 import {
   findVerilatorTree,
@@ -40,6 +41,7 @@ import {
   simulationIsActive,
 } from "./wave-live-tools";
 import { LiveTraceSession } from "./rtl-live-trace";
+import { openRegressionVcsFailure } from "./regression-vcs-debug";
 import { AutomationDebugger } from "./wave-debug-tools";
 import { DecoderScheduler } from "./decoder-runtime/scheduler";
 import { decoderRegistry } from "./decoder-runtime/registry";
@@ -50,6 +52,21 @@ import { findSignal } from "./signal-lookup";
 import { randomUUID } from "node:crypto";
 import { HeadlessWaveView } from "./headless-wave-view";
 import { readWaveProject, saveWaveProject } from "./project";
+import { createComparisonRunner } from "./wave-compare-run";
+import { createComparisonTracer } from "./wave-divergence";
+import { scanDutPorts } from "./wave-dut-boundary";
+import { findWaveEvent } from "./wave-find-event";
+import {
+  decoderVerificationResult,
+  verificationEventsTool,
+} from "./verification-events";
+import { compareTransactions } from "./wave-transaction-compare";
+import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
+import { inspectStateMachine } from "./wave-fsm";
+import { VcsUcliSession } from "./vcs-ucli";
+import { regressionTriageTool } from "./verification-regression";
+import { importDvsimRegressionTool } from "./regression-dvsim";
+import { regressionRerunTool } from "./regression-rerun";
 import type { ClipContext, Metadata, WaveState } from "./shared/protocol";
 import { restoreView } from "./view-state";
 import {
@@ -73,6 +90,7 @@ interface OpenWaveform {
 }
 
 async function main(workspace: string) {
+  const vcsUcli = new VcsUcliSession(workspace);
   const directory = socketDirectory(workspace);
   const sessions = new Map<string, OpenWaveform>();
   let selected: string | undefined;
@@ -185,6 +203,15 @@ async function main(workspace: string) {
     get: <T>(key: string) =>
       (settings[key] ?? workspaceSettings["waveWorkbench." + key]) as T,
   };
+  const createVerificationBackend = (file: string) =>
+    backendPlan(extension, config, file, log, "verdi").createWave();
+  const traceComparison = createComparisonTracer(
+    open,
+    (source, args, operation) => analysisTools(
+      "wave_trace_context", { ...args, waveform: source.filename }, operation,
+    ),
+    (source, scope, operation) => scanDutPorts(source.state, scope, operation),
+  );
   const exists = async (filename: string) =>
     fs.stat(filename).then(
       () => true,
@@ -214,7 +241,7 @@ async function main(workspace: string) {
       (configuredTree
         ? path.resolve(workspace, configuredTree)
         : await findVerilatorTree(filename)) ??
-      ((await exists(sibling)) ? sibling : undefined) ??
+      (hasVcsKdb(sibling) ? sibling : undefined) ??
       config.get<string>("kdbPath");
     if (!database) return false;
     const source = path.resolve(workspace, database);
@@ -325,13 +352,6 @@ async function main(workspace: string) {
           path: filename,
           cadenceShm: launch.cadenceShm || undefined,
         });
-        if (
-          !Number.isSafeInteger(Number(meta.start)) ||
-          !Number.isSafeInteger(Number(meta.end))
-        )
-          throw Error(
-            "Waveform ticks exceed the range supported by the clip renderer.",
-          );
         return meta;
       } catch (error) {
         backend.dispose();
@@ -525,6 +545,53 @@ async function main(workspace: string) {
       if (owner) interpreters.set(owner, interpreter);
       return interpreter.run(String(args.script), signal);
     }
+    if (name === "wave_events")
+      return verificationEventsTool(workspace, args, signal, createVerificationBackend);
+    if (name === "wave_fsdb_transaction_compare")
+      return compareFsdbTransactions(workspace, args, signal, createVerificationBackend);
+    if (name === "wave_regression_triage")
+      return regressionTriageTool(
+        workspace, args, signal, createVerificationBackend,
+        createComparisonRunner(extension, () => config, log).run,
+        traceComparison,
+      );
+    if (name === "wave_regression_import_dvsim")
+      return importDvsimRegressionTool(workspace, args, signal, createVerificationBackend);
+    if (name === "wave_regression_rerun")
+      return regressionRerunTool(workspace, args, signal, createVerificationBackend);
+    if (name === "wave_vcs_ucli")
+      return args.action === "openFailure"
+        ? openRegressionVcsFailure(vcsUcli, workspace, args, signal, createVerificationBackend)
+        : vcsUcli.invoke(args, signal);
+    if (name === "wave_decoder_compare")
+      return compareTransactions(
+        args,
+        async (selection, operation) => {
+          const owner = choose(selection.waveform);
+          return {
+            result: await decode(
+              owner,
+              selection,
+              selection.start,
+              selection.end,
+              operation,
+            ),
+            scale: owner.meta.scale,
+          };
+        },
+        signal,
+      );
+    if (name === "wave_compare")
+      return createComparisonRunner(extension, () => config, log).fromTool(
+        workspace,
+        args,
+        signal,
+      );
+    if (name === "wave_trace_divergence") {
+      const { project, result } = await createComparisonRunner(extension, () => config, log)
+        .traceInput(path.resolve(workspace, String(args.project)), args, signal);
+      return traceComparison(project, result, signal, args);
+    }
     if (name === "wave_open") {
       const session = await open(
         path.resolve(workspace, String(args.path)),
@@ -537,6 +604,8 @@ async function main(workspace: string) {
     }
     if (isAnalysisTool(name)) return await analysisTools(name, args, signal);
     const session = choose(args.waveform);
+    if (name === "wave_find_event") return findWaveEvent(session, args, signal);
+    if (name === "wave_fsm") return inspectStateMachine(session, args, signal);
     if (name === "wave_view") return editWaveView(session.state, args, signal);
     if (name === "wave_design_attach") {
       if (!(await session.state.attachKdb(String(args.path))))
@@ -580,6 +649,9 @@ async function main(workspace: string) {
         project?.designView,
         project?.traceProject,
         project?.rtlBinding,
+        project?.liveEvidence,
+        project?.virtualStreams,
+        project?.transactionTrackLayouts,
       );
       session.projectPath = destination;
       return { path: destination };
@@ -609,8 +681,8 @@ async function main(workspace: string) {
         warnings,
       };
     }
-    if (name === "wave_decoder_query")
-      return decode(
+    if (name === "wave_decoder_query") {
+      const result = await decode(
         session,
         {
           decoderId: String(args.decoderId),
@@ -621,6 +693,15 @@ async function main(workspace: string) {
         String(args.end),
         signal,
       );
+      return decoderVerificationResult(
+        result,
+        workspace,
+        session.meta.scale,
+        args,
+        signal,
+        createVerificationBackend,
+      );
+    }
     if (name === "wave_decoder_attach") {
       const { definitions } = await registry();
       const definition = definitions.get(String(args.decoderId));
@@ -785,6 +866,7 @@ async function main(workspace: string) {
   } finally {
     activeTcl?.dispose();
     debug.dispose();
+    vcsUcli.dispose();
     simulation?.dispose();
     simulation?.disposeWaveHistory();
     for (const session of sessions.values()) closeSession(session);

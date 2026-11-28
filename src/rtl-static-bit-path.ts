@@ -64,7 +64,8 @@ function directPortBits(
   const sourceStep = source[0] < source[1] ? -1 : 1;
   const targetStep = target[0] < target[1] ? -1 : 1;
   const signed =
-    port.fromRange || port.fromBit !== undefined ? false : sourceSignal?.signed;
+    conversion?.signExtend ??
+    (port.fromRange || port.fromBit !== undefined ? false : sourceSignal?.signed);
   const dependencies: NonNullable<Assignment["bitDependencies"]> = [];
   let incomplete = false;
   for (let offset = 0; offset < targetWidth; offset++) {

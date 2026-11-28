@@ -17,6 +17,12 @@ pub type Events = Vec<(u64, String)>;
 const PAGE: usize = 65536;
 const STATES: &[u8; 4] = b"01xz";
 
+#[derive(Default)]
+pub(super) struct EventBlock {
+    pub(super) events: Events,
+    pub(super) sequence: Vec<u32>,
+}
+
 struct Dictionary {
     mode: usize,
     deltas: Vec<u64>,
@@ -79,7 +85,7 @@ fn delta(input: &mut impl Input, deltas: &[u64], width: usize) -> io::Result<u64
 }
 
 struct Packet {
-    events: Events,
+    block: EventBlock,
     max_delta: u64,
     time: u64,
     states: u8,
@@ -87,9 +93,12 @@ struct Packet {
 }
 
 impl Packet {
-    fn new(count: usize) -> Self {
+    fn new(count: usize, ordered: bool) -> Self {
         Self {
-            events: Vec::with_capacity(count),
+            block: EventBlock {
+                events: Vec::with_capacity(count),
+                sequence: Vec::with_capacity(if ordered { count } else { 0 }),
+            },
             max_delta: 0,
             time: 0,
             states: 0,
@@ -98,7 +107,7 @@ impl Packet {
     }
 
     fn push(&mut self, value: String, delta: u64, state_flags: u8) -> io::Result<()> {
-        if self.events.len() >= self.count {
+        if self.block.events.len() >= self.count {
             return Err(invalid(
                 "FSDB value packet exceeds its declared event count",
             ));
@@ -107,22 +116,45 @@ impl Packet {
             .time
             .checked_add(delta)
             .ok_or_else(|| invalid("FSDB timestamp overflow"))?;
-        if !self.events.is_empty() {
+        if !self.block.events.is_empty() {
             self.max_delta = self.max_delta.max(delta);
         }
         self.states |= state_flags;
-        self.events.push((self.time, value));
+        self.block.events.push((self.time, value));
         Ok(())
     }
 
-    fn finish(self, states: u8) -> io::Result<(Events, u64)> {
-        if self.events.len() != self.count || self.states != states {
+    fn finish(self, states: u8) -> io::Result<(EventBlock, u64)> {
+        if self.block.events.len() != self.count || self.states != states {
             return Err(invalid(
                 "FSDB packet event count or four-state flags disagree with record",
             ));
         }
-        Ok((self.events, self.max_delta))
+        Ok((self.block, self.max_delta))
     }
+}
+
+fn event_opcode(raw: u8, ordered: bool) -> (u8, Option<usize>) {
+    if ordered && raw != 0xc1 {
+        (raw & 0x3f, Some(1 << (raw >> 6)))
+    } else {
+        (raw, None)
+    }
+}
+
+fn read_sequence(input: &mut impl Input, packet: &mut Packet, width: Option<usize>) -> io::Result<()> {
+    if let Some(width) = width {
+        let sequence = u32::try_from(input.uint(width)?)
+            .map_err(|_| invalid("FSDB event sequence exceeds u32"))?;
+        packet.block.sequence.push(sequence);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct EventFormat {
+    sequence: bool,
+    glitches: bool,
 }
 
 fn scalar_packet(
@@ -130,23 +162,25 @@ fn scalar_packet(
     deltas: &[u64],
     count: usize,
     states: u8,
-) -> io::Result<(Events, u64)> {
-    let mut packet = Packet::new(count);
+    format: EventFormat,
+) -> io::Result<(EventBlock, u64)> {
+    let mut packet = Packet::new(count, format.sequence);
     let mut history = [(0, 0); 2];
     loop {
-        let opcode = input.byte()?;
+        let (opcode, sequence_width) = event_opcode(input.byte()?, format.sequence);
         let state = opcode & 15;
         if opcode == 0xc1 {
             return packet.finish(states);
         }
-        if matches!(opcode, 0x40..=0x50) {
+        if matches!(opcode, 0x40..=0x50 | 0x60) {
             let repeat = match opcode {
                 0x40 => input.uint(1)?,
                 0x50 => input.uint(2)?,
+                0x60 => input.uint(4)?,
                 _ => u64::from((opcode & 15) - 1),
             };
             if repeat == 0
-                || packet.events.len() < 2
+                || packet.block.events.len() < 2
                 || !matches!((history[0].0, history[1].0), (1, 2) | (2, 1))
             {
                 return Err(invalid(
@@ -167,7 +201,7 @@ fn scalar_packet(
         }
         let delay = match opcode >> 4 {
             0..=2 => delta(input, deltas, 1 << (opcode >> 4))?,
-            3 if packet.events.is_empty() => 0,
+            3 if format.glitches || packet.block.events.is_empty() => 0,
             _ => {
                 return Err(invalid(format!(
                     "Unrecognized FSDB scalar operation {opcode:#x}"
@@ -175,6 +209,7 @@ fn scalar_packet(
             }
         };
         push_scalar(&mut packet, &mut history, state, delay)?;
+        read_sequence(input, &mut packet, sequence_width)?;
     }
 }
 
@@ -204,7 +239,8 @@ fn vector_packet(
     count: usize,
     states: u8,
     width: usize,
-) -> io::Result<(Events, u64)> {
+    format: EventFormat,
+) -> io::Result<(EventBlock, u64)> {
     let encoding = input.uint(2)?;
     if !matches!(encoding, 4 | 0x0a | 0x0b | 0x19 | 0x1a) || input.uint(4)? != width as u64 {
         return Err(invalid("FSDB vector width or encoding mismatch"));
@@ -216,16 +252,18 @@ fn vector_packet(
     } else {
         width.div_ceil(32) * 4
     };
-    let mut packet = Packet::new(count);
+    let mut packet = Packet::new(count, format.sequence);
     let mut previous_value = vec![0; plane_bytes];
     let mut previous_mask = vec![0; plane_bytes];
     let mut value = vec![0; plane_bytes];
     let mut mask = vec![0; plane_bytes];
     loop {
-        let opcode = input.byte()?;
+        let (opcode, sequence_width) = event_opcode(input.byte()?, format.sequence);
         let delay = match opcode {
             0xc1 => return packet.finish(states),
-            0x30 | 0x38 if packet.events.is_empty() && (opcode == 0x30 || encoding != 4) => 0,
+            0x30 | 0x38
+                if (format.glitches || packet.block.events.is_empty())
+                    && (opcode == 0x30 || encoding != 4) => 0,
             0 | 0x10 | 0x20 => delta(input, deltas, 1 << (opcode >> 4))?,
             8 | 0x18 | 0x28 if encoding != 4 => delta(input, deltas, 1 << (opcode >> 4))?,
             _ => {
@@ -234,6 +272,7 @@ fn vector_packet(
                 )))
             }
         };
+        read_sequence(input, &mut packet, sequence_width)?;
         if encoding == 4 {
             let literal = input.take(width)?;
             let mut bits = String::with_capacity(width);
@@ -304,16 +343,17 @@ fn real_packet(
     deltas: &[u64],
     count: usize,
     states: u8,
-) -> io::Result<(Events, u64)> {
+    format: EventFormat,
+) -> io::Result<(EventBlock, u64)> {
     if input.uint(2)? != 0x0304 || input.uint(4)? != 8 || states != 0 {
         return Err(invalid("Unrecognized FSDB real packet header"));
     }
-    let mut packet = Packet::new(count);
+    let mut packet = Packet::new(count, format.sequence);
     loop {
-        let opcode = input.byte()?;
+        let (opcode, sequence_width) = event_opcode(input.byte()?, format.sequence);
         let delay = match opcode {
             0xc1 => return packet.finish(states),
-            0x30 if packet.events.is_empty() => 0,
+            0x30 if format.glitches || packet.block.events.is_empty() => 0,
             0 | 0x10 | 0x20 => delta(input, deltas, 1 << (opcode >> 4))?,
             _ => {
                 return Err(invalid(format!(
@@ -321,6 +361,7 @@ fn real_packet(
                 )))
             }
         };
+        read_sequence(input, &mut packet, sequence_width)?;
         let bits = input.uint(8)?;
         let sample = f64::from_bits(bits);
         packet.push(format!("{sample:e}"), delay, 0)?;
@@ -333,18 +374,19 @@ fn packet(
     count: usize,
     states: u8,
     encoding: Encoding,
-) -> io::Result<(Events, u64)> {
+    format: EventFormat,
+) -> io::Result<(EventBlock, u64)> {
     let Encoding::Digital(width) = encoding else {
-        return real_packet(input, deltas, count, states);
+        return real_packet(input, deltas, count, states, format);
     };
     if count.checked_mul(width).is_none_or(|size| size > MAX_BLOCK) {
         return Err(invalid("FSDB packet exceeds decoded bit budget"));
     }
     if width == 1 {
         input.expect(0)?;
-        scalar_packet(input, deltas, count, states)
+        scalar_packet(input, deltas, count, states, format)
     } else {
-        vector_packet(input, deltas, count, states, width)
+        vector_packet(input, deltas, count, states, width, format)
     }
 }
 
@@ -389,14 +431,19 @@ fn locations(file: &mut FileReader) -> io::Result<Vec<Location>> {
     while !cursor.remaining().is_empty() {
         let address = cursor.uint(8)?;
         let flags = cursor.byte()?;
-        if flags & !3 != 0 || records.is_empty() && address != 0 {
+        let known_flags = if file.container.has_glitches || file.container.has_event_sequence {
+            7
+        } else {
+            3
+        };
+        if flags & !known_flags != 0 || records.is_empty() && address != 0 {
             return Err(invalid(
                 "Invalid FSDB index-location flags or initial address",
             ));
         }
         records.push(Location {
             address,
-            state_flags: flags << 3,
+            state_flags: (flags & 3) << 3,
         });
     }
     Ok(records)
@@ -540,15 +587,19 @@ pub(super) struct EventReader {
 
 impl EventReader {
     pub(super) fn open(file: &mut FileReader) -> io::Result<Self> {
-        let bytes = file.read(
-            file.container.dictionary_offset,
-            file.container.dictionary_stored_bytes as usize,
-        )?;
-        let dictionary = file.codec.fsdb(
-            Compression::Lzo1c,
-            &bytes,
-            Some(file.container.dictionary_decoded_bytes as usize),
-        )?;
+        let mut remaining = file.container.dictionary_decoded_bytes as usize;
+        let mut dictionary = Vec::with_capacity(remaining);
+        for index in 0..file.container.dictionary_blocks.len() {
+            let block = &file.container.dictionary_blocks[index];
+            let expected = if index + 1 == file.container.dictionary_blocks.len() {
+                remaining
+            } else {
+                1 << 20
+            };
+            let bytes = file.read(block.offset, block.stored_bytes as usize)?;
+            dictionary.extend(file.codec.fsdb(Compression::Lzo1c, &bytes, Some(expected))?);
+            remaining -= expected;
+        }
         let dictionaries = dictionaries(&dictionary)?;
         if dictionaries.len() != file.container.windows.len() {
             return Err(invalid("FSDB time dictionary/window count mismatch"));
@@ -574,7 +625,7 @@ impl EventReader {
         address: u64,
         encoding: Encoding,
         latest: u64,
-    ) -> io::Result<(Events, u64, u8)> {
+    ) -> io::Result<(EventBlock, u64, u8)> {
         let page = (address >> 16) as usize;
         let window = index_window(&self.index_bases, page)?;
         let local = page - self.index_bases[window];
@@ -588,6 +639,10 @@ impl EventReader {
             position,
         )?;
         let dictionary = &self.dictionaries[window];
+        let format = EventFormat {
+            sequence: input.file.container.has_event_sequence,
+            glitches: input.file.container.has_glitches,
+        };
         let flags = input.uint(2)?;
         let backwards = input.uint(1 << (flags & 3))?;
         let previous = if backwards == 0 {
@@ -606,21 +661,22 @@ impl EventReader {
             let states = (flags & 0x18) as u8;
             let wide = flags & 4 != 0;
             if !(1..=8).contains(&count)
+                || !format.glitches && flags & 0x20 != 0
                 || if wide {
                     dictionary.mode != 8
                         || previous == 0
                         || !matches!(encoding, Encoding::Digital(1) | Encoding::Real)
-                        || flags & 0x20 != 0
                 } else {
-                    dictionary.mode != 4 || flags & 0x20 != 0
+                    dictionary.mode != 4
                 }
             {
                 return Err(invalid("Unrecognized FSDB inline event record"));
             }
-            let (events, _) = packet(&mut input, &dictionary.deltas, count, states, encoding)?;
+            let (events, _) = packet(&mut input, &dictionary.deltas, count, states, encoding, format)?;
             return Ok((events, previous, states));
         }
-        if flags & !0x3fff != 0 {
+        let known_flags = if format.glitches { 0x7fff } else { 0x3fff };
+        if flags & !known_flags != 0 {
             return Err(invalid("Unrecognized FSDB external event record flags"));
         }
         let value_address = input.uint(1 << ((flags >> 2) & 3))?;
@@ -640,7 +696,7 @@ impl EventReader {
             return Err(invalid("FSDB value page lies outside the window"));
         }
         if first_time > latest {
-            return Ok((Vec::new(), previous, states));
+            return Ok((EventBlock::default(), previous, states));
         }
         let mut values = PagedInput::new(
             file,
@@ -656,10 +712,11 @@ impl EventReader {
             count as usize,
             states,
             encoding,
+            format,
         )?;
         if actual_delta != max_delta
-            || events[0].0 != first_time
-            || events.last().unwrap().0 != last_time
+            || events.events[0].0 != first_time
+            || events.events.last().unwrap().0 != last_time
         {
             return Err(invalid(
                 "FSDB event timestamps disagree with record metadata",
@@ -682,6 +739,24 @@ impl EventReader {
         start: u64,
         end: u64,
     ) -> io::Result<Events> {
+        let mut events = self.read_chain(file, signal, encoding, start, end, false)?.events;
+        if file.container.has_glitches {
+            events.reverse();
+            events.dedup_by_key(|event| event.0);
+            events.reverse();
+        }
+        Ok(events)
+    }
+
+    pub(super) fn read_chain(
+        &mut self,
+        file: &mut FileReader,
+        signal: u32,
+        encoding: Encoding,
+        start: u64,
+        end: u64,
+        preserve_same_tick: bool,
+    ) -> io::Result<EventBlock> {
         let location = *self
             .table
             .get(signal as usize)
@@ -693,8 +768,8 @@ impl EventReader {
             let (segment, previous, flags) = self.record(file, address, encoding, end)?;
             states |= flags;
             address = previous;
-            if let Some(first) = segment.first() {
-                let seeded = first.0 <= start;
+            if let Some(first) = segment.events.first() {
+                let seeded = first.0 < start || !preserve_same_tick && first.0 == start;
                 segments.push(segment);
                 if seeded {
                     break;
@@ -706,11 +781,18 @@ impl EventReader {
                 "FSDB event chain flags disagree with index-location table",
             ));
         }
-        let events: Events = segments.into_iter().rev().flatten().collect();
-        if events.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        let mut block = EventBlock::default();
+        for segment in segments.into_iter().rev() {
+            block.events.extend(segment.events);
+            block.sequence.extend(segment.sequence);
+        }
+        let ordered = file.container.has_glitches;
+        if block.events.windows(2).any(|pair| {
+            pair[0].0 > pair[1].0 || !ordered && pair[0].0 == pair[1].0
+        }) {
             return Err(invalid("FSDB event chain time does not increase"));
         }
-        Ok(events)
+        Ok(block)
     }
 }
 
@@ -725,6 +807,9 @@ fn index_window(bases: &[usize], page: usize) -> io::Result<usize> {
 mod tests {
     use super::*;
 
+    const STABLE: EventFormat = EventFormat { sequence: false, glitches: false };
+    const DELTA: EventFormat = EventFormat { sequence: true, glitches: true };
+
     #[test]
     fn real_value_packet_preserves_samples_and_checks_boundaries() {
         let mut bytes = vec![4, 3, 8, 0, 0, 0, 0x30];
@@ -733,11 +818,31 @@ mod tests {
         bytes.extend_from_slice(&(0.9_f64).to_le_bytes());
         bytes.push(0xc1);
         let (samples, largest_delta) =
-            real_packet(&mut Cursor::new(&bytes), &[0, 14], 2, 0).unwrap();
-        assert_eq!(samples, [(0, "-1.25e-1".into()), (14, "9e-1".into())]);
+            real_packet(&mut Cursor::new(&bytes), &[0, 14], 2, 0, STABLE).unwrap();
+        assert_eq!(samples.events, [(0, "-1.25e-1".into()), (14, "9e-1".into())]);
         assert_eq!(largest_delta, 14);
-        assert!(real_packet(&mut Cursor::new(&bytes), &[0], 2, 0).is_err());
-        assert!(real_packet(&mut Cursor::new(&bytes[..bytes.len() - 1]), &[0, 14], 2, 0).is_err());
-        assert!(real_packet(&mut Cursor::new(&bytes), &[0, 14], 1, 0).is_err());
+        assert!(real_packet(&mut Cursor::new(&bytes), &[0], 2, 0, STABLE).is_err());
+        assert!(real_packet(&mut Cursor::new(&bytes[..bytes.len() - 1]), &[0, 14], 2, 0, STABLE).is_err());
+        assert!(real_packet(&mut Cursor::new(&bytes), &[0, 14], 1, 0, STABLE).is_err());
+    }
+
+    #[test]
+    fn scalar_packet_preserves_same_tick_and_wide_sequences() {
+        let bytes = [0x31, 2, 2, 1, 2, 0x71, 0, 1, 0xc1];
+        let (block, largest_delta) =
+            scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 3, 0, DELTA).unwrap();
+        assert_eq!(block.events, [(0, "0".into()), (5, "1".into()), (5, "0".into())]);
+        assert_eq!(block.sequence, [2, 2, 256]);
+        assert_eq!(largest_delta, 5);
+    }
+
+    #[test]
+    fn scalar_clock_run_accepts_a_four_byte_repeat_count() {
+        let bytes = [0x31, 2, 1, 0x60, 0, 0, 1, 0, 0xc1];
+        let (block, max_delta) =
+            scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 65_538, 0, STABLE).unwrap();
+        assert_eq!(block.events.len(), 65_538);
+        assert_eq!(block.events[65_537], (163_845, "1".into()));
+        assert_eq!(max_delta, 5);
     }
 }

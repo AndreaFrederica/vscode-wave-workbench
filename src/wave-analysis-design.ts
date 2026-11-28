@@ -16,6 +16,10 @@ import {
   resolveBoundSource,
 } from "./rtl-project-binding";
 import { type TraceDirection, type VideTraceProject } from "./rtl-trace";
+import type { Location } from "./shared/protocol";
+import { analyzeClockDomains } from "./wave-clock-domains";
+import { readClockLiberty } from "./wave-clock-liberty";
+import { applyClockSdc, readClockSdc } from "./wave-clock-sdc";
 import { discoverVcsRebuild } from "./vide-project-config";
 import { bindModuleGenerateBranches } from "./rtl-trace-instances";
 import {
@@ -137,7 +141,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
     let logicProject:
       | Promise<{ session?: VideTraceProject; directory: string }>
       | undefined;
-    const openLogicProject = async (kdb: KdbSession) => {
+    const openLogicProject = async (kdb: KdbSession | VerilatorDesign) => {
       const selected = viewer ? traceProjectSelection(viewer) : savedSelection;
       const directory = path.dirname(kdb.path);
       if (selected) {
@@ -158,7 +162,10 @@ export function createAnalysisDesign<V extends AnalysisView>(
             session: await openTraceBuildProject(manifest),
             directory: path.dirname(manifest.filename),
           };
-        const rebuild = await discoverVcsRebuild(kdb.path);
+        const rebuild =
+          kdb instanceof KdbSession
+            ? await discoverVcsRebuild(kdb.path)
+            : undefined;
         if (rebuild) {
           const project = await openSimulationTrace(rebuild, viewer, kdb);
           return {
@@ -169,59 +176,65 @@ export function createAnalysisDesign<V extends AnalysisView>(
       }
       return { directory };
     };
+    const readLogic = async (
+      scope: Location,
+      token?: vscode.CancellationToken,
+    ) => {
+      if (!scope.definitionFile)
+        scope = (await design.resolve(scope.fullname)) ?? scope;
+      const definition = scope.definitionFile || scope.file;
+      if (!definition) throw Error("Missing module source location.");
+      if (!logicProject) {
+        const pending = openLogicProject(design);
+        logicProject = pending;
+        void pending.catch(() => {
+          if (logicProject === pending) logicProject = undefined;
+        });
+      }
+      const { session, directory } = await logicProject;
+      const mappings = host.workspace
+        .getConfiguration("waveWorkbench", viewer?.uri)
+        .get<Record<string, string>>("sourcePathMappings");
+      const sourceUri = (file: string) =>
+        host.file(
+          resolveBoundSource(
+            file,
+            directory,
+            viewer?.document?.rtlBinding,
+            mappings,
+          ),
+        );
+      const trace = await traceRtlPosition(
+        "drivers",
+        sourceUri(definition),
+        host.position(0, 0),
+        {
+          module: scope.module,
+          maxAssignments: 4096,
+          maxSignals: 4096,
+        },
+        token,
+        session,
+      );
+      if (trace.scope !== "module")
+        throw Error("当前 VIDE 版本缺少模块逻辑查询");
+      return bindModuleGenerateBranches(trace, scope.fullname, design, (file) =>
+        sourceUri(file).toString(),
+      );
+    };
     const readModule = (instance?: string, token?: vscode.CancellationToken) =>
       design instanceof VerilatorDesign
         ? design.moduleSchematic(instance)
-        : kdbModuleSchematic(design, instance!, async (scope) => {
-            if (!scope.definitionFile) throw Error("KDB 缺少模块源码位置");
-            if (!logicProject) {
-              const pending = openLogicProject(design);
-              logicProject = pending;
-              void pending.catch(() => {
-                if (logicProject === pending) logicProject = undefined;
-              });
-            }
-            const { session, directory } = await logicProject;
-            const mappings = host.workspace
-              .getConfiguration("waveWorkbench", viewer?.uri)
-              .get<Record<string, string>>("sourcePathMappings");
-            const sourceUri = (file: string) =>
-              host.file(
-                resolveBoundSource(
-                  file,
-                  directory,
-                  viewer?.document?.rtlBinding,
-                  mappings,
-                ),
-              );
-            const trace = await traceRtlPosition(
-              "drivers",
-              sourceUri(scope.definitionFile),
-              host.position(0, 0),
-              {
-                module: scope.module,
-                maxAssignments: 2048,
-                maxSignals: 2048,
-              },
-              token,
-              session,
-            );
-            if (trace.scope !== "module")
-              throw Error("当前 VIDE 版本缺少模块逻辑查询");
-            return bindModuleGenerateBranches(
-              trace,
-              scope.fullname,
-              design,
-              (file) => sourceUri(file).toString(),
-            );
-          });
+        : kdbModuleSchematic(design, instance!, (scope) =>
+            readLogic(scope, token),
+          );
     const closeLogicProject = () => {
       void logicProject?.then(
         ({ session }) => session?.dispose(),
         () => undefined,
       );
     };
-    return { readModule, closeLogicProject };
+    return { readModule, readLogic, closeLogicProject };
   }
 
   async function sourceLocation(
@@ -313,6 +326,96 @@ export function createAnalysisDesign<V extends AnalysisView>(
         String(args.signal),
         String(args.target ?? "declaration"),
       );
+    if (name === "wave_clock_domains") {
+      await viewer.ready;
+      const design = viewer.kdb;
+      if (!(design instanceof VerilatorDesign || design instanceof KdbSession))
+        throw Error("Attach an elaborated Verilator JSON or VCS KDB first.");
+      const reader = moduleSchematicReader(design, viewer, viewer.uri.fsPath);
+      const cancellation = host.cancellation();
+      const cancel = () => cancellation.cancel();
+      operation.addEventListener("abort", cancel, { once: true });
+      try {
+        operation.throwIfAborted();
+        const instance = args.instance as string | undefined;
+        const constraints =
+          typeof args.sdc === "string" && args.sdc
+            ? await readClockSdc(
+                path.resolve(workspace, args.sdc),
+                design,
+                (args.sdcInstance as string | undefined) ?? instance,
+                operation,
+              )
+            : undefined;
+        const configuredLibraries = host.workspace
+          .getConfiguration("waveWorkbench", viewer.uri)
+          .get<string[]>("clockLibertyFiles");
+        const libraryFiles = (args.liberty as string[] | undefined) ?? configuredLibraries ?? [];
+        const cells = await readClockLiberty(
+          libraryFiles.map((file) => path.resolve(workspace, file)),
+          operation,
+        );
+        const result = await analyzeClockDomains(
+          design,
+          instance,
+          async (scope) => {
+            const cell = cells.get(scope.module);
+            const trace = await reader.readLogic(scope, cancellation.token).catch((error) => {
+              if (!cell) throw error;
+              operation.throwIfAborted();
+              return undefined;
+            });
+            const liberty = trace?.assignments.length ? undefined : cell;
+            operation.throwIfAborted();
+            const ports = await design.scanPorts(scope.fullname);
+            return {
+              trace: liberty ? undefined : trace,
+              liberty,
+              ports: ports.links,
+              inputPorts: ports.ports
+                ?.filter(({ instance, direction }) => instance === scope.fullname && direction === "input")
+                .map(({ instance, signal }) => instance + "." + signal),
+              portGaps: ports.truncated || ports.portsIncomplete,
+              packedPortGaps: "gaps" in ports ? ports.gaps : undefined,
+              inputs: scope.fullname.includes(".")
+                ? undefined
+                : ports.ports
+                    ?.filter(
+                      (port) =>
+                        port.direction === "input" &&
+                        port.instance === scope.fullname,
+                    )
+                    .map((port) => port.instance + "." + port.signal),
+              outputs:
+                !scope.fullname.includes(".") ||
+                scope.fullname === args.instance
+                  ? ports.ports
+                      ?.filter(
+                        (port) =>
+                          port.instance === scope.fullname &&
+                          port.direction !== "input",
+                      )
+                      .map((port) => port.instance + "." + port.signal)
+                  : undefined,
+            };
+          },
+          operation,
+          [
+            ...new Set([
+              ...((args.clockSources as string[] | undefined) ?? []),
+              ...(constraints?.clocks.flatMap(({ targets }) => targets) ?? []),
+            ]),
+          ],
+          args.synchronizerStages as number | undefined,
+          [...cells.values()].some(({ buses }) => buses.length > 0),
+        );
+        return applyClockSdc(result, constraints);
+      } finally {
+        operation.removeEventListener("abort", cancel);
+        cancellation.dispose();
+        reader.closeLogicProject();
+      }
+    }
     if (name === "wave_module_schematic") {
       const design = viewer.kdb;
       if (!(design instanceof VerilatorDesign || design instanceof KdbSession))
@@ -395,14 +498,20 @@ export function createAnalysisDesign<V extends AnalysisView>(
       const captureOperands = args.captureOperands === true;
       const captureGuards = args.captureGuards === true;
       const captureGuardEntry = args.captureGuardEntry === true;
+      const captureCalls = args.captureCalls === true;
+      const captureLocals = args.captureLocals === true;
+      let callSites;
       let statements;
       if (design instanceof VerilatorDesign) {
         if (captureOperands || captureGuards || captureGuardEntry)
           throw Error(
             "Automatic operand and guard capture in execution maps requires a VCS KDB.",
           );
-        statements = await design.executionStatements(instance, signal);
+        statements = await design.executionStatements(instance, signal, instance, captureLocals);
+        if (captureCalls) callSites = await design.executionCallSites(instance, statements);
       } else if (design instanceof KdbSession) {
+        if (captureCalls) throw Error("Automatic synchronous call probes require a Verilator elaboration tree.");
+        if (captureLocals) throw Error("Automatic local variable probes require a Verilator elaboration tree.");
         const cancellation = host.cancellation();
         const cancel = () => cancellation.cancel();
         operation.throwIfAborted();
@@ -444,6 +553,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
         instance,
         signal,
         statements,
+        ...(callSites ? { callSites } : {}),
       };
     }
     throw Error("Unknown RTL analysis tool: " + name);

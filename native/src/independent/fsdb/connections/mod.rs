@@ -18,7 +18,15 @@ use std::{
 type Vertex = (u32, u32);
 type Trace = Arc<Events>;
 
+#[derive(Clone, Copy)]
+enum ReadRange {
+    Complete,
+    Sample(u64),
+    Window { start: u64, end: u64 },
+}
+
 const EVENT_CACHE_BUDGET: usize = 32 * 1024 * 1024;
+const MIN_WINDOW_LOOKBACK: u64 = 4096;
 const TOP_LEVEL_GRAPH: u64 = 0xffff_ffff_0000_0001;
 
 pub(super) struct Connections {
@@ -144,6 +152,8 @@ impl Connections {
         events: &mut EventReader,
         widths: &HashMap<u32, (usize, bool)>,
         id: u32,
+        (start, end): (u64, u64),
+        sample_tick: Option<u64>,
     ) -> io::Result<Trace> {
         let Some(&vertex) = self.inputs.get(&id) else {
             return Ok(Arc::new(Vec::new()));
@@ -152,8 +162,38 @@ impl Connections {
             file,
             events,
             widths,
+            range: ReadRange::Complete,
+            partial: HashMap::new(),
         };
-        self.node(&mut sources, vertex, &mut HashSet::new())
+        let mut stack = HashSet::new();
+        if let Some(tick) = sample_tick {
+            sources.range = ReadRange::Sample(tick);
+            return self.node(&mut sources, vertex, &mut stack);
+        }
+        if (start == 0 && end >= sources.file.container.end) || self.traces.contains_key(&vertex) {
+            return self.node(&mut sources, vertex, &mut stack);
+        }
+        // The first point at a clipped boundary can be a synthetic carry-in.
+        // Look further back if it would hide the true last change before start.
+        let mut lookback = (end - start).max(MIN_WINDOW_LOOKBACK);
+        for _ in 0..4 {
+            let cutoff = start.saturating_sub(lookback);
+            sources.range = ReadRange::Window { start: cutoff, end };
+            sources.partial.clear();
+            let Ok(trace) = self.node(&mut sources, vertex, &mut stack) else {
+                break;
+            };
+            let synthetic_seed = cutoff != 0
+                && trace.first().is_some_and(|event| event.0 == cutoff)
+                && trace.partition_point(|event| event.0 <= start) == 1;
+            if !synthetic_seed {
+                return Ok(trace);
+            }
+            lookback = lookback.saturating_mul(4);
+        }
+        sources.range = ReadRange::Complete;
+        sources.partial.clear();
+        self.node(&mut sources, vertex, &mut stack)
     }
 
     fn node(
@@ -162,7 +202,15 @@ impl Connections {
         key: Vertex,
         stack: &mut HashSet<Vertex>,
     ) -> io::Result<Trace> {
+        if let Some(trace) = physical.partial.get(&key) {
+            return Ok(trace.clone());
+        }
         if let Some((trace, _)) = self.traces.get(&key) {
+            match physical.range {
+                ReadRange::Sample(tick) => return Ok(Arc::new(sample_trace(trace, tick))),
+                ReadRange::Window { start, end } => return Ok(Arc::new(clip_trace(trace, start, end))),
+                ReadRange::Complete => {}
+            }
             if let Some(index) = self
                 .trace_order
                 .iter()
@@ -179,6 +227,10 @@ impl Connections {
         let trace = self.load_node(physical, key, stack);
         stack.remove(&key);
         let trace = trace?;
+        if !matches!(physical.range, ReadRange::Complete) {
+            physical.partial.insert(key, trace.clone());
+            return Ok(trace);
+        }
         let cost = trace
             .iter()
             .map(|(_, bits)| 144 + bits.len())
@@ -244,7 +296,7 @@ impl Connections {
                             .or_else(|| trace.first().map(|(_, value)| value.len()))
                             .ok_or_else(|| invalid("Missing FSDB input width"))?;
                         entry.insert(inputs.traces.len());
-                        inputs.push(trace, source_width)?;
+                        inputs.push(trace, source_width, !matches!(physical.range, ReadRange::Complete))?;
                     }
                 }
             }
@@ -268,7 +320,7 @@ impl Connections {
             let two_state = graph.attributes[node] & 2 == 0
                 && edges.iter().any(|edge| edge.operation >> 30 == 1)
                 || single && edges[0].operation >> 30 == 2 && edges[0].operation & 0x3fff_ffff == 4;
-            let trace = inputs.merge(self.initial_time, width, |values| {
+            let trace = inputs.merge(self.initial_time, width, physical.range, |values| {
                 let mut result = vec![if net { b'z' } else { b'x' }; width];
                 let mut written = vec![false; width];
                 for ((edge, expression), positions) in
@@ -317,7 +369,11 @@ impl Connections {
             {
                 let trace = self.node(physical, (key.0, slice.source), stack)?;
                 entry.insert(inputs.traces.len());
-                inputs.push(trace, graph.widths[slice.source as usize])?;
+                inputs.push(
+                    trace,
+                    graph.widths[slice.source as usize],
+                    !matches!(physical.range, ReadRange::Complete),
+                )?;
             }
         }
         let positions: Vec<_> = slices
@@ -325,7 +381,7 @@ impl Connections {
             .rev()
             .map(|slice| (inputs.indices[&slice.source], slice.start, slice.width))
             .collect();
-        let events = inputs.merge(self.initial_time, width, |values| {
+        let events = inputs.merge(self.initial_time, width, physical.range, |values| {
             let mut result = Vec::with_capacity(width);
             for &(index, start, len) in &positions {
                 let source = &values[index];
@@ -338,10 +394,49 @@ impl Connections {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_inputs_merge_the_values_held_at_the_same_boundary() {
+        let mut inputs = Inputs::new();
+        inputs
+            .push(Arc::new(clip_trace(&[(1, "0".into()), (14, "1".into())], 10, 20)), 1, true)
+            .unwrap();
+        inputs
+            .push(Arc::new(clip_trace(&[(3, "1".into()), (16, "0".into())], 10, 20)), 1, true)
+            .unwrap();
+        let output = inputs
+            .merge(0, 2, ReadRange::Window { start: 10, end: 20 }, |values| {
+                Ok([values[0][0], values[1][0]].to_vec())
+            })
+            .unwrap();
+        assert_eq!(output, [(10, "01".into()), (14, "11".into()), (16, "10".into())]);
+    }
+}
+
 struct PhysicalSources<'a> {
     file: &'a mut FileReader,
     events: &'a mut EventReader,
     widths: &'a HashMap<u32, (usize, bool)>,
+    range: ReadRange,
+    partial: HashMap<Vertex, Trace>,
+}
+
+fn sample_trace(events: &[(u64, String)], tick: u64) -> Events {
+    let end = events.partition_point(|event| event.0 <= tick);
+    events[..end].last().cloned().into_iter().collect()
+}
+
+fn clip_trace(events: &[(u64, String)], start: u64, end: u64) -> Events {
+    let first = events.partition_point(|event| event.0 <= start).saturating_sub(1);
+    let last = events.partition_point(|event| event.0 <= end);
+    let mut clipped = events[first..last].to_vec();
+    if let Some(first) = clipped.first_mut() {
+        first.0 = first.0.max(start);
+    }
+    clipped
 }
 
 impl PhysicalSources<'_> {
@@ -353,9 +448,19 @@ impl PhysicalSources<'_> {
         if !supported || width != expected_width || !self.events.indexed(signal) {
             return Err(invalid("FSDB connection driver encoding or width mismatch"));
         }
-        self.events.events(
-            self.file, signal, super::events::Encoding::Digital(width), 0, u64::MAX,
-        )
+        let (start, end) = match self.range {
+            ReadRange::Complete => (0, u64::MAX),
+            ReadRange::Sample(tick) => (tick, tick),
+            ReadRange::Window { start, end } => (start, end),
+        };
+        let events = self.events.events(
+            self.file, signal, super::events::Encoding::Digital(width), start, end,
+        )?;
+        Ok(match self.range {
+            ReadRange::Complete => events,
+            ReadRange::Sample(tick) => sample_trace(&events, tick),
+            ReadRange::Window { start, end } => clip_trace(&events, start, end),
+        })
     }
 }
 
@@ -374,8 +479,8 @@ impl Inputs {
         }
     }
 
-    fn push(&mut self, trace: Trace, width: usize) -> io::Result<()> {
-        if trace.first().is_none_or(|(_, value)| value.len() != width) {
+    fn push(&mut self, trace: Trace, width: usize, allow_missing: bool) -> io::Result<()> {
+        if trace.first().map_or(!allow_missing, |(_, value)| value.len() != width) {
             return Err(invalid(
                 "FSDB connection input has no events or has the wrong width",
             ));
@@ -389,6 +494,7 @@ impl Inputs {
         self,
         initial_time: u64,
         width: usize,
+        range: ReadRange,
         render: impl Fn(&[Vec<u8>]) -> io::Result<Vec<u8>>,
     ) -> io::Result<Events> {
         let mut output = Vec::new();
@@ -397,16 +503,36 @@ impl Inputs {
             .into_iter()
             .map(|width| vec![b'x'; width])
             .collect();
+        if let ReadRange::Sample(tick) = range {
+            if (self.traces.is_empty() && tick < initial_time)
+                || (!self.traces.is_empty() && self.traces.iter().all(|trace| trace.is_empty()))
+            {
+                return Ok(output);
+            }
+            for (value, trace) in values.iter_mut().zip(&self.traces) {
+                if let Some((_, bits)) = trace.last() {
+                    value.copy_from_slice(bits.as_bytes());
+                }
+            }
+            let value = String::from_utf8(render(&values)?)
+                .map_err(|_| invalid("Invalid FSDB expression value"))?;
+            return Ok(vec![(tick, value)]);
+        }
         let mut transitions: BinaryHeap<_> = self
             .traces
             .iter()
             .enumerate()
-            .map(|(source, trace)| Reverse((trace[0].0, source, 0)))
+            .filter_map(|(source, trace)| trace.first().map(|event| Reverse((event.0, source, 0))))
             .collect();
-        if transitions.is_empty() {
+        if self.traces.is_empty() {
+            let tick = match range {
+                ReadRange::Window { end, .. } if initial_time > end => return Ok(output),
+                ReadRange::Window { start, .. } => initial_time.max(start),
+                _ => initial_time,
+            };
             let value = String::from_utf8(render(&values)?)
                 .map_err(|_| invalid("Invalid FSDB expression value"))?;
-            output.push((initial_time, value));
+            output.push((tick, value));
         }
         while let Some(Reverse((instant, _, _))) = transitions.peek().copied() {
             while transitions

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "verilator_execution.h"
+#include "verilator_statement_pause.h"
 #include "svdpi.h"
 
 #include <algorithm>
@@ -7,9 +8,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <inttypes.h>
+#include <iomanip>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,6 +34,12 @@ const Probe probes[] = {
 std::uint64_t current_tick = 0;
 std::uint64_t next_ordinal = 0;
 const bool live = std::getenv("WAVE_WORKBENCH_LIVE") != nullptr;
+std::function<std::string(std::uint64_t, std::uint64_t)> statement_sampler;
+struct CallFrame {
+  std::string caller, callee, file;
+  int line, column;
+};
+std::vector<CallFrame> calls;
 std::unordered_map<const Probe *, std::uint64_t> pending_blocking;
 struct ExternalStep {
   std::string statement, operation, value;
@@ -66,7 +75,39 @@ const Probe *find_probe(const char *site, const char *instance) {
         std::strcmp(instance, probe.instance) == 0)
       return &probe;
   }
+#ifdef WAVE_WORKBENCH_VERILATOR_LIVE_STATEMENTS
+  // Verilator can pass the enclosing module scope for calls inside a generate block.
+  const std::string_view enclosing(instance);
+  const Probe *match = nullptr;
+  for (const auto &probe : probes) {
+    const std::string_view scope(probe.instance);
+    if (std::strcmp(site, probe.site) != 0 || scope.size() <= enclosing.size() ||
+        scope.substr(0, enclosing.size()) != enclosing || scope[enclosing.size()] != '.')
+      continue;
+    if (scope.substr(enclosing.size()).find_first_of("[]") != std::string_view::npos)
+      throw std::runtime_error("Verilator did not identify the indexed generate scope of the probe.");
+    if (match) throw std::runtime_error("Ambiguous Verilator probe in a generate scope.");
+    match = &probe;
+  }
+  return match;
+#else
   return nullptr;
+#endif
+}
+
+const Probe *find_lexical_probe(const char *site, std::string_view lexical) {
+  const Probe *match = nullptr;
+  std::size_t length = 0;
+  for (const auto &probe : probes) {
+    const std::string_view scope(probe.instance);
+    if (scope.size() <= length || lexical.substr(0, scope.size()) != scope ||
+        (lexical.size() > scope.size() && lexical[scope.size()] != '.') ||
+        std::strcmp(site, probe.site) != 0)
+      continue;
+    match = &probe;
+    length = scope.size();
+  }
+  return match;
 }
 
 std::string signal_key(const char *instance, const char *signal) {
@@ -136,10 +177,139 @@ void emit(const Probe *probe, const char *value, const std::uint64_t *evaluation
   }
   close_event();
 }
+void advertise_write_probes() {
+  static bool sent_probes = false;
+  if (!sent_probes && live && std::getenv("WAVE_WORKBENCH_LIVE_WRITE_PROBES")) {
+    // Advertise the compiled write sites once, including sites that never execute.
+    std::fputs("{\"writeProbes\":[", stdout);
+    bool first = true;
+    for (const auto &probe : probes) {
+      if (std::strcmp(probe.kind, "blocking") != 0 &&
+          std::strcmp(probe.kind, "nonblocking") != 0)
+        continue;
+      if (!first) std::putchar(',');
+      first = false;
+      std::printf("{\"instance\":\"%s\",\"signal\":\"%s\",\"statementId\":\"%s\"}",
+                  probe.instance, probe.signal, probe.statement);
+    }
+    std::puts("]}");
+    sent_probes = true;
+  }
+}
 } // namespace
 
+void wave_workbench_set_statement_sampler(
+    std::function<std::string(std::uint64_t, std::uint64_t)> sampler) {
+  statement_sampler = std::move(sampler);
+}
+
+extern "C" void wave_workbench_call_enter(const char *caller, const char *callee,
+                                            const char *file, int line, int column) {
+  if (!live || !statement_sampler) return;
+  const auto valid = [](std::string_view value) {
+    return !value.empty() && value.size() <= 4096 &&
+      std::none_of(value.begin(), value.end(), [](unsigned char ch) { return ch < 32; });
+  };
+  if (!valid(caller) || !valid(callee) || !valid(file) || line < 1 || column < 1 || calls.size() >= 64)
+    throw std::runtime_error("Invalid Verilator call frame.");
+  if (!calls.empty() && calls.back().callee != caller)
+    throw std::runtime_error("Verilator call frames do not form a nested call chain.");
+  calls.push_back({caller, callee, file, line, column});
+}
+
+extern "C" void wave_workbench_call_leave(const char *callee) {
+  if (!live || !statement_sampler) return;
+  if (calls.empty() || calls.back().callee != callee)
+    throw std::runtime_error("Unbalanced Verilator call frame.");
+  calls.pop_back();
+}
+
+extern "C" void wave_workbench_call_enter_scoped(const char *site, const char *scope,
+                                                   const char *caller, const char *callee,
+                                                   const char *file, int line, int column) {
+  if (find_lexical_probe(site, scope)) wave_workbench_call_enter(caller, callee, file, line, column);
+}
+
+extern "C" void wave_workbench_call_leave_scoped(const char *site, const char *scope,
+                                                   const char *callee) {
+  if (find_lexical_probe(site, scope)) wave_workbench_call_leave(callee);
+}
+
+static void statement_entry(const Probe *probe, const char *file, int line, int column,
+                            const char *routine = nullptr, const char *values = nullptr) {
+  if (!live || !statement_sampler || !probe) return;
+  const auto ordinal = next_ordinal++;
+  std::ostringstream event;
+  event << "{\"execution\":{\"tick\":\"" << current_tick << "\",\"ordinal\":" << ordinal
+        << ",\"instance\":" << std::quoted(probe->instance) << ",\"kind\":\"assignment-entered\""
+        << ",\"statementId\":" << std::quoted(probe->statement)
+        << ",\"signal\":" << std::quoted(probe->signal)
+        << ",\"writeKind\":" << std::quoted(probe->kind)
+        << ",\"statementSite\":{\"file\":" << std::quoted(file)
+        << ",\"line\":" << line << ",\"column\":" << column << "}}}\n";
+  std::fputs(event.str().c_str(), stdout);
+  std::fflush(stdout);
+  std::ostringstream callers;
+  if (!calls.empty()) {
+    callers << '[';
+    for (const auto &call : calls) {
+      if (&call != &calls.front()) callers << ',';
+      callers << "{\"caller\":" << std::quoted(call.caller)
+              << ",\"callee\":" << std::quoted(call.callee)
+              << ",\"file\":" << std::quoted(call.file)
+              << ",\"line\":" << call.line << ",\"column\":" << call.column << '}';
+    }
+    callers << ']';
+  }
+  std::ostringstream locals;
+  if (routine && values)
+    locals << "{\"routine\":" << std::quoted(routine) << ",\"values\":" << std::quoted(values) << '}';
+  wave_workbench::statement_pause(ordinal, statement_sampler(current_tick, next_ordinal),
+                                  callers.str(), locals.str());
+}
+
+extern "C" void wave_workbench_statement_entry(const char *site, const char *file,
+                                                 int line, int column) {
+  if (!live || !statement_sampler) return;
+  const auto *instance = svGetNameFromScope(svGetScope());
+  if (!instance) std::abort();
+  statement_entry(find_probe(site, instance), file, line, column);
+}
+
+extern "C" void wave_workbench_statement_entry_scoped(const char *site, const char *scope,
+                                                        const char *file, int line, int column) {
+  statement_entry(find_lexical_probe(site, scope), file, line, column);
+}
+
+extern "C" void wave_workbench_statement_entry_locals(const char *site, const char *scope,
+                                                        const char *file, int line, int column,
+                                                        const char *routine, const char *values) {
+  statement_entry(find_lexical_probe(site, scope), file, line, column, routine, values);
+}
+
+bool wave_workbench_execution_checkpoint(WaveWorkbenchExecutionCheckpoint &state) {
+  const std::lock_guard<std::mutex> lock(external_clock_mutex);
+  if (!pending_blocking.empty() || !evaluations.empty() || !external_observations.empty() || !calls.empty())
+    return false;
+  for (const auto &[_, writes] : pending_nba)
+    for (const auto &write : writes)
+      if (!write.finished) return false;
+  state = {next_ordinal, external_ordinal};
+  return true;
+}
+
+void wave_workbench_restore_execution(std::uint64_t tick,
+                                      WaveWorkbenchExecutionCheckpoint state) {
+  advertise_write_probes();
+  const std::lock_guard<std::mutex> lock(external_clock_mutex);
+  current_tick = external_tick = tick;
+  next_ordinal = state.next_ordinal;
+  external_ordinal = state.next_external_ordinal;
+}
+
 void wave_workbench_begin_slot(std::uint64_t tick) {
-  if (tick < current_tick || !pending_blocking.empty() || !evaluations.empty())
+  advertise_write_probes();
+  if (tick < current_tick || !pending_blocking.empty() || !evaluations.empty() || !calls.empty())
     std::abort();
   if (tick != current_tick) pending_nba.clear();
   current_tick = tick;
@@ -226,30 +396,20 @@ void wave_workbench_external_step(const char *statement, const char *operation,
   record_external_step(statement, operation, value, stamp);
 }
 
-extern "C" void wave_workbench_process(const char *site) {
-  const auto *instance = svGetNameFromScope(svGetScope());
-  if (!instance) std::abort();
-  const auto *probe = find_probe(site, instance);
+static void process_event(const Probe *probe) {
   if (!probe || std::strcmp(probe->kind, "process") != 0) return;
   open_event(probe, "process-trigger");
   close_event();
 }
 
-extern "C" void wave_workbench_branch(const char *site) {
-  const auto *instance = svGetNameFromScope(svGetScope());
-  if (!instance) std::abort();
-  const auto *probe = find_probe(site, instance);
+static void branch_event(const Probe *probe) {
   if (!probe || std::strcmp(probe->kind, "branch") != 0) return;
   open_event(probe, "branch-taken");
   std::printf(",\"statementId\":\"%s\"", probe->statement);
   close_event();
 }
 
-extern "C" void wave_workbench_write(const char *site, const char *value,
-                                     svBit committed) {
-  const auto *instance = svGetNameFromScope(svGetScope());
-  if (!instance) std::abort();
-  const auto *probe = find_probe(site, instance);
+static void write_event(const Probe *probe, const char *value, svBit committed) {
   if (!probe) return;
   if (!*value || value[std::strspn(value, "01xXzZ")]) std::abort();
   const bool blocking = std::strcmp(probe->kind, "blocking") == 0;
@@ -272,6 +432,37 @@ extern "C" void wave_workbench_write(const char *site, const char *value,
   } else {
     emit(probe, value, nullptr);
   }
+}
+
+extern "C" void wave_workbench_process(const char *site) {
+  const auto *instance = svGetNameFromScope(svGetScope());
+  if (!instance) std::abort();
+  process_event(find_probe(site, instance));
+}
+
+extern "C" void wave_workbench_branch(const char *site) {
+  const auto *instance = svGetNameFromScope(svGetScope());
+  if (!instance) std::abort();
+  branch_event(find_probe(site, instance));
+}
+
+extern "C" void wave_workbench_write(const char *site, const char *value, svBit committed) {
+  const auto *instance = svGetNameFromScope(svGetScope());
+  if (!instance) std::abort();
+  write_event(find_probe(site, instance), value, committed);
+}
+
+extern "C" void wave_workbench_process_scoped(const char *site, const char *scope) {
+  process_event(find_lexical_probe(site, scope));
+}
+
+extern "C" void wave_workbench_branch_scoped(const char *site, const char *scope) {
+  branch_event(find_lexical_probe(site, scope));
+}
+
+extern "C" void wave_workbench_write_scoped(const char *site, const char *scope,
+                                             const char *value, svBit committed) {
+  write_event(find_lexical_probe(site, scope), value, committed);
 }
 
 bool wave_workbench_observe_nba(const char *instance, const char *signal,

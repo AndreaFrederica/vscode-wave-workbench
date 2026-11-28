@@ -9,6 +9,7 @@ import type { DecoderInstance } from "./decoder-runtime/types";
 import { findSignal } from "./signal-lookup";
 import type { Viewer } from "./viewer";
 import type { createWaveDecoders } from "./wave-decoders";
+import { parseWaveTick } from "./shared/wave-tick";
 
 export type WaveEditorDecoderActions = Pick<
   ReturnType<typeof createWaveDecoders>,
@@ -126,6 +127,16 @@ export function createWaveEditorDecoders(
 
   function receive(surface: vscode.Webview, msg): Promise<void> | undefined {
     switch (msg.type) {
+      case "protocolTransactionSelected":
+        return (async () => {
+          const start = parseWaveTick(msg.start);
+          const end = parseWaveTick(msg.end);
+          if (typeof msg.instanceId === "string" && typeof msg.key === "string" &&
+              start !== undefined && end !== undefined && start <= end)
+            viewer.protocolSelections?.get(msg.instanceId)?.({
+              key: msg.key, start: String(start), end: String(end),
+            });
+        })();
       case "revealDecoderInputs":
         return (async () => {
           const bindings: Record<string, string> = msg.instance.bindings;

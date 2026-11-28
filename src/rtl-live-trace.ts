@@ -2,15 +2,21 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { link, lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 import {
   hasWriteEventCoverage,
   isExecutionEvent,
+  isLocalOperandShapes,
+  isStatementScopes,
+  matchesNativeStatementSite,
   waveformHash,
   type ExecutionEvent,
+  type LocalOperandShape,
+  type NativeStatementSite,
   type readExecutionEvidence,
 } from "./rtl-execution";
 import {
@@ -24,6 +30,10 @@ import type { TraceRuntimeInputs } from "./rtl-build-verification";
 import type { LiveWaveUpdate } from "./shared/live-wave";
 import { scaleSeconds } from "./shared/time";
 import { LiveWaveHistory } from "./live-wave-history";
+import { openLiveCheckpoint, saveLiveCheckpoint } from "./live-checkpoint";
+import { LiveExchanges, readExchange } from "./live-exchanges";
+import { LiveExchangeJournal } from "./live-exchange-journal";
+import { breakpointEdgeMatches } from "./shared/simulation-breakpoints";
 
 export interface LiveSnapshot {
   schemaVersion?: 1;
@@ -33,13 +43,63 @@ export interface LiveSnapshot {
   done: boolean;
   executionEvents?: boolean;
   valueChangeEvents?: boolean;
+  signalChangeBreakpoints?: boolean;
+  signalConditionSamples?: boolean;
+  dynamicValueChangeEvents?: boolean;
+  dynamicSignalChangeBreakpoints?: boolean;
   statementEntryEvents?: boolean;
+  interactiveStatements?: boolean;
   nbaCommitEvents?: boolean;
   modportCommitEvents?: boolean;
+  blockingCommitEvents?: boolean;
+  dynamicSampling?: boolean;
+  sampleCatalogue?: boolean;
+  timeBreakpoints?: boolean;
+  timeSlotEntryBreakpoints?: boolean;
+  persistentCheckpoints?: boolean;
+  bufferedOutput?: boolean;
+  chunkedOutput?: boolean;
+  restoredCheckpoint?: boolean;
+  nextEventOrdinal?: number;
+  nextExternalOrdinal?: number;
+}
+
+interface LiveCallFrame {
+  caller: string;
+  callee: string;
+  file: string;
+  line: number;
+  column: number;
+}
+
+interface LiveFrameLocals {
+  routine: string;
+  values: Record<string, string>;
+}
+
+function parseFrameLocals(raw: unknown): LiveFrameLocals | undefined {
+  if (raw === undefined) return;
+  if (!raw || typeof raw !== "object")
+    throw Error("Invalid Verilator local variable sample.");
+  const { routine, values } = raw as Record<string, unknown>;
+  if (typeof routine !== "string" || !/^[A-Za-z_$][\w$]{0,127}$/.test(routine) ||
+      typeof values !== "string" || values.length > 64 * (129 + 4096))
+    throw Error("Invalid Verilator local variable sample.");
+  const fields = values.split(",");
+  if (fields.length > 64) throw Error("Too many Verilator local variables.");
+  const locals = Object.create(null) as Record<string, string>;
+  for (const field of fields) {
+    const match = /^([A-Za-z_][\w$]{0,127})=([01xXzZ]{1,4096})$/.exec(field);
+    if (!match || Object.hasOwn(locals, match[1]))
+      throw Error("Invalid Verilator local variable sample.");
+    locals[match[1]] = match[2].toLowerCase();
+  }
+  return { routine, values: locals };
 }
 
 interface VcsLiveOptions {
   signals: readonly string[];
+  signalChangeBreakpoints?: readonly string[];
   recording?: string;
   statementScopes?: readonly string[];
 }
@@ -48,15 +108,21 @@ export interface LiveLaunchOptions {
   workingDirectory?: string;
   plusargs?: readonly string[];
   stimulusFiles?: readonly string[];
+  checkpointPath?: string;
+  externalServiceSocket?: string;
+  externalExchangeJournal?: string;
+  externalExchangeLookup?: boolean;
+  externalPushResume?: boolean;
 }
 
 const vcsControlArg =
-  /^\+wave_(?:watch|execution_events|statement_scope)(?:=|$)/;
+  /^\+wave_(?:watch|execution_events|statement_scope|break_on_change)(?:=|$)/;
 
 export function parseLiveLaunch(value: unknown): LiveLaunchOptions {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw Error("Use a JSON object for the simulation launch options.");
-  const { workingDirectory, plusargs, stimulusFiles } =
+  const { workingDirectory, plusargs, stimulusFiles, checkpointPath, externalServiceSocket, externalExchangeJournal,
+    externalExchangeLookup, externalPushResume } =
     value as LiveLaunchOptions;
   const validPaths = (entry: unknown) =>
     typeof entry === "string" &&
@@ -64,9 +130,17 @@ export function parseLiveLaunch(value: unknown): LiveLaunchOptions {
     !entry.includes("\0");
   if (
     Object.keys(value).some(
-      (key) => !["workingDirectory", "plusargs", "stimulusFiles"].includes(key),
+      (key) => !["workingDirectory", "plusargs", "stimulusFiles", "checkpointPath", "externalServiceSocket",
+        "externalExchangeJournal", "externalExchangeLookup", "externalPushResume"].includes(key),
     ) ||
     (workingDirectory !== undefined && !validPaths(workingDirectory)) ||
+    (checkpointPath !== undefined && !validPaths(checkpointPath)) ||
+    (externalServiceSocket !== undefined && !validPaths(externalServiceSocket)) ||
+    (externalExchangeJournal !== undefined && (!validPaths(externalExchangeJournal) || externalServiceSocket === undefined)) ||
+    (externalExchangeLookup !== undefined && (typeof externalExchangeLookup !== "boolean" ||
+      (externalExchangeLookup && externalExchangeJournal === undefined))) ||
+    (externalPushResume !== undefined && (typeof externalPushResume !== "boolean" ||
+      (externalPushResume && externalExchangeJournal === undefined))) ||
     (plusargs !== undefined &&
       (!Array.isArray(plusargs) ||
         !plusargs.every(
@@ -76,15 +150,19 @@ export function parseLiveLaunch(value: unknown): LiveLaunchOptions {
       (!Array.isArray(stimulusFiles) || !stimulusFiles.every(validPaths)))
   )
     throw Error(
-      "Use workingDirectory, plusargs (an array of +arguments), and stimulusFiles (an array of paths).",
+      "Use paths for workingDirectory, checkpointPath, and external service settings. External recovery requires a journal.",
     );
-  return { workingDirectory, plusargs, stimulusFiles };
+  return { workingDirectory, plusargs, stimulusFiles, ...(checkpointPath === undefined ? {} : { checkpointPath }),
+    ...(externalServiceSocket === undefined ? {} : { externalServiceSocket }),
+    ...(externalExchangeJournal === undefined ? {} : { externalExchangeJournal }),
+    ...(externalExchangeLookup === undefined ? {} : { externalExchangeLookup }),
+    ...(externalPushResume === undefined ? {} : { externalPushResume }) };
 }
 
 export function isVcsLiveSignal(signal: string) {
   return (
     signal.length <= 4096 &&
-    /^[A-Za-z_$][\w$]*(?:\[-?\d+\])?(?:\.[A-Za-z_$][\w$]*(?:\[-?\d+\])?)+$/.test(
+    /^[A-Za-z_$][\w$]*(?:\[-?\d+\])?(?:\.[A-Za-z_$][\w$]*(?:\[-?\d+\])?)*\.[A-Za-z_$][\w$]*(?:\[-?\d+\])*$/.test(
       signal,
     )
   );
@@ -100,6 +178,7 @@ const statementEventKinds = [
   "assignment-superseded",
 ] as const;
 export const LIVE_EXECUTION_BUFFER_LIMIT = 2048;
+type LiveWriteProbe = { instance: string; signal: string; statementId: string };
 type StatementEventKind = (typeof statementEventKinds)[number];
 type ExecutionReplayMatch =
   | "matched"
@@ -176,32 +255,71 @@ export type LiveBreakpoint =
     };
 
 export class LiveTraceSession {
+  private writeProbes?: Map<string, ReadonlySet<string>>;
+  private nativeStatementScopes?: ReadonlySet<string>;
+  private writeProbeIds?: ReadonlySet<string>;
   readonly id = randomUUID();
   private readonly child: ChildProcessWithoutNullStreams;
   private waiting?: {
+    command: string;
+    refreshTimeout: () => void;
     resolve: (snapshot: LiveSnapshot) => void;
+    catalogue?: (names: string[]) => void;
+    fileReply?: { tick: string; operation: "checkpoint" | "output" };
     reject: (error: Error) => void;
   };
   private events: ExecutionEvent[] = [];
   private discardedEvents = 0;
   private discardedThrough?: string;
   private missingOrdinals = 0;
+  private nextEventOrdinal = 0;
   private snapshot?: LiveSnapshot;
+  private statementSnapshot?: LiveSnapshot;
+  private timeEntrySnapshot?: LiveSnapshot;
+  private signalChangePause?: { snapshot: LiveSnapshot; event: ExecutionEvent };
+  private readonly conditionSampleSignals = new Set<string>();
+  private readonly signalChangeStopSignals: Set<string>;
+  private get pausedSnapshot() {
+    return this.statementSnapshot ?? this.signalChangePause?.snapshot ?? this.timeEntrySnapshot ?? this.snapshot;
+  }
+  private readonly statementSamples = new Map<number, {
+    values: LiveSnapshot["values"];
+    callStack?: LiveCallFrame[];
+    frameLocals?: LiveFrameLocals;
+  }>();
+  private replayStatement?: number;
+  private stepAtStatement = false;
+  private lastStatementPause?: number;
   private snapshots: LiveSnapshot[] = [];
   private discardedSnapshots = 0;
   private breakpoint?: LiveBreakpoint;
   private breakHit?: LiveBreakpoint;
   private breakEvent?: ExecutionEvent;
+  private sourceReplayCursor?: ExecutionEvent;
   private advancing = false;
   private matchingEvent?: ExecutionEvent;
-  private debugMatch?: { id: number; event: ExecutionEvent };
+  private debugStatements: {
+    event: ExecutionEvent;
+    evaluate: (snapshot: LiveSnapshot) => number | undefined;
+  }[] = [];
   private debugHit?: number;
+  private debugValueHit?: { id: number; event: ExecutionEvent };
   private debugBreakpoints?: {
-    statement(event: ExecutionEvent): number | undefined;
-    sample(snapshot: LiveSnapshot): number | undefined;
+    statement(
+      event: ExecutionEvent,
+    ): ((snapshot: LiveSnapshot, locals?: Record<string, string>) => number | undefined) | undefined;
+    sample(snapshot: LiveSnapshot, previous?: LiveSnapshot): number | undefined;
+    timeSlotEntry?(snapshot: LiveSnapshot): number | undefined;
+    valueChange?(event: ExecutionEvent, snapshot?: LiveSnapshot): number | undefined;
   };
   private readonly stopListeners = new Set<() => void>();
-  private readonly waveHistory = new LiveWaveHistory();
+  private waveHistory = new LiveWaveHistory();
+  private checkpointWriter?: (
+    tick: string,
+    save: (directory: string) => ReturnType<typeof saveLiveCheckpoint>,
+  ) => Promise<void>;
+  private readonly sampleStarts = new Map<string, string>();
+  private readonly sampleShapes = new Map<string, LocalOperandShape>();
   private readonly waveListeners = new Set<() => void>();
   private state: "paused" | "running" | "stepping" | "exited" | "error" =
     "paused";
@@ -209,18 +327,36 @@ export class LiveTraceSession {
   private harnessSha256?: string;
   private runInputs: TraceRuntimeInputs;
   private run?: Promise<void>;
+  private replaying = false;
+  private repeatedTick = false;
+  private nextExternalOrdinal = 0;
+  private exchanging = false;
+  private replayExternal: boolean;
+  private readonly restoringCheckpoint: boolean;
 
   private constructor(
-    executable: string,
+    private readonly executable: string,
     cwd: string,
-    log: (message: string) => void,
+    private readonly log: (message: string) => void,
     plusargs: readonly string[],
     private readonly vcs?: VcsLiveOptions,
+    checkpointState?: string,
+    checkpointOrdinal?: number,
+    outputDirectory?: string,
+    privateCheckpoint?: boolean,
+    private readonly exchanges?: LiveExchanges,
+    externalOrdinal?: number,
   ) {
+    this.nextEventOrdinal = checkpointOrdinal ?? 0;
+    this.nextExternalOrdinal = externalOrdinal ?? 0;
+    this.replayExternal = Boolean(privateCheckpoint);
+    this.restoringCheckpoint = checkpointState !== undefined;
     this.runInputs = { workingDirectory: cwd, plusargs };
+    this.signalChangeStopSignals = new Set(vcs?.signalChangeBreakpoints);
     const args = [
       ...plusargs,
       ...(vcs?.signals.map((signal) => "+wave_watch=" + signal) ?? []),
+      ...(vcs?.signalChangeBreakpoints?.map(signal => "+wave_break_on_change=" + signal) ?? []),
     ];
     if (vcs?.recording) args.push("+wave_execution_events=" + vcs.recording);
     for (const scope of vcs?.statementScopes ?? [])
@@ -230,14 +366,22 @@ export class LiveTraceSession {
       env: {
         ...process.env,
         WAVE_WORKBENCH_LIVE: "1",
+        WAVE_WORKBENCH_LIVE_WRITE_PROBES: "1",
+        WAVE_WORKBENCH_CHECKPOINT_RESTORE: checkpointState,
+        WAVE_WORKBENCH_OUTPUT_DIRECTORY: outputDirectory,
+        WAVE_WORKBENCH_PRIVATE_CHECKPOINT: privateCheckpoint ? "1" : undefined,
         ...(vcs ? { WAVE_WORKBENCH_VPI_LIVE: "1" } : {}),
       },
       windowsHide: true,
     });
+    exchanges?.retain();
     this.child.stderr.setEncoding("utf8").on("data", log);
     this.child.on("error", (error) => this.fail(error));
     this.child.stdin.on("error", (error) => this.fail(error));
     this.child.on("close", () => {
+      exchanges?.release();
+      if (outputDirectory)
+        void rm(outputDirectory, { recursive: true, force: true }).catch(error => log(String(error)));
       if (this.waiting)
         this.fail(Error("The live simulation closed before its reply."));
       if (this.state !== "error") this.state = "exited";
@@ -256,24 +400,113 @@ export class LiveTraceSession {
         const frame = JSON.parse(
           vcs ? line.slice(vcsFramePrefix.length) : line,
         );
+        if (frame.externalExchange !== undefined) {
+          void this.externalExchange(frame.externalExchange).catch(error => {
+            this.fail(error instanceof Error ? error : Error(String(error)));
+            this.dispose();
+          });
+          return;
+        }
         if (vcs && typeof frame.error === "string") throw Error(frame.error);
+        if (vcs && typeof frame.sampleError === "string") {
+          this.waiting?.reject(Error(frame.sampleError));
+          return;
+        }
+        if (!vcs && this.waiting?.fileReply) {
+          const { tick, operation } = this.waiting.fileReply;
+          const error = frame[operation === "checkpoint" ? "checkpointError" : "outputError"];
+          if (typeof error === "string") {
+            this.waiting.reject(Error(error));
+            return;
+          }
+          const success = frame[operation === "checkpoint" ? "checkpointSaved" : "outputExported"];
+          if (success !== true || frame.tick !== tick || !this.snapshot)
+            throw Error("The live " + operation + " reply does not match the paused tick.");
+          this.waiting.resolve(this.snapshot);
+          return;
+        }
+        if (vcs && Array.isArray(frame.sampleCandidates)) {
+          if (
+            !this.waiting?.catalogue ||
+            frame.sampleCandidates.length > 1500 ||
+            !frame.sampleCandidates.every(
+              (name: unknown) => typeof name === "string",
+            )
+          )
+            throw Error("Invalid simulation signal catalogue.");
+          this.waiting.catalogue(frame.sampleCandidates);
+          return;
+        }
+        if (frame.statementScopes !== undefined) {
+          const scopes: unknown = frame.statementScopes;
+          const requested = new Set(vcs?.statementScopes);
+          if (this.nativeStatementScopes || this.snapshot || !isStatementScopes(scopes) ||
+              scopes.length !== requested.size || !scopes.every((scope) => requested.has(scope)))
+            throw Error("Invalid live native statement scopes.");
+          this.nativeStatementScopes = new Set(scopes);
+          return;
+        }
+        if (frame.writeProbes !== undefined) {
+          const probes: unknown = frame.writeProbes;
+          if (this.writeProbes || this.snapshot || !Array.isArray(probes) ||
+              !probes.every((probe: LiveWriteProbe | undefined) =>
+                probe && typeof probe.instance === "string" &&
+                typeof probe.signal === "string" &&
+                isVcsLiveSignal(probe.instance + "." + probe.signal) &&
+                typeof probe.statementId === "string" &&
+                /^[a-f0-9]{64}$/.test(probe.statementId)))
+            throw Error("Invalid live write probe catalogue.");
+          const bySignal = new Map<string, Set<string>>();
+          const ids = new Set<string>();
+          for (const { instance, signal, statementId } of probes as LiveWriteProbe[]) {
+            const name = instance + "." + signal;
+            const sites = bySignal.get(name) ?? new Set<string>();
+            sites.add(statementId);
+            ids.add(statementId);
+            bySignal.set(name, sites);
+          }
+          this.writeProbes = bySignal;
+          this.writeProbeIds = ids;
+          return;
+        }
         if (frame.execution !== undefined) {
           const event: unknown = frame.execution;
           const previous = this.events.at(-1);
           if (!isExecutionEvent(event))
             throw Error("Invalid live execution event.");
           if (
-            (previous &&
-              (event.ordinal <= previous.ordinal ||
-                BigInt(event.tick) < BigInt(previous.tick))) ||
+            event.ordinal < this.nextEventOrdinal ||
+            (previous && BigInt(event.tick) < BigInt(previous.tick)) ||
             (this.snapshot && BigInt(event.tick) < BigInt(this.snapshot.tick))
           )
             throw Error("Live execution events are out of order.");
-          this.missingOrdinals += event.ordinal - (previous?.ordinal ?? -1) - 1;
+          this.missingOrdinals += event.ordinal - this.nextEventOrdinal;
+          this.nextEventOrdinal = event.ordinal + 1;
           this.events.push(event);
-          if (this.advancing && !this.debugMatch && this.debugBreakpoints) {
-            const id = this.debugBreakpoints.statement(event);
-            if (id !== undefined) this.debugMatch = { id, event };
+          const signal = event.instance + "." + event.signal;
+          let conditionSample: LiveSnapshot | undefined;
+          if (frame.conditionValues !== undefined) {
+            const values: unknown = frame.conditionValues;
+            const previous = this.snapshot;
+            if (!this.advancing || !previous || event.kind !== "signal-value-changed" ||
+                !this.conditionSampleSignals.has(signal) || !values ||
+                typeof values !== "object" || Array.isArray(values) ||
+                Object.keys(values).length !== Object.keys(previous.values).length ||
+                !Object.entries(values).every(([name, bits]) => Object.hasOwn(previous.values, name) &&
+                  typeof bits === "string" && bits.length === previous.values[name].length && /^[01xz]+$/i.test(bits)))
+              throw Error("Invalid live signal breakpoint condition sample.");
+            conditionSample = { ...previous, tick: event.tick, values: values as LiveSnapshot["values"] };
+          }
+          if (this.advancing && this.debugBreakpoints) {
+            if (event.kind === "signal-value-changed" &&
+                !this.signalChangeStopSignals.has(signal)) {
+              const hit = this.debugBreakpoints.valueChange?.(event, conditionSample);
+              if (hit !== undefined && !this.debugValueHit)
+                this.debugValueHit = { id: hit, event };
+            }
+            const evaluate = this.debugBreakpoints.statement(event);
+            if (evaluate && !(this.snapshot?.interactiveStatements && event.kind === "assignment-entered"))
+              this.debugStatements.push({ event, evaluate });
           }
           const breakpoint = this.breakpoint;
           if (
@@ -290,7 +523,9 @@ export class LiveTraceSession {
             this.matchingEvent = event;
           }
           if (this.events.length > LIVE_EXECUTION_BUFFER_LIMIT) {
-            this.discardedThrough = this.events.shift()?.tick;
+            const discarded = this.events.shift()!;
+            this.discardedThrough = discarded.tick;
+            this.statementSamples.delete(discarded.ordinal);
             this.discardedEvents++;
           }
           return;
@@ -311,10 +546,40 @@ export class LiveTraceSession {
             typeof snapshot.valueChangeEvents !== "boolean") ||
           (snapshot.statementEntryEvents !== undefined &&
             typeof snapshot.statementEntryEvents !== "boolean") ||
+          (snapshot.interactiveStatements !== undefined && (typeof snapshot.interactiveStatements !== "boolean" ||
+            (snapshot.interactiveStatements && !snapshot.statementEntryEvents))) ||
           (snapshot.nbaCommitEvents !== undefined &&
             typeof snapshot.nbaCommitEvents !== "boolean") ||
           (snapshot.modportCommitEvents !== undefined &&
             typeof snapshot.modportCommitEvents !== "boolean") ||
+          (snapshot.blockingCommitEvents !== undefined &&
+            typeof snapshot.blockingCommitEvents !== "boolean") ||
+          (snapshot.dynamicSampling !== undefined &&
+            typeof snapshot.dynamicSampling !== "boolean") ||
+          (snapshot.sampleCatalogue !== undefined &&
+            typeof snapshot.sampleCatalogue !== "boolean") ||
+          (snapshot.timeBreakpoints !== undefined &&
+            typeof snapshot.timeBreakpoints !== "boolean") ||
+          (snapshot.timeSlotEntryBreakpoints !== undefined &&
+            (typeof snapshot.timeSlotEntryBreakpoints !== "boolean" ||
+              (snapshot.timeSlotEntryBreakpoints && (!vcs || !snapshot.timeBreakpoints)))) ||
+          (snapshot.signalChangeBreakpoints !== undefined &&
+            (typeof snapshot.signalChangeBreakpoints !== "boolean" ||
+              (snapshot.signalChangeBreakpoints && (!vcs || !snapshot.valueChangeEvents)))) ||
+          (snapshot.signalConditionSamples !== undefined &&
+            (typeof snapshot.signalConditionSamples !== "boolean" ||
+              (snapshot.signalConditionSamples && (!vcs || !snapshot.valueChangeEvents)))) ||
+          (snapshot.dynamicValueChangeEvents !== undefined &&
+            (typeof snapshot.dynamicValueChangeEvents !== "boolean" ||
+              (snapshot.dynamicValueChangeEvents && (!vcs || !snapshot.valueChangeEvents)))) ||
+          (snapshot.dynamicSignalChangeBreakpoints !== undefined &&
+            (typeof snapshot.dynamicSignalChangeBreakpoints !== "boolean" ||
+              (snapshot.dynamicSignalChangeBreakpoints && (!vcs || !snapshot.signalChangeBreakpoints)))) ||
+          (snapshot.persistentCheckpoints !== undefined && typeof snapshot.persistentCheckpoints !== "boolean") ||
+          (snapshot.bufferedOutput !== undefined && typeof snapshot.bufferedOutput !== "boolean") ||
+          (snapshot.chunkedOutput !== undefined && (typeof snapshot.chunkedOutput !== "boolean" ||
+            (snapshot.chunkedOutput && (!snapshot.bufferedOutput || !snapshot.persistentCheckpoints)))) ||
+          (snapshot.restoredCheckpoint !== undefined && typeof snapshot.restoredCheckpoint !== "boolean") ||
           typeof snapshot.scale !== "string" ||
           !snapshot.values ||
           typeof snapshot.values !== "object" ||
@@ -324,15 +589,26 @@ export class LiveTraceSession {
           )
         )
           throw Error("Invalid live simulation reply.");
+        if (snapshot.nextEventOrdinal !== undefined &&
+            (!Number.isSafeInteger(snapshot.nextEventOrdinal) || snapshot.nextEventOrdinal !== this.nextEventOrdinal))
+          throw Error("The next execution event ordinal does not match the live stream.");
+        if (this.exchanging || snapshot.nextExternalOrdinal !== (exchanges ? this.nextExternalOrdinal : undefined))
+          throw Error("The next external exchange ordinal does not match the live stream.");
+        if (frame.statementPause !== undefined) {
+          this.handleStatementPause(frame.statementPause, snapshot, frame.callStack, frame.frameLocals);
+          return;
+        }
+        exchanges?.checkCursor(snapshot.tick, this.nextExternalOrdinal);
         scaleSeconds(snapshot.scale);
+        const observed = this.pausedSnapshot;
         if (
-          this.snapshot &&
-          snapshot.schemaVersion !== this.snapshot.schemaVersion
+          observed &&
+          snapshot.schemaVersion !== observed.schemaVersion
         )
           throw Error(
             "Live simulation snapshot schema changed during the session.",
           );
-        if (this.snapshot && snapshot.scale !== this.snapshot.scale)
+        if (observed && snapshot.scale !== observed.scale)
           throw Error("Simulation time unit changed during the session.");
         const previousEvent = this.events.at(-1);
         if (
@@ -341,8 +617,59 @@ export class LiveTraceSession {
           (previousEvent && BigInt(snapshot.tick) < BigInt(previousEvent.tick))
         )
           throw Error("Simulation time moved backwards.");
-        this.snapshot = snapshot;
         const { tick, values } = snapshot;
+        const shapes: unknown = frame.snapshot.sampleShapes;
+        if (shapes !== undefined) {
+          const widths = Object.fromEntries(Object.entries(values).map(([name, bits]) => [name, bits.length]));
+          if (!this.vcs || !isLocalOperandShapes(shapes, widths) ||
+              Object.keys(shapes).some(name => this.sampleStarts.has(name)))
+            throw Error("Invalid VCS sample declaration metadata.");
+          for (const [name, shape] of Object.entries(shapes)) this.sampleShapes.set(name, shape);
+        }
+        if (frame.timeSlotEntry !== undefined) {
+          const startup = !observed && vcs?.signalChangeBreakpoints?.length &&
+            tick === "0" && this.waiting?.command === "current";
+          if (frame.timeSlotEntry !== true || !vcs || !snapshot.timeSlotEntryBreakpoints ||
+              (!startup && (this.snapshot ? BigInt(tick) <= BigInt(this.snapshot.tick)
+                : this.timeEntrySnapshot?.tick !== tick)) || snapshot.done ||
+              !this.waiting || (this.timeEntrySnapshot
+                ? this.timeEntrySnapshot.tick !== tick
+                : !startup && this.waiting.command !== "advance"))
+            throw Error("Invalid live time-slot entry.");
+          this.timeEntrySnapshot = snapshot;
+          this.signalChangePause = undefined;
+          for (const name of Object.keys(values))
+            if (!this.sampleStarts.has(name)) this.sampleStarts.set(name, tick);
+          this.waiting.resolve(snapshot);
+          return;
+        }
+        if (frame.signalChangePause !== undefined) {
+          const ordinal: unknown = frame.signalChangePause;
+          const prior = this.signalChangePause?.event;
+          const event = Number.isSafeInteger(ordinal)
+            ? this.events.findLast(candidate => candidate.ordinal === ordinal)
+            : undefined;
+          if (!snapshot.signalChangeBreakpoints || !observed || snapshot.done ||
+              !event || event.kind !== "signal-value-changed" || event.tick !== tick ||
+              (prior && (event.ordinal < prior.ordinal ||
+                (event.ordinal === prior.ordinal && this.waiting?.command === "advance"))) ||
+              (!prior && this.waiting?.command !== "advance") || !this.waiting ||
+              (!this.signalChangeStopSignals.has(event.instance + "." + event.signal) &&
+                prior?.ordinal !== event.ordinal))
+            throw Error("Invalid live signal-change pause.");
+          this.timeEntrySnapshot = undefined;
+          this.signalChangePause = { snapshot, event };
+          for (const name of Object.keys(values))
+            if (!this.sampleStarts.has(name)) this.sampleStarts.set(name, tick);
+          this.waiting.resolve(snapshot);
+          return;
+        }
+        this.timeEntrySnapshot = undefined;
+        this.signalChangePause = undefined;
+        this.statementSnapshot = undefined;
+        this.snapshot = snapshot;
+        for (const name of Object.keys(values))
+          if (!this.sampleStarts.has(name)) this.sampleStarts.set(name, tick);
         this.waveHistory.push({ tick, values });
         if (this.snapshots.at(-1)?.tick === snapshot.tick)
           this.snapshots[this.snapshots.length - 1] = snapshot;
@@ -361,12 +688,55 @@ export class LiveTraceSession {
     });
   }
 
+  private handleStatementPause(ordinal: unknown, snapshot: LiveSnapshot, callStack: unknown, rawLocals: unknown) {
+    const event = this.events.at(-1);
+    const request = this.waiting;
+    if (this.vcs || !this.snapshot?.interactiveStatements || !snapshot.interactiveStatements ||
+        !request || (request.command !== "advance" && request.command !== "resume-statement") ||
+        !event || event.kind !== "assignment-entered" || event.ordinal !== ordinal ||
+        event.tick !== snapshot.tick || snapshot.scale !== this.snapshot.scale || snapshot.done ||
+        ordinal === this.lastStatementPause ||
+        snapshot.nextEventOrdinal !== this.nextEventOrdinal || BigInt(snapshot.tick) <= BigInt(this.snapshot.tick))
+      throw Error("Invalid interactive statement pause.");
+    if (callStack !== undefined && (!Array.isArray(callStack) || callStack.length > 64 ||
+        !callStack.every((frame, index) => frame &&
+          [frame.caller, frame.callee, frame.file].every(value =>
+            typeof value === "string" && value.length > 0 && value.length <= 4096 && !/[\x00-\x1f]/.test(value)) &&
+          Number.isSafeInteger(frame.line) && frame.line > 0 &&
+          Number.isSafeInteger(frame.column) && frame.column > 0 &&
+          (index === 0 || callStack[index - 1].callee === frame.caller))))
+      throw Error("Invalid Verilator call stack.");
+    const frameLocals = parseFrameLocals(rawLocals);
+    this.lastStatementPause = event.ordinal;
+    this.statementSamples.set(event.ordinal, {
+      values: snapshot.values,
+      callStack: Array.isArray(callStack) ? callStack : undefined,
+      frameLocals,
+    });
+    const hit = this.debugBreakpoints?.statement(event)?.(snapshot, frameLocals?.values);
+    const pauseRequested = this.run && this.state === "paused";
+    if (hit === undefined && this.replayStatement !== event.ordinal &&
+        !this.stepAtStatement && this.matchingEvent !== event && !pauseRequested) {
+      request.refreshTimeout();
+      this.child.stdin.write("resume-statement\n");
+      return;
+    }
+    this.statementSnapshot = snapshot;
+    this.breakEvent = event;
+    this.debugHit = hit;
+    if (this.matchingEvent === event) this.breakHit = this.breakpoint;
+    this.state = "paused";
+    request.resolve(snapshot);
+  }
+
   static async start(
     executable: string,
     cwd: string,
     log: (message: string) => void,
     vcs?: VcsLiveOptions,
     launch: LiveLaunchOptions = {},
+    privateCheckpoint = false,
+    replayExchanges?: LiveExchanges,
   ) {
     if (
       vcs &&
@@ -381,7 +751,13 @@ export class LiveTraceSession {
         vcs.statementScopes.some((scope) => !isVcsLiveSignal(scope + ".x")))
     )
       throw Error("Choose up to 16 VCS module instance paths.");
+    if (vcs?.signalChangeBreakpoints?.some(signal => !vcs.signals.includes(signal)))
+      throw Error("VCS signal-change breakpoints require watched signals.");
     const settings = parseLiveLaunch(launch);
+    if (vcs && settings.checkpointPath)
+      throw Error("Restore VCS checkpoints with the vcs-ucli backend.");
+    if (settings.externalServiceSocket && (vcs || process.platform === "win32"))
+      throw Error("The external service requires a Unix harness session.");
     const runDirectory = await realpath(
       path.resolve(cwd, settings.workingDirectory ?? "."),
     );
@@ -391,7 +767,7 @@ export class LiveTraceSession {
         "Set VCS trace controls through the watch, recording, and scope options.",
       );
     const stimulusFiles = new Set(
-      settings.stimulusFiles?.map((file) => path.resolve(runDirectory, file)),
+      settings.stimulusFiles?.map((file) => path.resolve(runDirectory, file)).sort(),
     );
     const hash = (file: string) => waveformHash(file).catch(() => undefined);
     const [before, files] = await Promise.all([
@@ -403,15 +779,56 @@ export class LiveTraceSession {
         })),
       ),
     ]);
+    const checkpoint = settings.checkpointPath && await openLiveCheckpoint(
+      path.resolve(runDirectory, settings.checkpointPath), before,
+      { workingDirectory: runDirectory, plusargs, files },
+    );
+    let exchanges = replayExchanges;
+    if (settings.externalServiceSocket) {
+      const socket = path.resolve(runDirectory, settings.externalServiceSocket);
+      if (checkpoint && (!checkpoint.externalJournal || checkpoint.nextExternalOrdinal === undefined ||
+          !settings.externalExchangeJournal))
+        throw Error("Restore an external service checkpoint with its original exchange journal.");
+      const journal = settings.externalExchangeJournal ? await LiveExchangeJournal.start(
+        path.resolve(runDirectory, settings.externalExchangeJournal), socket, before,
+        checkpoint && checkpoint.externalJournal && checkpoint.nextExternalOrdinal !== undefined
+          ? { reference: checkpoint.externalJournal, ordinal: checkpoint.nextExternalOrdinal } : undefined,
+        settings.externalPushResume,
+      ) : undefined;
+      exchanges = new LiveExchanges(socket, journal, settings.externalExchangeLookup);
+    }
+    if (checkpoint && Boolean(exchanges) !== (checkpoint.nextExternalOrdinal !== undefined))
+      throw Error("This checkpoint requires the original external service history.");
+    if (checkpoint && replayExchanges && Boolean(replayExchanges.journal) !== Boolean(checkpoint.externalJournal))
+      throw Error("The replay checkpoint does not match the external exchange journal.");
+    if (checkpoint?.externalJournal && checkpoint.nextExternalOrdinal !== undefined && replayExchanges?.journal)
+      replayExchanges.journal.verify(checkpoint.externalJournal, checkpoint.nextExternalOrdinal);
+    const outputDirectory = vcs ? undefined : await mkdtemp(path.join(tmpdir(), "wave-live-output-"));
     const session = new LiveTraceSession(
       executable,
       runDirectory,
       log,
       plusargs,
       vcs,
+      checkpoint ? checkpoint.statePath : undefined,
+      checkpoint ? checkpoint.nextEventOrdinal : undefined,
+      outputDirectory,
+      privateCheckpoint,
+      exchanges || undefined,
+      checkpoint ? checkpoint.nextExternalOrdinal : undefined,
     );
     try {
-      await session.request("current");
+      const initial = await session.request("current");
+      if (vcs?.signalChangeBreakpoints?.length && !initial.signalChangeBreakpoints)
+        throw Error("Rebuild simv with the current Wave Workbench VPI probe for signal-change pauses.");
+      if (checkpoint && (!initial.persistentCheckpoints || !initial.restoredCheckpoint ||
+          initial.tick !== checkpoint.tick || initial.scale !== checkpoint.scale ||
+          Boolean(initial.chunkedOutput) !== checkpoint.chunkedOutput ||
+          (checkpoint.nextEventOrdinal !== undefined &&
+            (initial.nextEventOrdinal !== checkpoint.nextEventOrdinal || session.events.length > 0))))
+        throw Error("The harness did not restore the requested live checkpoint.");
+      if (checkpoint && checkpoint.nextEventOrdinal)
+        session.discardedThrough = initial.tick;
       const [after, checkedFiles] = await Promise.all([
         hash(executable),
         Promise.all(
@@ -425,6 +842,8 @@ export class LiveTraceSession {
         ),
       ]);
       if (before && before === after) session.harnessSha256 = before;
+      if (checkpoint && (!session.harnessSha256 || checkedFiles.some(file => !file.sha256)))
+        throw Error("The executable or stimulus changed while restoring the checkpoint.");
       session.runInputs.files = checkedFiles;
       return session;
     } catch (error) {
@@ -464,24 +883,44 @@ export class LiveTraceSession {
   }
 
   status() {
+    const snapshot = this.pausedSnapshot;
+    const statementSample = this.statementSnapshot && this.breakEvent
+      ? this.statementSamples.get(this.breakEvent.ordinal) : undefined;
     return {
       state: this.state,
       liveSessionId: this.id,
-      snapshot: this.snapshot,
+      snapshot,
+      statementPaused: this.statementSnapshot !== undefined,
+      signalChangePaused: this.signalChangePause !== undefined && this.state === "paused",
+      timeSlotPaused: this.timeEntrySnapshot !== undefined && this.state === "paused",
+      callStack: statementSample?.callStack,
+      frameLocals: statementSample?.frameLocals,
       harnessSha256: this.harnessSha256,
       breakpoint: this.breakpoint,
       breakHit: this.breakHit,
       breakEvent: this.breakEvent,
+      sourceReplay: this.sourceReplayCursor !== undefined,
       debugHit: this.debugHit,
+      sampleStarts: Object.fromEntries(this.sampleStarts),
       capabilities: {
         statementBreakpoints: this.breakpointKinds().length > 0,
         statementEventKinds: this.breakpointKinds(),
-        statementPause: "end-of-slot" as const,
-        valueChangeEvents: this.snapshot?.valueChangeEvents === true,
+        statementPause: this.snapshot?.interactiveStatements ? "statement-entry" as const : "end-of-slot" as const,
+        exactTimeBreakpoints: snapshot?.timeBreakpoints === true,
+        timeSlotEntryBreakpoints: snapshot?.timeSlotEntryBreakpoints === true,
+        signalChangeBreakpoints: snapshot?.signalChangeBreakpoints === true,
+        signalConditionSamples: snapshot?.signalConditionSamples === true,
+        dynamicValueChangeEvents: snapshot?.dynamicValueChangeEvents === true,
+        valueChangeEvents: snapshot?.valueChangeEvents === true,
         nbaCommitEvents:
-          this.snapshot?.nbaCommitEvents === true ||
+          snapshot?.nbaCommitEvents === true ||
           (!this.vcs && this.supportsExecutionEvents()),
-        modportCommitEvents: this.snapshot?.modportCommitEvents === true,
+        modportCommitEvents: snapshot?.modportCommitEvents === true,
+        blockingCommitEvents: snapshot?.blockingCommitEvents === true,
+        dynamicSampling: Boolean(this.vcs && snapshot?.dynamicSampling),
+        sampleCatalogue: Boolean(this.vcs && snapshot?.sampleCatalogue),
+        persistentCheckpoints: this.supportsPersistentCheckpoints(),
+        bufferedOutput: !this.vcs && this.snapshot?.bufferedOutput === true,
       },
       failure: this.failure,
       discardedEvents: this.discardedEvents,
@@ -491,22 +930,360 @@ export class LiveTraceSession {
     };
   }
 
+  private supportsPersistentCheckpoints() {
+    return !this.vcs && this.snapshot?.persistentCheckpoints === true &&
+      this.harnessSha256 !== undefined && !this.runInputs.files?.some(file => !file.sha256);
+  }
+
+  committedSnapshot() { return this.snapshot; }
+
+  sampledDeclarationShapes(): ReadonlyMap<string, LocalOperandShape> {
+    return this.sampleShapes;
+  }
+
+  get backend() {
+    return this.vcs ? "vcs" : "harness";
+  }
+
+  async saveCheckpoint(directory: string, shareOutput = false) {
+    this.requirePaused();
+    if (this.statementSnapshot) throw Error("Finish the current simulation slot before saving a checkpoint.");
+    if (this.exchanges && !this.exchanges.journal && !shareOutput)
+      throw Error("External service history is available within the current reverse debug session. Configure externalExchangeJournal to save it.");
+    return this.writeCheckpoint(directory, this.snapshot, shareOutput, () => this.requirePaused());
+  }
+
+  enableNewExchanges() {
+    this.replayExternal = false;
+  }
+
+  private async externalExchange(value: unknown) {
+    const request = this.waiting;
+    if (!this.exchanges || !request || this.exchanging ||
+        (request.command !== "advance" && request.command !== "resume-statement" &&
+          (request.command !== "current" || this.restoringCheckpoint)))
+      throw Error("Unexpected external exchange outside a live advance.");
+    const entry = readExchange(value);
+    if (entry.ordinal !== this.nextExternalOrdinal ||
+        (this.snapshot && BigInt(entry.tick) <= BigInt(this.snapshot.tick)))
+      throw Error("The external exchange does not match the current simulation slot.");
+    request.refreshTimeout();
+    this.exchanging = true;
+    try {
+      const response = await this.exchanges.exchange(entry, this.replayExternal);
+      if (this.waiting !== request) return;
+      request.refreshTimeout();
+      this.nextExternalOrdinal++;
+      this.child.stdin.write("exchange-reply " + entry.ordinal + " " + response + "\n");
+    } finally {
+      this.exchanging = false;
+    }
+  }
+
+  async exportOutput(filename: string) {
+    this.requirePaused();
+    if (this.statementSnapshot) throw Error("Finish the current simulation slot before exporting output.");
+    const snapshot = this.snapshot;
+    if (this.vcs || snapshot?.bufferedOutput !== true)
+      throw Error("The live harness does not provide buffered simulation output.");
+    const destination = path.resolve(this.runInputs.workingDirectory, filename);
+    if (/[\r\n\0]/.test(destination)) throw Error("Invalid simulation output path.");
+    const directory = await mkdtemp(path.join(path.dirname(destination), ".wave-output-"));
+    const temporary = path.join(directory, "output");
+    try {
+      this.requirePaused();
+      if (this.snapshot !== snapshot) throw Error("The simulation moved before exporting its output.");
+      await this.request(`export-output ${temporary}`, { tick: snapshot.tick, operation: "output" });
+      if (!(await lstat(temporary)).isFile()) throw Error("The harness wrote no regular output file.");
+      await link(temporary, destination);
+      return { path: destination, tick: snapshot.tick };
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+
+  private async writeCheckpoint(directory: string, snapshot?: LiveSnapshot, shareOutput = false, checkPaused?: () => void) {
+    if (!snapshot || !this.supportsPersistentCheckpoints() || !this.harnessSha256)
+      throw Error("The live harness does not provide verified persistent checkpoints.");
+    const absolute = path.resolve(this.runInputs.workingDirectory, directory);
+    if (/[\r\n\0]/.test(absolute)) throw Error("Invalid checkpoint path.");
+    return saveLiveCheckpoint(absolute, {
+      executableSha256: this.harnessSha256,
+      tick: snapshot.tick,
+      scale: snapshot.scale,
+      nextEventOrdinal: snapshot.nextEventOrdinal,
+      nextExternalOrdinal: snapshot.nextExternalOrdinal,
+      externalJournal: snapshot.nextExternalOrdinal === undefined
+        ? undefined : this.exchanges?.journal?.reference(snapshot.nextExternalOrdinal),
+      runtime: this.runInputs,
+    }, async statePath => {
+      if ((await this.runtimeDifferences(this.runInputs)).length)
+        throw Error("Declared simulation stimulus changed during the live session.");
+      checkPaused?.();
+      if (["exited", "error"].includes(this.state)) throw Error("The simulation stopped before saving the checkpoint.");
+      if (snapshot !== this.snapshot) throw Error("The live simulation moved before saving the checkpoint.");
+      await this.request(`checkpoint ${statePath}`, { tick: snapshot.tick, operation: "checkpoint" });
+    }, snapshot.chunkedOutput ? { share: shareOutput } : undefined);
+  }
+
+  setReplayCheckpointWriter(writer?: LiveTraceSession["checkpointWriter"]) {
+    this.checkpointWriter = writer;
+  }
+
+  get supportsIntermediateReplayCheckpoints() {
+    return this.supportsPersistentCheckpoints() && !this.repeatedTick &&
+      (this.snapshot?.nextEventOrdinal !== undefined
+        ? this.missingOrdinals === 0
+        : !this.snapshot?.valueChangeEvents && !this.supportsExecutionEvents() && this.events.length === 0);
+  }
+
+  canReplayFromIntermediate(tick: bigint, target: bigint) {
+    if (!this.supportsIntermediateReplayCheckpoints) return false;
+    if (this.snapshot?.nextEventOrdinal === undefined) return tick <= target;
+    return tick < target && (this.discardedThrough === undefined || tick >= BigInt(this.discardedThrough));
+  }
+
+  async previousSample(
+    operation: AbortSignal,
+    event?: { signal: string; edge: "change" | "rising" | "falling"; bitOffset?: number; binaryClock?: true },
+  ) {
+    this.requirePaused();
+    const snapshot = this.snapshot!;
+    const tick = BigInt((event ? snapshot : this.statementSnapshot ?? snapshot).tick);
+    const initial = event && Object.hasOwn(snapshot.values, event.signal)
+      ? snapshot.values[event.signal] : undefined;
+    if (event && (!initial ||
+        (event.bitOffset !== undefined && event.bitOffset >= initial.length) ||
+        (event.edge !== "change" && event.bitOffset === undefined && initial.length !== 1)))
+      throw Error("Choose a sampled signal, or a sampled bit for an edge.");
+    let later: { tick: string; value: string } | undefined;
+    for await (const sample of this.waveHistory.before(tick, operation)) {
+      if (!event) return BigInt(sample.tick);
+      const value = Object.hasOwn(sample.values, event.signal) ? sample.values[event.signal] : undefined;
+      if (!value) throw Error("The signal has a gap in its sampled history.");
+      const selected = event.bitOffset === undefined ? value : value[value.length - 1 - event.bitOffset];
+      if (later) {
+        const matched = event.binaryClock
+          ? selected === "0" && later.value === "1"
+          : breakpointEdgeMatches(event.edge, selected.toLowerCase(), later.value.toLowerCase());
+        if (matched) return BigInt(later.tick);
+      }
+      later = { tick: sample.tick, value: selected };
+    }
+    throw Error(event ? "No earlier matching sampled transition." : "No earlier sampled time slot.");
+  }
+
+  previousSourceEvent(matches: (event: ExecutionEvent) => boolean) {
+    const event = this.findPreviousSourceEvent(matches);
+    if (!event) throw Error("No earlier execution event matches this source location.");
+    return event;
+  }
+
+  previousStatement() {
+    return this.findPreviousSourceEvent(event =>
+      event.kind === "assignment-entered" && this.statementSamples.has(event.ordinal));
+  }
+
+  private findPreviousSourceEvent(matches: (event: ExecutionEvent) => boolean) {
+    this.requirePaused();
+    const tick = BigInt((this.statementSnapshot ?? this.snapshot)!.tick);
+    const cursor = this.statementSnapshot ? this.breakEvent : this.sourceReplayCursor;
+    if (this.missingOrdinals || this.repeatedTick)
+      throw Error("Source replay requires ordered execution events and distinct sampled slots.");
+    const event = this.events.findLast(entry => (
+      BigInt(entry.tick) < tick ||
+        (entry.tick === cursor?.tick && entry.ordinal < cursor.ordinal) ||
+        (!cursor && this.snapshot?.interactiveStatements && entry.kind === "assignment-entered" &&
+          BigInt(entry.tick) === tick)
+    ) && matches(entry));
+    if (!event) {
+      if (this.discardedEvents) throw Error("No matching source event in the retained execution history.");
+      return undefined;
+    }
+    this.sourceSlot(event.tick);
+    return event;
+  }
+
+  sourceSlot(tick: string) {
+    if (this.missingOrdinals ||
+        (this.discardedThrough !== undefined && BigInt(this.discardedThrough) >= BigInt(tick)))
+      throw Error("The execution event sequence for this source slot is incomplete.");
+    return this.events.filter(event => event.tick === tick);
+  }
+
+  selectSourceReplayEvent(event: ExecutionEvent) {
+    this.requirePaused();
+    if (this.snapshot?.tick !== event.tick || !this.events.includes(event))
+      throw Error("The recorded source event is outside the current paused slot.");
+    this.sourceReplayCursor = this.breakEvent = event;
+  }
+
+  async replayFrom(directory: string, target: bigint, operation: AbortSignal, statement?: ExecutionEvent) {
+    this.requirePaused();
+    const original = this.snapshot!;
+    const originalPause = this.statementSnapshot;
+    const originalTick = BigInt((originalPause ?? original).tick);
+    if (this.repeatedTick)
+      throw Error("Replay needs a distinct simulation tick for each observed time slot.");
+    if (target > originalTick || (target === originalTick && !statement))
+      throw Error("Choose a time earlier than the paused simulation.");
+    if (statement && (!original.interactiveStatements || !this.statementSamples.has(statement.ordinal) ||
+        BigInt(statement.tick) !== target))
+      throw Error("The selected assignment lacks a recorded statement-entry sample.");
+    if (this.waveUpdate().historyFailure)
+      throw Error("The original sample history is incomplete.");
+    this.replaying = true;
+    let candidate: LiveTraceSession | undefined;
+    let transferred = false;
+    try {
+      const { workingDirectory, plusargs, files } = this.runInputs;
+      candidate = await LiveTraceSession.start(this.executable, workingDirectory, this.log,
+        undefined, {
+          workingDirectory,
+          plusargs,
+          stimulusFiles: files?.map(file => file.path),
+          checkpointPath: directory,
+        }, true, this.exchanges);
+      operation.throwIfAborted();
+      const first = candidate.snapshot!;
+      if (BigInt(first.tick) > target || (statement && BigInt(first.tick) === target))
+        throw Error("The requested time is before the replay checkpoint.");
+      let start: string | undefined = first.tick;
+      let observed = first;
+      let verifiedTick: bigint | undefined;
+      const intermediate = first.tick !== this.waveUpdate().firstTick;
+      const ordered = first.nextEventOrdinal !== undefined;
+      if (intermediate && ordered !== (original.nextEventOrdinal !== undefined))
+        throw Error("The checkpoint and original run differ in execution ordinal coverage.");
+      const expectedByTick = new Map<string, ExecutionEvent[]>();
+      if (ordered) {
+        const boundary = this.events.find(entry => BigInt(entry.tick) > BigInt(first.tick));
+        if (intermediate && first.nextEventOrdinal !== (boundary?.ordinal ?? this.nextEventOrdinal))
+          throw Error("The checkpoint has a different execution event ordinal from the original run.");
+        for (const event of this.events) {
+          const atTick = expectedByTick.get(event.tick) ?? [];
+          atTick.push(event);
+          expectedByTick.set(event.tick, atTick);
+        }
+      }
+      const committedLimit = statement ? target - 1n : target;
+      while (start !== undefined) {
+        const page = await this.readWavePage(BigInt(start), committedLimit, 128, operation);
+        for (const expected of page.samples) {
+          operation.throwIfAborted();
+          const tick = BigInt(expected.tick);
+          if (verifiedTick === undefined && expected.tick !== first.tick)
+            throw Error("The original run has no matching checkpoint sample.");
+          if (tick > BigInt(observed.tick)) {
+            observed = await candidate.advance();
+            if (ordered) {
+              const retained = this.discardedThrough === undefined || tick > BigInt(this.discardedThrough);
+              if (observed.nextEventOrdinal === undefined ||
+                  (retained && !isDeepStrictEqual(expectedByTick.get(expected.tick) ?? [], candidate.sourceSlot(expected.tick))))
+                throw Error("Source replay diverged from the recorded statement sequence at tick " + expected.tick + ".");
+            }
+          }
+          if (expected.tick !== observed.tick || original.scale !== observed.scale ||
+              !isDeepStrictEqual(expected.values, observed.values) ||
+              candidate.repeatedTick || candidate.state !== "paused")
+            throw Error("Replay diverged at recorded tick " + expected.tick + ".");
+          verifiedTick = tick;
+        }
+        start = page.nextStart;
+      }
+      if (verifiedTick === undefined || (!statement && verifiedTick !== target))
+        throw Error("The requested time has no recorded end-of-slot sample.");
+      if (statement) {
+        operation.throwIfAborted();
+        candidate.replayStatement = statement.ordinal;
+        await candidate.advance();
+        candidate.replayStatement = undefined;
+        const expected = this.sourceSlot(statement.tick).filter(event => event.ordinal <= statement.ordinal);
+        const actual = candidate.sourceSlot(statement.tick);
+        if (!candidate.statementSnapshot || candidate.breakEvent?.ordinal !== statement.ordinal ||
+            !isDeepStrictEqual(expected, actual) ||
+            expected.some(event => !isDeepStrictEqual(
+              this.statementSamples.get(event.ordinal), candidate.statementSamples.get(event.ordinal))))
+          throw Error("Replay diverged before the recorded statement entry at tick " + statement.tick + ".");
+      }
+      operation.throwIfAborted();
+      if (candidate.waveUpdate().historyFailure)
+        throw Error("The replay could not retain its waveform history.");
+      if (intermediate) {
+        if (!this.supportsIntermediateReplayCheckpoints || !candidate.supportsIntermediateReplayCheckpoints)
+          throw Error("Restoring this checkpoint requires a continuous execution event history.");
+        if (ordered) {
+          const prefix = this.events.filter(event => BigInt(event.tick) <= BigInt(first.tick));
+          const combined = [...prefix, ...candidate.events];
+          const trimmed = Math.max(0, combined.length - LIVE_EXECUTION_BUFFER_LIMIT);
+          candidate.discardedThrough = candidate.discardedEvents > 0
+            ? candidate.discardedThrough
+            : combined[trimmed - 1]?.tick ?? this.discardedThrough;
+          candidate.discardedEvents += this.discardedEvents + trimmed;
+          candidate.events = combined.slice(trimmed);
+          for (const event of candidate.events) {
+            if (BigInt(event.tick) > BigInt(first.tick)) continue;
+            const sample = this.statementSamples.get(event.ordinal);
+            if (sample) candidate.statementSamples.set(event.ordinal, sample);
+          }
+          const retained = new Set(candidate.events.map(event => event.ordinal));
+          for (const ordinal of candidate.statementSamples.keys())
+            if (!retained.has(ordinal)) candidate.statementSamples.delete(ordinal);
+        }
+        candidate.waveHistory.dispose();
+        candidate.waveHistory = await this.waveHistory.prefix(verifiedTick, operation);
+        const earlier: LiveSnapshot[] = [];
+        for await (const sample of candidate.waveHistory.before(verifiedTick, operation)) {
+          earlier.push({ ...observed, ...sample });
+          if (earlier.length === 255) break;
+        }
+        candidate.snapshots = [...earlier.reverse(), observed];
+        candidate.discardedSnapshots = candidate.waveHistory.sampleCount - candidate.snapshots.length;
+        candidate.sampleStarts.clear();
+        for (const [name, tick] of this.sampleStarts)
+          if (BigInt(tick) <= verifiedTick) candidate.sampleStarts.set(name, tick);
+      }
+      operation.throwIfAborted();
+      this.replaying = false;
+      this.requirePaused();
+      if (this.snapshot !== original || this.statementSnapshot !== originalPause)
+        throw Error("The original simulation moved during replay.");
+      candidate.breakpoint = this.breakpoint;
+      candidate.checkpointWriter = this.checkpointWriter;
+      transferred = true;
+      return candidate;
+    } finally {
+      this.replaying = false;
+      if (!transferred && candidate) {
+        candidate.dispose();
+        candidate.disposeWaveHistory();
+      }
+    }
+  }
+
   executionWindow(
     instance: string,
     signal: string,
     start: string,
     end: string,
     responseLimit = 256,
+    statementSites: readonly NativeStatementSite[] = [],
   ) {
     const first = BigInt(start);
     const last = BigInt(end);
+    const name = instance + "." + signal;
+    const changeStart = this.dynamicChangeStarts.get(name);
     const valueChangeEvents =
       this.snapshot?.valueChangeEvents === true &&
-      Object.hasOwn(this.snapshot.values, instance + "." + signal);
+      Object.hasOwn(this.snapshot.values, name) &&
+      (!this.dynamicallySampled.has(name) || (changeStart !== undefined && first > changeStart));
+    const statementScope = !!(valueChangeEvents && this.snapshot?.statementEntryEvents &&
+      !this.snapshot.executionEvents && this.nativeStatementScopes?.has(instance));
     const matching = this.events.filter(
       (event) =>
         ((event.instance === instance &&
-          (event.kind !== "assignment-entered" || event.signal !== undefined) &&
+          (event.kind !== "assignment-entered" || event.signal !== undefined ||
+            (statementScope && matchesNativeStatementSite(event, statementSites, this.runInputs.workingDirectory))) &&
           (event.signal === undefined || event.signal === signal)) ||
           event.interfaceAccesses?.some(
             (access) =>
@@ -520,6 +1297,8 @@ export class LiveTraceSession {
       coverage: {
         available: this.supportsExecutionEvents() || valueChangeEvents,
         ...(valueChangeEvents ? { valueChangeEvents } : {}),
+        ...(statementScope
+          ? { statementScope: true as const } : {}),
         missingOrdinals: this.missingOrdinals,
         olderEventsDiscarded:
           this.discardedThrough !== undefined &&
@@ -529,6 +1308,20 @@ export class LiveTraceSession {
     };
   }
 
+  sampledPath(name: string, aliases: readonly string[]) {
+    if (this.sampleStarts.has(name)) return name;
+    const matches = aliases.filter((alias) => this.sampleStarts.has(alias));
+    return matches.length === 1 ? matches[0] : name;
+  }
+
+  compiledWriteProbes(instance: string, signal: string) {
+    return this.writeProbes?.get(instance + "." + signal);
+  }
+
+  hasCompiledWriteProbe(statementId: string) {
+    return this.writeProbeIds?.has(statementId);
+  }
+
   observations(
     signals: ReadonlyMap<number, string>,
     historyStart = this.snapshots[0]?.tick,
@@ -536,6 +1329,7 @@ export class LiveTraceSession {
     bindings?: ReadonlyMap<number, Signal>,
     tick?: string,
     root?: number,
+    packedRoot?: { width: number; bit: number },
   ): Awaited<ReturnType<typeof readTraceObservations>> {
     if (tick !== undefined && !/^\d{1,20}$/.test(tick))
       throw Error("Invalid live trace tick.");
@@ -566,6 +1360,7 @@ export class LiveTraceSession {
       watchedSignal: string,
       snapshots: readonly LiveSnapshot[],
       binding?: Signal,
+      packedWidth?: number,
     ): Awaited<
       ReturnType<typeof readTraceObservations>
     >["observations"][number] {
@@ -574,6 +1369,7 @@ export class LiveTraceSession {
         const raw = Object.hasOwn(snapshot.values, watchedSignal)
           ? snapshot.values[watchedSignal]
           : undefined;
+        if (packedWidth !== undefined && raw?.length !== packedWidth) return undefined;
         if (!binding || binding.real) return raw;
         return project(
           normalizeBits(raw, binding.sourceWidth ?? binding.width),
@@ -616,10 +1412,19 @@ export class LiveTraceSession {
         cursorSamples: undefined,
       };
     }
+    const archiveRoot = root === undefined ? undefined : bindings?.get(root);
+    // A reference dump can store a row separately while the simulator samples the entire declaration.
+    const rootBinding = packedRoot && archiveRoot ? {
+      ...archiveRoot,
+      sourceWidth: packedRoot.width,
+      bitOffset: packedRoot.bit,
+      packedRange: [packedRoot.width - 1, 0] as [number, number],
+    } : archiveRoot;
     const observations = Array.from(signals, ([signal, waveformSignal]) =>
-      observe(signal, waveformSignal, this.snapshots, bindings?.get(signal)),
+      observe(signal, waveformSignal, this.snapshots,
+        signal === root ? rootBinding : bindings?.get(signal),
+        signal === root ? packedRoot?.width : undefined),
     );
-    const rootBinding = root === undefined ? undefined : bindings?.get(root);
     const rootSignal = root === undefined ? undefined : signals.get(root);
     const wholeRoot =
       root !== undefined &&
@@ -631,7 +1436,7 @@ export class LiveTraceSession {
             width: rootBinding.sourceWidth,
             bitOffset: undefined,
             sourceWidth: undefined,
-          })
+          }, packedRoot?.width)
         : undefined;
     return {
       tick: current.tick,
@@ -670,7 +1475,8 @@ export class LiveTraceSession {
         breakpoint.timing === "simulator-commit" &&
         this.vcs &&
         !this.snapshot?.nbaCommitEvents &&
-        !this.snapshot?.modportCommitEvents
+        !this.snapshot?.modportCommitEvents &&
+        !this.snapshot?.blockingCommitEvents
       )
         throw Error(
           "The running VCS simulation does not provide simulator commit events.",
@@ -693,7 +1499,97 @@ export class LiveTraceSession {
 
   setDebugBreakpoints(breakpoints?: LiveTraceSession["debugBreakpoints"]) {
     this.debugBreakpoints = breakpoints;
-    this.debugMatch = undefined;
+    this.debugStatements = [];
+    if (!breakpoints) this.periodicDebugTimes.clear();
+  }
+
+  hasOrderedValueChanges(signal: string) {
+    return (
+      this.pausedSnapshot?.valueChangeEvents === true &&
+      (this.vcs?.signals.includes(signal) === true || this.dynamicChangeStarts.has(signal))
+    );
+  }
+
+  async ensureOrderedValueChanges(signal: string) {
+    if (this.hasOrderedValueChanges(signal)) return true;
+    const snapshot = this.pausedSnapshot;
+    if (!snapshot?.dynamicValueChangeEvents || this.state !== "paused" ||
+        !this.dynamicallySampled.has(signal)) return false;
+    const index = Object.keys(snapshot.values).indexOf(signal);
+    if (index < 0) return false;
+    try {
+      await this.request(`watch-change ${index}`);
+    } catch (error) {
+      if (error instanceof Error && error.message === "VCS cannot register a live value-change callback for this signal.")
+        return false;
+      throw error;
+    }
+    this.dynamicChangeStarts.set(signal, BigInt(snapshot.tick));
+    return true;
+  }
+
+  async configureSignalConditionSamples(signals: readonly string[]) {
+    if (!this.vcs || !this.pausedSnapshot?.signalConditionSamples || this.state !== "paused") return;
+    await this.configureWatchMask("condition-mask", this.conditionSampleSignals,
+      signals.filter(signal => !this.signalChangeStopSignals.has(signal)));
+  }
+
+  async configureSignalChangeBreakpoints(signals: readonly string[]) {
+    if (!this.pausedSnapshot?.dynamicSignalChangeBreakpoints || this.state !== "paused")
+      throw Error("Attach with a current VCS VPI probe to change the signal breakpoint pause mode.");
+    if (!signals.every(signal => this.hasOrderedValueChanges(signal)))
+      throw Error("Value-change pauses require ordered callbacks for each breakpoint signal.");
+    await this.configureWatchMask("break-mask", this.signalChangeStopSignals, signals);
+  }
+
+  private async configureWatchMask(command: "condition-mask" | "break-mask", active: Set<string>, signals: readonly string[]) {
+    const watched = Object.keys(this.pausedSnapshot.values);
+    const selected = watched.filter(signal => signals.includes(signal) && this.hasOrderedValueChanges(signal));
+    if (selected.length === active.size && selected.every(signal => active.has(signal))) return;
+    let mask = 0n;
+    for (const [index, signal] of watched.entries())
+      if (selected.includes(signal)) mask |= 1n << BigInt(index);
+    await this.request(`${command} ${mask.toString(16)}`);
+    active.clear();
+    for (const signal of selected) active.add(signal);
+  }
+
+  private readonly periodicDebugTimes = new Map<bigint, bigint>();
+
+  removePeriodicDebugTime(period: bigint) {
+    this.periodicDebugTimes.delete(period);
+  }
+
+  async scheduleDebugTimes(times: Iterable<bigint>, periods: bigint[] = []) {
+    const snapshot = this.pausedSnapshot;
+    if (!this.vcs || !snapshot?.timeBreakpoints || this.state !== "paused")
+      return false;
+    const current = BigInt(snapshot.tick);
+    const targets = new Set(times);
+    for (const period of periods) targets.add(current + period);
+    for (const target of targets)
+      if (target > current) await this.scheduleDebugTime(target);
+    for (const period of periods) this.periodicDebugTimes.set(period, current + period);
+    return true;
+  }
+
+  private scheduleDebugTime(target: bigint) {
+    return this.request(this.pausedSnapshot?.timeSlotEntryBreakpoints
+      ? `schedule-entry ${target}` : `schedule ${target}`);
+  }
+
+  private async rearmPeriodicDebugTimes(tick: bigint) {
+    const targets = new Set<bigint>();
+    for (const [period, target] of this.periodicDebugTimes) {
+      if (tick < target) continue;
+      const following = target + ((tick - target) / period + 1n) * period;
+      if (following > (1n << 64n) - 1n) this.periodicDebugTimes.delete(period);
+      else {
+        this.periodicDebugTimes.set(period, following);
+        targets.add(following);
+      }
+    }
+    for (const target of targets) await this.scheduleDebugTime(target);
   }
 
   onStop(listener: () => void) {
@@ -711,7 +1607,7 @@ export class LiveTraceSession {
       sessionId: this.id,
       state: this.state,
       failure: this.failure,
-      scale: this.snapshot?.scale,
+      scale: this.pausedSnapshot?.scale,
       ...this.waveHistory.overviewFrame(),
     };
   }
@@ -740,17 +1636,18 @@ export class LiveTraceSession {
   private clearHit() {
     this.breakHit = undefined;
     this.breakEvent = undefined;
+    this.sourceReplayCursor = undefined;
     this.debugHit = undefined;
   }
 
   private supportsExecutionEvents() {
-    return this.snapshot?.executionEvents ?? this.events.length > 0;
+    return this.pausedSnapshot?.executionEvents ?? this.events.length > 0;
   }
 
   private breakpointKinds(): readonly StatementEventKind[] {
     return statementEventKinds.filter((kind) =>
       kind === "assignment-entered"
-        ? this.snapshot?.statementEntryEvents === true
+        ? this.pausedSnapshot?.statementEntryEvents === true
         : this.supportsExecutionEvents() &&
           (kind !== "assignment-superseded" || !this.vcs),
     );
@@ -788,7 +1685,7 @@ export class LiveTraceSession {
       !Number.isInteger(cycles) ||
       cycles < 1 ||
       cycles > 1000 ||
-      !/^[01]$/.test(this.snapshot?.values[clock] ?? "")
+      !/^[01]$/.test((this.snapshot ?? this.pausedSnapshot)?.values[clock] ?? "")
     )
       throw Error("Choose a sampled one-bit clock and 1–1000 cycles.");
     let remaining = cycles;
@@ -810,6 +1707,18 @@ export class LiveTraceSession {
     return this.status();
   }
 
+  async stepStatement() {
+    this.requirePaused();
+    if (!this.snapshot?.interactiveStatements) return this.stepSlot();
+    this.stepAtStatement = true;
+    try {
+      await this.step(10000, () => true);
+      return this.status();
+    } finally {
+      this.stepAtStatement = false;
+    }
+  }
+
   private async step(
     limit: number,
     more: () => boolean,
@@ -829,9 +1738,9 @@ export class LiveTraceSession {
           !operation?.aborted &&
           slots++ < limit
         ) {
-          const previous = this.snapshot;
+          const previous = this.snapshot ?? this.pausedSnapshot;
           const next = await this.advance();
-          advanced?.(previous, next);
+          if (!this.statementSnapshot && !this.timeEntrySnapshot && !this.signalChangePause) advanced?.(previous, next);
         }
       } catch (error) {
         if (this.state !== "exited")
@@ -847,16 +1756,52 @@ export class LiveTraceSession {
   }
 
   private requirePaused() {
-    if (this.state !== "paused" || this.waiting || this.run)
+    if (this.state !== "paused" || this.waiting || this.run || this.replaying)
       throw Error("The live simulation is not ready for this action.");
   }
 
   private async advance() {
+    const previous = this.snapshot;
     this.advancing = true;
+    if (!this.statementSnapshot) {
+      this.debugValueHit = undefined;
+      this.debugStatements = [];
+    }
     this.matchingEvent = undefined;
-    this.debugMatch = undefined;
     try {
-      const next = await this.request("advance");
+      if (!this.debugBreakpoints) {
+        if (this.conditionSampleSignals.size) {
+          await this.request("condition-mask 0");
+          this.conditionSampleSignals.clear();
+        }
+        if (this.signalChangeStopSignals.size && this.pausedSnapshot?.dynamicSignalChangeBreakpoints) {
+          await this.request("break-mask 0");
+          this.signalChangeStopSignals.clear();
+        }
+      }
+      let next = await this.request(this.statementSnapshot ? "resume-statement" : "advance");
+      if (this.statementSnapshot) return next;
+      while (this.timeEntrySnapshot || this.signalChangePause) {
+        let hit: number | undefined;
+        if (this.signalChangePause) {
+          const { event, snapshot } = this.signalChangePause;
+          hit = this.debugBreakpoints?.valueChange?.(event, snapshot);
+          if (hit !== undefined) this.breakEvent = event;
+        } else {
+          hit = this.debugBreakpoints?.timeSlotEntry?.(next);
+          await this.rearmPeriodicDebugTimes(BigInt(next.tick));
+        }
+        if (hit !== undefined || this.state === "paused") {
+          this.debugHit = hit;
+          this.state = "paused";
+          return next;
+        }
+        next = await this.request("advance");
+      }
+      if (previous && BigInt(previous.tick) === BigInt(next.tick))
+        this.repeatedTick = true;
+      if (this.checkpointWriter && this.state !== "exited" && this.supportsIntermediateReplayCheckpoints)
+        await this.checkpointWriter(next.tick, directory => this.writeCheckpoint(directory, next, true));
       const breakpoint = this.breakpoint;
       if (breakpoint) {
         const matched =
@@ -870,38 +1815,112 @@ export class LiveTraceSession {
           if (!next.done) this.state = "paused";
         }
       }
-      const match = this.debugMatch;
-      const debugHit = match?.id ?? this.debugBreakpoints?.sample(next);
+      let debugHit: number | undefined;
+      for (const statement of this.debugStatements) {
+        const hit = statement.evaluate(next);
+        if (hit !== undefined && debugHit === undefined) {
+          debugHit = hit;
+          this.breakEvent = statement.event;
+        }
+      }
+      const changed = this.debugValueHit as { id: number; event: ExecutionEvent } | undefined;
+      if (changed && debugHit === undefined) {
+        debugHit = changed.id;
+        this.breakEvent = changed.event;
+      }
+      const sampledHit = this.debugBreakpoints?.sample(next, previous);
+      if (!next.done && !next.timeSlotEntryBreakpoints && this.periodicDebugTimes.size)
+        await this.rearmPeriodicDebugTimes(BigInt(next.tick));
+      debugHit ??= sampledHit;
       if (debugHit !== undefined) {
         this.debugHit = debugHit;
-        this.breakEvent = match?.event ?? this.breakEvent;
         if (!next.done) this.state = "paused";
       }
       return next;
     } finally {
       this.advancing = false;
       this.matchingEvent = undefined;
-      this.debugMatch = undefined;
+      if (!this.statementSnapshot) this.debugStatements = [];
     }
   }
 
-  private request(command: "current" | "advance"): Promise<LiveSnapshot> {
+  private readonly dynamicallySampled = new Set<string>();
+  private readonly dynamicChangeStarts = new Map<string, bigint>();
+
+  async availableSampleSignals(scope: string) {
+    if (!this.vcs || !this.pausedSnapshot?.sampleCatalogue)
+      throw Error(
+        "The simulation provider does not expose its signal catalogue.",
+      );
+    if (this.state !== "paused") throw Error("Pause the simulation first.");
+    if (
+      !/^[A-Za-z_$][\w$]*(?:\[-?\d+\])?(?:\.[A-Za-z_$][\w$]*(?:\[-?\d+\])?)*$/.test(
+        scope,
+      ) ||
+      scope.length > 4096
+    )
+      throw Error("Enter an elaborated VCS instance path.");
+    const candidates = await this.request(`signals ${scope}`);
+    return [...new Set(candidates)]
+      .filter((name) => isVcsLiveSignal(name) && !this.sampleStarts.has(name))
+      .sort();
+  }
+
+  async addSampleSignal(name: string) {
+    const snapshot = this.pausedSnapshot;
+    if (!this.vcs || !snapshot?.dynamicSampling)
+      throw Error(
+        "The simulation provider does not support adding sampled signals.",
+      );
+    if (this.state !== "paused") throw Error("Pause the simulation first.");
+    if (!isVcsLiveSignal(name))
+      throw Error("Enter a fully qualified VCS signal path.");
+    if (Object.hasOwn(snapshot.values, name))
+      return this.status();
+    if (this.waiting) throw Error("A live simulation request is pending.");
+    this.dynamicallySampled.add(name);
+    try {
+      await this.request(`sample ${name}`);
+    } catch (error) {
+      this.dynamicallySampled.delete(name);
+      throw error;
+    }
+    return this.status();
+  }
+
+  private request(command: `signals ${string}`): Promise<string[]>;
+  private request(
+    command: "current" | "advance" | "resume-statement" | `sample ${string}` | `watch-change ${number}` | `condition-mask ${string}` | `break-mask ${string}` | `schedule ${bigint}` | `schedule-entry ${bigint}` | `checkpoint ${string}` | `export-output ${string}`,
+    fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"],
+  ): Promise<LiveSnapshot>;
+  private request(command: string, fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"]): Promise<LiveSnapshot | string[]> {
     if (this.waiting)
       return Promise.reject(Error("A live simulation request is pending."));
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.fail(Error("The live simulation timed out."));
         this.dispose();
-      }, 5000);
+      }, fileReply === undefined ? 5000 : 60000);
       const settle = () => {
         clearTimeout(timeout);
         this.waiting = undefined;
       };
       this.waiting = {
+        command,
+        refreshTimeout: () => timeout.refresh(),
+        fileReply,
         resolve: (value) => {
           settle();
           resolve(value);
         },
+        ...(command.startsWith("signals ")
+          ? {
+              catalogue: (names: string[]) => {
+                settle();
+                resolve(names);
+              },
+            }
+          : {}),
         reject: (error) => {
           settle();
           reject(error);

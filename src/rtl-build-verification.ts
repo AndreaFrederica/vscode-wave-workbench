@@ -269,6 +269,26 @@ export function verilatorArtifactMismatches(
   return differences;
 }
 
+export async function readVerilatorLiveBuildManifest(filename: string) {
+  const info = await stat(filename);
+  if (!info.isFile() || info.size > 4096)
+    throw Error("Invalid Verilator live build manifest.");
+  const manifest = JSON.parse(await readFile(filename, "utf8"));
+  const artifacts = manifest?.verilatorArtifacts;
+  if (manifest?.schemaVersion !== 1 || manifest.kind !== "verilator-live-build" ||
+      typeof manifest.executableSha256 !== "string" || !hash.test(manifest.executableSha256) ||
+      typeof artifacts?.treeSha256 !== "string" || !hash.test(artifacts.treeSha256) ||
+      typeof artifacts.metadataSha256 !== "string" || !hash.test(artifacts.metadataSha256) ||
+      (manifest.executionLogSha256 !== undefined &&
+        (typeof manifest.executionLogSha256 !== "string" || !hash.test(manifest.executionLogSha256))))
+    throw Error("Invalid Verilator live build manifest.");
+  return {
+    executableSha256: manifest.executableSha256 as string,
+    verilatorArtifacts: artifacts as VerilatorArtifacts,
+    executionLogSha256: manifest.executionLogSha256 as string | undefined,
+  };
+}
+
 async function verifyVcsLibraryFile(
   file: PliFile,
 ): Promise<VcsPliVerification["table"]> {

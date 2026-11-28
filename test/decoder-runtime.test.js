@@ -7,11 +7,14 @@ const os = require("node:os");
 const path = require("node:path");
 const { eventBatchVersion } = require("../dist/decoder-runtime/types");
 const { Backend } = require("../dist/backend");
+const { builtinRuntime } = require("../dist/decoder-runtime/builtin");
+const { decodeUartExact } = require("../dist/shared/uart");
 const {
   decoderRegistry,
   createScriptDecoder,
 } = require("../dist/decoder-runtime/registry");
 const { DecoderScheduler } = require("../dist/decoder-runtime/scheduler");
+const { ProtocolIndex } = require("../dist/decoder-runtime/protocol-index");
 const {
   binaryBatch,
   packEvents,
@@ -21,6 +24,33 @@ const {
   javascriptRuntime,
   luaRuntime,
 } = require("../dist/decoder-runtime/script-runtimes");
+
+test("UART preserves a fractional frame end beyond the safe integer range", async () => {
+  const start = 9007199254741993n;
+  const uart = { baud: 3000000, dataBits: 8, parity: "none", stopBits: 1, bitOrder: "lsb", inverted: false };
+  const scale = "1ns";
+  const word = 0x53;
+  const bits = [0, ...Array.from({ length: 8 }, (_, index) => (word >> index) & 1), 1];
+  const events = bits.map((bit, index) => ({
+    input: 0,
+    tick: String(start + BigInt(index) * 1000n / 3n),
+    value: String(bit),
+  }));
+  const lines = [[String(start - 1n), "1"], ...events.map(({ tick, value }) => [tick, value])];
+  assert.deepEqual(decodeUartExact(uart, scale, lines, start + 3333n).frames, []);
+  const { frames, denominator } = decodeUartExact(uart, scale, lines, start + 3334n);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].start, start);
+  assert.equal((frames[0].endNumerator - start * denominator) * 3n, denominator * 10000n);
+  assert.equal(frames[0].word, word);
+  assert.deepEqual(frames[0].errors, []);
+  const runtime = builtinRuntime({ uart }, { scale, inputs: [{ width: 1 }] });
+  await runtime.decode(packEvents(start - 1n, start + 3334n, ["1"], events), new AbortController().signal);
+  const { transactions } = await runtime.flush();
+  assert.deepEqual(transactions, [{
+    start: String(start), end: String(start + 3334n), label: "0x53", fields: { value: word, errors: [] },
+  }]);
+});
 
 const binary =
   process.env.WAVE_TEST_DECODER_BINARY ||
@@ -35,6 +65,70 @@ const profile = {
   width: 8,
   rules: [{ mask: "255", value: "170", label: "word 0xaa" }],
 };
+
+test("protocol view and selection share replay and retain committed batches on cancellation", async () => {
+  const index = new ProtocolIndex();
+  const meta = { start: "0", end: "99" };
+  const requests = [];
+  let release, started;
+  let gate;
+  const pause = () => {
+    gate = new Promise(resolve => { release = resolve; });
+    return new Promise(resolve => { started = resolve; });
+  };
+  const backend = { async request(method, { start, end }) {
+    assert.equal(method, "query");
+    requests.push([start, end]);
+    if (gate) {
+      started();
+      const waiting = gate;
+      gate = undefined;
+      await waiting;
+    }
+    return { 1: { events: [] } };
+  } };
+  let opened = 0, disposed = 0;
+  const open = () => {
+    opened++;
+    return {
+      pendingBefore: () => false,
+      decode: async batch => ({
+        transactions: [{ start: batch.start, end: batch.end, label: "Transfer" }],
+        warnings: [], truncated: false,
+      }),
+      flush: async () => ({ transactions: [], warnings: [], truncated: false }),
+      dispose: () => { disposed++; },
+    };
+  };
+  const query = (start, end, signal = AbortSignal.timeout(5000)) =>
+    index.query(backend, meta, [{ id: 1, name: "clk", width: 1 }], "bus",
+      start, end, open, signal);
+
+  let fetching = pause();
+  const view = query(0n, 10n);
+  await fetching;
+  const select = query(5n, 9n);
+  const waiting = new AbortController();
+  const cancelledWait = assert.rejects(query(5n, 9n, waiting.signal), { name: "AbortError" });
+  waiting.abort();
+  await cancelledWait;
+  release();
+  assert.deepEqual((await select).transactions, (await view).transactions);
+  assert.deepEqual(requests, [["0", "9"]]);
+
+  fetching = pause();
+  const active = new AbortController();
+  const cancelledReplay = assert.rejects(query(10n, 20n, active.signal), { name: "AbortError" });
+  await fetching;
+  const next = query(15n, 25n);
+  active.abort();
+  release();
+  await cancelledReplay;
+  assert.deepEqual((await next).transactions.map(item => item.start), ["10"]);
+  assert.deepEqual(requests, [["0", "9"], ["10", "19"], ["10", "24"]]);
+  assert.equal(opened, 1);
+  assert.equal(disposed, 0);
+});
 
 test("decoder batch preserves wide four-state samples and timestamps beyond u64", () => {
   const time = 2n ** 79n;

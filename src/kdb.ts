@@ -16,6 +16,17 @@ import * as path from "node:path";
 
 export type { DesignPortLink } from "./shared/protocol";
 
+export function hasVcsKdb(directory: string) {
+  if (fs.existsSync(path.join(directory, "kdb.elab++"))) return true;
+  try {
+    const manifest = fs.readFileSync(path.join(directory, "simv.kdb"), "utf8");
+    // VCS can write this manifest even when elaboration did not generate a KDB.
+    return !/^\s*KDB\s*=\s*FALSE\s*$/mi.test(manifest);
+  } catch {
+    return false;
+  }
+}
+
 export interface ConstantPortDriver {
   bits: string;
   signed: boolean;
@@ -67,9 +78,12 @@ export interface DesignSession {
   readonly path: string;
   readonly verilatorArtifacts?: VerilatorArtifacts;
   resolve(fullname: string): Promise<Location | undefined>;
+  packedStruct?(fullname: string): Promise<BackendProtocol["kdbPackedStruct"]["result"]>;
   children(fullname?: string, all?: boolean): Promise<Location[]>;
+  signals?(instance: string): Promise<string[]>;
   instances(module: string): Promise<Location[]>;
   parent(fullname: string): Promise<string>;
+  scanPorts?(instance: string): Promise<BackendProtocol["kdbPortLinks"]["result"]>;
   portLinks?(instance: string, signal: string): Promise<DesignPortLink[]>;
   interfaceMember?(
     instance: string,
@@ -118,6 +132,8 @@ function mapPrefix(value: string, mappings: Record<string, string> = {}) {
 }
 class KdbSession implements DesignSession {
   readonly kind = "kdb";
+  packedStruct?: DesignSession["packedStruct"];
+  private packedStructCache = new Map<string, Promise<BackendProtocol["kdbPackedStruct"]["result"]>>();
   private moduleSources?: Promise<string[]>;
   childrenCache: Map<string, Promise<Location[]>>;
   locationCache: Map<string, Promise<Location | undefined>>;
@@ -191,15 +207,15 @@ class KdbSession implements DesignSession {
   async open(database: string) {
     let candidate = database;
     if (fs.statSync(candidate).isFile()) candidate = path.dirname(candidate);
-    if (
-      !fs.existsSync(path.join(candidate, "simv.kdb")) &&
-      !fs.existsSync(path.join(candidate, "kdb.elab++"))
-    )
+    if (!hasVcsKdb(candidate))
       throw new Error(
         "Choose a VCS simv.daidir directory containing simv.kdb / kdb.elab++.",
       );
     this.path = candidate;
     const opened = await this.backend.request("kdbOpen", { path: candidate });
+    if (opened.packedStructs)
+      this.packedStruct = (query) =>
+        this.cached(this.packedStructCache, query, () => this.backend.request("kdbPackedStruct", { query }));
     if (opened.genericInterfaceTypes) {
       this.genericInterfaceTypes = (instance) =>
         this.cached(this.genericInterfaceTypeCache, instance, () =>
@@ -318,6 +334,9 @@ class KdbSession implements DesignSession {
           ),
         ),
     );
+  }
+  signals(instance: string) {
+    return this.backend.request("kdbSignals", { query: instance });
   }
   instances(module: string) {
     return this.cached(this.instanceCache, module, () =>

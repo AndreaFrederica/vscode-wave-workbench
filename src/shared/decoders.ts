@@ -241,7 +241,7 @@ export function decodeRuleValue(profile: DecoderProfile, word: bigint) {
   }
 }
 
-export function uartFrameLabel(profile: DecoderProfile, frame: UartFrame) {
+export function uartFrameLabel(profile: DecoderProfile, frame: Pick<UartFrame, "word" | "errors">) {
   if (frame.errors.includes("unknown")) return "UART 数据未知";
   const custom = decodeRuleValue(profile, BigInt(frame.word));
   const hex =

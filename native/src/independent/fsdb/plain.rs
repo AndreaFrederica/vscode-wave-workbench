@@ -43,8 +43,10 @@ pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>
     };
     let mut scopes = 0;
     loop {
+        let offset = input.pos;
         match input.byte()? {
-            kind @ (0 | 1 | 3) => {
+            // VCS also uses kind 4 for generated unnamed scopes.
+            kind @ (0 | 1 | 3 | 4) => {
                 let name = input.string()?;
                 input.string()?; // Module definition.
                 input.expect(0)?;
@@ -83,7 +85,11 @@ pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>
                 }
             }
             0xff if stack.is_empty() && input.remaining().is_empty() => break,
-            _ => return Err(invalid("Unrecognized plain FSDB scope opcode")),
+            opcode => {
+                return Err(invalid(format!(
+                    "Unrecognized plain FSDB scope opcode {opcode:#04x} at {offset}"
+                )))
+            }
         }
     }
     groups.spans.sort_unstable();

@@ -259,6 +259,7 @@ export function createWaveSourceNavigation(
     viewer: Viewer,
     fullname: string,
     target = "declaration",
+    column?: vscode.ViewColumn,
   ) {
     if (!viewer.kdb && !(await viewer.attachKdb())) return;
     const location = await sourceLocation(viewer, fullname, target);
@@ -267,7 +268,7 @@ export function createWaveSourceNavigation(
       target === "instance"
         ? await viewer.kdb.parent(record.instance || record.fullname)
         : record.instance || fullname;
-    await showKdbSource(viewer, location, editorScope, target);
+    await showKdbSource(viewer, location, editorScope, target, column);
   }
 
   async function openRtlTarget(
@@ -331,30 +332,37 @@ export function createWaveSourceNavigation(
     { file, line, record }: Awaited<ReturnType<WaveAnalysis["sourceLocation"]>>,
     editorScope: string,
     target: string,
+    column?: vscode.ViewColumn,
   ) {
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
     let editor;
     suppressEditorSync++;
     invalidateEditorSync();
     try {
-      const split = autoSplit(viewer);
+      const split = column === undefined && autoSplit(viewer);
       if (split) await applyDebugLayout(viewer);
       const existing = vscode.window.visibleTextEditors?.find(
         (candidate) => candidate.document.uri.toString() === doc.uri.toString(),
       );
       editor = await vscode.window.showTextDocument(doc, {
-        viewColumn: split
+        viewColumn: column ?? (split
           ? (vscode.ViewColumn.One ?? 1)
           : (existing?.viewColumn ??
             viewer.panel.viewColumn ??
-            vscode.ViewColumn.Active),
+            vscode.ViewColumn.Active)),
       });
     } finally {
       suppressEditorSync--;
     }
-    const position = new vscode.Position(line - 1, 0);
-    editor.selection = new vscode.Selection(position, position);
-    editor.revealRange(new vscode.Range(position, position));
+    const name = column === undefined ? undefined : record.fullname.split(".").at(-1);
+    const matches = name && /^[a-zA-Z_][\w$]*$/.test(name)
+      ? [...doc.lineAt(line - 1).text.matchAll(/[a-zA-Z_][\w$]*/g)].filter(token => token[0] === name)
+      : [];
+    const symbol = matches.length === 1 ? matches[0] : undefined;
+    const position = new vscode.Position(line - 1, symbol?.index ?? 0);
+    const end = position.translate(0, symbol?.[0].length ?? 0);
+    editor.selection = new vscode.Selection(position, end);
+    editor.revealRange(new vscode.Range(position, end));
     viewer.sourceInstances.set(file, editorScope);
     if (typeof doc.getText === "function")
       viewer.syncedEditor =

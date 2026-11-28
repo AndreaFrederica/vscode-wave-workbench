@@ -6,6 +6,8 @@
 // Optional NPI loader. No proprietary headers or libraries are redistributed.
 #include "npi.h"
 #include "npi_hdl.h"
+#include "npi_fsdb.h"
+#include "npi_fsdb_trans.h"
 #include <algorithm>
 #include <dlfcn.h>
 #include <cstdio>
@@ -14,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <cstring>
+#include <memory>
 #include <unistd.h>
 #include <unordered_map>
 #include <set>
@@ -674,8 +677,711 @@ static void emit_child_port_links(npiHandle scope, PortDeclarationCB declaration
         if (remaining <= 0) { release_api(children); break; }
     }
 }
+using AssertionCB = int (*)(void*, const char*, const char*, uint64_t, uint64_t);
+using TransactionCB = int (*)(void*, int64_t, const char*, const char*, const char*, uint64_t, uint64_t, int);
+using TransactionFilterCB = int (*)(void*, uint64_t, uint64_t, int);
+using StreamCB = int (*)(void*, const char*);
+using AttributeCB = void (*)(void*, const char*, const char*, const char*);
+using TransactionFrameCB = void (*)(void*, int, unsigned, const char*, unsigned);
+using RelationCB = void (*)(void*, const char*, int64_t, int64_t);
+using TransactionBlockCB = void (*)(void*, const char*, int64_t, uint64_t, uint64_t, unsigned, int);
+struct TransactionBlockRange {
+    const char* stream;
+    int64_t id;
+    uint64_t first;
+    unsigned count;
+};
+namespace {
+bool init_fsdb_api(const char* home, const char* log_directory) {
+    if (initialized) {
+        error_text = "FSDB verification data requires a separate Verdi backend process";
+        return false;
+    }
+    if (!lib) {
+        const std::string library = std::string(home) + "/share/NPI/lib/linux64/libNPI.so";
+        lib = dlopen(library.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (!lib) { error_text = dlerror(); return false; }
+    }
+    if (!bind(init_api, "_Z8npi_initRiRPPc") || !bind(end_api, "_Z7npi_endv")) return false;
+    char application[4096] = {};
+    if (readlink("/proc/self/exe", application, sizeof(application) - 1) < 0) {
+        error_text = "Cannot resolve the Verdi backend executable path";
+        return false;
+    }
+    char no_logo[] = "-nologo";
+    char log_option[] = "-logdir";
+    std::string log_path(log_directory);
+    char* args[] = {application, no_logo, log_option, &log_path[0], nullptr};
+    char** argv = args;
+    int argc = 4;
+    if (!init_api(argc, argv)) { error_text = "Could not initialize Verdi NPI"; return false; }
+    return true;
+}
+struct FsdbVerification {
+    decltype(&npi_fsdb_open) open;
+    decltype(&npi_fsdb_close) close;
+    decltype(&npi_fsdb_file_property_str) file_string;
+    decltype(&npi_fsdb_file_property) file_property;
+    npiFsdbFileHandle file = nullptr;
+    bool active = false;
+
+    bool load(const char* home, const char* path, const char* logs) {
+        if (!init_fsdb_api(home, logs)) return false;
+        active = true;
+        if (!bind(open, "_Z13npi_fsdb_openPKc") ||
+            !bind(close, "_Z14npi_fsdb_closePv") ||
+            !bind(file_string, "_Z26npi_fsdb_file_property_str23npiFsdbFilePropertyTypePv") ||
+            !bind(file_property, "_Z22npi_fsdb_file_property23npiFsdbFilePropertyTypePvPi"))
+            return false;
+        file = open(path);
+        if (!file) error_text = "Could not open the FSDB verification database";
+        return file != nullptr;
+    }
+
+    void metadata(void (*scale)(void*, const char*), void* user, int* file_complete) {
+        const auto unit = file_string(npiFsdbFileScaleUnit, file);
+        if (unit) scale(user, unit);
+        NPI_INT32 complete = 0;
+        if (file_property(npiFsdbFileIsCompleted, file, &complete)) *file_complete = complete;
+    }
+
+    ~FsdbVerification() {
+        if (file) close(file);
+        if (active) end_api();
+        fflush(stdout);
+    }
+};
+
+struct AssertionReader {
+    decltype(&npi_fsdb_iter_top_scope) top_scopes;
+    decltype(&npi_fsdb_iter_child_scope) child_scopes;
+    decltype(&npi_fsdb_iter_scope_next) next_scope;
+    decltype(&npi_fsdb_iter_scope_stop) stop_scopes;
+    decltype(&npi_fsdb_iter_sig) scope_signals;
+    decltype(&npi_fsdb_iter_top_sig) top_signals;
+    decltype(&npi_fsdb_iter_sig_next) next_signal;
+    decltype(&npi_fsdb_iter_sig_stop) stop_signals;
+    decltype(&npi_fsdb_sig_property) signal_property;
+    decltype(&npi_fsdb_sig_property_str) signal_string;
+    decltype(&npi_fsdb_create_vct) create_cursor;
+    decltype(&npi_fsdb_release_vct) free_cursor;
+    decltype(&npi_fsdb_goto_first) first;
+    decltype(&npi_fsdb_goto_next) next;
+    decltype(&npi_fsdb_vct_duration) duration;
+    decltype(&npi_fsdb_vct_value_format) value_format;
+    decltype(&npi_fsdb_vct_value) value;
+    npiFsdbSigIter signals = nullptr;
+    std::vector<npiFsdbScopeIter> scopes;
+    npiFsdbVctHandle cursor = nullptr;
+    std::string name;
+    uint32_t unreadable = 0;
+
+    ~AssertionReader() {
+        if (cursor) free_cursor(cursor);
+        if (signals) stop_signals(signals);
+        for (auto iter : scopes) stop_scopes(iter);
+    }
+
+    bool open_cursor(const char* requested_path) {
+        for (;;) {
+            if (signals) {
+                if (auto signal = next_signal(signals)) {
+                    NPI_INT32 kind;
+                    if (!signal_property(npiFsdbSigAssertionType, signal, &kind)) continue;
+                    const auto path = signal_string(npiFsdbSigFullName, signal);
+                    if (!path) { ++unreadable; continue; }
+                    if (requested_path && std::strcmp(requested_path, path) != 0) continue;
+                    name = path;
+                    cursor = create_cursor(signal);
+                    if (!cursor) { ++unreadable; continue; }
+                    if (first(cursor)) return true;
+                    free_cursor(cursor);
+                    cursor = nullptr;
+                    continue;
+                }
+                signals = nullptr;
+            }
+            if (scopes.empty()) return false;
+            const auto scope = next_scope(scopes.back());
+            if (!scope) {
+                scopes.pop_back();
+                continue;
+            }
+            signals = scope_signals(scope);
+            if (auto children = child_scopes(scope)) {
+                if (scopes.size() < 512) scopes.push_back(children);
+                else { ++unreadable; stop_scopes(children); }
+            }
+        }
+    }
+
+    void read(AssertionCB emit, void* user, const char* requested_path) {
+        while (cursor || open_cursor(requested_path)) {
+            npiFsdbTime start, end;
+            npiFsdbValue status = {};
+            value_format(cursor, status.format);
+            const bool string_value = status.format == npiFsdbStringVal ||
+                                      status.format == npiFsdbEnumStrVal;
+            if (!duration(cursor, &start, &end) || end < start ||
+                !string_value || !value(cursor, &status) || !status.value.str) {
+                ++unreadable;
+            } else if (!emit(user, name.c_str(), status.value.str, start, end)) {
+                return;
+            }
+            if (!next(cursor)) {
+                free_cursor(cursor);
+                cursor = nullptr;
+            }
+        }
+    }
+};
+
+struct AssertionScan {
+    FsdbVerification database;
+    AssertionReader reader;
+};
+
+struct TransactionReader {
+    decltype(&npi_fsdb_iter_top_tr_scope) top;
+    decltype(&npi_fsdb_iter_child_scope) children;
+    decltype(&npi_fsdb_iter_scope_next) next_scope;
+    decltype(&npi_fsdb_iter_scope_stop) stop_scopes;
+    decltype(&npi_fsdb_iter_stream) streams;
+    decltype(&npi_fsdb_iter_stream_next) next_stream;
+    decltype(&npi_fsdb_iter_stream_stop) stop_streams;
+    decltype(&npi_fsdb_stream_property_str) stream_name;
+    decltype(&npi_fsdb_add_to_stream_list) add;
+    decltype(&npi_fsdb_load_trans) load;
+    decltype(&npi_fsdb_create_trt) create;
+    decltype(&npi_fsdb_create_trt_by_id) create_by_id;
+    decltype(&npi_fsdb_trt_stream) row_stream;
+    decltype(&npi_fsdb_release_trt) release;
+    decltype(&npi_fsdb_goto_first) first;
+    decltype(&npi_fsdb_goto_next) next;
+    decltype(&npi_fsdb_trt_id) id;
+    decltype(&npi_fsdb_trt_name) label;
+    decltype(&npi_fsdb_trt_time) time;
+    decltype(&npi_fsdb_trt_type) type;
+    decltype(&npi_fsdb_trt_is_unfinished) unfinished;
+    decltype(&npi_fsdb_trt_attr_count) attr_count;
+    decltype(&npi_fsdb_trt_attr) attr_handle;
+    decltype(&npi_fsdb_attr_property_str) attr_name;
+    decltype(&npi_fsdb_attr_property) attr_property;
+    decltype(&npi_fsdb_trt_attr_value) attr_value;
+    decltype(&npi_fsdb_trt_call_stack_count) stack_count;
+    decltype(&npi_fsdb_trt_call_stack) stack_frame;
+    decltype(&npi_fsdb_iter_relation) relations;
+    decltype(&npi_fsdb_iter_relation_next) next_relation;
+    decltype(&npi_fsdb_iter_relation_stop) stop_relations;
+    decltype(&npi_fsdb_relation_property_str) relation_name;
+    decltype(&npi_fsdb_iter_related_trt) related;
+    decltype(&npi_fsdb_iter_trt_next) next_related;
+    decltype(&npi_fsdb_iter_trt_stop) stop_related;
+    std::vector<npiFsdbStreamHandle> selected;
+    std::vector<std::pair<npiFsdbRelationHandle, std::string>> kinds;
+    TransactionCB emit;
+    TransactionFilterCB filter;
+    StreamCB select_stream;
+    AttributeCB attr;
+    TransactionFrameCB frame;
+    RelationCB edge;
+    TransactionBlockCB block;
+    void* user;
+    uint32_t unreadable = 0;
+    bool truncated = false;
+
+    void collect(npiFsdbScopeIter iterator, unsigned depth = 0) {
+        if (!iterator) return;
+        if (depth >= 512) { truncated = true; stop_scopes(iterator); return; }
+        while (auto scope = next_scope(iterator)) {
+            if (auto items = streams(scope)) {
+                while (auto stream = next_stream(items)) {
+                    const auto name = stream_name(npiFsdbStreamFullName, stream);
+                    if (!name) { ++unreadable; continue; }
+                    const int selection = select_stream(user, name);
+                    if (selection < 0) {
+                        truncated = true;
+                        stop_streams(items);
+                        stop_scopes(iterator);
+                        return;
+                    }
+                    if (selection == 0) continue;
+                    if (selected.size() == 4096) {
+                        truncated = true;
+                        stop_streams(items);
+                        stop_scopes(iterator);
+                        return;
+                    }
+                    selected.push_back(stream);
+                }
+            }
+            collect(children(scope), depth + 1);
+        }
+    }
+
+    void attributes(npiFsdbTrtHandle cursor, bool presence_only = false) {
+        const auto count = attr_count(cursor);
+        if (!presence_only && count > 256) truncated = true;
+        const auto limit = presence_only ? count : std::min(count, 256u);
+        for (unsigned index = 0; index < limit; ++index) {
+            const auto handle = attr_handle(cursor, index);
+            if (!handle) { ++unreadable; continue; }
+            const auto raw_name = attr_name(npiFsdbAttrName, handle);
+            if (!raw_name || !*raw_name) { ++unreadable; continue; }
+            const std::string name(raw_name);
+            NPI_INT32 tag = 0;
+            if (attr_property(npiFsdbAttrIsTag, handle, &tag) && tag) {
+                attr(user, name.c_str(), "tag", "");
+                continue;
+            }
+            if (presence_only) {
+                attr(user, name.c_str(), "attribute", "");
+                continue;
+            }
+            npiFsdbValue value = {};
+            if (!attr_value(cursor, index, &value)) {
+                value = {};
+                value.format = npiFsdbStringVal;
+                if (!attr_value(cursor, index, &value)) {
+                    attr(user, name.c_str(), "unavailable", "");
+                    ++unreadable;
+                    continue;
+                }
+            }
+            const char* format = "text";
+            const char* text = nullptr;
+            std::string number;
+            switch (value.format) {
+                case npiFsdbBinStrVal: format = "binary"; text = value.value.str; break;
+                case npiFsdbOctStrVal: format = "octal"; text = value.value.str; break;
+                case npiFsdbDecStrVal: format = "integer"; text = value.value.str; break;
+                case npiFsdbHexStrVal: format = "hex"; text = value.value.str; break;
+                case npiFsdbStringVal:
+                case npiFsdbEnumStrVal: text = value.value.str; break;
+                case npiFsdbSintVal: number = std::to_string(value.value.sint); break;
+                case npiFsdbUintVal: number = std::to_string(value.value.uint); break;
+                case npiFsdbSint64Val: number = std::to_string(value.value.sint64); break;
+                case npiFsdbUint64Val: number = std::to_string(value.value.uint64); break;
+                case npiFsdbRealVal: {
+                    char display[64];
+                    std::snprintf(display, sizeof(display), "%.17g", value.value.real);
+                    attr(user, name.c_str(), "real", display);
+                    continue;
+                }
+                default: break;
+            }
+            if (!number.empty()) { format = "integer"; text = number.c_str(); }
+            if (text) {
+                const size_t length = strnlen(text, 8193);
+                if (length <= 8192) attr(user, name.c_str(), format, text);
+                else { truncated = true; attr(user, name.c_str(), "unavailable", ""); }
+            } else { ++unreadable; attr(user, name.c_str(), "unavailable", ""); }
+        }
+    }
+
+    void call_stack(npiFsdbTrtHandle cursor, npiFsdbCallStackType boundary) {
+        if (!stack_count || !stack_frame) return;
+        const auto count = stack_count(cursor, boundary);
+        constexpr unsigned max_frames = 128;
+        if (count > max_frames) truncated = true;
+        for (unsigned index = 0; index < std::min(count, max_frames); ++index) {
+            npiFsdbCallStackValue location = {};
+            if (!stack_frame(cursor, index, &location, boundary) ||
+                !location.fileName || !*location.fileName || !location.lineNum) {
+                ++unreadable;
+                continue;
+            }
+            frame(user, boundary == npiFsdbCallStackEnd, index, location.fileName, location.lineNum);
+        }
+    }
+
+    void edges(npiFsdbTrtHandle cursor, int64_t current, bool presence_only = false,
+               bool parents_only = false) {
+        unsigned count = 0;
+        for (const auto& kind : kinds) {
+            if (parents_only && kind.second != "parent-child") continue;
+            for (const auto direction : {npiFsdbRelationDirMaster, npiFsdbRelationDirSlave}) {
+                if (parents_only && direction != npiFsdbRelationDirMaster) continue;
+                const auto iterator = related(cursor, kind.first, direction);
+                if (!iterator) continue;
+                while (auto other = next_related(iterator)) {
+                    if (!presence_only && ++count > 512) {
+                        truncated = true;
+                        stop_related(iterator);
+                        return;
+                    }
+                    const auto target = id(other);
+                    if (direction == npiFsdbRelationDirSlave)
+                        edge(user, kind.second.c_str(), current, target);
+                    else edge(user, kind.second.c_str(), target, current);
+                }
+            }
+        }
+    }
+
+    void read_relation_kinds(npiFsdbFileHandle file) {
+        if (auto iterator = relations(file)) {
+            while (auto relation = next_relation(iterator)) {
+                if (kinds.size() == 256) {
+                    truncated = true;
+                    stop_relations(iterator);
+                    break;
+                }
+                const auto name = relation_name(npiFsdbRelationName, relation);
+                if (name) kinds.emplace_back(relation, name);
+            }
+        }
+    }
+
+    bool read_row(npiFsdbTrtHandle cursor, const char* stream, npiFsdbTime start,
+                  npiFsdbTime end, bool open) {
+        npiFsdbTrtType kind = npiFsdbTrtTransaction;
+        const char* category = "unknown";
+        if (type(cursor, &kind)) switch (kind) {
+            case npiFsdbTrtMessage: category = "message"; break;
+            case npiFsdbTrtTransaction: category = "transaction"; break;
+            case npiFsdbTrtAction: category = "action"; break;
+            case npiFsdbTrtGroup: category = "group"; break;
+        }
+        const auto title = label(cursor);
+        const auto transaction = id(cursor);
+        const int detail = emit(user, transaction, stream, title ? title : "", category, start, end, open);
+        if (!detail)
+            return false;
+        if (detail == 3) return true;
+        if (detail == 4) {
+            edges(cursor, transaction, true);
+            return true;
+        }
+        if (detail == 5) {
+            attributes(cursor, true);
+            return true;
+        }
+        if (detail == 6) {
+            edges(cursor, transaction, false, true);
+            return true;
+        }
+        attributes(cursor);
+        if (detail == 2) return true;
+        call_stack(cursor, npiFsdbCallStackBegin);
+        if (!open) call_stack(cursor, npiFsdbCallStackEnd);
+        edges(cursor, transaction);
+        return true;
+    }
+
+    void read_id(npiFsdbFileHandle file, int64_t requested_id) {
+        const auto cursor = create_by_id(file, requested_id);
+        if (!cursor) return;
+        const auto stream = row_stream(cursor);
+        const auto name = stream ? stream_name(npiFsdbStreamFullName, stream) : nullptr;
+        npiFsdbTime start = 0, end = 0;
+        const bool open = unfinished(cursor) != 0;
+        if (name && id(cursor) == requested_id && time(cursor, &start, &end) &&
+            (open || end >= start)) {
+            const std::string stream_name_copy(name);
+            select_stream(user, stream_name_copy.c_str());
+            filter(user, start, end, open);
+            if (!read_row(cursor, stream_name_copy.c_str(), start, end, open))
+                truncated = true;
+        } else ++unreadable;
+        release(cursor);
+    }
+
+    bool read_blocks(npiFsdbFileHandle file, const TransactionBlockRange* ranges, size_t length) {
+        if (!create_by_id || !row_stream) return false;
+        collect(top(file));
+        read_relation_kinds(file);
+        for (size_t i = 0; i < length; ++i) {
+            const auto& range = ranges[i];
+            const auto cursor = create_by_id(file, range.id);
+            if (!cursor) return false;
+            const auto stream = row_stream(cursor);
+            const auto name = stream ? stream_name(npiFsdbStreamFullName, stream) : nullptr;
+            bool valid = name && std::strcmp(name, range.stream) == 0 && id(cursor) == range.id;
+            bool limit_reached = false;
+            for (unsigned j = 0; valid && j < range.count; ++j) {
+                npiFsdbTime start = 0, end = 0;
+                const bool open = unfinished(cursor) != 0;
+                valid = time(cursor, &start, &end) && (open || end >= start) &&
+                        (j != 0 || start == range.first);
+                if (!valid) break;
+                const int match = filter(user, start, end, open);
+                if (match < 0) break;
+                if (match > 0 && !read_row(cursor, range.stream, start, end, open)) {
+                    truncated = true;
+                    limit_reached = true;
+                    break;
+                }
+                if (j + 1 < range.count) valid = next(cursor);
+            }
+            release(cursor);
+            if (!valid) return false;
+            if (limit_reached) break;
+        }
+        return true;
+    }
+
+    void read(npiFsdbFileHandle file) {
+        collect(top(file));
+        if (selected.empty()) return;
+        read_relation_kinds(file);
+        for (const auto stream : selected) {
+            if (!add(file, stream)) ++unreadable;
+        }
+        if (!load(file)) {
+            error_text = "Verdi could not load the FSDB transaction streams";
+            throw 0;
+        }
+        for (const auto stream : selected) {
+            const auto raw_name = stream_name(npiFsdbStreamFullName, stream);
+            if (!raw_name) { ++unreadable; continue; }
+            const std::string name(raw_name);
+            const auto cursor = create(stream);
+            if (!cursor) { ++unreadable; continue; }
+            bool keep_reading = true;
+            int64_t block_id = 0;
+            uint64_t block_first = 0, block_end = 0, previous_start = 0;
+            unsigned block_count = 0;
+            bool block_open = false;
+            bool end_of_stream = true;
+            const auto flush_block = [&] {
+                if (block && block_count) {
+                    block(user, name.c_str(), block_id, block_first, block_end, block_count, block_open);
+                    block_count = 0;
+                }
+            };
+            // A time seek can skip intervals that are still active. Scan from the first
+            // transaction in each selected stream and stop at the upper time bound.
+            if (first(cursor)) do {
+                npiFsdbTime start = 0, end = 0;
+                const bool open = unfinished(cursor) != 0;
+                if (!time(cursor, &start, &end) || (!open && end < start)) {
+                    ++unreadable;
+                    continue;
+                }
+                const int match = filter(user, start, end, open);
+                if (match < 0) {
+                    end_of_stream = false;
+                    flush_block();
+                    if (block) block(user, name.c_str(), 0, start, 0, 0, 0);
+                    break;
+                }
+                if (block) {
+                    if (start < previous_start) ++unreadable;
+                    previous_start = start;
+                    if (!block_count) {
+                        block_id = id(cursor);
+                        block_first = start;
+                        block_end = 0;
+                        block_open = false;
+                    }
+                    block_end = std::max(block_end, static_cast<uint64_t>(end));
+                    block_open |= open;
+                    if (++block_count == 512) flush_block();
+                }
+                if (match == 0) continue;
+                keep_reading = read_row(cursor, name.c_str(), start, end, open);
+                if (!keep_reading) break;
+            } while (next(cursor));
+            flush_block();
+            if (block && end_of_stream && keep_reading) block(user, name.c_str(), 0, 0, 0, 0, 1);
+            release(cursor);
+            if (!keep_reading) { truncated = true; break; }
+        }
+    }
+};
+}
+
+struct PackedStructLeaf {
+    std::string path;
+    int width;
+};
+
+static bool packed_struct_leaves(npiHandle type, const std::string& object,
+                                const std::string& prefix, int depth,
+                                std::vector<PackedStructLeaf>& leaves) {
+    if (!type || depth > 32) return false;
+    int kind = get_int(npiType, type);
+    if (kind == npiTypeParameter) {
+        auto actual = handle_api(npiTypespec, type);
+        if (!actual || actual == type) return false;
+        bool valid = packed_struct_leaves(actual, object, prefix, depth + 1, leaves);
+        release_api(actual);
+        return valid;
+    }
+    if (kind == npiStructTypespec) {
+        if (get_int(npiPacked, type) != 1) return false;
+        auto members = iterate_api(npiTypespecMember, type);
+        if (!members) return false;
+        auto count = leaves.size();
+        while (auto member = scan_api(members)) {
+            auto name = property(npiName, member);
+            auto member_type = handle_api(npiTypespec, member);
+            bool valid = !name.empty() &&
+                packed_struct_leaves(member_type, object, prefix + "." + name, depth + 1, leaves);
+            if (member_type) release_api(member_type);
+            release_api(member);
+            if (!valid) { release_api(members); return false; }
+        }
+        return leaves.size() > count;
+    }
+    if (prefix.empty() || leaves.size() >= 256) return false;
+    switch (kind) {
+    case npiLogicTypespec: case npiBitTypespec: case npiEnumTypespec:
+    case npiIntegerTypespec: case npiIntTypespec: case npiByteTypespec:
+    case npiShortIntTypespec: case npiLongIntTypespec: case npiTimeTypespec:
+        break;
+    default:
+        return false;
+    }
+    auto member = by_name((object + prefix).c_str(), nullptr);
+    if (!member) return false;
+    int width = get_int(npiSize, member);
+    release_api(member);
+    if (width < 1 || width > 4096) return false;
+    leaves.push_back({prefix.substr(1), width});
+    return true;
+}
+
 extern "C" {
 const char* wave_kdb_error() { return error_text.c_str(); }
+void* wave_fsdb_open_assertions(const char* home, const char* path, const char* log_directory) {
+    std::unique_ptr<AssertionScan> scan(new AssertionScan{});
+    if (!scan->database.load(home, path, log_directory)) return nullptr;
+    auto& reader = scan->reader;
+    if (!bind(reader.top_scopes, "_Z23npi_fsdb_iter_top_scopePv") ||
+        !bind(reader.child_scopes, "_Z25npi_fsdb_iter_child_scopePv") ||
+        !bind(reader.next_scope, "_Z24npi_fsdb_iter_scope_nextPv") ||
+        !bind(reader.stop_scopes, "_Z24npi_fsdb_iter_scope_stopPv") ||
+        !bind(reader.scope_signals, "_Z17npi_fsdb_iter_sigPv") ||
+        !bind(reader.top_signals, "_Z21npi_fsdb_iter_top_sigPv") ||
+        !bind(reader.next_signal, "_Z22npi_fsdb_iter_sig_nextPv") ||
+        !bind(reader.stop_signals, "_Z22npi_fsdb_iter_sig_stopPv") ||
+        !bind(reader.signal_property, "_Z21npi_fsdb_sig_property22npiFsdbSigPropertyTypePvPi") ||
+        !bind(reader.signal_string, "_Z25npi_fsdb_sig_property_str22npiFsdbSigPropertyTypePv") ||
+        !bind(reader.create_cursor, "_Z19npi_fsdb_create_vctPv") ||
+        !bind(reader.free_cursor, "_Z20npi_fsdb_release_vctPv") ||
+        !bind(reader.first, "_Z19npi_fsdb_goto_firstPv") ||
+        !bind(reader.next, "_Z18npi_fsdb_goto_nextPv") ||
+        !bind(reader.duration, "_Z21npi_fsdb_vct_durationPvPyS0_") ||
+        !bind(reader.value_format, "_Z25npi_fsdb_vct_value_formatPvR14npiFsdbValType") ||
+        !bind(reader.value, "_Z18npi_fsdb_vct_valuePvP12npiFsdbValue")) return nullptr;
+    try {
+        const auto file = scan->database.file;
+        reader.signals = reader.top_signals(file);
+        if (auto top = reader.top_scopes(file)) reader.scopes.push_back(top);
+        return scan.release();
+    } catch (...) {
+        error_text = "Verdi could not open FSDB assertion cursors";
+        return nullptr;
+    }
+}
+
+int wave_fsdb_assertion_page(void* handle, AssertionCB emit, const char* requested_path,
+                             void (*scale)(void*, const char*), void* user,
+                             uint32_t* unreadable, int* file_complete) {
+    auto& scan = *static_cast<AssertionScan*>(handle);
+    try {
+        scan.database.metadata(scale, user, file_complete);
+        scan.reader.read(emit, user, requested_path);
+        *unreadable = scan.reader.unreadable;
+        return 1;
+    } catch (...) {
+        error_text = "Verdi could not traverse FSDB assertion outcomes";
+        return 0;
+    }
+}
+
+void wave_fsdb_close_assertions(void* handle) {
+    delete static_cast<AssertionScan*>(handle);
+}
+int wave_fsdb_transactions(const char* home, const char* path, const char* log_directory,
+                           TransactionCB emit, TransactionFilterCB filter, StreamCB stream,
+                           AttributeCB attr, TransactionFrameCB frame, RelationCB relation,
+                           void (*scale)(void*, const char*), void* user, uint32_t* unreadable,
+                           int* file_complete, int* truncated, const int64_t* transaction_ids,
+                           size_t transaction_id_count,
+                           TransactionBlockCB block, const TransactionBlockRange* ranges,
+                           size_t range_count, void (*relation_kind)(void*, const char*)) {
+    FsdbVerification database;
+    if (!database.load(home, path, log_directory)) return 0;
+    TransactionReader reader = {};
+    if (
+        !bind(reader.top, "_Z26npi_fsdb_iter_top_tr_scopePv") ||
+        !bind(reader.children, "_Z25npi_fsdb_iter_child_scopePv") ||
+        !bind(reader.next_scope, "_Z24npi_fsdb_iter_scope_nextPv") ||
+        !bind(reader.stop_scopes, "_Z24npi_fsdb_iter_scope_stopPv") ||
+        !bind(reader.streams, "_Z20npi_fsdb_iter_streamPv") ||
+        !bind(reader.next_stream, "_Z25npi_fsdb_iter_stream_nextPv") ||
+        !bind(reader.stop_streams, "_Z25npi_fsdb_iter_stream_stopPv") ||
+        !bind(reader.stream_name, "_Z28npi_fsdb_stream_property_str25npiFsdbStreamPropertyTypePv") ||
+        !bind(reader.add, "_Z27npi_fsdb_add_to_stream_listPvS_") ||
+        !bind(reader.load, "_Z19npi_fsdb_load_transPv") ||
+        !bind(reader.create, "_Z19npi_fsdb_create_trtPv") ||
+        !bind(reader.release, "_Z20npi_fsdb_release_trtPv") ||
+        !bind(reader.first, "_Z19npi_fsdb_goto_firstPv") ||
+        !bind(reader.next, "_Z18npi_fsdb_goto_nextPv") ||
+        !bind(reader.id, "_Z15npi_fsdb_trt_idPv") ||
+        !bind(reader.label, "_Z17npi_fsdb_trt_namePv") ||
+        !bind(reader.time, "_Z17npi_fsdb_trt_timePvPyS0_") ||
+        !bind(reader.type, "_Z17npi_fsdb_trt_typePvP14npiFsdbTrtType") ||
+        !bind(reader.unfinished, "_Z26npi_fsdb_trt_is_unfinishedPv") ||
+        !bind(reader.attr_count, "_Z23npi_fsdb_trt_attr_countPv") ||
+        !bind(reader.attr_handle, "_Z17npi_fsdb_trt_attrPvj") ||
+        !bind(reader.attr_name, "_Z26npi_fsdb_attr_property_str23npiFsdbAttrPropertyTypePv") ||
+        !bind(reader.attr_property, "_Z22npi_fsdb_attr_property23npiFsdbAttrPropertyTypePvPi") ||
+        !bind(reader.attr_value, "_Z23npi_fsdb_trt_attr_valuePvjP12npiFsdbValue") ||
+        !bind(reader.relations, "_Z22npi_fsdb_iter_relationPv") ||
+        !bind(reader.next_relation, "_Z27npi_fsdb_iter_relation_nextPv") ||
+        !bind(reader.stop_relations, "_Z27npi_fsdb_iter_relation_stopPv") ||
+        !bind(reader.relation_name, "_Z30npi_fsdb_relation_property_str27npiFsdbRelationPropertyTypePv") ||
+        !bind(reader.related, "_Z25npi_fsdb_iter_related_trtPvS_22npiFsdbRelationDirType") ||
+        !bind(reader.next_related, "_Z22npi_fsdb_iter_trt_nextPv") ||
+        !bind(reader.stop_related, "_Z22npi_fsdb_iter_trt_stopPv")) return 0;
+    reader.emit = emit;
+    reader.filter = filter;
+    reader.select_stream = stream;
+    reader.attr = attr;
+    reader.frame = frame;
+    reader.stack_count = reinterpret_cast<decltype(reader.stack_count)>(
+        dlsym(lib, "_Z29npi_fsdb_trt_call_stack_countPv20npiFsdbCallStackType"));
+    reader.stack_frame = reinterpret_cast<decltype(reader.stack_frame)>(
+        dlsym(lib, "_Z23npi_fsdb_trt_call_stackPvjP21npiFsdbCallStackValue20npiFsdbCallStackType"));
+    reader.edge = relation;
+    reader.user = user;
+    database.metadata(scale, user, file_complete);
+    reader.create_by_id = reinterpret_cast<decltype(reader.create_by_id)>(
+        dlsym(lib, "_Z25npi_fsdb_create_trt_by_idPvx"));
+    reader.row_stream = reinterpret_cast<decltype(reader.row_stream)>(
+        dlsym(lib, "_Z19npi_fsdb_trt_streamPv"));
+    if (*file_complete && reader.create_by_id && reader.row_stream) reader.block = block;
+    try {
+        if (relation_kind) {
+            reader.read_relation_kinds(database.file);
+            for (const auto& kind : reader.kinds) relation_kind(user, kind.second.c_str());
+            reader.collect(reader.top(database.file));
+        } else if (transaction_id_count) {
+            if (!reader.create_by_id || !reader.row_stream) {
+                error_text = "The configured Verdi SDK cannot read FSDB transactions by ID";
+                return 0;
+            }
+            reader.read_relation_kinds(database.file);
+            for (size_t i = 0; i < transaction_id_count && !reader.truncated; ++i)
+                reader.read_id(database.file, transaction_ids[i]);
+        } else if (ranges) {
+            if (!*file_complete || !reader.read_blocks(database.file, ranges, range_count)) {
+                error_text = "Could not reuse the FSDB transaction index";
+                return 0;
+            }
+        } else reader.read(database.file);
+    } catch (...) {
+        error_text = "Verdi could not traverse the FSDB transaction database";
+        return 0;
+    }
+    *unreadable = reader.unreadable;
+    *truncated = reader.truncated;
+    return 1;
+}
 int wave_kdb_load(const char* home, const char* dbdir) {
     if(initialized) {error_text="KDB already loaded; attach a fresh backend for another database";return 0;}
     std::string library=std::string(home)+"/share/NPI/lib/linux64/libNPI.so";
@@ -701,6 +1407,23 @@ int wave_kdb_resolve(const char* fullname, LocationCB cb, void* user) {
     auto h=by_name(fullname,nullptr);
     if(!h){error_text=std::string("KDB object not found: ")+fullname;return 0;}
     emit(h,cb,user);release_api(h);fflush(stdout);return 1;
+}
+int wave_kdb_packed_struct(const char* fullname, void (*cb)(void*, const char*, int), void* user) {
+    if (!initialized) return 0;
+    auto object = by_name(fullname, nullptr);
+    if (!object) return 0;
+    const int width = get_int(npiSize, object);
+    auto type = get_int(npiType, object) == npiStructVar ? handle_api(npiTypespec, object) : nullptr;
+    std::vector<PackedStructLeaf> leaves;
+    bool valid = width > 0 && width <= 4096 && packed_struct_leaves(type, fullname, "", 0, leaves);
+    if (type) release_api(type);
+    release_api(object);
+    if (!valid) return 0;
+    int total = 0;
+    for (const auto& leaf : leaves) total += leaf.width;
+    if (total != width) return 0;
+    for (const auto& leaf : leaves) cb(user, leaf.path.c_str(), leaf.width);
+    return 1;
 }
 int wave_kdb_interface_member(const char* fullname, LocationCB cb, void* user) {
     if (!initialized) { error_text = "No KDB attached"; return 0; }
@@ -795,6 +1518,35 @@ int wave_kdb_interface_users(const char* fullname, LocationCB cb, void* user) {
     fflush(stdout);
     if (remaining == 0) error_text = "KDB interface scan exceeded its relation budget";
     return remaining > 0;
+}
+int wave_kdb_signals(const char* fullname, void (*cb)(void*, const char*), void* user) {
+    if (!initialized) {
+        error_text = "No KDB attached";
+        return 0;
+    }
+    auto scope = by_name(fullname, nullptr);
+    if (!scope) {
+        error_text = "KDB scope not found";
+        return 0;
+    }
+    int remaining = 16384;
+    for (int type : {npiNet, npiVariables}) {
+        if (auto iterator = iterate_api(type, scope)) {
+            while (auto signal = scan_api(iterator)) {
+                const auto name = property(npiName, signal);
+                release_api(signal);
+                if (!name.empty()) cb(user, name.c_str());
+                if (--remaining == 0) {
+                    release_api(iterator);
+                    release_api(scope);
+                    error_text = "KDB declaration scan exceeded its limit";
+                    return 0;
+                }
+            }
+        }
+    }
+    release_api(scope);
+    return 1;
 }
 int wave_kdb_children(const char* fullname, int all, LocationCB cb, void* user) {
     if(!initialized){error_text="No KDB attached";return 0;}

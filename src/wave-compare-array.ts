@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import type { Backend } from "./backend";
+import type { Signal } from "./shared/protocol";
+import { normalName } from "./signal-lookup";
+
+export type ComparisonArray = Signal & { members: Signal[]; declaration: string };
+
+const elementLimit = 512;
+const elementSuffix = /^(?:\[-?\d+\])+$/;
+
+function recordedArray(name: string, signals: Signal[]): ComparisonArray | undefined {
+  const boundary = name.lastIndexOf(".");
+  const prefix = name.slice(boundary + 1);
+  const members = signals.map(signal => ({
+    signal,
+    indices: [...normalName(signal.name, ".").slice(prefix.length).matchAll(/\[(-?\d+)\]/g)]
+      .map(([, index]) => Number(index)),
+  }));
+  if (!members.length || members.length > elementLimit) return;
+  const first = members[0];
+  const dimensions = first.indices.map((_, column) => [...new Set(members.map(member => member.indices[column]))]);
+  const size = dimensions.reduce((count, axis) => count * axis.length, 1);
+  const hasConsistentOrder = dimensions.every(axis => axis.every((index, position) =>
+    Number.isSafeInteger(index) && (position === 0 ||
+      index === axis[0] + position * Math.sign(axis[1] - axis[0]))));
+  // The native and VCD catalogs enumerate recorded leaves in declaration
+  // order. Require a complete, contiguous traversal of the observed shape.
+  if (size !== members.length || !hasConsistentOrder ||
+      !members.every((member, position) => {
+        if (member.indices.length !== dimensions.length || !member.signal.supported ||
+            member.signal.real || member.signal.width !== first.signal.width) return false;
+        let index = position;
+        return dimensions.every((_, reverseColumn) => {
+          const column = dimensions.length - 1 - reverseColumn;
+          const axis = dimensions[column];
+          const matches = member.indices[column] === axis[index % axis.length];
+          index = Math.floor(index / axis.length);
+          return matches;
+        });
+      })) return;
+  const outer = dimensions[0];
+  if (!outer?.length) return;
+  const declaration = name + "[" + outer[0] + ":" + outer.at(-1) + "]";
+  return {
+    ...first.signal, id: "array:" + declaration, name: prefix, declaration,
+    width: size * first.signal.width, packedRange: undefined,
+    members: members.map(({ signal }) => signal),
+  };
+}
+
+export function comparisonArrayDeclarations(signals: Signal[], descendSigned: boolean) {
+  const roots = new Map<string, Signal[]>();
+  for (const signal of signals) {
+    const name = normalName(signal.name, ".");
+    const match = /^(.*?)(\[-?\d+\](?:\[-?\d+\])*)$/.exec(name);
+    if (!match) continue;
+    const root = signal.scope + "." + match[1];
+    const members = roots.get(root) ?? [];
+    members.push(signal);
+    roots.set(root, members);
+  }
+  const declarations: ComparisonArray[] = [];
+  const covered = new Set<Signal>();
+  function add(name: string, members: Signal[]) {
+    if (/\[-\d+\]/.test(name.slice(name.lastIndexOf(".") + 1))) {
+      for (const signal of members) covered.add(signal);
+      return;
+    }
+    const array = recordedArray(name, members);
+    if (!array) return;
+    // Verdi's range patterns enumerate unsigned declarations. When the
+    // outer range is signed, the unsigned child declarations remain visible.
+    if (!/\[-\d+(?::|\])/.test(array.declaration.slice(array.declaration.lastIndexOf(".") + 1))) {
+      declarations.push(array);
+      for (const signal of members) covered.add(signal);
+      return;
+    }
+    if (!descendSigned) {
+      for (const signal of members) covered.add(signal);
+      return;
+    }
+    const groups = new Map<string, Signal[]>();
+    for (const signal of members) {
+      const full = signal.scope + "." + normalName(signal.name, ".");
+      const child = /^(\[-?\d+\])\[/.exec(full.slice(name.length));
+      if (!child) {
+        covered.add(signal);
+        continue;
+      }
+      const branch = name + child[1];
+      const group = groups.get(branch) ?? [];
+      group.push(signal);
+      groups.set(branch, group);
+    }
+    for (const [branch, group] of groups) add(branch, group);
+  }
+  for (const [name, members] of roots) add(name, members);
+  return { declarations, covered };
+}
+
+export async function findComparisonArray(
+  backend: Backend,
+  name: string,
+  noCase = false,
+): Promise<ComparisonArray | undefined> {
+  const boundary = name.lastIndexOf(".");
+  if (boundary < 0) return;
+  const scope = name.slice(0, boundary);
+  const prefix = name.slice(boundary + 1) + "[";
+  const fold = (text: string) => noCase ? text.toLowerCase() : text;
+  const members: Signal[] = [];
+  const limit = elementLimit;
+  let offset = 0;
+  do {
+    const page = await backend.request("search", {
+      query: scope + "." + prefix, startsWith: true, offset, limit,
+    });
+    if (page.total > limit) throw Error("Comparison array exceeds the element limit: " + name);
+    for (const signal of page.signals) {
+      const leaf = normalName(signal.name, ".");
+      if (fold(signal.scope) !== fold(scope) || !fold(leaf).startsWith(fold(prefix))) continue;
+      const suffix = leaf.slice(prefix.length - 1);
+      if (elementSuffix.test(suffix)) members.push(signal);
+    }
+    offset += page.signals.length;
+    if (!page.signals.length || offset >= page.total) break;
+  } while (offset < limit);
+  if (!members.length) return;
+  const array = recordedArray(name, members);
+  if (!array) throw Error("Comparison array declaration is ambiguous: " + name);
+  return array;
+}

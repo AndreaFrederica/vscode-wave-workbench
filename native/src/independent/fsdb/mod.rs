@@ -18,6 +18,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
+    sync::Arc,
 };
 
 pub struct FileReader {
@@ -134,6 +135,41 @@ impl Session {
         if start > end || !(1..=100_000).contains(&limit) {
             return Err(invalid("Invalid FSDB query bounds"));
         }
+        let events = self.stable_events(id, start, end, None)?;
+        Ok(crate::vcd::window(&events, start, end, limit))
+    }
+
+    pub fn scan_stable(
+        &mut self,
+        id: u32,
+        start: u64,
+        end: u64,
+        mut visit: impl FnMut(u64, &str),
+    ) -> io::Result<()> {
+        if start > end {
+            return Err(invalid("Invalid FSDB query bounds"));
+        }
+        let events = self.stable_events(id, start, end, None)?;
+        let first = events.partition_point(|event| event.0 <= start).saturating_sub(1);
+        for (tick, value) in events[first..].iter().take_while(|event| event.0 <= end) {
+            visit(*tick, value);
+        }
+        Ok(())
+    }
+
+    pub fn sample(&mut self, id: u32, tick: u64) -> io::Result<Option<String>> {
+        let events = self.stable_events(id, tick, tick, Some(tick))?;
+        let end = events.partition_point(|event| event.0 <= tick);
+        Ok(events[..end].last().map(|(_, value)| value.clone()))
+    }
+
+    fn stable_events(
+        &mut self,
+        id: u32,
+        start: u64,
+        end: u64,
+        sample_tick: Option<u64>,
+    ) -> io::Result<Arc<Events>> {
         let &(width, supported) = self
             .widths
             .get(&id)
@@ -142,11 +178,11 @@ impl Session {
         if !supported && !real {
             return Err(invalid("Unsupported FSDB signal encoding"));
         }
-        let events = if self.events.indexed(id) {
+        if self.events.indexed(id) {
             let encoding = if real { events::Encoding::Real } else { events::Encoding::Digital(width) };
-            std::sync::Arc::new(self.events.events(&mut self.file, id, encoding, start, end)?)
+            Ok(Arc::new(self.events.events(&mut self.file, id, encoding, start, end)?))
         } else if real {
-            return Err(invalid("FSDB real signal has no indexed samples"));
+            Err(invalid("FSDB real signal has no indexed samples"))
         } else {
             if self.connections.is_none() {
                 self.connections = Some(connections::Connections::open(&mut self.file)?);
@@ -156,16 +192,49 @@ impl Session {
                 &mut self.events,
                 &self.widths,
                 id,
-            )?
+                (start, end),
+                sample_tick,
+            )
+        }
+    }
+
+    pub fn query_ordered(
+        &mut self,
+        id: u32,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> io::Result<(Events, bool, Option<Vec<u32>>)> {
+        if !self.file.container.has_event_sequence && !self.file.container.has_glitches {
+            let (events, truncated) = self.query(id, start, end, limit)?;
+            return Ok((events, truncated, None));
+        }
+        if start > end || !(1..=100_000).contains(&limit) {
+            return Err(invalid("Invalid FSDB query bounds"));
+        }
+        let &(width, supported) = self
+            .widths
+            .get(&id)
+            .ok_or_else(|| invalid("Unknown FSDB signal ID"))?;
+        let encoding = if self.real_signals.contains(&id) {
+            events::Encoding::Real
+        } else if supported {
+            events::Encoding::Digital(width)
+        } else {
+            return Err(invalid("Unsupported FSDB signal encoding"));
         };
-        let first = events
-            .partition_point(|event| event.0 <= start)
-            .saturating_sub(1);
-        let last = events.partition_point(|event| event.0 <= end);
-        let truncated = last.saturating_sub(first) > limit;
+        if !self.events.indexed(id) {
+            return Err(invalid("FSDB signal has no indexed ordered history"));
+        }
+        let block = self.events.read_chain(&mut self.file, id, encoding, start, end, true)?;
+        let first = block.events.partition_point(|event| event.0 < start).saturating_sub(1);
+        let last = block.events.partition_point(|event| event.0 <= end);
+        let count = last - first;
+        let range = first..first + count.min(limit);
         Ok((
-            events[first..first + last.saturating_sub(first).min(limit)].to_vec(),
-            truncated,
+            block.events[range.clone()].to_vec(),
+            count > limit,
+            self.file.container.has_event_sequence.then(|| block.sequence[range].to_vec()),
         ))
     }
 }

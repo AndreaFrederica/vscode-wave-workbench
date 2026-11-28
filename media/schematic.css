@@ -24,6 +24,7 @@ button:disabled{opacity:.45;cursor:default}
 .pin text,.wire-label{fill:var(--vscode-editor-foreground,#eee);font-size:11px}
 .edge.bidirectional{stroke-dasharray:3 2}
 .edge.active{stroke:var(--vscode-focusBorder,#6cf);stroke-width:3}
+.edge.contention,.node.contention rect{stroke:var(--vscode-charts-red,#e76b6b);stroke-width:3}
 
 .node.gap rect{stroke:var(--vscode-charts-orange);stroke-dasharray:4 3}
 

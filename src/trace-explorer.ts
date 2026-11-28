@@ -87,6 +87,11 @@ type Transition = {
 type Replay = Awaited<ReturnType<typeof readExecutionEvidence>>;
 type ReplayEvent = Replay["events"][number];
 export type TraceLocation = Assignment["location"];
+type TraceSampling = {
+  tick: string;
+  ordered: boolean;
+  waveformSignals: ReadonlyMap<number, string>;
+};
 
 type Node =
   | {
@@ -105,6 +110,8 @@ type Node =
       from?: { signal: number; bits: readonly number[] };
     }
   | { kind: "timeline" }
+  | { kind: "stableSamples"; generation: number }
+  | { kind: "stableSample"; generation: number; signal: Signal }
   | Transition
   | {
       kind: "temporalAssignment";
@@ -171,6 +178,7 @@ export function createTraceExplorer(
     signal?: Signal,
     bit?: number,
     waveformSignal?: string,
+    revealInstance?: boolean,
   ) => Promise<void>,
   copy: (signal: Signal) => Promise<void>,
   retrace: (
@@ -187,6 +195,7 @@ export function createTraceExplorer(
   let trace: VideTrace | undefined;
   let direction: TraceDirection = "drivers";
   let observations = new Map<number, string>();
+  let sampling: TraceSampling | undefined;
   let staticStops: ReturnType<typeof staticTraceCoverage>["stops"] = [];
   let temporal: TemporalTrace | undefined;
   let combined: CombinedTimeGraph | undefined;
@@ -342,6 +351,8 @@ export function createTraceExplorer(
           kind: "resumeCombined",
           generation: combinedGeneration,
         });
+      if (sampling && observations.size)
+        roots.push({ kind: "stableSamples", generation: signalGeneration });
       if (
         temporal &&
         (temporal.nodes.length ||
@@ -465,6 +476,16 @@ export function createTraceExplorer(
         : [];
     if (node.kind === "runtimeInputs")
       return runtimeInputs.map((input) => ({ kind: "runtimeInput", input }));
+    if (node.kind === "stableSamples") {
+      if (node.generation !== signalGeneration) return [];
+      return [...observations.keys()].flatMap((id): Node[] => {
+        const signal = signals.get(id);
+        return signal
+          ? [{ kind: "stableSample", signal, generation: node.generation }]
+          : [];
+      });
+    }
+    if (node.kind === "stableSample") return [];
     if (node.kind === "timeline") {
       if (!temporal) return [];
       const samples: Node[] = temporal.nodes.map((point, index) => ({
@@ -832,6 +853,10 @@ export function createTraceExplorer(
       return node.signal.declaration ?? undefined;
     if (node.kind === "transition")
       return signals.get(node.point.signal)?.declaration ?? undefined;
+    if (node.kind === "temporalAssignment") return node.assignment.location;
+    if (node.kind === "combinedAssignment")
+      return combined?.assignmentSources[node.segment]?.[node.assignment]
+        ?.location;
     if (
       node.kind === "combinedTransition" &&
       combined?.nodes[node.index] === node.event
@@ -844,6 +869,53 @@ export function createTraceExplorer(
         undefined
       );
     return undefined;
+  }
+
+  async function revealTimeNode(node: Node) {
+    if (!node) return;
+    if (node.kind === "stableSample") {
+      if (!sampling || node.generation !== signalGeneration) return;
+      const { tick, waveformSignals } = sampling;
+      await jumpToTick(tick);
+      if (node.generation !== signalGeneration) return;
+      const waveformSignal = waveformSignals.get(node.signal.id);
+      if (waveformSignal)
+        await addSignal(node.signal, undefined, waveformSignal, true);
+      if (node.generation === signalGeneration && node.signal.declaration)
+        await open(node.signal.declaration);
+      return;
+    }
+    let target = node;
+    if (
+      node.kind === "temporalAssignment" ||
+      node.kind === "combinedAssignment"
+    )
+      target = node.target;
+    const point =
+      target.kind === "transition" &&
+      temporal?.nodes[target.index] === target.point
+        ? target.point
+        : target.kind === "combinedTransition" &&
+            combined?.nodes[target.index] === target.event
+          ? target.event.point
+          : undefined;
+    if (!point) {
+      if (
+        node.kind === "executionEvent" &&
+        replay?.canJump &&
+        replay.evidence.events.includes(node.event)
+      )
+        await jumpToTick(node.event.tick);
+      return;
+    }
+    const generation = signalGeneration;
+    const location = sourceFor(node, treeItem(node));
+    await jumpToTick(point.tick);
+    for (const { signal, bit, waveformSignal } of waveformTargets(target)) {
+      if (generation !== signalGeneration) return;
+      await addSignal(signal, bit, waveformSignal, true);
+    }
+    if (location && generation === signalGeneration) await open(location);
   }
 
   const provider: vscode.TreeDataProvider<Node> = {
@@ -1001,9 +1073,9 @@ export function createTraceExplorer(
       if (source) {
         item.description = source.instance;
         item.command = {
-          command: "waveWorkbench.traceOpenSource",
-          title: "Open RTL source",
-          arguments: [source.location],
+          command: "waveWorkbench.traceJumpToTick",
+          title: "Reveal assignment and waveform",
+          arguments: [node],
         };
       }
       if (node.writes.length) {
@@ -1154,9 +1226,31 @@ export function createTraceExplorer(
         };
       return item;
     }
+    if (node.kind === "stableSamples") {
+      const item = new api.TreeItem(
+        "Stable values at A",
+        api.TreeItemCollapsibleState.Collapsed,
+      );
+      if (sampling) item.description = "Tick " + sampling.tick;
+      return item;
+    }
+    if (node.kind === "stableSample") {
+      const item = new api.TreeItem(node.signal.name);
+      item.description = [observations.get(node.signal.id), node.signal.instance]
+        .filter(Boolean)
+        .join(" · ");
+      item.command = {
+        command: "waveWorkbench.traceJumpToTick",
+        title: "Reveal stable value",
+        arguments: [node],
+      };
+      return item;
+    }
     if (node.kind === "timeline")
       return new api.TreeItem(
-        "Observed transitions",
+        sampling?.ordered
+          ? "Event history · ordered changes available"
+          : "Event history",
         api.TreeItemCollapsibleState.Collapsed,
       );
     if (node.kind === "temporalGaps")
@@ -1233,7 +1327,9 @@ export function createTraceExplorer(
         recordedRhsCombinations,
         valueChangeOrdinal,
         restoredFromCallbacks,
+        restoredFromCommits,
         compatibleModportComponent,
+        nativeStatementWrite,
       } = node.point;
       const subject = signals.get(signal);
       const edge = node.edge;
@@ -1274,7 +1370,13 @@ export function createTraceExplorer(
         valueChangeOrdinal === undefined
           ? undefined
           : "Value-change callback " + valueChangeOrdinal,
+        nativeStatementWrite && "Matched RTL statement entry " + nativeStatementWrite.entryOrdinal +
+          " " + selectionText(nativeStatementWrite.range) +
+          (nativeStatementWrite.rangeSource === "rtl" ? " · Range from RTL" :
+            nativeStatementWrite.rangeSource === "waveform" ? " · Range from stable index operands" :
+            nativeStatementWrite.rangeSource === "waveform-candidates" ? " · Range resolved from index transitions" : ""),
         restoredFromCallbacks ? "Restored from VPI" : undefined,
+        restoredFromCommits ? "Reconstructed from simulator commits" : undefined,
         compatibleModportComponent
           ? "Compatible modport component " +
             selectionText(compatibleModportComponent.range)
@@ -1366,9 +1468,17 @@ export function createTraceExplorer(
         : node.assignment.location;
     if (location)
       item.command = {
-        command: "waveWorkbench.traceOpenSource",
-        title: "Open RTL source",
-        arguments: [location],
+        ...(node.kind === "temporalAssignment"
+          ? {
+              command: "waveWorkbench.traceJumpToTick",
+              title: "Reveal assignment and waveform",
+              arguments: [node],
+            }
+          : {
+              command: "waveWorkbench.traceOpenSource",
+              title: "Open RTL source",
+              arguments: [location],
+            }),
       };
     if (node.kind === "signal") {
       const { signal, ancestry, relationship } = node;
@@ -1469,24 +1579,7 @@ export function createTraceExplorer(
     ),
     api.commands.registerCommand(
       "waveWorkbench.traceJumpToTick",
-      (node: Node) => {
-        if (
-          node?.kind === "transition" &&
-          temporal?.nodes[node.index] === node.point
-        )
-          return jumpToTick(node.point.tick);
-        if (
-          node?.kind === "combinedTransition" &&
-          combined?.nodes[node.index] === node.event
-        )
-          return jumpToTick(node.event.point.tick);
-        if (
-          node?.kind === "executionEvent" &&
-          replay?.canJump &&
-          replay.evidence.events.includes(node.event)
-        )
-          return jumpToTick(node.event.tick);
-      },
+      revealTimeNode,
     ),
     api.commands.registerCommand(
       "waveWorkbench.traceAddSignal",
@@ -1597,6 +1690,7 @@ export function createTraceExplorer(
       staticStops = [];
       runtimeInputs = [];
       observations.clear();
+      sampling = undefined;
       signals.clear();
       relations.clear();
       temporalAssignments.clear();
@@ -1645,6 +1739,7 @@ export function createTraceExplorer(
       combinedTrace?: CombinedTimeGraph,
       staticGraph?: CombinedStaticGraph,
       pending: number | readonly string[] = 0,
+      nextSampling?: TraceSampling,
     ) {
       signalGeneration++;
       if (combinedStatic !== staticGraph) combinedGeneration++;
@@ -1663,6 +1758,7 @@ export function createTraceExplorer(
       replay = undefined;
       direction = nextDirection;
       observations = values;
+      sampling = nextSampling;
       temporal = timeTrace;
       setCombined(
         combinedTrace,

@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { findSignal } from "./signal-lookup";
+import {
+  digitalValue,
+  readSignalEvents,
+  type CompareSource,
+} from "./wave-compare";
+
+export async function inspectStateMachine(
+  source: CompareSource,
+  args: Record<string, unknown>,
+  operation: AbortSignal,
+) {
+  const name = String(args.signal);
+  const descriptor = await findSignal(source.backend, name, ".");
+  if (!descriptor.supported || descriptor.real)
+    throw Error("Choose a digital state signal.");
+  const lower = BigInt(source.meta.start),
+    upper = BigInt(source.meta.end);
+  function bound(value: unknown, fallback: bigint) {
+    if (value === undefined) return fallback;
+    if (typeof value !== "string" || !/^\d{1,20}$/.test(value))
+      throw Error("Use exact decimal waveform ticks.");
+    const tick = BigInt(value);
+    if (tick < lower || tick > upper)
+      throw Error("FSM tick is outside the waveform.");
+    return tick;
+  }
+  const start = bound(args.start, lower),
+    end = bound(args.end, upper);
+  const cursor = bound(args.tick, start);
+  if (start > end || cursor < start || cursor > end)
+    throw Error("The FSM window and cursor are inconsistent.");
+  const labels = new Map<string, string>();
+  const map = args.states as Record<string, unknown> | undefined;
+  if (map) {
+    for (const [key, label] of Object.entries(map)) {
+      if (
+        !/^[01xz]+$/i.test(key) ||
+        key.length !== descriptor.width ||
+        typeof label !== "string" ||
+        !label ||
+        labels.size >= 512
+      )
+        throw Error(
+          "Use four-state keys of the signal width and a label for each state.",
+        );
+      labels.set(key.toLowerCase(), label);
+    }
+  }
+  const sequence = (args.sequence as string[] | undefined) ?? [];
+  if (sequence.length > 64)
+    throw Error("State sequences are limited to 64 entries.");
+  const sequenceValues = sequence.map((item) => {
+    if (/^[01xz]+$/i.test(item) && item.length === descriptor.width)
+      return item.toLowerCase();
+    const matches = [...labels].filter(([, label]) => label === item);
+    if (matches.length !== 1)
+      throw Error("State name is missing or ambiguous: " + item);
+    return matches[0][0];
+  });
+  const transitions = new Map<
+    string,
+    { from: string; to: string; occurrence: string; count: number }
+  >();
+  const matches = [];
+  const recent: { bits: string; tick: string }[] = [];
+  let active: string | undefined;
+  let previous: string | undefined;
+  let truncated = false;
+  for await (const [tick, raw] of readSignalEvents(
+    source,
+    descriptor,
+    start,
+    end,
+    operation,
+  )) {
+    const bits = digitalValue(raw, descriptor);
+    if (tick <= cursor) active = bits;
+    if (!bits || bits === previous) continue;
+    if (previous !== undefined) {
+      const key = previous + ">" + bits;
+      const existing = transitions.get(key);
+      if (existing) existing.count++;
+      else if (transitions.size < 4096)
+        transitions.set(key, {
+          from: previous,
+          to: bits,
+          occurrence: String(tick),
+          count: 1,
+        });
+      else truncated = true;
+    }
+    previous = bits;
+    if (!sequenceValues.length) continue;
+    recent.push({ bits, tick: String(tick < start ? start : tick) });
+    if (recent.length > sequenceValues.length) recent.shift();
+    if (
+      recent.length === sequenceValues.length &&
+      recent.every((event, index) => event.bits === sequenceValues[index])
+    ) {
+      if (matches.length < 1000)
+        matches.push({
+          start: recent[0].tick,
+          end: String(tick < start ? start : tick),
+        });
+      else truncated = true;
+    }
+  }
+  const describe = (bits: string) => ({
+    bits,
+    label: labels.get(bits),
+    invalid: labels.size > 0 && !labels.has(bits),
+  });
+  return {
+    signal: name,
+    tick: String(cursor),
+    current: active === undefined ? undefined : describe(active),
+    states: Object.fromEntries(labels),
+    transitions: [...transitions.values()].map((edge) => ({
+      ...edge,
+      from: describe(edge.from),
+      to: describe(edge.to),
+    })),
+    matches,
+    truncated,
+  };
+}

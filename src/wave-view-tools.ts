@@ -3,6 +3,7 @@
 import type { Backend } from "./backend";
 import type { Metadata } from "./shared/protocol";
 import { findSignal } from "./signal-lookup";
+import { parseWaveTick, waveTick } from "./shared/wave-tick";
 
 export async function editWaveView(
   view: {
@@ -16,16 +17,10 @@ export async function editWaveView(
   signal.throwIfAborted();
   const tick = (name: string) => {
     const raw = args[name];
-    const time = Number(raw);
-    if (
-      typeof raw !== "string" ||
-      !/^\d+$/.test(raw) ||
-      !Number.isSafeInteger(time) ||
-      time < Number(view.meta.start) ||
-      time > Number(view.meta.end)
-    )
+    const time = typeof raw === "string" ? parseWaveTick(raw) : undefined;
+    if (time === undefined || time < BigInt(view.meta.start) || time > BigInt(view.meta.end))
       throw Error(`Specify ${name} as a tick within the open waveform.`);
-    return time;
+    return waveTick(time);
   };
   switch (args.action) {
     case "snapshot":
@@ -52,7 +47,7 @@ export async function editWaveView(
     case "window": {
       const start = tick("start");
       const end = tick("end");
-      if (start >= end) throw Error("Choose a non-empty waveform window.");
+      if (BigInt(start) >= BigInt(end)) throw Error("Choose a non-empty waveform window.");
       await view.ui("window", { start, end });
       break;
     }

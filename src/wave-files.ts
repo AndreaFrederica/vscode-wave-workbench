@@ -10,6 +10,8 @@ import * as fs from "node:fs";
 
 import { isWaveform } from "./backend-selection";
 import { restoreView } from "./view-state";
+import type { ComparisonProject } from "./wave-compare-project";
+import { readComparisonInput } from "./wave-ncompare";
 import {
   designSnapshot,
   readWaveProject,
@@ -31,6 +33,8 @@ export function createWaveFiles(
     traceProjectSelection,
     dropTraceProject,
     invalidateEditorSync,
+    showComparison,
+    projectRestored,
   }: {
     context: vscode.ExtensionContext;
     output: vscode.OutputChannel;
@@ -41,6 +45,8 @@ export function createWaveFiles(
     ) => TraceProjectSelection | null | undefined;
     dropTraceProject: WaveAnalysis["dropTraceProject"];
     invalidateEditorSync: () => void;
+    showComparison?: (filename: string, project?: ComparisonProject) => void;
+    projectRestored?: (viewer: Viewer) => void | Promise<void>;
   },
 ) {
   const resolvePath = (file: string, base?: string) =>
@@ -87,13 +93,21 @@ export function createWaveFiles(
       matchOnDescription: true,
     });
     if (!selection) return;
-    if (/\.waveproj$/i.test(selection.filename))
+    if (/\.(waveproj|ncr|nce)$/i.test(selection.filename))
       await openProject(selection.filename);
     else await openWaveform(selection.filename);
   }
   async function openWaveform(
     candidate?: string | vscode.Uri,
-    { picker = false } = {},
+    {
+      picker = false,
+      column,
+      preserveFocus = false,
+    }: {
+      picker?: boolean;
+      column?: vscode.ViewColumn;
+      preserveFocus?: boolean;
+    } = {},
   ) {
     let filename =
       typeof candidate === "string" ? candidate : candidate?.fsPath;
@@ -169,11 +183,14 @@ export function createWaveFiles(
         "vscode.openWith",
         uri,
         "waveWorkbench.viewer",
+        column === undefined
+          ? undefined
+          : { viewColumn: column, preserveFocus },
       );
       viewer = findViewer();
     }
     if (viewer) {
-      viewer.panel.reveal?.();
+      viewer.panel.reveal?.(column, preserveFocus);
       await viewer.ready;
       if (viewer.meta && !viewer.disposed) await rememberFile(filename);
       return viewer;
@@ -210,6 +227,8 @@ export function createWaveFiles(
     const traceProject = traceProjectSelection(viewer);
     const rtlBinding = document.rtlBinding;
     if (cancellation?.isCancellationRequested) return;
+    const virtualStreams = document.virtualStreams;
+    const trackLayouts = document.transactionTrackLayouts;
     await saveWaveProject(
       filename,
       viewer.uri.fsPath,
@@ -219,6 +238,9 @@ export function createWaveFiles(
       designView,
       traceProject,
       rtlBinding,
+      document.liveEvidence,
+      virtualStreams,
+      trackLayouts,
     );
     document.projectPath = filename;
     document.savedView = view;
@@ -226,6 +248,8 @@ export function createWaveFiles(
     document.savedDesignView = designView;
     document.traceProject = document.savedTraceProject = traceProject;
     document.savedRtlBinding = rtlBinding;
+    document.savedVirtualStreams = virtualStreams;
+    document.savedTransactionTrackLayouts = trackLayouts;
     await rememberFile(filename);
     return filename;
   }
@@ -234,20 +258,30 @@ export function createWaveFiles(
     viewer.panel.reveal(viewer.panel.viewColumn);
     await vscode.commands.executeCommand("workbench.action.files.save");
   }
-  async function openProject(filename?: string) {
+  async function openProject(filename?: string, column?: vscode.ViewColumn) {
     filename ||= (
       await vscode.window.showOpenDialog({
-        filters: { "Wave Workbench": ["waveproj"] },
+        filters: { "Wave Workbench and Verdi": ["waveproj", "ncr", "nce"] },
         canSelectMany: false,
       })
     )?.[0]?.fsPath;
     if (!filename) return;
+    const nativeReport = /\.nce$/i.test(filename);
+    const comparison = nativeReport ? undefined : await readComparisonInput(filename);
+    if (nativeReport || comparison) {
+      if (!showComparison) throw Error("Waveform comparison is unavailable.");
+      showComparison(filename, comparison);
+      await rememberFile(filename);
+      return;
+    }
     const project = await readWaveProject(filename);
     if (!isWaveform(project.waveform) || !fs.existsSync(project.waveform))
       throw Error("Waveform not found: " + project.waveform);
-    const viewer = await openWaveform(project.waveform);
+    const viewer = await openWaveform(project.waveform, { column });
     if (!viewer) throw Error("无法打开工程的波形");
     const document = viewer.document;
+    if (column !== undefined && document.projectPath === filename)
+      return viewer;
     if (document.dirty) {
       const choice = await vscode.window.showWarningMessage(
         "当前波形有未保存的工程改动。",
@@ -262,6 +296,9 @@ export function createWaveFiles(
     }
     const view = await restoreView(viewer.backend, project.view, viewer.meta);
     document.rtlBinding = document.savedRtlBinding = project.rtlBinding;
+    document.liveEvidence = project.liveEvidence;
+    document.virtualStreams = document.savedVirtualStreams = project.virtualStreams;
+    document.transactionTrackLayouts = document.savedTransactionTrackLayouts = project.transactionTrackLayouts;
     viewer.sourceInstances.clear();
     viewer.syncedEditor = undefined;
     invalidateEditorSync();
@@ -304,6 +341,7 @@ export function createWaveFiles(
     await rememberFile(filename);
     setCurrent(viewer);
     if (document.dirty) await saveActiveProject(viewer);
+    await projectRestored?.(viewer);
     return viewer;
   }
   async function restoreWaveformViewer(filename: string | undefined) {

@@ -5,11 +5,15 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { WaveState } from "./shared/protocol";
 import type { Viewer } from "./viewer";
+import { readSimulationBreakpoints } from "./shared/simulation-breakpoints";
+import { validProtocolVerificationLink } from "./decoder-runtime/types";
 import {
   mapBindingPaths,
   readRtlProjectBinding,
   type RtlProjectBinding,
 } from "./rtl-project-binding";
+
+import { mapVirtualStreamPaths, readTrackLayouts, readVirtualStreams, type TransactionTrackLayout, type VirtualStreamDefinition } from "./wave-virtual-stream-project";
 
 interface WaveProject {
   format: "wave-workbench-project";
@@ -20,7 +24,19 @@ interface WaveProject {
   designView?: DesignView;
   traceProject?: TraceProjectSelection | null;
   rtlBinding?: RtlProjectBinding;
+  liveEvidence?: LiveEvidenceBinding;
+  virtualStreams?: VirtualStreamDefinition[];
+  transactionTrackLayouts?: TransactionTrackLayout[];
   view: WaveState;
+}
+
+export interface LiveEvidenceBinding {
+  scale: string;
+  start: string;
+  end: string;
+  sampleStarts: Record<string, string>;
+  simulatorWaveform?: string;
+  executionRecording?: string;
 }
 
 export type TraceProjectSelection =
@@ -51,6 +67,9 @@ export async function saveWaveProject(
   designView?: DesignView,
   traceProject?: TraceProjectSelection | null,
   rtlBinding?: RtlProjectBinding,
+  liveEvidence?: LiveEvidenceBinding,
+  virtualStreams?: VirtualStreamDefinition[],
+  transactionTrackLayouts?: TransactionTrackLayout[],
 ) {
   const directory = path.dirname(filename);
   const document: WaveProject = {
@@ -60,6 +79,13 @@ export async function saveWaveProject(
     kdb: kdb ? path.relative(directory, kdb) : undefined,
     verilator: verilator ? path.relative(directory, verilator) : undefined,
     designView,
+    virtualStreams: virtualStreams?.length ? mapVirtualStreamPaths(virtualStreams, file => path.relative(directory, file)) : undefined,
+    transactionTrackLayouts: transactionTrackLayouts?.length ? transactionTrackLayouts.map(layout => ({
+      ...layout, recording: layout.recording && path.relative(directory, layout.recording),
+    })) : undefined,
+    liveEvidence: mapEvidencePaths(liveEvidence, (file) =>
+      path.relative(directory, file),
+    ),
     rtlBinding:
       rtlBinding &&
       mapBindingPaths(
@@ -77,7 +103,7 @@ export async function saveWaveProject(
               traceProject.workingDirectory,
             ),
           }),
-    view,
+    view: mapVerificationLinks(view, file => path.relative(directory, file)),
   };
   const temporary = path.join(directory, ".wave-project-" + randomUUID());
   try {
@@ -128,9 +154,16 @@ export async function readWaveProject(filename: string) {
   )
     throw Error("Unsupported waveform project format");
   const directory = path.dirname(filename);
+  const simulationBreakpoints = readSimulationBreakpoints(document.view.simulationBreakpoints);
   return {
     ...document,
+    transactionTrackLayouts: readTrackLayouts(document.transactionTrackLayouts, file => path.resolve(directory, file)),
+    virtualStreams: mapVirtualStreamPaths(readVirtualStreams(document.virtualStreams), file => path.resolve(directory, file)),
+    view: { ...mapVerificationLinks(document.view, file => path.resolve(directory, file)), simulationBreakpoints },
     rtlBinding: readRtlProjectBinding(document.rtlBinding, directory),
+    liveEvidence: mapEvidencePaths(document.liveEvidence, (file) =>
+      path.resolve(directory, file),
+    ),
     waveform: path.resolve(directory, document.waveform),
     kdb: document.kdb ? path.resolve(directory, document.kdb) : undefined,
     verilator: document.verilator
@@ -152,5 +185,57 @@ export async function readWaveProject(filename: string) {
               document.traceProject.workingDirectory,
             ),
           }),
+  };
+}
+
+function mapVerificationLinks(view: WaveState, map: (file: string) => string): WaveState {
+  if (!Array.isArray(view.decoderInstances)) return view;
+  return {
+    ...view,
+    decoderInstances: view.decoderInstances.map(instance => {
+      if (!instance || instance.verificationLink === undefined) return instance;
+      const link = instance.verificationLink;
+      if (!validProtocolVerificationLink(link)) {
+        const { verificationLink: _, ...decoder } = instance;
+        return decoder;
+      }
+      return { ...instance, verificationLink: { ...link, path: map(link.path) } };
+    }),
+  };
+}
+
+function mapEvidencePaths(
+  evidence: LiveEvidenceBinding | undefined,
+  map: (file: string) => string,
+) {
+  if (evidence === undefined) return undefined;
+  const tick = (value: unknown) =>
+    typeof value === "string" && /^\d{1,20}$/.test(value);
+  if (
+    !evidence ||
+    !tick(evidence.start) ||
+    !tick(evidence.end) ||
+    BigInt(evidence.start) > BigInt(evidence.end) ||
+    typeof evidence.scale !== "string" ||
+    !/^\d+(s|ms|us|ns|ps|fs)$/.test(evidence.scale) ||
+    !evidence.sampleStarts ||
+    typeof evidence.sampleStarts !== "object" ||
+    Array.isArray(evidence.sampleStarts) ||
+    !Object.values(evidence.sampleStarts).every(tick)
+  )
+    throw Error("Invalid live evidence metadata.");
+  function optionalPath(file?: string) {
+    if (file === undefined) return undefined;
+    if (typeof file !== "string" || !file || file.includes("\0"))
+      throw Error("Invalid live evidence path.");
+    return map(file);
+  }
+  return {
+    scale: evidence.scale,
+    start: evidence.start,
+    end: evidence.end,
+    sampleStarts: evidence.sampleStarts,
+    simulatorWaveform: optionalPath(evidence.simulatorWaveform),
+    executionRecording: optionalPath(evidence.executionRecording),
   };
 }

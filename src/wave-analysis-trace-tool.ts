@@ -688,6 +688,7 @@ export function createTraceTool<V extends AnalysisView>(
         buildVerification,
         execution,
         executionCoverage,
+        liveWriterCount,
         replayMatch: executionReplayMatch,
         executionAssignments,
         executionTransitions,
@@ -706,6 +707,7 @@ export function createTraceTool<V extends AnalysisView>(
           liveSessionId: live.id,
           buildVerification,
           executionCoverage,
+          liveWriterCount,
           executionReplayMatch,
           ...continuations,
         };
@@ -729,6 +731,7 @@ export function createTraceTool<V extends AnalysisView>(
         staticCoverage,
         buildVerification,
         executionCoverage,
+        liveWriterCount,
         executionReplayMatch,
         ...continuations,
         ...(reportOnly

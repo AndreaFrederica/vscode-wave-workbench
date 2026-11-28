@@ -115,7 +115,11 @@ test("extension host opens Verilator FST, links RTL both ways and reopens a save
     Hover: class { constructor(contents) { this.contents = contents; } },
     TreeItem: class { constructor(label, state) { Object.assign(this, { label, state }); } },
     TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
-    Uri: { file: uri, joinPath: (base, ...parts) => uri(path.join(base.fsPath, ...parts)) },
+    Uri: {
+      file: uri,
+      parse: (value) => uri(value === "file:///fixture.sv" ? source : value),
+      joinPath: (base, ...parts) => uri(path.join(base.fsPath, ...parts)),
+    },
     ViewColumn: { One: 1, Two: 2, Beside: 2 },
     ProgressLocation: { Notification: 15 },
     extensions: { getExtension: () => ({ packageJSON: { version: "1.3.0" }, activate: async () => ({
@@ -258,15 +262,24 @@ test("extension host opens Verilator FST, links RTL both ways and reopens a save
   assert.match(opened.at(-1).doc.content, /Window \d+–29 ticks/);
   assert.match(opened.at(-1).doc.content, /Cursor values sampled at tick 30/);
   const timeline = traceTree.getChildren().find(({ kind }) => kind === "timeline");
-  assert.equal(traceTree.getTreeItem(timeline).label, "Observed transitions");
+  assert.match(traceTree.getTreeItem(timeline).label, /^Event history/);
+  const stable = traceTree.getChildren().find(({ kind }) => kind === "stableSamples");
+  assert.equal(traceTree.getTreeItem(stable).description, "Tick 30");
+  const stablePc = traceTree.getChildren(stable).find(({ signal }) => signal.name === "pc");
+  assert.match(traceTree.getTreeItem(stablePc).description, /u0/);
+  const revealStable = traceTree.getTreeItem(stablePc).command;
+  await commands.get(revealStable.command)(...revealStable.arguments);
+  assert.deepEqual(messages.findLast(({ action }) => action === "cursor").payload, { time: 30, reveal: true });
   const transition = traceTree.getChildren(timeline).find(({ point }) => point?.tick === "29");
   const jump = traceTree.getTreeItem(transition).command;
   await commands.get(jump.command)(...jump.arguments);
   assert.deepEqual(messages.findLast(({ action }) => action === "cursor").payload, { time: 29, reveal: true });
   const [transitionSource] = traceTree.getChildren(transition);
   const openSource = traceTree.getTreeItem(transitionSource).command;
-  assert.equal(openSource.command, "waveWorkbench.traceOpenSource");
-  assert.equal(openSource.arguments[0].range.start.line, 7);
+  assert.equal(openSource.command, "waveWorkbench.traceJumpToTick");
+  assert.equal(transitionSource.assignment.location.range.start.line, 7);
+  await commands.get(openSource.command)(...openSource.arguments);
+  assert.deepEqual(messages.findLast(({ action }) => action === "cursor").payload, { time: 29, reveal: true });
   const [upstreamSample] = traceTree.getChildren(transitionSource);
   assert.equal(upstreamSample.kind, "transition");
   assert.equal(traceTree.getTreeItem(upstreamSample).command.command, "waveWorkbench.traceJumpToTick");

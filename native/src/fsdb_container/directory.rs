@@ -40,6 +40,7 @@ pub struct TimeWindow {
 pub(super) struct Directory {
     pub(super) dictionary_decoded_bytes: u32,
     pub(super) dictionary_stored_bytes: u32,
+    pub(super) dictionary_blocks: Vec<Block>,
     pub(super) dictionary_extensions: Range<u64>,
     pub(super) window_extensions: Range<u64>,
     pub(super) snapshots: Vec<Snapshot>,
@@ -78,7 +79,7 @@ impl Directory {
         let mut windows_data = Vec::new();
         for _ in 0..header.window_count {
             let header = window_reader.bytes(22)?;
-            if read_u32(header, 0) != 15 || header[4] != 0 || header[17] != 0 {
+            if !matches!(read_u32(header, 0), 0x0f | 0x10f) || header[4] != 0 || header[17] != 0 {
                 return Err(invalid("unrecognized FSDB time-window flags"));
             }
             let window = TimeWindow {
@@ -102,13 +103,31 @@ impl Directory {
         {
             return Err(invalid("FSDB dictionary length exceeds budget"));
         }
+        let mut dictionary_blocks = vec![Block {
+            offset: dictionary_reader.position(),
+            stored_bytes,
+            table_offset: dictionary + 4,
+        }];
         dictionary_reader.bytes(stored_bytes as usize)?;
-        if dictionary_reader.bytes(4)? != [0; 4] {
-            return Err(invalid("unrecognized FSDB directory trailer"));
+        loop {
+            let table_offset = dictionary_reader.position();
+            let size = dictionary_reader.u32()?;
+            if size == 0 {
+                break;
+            }
+            if !(2..=MAX_BLOCK as u32).contains(&size)
+                || dictionary_blocks.len() >= (decoded_bytes as usize).div_ceil(1 << 20)
+            {
+                return Err(invalid("invalid FSDB directory trailer block"));
+            }
+            let offset = dictionary_reader.position();
+            dictionary_reader.bytes(size as usize)?;
+            dictionary_blocks.push(Block { offset, stored_bytes: size, table_offset });
         }
         Ok(Self {
             dictionary_decoded_bytes: decoded_bytes,
             dictionary_stored_bytes: stored_bytes,
+            dictionary_blocks,
             dictionary_extensions: dictionary_reader.position()..header.graph,
             window_extensions: window_reader.position()..dictionary,
             snapshots,

@@ -10,6 +10,8 @@ const path=require('node:path'),fs=require('node:fs'),os=require('node:os');
 const {Backend}=require('../dist/backend');const {TclRunner}=require('../dist/tcl');const {WaveCommands,quote}=require('../dist/commands');const {KdbSession}=require('../dist/kdb');
 async function setup(page,filename,kdbPath,decoderConfig,options={}){
   const backend=new Backend(path.resolve(__dirname,options.independent?'../bin/wave-backend-independent':'../bin/wave-backend'));const pending=new Map();let sequence=0,queryDelay=0;const logs=[],queries=[],catalogRequests=[],decoderRequests=[],rtlRequests=[],mathRequests=[],consoleRequests=[];
+  let deliveredQueries = 0;
+  const ongoingQueries = new Set();
   const viewer={backend,uri:{fsPath:filename},meta:await backend.request('open',{path:filename})};
   const send=m=>page.evaluate(m=>window.dispatchEvent(new MessageEvent('message',{data:m})),m);
   viewer.ui=(action,payload)=>new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});send({type:'ui',id,action,payload}).catch(reject);});
@@ -28,7 +30,7 @@ async function setup(page,filename,kdbPath,decoderConfig,options={}){
       return decoderEditor.receive({postMessage:send},m);
     if(m.type==='waveMath')mathRequests.push(m);
     if(m.type==='showTclConsole')consoleRequests.push(m);
-    if(['rtlTrace','rtlSchematic','rtlModuleSchematic','rtlTraceSchematic'].includes(m.type))rtlRequests.push(m);
+    if(['rtlTrace','rtlSchematic','rtlModuleSchematic','rtlTraceSchematic','simulationBreakpoint'].includes(m.type))rtlRequests.push(m);
     if(m.type==='ready'){await send({type:'metadata',...viewer.meta,title:path.basename(filename),vide:'1.2.5'});}
     else if(m.type==='queryWaveDecoder'){decoderRequests.push(m);}
     else if (m.type === 'measureWave') {
@@ -55,7 +57,20 @@ async function setup(page,filename,kdbPath,decoderConfig,options={}){
       }
     }
     else if(m.type==='uiResult'){const p=pending.get(m.id);if(p){pending.delete(m.id);if(m.error)p.reject(new Error(m.error));else p.resolve(m.result);}}
-    else if(m.type==='query'){queries.push(m);if(queryDelay)await new Promise(r=>setTimeout(r,queryDelay));await send({type:'data',request:m.request,result:await backend.request('query',{signals:m.signals,start:String(m.start),end:String(m.end),limit:m.limit||options.queryLimit||20000})});}
+    else if (m.type === 'query') {
+      queries.push(m);
+      const query = (async () => {
+        if (queryDelay) await new Promise((resolve) => setTimeout(resolve, queryDelay));
+        const result = await backend.request('query', {
+          signals: m.signals, start: String(m.start), end: String(m.end),
+          limit: m.limit || options.queryLimit || 20000,
+        });
+        await send({type: 'data', request: m.request, result});
+        deliveredQueries++;
+      })();
+      ongoingQueries.add(query);
+      try { await query; } finally { ongoingQueries.delete(query); }
+    }
     else if (m.type === 'overview') {
       try {
         const result = await backend.request('overview', {
@@ -83,7 +98,12 @@ async function setup(page,filename,kdbPath,decoderConfig,options={}){
   });
   await page.route('http://wave.test/**',async route=>{const name=new URL(route.request().url()).pathname.slice(1)||'index.html';if(!['index.html','wave.js','wave.css'].includes(name)){await route.abort();return;}let body=fs.readFileSync(path.resolve(__dirname,name.endsWith('.js')?'../dist/webview':'../media',name),'utf8');if(name==='index.html')body=body.replaceAll('{{csp}}','http://wave.test').replaceAll('{{nonce}}','testnonce').replace('{{css}}','/wave.css').replace('{{script}}','/wave.js');await route.fulfill({body,contentType:name.endsWith('.js')?'text/javascript':name.endsWith('.css')?'text/css':'text/html'});});
   await page.goto('http://wave.test/');await expect(page.locator('#backend')).toContainText(viewer.meta.backend);
-  return {viewer,send,logs,queries,catalogRequests,decoderRequests,rtlRequests,mathRequests,consoleRequests,running:()=>!!runner.pending,setQueryDelay(ms){queryDelay=ms;},run:(script,directory)=>runner.run(script,directory||path.dirname(filename)),dispose(){runner.dispose();backend.dispose();viewer.kdb?.dispose();}};
+  return {viewer,send,logs,queries,catalogRequests,decoderRequests,rtlRequests,mathRequests,consoleRequests,running:()=>!!runner.pending,setQueryDelay(ms){queryDelay=ms;},run:(script,directory)=>runner.run(script,directory||path.dirname(filename)),dispose(){runner.dispose();backend.dispose();viewer.kdb?.dispose();},
+    get deliveredQueries() { return deliveredQueries; },
+    async awaitWaveQueries() {
+      while (ongoingQueries.size) await Promise.all(ongoingQueries);
+    },
+  };
 }
 
 test('wave toolbar fits two rows in a narrow editor and remembers the layout', async ({page}) => {
@@ -221,6 +241,149 @@ test('10000 signals: viewport DOM/canvas/query bounds, scroll alignment, Rust ca
     const scrollBefore=await page.locator('#tracks').evaluate(e=>e.scrollTop),windowBefore=await env.viewer.ui('snapshot'),canvasBox=await page.locator('canvas').boundingBox();await page.mouse.move(canvasBox.x+80,canvasBox.y+100);await page.mouse.wheel(0,120);await expect.poll(()=>page.locator('#tracks').evaluate(e=>e.scrollTop)).toBeGreaterThan(scrollBefore);const windowAfter=await env.viewer.ui('snapshot');expect(windowAfter.start).toBe(windowBefore.start);expect(windowAfter.end).toBe(windowBefore.end);
     await page.screenshot({path:'test-results/virtual-10000.png'});
   }finally{env.dispose();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('large waveform interaction benchmark', async ({browser}) => {
+  test.setTimeout(180000);
+  const filename = process.env.WAVE_TEST_BENCHMARK;
+  test.skip(!filename, 'Set WAVE_TEST_BENCHMARK to a waveform file');
+  const rowCount = Number(process.env.WAVE_TEST_BENCHMARK_ROWS ?? 20);
+  const query = process.env.WAVE_TEST_BENCHMARK_QUERY ?? 'clk';
+  const steps = Number(process.env.WAVE_TEST_BENCHMARK_STEPS ?? 8);
+  const samples = [];
+  const quantiles = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const percentile = (p) => Number(sorted[Math.ceil(sorted.length * p) - 1].toFixed(2));
+    return {p50: percentile(0.5), p95: percentile(0.95), n: values.length};
+  };
+  const peakKiB = (pid) => process.platform === 'linux'
+    ? Number(/^VmHWM:\s+(\d+)/m.exec(fs.readFileSync('/proc/' + pid + '/status', 'utf8'))?.[1]) || null
+    : null;
+  for (let fresh = 0; fresh < 3; fresh++) {
+    const page = await browser.newPage({viewport: {width: 1600, height: 1000}});
+    const openedAt = performance.now();
+    const env = await setup(page, filename, undefined, undefined, {
+      independent: process.env.WAVE_TEST_BENCHMARK_BACKEND === 'independent',
+    });
+    try {
+      const frame = () => page.evaluate(() => new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      const timing = async (action) => {
+        const start = performance.now();
+        await action();
+        await frame();
+        return performance.now() - start;
+      };
+      const {signals} = await env.viewer.backend.request('search', {query, offset: 0, limit: rowCount});
+      const rows = signals.filter((signal) => signal.supported);
+      expect(rows.length).toBeGreaterThan(0);
+      const lo = Number(env.viewer.meta.start);
+      const hi = Number(env.viewer.meta.end);
+      expect(Number.isSafeInteger(lo) && Number.isSafeInteger(hi) && hi - lo >= 100).toBe(true);
+      const firstQuery = env.deliveredQueries;
+      await env.viewer.ui('window', {start: lo, end: lo + Math.max(1, Math.floor((hi - lo) / 200))});
+      await env.viewer.ui('addSignals', {signals: rows});
+      await expect.poll(
+        () => env.deliveredQueries,
+        {timeout: 35000, message: 'Paint first viewport samples for ' + rows.map((row) => row.id).join(', ')},
+      ).toBeGreaterThan(firstQuery);
+      await expect(page.locator('.row').first()).toBeVisible();
+      await frame();
+      const firstInteractiveMs = performance.now() - openedAt;
+      const results = {search: [], cursor: [], pan: [], zoom: []};
+      for (let step = 0; step < steps; step++) {
+        const left = lo + Math.floor((hi - lo) * (step % 6) / 16);
+        const width = Math.max(4, Math.floor((hi - lo) / (step % 2 ? 400 : 200)));
+        results.search.push(await timing(async () => {
+          const result = await env.viewer.backend.request('search', {query, offset: 0, limit: rowCount});
+          expect(result.signals.length).toBeGreaterThan(0);
+        }));
+        results.cursor.push(await timing(async () => {
+          const cursor = left + width + 1;
+          await env.viewer.ui('cursor', {time: cursor});
+          expect((await env.viewer.ui('snapshot')).cursorA).toBe(cursor);
+          await frame();
+          await env.awaitWaveQueries();
+        }));
+        for (const [kind, start, end] of [
+          ['pan', left, left + width],
+          ['zoom', left, left + Math.floor(width / 4)],
+        ]) {
+          results[kind].push(await timing(async () => {
+            await env.viewer.ui('window', {start, end});
+            // Wait for the query and response when the viewport misses its cache.
+            await frame();
+            await env.awaitWaveQueries();
+          }));
+        }
+      }
+      samples.push({
+        firstInteractiveMs, backend: env.viewer.meta.backend, rows: rows.length,
+        backendPeakKiB: peakKiB(env.viewer.backend.child.pid),
+        playwrightHostPeakKiB: peakKiB(process.pid),
+        results,
+      });
+    } finally {
+      env.dispose();
+      await page.close();
+    }
+  }
+  const timings = Object.fromEntries(Object.keys(samples[0].results).map((key) => [
+    key, quantiles(samples.flatMap((sample) => sample.results[key])),
+  ]));
+  const report = {
+    filename, sizeBytes: fs.statSync(filename).size, query, timings,
+    firstInteractive: quantiles(samples.map((sample) => sample.firstInteractiveMs)),
+    cache: 'Fresh waveform backend per page. Interaction samples reuse the loaded backend. OS file cache is uncontrolled.',
+    samples: samples.map(({results, ...sample}) => sample),
+  };
+  console.log(JSON.stringify(report, null, 2));
+  await test.info().attach('waveform-benchmark', {body: JSON.stringify(report, null, 2), contentType: 'application/json'});
+});
+
+test('VCS UVM records open the matching source record and decoded waveform row', async ({page}) => {
+  const fixture = process.env.WAVE_TEST_VCS_UVM_TRANSACTIONS;
+  test.skip(!fixture, 'Set WAVE_TEST_VCS_UVM_TRANSACTIONS to the VCS UVM transaction run');
+  const {spawnSync} = require('node:child_process');
+  const {transactionTable} = require('../dist/wave-transaction-table');
+  const channel = 'vcs_uvm_transactions_tb.link.';
+  const query = {
+    decoderId: 'opentitan.tlul',
+    bindings: {clk: channel + 'clk', rst_n: channel + 'rst_n', h2d: channel + 'h2d[108:0]', d2h: channel + 'd2h[65:0]'},
+    start: '0', end: '9',
+    verificationPath: 'verification.jsonl',
+    verificationFields: {source_id: 'source', address: 'address'},
+  };
+  const calls = [['wave_open', {path: 'transactions.vcd'}], ['wave_decoder_query', query]];
+  const input = calls.map(([name, args], id) =>
+    JSON.stringify({id, jsonrpc: '2.0', method: 'tools/call', params: {name, arguments: args}}),
+  ).join('\n') + '\n';
+  const output = spawnSync(process.execPath, [path.resolve(__dirname, '../dist/mcp-headless.js'), fixture], {
+    input, encoding: 'utf8', timeout: 15000,
+  });
+  expect(output.status).toBe(0);
+  const reply = JSON.parse(output.stdout.trim().split('\n')[1]);
+  expect(reply.result.isError).toBeUndefined();
+  const result = JSON.parse(reply.result.content[0].text);
+  const messages = [];
+  await page.exposeFunction('sendToHost', message => messages.push(message));
+  await page.addInitScript(() => {
+    window.acquireVsCodeApi = () => ({postMessage: message => window.sendToHost(message)});
+  });
+  await page.route('http://wave.test/transactions', route => route.fulfill({
+    contentType: 'text/html', body: transactionTable('TL-UL', result),
+  }));
+  await page.goto('http://wave.test/transactions');
+  const row = page.locator('tbody tr');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('request_sequence');
+  await expect(row).toContainText('1073750016');
+  await expect.poll(() => messages).toEqual([{channels: 0}]);
+  await page.evaluate(points => window.postMessage({row: 0, points}), result.transactions[0].points);
+  await page.locator('#events').getByRole('button', {name: /7$/}).click();
+  await row.getByRole('button', {name: 'driver · request_sequence · transfer'}).click();
+  await row.getByRole('button', {name: '5', exact: true}).click();
+  await expect.poll(() => messages).toEqual([{channels: 0}, {row: 0, point: 1}, {record: 1}, {row: 0}]);
 });
 
 test('million-signal native FSDB catalogue: compressed scrollbar reaches the final declaration',{timeout:120000},async({page})=>{
@@ -373,6 +536,32 @@ test('RTL batch delivery adds many signals once and reports existing rows',async
  const env=await setup(page,path.resolve(__dirname,'../examples/demo.vcd'));try{const result=await require('../dist/rtl-selection').resolveSelection(env.viewer.backend,['clk','valid','data[0]','data[7]'],'tb.dut');expect(result.signals).toHaveLength(4);expect(await env.viewer.ui('batchAdd',{signals:result.signals})).toEqual({added:4,duplicates:0});await expect(page.locator('.row')).toHaveCount(4);expect(await env.viewer.ui('batchAdd',{signals:result.signals})).toEqual({added:0,duplicates:4});await expect(page.locator('.row')).toHaveCount(4);}finally{env.dispose();}
 });
 
+test('waveform breakpoint uses the clicked time and signal and survives view restore', async ({page}) => {
+  const env = await setup(page, path.resolve(__dirname, '../examples/demo.vcd'));
+  try {
+    await env.run('wvAddSignal /tb/dut/clk; wvZoom 0 40; wvSetCursor 5');
+    const canvas = page.locator('#canvas');
+    const plot = await canvas.boundingBox();
+    await canvas.click({button: 'right', position: {x: plot.width / 2, y: 45}});
+    await page.locator('#contextMenu').getByRole('menuitem', {
+      name: /Set Simulation Breakpoint Here|在此处设置仿真断点/,
+    }).click();
+    const request = env.rtlRequests.find(message => message.type === 'simulationBreakpoint');
+    expect(request.tick).toBe(20);
+    expect(request.signal).toMatchObject({scope:'tb.dut', name:'clk'});
+    const items = [{kind:'absolute', timeFs:'20000000', enabled:true}];
+    await env.viewer.ui('simulationBreakpoints', {items});
+    const saved = await env.viewer.ui('snapshot');
+    expect(saved.cursorA).toBe(5);
+    expect(saved.simulationBreakpoints).toEqual(items);
+    await env.viewer.ui('simulationBreakpoints', {items:[]});
+    await env.viewer.ui('restoreView', saved);
+    expect((await env.viewer.ui('snapshot')).simulationBreakpoints).toEqual(items);
+  } finally {
+    env.dispose();
+  }
+});
+
 test('compact controls leave waveform height available; editors float and menus close',async({page})=>{
  const env=await setup(page,path.resolve(__dirname,'../examples/demo.vcd'));try{
   await page.setViewportSize({width:1200,height:480});await page.evaluate(()=>window.dispatchEvent(new MessageEvent('message',{data:{type:'sidebarVisibility',visible:true}})));await env.run('wvAddSignal -group {G1 {/tb/dut/clk} {/tb/dut/data[7:0]} {/tb/dut/valid}}; wvSetCursor 20');
@@ -428,6 +617,30 @@ test('named time markers: add, render dashed line, drag, edit, navigate, hide an
   await page.screenshot({path:'test-results/named-time-markers.png'});
   await clickTool(page,'#manageMarkers');await page.locator('.markerItem').filter({hasText:'fdiv_round'}).getByRole('button',{name:'删除',exact:true}).click();await expect(page.locator('.markerItem')).toHaveCount(1);
  }finally{env.dispose();fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test("transaction boundaries follow the viewport and do not enter saved markers", async ({ page }) => {
+  const env = await setup(page, path.resolve(__dirname, "../examples/demo.vcd"));
+  try {
+    await env.run("wvSetMarker -name manual -keepViewRange 20");
+    const before = await env.viewer.ui("snapshot");
+    const guides = page.locator(".transactionBoundary");
+    await env.viewer.ui("markTransactionBoundaries", { start: "10", end: "30" });
+    await expect(guides).toHaveText(["Start", "End"]);
+    await env.run("wvZoom 15 35");
+    await expect(guides).toHaveText(["End"]);
+    await env.viewer.ui("markTransactionBoundaries", { start: "25", end: "25" });
+    await expect(guides).toHaveText(["Instant"]);
+    await env.viewer.ui("markTransactionBoundaries", { start: "25" });
+    await expect(guides).toHaveText(["Start"]);
+    await env.viewer.ui("markTransactionBoundaries");
+    await expect(guides).toHaveCount(0);
+    const after = await env.viewer.ui("snapshot");
+    expect(after.markers).toEqual(before.markers);
+    expect(after.cursorA).toEqual(before.cursorA);
+  } finally {
+    env.dispose();
+  }
 });
 
 test('waveform hover shows position value, bit and virtual content without changing cursors',async({page})=>{
@@ -955,22 +1168,24 @@ test('decoder menu lists rule files and applies edited copies of built-in rules'
   }
 });
 
-test('UART frame parameters and rule branches decode a serial waveform', async ({page}) => {
+for (const origin of [0n, 9007199254740993n]) {
+test('UART frame parameters and rule branches decode a serial waveform at ' + origin, async ({page}) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wave-uart-'));
   const filename = path.join(directory, 'uart.vcd');
   const events = ['$timescale 1 ns $end', '$scope module top $end', '$var wire 1 u tx $end',
     '$upscope $end', '$enddefinitions $end', '#0', '0u'];
+  const tick = offset => String(origin + BigInt(offset));
   function frame(start, word, parity) {
     const bits = [0, ...Array.from({length: 7}, (_, i) => (word >> (6 - i)) & 1), parity, 1, 1];
-    bits.forEach((bit, i) => events.push('#' + (start + i * 1000), (1 - bit) + 'u'));
+    bits.forEach((bit, i) => events.push('#' + tick(start + i * 1000), (1 - bit) + 'u'));
   }
   frame(1000, 0x53, 0);
   frame(12000, 0x52, 0);
-  events.push('#25000', '');
+  events.push('#' + tick(25000), '');
   fs.writeFileSync(filename, events.join('\n'));
   const env = await setup(page, filename, undefined, path.join(directory, 'wave-decoders.json'));
   try {
-    await env.run('wvAddSignal {/top/tx}; wvZoom 4000 22000; wvSetCursor 4500');
+    await env.run(`wvAddSignal {/top/tx}; wvZoom ${tick(4000)} ${tick(22000)}; wvSetCursor ${tick(4500)}`);
     const menu = page.locator('#decoderMenu');
     await menu.locator('summary').first().click();
     const uart = menu.locator('details[data-group="builtin/uart"]');
@@ -993,10 +1208,10 @@ test('UART frame parameters and rule branches decode a serial waveform', async (
     }]));
     await form.getByRole('button', {name:'保存副本并应用'}).click();
     await expect(page.locator('.row .value')).toHaveText('命令 83');
-    const result = JSON.parse(await env.run('waveDecodeEvents {/top/tx} 4000 22000'));
+    const result = JSON.parse(await env.run(`waveDecodeEvents {/top/tx} ${tick(4000)} ${tick(22000)}`));
     expect(result.frames).toEqual([
-      {start:'1000',end:'12000',word:83,errors:[],label:'命令 83'},
-      {start:'12000',end:'23000',word:82,errors:['parity'],label:'数据 · 校验错误'},
+      {start:tick(1000),end:tick(12000),word:83,errors:[],label:'命令 83'},
+      {start:tick(12000),end:tick(23000),word:82,errors:['parity'],label:'数据 · 校验错误'},
     ]);
     expect(result.truncated).toBe(false);
     const project = (await env.viewer.ui('snapshot')).chosen[0].decoder;
@@ -1007,6 +1222,7 @@ test('UART frame parameters and rule branches decode a serial waveform', async (
     fs.rmSync(directory, {recursive: true, force: true});
   }
 });
+}
 
 test('waveform clips preserve initial values, reopen as VCD and return PNG through MCP', async ({page}) => {
   const file = path.resolve(__dirname, '../examples/demo.vcd');
@@ -1244,6 +1460,60 @@ test('dense waveforms fill the viewport and analog scales restore per channel', 
   } finally {
     env.dispose();
     fs.rmSync(directory, {recursive:true, force:true});
+  }
+});
+
+test('analog scale windows preserve adjacent large ticks outside the viewport', async ({page}, testInfo) => {
+  const start = '9007199254740992';
+  const end = '9007199254740993';
+  const filename = process.env.WAVE_TEST_U64_ANALOG || testInfo.outputPath('large-analog.vcd');
+  if (!process.env.WAVE_TEST_U64_ANALOG) {
+    fs.mkdirSync(path.dirname(filename), { recursive: true });
+    fs.writeFileSync(filename, [
+      '$timescale 1ps $end', '$scope module tb $end', '$var real 64 ! voltage $end',
+      '$upscope $end', '$enddefinitions $end', '#0', 'r-10 !',
+      '#' + start, 'r0.125 !', '#' + end, 'r0.9 !', '#9007199254740994', 'r3 !',
+    ].join('\n') + '\n');
+  }
+  const env = await setup(page, filename, undefined, undefined, { independent: true });
+  try {
+    const { restoreView } = require('../dist/view-state');
+    const reads = [];
+    const { backend, meta } = env.viewer;
+    const request = backend.request.bind(backend);
+    backend.request = async (method, args) => {
+      const result = await request(method, args);
+      if (method === 'overview' && args.bins === 1) reads.push({ args, result });
+      return result;
+    };
+    await env.run('wvSetWindowTimeUnit 1 ns; wvSetCursor 9007199254740.993');
+    expect((await env.viewer.ui('snapshot')).cursorA).toBe(end);
+    expect(await env.run('wvGetSigValueByTime /tb/voltage -time 9007199254740.992')).toBe('0.125');
+    expect(await env.run('wvGetSigValueByTime /tb/voltage -time 9007199254740.993')).toBe('0.9');
+    const history = JSON.parse(await env.run('waveGetEvents /tb/voltage 9007199254740.992 9007199254740.993'));
+    expect(history.events.map(([time, value]) => [time, Number(value)])).toEqual([
+      ['9007199254740.992', 0.125], ['9007199254740.993', 0.9],
+    ]);
+    await env.run('wvSetWindowTimeUnit 1 ps');
+    await env.run('wvAddSignal /tb/voltage');
+    await env.viewer.ui('window', { start: 0, end: 2 });
+    await clickTool(page, '[data-action=analogScale]');
+    await page.locator('#analogScaleMode').selectOption('window');
+    await page.locator('#analogScaleStart').fill(start);
+    await page.locator('#analogScaleEnd').fill(end);
+    await page.locator('#analogScaleForm [type=submit]').click();
+    await expect.poll(() => reads.at(-1)).toEqual({
+      args: { name: meta.signals.find(signal => signal.name === 'voltage').id, start, end, bins: 1 },
+      result: [[start, end, '0.125', '0.9']],
+    });
+    const saved = JSON.parse(JSON.stringify(await env.viewer.ui('snapshot')));
+    expect(saved.chosen[0].analogScale).toEqual({ mode: 'window', start, end });
+    await env.viewer.ui('restoreView', await restoreView(backend, saved, meta));
+    await clickTool(page, '[data-action=analogScale]');
+    await expect(page.locator('#analogScaleStart')).toHaveValue(start);
+    await expect(page.locator('#analogScaleEnd')).toHaveValue(end);
+  } finally {
+    env.dispose();
   }
 });
 

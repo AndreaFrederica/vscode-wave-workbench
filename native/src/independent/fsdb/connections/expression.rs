@@ -3,7 +3,7 @@
 use super::graph::{u32, Program};
 use crate::independent::bytes::{invalid, Cursor, Input};
 use num_bigint::BigInt;
-use num_traits::ToPrimitive;
+use num_traits::{ToPrimitive, Zero};
 use std::{
     collections::{BTreeSet, HashMap},
     io, str,
@@ -433,11 +433,13 @@ fn encode(number: BigInt, width: usize) -> Vec<u8> {
 fn arithmetic(op: &str, a: &[u8], b: &[u8], width: usize) -> io::Result<Vec<u8>> {
     let signed = op == "SMULTIPLY";
     match (numeric(a, signed), numeric(b, signed)) {
+        (Some(_), Some(b)) if op == "DIVIDE" && b.is_zero() => Ok(vec![b'x'; width]),
         (Some(a), Some(b)) => Ok(encode(
             match op {
                 "ADD" => a + b,
                 "SUBTRACT" => a - b,
-                "SMULTIPLY" => a * b,
+                "MULTIPLY" | "SMULTIPLY" => a * b,
+                "DIVIDE" => a / b,
                 _ => return Err(invalid("Unknown FSDB arithmetic operator")),
             },
             width,
@@ -625,9 +627,11 @@ impl Text {
                 "SLICE" => operands == [1],
                 "MITECONDNOINSTR" => operands == [4],
                 "M_EQU" | "M_NEQU" | "EQU" | "M_LT" | "M_GT" | "M_LE" | "M_GE" | "SM_GT"
-                | "SHIFT_L" | "SHIFT_R" | "SASHIFT_R" | "ADD" | "SUBTRACT" | "SMULTIPLY"
-                | "RET" | "AND" | "OR" | "LOGAND" | "LOGOR" | "XOR" | "XNOR" | "NOT"
-                | "XOR_REDUCE" | "PAD" | "FOURTOTWOSTATE" => operands.is_empty(),
+                | "SHIFT_L" | "SHIFT_R" | "ASHIFT_R" | "SASHIFT_R" | "ADD" | "SUBTRACT"
+                | "MULTIPLY" | "SMULTIPLY" | "DIVIDE" | "RET" | "AND" | "OR" | "LOGAND"
+                | "LOGOR" | "XOR" | "XNOR" | "NOT" | "XOR_REDUCE" | "PAD" | "FOURTOTWOSTATE" => {
+                    operands.is_empty()
+                }
                 _ => false,
             };
             if !valid || instructions.len() >= 100_000 {
@@ -724,8 +728,10 @@ impl Text {
                                 _ => b'0',
                             }]
                         }
-                        "ADD" | "SUBTRACT" | "SMULTIPLY" => arithmetic(op, &a, &b, width)?,
-                        "SHIFT_L" | "SHIFT_R" | "SASHIFT_R" => shift(op, a, &b, width),
+                        "ADD" | "SUBTRACT" | "MULTIPLY" | "SMULTIPLY" | "DIVIDE" => {
+                            arithmetic(op, &a, &b, width)?
+                        }
+                        "SHIFT_L" | "SHIFT_R" | "ASHIFT_R" | "SASHIFT_R" => shift(op, a, &b, width),
                         "SLICE" => match integer_index(&b) {
                             Some(index) => (0..width as i64)
                                 .rev()
@@ -768,6 +774,24 @@ mod text_tests {
         assert_eq!(and.evaluate(&[b"10", b"1z"], 1).unwrap(), b"1");
         assert_eq!(or.evaluate(&[b"00", b"xz"], 1).unwrap(), b"x");
         assert_eq!(or.evaluate(&[b"10", b"xz"], 1).unwrap(), b"1");
+    }
+
+    #[test]
+    fn unsigned_arithmetic_shift_and_division_use_four_state_operands() {
+        let shift = Text::parse(
+            b"bcid 0 0 WIDTH,4 CALL_ARG_VAL,2,0 CALL_ARG_VAL,3,0 ASHIFT_R RET",
+            2,
+        )
+        .unwrap();
+        assert_eq!(shift.evaluate(&[b"x000", b"0001"], 4).unwrap(), b"0x00");
+        assert_eq!(shift.evaluate(&[b"1000", b"000x"], 4).unwrap(), b"xxxx");
+        let division = Text::parse(
+            b"bcid 0 0 WIDTH,4 CALL_ARG_VAL,2,0 CALL_ARG_VAL,3,0 DIVIDE RET",
+            2,
+        )
+        .unwrap();
+        assert_eq!(division.evaluate(&[b"1000", b"0010"], 4).unwrap(), b"0100");
+        assert_eq!(division.evaluate(&[b"1000", b"0000"], 4).unwrap(), b"xxxx");
     }
 }
 

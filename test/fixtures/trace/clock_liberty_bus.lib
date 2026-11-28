@@ -1,0 +1,30 @@
+library(clock_test) {
+  bus_naming_style : "%s<%d>";
+  type(data_lanes) {
+    base_type : array;
+    data_type : bit;
+    bit_width : 3;
+    bit_from : 0;
+    bit_to : 2;
+    downto : false;
+  }
+  type(output_lanes) {
+    base_type : array;
+    data_type : bit;
+    bit_width : 3;
+    bit_from : 5;
+    bit_to : 3;
+    downto : true;
+  }
+  cell(BANK3) {
+    area : 1;
+    pin(CK) { direction : input; clock : true; }
+    bus(D) { bus_type : data_lanes; direction : input; }
+    ff_bank(IQ, IQN, 3) {
+      clocked_on : "CK";
+      next_state : "(D)";
+    }
+    bus(Q) { bus_type : output_lanes; direction : output; function : "(IQ)"; }
+    bus(QN) { bus_type : output_lanes; direction : output; function : "IQN"; }
+  }
+}

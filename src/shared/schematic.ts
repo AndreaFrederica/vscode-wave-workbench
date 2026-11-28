@@ -31,6 +31,7 @@ export interface SchematicNode {
   location?: { file: string; line: number };
   wave?: boolean;
   source?: boolean;
+  contention?: boolean;
 }
 
 export interface SchematicGraph {
@@ -43,6 +44,7 @@ export interface SchematicGraph {
     label?: string;
     bidirectional?: boolean;
     control?: boolean;
+    contention?: boolean;
   }[];
   module?: {
     instance: string;

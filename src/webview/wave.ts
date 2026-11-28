@@ -27,6 +27,7 @@ import {
 } from "../decoder-runtime/types";
 import { drawBusLabel } from "./bus-label";
 import { frequencyLabel, scaleHertz, scaleSeconds } from "../shared/time";
+import { cursorRange, displayToWaveTick, displayWaveTick, parseWaveTick, waveTick, type WaveTick } from "../shared/wave-tick";
 import { renderTags } from "./tags";
 import {
   isTagColor,
@@ -98,8 +99,11 @@ let meta: Metadata,
   active = 0,
   start = 0,
   end = 1,
-  cursorA = 0,
-  cursorB = null,
+  plotOrigin = 0n,
+  windowStart = 0n,
+  windowEnd = 1n,
+  cursorA: WaveTick = 0,
+  cursorB: WaveTick | null = null,
   radix: import("../shared/protocol").Radix = "hex",
   markers: Marker[] = [],
   displayScale = null,
@@ -121,13 +125,15 @@ let generation = 0,
 let prefetchTime = false;
 let panDirection = 0;
 const saved = vscode.getState() || {};
+let simulationBreakpoints: import("../shared/simulation-breakpoints").SimulationBreakpoint[] =
+  saved.simulationBreakpoints || [];
 let toolbarRows: 1 | 2 = saved.toolbarRows === 2 ? 2 : 1;
 let decoderInstances = validDecoderInstances(saved.decoderInstances)
   ? saved.decoderInstances
   : [];
 let decoderRequest = 0;
 const measurements = measurementPanel(
-  () => ({ meta, start, end, cursorA, cursorB }),
+  () => ({ meta, start: waveTick(windowStart), end: waveTick(windowEnd), cursorA, cursorB }),
   (message) => vscode.postMessage(message),
   action,
   () => chosen,
@@ -379,16 +385,13 @@ function mountDecoder(instance: DecoderInstance): DecoderLane {
     items,
     status,
     instance,
-    () => [start, end],
-    (tick) => timeLabel(Number(tick)),
+    () => [windowStart, windowEnd],
+    timeLabel,
     (tick, channel) => {
-      if (!Number.isSafeInteger(tick)) return;
-      cursorA = tick;
+      if (tick < BigInt(meta.start) || tick > BigInt(meta.end)) return;
+      cursorA = waveTick(tick);
       const reveal = ++protocolReveal;
-      if (tick < start || tick > end) {
-        const half = (end - start) / 2;
-        setWindow(tick - half, tick + half);
-      }
+      if (tick < windowStart || tick > windowEnd) revealTick(tick);
       if (channel && instance.decoderId === "opentitan.tlul")
         vscode.postMessage({
           type: "revealTlulHandshake",
@@ -425,7 +428,7 @@ function mountDecoder(instance: DecoderInstance): DecoderLane {
       }
       request();
     },
-    (a, b) => setWindow(a, b),
+    setAbsoluteWindow,
     persist,
     (filter) => {
       const lane = decoderLanes.get(id);
@@ -434,6 +437,7 @@ function mountDecoder(instance: DecoderInstance): DecoderLane {
         scheduleDecoder(id);
       }
     },
+    (key, start, end) => vscode.postMessage({ type: "protocolTransactionSelected", instanceId: id, key, start, end }),
   );
   const mounted = { lane, items, status, view };
   decoderLanes.set(id, mounted);
@@ -477,9 +481,8 @@ function queueDecoder(
   );
 }
 function scheduleDecoder(refresh?: string) {
-  if (!meta || !Number.isSafeInteger(start) || !Number.isSafeInteger(end))
-    return;
-  const last = end === Number(meta.end) ? BigInt(end) + 1n : BigInt(end);
+  if (!meta) return;
+  const last = windowEnd === BigInt(meta.end) ? windowEnd + 1n : windowEnd;
   let pinnedLayoutChanged = false;
   for (const instance of decoderInstances) {
     const id = instance.instanceId!;
@@ -492,11 +495,11 @@ function scheduleDecoder(refresh?: string) {
       instance.options,
       lane.filter,
     ]);
-    const first = BigInt(start);
+    const first = windowStart;
     const key = JSON.stringify([
       config,
-      start,
-      end,
+      String(first),
+      String(last),
       displayFactor,
       displayScale,
     ]);
@@ -571,6 +574,7 @@ let signalFilter = saved.signalFilter || "";
 let expandedBuses = new Set(saved.expandedBuses || []);
 let virtualDefinitions = saved.virtualDefinitions || [];
 let markersVisible = saved.markersVisible !== false;
+let transactionBoundaries: { tick: bigint; label: string; caption: string }[] = [];
 let tooltipEnabled = saved.tooltipEnabled !== false;
 let busLabelMode: BusLabelMode =
   saved.busLabelMode === "full" ? "full" : "auto";
@@ -686,6 +690,7 @@ function persist() {
     () =>
       vscode.setState({
         decoderInstances,
+        simulationBreakpoints,
         chosen: chosen.map((s) => ({
           id: s.id,
           scope: s.scope,
@@ -704,8 +709,8 @@ function persist() {
           rowHeight: s.rowHeight,
           analogScale: s.analogScale,
         })),
-        start,
-        end,
+        start: viewportTick(start),
+        end: viewportTick(end),
         cursorA,
         cursorB,
         radix,
@@ -795,17 +800,17 @@ function formatSignal(raw, s) {
     (value.startsWith("-") ? value.slice(1) : value)
   );
 }
-function timeLabel(t, delta = false) {
+function timeLabel(t: WaveTick | bigint, delta = false) {
   const sweep = meta?.sweep;
   if (meta?.axis === "sweep" && sweep) {
-    const value = (delta ? 0 : sweep.origin) + t * sweep.step;
+    const value = (delta ? 0 : sweep.origin) + Number(t) * sweep.step;
     const label = Number(value.toPrecision(10)).toString();
     return sweep.unit ? label + " " + sweep.unit : label;
   }
   const frequency =
     meta?.axis === "frequency" ? scaleHertz(meta.scale) : undefined;
-  if (frequency) return frequencyLabel(t * frequency);
-  return `${String(t / displayFactor)} × ${displayScale || meta?.scale || "tick"}`;
+  if (frequency) return frequencyLabel(Number(t) * frequency);
+  return `${displayWaveTick(t, displayFactor)} × ${displayScale || meta?.scale || "tick"}`;
 }
 const OVERSCAN = 4,
   MAX_SIGNALS = 100000;
@@ -1213,8 +1218,8 @@ function pumpUart() {
     const ticks = uartBitTicks(signal.decoder.uart, meta.scale);
     if (!Number.isFinite(ticks) || ticks < 2) continue;
     const through = Math.min(
-      Number(meta.end),
-      Math.ceil(Math.max(end, cursorA) + 13 * ticks),
+      plotTick(meta.end),
+      Math.ceil(Math.max(end, plotTick(cursorA)) + 13 * ticks),
     );
     wanted.set(signal.id, Math.max(through, wanted.get(signal.id) || 0));
   }
@@ -1227,8 +1232,8 @@ function pumpUart() {
       type: "query",
       request: uartFlight.request,
       signals: [id],
-      start: Number(meta.start),
-      end: through,
+      start: waveTick(BigInt(meta.start)),
+      end: viewportTick(through),
       limit: 100000,
     });
     return;
@@ -1272,6 +1277,20 @@ function uartLabelAt(signal: Signal, tick: number) {
     ? uartFrameLabel(signal.decoder, frame)
     : undefined;
 }
+function plotBlock(block: Block): Block {
+  if (plotOrigin === 0n) return block;
+  return { ...block, events: block.events.map(([tick, value]) => [String(BigInt(tick) - plotOrigin), value]) };
+}
+
+function plotOverview(bins: OverviewBin[]): OverviewBin[] {
+  if (plotOrigin === 0n) return bins;
+  const offset = (tick: string) => String(BigInt(tick) - plotOrigin);
+  return bins.map(([first, last, min, max, samples]) => [
+    offset(first), offset(last), min, max,
+    samples?.map(([tick, value, segment]) => [offset(tick), value, segment]),
+  ]);
+}
+
 function readEnd(read: WaveRead) {
   return read.block.truncated
     ? Number(read.block.events.at(-1)?.[0] ?? read.start)
@@ -1298,8 +1317,8 @@ function needsData(id: string) {
 
 type OverviewRequest = {
   signal: string;
-  start: number;
-  end: number;
+  start: WaveTick;
+  end: WaveTick;
   bins: number;
 };
 const overviews = new Map<string, OverviewBin[] | null>();
@@ -1320,9 +1339,13 @@ function viewportOverview(
 ): OverviewRequest {
   // Match the summary created by the PSFXL reader for the padded query.
   const bins = signal.startsWith("psfxl:") ? 3072 : 768;
-  if (prefetchTime && read && read.start <= start && read.end >= end)
-    return { signal, start: read.start, end: read.end, bins };
-  return { signal, start, end, bins };
+  const covered = prefetchTime && read && read.start <= start && read.end >= end;
+  return {
+    signal,
+    start: covered ? viewportTick(read.start) : waveTick(windowStart),
+    end: covered ? viewportTick(read.end) : waveTick(windowEnd),
+    bins,
+  };
 }
 function visibleOverview(id: string, read: WaveRead | undefined) {
   if (read && read.start <= start && readEnd(read) >= end) return;
@@ -1330,8 +1353,8 @@ function visibleOverview(id: string, read: WaveRead | undefined) {
   if (!prefetchTime) return current;
   const candidates = viewportOverviews.get(id);
   const cached =
-    candidates?.find(({ range }) => range.start <= start && range.end >= end) ??
-    candidates?.find(({ range }) => range.start < end && range.end > start);
+    candidates?.find(({ range }) => BigInt(range.start) <= windowStart && BigInt(range.end) >= windowEnd) ??
+    candidates?.find(({ range }) => BigInt(range.start) < windowEnd && BigInt(range.end) > windowStart);
   const bins = id.startsWith("psfxl:")
     ? (current ?? cached?.bins)
     : (cached?.bins ?? current);
@@ -1343,18 +1366,18 @@ function visibleOverview(id: string, read: WaveRead | undefined) {
 }
 function scaleOverview(s: Signal): OverviewRequest | undefined {
   const scale = s.analogScale;
-  if (scale?.mode === "window" && meta) {
-    const first = Math.max(Number(meta.start), scale.start);
-    const last = Math.min(Number(meta.end), scale.end);
-    if (first < last) return { signal: s.id, start: first, end: last, bins: 1 };
-  }
-  if (scale?.mode === "cursors" && cursorB !== null && cursorA !== cursorB)
-    return {
-      signal: s.id,
-      start: Math.min(cursorA, cursorB),
-      end: Math.max(cursorA, cursorB),
-      bins: 1,
-    };
+  if (!meta) return;
+  const range = scale?.mode === "window" ? [scale.start, scale.end]
+    : scale?.mode === "cursors" && cursorB !== null ? cursorRange(cursorA, cursorB)
+    : undefined;
+  if (!range) return;
+  const low = BigInt(meta.start);
+  const high = BigInt(meta.end);
+  const [first, last] = range.map(BigInt);
+  const start = first < low ? low : first;
+  const end = last > high ? high : last;
+  if (start < end)
+    return { signal: s.id, start: waveTick(start), end: waveTick(end), bins: 1 };
 }
 function pumpOverview() {
   if (!meta || overviewFlight || inflight || viewportReadTimer) return;
@@ -1386,13 +1409,12 @@ function pumpOverview() {
 // Values at A must remain correct when A lies outside the displayed time window.
 function pumpCursor() {
   if (!meta || cursorFlight || viewportReadTimer) return;
-  const required = neededIds.filter((id) => {
-    return (
-      cursorValues[id]?.time !== cursorA &&
-      !coversTick(data[id], cursorA) &&
-      (cursorA < start || cursorA > end || !needsData(id))
-    );
-  });
+  const position = plotTick(cursorA);
+  const outside = BigInt(cursorA) < windowStart || BigInt(cursorA) > windowEnd;
+  const required = neededIds.filter(id =>
+    cursorValues[id]?.time !== cursorA &&
+    ((!Number.isSafeInteger(position) || !coversTick(data[id], position)) && (outside || !needsData(id))),
+  );
   if (!required.length) return;
   const ids = required.slice(0, 64);
   cursorFlight = { request: "cursor:" + ++cursorSequence, time: cursorA, ids };
@@ -1427,9 +1449,10 @@ function sampleValue(events: Block["events"], tick: number, signal: Signal) {
 function cursorValue(signal: Signal) {
   const { id } = signal;
   const read = data[id];
-  if (coversTick(read, cursorA)) {
+  const tick = plotTick(cursorA);
+  if (Number.isSafeInteger(tick) && coversTick(read, tick)) {
     const events = read.block.events;
-    const value = sampleValue(events, cursorA, signal);
+    const value = sampleValue(events, tick, signal);
     cursorValues[id] = { time: cursorA, value };
     return value;
   }
@@ -1504,29 +1527,28 @@ const liveStateLabels: Record<string, string> = {
   exited: "仿真已结束",
   error: "实时波形读取失败",
 };
-function showLiveState(state?: string) {
+function showLiveState(state?: string, timeSlotEntry?: string, signalChangeTick?: string) {
   $("liveEditorStatus").textContent = state
-    ? `${localize(liveStateLabels[state] ?? "")} · ${meta.end} × ${meta.scale}`
+    ? signalChangeTick !== undefined
+      ? `${localize("仿真暂停在信号变化处")} · ${signalChangeTick} × ${meta.scale}`
+      : timeSlotEntry === undefined
+        ? `${localize(liveStateLabels[state] ?? "")} · ${meta.end} × ${meta.scale}`
+        : `${localize("仿真暂停在时间槽开始")} · ${timeSlotEntry} × ${meta.scale}`
     : "";
 }
-function followLiveEnd(previous: number) {
+function followLiveEnd(previous: bigint) {
   if (!liveFollow.checked) return;
-  const latest = Number(meta.end);
-  const first = Number(meta.start);
-  const width = Math.max(1, end - start);
-  const wasFullRange = start === first && end >= previous;
-  cursorA = latest;
-  setWindow(
-    wasFullRange ? first : latest - width,
-    Math.max(first + 1, latest),
-    false,
-    false,
-  );
+  const latest = BigInt(meta.end);
+  const first = BigInt(meta.start);
+  const width = windowEnd - windowStart;
+  const wasFullRange = windowStart === first && windowEnd >= previous;
+  cursorA = waveTick(latest);
+  setAbsoluteWindow(wasFullRange ? first : latest - width, latest, false, false);
   publishRtlCursor();
 }
 liveFollow.onchange = () => {
   if (!meta) return;
-  followLiveEnd(Number(meta.end));
+  followLiveEnd(BigInt(meta.end));
   render();
 };
 let viewportReadTimer = 0;
@@ -1536,8 +1558,8 @@ function needsTimeRefill(id: string) {
   if (!read) return false;
   const margin = (end - start) / 4;
   return panDirection > 0
-    ? read.end < Number(meta.end) && read.end - end < margin
-    : read.start > Number(meta.start) && start - read.start < margin;
+    ? read.end < plotTick(meta.end) && read.end - end < margin
+    : read.start > plotTick(meta.start) && start - read.start < margin;
 }
 function pump() {
   if (!meta) return;
@@ -1560,11 +1582,8 @@ function pump() {
   inflight = {
     request: ++generation,
     refill: !!refill.length,
-    start: Math.max(Number(meta.start), start - padding),
-    end: Math.min(
-      Math.max(Number(meta.start) + 1, Number(meta.end)),
-      end + padding,
-    ),
+    start: Math.max(plotTick(meta.start), start - padding),
+    end: Math.min(Math.max(plotTick(meta.start) + 1, plotTick(meta.end)), end + padding),
   };
   if (missing.length)
     status(
@@ -1574,11 +1593,12 @@ function pump() {
         neededIds.length,
       ),
     );
+
   vscode.postMessage({
     type: "query",
     signals: ids,
-    start: inflight.start,
-    end: inflight.end,
+    start: viewportTick(inflight.start),
+    end: viewportTick(inflight.end),
     request: inflight.request,
   });
 }
@@ -1817,17 +1837,59 @@ $("catalogPreview").onclick = () => {
   $("search").value = "";
   setCatalog("", false);
 };
+function plotTick(tick: WaveTick | bigint) {
+  return Number(BigInt(tick) - plotOrigin);
+}
+
+function absoluteTick(position: number) {
+  if (position === start) return windowStart;
+  if (position === end) return windowEnd;
+  return plotOrigin + BigInt(Math.round(position));
+}
+
+function fittedWindow(first: bigint, last: bigint) {
+  const low = BigInt(meta.start);
+  const final = BigInt(meta.end);
+  const high = final > low ? final : low + 1n;
+  const length = last - first;
+  const width = length < 1n ? 1n : length > high - low ? high - low : length;
+  const left = first < low ? low : first > high - width ? high - width : first;
+  return [left, left + width] as const;
+}
+
+function installWindow(first: bigint, last: bigint) {
+  windowStart = first;
+  windowEnd = last;
+  // Preserve file-relative coordinates for ordinary traces. Rebase large
+  // timestamps before converting them to canvas coordinates.
+  const safe = BigInt(Number.MAX_SAFE_INTEGER);
+  const origin = last <= safe ? 0n
+    : plotOrigin !== 0n && first >= plotOrigin && last - plotOrigin <= safe
+      ? plotOrigin : first;
+  if (origin !== plotOrigin) {
+    plotOrigin = origin;
+    data = {};
+    inflight = null;
+    overviews.clear();
+    viewportOverviews.clear();
+    overviewFlight = undefined;
+    uartReads.clear();
+    uartFlight = undefined;
+  }
+  start = Number(first - origin);
+  end = Number(last - origin);
+}
+
 function setWindow(a: number, b: number, defer = false, save = true) {
-  const low = Number(meta.start),
-    high = Math.max(low + 1, Number(meta.end)),
-    length = Math.min(high - low, Math.max(1, b - a)),
-    nextStart = Math.round(Math.max(low, Math.min(a, high - length))),
-    nextEnd = Math.min(high, nextStart + Math.round(length));
-  if (nextStart === start && nextEnd === end) return;
-  panDirection =
-    nextEnd - nextStart === end - start ? Math.sign(nextStart - start) : 0;
-  start = nextStart;
-  end = nextEnd;
+  setAbsoluteWindow(absoluteTick(a), absoluteTick(b), defer, save);
+}
+
+function setAbsoluteWindow(first: bigint, last: bigint, defer = false, save = true) {
+  const [nextStart, nextEnd] = fittedWindow(first, last);
+  if (nextStart === windowStart && nextEnd === windowEnd) return;
+  panDirection = nextEnd - nextStart === windowEnd - windowStart
+    ? Math.sign(Number(nextStart - windowStart)) : 0;
+  installWindow(nextStart, nextEnd);
   clearTimeout(viewportReadTimer);
   viewportReadTimer = 0;
   if (
@@ -1844,6 +1906,19 @@ function setWindow(a: number, b: number, defer = false, save = true) {
   if (defer) scheduleViewport();
   else render();
 }
+function revealTick(tick: bigint) {
+  const width = windowEnd - windowStart;
+  const first = tick - width / 2n;
+  setAbsoluteWindow(first, first + width);
+}
+
+function zoomBetweenCursors() {
+  if (cursorB === null || BigInt(cursorA) === BigInt(cursorB))
+    throw Error(localize("请先设置两个不同位置的游标。"));
+  const [first, last] = cursorRange(cursorA, cursorB);
+  setAbsoluteWindow(BigInt(first), BigInt(last));
+}
+
 function zoom(factor: number, anchor = 0.5, defer = false) {
   const length = (end - start) * factor,
     point = start + (end - start) * anchor;
@@ -1881,13 +1956,13 @@ function updateTimeUnit() {
 const timeScroll = $("timeScroll");
 const timeThumb = $("timeThumb");
 function timeScrollGeometry() {
-  const first = Number(meta.start);
-  const total = Math.max(1, Number(meta.end) - first);
-  const duration = end - start;
-  const ratio = Math.min(1, duration / total);
+  const first = BigInt(meta.start);
+  const total = BigInt(meta.end) - first;
+  const duration = windowEnd - windowStart;
+  const ratio = total ? Math.min(1, Number(duration) / Number(total)) : 1;
   const width = timeScroll.clientWidth;
   const thumbWidth = Math.min(width, Math.max(14, width * ratio));
-  const maxOffset = Math.max(0, total - duration);
+  const maxOffset = total > duration ? total - duration : 0n;
   return {
     first,
     duration,
@@ -1905,20 +1980,20 @@ function updateTimeScroll() {
   bars.style.setProperty("--wave-pan-width", plot.clientWidth + "px");
   if (!meta) return;
   const { first, ratio, thumbWidth, travel, maxOffset } = timeScrollGeometry();
-  const offset = Math.max(0, Math.min(start - first, maxOffset));
+  const offset = windowStart - first;
   timeThumb.style.width = thumbWidth + "px";
-  timeThumb.style.left = (maxOffset ? (offset / maxOffset) * travel : 0) + "px";
+  timeThumb.style.left = (maxOffset ? (Number(offset) / Number(maxOffset)) * travel : 0) + "px";
   timeScroll.setAttribute("aria-valuemin", String(first));
   timeScroll.setAttribute("aria-valuemax", String(first + maxOffset));
   timeScroll.setAttribute("aria-valuenow", String(first + offset));
-  timeScroll.setAttribute("aria-disabled", String(maxOffset === 0));
+  timeScroll.setAttribute("aria-disabled", String(maxOffset === 0n));
   const percentage = (ratio * 100).toLocaleString("zh-CN", {
     maximumSignificantDigits: 3,
   });
   const description = localize(
     "{0} → {1} · 全波形的 {2}%",
-    timeLabel(start),
-    timeLabel(end),
+    timeLabel(windowStart),
+    timeLabel(windowEnd),
     percentage,
   );
   timeScroll.setAttribute("aria-valuetext", description);
@@ -1928,12 +2003,13 @@ function updateTimeScroll() {
 let thumbGrabOffset = 0;
 function panByThumb(event: PointerEvent) {
   const { first, duration, travel, maxOffset } = timeScrollGeometry();
-  if (travel <= 0 || maxOffset === 0) return;
+  if (travel <= 0 || maxOffset === 0n) return;
   const x =
     event.clientX - timeScroll.getBoundingClientRect().left - thumbGrabOffset;
   const fraction = Math.min(1, Math.max(0, x / travel));
-  const nextStart = first + Math.round(fraction * maxOffset);
-  setWindow(nextStart, nextStart + duration, true);
+  const offset = fraction === 1 ? maxOffset : BigInt(Math.round(fraction * Number(maxOffset)));
+  const nextStart = first + offset;
+  setAbsoluteWindow(nextStart, nextStart + duration, true);
 }
 
 timeScroll.onpointerdown = (event) => {
@@ -1953,12 +2029,12 @@ timeScroll.onpointerup = timeScroll.onpointermove;
 timeScroll.onkeydown = (event) => {
   if (!meta) return;
   const { first, duration, maxOffset } = timeScrollGeometry();
-  const step = Math.max(1, Math.round(duration / 10));
-  const destinations: Record<string, number> = {
-    ArrowLeft: start - step,
-    ArrowRight: start + step,
-    PageUp: start - duration,
-    PageDown: start + duration,
+  const step = duration < 10n ? 1n : (duration + 5n) / 10n;
+  const destinations: Record<string, bigint> = {
+    ArrowLeft: windowStart - step,
+    ArrowRight: windowStart + step,
+    PageUp: windowStart - duration,
+    PageDown: windowStart + duration,
     Home: first,
     End: first + maxOffset,
   };
@@ -1966,7 +2042,7 @@ timeScroll.onkeydown = (event) => {
   event.preventDefault();
   event.stopPropagation();
   const next = destinations[event.key];
-  setWindow(next, next + duration);
+  setAbsoluteWindow(next, next + duration);
 };
 
 const signalNames = $("names");
@@ -2272,7 +2348,7 @@ function render() {
     const raw = cursorValue(s);
     const rawValue = formatSignal(raw, s);
     const decoded =
-      uartLabelAt(s, cursorA) ||
+      uartLabelAt(s, plotTick(cursorA)) ||
       (showDecodedValues.checked &&
         s.decoder &&
         decodeWord(s.decoder, WaveSignal.project(raw, s), s.width));
@@ -2354,24 +2430,27 @@ function render() {
   updateNameScroll(rows);
   updateTimeScroll();
   updateTimeUnit();
-  const cursorDetails = `A: ${timeLabel(cursorA)}${cursorB == null ? localize(" · Shift+单击设置 B") : `   B: ${timeLabel(cursorB)}   Δ: ${timeLabel(Math.abs(cursorA - cursorB), true)}`}`;
+  const cursorTicks = cursorB === null ? null : cursorRange(cursorA, cursorB);
+  const cursorDelta = cursorTicks ? BigInt(cursorTicks[1]) - BigInt(cursorTicks[0]) : 0n;
+  const cursorOffscreen = BigInt(cursorA) < windowStart || BigInt(cursorA) > windowEnd;
+  const cursorDetails = `A: ${timeLabel(cursorA)}${cursorB == null ? localize(" · Shift+单击设置 B") : `   B: ${timeLabel(cursorB)}   Δ: ${timeLabel(cursorDelta, true)}`}`;
   $("cursors").textContent =
     (cursorB == null
       ? ""
-      : `Δ: ${timeLabel(Math.abs(cursorA - cursorB), true)}`) +
-    (cursorA < start || cursorA > end ? localize(" · A 在视窗外") : "");
-  $("cursors").classList.toggle("offscreen", cursorA < start || cursorA > end);
+      : `Δ: ${timeLabel(cursorDelta, true)}`) +
+    (cursorOffscreen ? localize(" · A 在视窗外") : "");
+  $("cursors").classList.toggle("offscreen", cursorOffscreen);
   $("cursors").title = cursorDetails;
   if (document.activeElement !== $("cursorAInput"))
-    $("cursorAInput").value = String(cursorA / displayFactor);
+    $("cursorAInput").value = displayWaveTick(cursorA, displayFactor);
   if (document.activeElement !== $("cursorBInput"))
     $("cursorBInput").value =
-      cursorB == null ? "" : String(cursorB / displayFactor);
+      cursorB == null ? "" : displayWaveTick(cursorB, displayFactor);
   $("range").textContent =
     meta?.axis === "frequency" || meta?.axis === "sweep"
-      ? timeLabel(start) + " → " + timeLabel(end)
-      : `${start / displayFactor} → ${end / displayFactor} × ${displayScale || meta?.scale || "tick"}`;
-  $("range").title = `${timeLabel(start)} → ${timeLabel(end)}`;
+      ? timeLabel(windowStart) + " → " + timeLabel(windowEnd)
+      : `${displayWaveTick(waveTick(windowStart), displayFactor)} → ${displayWaveTick(waveTick(windowEnd), displayFactor)} × ${displayScale || meta?.scale || "tick"}`;
+  $("range").title = `${timeLabel(windowStart)} → ${timeLabel(windowEnd)}`;
   draw();
   refreshNeeded();
   window.waveHover?.refresh();
@@ -2394,7 +2473,7 @@ function draw() {
   ctx.fillStyle = theme.background;
   ctx.fillRect(0, 0, width, height);
   ctx.font = "11px monospace";
-  const x = (t) => ((Number(t) - start) / (end - start)) * width;
+  const x = (position: number) => (position - start) / (end - start) * width;
   const stepBase =
     10 **
     Math.floor(
@@ -2405,8 +2484,11 @@ function draw() {
     stepBase * (desired > 5 ? 10 : desired > 2 ? 5 : desired > 1 ? 2 : 1);
   ctx.strokeStyle = theme.grid;
   ctx.fillStyle = theme.foreground;
-  for (let t = Math.ceil(start / step) * step; t <= end; t += step) {
-    const px = x(t);
+  const spacing = BigInt(step);
+  const firstGrid = (windowStart + spacing - 1n) / spacing * spacing;
+  const lastGrid = windowEnd;
+  for (let t = firstGrid; t <= lastGrid; t += spacing) {
+    const px = x(plotTick(t));
     ctx.beginPath();
     ctx.moveTo(px, DEFAULT_ROW_HEIGHT);
     ctx.lineTo(px, height);
@@ -2414,7 +2496,9 @@ function draw() {
     ctx.fillText(
       meta?.axis === "frequency" || meta?.axis === "sweep"
         ? timeLabel(t)
-        : Number((t / displayFactor).toPrecision(6)).toString(),
+        : t <= BigInt(Number.MAX_SAFE_INTEGER)
+          ? Number((Number(t) / displayFactor).toPrecision(6)).toString()
+          : displayWaveTick(t, displayFactor),
       px + 4,
       20,
     );
@@ -2645,39 +2729,83 @@ function draw() {
     }
   }
   ctx.restore();
+  if (simulationBreakpoints.length && meta && meta.axis !== "frequency" && meta.axis !== "sweep") {
+    const scale = Math.round(scaleSeconds(meta.scale) * 1e15);
+    if (scale > 0) {
+      const color = getComputedStyle(document.body)
+        .getPropertyValue("--vscode-debugIcon-breakpointForeground").trim() || "#e05252";
+      ctx.save();
+      ctx.fillStyle = ctx.strokeStyle = color;
+      for (const breakpoint of simulationBreakpoints) {
+        if (!breakpoint.enabled || breakpoint.kind !== "absolute") continue;
+        const tick = Number(breakpoint.timeFs) / scale;
+        if (tick < start || tick > end) continue;
+        const position = x(tick);
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.moveTo(position, 11);
+        ctx.lineTo(position, height);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(position, 8, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
   for (const [t, color, label] of [
     [cursorA, theme.cursorA, "A"],
     [cursorB, theme.cursorB, "B"],
-  ]) {
-    if (t == null || t < start || t > end) continue;
+  ] as const) {
+    if (t == null || BigInt(t) < windowStart || BigInt(t) > windowEnd) continue;
+    const position = x(plotTick(t));
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.moveTo(x(t), 0);
-    ctx.lineTo(x(t), height);
+    ctx.moveTo(position, 0);
+    ctx.lineTo(position, height);
     ctx.stroke();
-    ctx.fillText(label, x(t) + 3, 30);
+    ctx.fillText(label, position + 3, 30);
   }
   if (markersVisible) {
     for (const m of markers) {
-      if (m.name === "B" || m.time < start || m.time > end) continue;
+      if (m.name === "B" || BigInt(m.time) < windowStart || BigInt(m.time) > windowEnd) continue;
       ctx.save();
       ctx.strokeStyle = m.color || colors[0];
       ctx.fillStyle = m.color || colors[0];
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
-      ctx.moveTo(x(m.time), 28);
-      ctx.lineTo(x(m.time), height);
+      ctx.moveTo(x(plotTick(m.time)), 28);
+      ctx.lineTo(x(plotTick(m.time)), height);
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.beginPath();
-      ctx.arc(x(m.time), 28, 2.5, 0, Math.PI * 2);
+      ctx.arc(x(plotTick(m.time)), 28, 2.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
   }
   amplitude.update(amplitudeGeometry, timelineHeight);
   window.waveMarkers?.render();
+  const bounds = $("transactionBoundaryLayer");
+  if (transactionBoundaries.length || bounds.childElementCount) {
+    bounds.replaceChildren(...transactionBoundaries.flatMap(({ tick, label, caption }, index) => {
+      if (tick < windowStart || tick > windowEnd) return [];
+      const position = Math.min(x(plotTick(tick)), width - 1);
+      const guide = document.createElement("div");
+      guide.className = "transactionBoundary";
+      guide.dataset.tick = String(tick);
+      guide.style.left = position + "px";
+      const text = document.createElement("span");
+      text.textContent = caption;
+      text.setAttribute("aria-label", label + " · " + timeLabel(tick));
+      text.classList.toggle("alignLeft", width - position < 46 || (index === 0 && position >= 46));
+      if (index === 1 && width < 180) text.style.top = "15px";
+      guide.append(text);
+      return [guide];
+    }));
+  }
   if (!chosen.length) {
     ctx.fillStyle = theme.foreground;
     ctx.fillText(
@@ -2745,12 +2873,8 @@ function editAnalogScale() {
     "时间窗（{0}）",
     displayScale || meta?.scale || "tick",
   );
-  $("analogScaleStart").value = String(
-    (scale?.mode === "window" ? scale.start : start) / displayFactor,
-  );
-  $("analogScaleEnd").value = String(
-    (scale?.mode === "window" ? scale.end : end) / displayFactor,
-  );
+  $("analogScaleStart").value = displayWaveTick(scale?.mode === "window" ? scale.start : windowStart, displayFactor);
+  $("analogScaleEnd").value = displayWaveTick(scale?.mode === "window" ? scale.end : windowEnd, displayFactor);
   updateScaleFields();
   scaleDialog.showModal();
 }
@@ -2773,23 +2897,19 @@ $("analogScaleForm").onsubmit = (event) => {
       break;
     }
     case "window": {
-      const first = Math.round(
-        $("analogScaleStart").valueAsNumber * displayFactor,
-      );
-      const last = Math.round(
-        $("analogScaleEnd").valueAsNumber * displayFactor,
-      );
+      const first = displayToWaveTick($("analogScaleStart").value.trim(), displayFactor);
+      const last = displayToWaveTick($("analogScaleEnd").value.trim(), displayFactor);
       if (
-        !Number.isSafeInteger(first) ||
-        !Number.isSafeInteger(last) ||
+        first === undefined ||
+        last === undefined ||
         first >= last ||
-        first < Number(meta.start) ||
-        last > Number(meta.end)
+        first < BigInt(meta.start) ||
+        last > BigInt(meta.end)
       ) {
         error.textContent = localize("请选择波形范围内有效的起止时间。");
         return;
       }
-      signal.analogScale = { mode: "window", start: first, end: last };
+      signal.analogScale = { mode: "window", start: waveTick(first), end: waveTick(last) };
       break;
     }
     case "cursors":
@@ -2835,10 +2955,7 @@ function action(name) {
   if (!meta) return;
   const len = end - start;
   if (name === "fit")
-    setWindow(
-      Number(meta.start),
-      Math.max(Number(meta.start) + 1, Number(meta.end)),
-    );
+    setAbsoluteWindow(BigInt(meta.start), BigInt(meta.end));
   else if (name === "in") zoom(0.5);
   else if (name === "out") zoom(2);
   else if (name === "left") setWindow(start - len * 0.3, end - len * 0.3);
@@ -2851,7 +2968,7 @@ function action(name) {
     request();
   } else if (name === "between") {
     if (cursorB !== null && cursorA !== cursorB)
-      setWindow(Math.min(cursorA, cursorB), Math.max(cursorA, cursorB));
+      zoomBetweenCursors();
   } else if (name === "source") source();
   else if (name === "rtlTraceSchematic")
     vscode.postMessage({ type: "rtlTraceSchematic" });
@@ -2912,10 +3029,7 @@ function action(name) {
       })),
       range:
         cursorB !== null && cursorA !== cursorB
-          ? [
-              String(Math.min(cursorA, cursorB)),
-              String(Math.max(cursorA, cursorB)),
-            ]
+          ? cursorRange(cursorA, cursorB).map(String)
           : undefined,
     });
   } else if (name === "analogScale") {
@@ -2970,10 +3084,10 @@ function action(name) {
     const events = chosen[active] ? eventsForSignal(chosen[active]) : [];
     const next =
       name === "next"
-        ? events.find((e) => Number(e[0]) > cursorA)
-        : events.findLast((e) => Number(e[0]) < cursorA);
+        ? events.find((e) => plotOrigin + BigInt(e[0]) > BigInt(cursorA))
+        : events.findLast((e) => plotOrigin + BigInt(e[0]) < BigInt(cursorA));
     if (next && Number(next[0]) >= start && Number(next[0]) <= end) {
-      cursorA = Number(next[0]);
+      cursorA = waveTick(plotOrigin + BigInt(next[0]));
       persist();
       render();
       return cursorA;
@@ -3017,8 +3131,8 @@ canvas.onpointerdown = (e) => {
   const t = Math.round(
     start + ((e.clientX - rect.left) / rect.width) * (end - start),
   );
-  if (e.shiftKey) cursorB = t;
-  else cursorA = t;
+  if (e.shiftKey) cursorB = viewportTick(t);
+  else cursorA = viewportTick(t);
   persist();
   render();
 };
@@ -3240,11 +3354,9 @@ window.addEventListener("message", async (e) => {
     document.querySelector<HTMLButtonElement>(
       '[data-action="selectBackend"]',
     ).disabled = !msg.canSelectBackend;
-    start = Number.isFinite(saved.start) ? saved.start : Number(msg.start);
-    end = Number.isFinite(saved.end)
-      ? saved.end
-      : Math.max(start + 1, Number(msg.end));
-    cursorA = saved.cursorA ?? start;
+    plotOrigin = 0n;
+    installWindow(...fittedWindow(BigInt(saved.start ?? msg.start), BigInt(saved.end ?? msg.end)));
+    cursorA = saved.cursorA ?? waveTick(BigInt(msg.start));
     cursorB = saved.cursorB ?? null;
     radix = saved.radix || "hex";
     $("radix").value = radix;
@@ -3265,14 +3377,23 @@ window.addEventListener("message", async (e) => {
     renderTree();
     request();
   } else if (msg.type === "liveSamples" && meta) {
-    const previous = Number(meta.end);
-    const latest = Number(msg.end);
-    if (!Number.isSafeInteger(latest) || latest < previous) return;
+    const previous = BigInt(meta.end);
+    const latest = parseWaveTick(msg.end);
+    if (latest === undefined || latest < previous) return;
     meta = { ...meta, end: msg.end };
-    showLiveState(msg.state);
+    if (msg.added?.length) {
+      meta.total = msg.total;
+      catalog.pages.clear();
+      catalog.flight = null;
+      catalog.revision = ++searchRequest;
+      catalog.total = catalog.query ? 0 : meta.total;
+      renderTree();
+      await uiAction("addSignals", { signals: msg.added });
+    }
+    showLiveState(msg.state, msg.timeSlotEntry, msg.signalChangeTick);
     if (msg.changed) {
       for (const [id, read] of Object.entries(data))
-        if (read.end >= previous) delete data[id];
+        if (absoluteTick(read.end) >= previous) delete data[id];
       inflight = cursorFlight = null;
       cursorValues = {};
       overviews.clear();
@@ -3282,11 +3403,11 @@ window.addEventListener("message", async (e) => {
       uartFlight = undefined;
       measurements.invalidate();
       for (const [id, lane] of decoderLanes) {
-        if (lane.pending && lane.pending.last > BigInt(previous)) {
+        if (lane.pending && lane.pending.last > previous) {
           cancelDecoder(id);
           lane.key = undefined;
         }
-        if (lane.cached && lane.cached.last > BigInt(previous)) {
+        if (lane.cached && lane.cached.last > previous) {
           lane.cached = undefined;
           lane.key = undefined;
         }
@@ -3334,7 +3455,7 @@ window.addEventListener("message", async (e) => {
           : msg.view,
       );
     if (msg.live) {
-      followLiveEnd(Number(meta.end));
+      followLiveEnd(BigInt(meta.end));
       render();
     }
   } else if (msg.type === "ui") {
@@ -3384,8 +3505,8 @@ window.addEventListener("message", async (e) => {
       const pending = lane.pending;
       if (!pending) return;
       lane.pending = undefined;
-      const first = BigInt(start),
-        last = BigInt(end) + (end === Number(meta.end) ? 1n : 0n);
+      const first = windowStart,
+        last = windowEnd === BigInt(meta.end) ? windowEnd + 1n : windowEnd;
       if (
         (msg.error || msg.decoded.truncated) &&
         !pending.exact &&
@@ -3455,12 +3576,13 @@ window.addEventListener("message", async (e) => {
     }
   } else if (msg.type === "overview") {
     if (!overviewFlight || msg.request !== overviewFlight.request) return;
-    overviews.set(overviewFlight.key, msg.error ? null : msg.result);
+    const bins = msg.error ? null : plotOverview(msg.result);
+    overviews.set(overviewFlight.key, bins);
     const { range } = overviewFlight;
     if (
       prefetchTime &&
       range.bins > 1 &&
-      msg.result?.length &&
+      bins?.length &&
       retainedIds.has(range.signal)
     ) {
       const recent = (viewportOverviews.get(range.signal) ?? []).filter(
@@ -3468,7 +3590,7 @@ window.addEventListener("message", async (e) => {
           entry.range.start !== range.start || entry.range.end !== range.end,
       );
       viewportOverviews.set(range.signal, [
-        { range, bins: msg.result },
+        { range, bins },
         ...recent.slice(0, 2),
       ]);
     }
@@ -3482,7 +3604,7 @@ window.addEventListener("message", async (e) => {
       const { id, through } = uartFlight;
       uartFlight = undefined;
       const block = msg.result[id] as Block;
-      if (block) uartReads.set(id, { through, block, decoded: new WeakMap() });
+      if (block) uartReads.set(id, { through, block: plotBlock(block), decoded: new WeakMap() });
       render();
       return;
     }
@@ -3494,7 +3616,7 @@ window.addEventListener("message", async (e) => {
           if (retainedIds.has(id))
             cursorValues[id] = {
               time: cursorA,
-              value: block.events[valueAt(block.events, cursorA)]?.[1],
+              value: block.truncated ? undefined : block.events.at(-1)?.[1],
             };
       }
       render();
@@ -3507,7 +3629,7 @@ window.addEventListener("message", async (e) => {
         if (!retainedIds.has(id)) continue;
         const refill = range.refill && range.start <= start && range.end >= end;
         if (!refill && !needsData(id)) continue;
-        data[id] = { start: range.start, end: range.end, block };
+        data[id] = { start: range.start, end: range.end, block: plotBlock(block) };
       }
     }
     inflight = null;
@@ -3545,6 +3667,14 @@ function appendLog(text) {
   log.textContent = (log.textContent + "\n" + text).slice(-20000);
   log.scrollTop = log.scrollHeight;
 }
+function viewportTick(value: number) {
+  if (!meta) return value;
+  const tick = absoluteTick(value);
+  const first = BigInt(meta.start);
+  const last = BigInt(meta.end);
+  return waveTick(tick < first ? first : tick > last ? last : tick);
+}
+
 function snapshot(): WaveState & { chosen: Signal[] } {
   return {
     virtualDefinitions,
@@ -3557,11 +3687,12 @@ function snapshot(): WaveState & { chosen: Signal[] } {
     activeGroup,
     chosen,
     radix,
-    start,
-    end,
+    start: viewportTick(start),
+    end: viewportTick(end),
     cursorA,
     cursorB,
     markers,
+    ...(simulationBreakpoints.length ? { simulationBreakpoints } : {}),
     markersVisible,
     tooltipEnabled,
     showInlineTags: showInlineTags.checked,
@@ -3580,6 +3711,41 @@ function snapshot(): WaveState & { chosen: Signal[] } {
 }
 async function uiAction(name, p) {
   if (name === "snapshot") return snapshot();
+  if (name === "markTransactionBoundaries") {
+    const startTick = parseWaveTick(p.start);
+    const endTick = parseWaveTick(p.end);
+    transactionBoundaries = startTick === undefined ? [] : [{
+      tick: startTick,
+      label: localize(endTick === startTick ? "Transaction time" : "Transaction start"),
+      caption: localize(endTick === startTick ? "Instant" : "Start"),
+    }];
+    if (endTick !== undefined && startTick !== undefined && endTick > startTick)
+      transactionBoundaries.push({ tick: endTick, label: localize("Transaction end"), caption: localize("End") });
+    draw();
+    return true;
+  }
+  if (name === "setProtocolVerificationLink") {
+    const instances = decoderInstances.map(instance =>
+      instance.instanceId === p.instanceId ? { ...instance, verificationLink: p.link } : instance);
+    if (!validDecoderInstances(instances)) throw Error("Invalid verification link.");
+    decoderInstances = instances;
+    publishProjectState();
+    persist();
+    return snapshot();
+  }
+  if (name === "selectProtocolTransaction") {
+    const lane = decoderLanes.get(p.instanceId);
+    if (!lane) return false;
+    lane.view.selectLinked(p.key, BigInt(p.start), BigInt(p.end));
+    return true;
+  }
+  if (name === "simulationBreakpoints") {
+    simulationBreakpoints = p.items;
+    publishProjectState();
+    persist();
+    draw();
+    return 1;
+  }
   if (name === "decoderAttach") {
     const instances = [...decoderInstances, p];
     if (!validDecoderInstances(instances))
@@ -3645,7 +3811,7 @@ async function uiAction(name, p) {
       .filter((row) => row.index !== undefined)
       .map((row) => chosen[row.index]);
     const selected = explicit.length ? explicit : displayed;
-    return { start, end, cursorA, cursorB, selected, displayed, markers };
+    return { start: viewportTick(start), end: viewportTick(end), cursorA, cursorB, selected, displayed, markers };
   }
   if (name === "renderClipImage")
     return renderClipImage(p, busLabelMode, showDecodedValues.checked);
@@ -3673,12 +3839,13 @@ async function uiAction(name, p) {
     collapsedGroups = new Set(p.collapsedGroups || []);
     activeGroup = p.activeGroup || "";
     signalFilter = p.signalFilter || "";
-    cursorA = p.cursorA;
-    cursorB = p.cursorB ?? null;
+    cursorA = waveTick(BigInt(p.cursorA));
+    cursorB = p.cursorB == null ? null : waveTick(BigInt(p.cursorB));
     radix = p.radix || "hex";
     displayScale = p.displayScale || null;
     displayFactor = p.displayFactor || 1;
     markers = p.markers || [];
+    simulationBreakpoints = p.simulationBreakpoints || [];
     markersVisible = p.markersVisible !== false;
     applyValueDisplay(p);
     setTooltip(p.tooltipEnabled !== false);
@@ -3697,7 +3864,7 @@ async function uiAction(name, p) {
       selectedKeys = new Set(p.dockSelection.keys);
     }
     rebuildRows();
-    setWindow(p.start, p.end);
+    setAbsoluteWindow(BigInt(p.start), BigInt(p.end));
     $("tracks").scrollTop = p.dockSelection?.scrollTop ?? p.scrollTop ?? 0;
     render();
     if (p.projectBaseline) publishProjectState(true);
@@ -3846,22 +4013,21 @@ async function uiAction(name, p) {
     return busLabelMode;
   }
   if (name === "cursor") {
-    cursorA = p.time;
-    if (p.reveal && (cursorA < start || cursorA > end)) {
-      const width = Math.max(1, end - start);
-      setWindow(cursorA - width / 2, cursorA + width / 2);
-    }
+    const requested = parseWaveTick(p.time);
+    if (requested === undefined || requested < BigInt(meta.start) || requested > BigInt(meta.end))
+      throw Error(localize("游标时间超出波形范围。"));
+    cursorA = waveTick(requested);
+    if (p.reveal && (requested < windowStart || requested > windowEnd))
+      revealTick(requested);
     persist();
     render();
     return 1;
   }
   if (name === "marker") {
-    if (
-      !Number.isSafeInteger(p.time) ||
-      p.time < Number(meta.start) ||
-      p.time > Number(meta.end)
-    )
+    const requested = parseWaveTick(p.time);
+    if (requested === undefined || requested < BigInt(meta.start) || requested > BigInt(meta.end))
       throw Error(localize("标记时间超出波形范围"));
+    const time = waveTick(requested);
     const name = String(p.name || "B").trim();
     if (!name || name.length > 120)
       throw Error(localize("标记名称应为 1–120 个字符"));
@@ -3875,16 +4041,15 @@ async function uiAction(name, p) {
     if (!item) {
       if (markers.length >= 2000)
         throw Error(localize("最多支持 2000 个时间标记"));
-      item = { name, time: p.time };
+      item = { name, time };
       markers.push(item);
     }
     item.name = name;
-    item.time = p.time;
+    item.time = time;
     if (/^#[0-9a-f]{6}$/i.test(p.color || "")) item.color = p.color;
-    if (!p.independent || name === "B") cursorB = p.time;
-    if (!p.keepView && (p.time < start || p.time > end)) {
-      const half = (end - start) / 2;
-      setWindow(p.time - half, p.time + half);
+    if (!p.independent || name === "B") cursorB = time;
+    if (!p.keepView && (requested < windowStart || requested > windowEnd)) {
+      revealTick(requested);
     } else {
       persist();
       render();
@@ -3898,13 +4063,13 @@ async function uiAction(name, p) {
     return 1;
   }
   if (name === "window") {
-    setWindow(p.start, p.end);
+    setAbsoluteWindow(BigInt(p.start), BigInt(p.end));
     return 1;
   }
   if (name === "between") {
     if (cursorB == null || cursorA === cursorB)
       throw new Error("Set distinct cursor and marker first");
-    setWindow(Math.min(cursorA, cursorB), Math.max(cursorA, cursorB));
+    zoomBetweenCursors();
     return 1;
   }
   if (name === "timeUnit") {
@@ -4198,7 +4363,25 @@ vscode.postMessage({ type: "ready" });
   const menu = $("contextMenu");
   function showMenu(x, y) {
     menu.replaceChildren();
+    const rect = canvas.getBoundingClientRect();
+    const inPlot = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    const row = inPlot && y >= rect.top + timelineHeight
+      ? displayRows[rowAtPixel(y - rect.top - timelineHeight + $("tracks").scrollTop)]
+      : undefined;
+    const signal = row?.index === undefined ? undefined : chosen[row.index];
+    const breakpointTime = inPlot ? viewportTick(tick(x)) : cursorA;
     for (const [label, run] of [
+      ...(meta?.axis === "frequency" || meta?.axis === "sweep" ? [] : [
+        [localize("在此处设置仿真断点…"), () => vscode.postMessage({
+          type: "simulationBreakpoint",
+          tick: breakpointTime,
+          signal,
+        })],
+        [localize("管理仿真断点…"), () => vscode.postMessage({ type: "manageSimulationBreakpoints" })],
+        [localize("从此处反向调试仿真…"), () => vscode.postMessage({
+          type: "reverseFromWaveform", tick: breakpointTime, signal,
+        })],
+      ] as const),
       [localize("在 A 处添加时间标记…"), () => editMarker()],
       [localize("管理时间标记…"), () => manageMarkers()],
       [localize("拼接 / 逻辑虚拟信号…"), () => editVirtual()],
@@ -4222,8 +4405,7 @@ vscode.postMessage({ type: "ready" });
       [
         localize("定位到 A 游标"),
         () => {
-          const half = (end - start) / 2;
-          setWindow(cursorA - half, cursorA + half);
+          revealTick(BigInt(cursorA));
         },
       ],
       [localize("上一边沿"), () => action("prev")],
@@ -4452,7 +4634,7 @@ vscode.postMessage({ type: "ready" });
   function namedMarkers() {
     return markers
       .filter((m) => m.name !== "B")
-      .sort((a, b) => a.time - b.time || a.name.localeCompare(b.name));
+      .sort((a, b) => Math.sign(Number(BigInt(a.time) - BigInt(b.time))) || a.name.localeCompare(b.name));
   }
   function editMarker(item = null) {
     editedMarker = item?.name || null;
@@ -4460,7 +4642,7 @@ vscode.postMessage({ type: "ready" });
     let n = 1;
     while (markers.some((m) => m.name === "M" + n)) n++;
     $("markerName").value = item?.name || "M" + n;
-    $("markerTime").value = String((item?.time ?? cursorA) / displayFactor);
+    $("markerTime").value = displayWaveTick(item?.time ?? cursorA, displayFactor);
     const swatch = document.createElement("canvas").getContext("2d");
     swatch.fillStyle = colors[0] || "#4ec9b0";
     $("markerColor").value =
@@ -4479,16 +4661,15 @@ vscode.postMessage({ type: "ready" });
     try {
       const name = $("markerName").value.trim(),
         text = $("markerTime").value.trim().replace(/[,_]/g, ""),
-        rawTime = Number(text) * displayFactor,
-        time = Math.round(rawTime);
-      if (!Number.isFinite(rawTime) || Math.abs(rawTime - time) > 1e-5)
+        time = displayToWaveTick(text, displayFactor);
+      if (time === undefined)
         throw Error(localize("时间无法精确表示为波形 tick"));
       if (!text || !name || name === "A" || name === "B")
         throw Error(localize("请输入有效时间，名称请避开游标 A/B"));
       if (!editedMarker && markers.some((m) => m.name === name))
         throw Error(localize("标记名称已存在，请编辑现有标记或换一个名称"));
       await uiAction("marker", {
-        time,
+        time: waveTick(time),
         name,
         oldName: editedMarker,
         color: $("markerColor").value,
@@ -4502,9 +4683,8 @@ vscode.postMessage({ type: "ready" });
   };
   function goMarker(m) {
     cursorA = m.time;
-    if (m.time < start || m.time > end) {
-      const half = (end - start) / 2;
-      setWindow(m.time - half, m.time + half);
+    if (BigInt(m.time) < windowStart || BigInt(m.time) > windowEnd) {
+      revealTick(BigInt(m.time));
     } else {
       persist();
       render();
@@ -4514,8 +4694,8 @@ vscode.postMessage({ type: "ready" });
     const sorted = namedMarkers(),
       item =
         direction > 0
-          ? sorted.find((m) => m.time > cursorA)
-          : sorted.findLast((m) => m.time < cursorA);
+          ? sorted.find((m) => BigInt(m.time) > BigInt(cursorA))
+          : sorted.findLast((m) => BigInt(m.time) < BigInt(cursorA));
     if (item) goMarker(item);
     else status(localize("这个方向没有更多时间标记"), "warn");
   }
@@ -4573,8 +4753,8 @@ vscode.postMessage({ type: "ready" });
     const signature = JSON.stringify([
       markers,
       markersVisible,
-      start,
-      end,
+      String(windowStart),
+      String(windowEnd),
       $("canvas").clientWidth,
       displayFactor,
       displayScale,
@@ -4590,23 +4770,23 @@ vscode.postMessage({ type: "ready" });
       return;
     }
     const width = $("canvas").clientWidth,
-      items = namedMarkers().filter((m) => m.time >= start && m.time <= end),
+      items = namedMarkers().filter((m) => BigInt(m.time) >= windowStart && BigInt(m.time) <= windowEnd),
       grouped = [];
     for (const m of items) {
       const group = grouped.at(-1);
       if (
         group &&
-        Math.abs(((m.time - group.time) / (end - start)) * width) < 20
+        Math.abs((Number(BigInt(m.time) - BigInt(group.time)) / (end - start)) * width) < 20
       )
         group.items.push(m);
       else grouped.push({ time: m.time, items: [m] });
     }
     grouped.forEach((group, i) => {
       const m = group.items[0],
-        left = ((m.time - start) / (end - start)) * width,
+        left = ((plotTick(m.time) - start) / (end - start)) * width,
         next = grouped[i + 1],
         available =
-          (next ? ((next.time - start) / (end - start)) * width : width) -
+          (next ? ((plotTick(next.time) - start) / (end - start)) * width : width) -
           left -
           3;
       const button = document.createElement("button");
@@ -4640,15 +4820,7 @@ vscode.postMessage({ type: "ready" });
         origin = null;
         draggingMarker = false;
         if (Math.abs(delta) > 3) {
-          const time = Math.round(
-            Math.max(
-              Number(meta.start),
-              Math.min(
-                Number(meta.end),
-                m.time + (delta / width) * (end - start),
-              ),
-            ),
-          );
+          const time = viewportTick(plotTick(m.time) + delta / width * (end - start));
           uiAction("marker", { ...m, time, keepView: true, independent: true });
         } else {
           goMarker(m);
@@ -5144,8 +5316,8 @@ vscode.postMessage({ type: "ready" });
   }
   async function eventReport() {
     const selected = selectedSignals().map((s) => ({ ...s })),
-      a = start,
-      b = end;
+      a = viewportTick(start),
+      b = viewportTick(end);
     const rows = [
       ["Signal", "Time (" + (meta?.scale || "tick") + ")", "Value"].join("\t"),
     ];
@@ -5211,8 +5383,8 @@ vscode.postMessage({ type: "ready" });
       vscode.postMessage({
         type: "query",
         signals,
-        start: Math.floor(a),
-        end: Math.ceil(b),
+        start: a,
+        end: b,
         request,
         report: true,
         limit: Math.max(2, Math.floor(5000 / signals.length)),
@@ -5309,21 +5481,17 @@ vscode.postMessage({ type: "ready" });
   ] as const)
     $(id).onchange = () => {
       if (!meta) return;
-      const ticks = Number($(id).value.replace(/[,_]/g, "")) * displayFactor;
-      const value = Math.round(ticks);
-      if (
-        !Number.isSafeInteger(value) ||
-        Math.abs(ticks - value) > 1e-5 ||
-        value < Number(meta.start) ||
-        value > Number(meta.end)
-      ) {
+      const input = $(id).value.replace(/[,_]/g, "").trim();
+      const value = displayToWaveTick(input, displayFactor);
+      if (value === undefined || value < BigInt(meta.start) || value > BigInt(meta.end)) {
         const cursor = isB ? cursorB : cursorA;
-        $(id).value = cursor == null ? "" : String(cursor / displayFactor);
+        $(id).value = cursor == null ? "" : displayWaveTick(cursor, displayFactor);
         return;
       }
-      $(id).value = String(value / displayFactor);
-      if (isB) cursorB = value;
-      else cursorA = value;
+      const tick = waveTick(value);
+      $(id).value = displayWaveTick(tick, displayFactor);
+      if (isB) cursorB = tick;
+      else cursorA = tick;
       persist();
       render();
     };
@@ -5354,7 +5522,7 @@ vscode.postMessage({ type: "ready" });
       });
       return;
     }
-    pointer = { x: e.clientX, start, end, button: e.button, shift: e.shiftKey };
+    pointer = { x: e.clientX, start, end, origin: plotOrigin, button: e.button, shift: e.shiftKey };
     if (e.button !== 0) e.preventDefault();
   };
   canvas.onpointermove = (e) => {
@@ -5365,7 +5533,9 @@ vscode.postMessage({ type: "ready" });
         pointer.panning = true;
         const shift =
           (-dx / canvas.clientWidth) * (pointer.end - pointer.start);
-        setWindow(pointer.start + shift, pointer.end + shift, true);
+        const ticks = BigInt(Math.round(shift));
+        setAbsoluteWindow(pointer.origin + BigInt(pointer.start) + ticks,
+          pointer.origin + BigInt(pointer.end) + ticks, true);
       }
       return;
     }
@@ -5391,14 +5561,15 @@ vscode.postMessage({ type: "ready" });
           b = tick(e.clientX);
         if (a !== b) setWindow(Math.min(a, b), Math.max(a, b));
       } else {
-        if (p.shift) cursorB = tick(e.clientX);
-        else cursorA = tick(e.clientX);
+        if (p.shift) cursorB = viewportTick(tick(e.clientX));
+        else cursorA = viewportTick(tick(e.clientX));
         persist();
         render();
       }
     } else if (p.panning || Math.abs(dx) > 5) {
       const shift = (-dx / canvas.clientWidth) * (p.end - p.start);
-      setWindow(p.start + shift, p.end + shift);
+      const ticks = BigInt(Math.round(shift));
+      setAbsoluteWindow(p.origin + BigInt(p.start) + ticks, p.origin + BigInt(p.end) + ticks);
     } else if (p.button === 2) showMenu(e.clientX, e.clientY);
   };
   canvas.onpointercancel = () => {
@@ -5453,11 +5624,12 @@ vscode.postMessage({ type: "ready" });
     return {
       signal,
       time,
+      tick: viewportTick(time),
       x: e.clientX,
       y: e.clientY,
       plotX: e.clientX - rect.left,
       rowY: timelineHeight + rowOffsets[position] - $("tracks").scrollTop,
-      window: start + ":" + end,
+      window: windowStart + ":" + windowEnd,
     };
   }
   function hoverBlock(hit) {
@@ -5466,12 +5638,12 @@ vscode.postMessage({ type: "ready" });
       const events = read.block.events;
       return { raw: sampleValue(events, hit.time, hit.signal) };
     }
-    return hoverCache.get(hit.signal.id + ":" + hit.time);
+    return hoverCache.get(hit.signal.id + ":" + hit.tick);
   }
   function showHover() {
     if (!hover) return;
     const hit = hover;
-    if (hit.window !== start + ":" + end) {
+    if (hit.window !== windowStart + ":" + windowEnd) {
       hideHover();
       return;
     }
@@ -5500,9 +5672,9 @@ vscode.postMessage({ type: "ready" });
     time.textContent =
       axisName +
       " " +
-      timeLabel(hit.time) +
+      timeLabel(hit.tick) +
       " · ΔA " +
-      timeLabel(hit.time - cursorA, true);
+      timeLabel(BigInt(hit.tick) - BigInt(cursorA), true);
     tooltip.append(title, full, time);
     if (signal.annotation) {
       const annotation = document.createElement("div");
@@ -5597,12 +5769,12 @@ vscode.postMessage({ type: "ready" });
     if (!hover || hoverFlight || hoverBlock(hover)) return;
     const hit = hover,
       request = "hover:" + ++hoverSequence;
-    hoverFlight = { request, key: hit.signal.id + ":" + hit.time };
+    hoverFlight = { request, key: hit.signal.id + ":" + hit.tick };
     vscode.postMessage({
       type: "query",
       signals: [hit.signal.id],
-      start: hit.time,
-      end: hit.time,
+      start: hit.tick,
+      end: hit.tick,
       request,
     });
   }

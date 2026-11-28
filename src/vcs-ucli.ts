@@ -1,0 +1,1765 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { createInterface } from "node:readline";
+import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { parseLiveLaunch } from "./rtl-live-trace";
+import { timeFs as parseTimeToFs } from "./wave-time";
+import { addVcsRecordFields, readOriginalSolverObject, readSolverDistribution, readSolverPartitions, readSolverVariableLocation, readSolverVariables, readTemporarySolverConstraints, readVcsAggregate, readVcsPackedMemberType, solverPackedColumnType, splitVcsPackedStruct, type SolverPackedLayout, type SolverPackedMember } from "./vcs-solver-distribution";
+
+export type VcsSolverObjectComparison = {
+  object: string;
+  failed: boolean;
+  originalPartitions?: ReturnType<typeof readSolverPartitions>;
+  fields: { name: string; original?: string | null; before?: string | null; after?: string | null; originalEqual?: boolean }[];
+};
+
+// Commands are parsed both as the braced catch body and as Tcl command words.
+const quote = (text: string) => '"' + text.replace(/[\\$"[\]{}]/g, "\\$&") + '"';
+const time = /^\d{1,30}(?:\.\d{1,15})?(?:fs|ps|ns|us|ms|s)$/;
+const signalPath = /^[\w$.[\]-]+$/;
+const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\0])*")\]|\.[\w$]+)+)$/;
+const routinePath = /^(?=.*\w)[\w$.[\]:\\ -]+$/;
+const qualifiedObjectId = /^[^\0\r\n{}]+ @\d+$/;
+const objectConstructorPath = /^(?=.*\w)[\w$.[\]:\\ #(),-]+$/;
+const constructorScope = /^([\w$.\[\]-]+)\.\\([\w$]+(?:#\(-?\d+\))?)::new $/;
+const svCommentsAndStrings = String.raw`/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"`;
+
+const vcsClassDefinition = String.raw`{{constructor} {
+  if {![regexp {^(.+)\.\\([^ ]+)::new $} $constructor -> owner name]} { return {} };
+  set selector [format "%s::%s" $owner $name];
+  if {[string first "#" $name] >= 0} {
+    set selector [format {%s.\%s } $owner $name]
+  };
+  if {[catch {show $selector -type -where} info] || [lindex $info 1] ne "ClassDefn"} { return {} };
+  return [lindex $info 2]
+}}`.replaceAll("\n", " ");
+
+const vcsQualifiedBase = String.raw`{{location baseName} {
+  lassign $location file line;
+  if {![string is integer -strict $line] || $line <= 0 || ![file isfile $file]} { return {} };
+  set source [open $file r];
+  try {
+    for {set number 1} {$number < $line} {incr number} {
+      if {[gets $source text] < 0} {return {}}
+    };
+    set header {};
+    set code {};
+    for {set count 0} {$count < 32 && [gets $source text] >= 0} {incr count} {
+      append header $text "\n";
+      set code [regsub -all {${svCommentsAndStrings}} $header " "];
+      if {[string first ";" $code] >= 0} { break }
+    };
+    set header [lindex [split $code ";"] 0];
+    if {[regexp {^\s*(?:virtual\s+)?class\s+.*?\mextends\M\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*::\s*([a-zA-Z_$][a-zA-Z0-9_$]*)} $header -> owner name] &&
+        $name eq [lindex [split $baseName "#"] 0]} { return $owner };
+    return {}
+  } finally {
+    close $source
+  }
+}}`.replaceAll("\n", " ");
+
+const vcsDeclarationPackage = String.raw`{{location} {
+  lassign $location file line;
+  if {![string is integer -strict $line] || $line <= 0 || ![file isfile $file]} { return {} };
+  set source [open $file r];
+  try {
+    set prefix {};
+    for {set number 1} {$number <= $line && [gets $source text] >= 0} {incr number} {
+      append prefix $text "\n"
+    };
+    set code [regsub -all {${svCommentsAndStrings}} $prefix " "];
+    set package {};
+    foreach {token name} [regexp -all -inline {\m(?:package\s+(?:(?:automatic|static)\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*;|endpackage\M)} $code] {
+      set package $name
+    };
+    return $package
+  } finally {
+    close $source
+  }
+}}`.replaceAll("\n", " ");
+
+function objectConstructor(objectId: string) {
+  const match = /^\\([\w$.\[\]-]+)::([\w$]+(?:#\(-?\d+\))?) @\d+$/.exec(objectId);
+  if (!match) return;
+  const [, scope, className] = match;
+  const stackName = scope + ".\\" + className + "::new";
+  // VCS uses the specialization name without the scope to set this breakpoint.
+  const routine = className.includes("#") ? className + "::new" : stackName + " ";
+  return { routine, stackName };
+}
+const solverField = /^[A-Za-z_][\w$]*(?:\[-?\d+\]|\.[A-Za-z_][\w$]*)*$/;
+const solverSizeSuffix = ".size()";
+const solverVariable = /^[A-Za-z_][\w$.[\]-]*(?:\.size\(\))?$/;
+const sourcePath = /^[^\0\r\n{}]+$/;
+const maxCheckpointDepth = 50;
+
+export function isVcsCheckpointDepth(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 2 && value <= maxCheckpointDepth;
+}
+
+export class VcsUcliExited extends Error {
+  constructor(readonly code: number | null, readonly signal: NodeJS.Signals | null) {
+    super("VCS UCLI exited (" + (signal ?? code) + ").");
+  }
+}
+
+function hitPolicy(value: unknown) {
+  if (value === undefined || value === "") return;
+  const match = typeof value === "string" && /^\s*(>=|==|%)?\s*(\d{1,10})\s*$/.exec(value);
+  const count = match ? Number(match[2]) : 0;
+  if (count < 1 || count > 0x7fffffff)
+    throw Error("Use a positive VCS hit count up to 2147483647, >= N or % N.");
+  const mode = match && match[1];
+  return { count, skip: count - 1, once: mode !== ">=" && mode !== "%", periodic: mode === "%" && count > 1 };
+}
+
+// VCS leaves Tcl debugger state in place when the HDL state moves backward.
+// Keep native tick positions here so restoring a count needs no per-hit I/O to Node.
+const breakpointTimeline = String.raw`
+proc ww_count_hit {id} {
+  global ww_breakpoint_hits ww_breakpoint_ticks ww_breakpoint_gap;
+  incr ww_breakpoint_hits($id);
+  if {[info exists ww_breakpoint_ticks($id)] && ![info exists ww_breakpoint_gap($id)]} {
+    if {[regexp -line {^time:\s+([0-9]+)\s*$} [senv] _ tick]} {
+      lappend ww_breakpoint_ticks($id) $tick;
+    } else {
+      unset ww_breakpoint_ticks($id);
+    };
+  };
+};
+proc ww_counts_before {tick atStart} {
+  global ww_breakpoint_ticks ww_breakpoint_gap;
+  set counts {};
+  foreach id [array names ww_breakpoint_ticks] {
+    if {[info exists ww_breakpoint_gap($id)]} {
+      set gap $ww_breakpoint_gap($id);
+      if {$tick > $gap || ($tick == $gap && !$atStart)} { continue; };
+      unset ww_breakpoint_gap($id);
+    };
+    set ticks $ww_breakpoint_ticks($id);
+    set lo 0;
+    set hi [llength $ticks];
+    while {$lo < $hi} {
+      set mid [expr {($lo + $hi) / 2}];
+      if {[lindex $ticks $mid] < $tick} {
+        set lo [expr {$mid + 1}];
+      } else {
+        set hi $mid;
+      };
+    };
+    if {!$atStart && [lindex $ticks $lo] eq $tick} {
+      set ww_breakpoint_gap($id) $tick;
+      set ww_breakpoint_ticks($id) [lrange $ticks 0 [expr {$lo - 1}]];
+    } else {
+      lappend counts $id $lo;
+    };
+  };
+  return $counts;
+};
+proc ww_checkpoint_counts {} {
+  global ww_breakpoint_hits ww_breakpoint_gap;
+  set counts {};
+  foreach {id hits} [array get ww_breakpoint_hits] {
+    if {![info exists ww_breakpoint_gap($id)]} { lappend counts $id $hits; };
+  };
+  return $counts;
+};
+proc ww_mark_count_gap {tick} {
+  global ww_breakpoint_hits ww_breakpoint_gap;
+  foreach id [array names ww_breakpoint_hits] {
+    if {![info exists ww_breakpoint_gap($id)] || $tick < $ww_breakpoint_gap($id)} {
+      set ww_breakpoint_gap($id) $tick;
+    };
+  };
+};
+proc ww_save_timeline {checkpoint} {
+  global ww_breakpoint_ticks ww_breakpoint_gap ww_saved_ticks;
+  foreach {id ticks} [array get ww_breakpoint_ticks] {
+    if {![info exists ww_breakpoint_gap($id)]} { set ww_saved_ticks($checkpoint,$id) $ticks; };
+  };
+  return {};
+};
+proc ww_load_timeline {checkpoint id} {
+  global ww_breakpoint_ticks ww_saved_ticks;
+  if {[info exists ww_saved_ticks($checkpoint,$id)]} {
+    set ww_breakpoint_ticks($id) $ww_saved_ticks($checkpoint,$id);
+  };
+  return {};
+};
+proc ww_restore_count {id hits} {
+  global ww_breakpoint_hits ww_breakpoint_ticks ww_breakpoint_gap;
+  if {$hits == 0} {
+    set ww_breakpoint_ticks($id) {};
+  } elseif {[info exists ww_breakpoint_ticks($id)]} {
+    if {[llength $ww_breakpoint_ticks($id)] < $hits} {
+      unset ww_breakpoint_ticks($id);
+    } else {
+      set ww_breakpoint_ticks($id) [lrange $ww_breakpoint_ticks($id) 0 [expr {$hits - 1}]];
+    };
+  };
+  unset -nocomplain ww_breakpoint_gap($id);
+  set ww_breakpoint_hits($id) $hits;
+}`.replace(/\n\s*/g, " ").trim();
+
+function breakpointLogCommand(message: string, prefix: string) {
+  const commands = ["set ww_log " + quote(prefix)];
+  const placeholders = [...message.matchAll(/\{([^{}]+)\}/g)];
+  if (placeholders.some(([, field]) => field === "$tick" || field === "$instance")) {
+    commands.push("set ww_state [senv]");
+  }
+  let offset = 0;
+  for (const match of placeholders) {
+    const [placeholder, field] = match;
+    commands.push("append ww_log " + quote(message.slice(offset, match.index)));
+    offset = match.index + placeholder.length;
+    if (field === "$tick" || field === "$instance") {
+      const property = field === "$tick" ? "time" : "activeScope";
+      commands.push(
+        "if {[regexp -line {^" + property + ":\\s+(\\S+)} $ww_state _ ww_value]}" +
+          " {append ww_log $ww_value} else {append ww_log unavailable}",
+      );
+    } else if (signalPath.test(field)) {
+      commands.push(
+        "if {[catch {get " + quote(field) + " -radix binary} ww_value] || [regexp {[\\r\\n]} $ww_value]}" +
+          " {append ww_log " + quote(placeholder) + "} else {append ww_log $ww_value}",
+      );
+    } else {
+      commands.push("append ww_log " + quote(placeholder));
+    }
+  }
+  commands.push("append ww_log " + quote(message.slice(offset)), "puts $ww_log", "flush stdout");
+  return commands.join("; ");
+}
+
+const actions = {
+  stack: "stack",
+  threads: "thread -all",
+  checkpoints: "checkpoint -list",
+  position: "senv",
+  activeScope: "scope -active",
+} as const;
+
+type CountedBreakpoint = {
+  observer: string;
+  policy: NonNullable<ReturnType<typeof hitPolicy>>;
+};
+export type VcsCheckpointCounts = ReadonlyMap<CountedBreakpoint, bigint | undefined>;
+
+export class VcsUcliSession {
+  private readonly countedBreakpoints = new Map<string, CountedBreakpoint>();
+  private readonly logPrefix = "WW_UCLI_LOG_" + randomUUID() + " ";
+  private child?: ChildProcessWithoutNullStreams;
+  private closing?: Promise<boolean>;
+  private reverse = false;
+  private processGroup = false;
+  private solverActive = false;
+  private commands = new Set<string>();
+  private pending?: {
+    marker: string;
+    lines: string[];
+    bytes: number;
+    interruptible: boolean;
+    interrupted?: boolean;
+    finish: (result: string | Error) => void;
+  };
+
+  constructor(
+    private readonly root: string,
+    private readonly emitLog?: (message: string) => void,
+  ) {}
+
+  async invoke(args: Record<string, unknown>, operation: AbortSignal) {
+    operation.throwIfAborted();
+    const { action } = args;
+    if (action === "close") {
+      await this.close();
+      return { closed: true };
+    }
+    if (action === "open") {
+      if (this.closing) await this.closing;
+      operation.throwIfAborted();
+      if (this.child) throw Error("Close the current VCS UCLI session first.");
+      if (typeof args.program !== "string" || !args.program)
+        throw Error("Select the VCS simv executable.");
+      const { workingDirectory, plusargs } = parseLiveLaunch({
+        workingDirectory: args.cwd,
+        plusargs: args.plusargs,
+      });
+      const checkpoint = args.checkpointPath;
+      if (checkpoint !== undefined &&
+          (typeof checkpoint !== "string" || !sourcePath.test(checkpoint)))
+        throw Error("Invalid VCS saved-state path.");
+      let startup: { directory: string; filename: string; ready: string } | undefined;
+      if (typeof checkpoint === "string") {
+        const file = resolve(this.root, checkpoint);
+        if (!(await stat(file)).isFile() || !sourcePath.test(file))
+          throw Error("Invalid VCS saved-state file.");
+        const directory = await mkdtemp(resolve(tmpdir(), "wave-vcs-restore-"));
+        startup = { directory, filename: resolve(directory, "restore.tcl"), ready: "WW_RESTORED_" + randomUUID() };
+        try {
+          await writeFile(startup.filename, [
+            `if {[catch {restore ${quote(file)}} message]} {puts stderr $message; quit}`,
+            `puts "${startup.ready}"`,
+            "flush stdout",
+          ].join("\n") + "\n", { flag: "wx", mode: 0o600 });
+          operation.throwIfAborted();
+        } catch (error) {
+          await rm(directory, { recursive: true, force: true });
+          throw error;
+        }
+      }
+      this.processGroup =
+        args.interruptible === true && process.platform !== "win32";
+      const child = spawn(
+        resolve(this.root, args.program),
+        [
+          ...(args.reverse === true ? ["-ucli2Proc"] : []),
+          "-ucli",
+          ...(startup ? ["-do", startup.filename] : []),
+          ...(plusargs ?? []),
+        ],
+        {
+          cwd: resolve(this.root, workingDirectory ?? "."),
+          windowsHide: true,
+          stdio: "pipe",
+          detached: this.processGroup,
+          env: { ...process.env, WAVE_WORKBENCH_VPI_LIVE: "0" },
+        },
+      );
+      this.child = child;
+      const fail = (error: Error) => {
+        if (this.child !== child) return;
+        this.pending?.finish(error);
+      };
+      child.once("close", () => {
+        if (this.child === child) this.child = undefined;
+      });
+      child.on("error", fail);
+      child.stdin.on("error", fail);
+      child.on("exit", (code, signal) => fail(new VcsUcliExited(code, signal)));
+      const append = (line: string) => {
+        if (this.child !== child) return;
+        const marker = line.replace(/^(?:(?:ucli|cstr)%\s*)+/, "");
+        const logpoint = marker.startsWith(this.logPrefix);
+        if (logpoint && this.emitLog) {
+          this.emitLog(marker.slice(this.logPrefix.length));
+          return;
+        }
+        const request = this.pending;
+        if (!request) return;
+        request.bytes += Buffer.byteLength(line) + 1;
+        if (request.bytes > 1024 * 1024) {
+          this.dispose();
+          return;
+        }
+        request.lines.push(logpoint ? marker.slice(this.logPrefix.length) : marker);
+        // Long UCLI commands can emit a continuation prompt before the completion marker.
+        const completion = marker.replace(/^(?:> )+/, "");
+        if (!completion.startsWith(request.marker + " ")) return;
+        const status = completion.slice(request.marker.length + 1);
+        const output = request.lines.slice(0, -1).join("\n").trim();
+        const [code, ...result] = status.split(" ");
+        if (code !== "0" && !(request.interrupted && /\bINT-2\b/.test(output)))
+          request.finish(
+            Error(result.join(" ") || output || "VCS UCLI command failed."),
+          );
+        else
+          request.finish([output, result.join(" ")].filter(Boolean).join("\n"));
+      };
+      createInterface({ input: child.stdout, crlfDelay: Infinity }).on(
+        "line",
+        append,
+      );
+      createInterface({ input: child.stderr, crlfDelay: Infinity }).on(
+        "line",
+        append,
+      );
+      try {
+        const capabilityOutput = await this.send("info commands", operation);
+        if (startup && !capabilityOutput.split("\n").includes(startup.ready))
+          throw Error("VCS did not confirm saved-state restoration.");
+        this.commands = new Set(capabilityOutput.split(/\s+/));
+        this.reverse =
+          args.reverse === true &&
+          /(^|\n)on$/.test(
+            await this.send("config reversedebug on", operation),
+          );
+        if (args.keepFuture === true &&
+            (!this.reverse || !/(^|\n)on$/.test(await this.send("config keepfuture on", operation))))
+          throw Error("This VCS session cannot retain future checkpoints.");
+        return {
+          open: true,
+          ...this.status(),
+          capabilityOutput,
+        };
+      } catch (error) {
+        this.dispose();
+        throw error;
+      } finally {
+        if (startup) await rm(startup.directory, { recursive: true, force: true });
+      }
+    }
+    if (!this.child) throw Error("Open a VCS UCLI session first.");
+    const arg = (key: string, pattern: RegExp) => {
+      const value = args[key];
+      if (
+        typeof value !== "string" ||
+        value.length > 4096 ||
+        !pattern.test(value)
+      )
+        throw Error("Invalid UCLI " + key + ".");
+      return value;
+    };
+    const breakpointCondition = () => args.condition === undefined
+      ? ""
+      : " -cond " + quote(arg("condition", /^(?=.*\S)[^\0\r\n]+$/));
+    const breakpointObject = (allowSavedPair = false) => {
+      if (!allowSavedPair && args.objectId !== undefined && args.objectPath !== undefined)
+        throw Error("Specify one VCS breakpoint object selector.");
+      const path = args.objectPath === undefined ? "" : " -object " + quote(arg("objectPath", signalPath));
+      const id = args.objectId === undefined ? "" :
+        " -object_id " + quote(arg("objectId", /^\d+$/.test(String(args.objectId)) ? /^\d+$/ : qualifiedObjectId));
+      return path + id;
+    };
+    let command: string;
+    switch (action) {
+      case "step":
+      case "next":
+      case "reverseStep":
+        if (action === "reverseStep" && !this.reverse)
+          throw Error("Reverse step requires a reverse-enabled VCS build and runtime license.");
+        command = (action === "reverseStep" ? "step -reverse" : action) +
+          (args.thread === undefined ? "" : " -thread " + arg("thread", /^[1-9]\d*$/));
+        break;
+      case "run":
+        command =
+          args.duration === undefined ? "run" : "run " + arg("duration", time);
+        break;
+      case "runToTime":
+      case "reverseToTime":
+        command =
+          "run " +
+          (action === "reverseToTime" ? "-reverse " : "") +
+          "-absolute " +
+          arg("time", time);
+        break;
+      case "reverseContinue":
+        command = "run -reverse";
+        break;
+      case "reverseToSource":
+        command =
+          "run -reverse -line " +
+          arg("line", /^[1-9]\d*$/) +
+          " -file " +
+          quote(arg("path", sourcePath));
+        break;
+      case "atSignal":
+        command =
+          "stop -" +
+          ({ change: "change", rising: "posedge", falling: "negedge" } as Record<string, string>)[arg("edge", /^(?:change|rising|falling)$/)] +
+          " " +
+          quote(arg("path", /^(?:[\w$.[\]-]+)(?:\[-?\d+:-?\d+\])?$/)) + breakpointCondition();
+        break;
+      case "packedSignalType":
+        command = "lindex [show -type " + quote(arg("path", signalPath)) + "] 1";
+        break;
+      case "atTime":
+        command = "stop -" + (args.relative === true || args.repeat === true ? "relative " : "absolute ") +
+          arg("time", time) + (args.repeat === true ? " -repeat" : "") +
+          (args.disabled === true ? " -disable" : "") +
+          (args.once === true ? " -once" : "") +
+          (args.skip === undefined ? "" : " -skip " + arg("skip", /^\d+$/)) +
+          breakpointCondition();
+        break;
+      case "atSolver":
+        if (!this.status().solver)
+          throw Error("This VCS does not expose its constraint debugger.");
+        command = "stop -solver -serial " + arg("serial", /^[1-9]\d*$/);
+        break;
+      case "atAssertion":
+        command = "stop -assert " + quote(arg("path", signalPath)) + " -failure";
+        break;
+      case "atThread": {
+        const event = arg("event", /^(enter|end|both)$/);
+        command = "stop -thread " + arg("thread", /^[1-9]\d*$/) +
+          (event === "both" ? "" : " -" + event) + breakpointCondition();
+        break;
+      }
+      case "assertionReport":
+        command = "assertion report -v " + quote(arg("path", signalPath));
+        break;
+      case "deleteBreakpoint":
+        command = "stop -delete " + arg("breakpoint", /^\d+$/);
+        {
+          const id = args.breakpoint as string;
+          const entry = this.countedBreakpoints.get(id);
+          if (entry) {
+            await this.send("stop -delete " + entry.observer, operation);
+            this.countedBreakpoints.delete(id);
+            await this.send("unset -nocomplain ww_breakpoint_hits(" + id +
+              ") ww_breakpoint_ticks(" + id + ") ww_breakpoint_gap(" + id + ")", operation);
+          }
+        }
+        break;
+      case "reverseToTimePoint":
+      case "reverseToSignal": {
+        if (!this.reverse)
+          throw Error("Reverse execution is unavailable in this VCS session.");
+        const stop = action === "reverseToTimePoint"
+          ? "stop -absolute " + arg("time", time)
+          : "stop -" + arg("edge", /^(?:change|rising|falling)$/) + " " + quote(arg("path", signalPath));
+        const breakpoint = await this.send(
+          stop,
+          operation,
+        );
+        if (!/^\d+$/.test(breakpoint))
+          throw Error("VCS did not return a temporary breakpoint ID.");
+        try {
+          const command = "run -reverse -breakpoint " + breakpoint;
+          const output = this.solverActive
+            ? await this.runWithSolverCheckpointCleanup(command, operation, true)
+            : await this.send(command, operation, true);
+          return { action, output };
+        } finally {
+          this.solverActive = false;
+          if (this.child && !operation.aborted)
+            await this.send("stop -delete " + breakpoint, operation);
+        }
+      }
+      case "reverseToObjectCreation": {
+        if ((args.objectId === undefined) === (args.objectPath === undefined))
+          throw Error("Specify one class variable path or qualified VCS object ID.");
+        const objectId = args.objectId === undefined ? undefined : arg("objectId", qualifiedObjectId);
+        const objectPath = objectId === undefined ? arg("objectPath", signalPath) : undefined;
+        const routine = args.path === undefined ? undefined : arg("path", objectConstructorPath);
+        return { action, output: await this.reverseToObjectCreation(routine, objectPath, objectId, operation) };
+      }
+      case "get":
+        command = "get " + quote(arg("path", readPath)) + " -radix " +
+          (args.radix === undefined ? "binary" : arg("radix", /^(binary|decimal)$/));
+        break;
+      case "valueType":
+        command = "show " + quote(arg("path", readPath)) + " -type -limit 1";
+        break;
+      case "uvmPhaseCatalog":
+        command = `apply {{} {
+          if {[catch {get wave_workbench_uvm_phases.node_count -radix decimal} count]} {return ""};
+          if {![string is integer -strict $count] || $count < 0 || $count > 1024} {return ""};
+          set truncated [get wave_workbench_uvm_phases.truncated -radix decimal];
+          set rows {};
+          for {set i 0} {$i < $count} {incr i} {
+            set path [format {wave_workbench_uvm_phases.nodes[%d]} $i];
+            if {[catch {
+              set id [get $path.m_inst_id -radix decimal];
+              set state [get $path.m_state -radix decimal];
+              set name [get $path.m_leaf_name -radix decimal];
+              set domain [get [format {wave_workbench_uvm_phases.domains[%d]} $i] -radix decimal];
+              set schedule [get [format {wave_workbench_uvm_phases.schedules[%d]} $i] -radix decimal];
+              set fields [list $id $state];
+              foreach value [list $name $domain $schedule] {
+                lappend fields [binary encode hex [encoding convertto utf-8 $value]];
+              };
+              lappend rows "WW_UVM_PHASE [join $fields :]";
+            }]} {set truncated 1};
+          };
+          return [join [linsert $rows 0 [format {WW_UVM_CATALOG %s} $truncated]] "\\n"];
+        }}`.replace(/\n\s*/g, " ");
+        break;
+      case "arrayElements": {
+        const path = quote(arg("path", signalPath));
+        const indices = quote(arg("indices", /^-?\d+(?: -?\d+){0,255}$/));
+        command = `apply {{path indices} {
+          set rows {};
+          foreach index $indices {
+            set element [format {%s[%s]} $path $index];
+            if {[catch {get $element -radix decimal} value]} { set value Unavailable };
+            set objectPath {};
+            if {$value ni {null ()} && [string index $value 0] eq "(" &&
+                ![catch {show $element -type -fullname -limit 1} detail] &&
+                [lindex [lindex $detail 1] 0] eq "CLASS"} {
+              set objectPath [lindex $detail 2]
+            };
+            lappend rows [format {WW_ARRAY %s:%s} \
+              [binary encode hex [encoding convertto utf-8 $value]] \
+              [binary encode hex [encoding convertto utf-8 $objectPath]]]
+          };
+          join $rows "\\n"
+        }} ${path} ${indices}`.replace(/\n\s*/g, " ");
+        break;
+      }
+      case "staticReference": {
+        const path = quote(arg("path", signalPath));
+        const scopeOnly = args.scope === true ? "1" : "0";
+        command = `set isStatic [apply {{path scopeOnly} {
+          set prefix {};
+          set parts [split $path .];
+          foreach part $parts {
+            if {$prefix ne {}} { append prefix . };
+            append prefix $part;
+            if {[catch {show $prefix -type -fullname} info] ||
+                [lindex $info 2] ne $prefix} { return 0 };
+            set type [lindex $info 1];
+            if {[lindex $type 0] ne "INSTANCE"} { return [expr {!$scopeOnly && $prefix ne [lindex $parts 0]}] };
+            if {[lindex $type end] ni {module interface program generate genblk package}} { return 0 };
+          };
+          return $scopeOnly
+        }} ${path} ${scopeOnly}]; format "WW_STATIC_REFERENCE %s" $isStatic`.replaceAll("\n", " ");
+        break;
+      }
+      case "object":
+        command =
+          "show " +
+          quote(arg("path", /^[\w$.[\]-]+$/)) +
+          " -variables -value -limit 128";
+        break;
+      case "browseObjects": {
+        const scope = args.path === undefined ? "$root" : arg("path", signalPath);
+        const object = args.members === true ? "1" : "0";
+        const locals = args.locals === true ? "1" : "0";
+        command = `apply {{scope object locals} {
+          set rows {WW_VCS_OBJECTS};
+          if {$locals} {
+            thread -active;
+            set scope [scope -active];
+            if {![regexp {^thread #([0-9]+)} [thread -current] -> threadId] ||
+                [catch {show $scope -type} scopeInfo] ||
+                [lindex [lindex $scopeInfo 1] end] ni {task function begin block fork}} { return [lindex $rows 0] };
+            lappend rows [format "WW_VCS_LOCAL_THREAD %s" $threadId]
+          } elseif {!$object} {
+            set children [show $scope -instances -type -fullname -limit 512];
+            catch {append children "\\n" [show $scope -scopes -type -fullname -limit 512]};
+            foreach row [split $children "\\n"] {
+              if {[catch {lassign $row name type path}] || [lindex $type 0] ne "INSTANCE"} { continue };
+              set kind [lindex $type end];
+              if {$kind ni {module interface program generate genblk package}} { continue };
+              set fields {};
+              foreach field [list scope $path $kind] { lappend fields [binary encode hex [encoding convertto utf-8 $field]] };
+              lappend rows [join $fields ":"]
+            }
+          };
+          set raw {};
+          if {$locals} {
+            set raw [show -variables -type -value -fullname -limit 128]
+          } else {
+            set raw [show $scope -variables -type -value -fullname -limit 128]
+          };
+          set entry {};
+          foreach line [split $raw "\\n"] {
+            append entry $line "\\n";
+            if {[catch {llength $entry} count]} { continue };
+            set row $entry;
+            set entry {};
+            if {$count != 4} { continue };
+            lassign $row name type value path;
+            if {[lindex $type 0] ne "CLASS"} { continue };
+            if {$locals && $path ne "$scope.$name"} { continue };
+            set class [lindex $type 1];
+            set identity {};
+            set state unknown;
+            if {[regexp {^CLASS[[:space:]]+\\\\?([a-zA-Z_$][a-zA-Z0-9_$]*(?:#\\(-?[0-9]+\\))?)[[:space:]]} $type -> class]} {
+              if {[catch {stop -in [format "%s::new" $class] -object $path} probe]} {
+                if {[string match "*UCLI-STOP-OBJECT-NULL*" $probe]} { set state null }
+              } elseif {[string is digit -strict $probe]} {
+                try {
+                  if {[regexp -- {-object_id\\s+\\{([^{}]+ @[0-9]+)\\}} [stop -show $probe] -> identity]} {
+                    set state live
+                  }
+                } finally { stop -delete $probe }
+              }
+            };
+            set fields {};
+            foreach field [list object $path $class $state $identity] { lappend fields [binary encode hex [encoding convertto utf-8 $field]] };
+            lappend rows [join $fields ":"]
+          };
+          join $rows "\\n"
+        }} ${quote(scope)} ${object} ${locals}`.replace(/\n\s*/g, " ");
+        break;
+      }
+      case "objectIdentity":
+        return { action, output: await this.bindObjectId(arg("path", signalPath), operation) ?? "" };
+      case "variables":
+        command =
+          "show" + (args.path === undefined ? "" : " " + quote(arg("path", signalPath))) +
+          " -variables -value -object_id -limit 128" +
+          (args.frame === undefined ? "" : " -frame " + arg("frame", /^\d+$/));
+        break;
+      case "variableObjectPaths":
+        command = "show" + (args.path === undefined ? "" : " " + quote(arg("path", signalPath))) +
+          " -variables -type -fullname -limit 128";
+        break;
+      case "watchObjectPath": {
+        const path = quote(arg("path", signalPath));
+        command = `set objectInfo [show ${path} -type -fullname -limit 1]; ` +
+          `if {![string match "CLASS *" [lindex $objectInfo 1]] || ` +
+          `[catch {show [lindex $objectInfo 2] -variables -value -limit 1}]} {set objectInfo {}}; set objectInfo`;
+        break;
+      }
+      case "frameObjectMembers": {
+        const path = quote(arg("path", signalPath));
+        // A fully qualified automatic variable can resolve in the running thread.
+        // Enumerate from the relative handle's type and read each relative member.
+        command = `apply {{path} {
+          set type [lindex [show $path -type -limit 1] 1];
+          if {[lindex $type 0] ne "CLASS"} {return {}};
+          set rows {};
+          foreach field [lrange [lindex $type end] 0 127] {
+            set name [lindex $field 0];
+            if {![regexp {^[a-zA-Z_$][a-zA-Z0-9_$]*$} $name]} {continue};
+            set member "$path.$name";
+            if {[catch {show $member -value -type -limit 1} detail] || [llength $detail] != 3} {continue};
+            lassign $detail identifier value type;
+            set object 0;
+            if {[lindex $type 0] eq "CLASS" && ![catch {get $member -radix decimal} actual]} {
+              set value $actual;
+              set object [expr {$actual ni {null ()}}]
+            };
+            set fields {};
+            foreach field [list $name $value $type $member $object] {
+              lappend fields [binary encode hex [encoding convertto utf-8 $field]]
+            };
+            lappend rows [join $fields ":"]
+          };
+          join $rows "\\n"
+        }} ${path}`.replace(/\n\s*/g, " ");
+        break;
+      }
+      case "declaration": {
+        const path = quote(arg("path", signalPath));
+        command = `set location [lindex [show ${path} -where] 1]; ` +
+          `list [binary encode hex [encoding convertto utf-8 [lindex $location 0]]] [lindex $location 1]`;
+        break;
+      }
+      case "classConstructorDeclaration": {
+        const constructor = quote(arg("path", constructorScope));
+        command = `set location [lindex [show ${constructor} -where] 1]; ` +
+          `list [binary encode hex [encoding convertto utf-8 [lindex $location 0]]] [lindex $location 1]`;
+        break;
+      }
+      case "classDeclaration": {
+        const constructor = quote(arg("path", constructorScope));
+        command = `set location [apply ${vcsClassDefinition} ${constructor}]; ` +
+          `list [binary encode hex [encoding convertto utf-8 [lindex $location 0]]] [lindex $location 1]`;
+        break;
+      }
+      case "objectMembers": {
+        const path = arg("path", signalPath);
+        const objectId = await this.bindObjectId(path, operation).catch(() => undefined);
+        const constructor = objectId && objectConstructor(objectId);
+        const scope = constructor ? constructor.stackName + " " : "";
+        const depth = args.inheritanceDepth === undefined ? -1 : Number(arg("inheritanceDepth", /^(?:[0-9]|[12][0-9]|3[01])$/));
+        // UCLI returns one Tcl list per member, with quoted values that may span lines.
+        command = `apply {{path constructor depth} {
+          set members {};
+          set row {};
+          foreach line [split [show $path -variables -value -type -fullname -limit 128] "\\n"] {
+            append row $line "\\n";
+            if {[catch {llength $row} count]} { continue };
+            if {$count == 4} { dict set members [lindex $row 0] $row };
+            set row {};
+          };
+          if {$depth >= 0 && $constructor ne ""} {
+            set readClass {{constructor} {
+              set result {};
+              foreach row [split [show $constructor -variables -type -limit 128] "\\n"] {
+                if {![catch {lassign $row name type}] && $name in {this super} && [lindex $type 0] eq "CLASS"} {
+                  dict set result $name $type
+                }
+              };
+              return $result
+            }};
+            set currentConstructor $constructor;
+            set objectPath $path;
+            set classInfo {};
+            catch {set classInfo [apply $readClass $constructor]};
+            for {set level 0} {$level <= $depth && [dict exists $classInfo this]} {incr level} {
+              set declared [lindex [dict get $classInfo this] end];
+              set base {};
+              if {[dict exists $classInfo super]} {
+                set base [dict get $classInfo super]
+              };
+              set inherited [lindex $base end];
+              set size [llength $inherited];
+              if {$size > [llength $declared] || ($size && [lrange $declared 0 [expr {$size - 1}]] ne [lrange $inherited 0 end])} { break };
+              set baseClass [string trimleft [lindex $base 1] "\\\\"];
+              set baseConstructor {};
+              set baseInfo {};
+              if {[regexp {^[a-zA-Z_$][a-zA-Z0-9_$]*(#\\(-?[0-9]+\\))?$} $baseClass]} {
+                set owner {};
+                catch {set owner [apply ${vcsQualifiedBase} [apply ${vcsClassDefinition} $currentConstructor] $baseClass]};
+                set lastField [lindex $inherited end 0];
+                set actual {};
+                if {$lastField ne ""} {
+                  catch {set actual [lindex [show [format "%s.super.%s" $currentConstructor $lastField] -where] 1]}
+                };
+                set scopePrefix [string range $currentConstructor 0 [expr {[string last "\\\\" $currentConstructor] - 2}]];
+                set candidates [list $owner];
+                if {$owner eq ""} {
+                  set candidates [list $scopePrefix];
+                  set declaringPackage {};
+                  catch {set declaringPackage [apply ${vcsDeclarationPackage} $actual]};
+                  if {$declaringPackage ne "" && $declaringPackage ne $scopePrefix} { lappend candidates $declaringPackage }
+                };
+                foreach owner $candidates {
+                  set candidateConstructor [format "%s.%c%s::new " $owner 92 $baseClass];
+                  if {[catch {apply $readClass $candidateConstructor} info] ||
+                      ![dict exists $info this] || [dict get $info this] ne $base} { continue };
+                  if {$lastField ne "" &&
+                      ($actual eq "" || [catch {show [format "%s.this.%s" $candidateConstructor $lastField] -where} candidate] ||
+                      $actual ne [lindex $candidate 1])} { continue };
+                  set baseConstructor $candidateConstructor;
+                  set baseInfo $info;
+                  break
+                };
+              };
+              set own [lrange $declared $size end];
+              if {$level == $depth} {
+                set group {};
+                if {$baseClass ne "" && ![dict exists $baseInfo this]} { break };
+                if {$baseClass ne "" && $depth < 31} { set group [list super {} $baseClass $baseConstructor 2] };
+                set grouped {};
+                foreach field $own {
+                  set name [lindex $field 0];
+                  if {![regexp {^[a-zA-Z_$][a-zA-Z0-9_$]*$} $name]} { continue };
+                  set member "$objectPath.$name";
+                  if {![catch {show $member -value -type} detail] && ![catch {llength $detail} size] && $size == 3} {
+                    dict set grouped $name [list $name [lindex $detail 1] [lindex $detail 2] $member]
+                  }
+                };
+                if {[dict size $grouped] == [llength $own]} { set members $grouped };
+                break
+              };
+              set objectPath "$objectPath.super";
+              set currentConstructor $baseConstructor;
+              set classInfo $baseInfo
+            };
+            if {![info exists grouped] || [dict size $grouped] != [llength $own]} {
+              if {$depth > 0} {return {}};
+              set depth -1
+            }
+          };
+          if {$depth < 0 && $constructor ne "" && ![catch {show $constructor -variables -type -limit 128} classRows]} {
+            foreach classRow [split $classRows "\\n"] {
+              if {[catch {lassign $classRow name type}] || $name ne "this" || [lindex $type 0] ne "CLASS"} { continue };
+              foreach field [lindex $type end] {
+                if {[dict size $members] >= 128} { break };
+                set name [lindex $field 0];
+                if {![regexp {^[a-zA-Z_$][a-zA-Z0-9_$]*$} $name] || [dict exists $members $name]} { continue };
+                set member "$path.$name";
+                if {![catch {show $member -value -type} detail] && ![catch {llength $detail} size] && $size == 3} {
+                  dict set members $name [list $name [lindex $detail 1] [lindex $detail 2] $member];
+                };
+              };
+              break;
+            };
+          };
+          set rows {};
+          if {$depth >= 0 && [info exists group] && $group ne ""} {
+            set fields {};
+            foreach field $group { lappend fields [binary encode hex [encoding convertto utf-8 $field]] };
+            lappend rows [join $fields ":"]
+          };
+          dict for {name row} $members {
+            lassign $row name value type member;
+            set object 0;
+            if {[string match "CLASS *" $type] && $value ne "()" &&
+                ![catch {show $member -variables -value -limit 1}]} { set object 1 };
+            set fields {};
+            foreach field [list $name $value $type $member $object] {
+              lappend fields [binary encode hex [encoding convertto utf-8 $field]]
+            };
+            lappend rows [join $fields ":"];
+          };
+          join [linsert $rows 0 "WW_OBJECT_MEMBERS"] "\\n"
+        }} ${quote(path)} ${quote(scope)} ${depth}`.replaceAll("\n", " ");
+        // Interactive UCLI can split a long input line inside a Tcl word.
+        // Transfer the script in short pieces to preserve it byte for byte.
+        const encodedQuery = Buffer.from(command).toString("base64");
+        await this.send("set ww_object_query {}", operation);
+        for (const chunk of encodedQuery.match(/.{1,2048}/g) ?? []) {
+          await this.send("append ww_object_query {" + chunk + "}; list", operation);
+        }
+        command = "try { eval [encoding convertfrom utf-8 [binary decode base64 $ww_object_query]] } " +
+          "finally { unset -nocomplain ww_object_query }";
+        break;
+      }
+      case "thread":
+        command = "thread -attach " + arg("thread", /^\d+$/);
+        break;
+      case "threadStack":
+        command = "thread " + arg("thread", /^\d+$/) + " -all";
+        break;
+      case "stackUp":
+        command = "stack -up " + arg("count", /^[1-9]\d*$/);
+        break;
+      case "atSource":
+        command =
+          "stop -line " +
+          arg("line", /^[1-9]\d*$/) +
+          " -file " +
+          quote(arg("path", sourcePath)) +
+          (args.instance !== undefined
+            ? " -instance " + quote(arg("instance", /^[\w$.[\]-]+$/))
+            : "") +
+          (args.macroIndex !== undefined || args.macroOffset !== undefined
+            ? " -mindex " + arg("macroIndex", /^\d+$/) + " -moffset " + arg("macroOffset", /^[1-9]\d*$/)
+            : "") +
+          (args.startColumn !== undefined || args.endColumn !== undefined
+            ? " -start_col " + arg("startColumn", /^\d+$/) + " -end_col " + arg("endColumn", /^\d+$/)
+            : "") +
+          breakpointObject(true) +
+          breakpointCondition();
+        break;
+      case "atTask":
+        command =
+          "stop -in " +
+          quote(arg("path", routinePath)) +
+          breakpointObject() +
+          breakpointCondition();
+        break;
+      case "save":
+      case "restore":
+        command =
+          action +
+          " " +
+          quote(resolve(this.root, arg("path", /^[^\0\r\n{}]+$/)));
+        break;
+      case "checkpoint":
+        command = "checkpoint -add " + quote(arg("label", /^[\w .-]{1,100}$/));
+        break;
+      case "rewind":
+        command = "checkpoint -join " + arg("checkpoint", /^\d+$/);
+        break;
+      case "deleteCheckpoint":
+        command = "checkpoint -kill " + arg("checkpoint", /^\d+$/);
+        break;
+      case "stepSolver": {
+        if (!this.status().solver)
+          throw Error("This VCS does not expose its constraint debugger.");
+        const output = await this.send("step -solver", operation, true);
+        const location = await this.send(
+          "constraints show -where",
+          operation,
+        ).catch((error) => {
+          operation.throwIfAborted();
+          if (
+            !this.child ||
+            !/constraint solver debug mode/i.test(String(error))
+          )
+            throw error;
+          return "";
+        });
+        this.solverActive = !!location;
+        return { action, output, solverActive: this.solverActive, location };
+      }
+      case "solverLocation":
+      case "solverStats":
+      case "solverInconsistent":
+      case "solverVariables":
+        if (!this.solverActive)
+          throw Error(
+            "Pause inside randomize() with a constraint solver step.",
+          );
+        command = "constraints show " + {
+          solverLocation: "-where",
+          solverStats: "-stats",
+          solverInconsistent: "-inconsistent",
+          solverVariables: "-variables -inconsistent",
+        }[action];
+        break;
+      case "solverConstraint": {
+        if (!this.solverActive) throw Error("Pause in the live VCS constraint solver first.");
+        const mode = arg("mode", /^(?:enable|disable)$/);
+        const object = arg("object", signalPath);
+        const block = arg("block", /^[\w$]+$/);
+        const id = arg("id", /^\d{1,10}$/);
+        command = "constraints " + mode + " -object " + quote(object) + " -block " + quote(block) + " -id " + id;
+        break;
+      }
+      case "solverAddConstraint":
+      case "solverRemoveConstraint": {
+        if (!this.solverActive) throw Error("Pause in the live VCS constraint solver first.");
+        const object = quote(arg("object", signalPath));
+        const block = quote(arg("block", /^[A-Za-z_][\w$]*$/));
+        command = "constraints " + (action === "solverAddConstraint" ? "add" : "delete") +
+          " -object " + object + " -block " + block;
+        if (action === "solverAddConstraint") {
+          const expression = arg("expression", /^(?=.*\S)[^\0\r\n]+$/).trim();
+          command += " -expr " + quote("{ " + expression + (expression.endsWith(";") ? "" : ";") + " }");
+        }
+        break;
+      }
+      case "solverTemporaryBlocks": {
+        if (!this.solverActive) throw Error("Pause in the live VCS constraint solver first.");
+        const directory = await mkdtemp(resolve(tmpdir(), "wave-vcs-constraints-"));
+        try {
+          const file = resolve(directory, "changes.txt");
+          await this.send("constraints savechange -file " + quote(file), operation);
+          const report = await readFile(file, "utf8");
+          const temporaryBlocks = readTemporarySolverConstraints(report);
+          const output = [...report.matchAll(/^\s+constraint (wave_workbench_[a-f0-9]{32})\s+\{/gm)]
+            .map(row => row[1]).join("\n");
+          return { action, output, temporaryBlocks };
+        } finally {
+          await rm(directory, { recursive: true, force: true });
+        }
+      }
+      case "solverRelations": {
+        if (!this.solverActive) throw Error("Pause in the live VCS constraint solver first.");
+        const variable = quote(arg("variable", solverVariable));
+        const field = args.field === undefined ? undefined : arg("field", solverVariable);
+        const filtered = await this.send("constraints show -vars " + variable + " -verbosity high", operation);
+        const unfiltered = /\bInvalid variable name/.test(filtered);
+        if (unfiltered && !field)
+          throw Error("VCS has no solver relationships for this variable.");
+        const constraints = unfiltered
+          ? await this.send("constraints show -verbosity high", operation) : filtered;
+        const related = unfiltered ? "" : await this.send("constraints show -var_stats -related " + variable, operation);
+        const solvedTogether = unfiltered ? "" : await this.send("constraints show -var_stats -solved_together " + variable, operation);
+        const object = args.object === undefined ? undefined : arg("object", signalPath);
+        const declaration = field === undefined ? undefined : await this.solverDeclaration(field, object, operation);
+        return { action, constraints, related, solvedTogether, declaration, unfiltered };
+      }
+      case "solverRerandomizeOnce": {
+        if (!this.solverActive) throw Error("Pause in the live VCS constraint solver first.");
+        const object = arg("object", signalPath);
+        const variables = await this.send("constraints show -variables", operation);
+        const names = new Set(readSolverVariables(variables).map(({ name }) => name));
+        const before = await this.readSolverObject(object, names, operation);
+        if (!before.values.size) throw Error("VCS could not read any solver fields from " + object + ".");
+        const original = readOriginalSolverObject(variables);
+        const layouts = new Map<string, string>();
+        for (const [name, value] of original.values) {
+          if (!solverField.test(name) || value === "NULL" || this.solverObjectValue(original, name) == null) continue;
+          if (!/^\([A-Za-z_][\w$]*\s*=>/.test(before.values.get(name) ?? "")) continue;
+          const binary = await this.readPackedSolverRecord(object, name, operation);
+          if (binary) layouts.set(name, binary);
+        }
+        // The native variable report continues to describe the original solve.
+        const output = await this.runWithSolverCheckpointCleanup("step -solver -re_randomize", operation);
+        const failed = /(?:Error|Fatal)-\[/.test(output);
+        const after = failed ? undefined : await this.readSolverObject(object, names, operation);
+        const originalEquals = new Map<string, boolean>();
+        const packedMembers: SolverPackedMember[] = [];
+        for (const [name, layout] of layouts) {
+          const packed = splitVcsPackedStruct(name, layout, original.values.get(name));
+          if (!packed) continue;
+          const binary = after?.values.has(name) ? await this.readPackedSolverRecord(object, name, operation) : undefined;
+          const live = binary ? splitVcsPackedStruct(name, binary) : undefined;
+          const sameLayout = live && live.members.length === packed.members.length &&
+            packed.members.every(({ name, bits }, index) => {
+              const sample = live.members[index];
+              return name === sample.name && bits.length === sample.bits.length;
+            });
+          if (sameLayout) {
+            originalEquals.set(name, packed.bits === live.bits);
+            packedMembers.push(...await this.describePackedSolverMembers(object, packed, operation));
+          }
+          for (const [index, member] of packed.members.entries()) {
+            if (original.values.has(member.name)) continue;
+            original.values.set(member.name, member.bits.length + "'b" + member.bits);
+            if (sameLayout) originalEquals.set(member.name, member.bits === live.members[index].bits);
+          }
+        }
+        const compared = new Set([...before.values.keys(), ...(after?.values.keys() ?? [])]);
+        for (const name of original.values.keys()) {
+          if (this.solverObjectValue(original, name) != null) compared.add(name);
+        }
+        const fields = [...compared].map(name => {
+          const value = this.solverObjectValue(original, name);
+          const originalEqual = originalEquals.get(name);
+          return {
+            name, before: this.solverObjectValue(before, name),
+            ...(value === undefined || value === "NULL" ? {} : { original: value }),
+            ...(originalEqual === undefined ? {} : { originalEqual }),
+            ...(after ? { after: this.solverObjectValue(after, name) } : {}),
+          };
+        });
+        const comparison: VcsSolverObjectComparison = { object, failed, fields,
+          ...(!failed ? { originalPartitions: readSolverPartitions(variables) } : {}),
+        };
+        return { action, output, comparison, reportedVariables: [...names], packedMembers };
+      }
+      case "solverRerandomize": {
+        if (!this.solverActive) throw Error("Pause in the live VCS constraint solver first.");
+        const samples = arg("samples", /^(?:[2-9]|[1-9]\d{1,2}|1000)$/);
+        const object = args.object === undefined ? undefined : arg("object", signalPath);
+        const original = await this.send("constraints show -variables", operation).catch(error => {
+          operation.throwIfAborted();
+          if (!this.child) throw error;
+          return "";
+        });
+        const sourceDirectory = typeof args.sourceDirectory === "string" ? args.sourceDirectory : this.root;
+        const layouts = object ? await this.readPackedSolverLayouts(object, original, sourceDirectory, operation) : [];
+        const directory = await mkdtemp(resolve(tmpdir(), "wave-vcs-solver-"));
+        try {
+          const file = resolve(directory, "distribution.txt");
+          const output = await this.runWithSolverCheckpointCleanup(
+            "step -solver -re_randomize -dist_num " + samples, operation,
+          );
+          await this.send("constraints dumpdist -file " + quote(file), operation);
+          const info = await stat(file);
+          if (info.size > 4 * 1024 * 1024) throw Error("VCS returned more than 4 MiB of solver samples.");
+          const distribution = (await readFile(file, "utf8")).trim();
+          const packedLayouts = await this.verifyPackedSolverLayouts(object, layouts, distribution, operation);
+          return { action, output, distribution, original, packedLayouts, object };
+        } finally {
+          await rm(directory, { recursive: true, force: true });
+        }
+      }
+      default:
+        if (typeof action !== "string" || !Object.hasOwn(actions, action))
+          throw Error("Unknown VCS UCLI action.");
+        command = actions[action as keyof typeof actions];
+    }
+    if (
+      typeof action === "string" &&
+      action.startsWith("reverse") &&
+      !this.reverse
+    )
+      throw Error("Reverse execution is unavailable in this VCS session.");
+    const sourceBreakpoint = action === "atSource" || action === "atTask";
+    const policy = sourceBreakpoint || action === "atThread" || action === "atSignal"
+      ? hitPolicy(args.hitCondition) : undefined;
+    const logMessage = sourceBreakpoint && args.logMessage !== undefined
+      ? arg("logMessage", /^[^\0\r\n]*$/)
+      : undefined;
+    const trackCount = policy && (policy.once || policy.skip > 0) &&
+      args.trackHitCount === true && this.status().checkpoint;
+    if (trackCount && !this.countedBreakpoints.size)
+      await this.send(breakpointTimeline, operation);
+    const observer = trackCount
+      ? await this.send(command, operation) : undefined;
+    if (observer !== undefined && !/^\d+$/.test(observer))
+      throw Error("VCS did not return a breakpoint observer ID.");
+    const motion = /^(?:run|step|next)\b/.test(command);
+    let output: string;
+    try {
+      output = this.solverActive && (motion || action === "rewind")
+        ? await this.runWithSolverCheckpointCleanup(command, operation, motion)
+        : await this.send(command, operation, motion);
+    } catch (error) {
+      if (observer && this.child && !operation.aborted)
+        await this.send("stop -delete " + observer, operation).catch(() => this.dispose());
+      throw error;
+    }
+    if (policy || logMessage !== undefined) {
+      if (!/^\d+$/.test(output)) throw Error("VCS did not return a breakpoint ID.");
+      const skip = "stop -skip " + (policy?.skip ?? 0) + " " + output;
+      try {
+        if (policy?.skip) await this.send(skip, operation);
+        if (policy?.once && !observer) await this.send("stop -once " + output, operation);
+        const callback = [
+          ...(policy?.periodic ? [skip] : []),
+          ...(logMessage === undefined ? [] : [breakpointLogCommand(logMessage, this.logPrefix)]),
+          // Keep the native ID so a checkpoint before the one-shot hit can rearm it.
+          ...(policy?.once && observer ? ["stop -disable " + output] : []),
+        ].join("; ");
+        if (callback) await this.send("stop -command " + quote(callback) + " " + output, operation);
+        if (logMessage !== undefined) {
+          await this.send("stop -quiet " + output, operation);
+          await this.send("stop -continue " + output, operation);
+        }
+        if (observer && policy) {
+          const variable = "ww_breakpoint_hits(" + output + ")";
+          await this.send("set " + variable + " 0", operation);
+          await this.send("set ww_breakpoint_ticks(" + output + ") {}", operation);
+          await this.send("stop -quiet " + observer, operation);
+          await this.send("stop -continue " + observer, operation);
+          await this.send("stop -command " + quote("ww_count_hit " + output) + " " + observer, operation);
+          this.countedBreakpoints.set(output, { observer, policy });
+        }
+      } catch (error) {
+        if (this.child && !operation.aborted) {
+          const ids = observer ? [observer, output] : [output];
+          for (const id of ids)
+            await this.send("stop -delete " + id, operation).catch(() => this.dispose());
+        }
+        throw error;
+      }
+    }
+    if (/^(?:run|step|restore|rewind|reverse)/.test(String(action)))
+      this.solverActive = false;
+    return { action, output };
+  }
+
+  private async solverDeclaration(field: string, object: string | undefined, operation: AbortSignal, fallback = true) {
+    // For a packed struct member the solver report lists the whole struct.
+    if (object && solverField.test(field)) {
+      const path = quote(object + "." + field);
+      try {
+        const output = await this.send('join [lindex [show ' + path + ' -where] 1] "\\n"', operation);
+        const match = /^([^\r\n]+)\r?\n([1-9]\d*)$/.exec(output);
+        if (match && Number.isSafeInteger(Number(match[2]))) return { file: match[1], line: Number(match[2]) };
+      } catch (error) {
+        operation.throwIfAborted();
+        if (!/UCLI-CMD-UNKNOWN-OBJ/.test(String(error))) throw error;
+      }
+    }
+    if (!fallback) return;
+    const report = await this.send("constraints show -variables -verbosity high", operation);
+    return readSolverVariableLocation(report, field);
+  }
+
+  private async readPackedSolverRecord(object: string, name: string, operation: AbortSignal) {
+    const path = quote(object + "." + name);
+    try {
+      return await this.send(
+        "if {[lindex [show " + path + " -type] 1 0] eq \"PACKED_STRUCT\"} {get " + path + " -radix binary}",
+        operation,
+      );
+    } catch (error) {
+      operation.throwIfAborted();
+      if (!/UCLI-CMD-UNKNOWN-OBJ/.test(String(error))) throw error;
+    }
+  }
+
+  private async readPackedSolverLayouts(object: string, original: string, sourceDirectory: string, operation: AbortSignal) {
+    const layouts: SolverPackedLayout[] = [];
+    const report = await this.send("constraints show -variables -verbosity high", operation);
+    const { values } = readOriginalSolverObject(original);
+    const resolveSource = (file: string) => {
+      const filename = resolve(sourceDirectory, file);
+      return realpath(filename).catch(() => filename);
+    };
+    for (const [root, value] of values) {
+      if (!solverField.test(root)) continue;
+      const expected = readSolverVariableLocation(report, root);
+      if (!expected) continue;
+      const binary = await this.readPackedSolverRecord(object, root, operation);
+      // After a distribution run the object can hold the last sample.
+      // The original solver value and the live member layout are separate inputs.
+      const packed = binary && splitVcsPackedStruct(root, binary, value);
+      if (!packed) continue;
+      const location = await this.solverDeclaration(root, object, operation, false);
+      if (!location || expected.line !== location.line ||
+          await resolveSource(expected.file) !== await resolveSource(location.file)) continue;
+      layouts.push({ root, originalBits: packed.bits, members: await this.describePackedSolverMembers(object, packed, operation) });
+    }
+    return layouts;
+  }
+
+  private async describePackedSolverMembers(
+    object: string, packed: NonNullable<ReturnType<typeof splitVcsPackedStruct>>, operation: AbortSignal,
+  ): Promise<SolverPackedLayout["members"]> {
+    const members: SolverPackedLayout["members"] = [];
+    for (const [index, range] of packed.ranges.entries()) {
+      const type = await this.send(
+        "if {![catch {show " + quote(object + "." + range.name) + " -type} ww_type]} {lindex $ww_type 1}",
+        operation,
+      );
+      members.push({
+        ...range, selection: packed.selections[index].selection,
+        ...readVcsPackedMemberType(type, range.high - range.low + 1),
+      });
+    }
+    return members;
+  }
+
+  private async verifyPackedSolverLayouts(
+    object: string | undefined, layouts: SolverPackedLayout[], distribution: string, operation: AbortSignal,
+  ) {
+    if (!object || !layouts.length) return [];
+    const columns = readSolverDistribution(distribution);
+    const verified: SolverPackedLayout[] = [];
+    for (const layout of layouts) {
+      if (!columns.some(column => column.name === layout.root && solverPackedColumnType(column.type, layout.originalBits.length)))
+        continue;
+      const binary = await this.readPackedSolverRecord(object, layout.root, operation);
+      const live = binary && splitVcsPackedStruct(layout.root, binary);
+      if (live && live.bits.length === layout.originalBits.length && live.ranges.length === layout.members.length &&
+          live.ranges.every(({ name, high, low }, index) => {
+            const member = layout.members[index];
+            return name === member.name && high === member.high && low === member.low;
+          }))
+        verified.push(layout);
+    }
+    return verified;
+  }
+
+  private async readSolverObject(object: string, names: ReadonlySet<string>, operation: AbortSignal) {
+    const values = new Map<string, string>();
+    const sizes = new Map<string, number>();
+    const read = async (name: string) => {
+      try {
+        return await this.send("get " + quote(object + "." + name), operation);
+      } catch (error) {
+        operation.throwIfAborted();
+        if (!/UCLI-CMD-UNKNOWN-OBJ/.test(String(error))) throw error;
+      }
+    };
+    for (const name of names) {
+      if (!name.endsWith(solverSizeSuffix)) continue;
+      const array = name.slice(0, -solverSizeSuffix.length);
+      if (!solverField.test(array)) continue;
+      const value = await read(array);
+      const elements = value === undefined ? undefined : readVcsAggregate(value);
+      if (!elements || elements.some(element => /^[A-Za-z_][\w$]*\s*=>/.test(element))) continue;
+      sizes.set(array, elements.length);
+      values.set(name, String(elements.length));
+      for (const [index, element] of elements.entries()) addVcsRecordFields(values, array + "[" + index + "]", element);
+    }
+    const snapshot = { values, sizes };
+    for (const name of names) {
+      if (!solverField.test(name) || this.solverObjectValue(snapshot, name) !== undefined) continue;
+      const value = await read(name);
+      if (value !== undefined) addVcsRecordFields(values, name, value);
+    }
+    return snapshot;
+  }
+
+  private solverObjectValue(snapshot: Awaited<ReturnType<VcsUcliSession["readSolverObject"]>>, name: string) {
+    for (const [array, size] of snapshot.sizes) {
+      if (!name.startsWith(array + "[")) continue;
+      const index = /^\[(\d+)\]/.exec(name.slice(array.length));
+      if (index && Number(index[1]) >= size) return null;
+    }
+    return snapshot.values.get(name);
+  }
+
+  status() {
+    return {
+      active: this.child !== undefined,
+      reverseStep: this.reverse,
+      checkpoint: this.reverse && this.commands.has("checkpoint"),
+      threads: this.commands.has("thread"),
+      stack: this.commands.has("stack"),
+      variables: this.commands.has("show"),
+      objects: this.commands.has("show") && this.commands.has("get"),
+      breakpoints: this.commands.has("stop"),
+      statementStep: this.commands.has("step"),
+      solver: this.commands.has("step") && this.commands.has("constraints"),
+      solverActive: this.solverActive,
+    };
+  }
+
+  private async runWithSolverCheckpointCleanup(command: string, operation: AbortSignal, motion = false) {
+    if (!this.status().checkpoint) return this.send(command, operation, motion);
+    return this.withCheckpointSlot(operation, async existing => {
+      try {
+        return await this.send(command, operation, motion);
+      } finally {
+        if (this.child && !operation.aborted) {
+          const current = await this.send("checkpoint -list", operation);
+          for (const [, id] of current.matchAll(/^[\t ]*(\d+):[^\r\n]*\bDescr\s*:\s*after (?:constraints|re-randomize)[\t ]*$/gm)) {
+            if (!existing.has(id)) await this.send("checkpoint -kill " + id, operation);
+          }
+        }
+      }
+    });
+  }
+
+  private async bindObjectId(objectPath: string, operation: AbortSignal) {
+    // The declared type provides a probe method. VCS reports the dynamic class in its binding.
+    const type = await this.send("show " + quote(objectPath) + " -type -limit 1", operation);
+    const className = /\bCLASS\s+\\?([\w$]+(?:#\(-?\d+\))?)(?=\\? )/.exec(type)?.[1];
+    if (!className) return;
+    const probe = await this.send("stop -in " + quote(className + "::new") + " -object " + quote(objectPath), operation);
+    if (!/^\d+$/.test(probe)) throw Error("VCS did not return an object breakpoint ID.");
+    try {
+      const binding = await this.send("stop -show " + probe, operation);
+      return /-object_id\s+\{([^{}\n]+ @\d+)\}/.exec(binding)?.[1];
+    } finally {
+      if (this.child && !operation.aborted) await this.send("stop -delete " + probe, operation);
+    }
+  }
+
+  private async reverseToObjectCreation(
+    routine: string | undefined, objectPath: string | undefined, objectId: string | undefined, operation: AbortSignal,
+  ) {
+    if (!this.reverse || !this.status().checkpoint)
+      throw Error("Reverse object creation requires a VCS session with reverse checkpoints.");
+    if (!routine && objectPath) objectId = await this.bindObjectId(objectPath, operation);
+    const resolved = !routine && objectId ? objectConstructor(objectId) : undefined;
+    routine ??= resolved?.routine;
+    if (!routine) throw Error("Enter the qualified VCS constructor name for this object.");
+    if (!/(?:\.|::)new\s*$/.test(routine))
+      throw Error("Specify the VCS constructor name ending in new.");
+    const constructor = routine;
+    const selector = objectId ? "-object_id " + quote(objectId) : objectPath && "-object " + quote(objectPath);
+    if (!selector) throw Error("VCS could not bind the selected object.");
+    return this.withCheckpointSlot(operation, async (existing, temporarySlot, depth) => {
+      if (depth !== undefined && !temporarySlot && existing.size >= depth)
+        throw Error("The VCS checkpoint table has no slot for the current position.");
+      const keepFuture = await this.send("config keepfuture", operation);
+      if (keepFuture !== "off" && keepFuture !== "on")
+        throw Error("VCS did not report the checkpoint retention setting.");
+      const breakpoint = await this.send(
+        "stop -in " + quote(constructor) + " " + selector, operation,
+      );
+      if (!/^\d+$/.test(breakpoint)) throw Error("VCS did not return an object breakpoint ID.");
+      let checkpoint: string | undefined;
+      let moved = false;
+      let reachedCreation = false;
+      try {
+        const binding = await this.send("stop -show " + breakpoint, operation);
+        if (!/-object_id\s+[^\n]*@\d+/.test(binding))
+          throw Error("VCS could not bind the selected object.");
+        if (keepFuture === "off" && await this.send("config keepfuture on", operation) !== "on")
+          throw Error("VCS could not retain the current position for reverse object creation.");
+        checkpoint = await this.send("checkpoint -add {Wave Workbench object creation}", operation);
+        if (!/^\d+$/.test(checkpoint)) throw Error("VCS did not return the current checkpoint ID.");
+        moved = true;
+        const command = "run -reverse -breakpoint " + breakpoint;
+        const output = this.solverActive
+          ? await this.runWithSolverCheckpointCleanup(command, operation, true)
+          : await this.send(command, operation, true);
+        const stack = await this.send("stack", operation);
+        if (/\b(?:UCLI-REV-(?:RS|START)|INT-2)\b/.test(output) ||
+            !stack.includes(resolved?.stackName ?? constructor.trimEnd()))
+          throw Error("VCS did not reach the selected object's constructor.");
+        reachedCreation = true;
+        return output;
+      } catch (error) {
+        if (moved && this.child && !operation.aborted)
+          await this.send("checkpoint -join " + checkpoint, operation);
+        throw error;
+      } finally {
+        if (reachedCreation) this.solverActive = false;
+        if (this.child && !operation.aborted) {
+          await this.send("stop -delete " + breakpoint, operation);
+          if (checkpoint && /^\d+$/.test(checkpoint))
+            await this.send("checkpoint -kill " + checkpoint, operation);
+          if (keepFuture === "off") await this.send("config keepfuture off", operation);
+        }
+      }
+    });
+  }
+
+  private async withCheckpointSlot<T>(
+    operation: AbortSignal, task: (existing: Set<string>, temporarySlot: boolean, depth?: number) => Promise<T>,
+  ) {
+    const previous = await this.send("checkpoint -list", operation);
+    const existing = new Set([...previous.matchAll(/^[\t ]*(\d+):/gm)].map(row => row[1]));
+    const value = Number(await this.send("config checkpointdepth", operation));
+    const depth = isVcsCheckpointDepth(value) ? value : undefined;
+    const temporarySlot = depth !== undefined && depth < maxCheckpointDepth && existing.size >= depth;
+    if (temporarySlot) await this.send("config checkpointdepth " + (depth + 1), operation);
+    try {
+      return await task(existing, temporarySlot, depth);
+    } finally {
+      if (temporarySlot && this.child && !operation.aborted)
+        await this.send("config checkpointdepth " + depth, operation);
+    }
+  }
+
+  async configureCheckpointDepth(depth: number, operation: AbortSignal) {
+    if (!this.status().checkpoint) throw Error("vcsCheckpointDepth requires a reverse-enabled VCS session.");
+    if (Number(await this.send("config checkpointdepth " + depth, operation)) !== depth)
+      throw Error("VCS did not confirm the configured checkpoint capacity.");
+  }
+
+  async checkpointBreakpointCounts(operation: AbortSignal): Promise<VcsCheckpointCounts> {
+    if (!this.countedBreakpoints.size) return new Map();
+    const counts = this.parseBreakpointCounts(await this.send("ww_checkpoint_counts", operation));
+    return new Map([...this.countedBreakpoints].map(([id, point]) => [point, counts.get(id)]));
+  }
+
+  async exportCheckpointArchive(path: string, operation: AbortSignal) {
+    if (!this.status().checkpoint || !sourcePath.test(path))
+      throw Error("A reverse-enabled VCS session and valid archive path are required.");
+    return this.withCheckpointSlot(operation, async (existing, temporarySlot, depth) => {
+      let saved: string[] = [];
+      try {
+        await this.send("checkpoint -session " + quote(path) + " -save", operation);
+      } finally {
+        if (this.child && !operation.aborted) {
+          const current = await this.send("checkpoint -list", operation);
+          saved = [...current.matchAll(/^[\t ]*(\d+):[^\r\n]*\bDescr[\t ]*:[\t ]*at session save[\t ]*$/gm)]
+            .map(row => row[1]).filter(id => !existing.has(id));
+          // The new anchor is already in the archive. Release its temporary live slot.
+          if (temporarySlot)
+            for (const id of saved) await this.send("checkpoint -kill " + id, operation);
+        }
+      }
+      if (saved.length !== 1) throw Error("VCS did not identify the checkpoint created by the archive.");
+      return { checkpoint: saved[0], retained: !temporarySlot, depth };
+    });
+  }
+
+  async importCheckpointArchive(path: string, id: string, keepFuture: boolean, operation: AbortSignal,
+    relativeBreakpoints: ReadonlyMap<string, string> = new Map(),
+  ) {
+    if (!this.status().checkpoint || !sourcePath.test(path) || !/^\d+$/.test(id))
+      throw Error("A reverse-enabled VCS session and valid archive are required.");
+    await this.send("checkpoint -session " + quote(path) + " -restore", operation);
+    await this.send("checkpoint -join " + id, operation);
+    const restored = new Set<string>();
+    if (relativeBreakpoints.size) {
+      const listing = await this.send("stop -show *", operation);
+      const visible = [...listing.matchAll(/^\s*(\d+):\s+(.+)$/gm)];
+      const remove: string[] = [];
+      for (const [, breakpoint, description] of visible) {
+        const delay = relativeBreakpoints.get(breakpoint);
+        const nativeDelay = /^-relative\s+(\S+)/.exec(description)?.[1];
+        if (delay !== undefined && nativeDelay && time.test(nativeDelay) &&
+            parseTimeToFs(nativeDelay) === delay)
+          restored.add(breakpoint);
+        else
+          remove.push(breakpoint);
+      }
+      if (remove.length)
+        await this.send("foreach id {" + remove.join(" ") + "} {stop -delete $id}", operation);
+    } else {
+      await this.send("stop -delete *", operation);
+    }
+    await this.send("config keepfuture " + (keepFuture ? "on" : "off"), operation);
+    return restored;
+  }
+
+  async detectRestoredSolver(operation: AbortSignal) {
+    try {
+      this.solverActive = /\bserial:\s*\d+/.test(await this.send("constraints show -where", operation));
+    } catch (error) {
+      operation.throwIfAborted();
+      if (!/UCLI-REV-RO|constraint solver debug mode/i.test(String(error))) throw error;
+      this.solverActive = false;
+    }
+  }
+
+  async archiveBreakpointCounts(operation: AbortSignal) {
+    return this.countedBreakpoints.size
+      ? this.parseBreakpointCounts(await this.send("ww_checkpoint_counts", operation))
+      : new Map<string, bigint>();
+  }
+
+  checkpointCountForBreakpoint(snapshot: VcsCheckpointCounts, id: string) {
+    const point = this.countedBreakpoints.get(id);
+    if (!point) return undefined;
+    return snapshot.has(point) ? snapshot.get(point) ?? null : 0n;
+  }
+
+  bindCheckpointCount(snapshot: VcsCheckpointCounts, id: string, hits: bigint | undefined): VcsCheckpointCounts {
+    const point = this.countedBreakpoints.get(id);
+    return point ? new Map(snapshot).set(point, hits) : snapshot;
+  }
+
+  async archiveBreakpointTicks(id: string, hits: bigint, operation: AbortSignal, checkpoint?: string) {
+    const variable = checkpoint === undefined
+      ? "ww_breakpoint_ticks(" + id + ")"
+      : "ww_saved_ticks(" + checkpoint + "," + id + ")";
+    const length = await this.send(
+      "if {[info exists " + variable + "]} {llength $" + variable + "} else {set ww_length -1}", operation,
+    );
+    if (length !== String(hits)) return undefined;
+    const ticks: string[] = [];
+    for (let start = 0n; start < hits; start += 128n) {
+      const slice = await this.send("lrange $" + variable + " " + start + " " + (start + 127n), operation);
+      ticks.push(...slice.split(/\s+/));
+    }
+    return ticks;
+  }
+
+  async restoreArchiveBreakpointCount(
+    id: string, hits: bigint, ticks: string[] | undefined, operation: AbortSignal,
+  ) {
+    if (ticks?.length) await this.writeArchiveTicks("ww_breakpoint_ticks(" + id + ")", ticks, operation);
+    await this.restoreBreakpointCounts(new Map([[id, hits]]), operation);
+  }
+
+  async bindArchiveCheckpointTicks(checkpoint: string, id: string, ticks: string[], operation: AbortSignal) {
+    if (this.countedBreakpoints.has(id))
+      await this.writeArchiveTicks("ww_saved_ticks(" + checkpoint + "," + id + ")", ticks, operation);
+  }
+
+  private async writeArchiveTicks(variable: string, ticks: string[], operation: AbortSignal) {
+    await this.send("set " + variable + " {}", operation);
+    for (let start = 0; start < ticks.length; start += 128) {
+      const chunk = ticks.slice(start, start + 128);
+      await this.send("lappend " + variable + " " + chunk.join(" ") + "; set ww_buffer {}", operation);
+    }
+  }
+
+  async saveCheckpointTimeline(checkpoint: string, operation: AbortSignal) {
+    if (this.countedBreakpoints.size)
+      await this.send("ww_save_timeline " + checkpoint, operation);
+  }
+
+  async forgetCheckpointTimelines(checkpoints: string[], operation: AbortSignal) {
+    if (checkpoints.length)
+      await this.send("foreach checkpoint {" + checkpoints.join(" ") +
+        "} {array unset ww_saved_ticks \"$checkpoint,*\"}", operation);
+  }
+
+  async restoreCheckpointBreakpointCounts(
+    snapshot: VcsCheckpointCounts,
+    operation: AbortSignal,
+    timeline?: string,
+  ) {
+    const counts = new Map<string, bigint>();
+    for (const [id, point] of this.countedBreakpoints) {
+      // A definition added after this checkpoint begins counting on replay.
+      const hits = snapshot.has(point) ? snapshot.get(point) : 0n;
+      if (hits === undefined) continue;
+      if (timeline && hits > 0n)
+        await this.send("ww_load_timeline " + timeline + " " + id, operation);
+      counts.set(id, hits);
+    }
+    await this.restoreBreakpointCounts(counts, operation);
+  }
+
+  async restoreBreakpointCountsBefore(tick: bigint, atStart: boolean, operation: AbortSignal) {
+    if (!this.countedBreakpoints.size) return true;
+    const counts = this.parseBreakpointCounts(
+      await this.send("ww_counts_before " + tick + " " + Number(atStart), operation),
+    );
+    await this.restoreBreakpointCounts(counts, operation);
+    return counts.size === this.countedBreakpoints.size;
+  }
+
+  async markBreakpointCountGap(tick: bigint, operation: AbortSignal) {
+    if (!this.countedBreakpoints.size) return false;
+    await this.send("ww_mark_count_gap " + tick, operation);
+    return true;
+  }
+
+  private parseBreakpointCounts(output: string) {
+    const counters = new Map<string, bigint>();
+    const items = output.split(/\s+/);
+    for (let index = 0; index + 1 < items.length; index += 2) {
+      const id = items[index];
+      if (this.countedBreakpoints.has(id) && /^\d+$/.test(items[index + 1]))
+        counters.set(id, BigInt(items[index + 1]));
+    }
+    return counters;
+  }
+
+  private async restoreBreakpointCounts(counts: ReadonlyMap<string, bigint>, operation: AbortSignal) {
+    for (const [id, hits] of counts) {
+      const entry = this.countedBreakpoints.get(id);
+      if (!entry) continue;
+      const { count, once, periodic } = entry.policy;
+      const target = BigInt(count);
+      const elapsed = periodic ? hits % target : hits;
+      const remaining = elapsed < target ? target - 1n - elapsed : 0n;
+      const enabled = !once || hits < target;
+      // Re-enable the breakpoint to reset VCS's pending skip state.
+      await this.send("stop -disable " + id, operation);
+      try {
+        await this.send("stop -skip " + remaining + " " + id, operation);
+        await this.send("ww_restore_count " + id + " " + hits, operation);
+      } finally {
+        if (enabled && this.child && !operation.aborted)
+          await this.send("stop -enable " + id, operation);
+      }
+    }
+  }
+
+  interrupt() {
+    const pid = this.child?.pid;
+    if (!pid || !this.processGroup || !this.pending?.interruptible)
+      return false;
+    try {
+      const interrupted = process.kill(-pid, "SIGINT");
+      if (interrupted) this.pending.interrupted = true;
+      return interrupted;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      return false;
+    }
+  }
+
+  private send(
+    command: string,
+    operation: AbortSignal,
+    motion = false,
+  ): Promise<string> {
+    operation.throwIfAborted();
+    if (this.pending) throw Error("A VCS UCLI command is already running.");
+    const child = this.child;
+    if (!child) throw Error("VCS UCLI is disconnected.");
+    return new Promise((resolve, reject) => {
+      const marker = "WW_UCLI_" + randomUUID();
+      const cancel = () => this.dispose();
+      const interruptible = motion && this.processGroup;
+      const timeout = interruptible
+        ? undefined
+        : setTimeout(() => this.dispose(), 30000);
+      operation.addEventListener("abort", cancel, { once: true });
+      this.pending = {
+        marker,
+        lines: [],
+        bytes: 0,
+        interruptible,
+        finish: (result) => {
+          this.pending = undefined;
+          clearTimeout(timeout);
+          operation.removeEventListener("abort", cancel);
+          if (result instanceof Error) reject(result);
+          else resolve(result);
+        },
+      };
+      // Encode Tcl's result before printing the marker so multiline output
+      // cannot be mistaken for the end of an operation.
+      child.stdin.write(
+        "set ww_code [catch {" +
+          command +
+          '} ww_result]; foreach ww_line [split $ww_result "\\n"] {puts $ww_line}; puts "' +
+          marker +
+          ' $ww_code"; flush stdout\n',
+      );
+    });
+  }
+
+  private shutdown(graceMs: number) {
+    if (this.closing) return this.closing;
+    const child = this.child;
+    const processGroup = this.processGroup;
+    this.child = undefined;
+    this.reverse = false;
+    this.processGroup = false;
+    this.solverActive = false;
+    this.commands.clear();
+    this.countedBreakpoints.clear();
+    this.pending?.finish(
+      Error("VCS UCLI session closed or exceeded its command limit."),
+    );
+    if (!child) return Promise.resolve(true);
+    const signalChild = (signal: NodeJS.Signals) => {
+      if (processGroup && child.pid) {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // The process group may already have exited.
+        }
+      }
+      child.kill(signal);
+    };
+    this.closing = new Promise<boolean>(resolve => {
+      let forced = false;
+      let force: NodeJS.Timeout | undefined;
+      let deadline: NodeJS.Timeout | undefined;
+      const finish = (clean: boolean) => {
+        clearTimeout(grace);
+        clearTimeout(force);
+        clearTimeout(deadline);
+        resolve(clean);
+      };
+      const grace = setTimeout(() => {
+        forced = true;
+        signalChild("SIGTERM");
+        force = setTimeout(() => {
+          signalChild("SIGKILL");
+          deadline = setTimeout(() => finish(false), 1000).unref();
+        }, 1000).unref();
+      }, graceMs).unref();
+      child.once("close", (code, signal) => finish(!forced && code === 0 && signal === null));
+      child.stdin.end("quit\n");
+    }).finally(() => { this.closing = undefined; });
+    return this.closing;
+  }
+
+  async close() {
+    this.interrupt();
+    if (!await this.shutdown(30_000))
+      throw Error("VCS did not shut down cleanly. Simulation output may be incomplete.");
+  }
+
+  dispose() {
+    void this.shutdown(1000);
+  }
+}

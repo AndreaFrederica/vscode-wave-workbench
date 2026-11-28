@@ -3,10 +3,35 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { parseWaveTick, type WaveTick } from "./shared/wave-tick";
 import { AutomationDebugger } from "./wave-debug-tools";
 import { LiveDebugAdapter, liveDebugType } from "./live-debug";
 import { LiveWaveView, liveWaveViewId } from "./live-wave-view";
-import { createLiveCapture, type LiveCapture } from "./live-wave-editor";
+import {
+  createLiveCapture,
+  exportLiveCapture,
+  type LiveCapture,
+} from "./live-wave-editor";
+import { readWaveProject, saveWaveProject, type TraceProjectSelection } from "./project";
+import { discoverVcsRebuild } from "./vide-project-config";
+import type { VideTraceProject } from "./rtl-trace";
+import { VcsUcliSession } from "./vcs-ucli";
+import type { ThreadBreakpoint } from "./vcs-debug";
+import { showSolverDistribution, showSolverObjectComparison } from "./vcs-solver-distribution-view";
+import type { VcsSolverObjectComparison } from "./vcs-ucli";
+import type { SolverPackedLayout } from "./vcs-solver-distribution";
+import { openRegressionVcsFailure } from "./regression-vcs-debug";
+import { resolveBoundSource } from "./rtl-project-binding";
+import { codeOnly } from "./rtl-selection";
+import { femtosecondsPerTick } from "./wave-compare";
+import { editWaveView } from "./wave-view-tools";
+import { uvmPhaseBreakpoint, type UvmLivePhase } from "./verification-uvm-history";
+import type { Signal, WaveState } from "./shared/protocol";
+import {
+  executionRecordingSummary,
+  simulatorWaveSummary,
+} from "./live-evidence-summary";
+import { realpath, rm } from "node:fs/promises";
 import type * as vscode from "vscode";
 import * as path from "node:path";
 
@@ -28,6 +53,26 @@ import type { GetViewer, ReportError, TrackTask } from "./wave-extension-types";
 import type { createWaveTraceView } from "./wave-trace-view";
 
 type VSCodeApi = typeof vscode;
+type CallStackThread = { sessionId?: string; threadId?: string };
+const threadBreakpointEvents = { enter: "entry", end: "exit", both: "entry and exit" } as const;
+
+function threadBreakpointDetail(point: ThreadBreakpoint) {
+  return [
+    point.condition,
+    point.once ? "Stop once" : undefined,
+    point.skip ? "Skip " + point.skip : undefined,
+  ].filter(Boolean).join(" · ");
+}
+
+function callStackThreadId(session: vscode.DebugSession, target?: number | CallStackThread, selection?: CallStackThread) {
+  const context = typeof target === "object" ? target : selection;
+  if (context?.sessionId && context.sessionId !== session.id) return undefined;
+  // Call Stack supplies a DAP number or a VS Code thread key with its session ID.
+  const threadKey = "thread:" + session.id + ":";
+  const thread = typeof target === "number" ? target
+    : context?.threadId?.startsWith(threadKey) ? Number(context.threadId.slice(threadKey.length)) : NaN;
+  return Number.isSafeInteger(thread) && thread > 0 ? thread : undefined;
+}
 
 export function createLiveDebugSession(
   vscode: VSCodeApi,
@@ -40,6 +85,7 @@ export function createLiveDebugSession(
     trackTask,
     clearTraceContinuation,
     showSignalTrace,
+    openSimulationTrace,
   }: {
     context: vscode.ExtensionContext;
     getCurrent: GetViewer;
@@ -51,13 +97,148 @@ export function createLiveDebugSession(
       typeof createWaveTraceView
     >["clearTraceContinuation"];
     showSignalTrace: ReturnType<typeof createWaveTraceView>["showSignalTrace"];
+    openSimulationTrace: (selection: TraceProjectSelection) => Promise<{ session: VideTraceProject }>;
   },
 ) {
+  const vcsUcli = new VcsUcliSession(workspace ?? process.cwd());
+  context.subscriptions.push(vcsUcli);
   let liveTrace: LiveTraceSession | undefined;
   let liveCapture: LiveCapture | undefined;
   let liveDebugger: LiveDebugAdapter | undefined;
   const liveWave = new LiveWaveView(vscode, context);
+  const updateVcsSessionContext = (session: vscode.DebugSession | undefined) =>
+    vscode.commands.executeCommand("setContext", "waveWorkbench.vcsSession",
+      session?.type === liveDebugType && session.configuration.backend === "vcs-ucli");
+  void updateVcsSessionContext(vscode.debug.activeDebugSession);
   context.subscriptions.push(
+    vscode.debug.onDidChangeActiveDebugSession(updateVcsSessionContext),
+    vscode.commands.registerCommand("waveWorkbench.vcsStepIntoThread", async (
+      target?: number | CallStackThread,
+      selection?: CallStackThread,
+    ) => {
+      try {
+        const session = reverseSession();
+        const thread = callStackThreadId(session, target, selection);
+        if (thread !== undefined)
+          await session.customRequest("stepIn", { threadId: thread });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsThreadBreakpoints", async (
+      target?: number | CallStackThread,
+      selection?: CallStackThread,
+    ) => {
+      try {
+        const session = reverseSession();
+        const threadId = callStackThreadId(session, target, selection);
+        if (threadId === undefined && target !== undefined) return;
+        const { breakpoints } = await session.customRequest("waveVcsThreadBreakpoints") as {
+          breakpoints: ThreadBreakpoint[];
+        };
+        if (threadId === undefined && !breakpoints.length) {
+          void vscode.window.showInformationMessage("No VCS thread breakpoints in this session.");
+          return;
+        }
+        type Choice = vscode.QuickPickItem & { id?: number; event?: ThreadBreakpoint["event"] };
+        const choices: Choice[] = breakpoints.filter(row => threadId === undefined || row.threadId === threadId).map(row => ({
+          label: "Remove thread " + row.threadId + " " + threadBreakpointEvents[row.event] + " breakpoint",
+          description: threadBreakpointDetail(row),
+          id: row.id,
+        }));
+        if (threadId !== undefined) {
+          const events = Object.keys(threadBreakpointEvents) as ThreadBreakpoint["event"][];
+          for (const event of events) {
+            if (breakpoints.some(row => row.threadId === threadId && row.event === event && !threadBreakpointDetail(row))) continue;
+            choices.push({ label: "Set thread " + threadBreakpointEvents[event] + " breakpoint", event });
+          }
+          choices.push({ label: "Configure a thread breakpoint…" });
+        }
+        const choice = await vscode.window.showQuickPick(choices, {
+          title: threadId === undefined ? "VCS thread breakpoints" : "VCS thread " + threadId,
+          placeHolder: "Select a breakpoint action",
+        });
+        if (!choice || session !== vscode.debug.activeDebugSession) return;
+        if (choice.id !== undefined) {
+          await session.customRequest("waveRemoveVcsThreadBreakpoint", { id: choice.id });
+        } else if (choice.event) {
+          await session.customRequest("waveSetVcsThreadBreakpoint", { threadId, event: choice.event });
+        } else {
+          const trigger = await vscode.window.showQuickPick([
+            { label: "Entry", event: "enter" },
+            { label: "Exit", event: "end" },
+            { label: "Both", event: "both" },
+          ], { title: "Stop when the thread enters or exits" });
+          if (!trigger) return;
+          const condition = await vscode.window.showInputBox({
+            title: "VCS thread breakpoint condition", prompt: "Leave empty to stop without a condition",
+            validateInput: value => value.length > 4096 || /[\0\r\n]/.test(value) ? "Enter a single-line expression up to 4096 characters." : undefined,
+          });
+          if (condition === undefined) return;
+          const frequency = await vscode.window.showQuickPick([
+            { label: "Repeat", once: false }, { label: "Once", once: true },
+          ], { title: "VCS thread breakpoint stop frequency" });
+          if (!frequency) return;
+          const skip = await vscode.window.showInputBox({
+            title: "Matching events to skip before stopping", value: "0",
+            validateInput: value => /^\d{1,10}$/.test(value) && Number(value) <= 2147483646
+              ? undefined : "Enter an integer from 0 to 2147483646.",
+          });
+          if (skip === undefined || session !== vscode.debug.activeDebugSession) return;
+          await session.customRequest("waveSetVcsThreadBreakpoint", {
+            threadId, event: trigger.event, condition, once: frequency.once, skip: Number(skip),
+          });
+        }
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsUvmPhaseStates", async () => {
+      try {
+        const session = reverseSession();
+        const result = await session.customRequest("waveVcsUvmPhaseStates") as {
+          tick: string;
+          scale: string;
+          phases: UvmLivePhase[];
+          current?: UvmLivePhase;
+          catalog?: { truncated: boolean };
+        };
+        if (vscode.debug.activeDebugSession !== session) return;
+        if (!result.phases.length && !result.current) {
+          void vscode.window.showInformationMessage("VCS returned no UVM phase states at this stop.");
+          return;
+        }
+        const phaseItem = (row: UvmLivePhase, current = false) => {
+          const { phase, domain, schedule, state, id, objection } = row;
+          return {
+            label: [domain, schedule, phase].filter(Boolean).join("."),
+            description: state,
+            detail: [current && "Current phase", id && "Phase instance " + id,
+              objection && objection.name + " #" + objection.id].filter(Boolean).join(" · "),
+            row,
+          };
+        };
+        const items = result.phases.filter(row => row.id !== result.current?.id || !row.id)
+          .map(row => phaseItem(row));
+        if (result.current) items.unshift(phaseItem(result.current, true));
+        const title = "UVM phases at " + result.tick + " × " + result.scale +
+          (result.catalog?.truncated ? " (partial catalog)" : "");
+        const executing = items.filter(item => item.row.state === "Executing");
+        const filterItem = { label: "Show executing phases only", row: undefined };
+        let choice = await vscode.window.showQuickPick(executing.length && executing.length < items.length
+          ? [filterItem, ...items] : items, {
+          title,
+          matchOnDescription: true,
+        });
+        if (choice === filterItem && vscode.debug.activeDebugSession === session) {
+          choice = await vscode.window.showQuickPick(executing, { title, matchOnDescription: true });
+        }
+        if (!choice?.row || vscode.debug.activeDebugSession !== session) return;
+        const breakpoint = uvmPhaseBreakpoint({ ...choice.row }, choice.row.id);
+        if (!breakpoint) return;
+        if (await vscode.window.showQuickPick(["Set one-shot breakpoint at phase entry"], { title: choice.label }) &&
+            vscode.debug.activeDebugSession === session) {
+          await session.customRequest("waveSetVcsRoutineBreakpoint", breakpoint);
+          void vscode.window.showInformationMessage("Set a VCS breakpoint at phase entry.");
+        }
+      } catch (error) { report(error); }
+    }),
     liveWave,
     vscode.window.registerWebviewViewProvider(liveWaveViewId, liveWave, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -74,6 +255,8 @@ export function createLiveDebugSession(
   let launchingSimulation = false;
   const debugAutomation = new AutomationDebugger({
     root: workspace ?? process.cwd(),
+    canLaunchNative: () => vscode.workspace.isTrusted &&
+      !launchingSimulation && !simulationIsActive(liveTrace),
     active: () => liveTrace,
     start: async (...args) => {
       if (!vscode.workspace.isTrusted)
@@ -92,6 +275,7 @@ export function createLiveDebugSession(
       }
     },
     stop: stopLiveTrace,
+    replace: replaceLiveTrace,
     showWave: showLiveWave,
   });
   context.subscriptions.push(debugAutomation, {
@@ -134,7 +318,753 @@ export function createLiveDebugSession(
     if (liveTrace === session) liveTrace = undefined;
   }
 
+  function replaceLiveTrace(previous: LiveTraceSession, next: LiveTraceSession) {
+    if (liveTrace !== previous) throw Error("The live simulation changed during replay.");
+    liveTrace = latestSimulation = next;
+    clearTraceContinuation("live");
+    liveWave.setSession(next);
+  }
+
+  function reverseSession(allowReplay = false) {
+    const session = vscode.debug.activeDebugSession;
+    if (allowReplay && session?.type === liveDebugType && session.configuration.reverseReplay === true)
+      return session;
+    if (session?.type !== liveDebugType || session.configuration.backend !== "vcs-ucli")
+      throw Error("Launch a Wave Workbench session with the vcs-ucli backend first.");
+    return session;
+  }
+
+  async function openSolverMacroProject(session: vscode.DebugSession) {
+    const root = session.workspaceFolder?.uri.fsPath ?? workspace ?? process.cwd();
+    const { breakpointProject, program } = session.configuration;
+    if (typeof breakpointProject === "string") {
+      const waveProject = await readWaveProject(path.resolve(root, breakpointProject));
+      if (waveProject?.traceProject === null) return;
+      if (waveProject?.traceProject)
+        return (await openSimulationTrace(waveProject.traceProject)).session;
+    }
+    if (typeof program !== "string") return;
+    const executable = await realpath(path.resolve(root, program));
+    const rebuild = await discoverVcsRebuild(executable + ".daidir");
+    if (rebuild) return (await openSimulationTrace(rebuild)).session;
+  }
+
   context.subscriptions.push(
+    ...[
+      ["waveWorkbench.undoSimulation", "waveUndoSimulation"],
+      ["waveWorkbench.redoSimulation", "waveRedoSimulation"],
+      ["waveWorkbench.vcsStepIntoSolver", "waveVcsStepIntoSolver"],
+    ].map(([command, request]) => vscode.commands.registerCommand(command, async () => {
+      try {
+        await reverseSession().customRequest(request);
+      } catch (error) { report(error); }
+    })),
+    vscode.commands.registerCommand("waveWorkbench.vcsSolverExperiment", async () => {
+      try {
+        const session = reverseSession();
+        const choice = await vscode.window.showQuickPick([
+          { label: "Re-randomize", mode: "sample" },
+          { label: "Disable constraint expression", mode: "disable" },
+          { label: "Enable constraint expression", mode: "enable" },
+          { label: "Add temporary constraint", mode: "add" },
+          { label: "Remove temporary constraint", mode: "remove" },
+          { label: "Re-randomize once", mode: "once" },
+          { label: "Re-randomize with packed members", mode: "samplePacked" },
+        ], { title: "VCS Constraint Solver" });
+        if (!choice) return;
+        if (choice.mode === "sample" || choice.mode === "samplePacked") {
+          const samples = await vscode.window.showInputBox({ prompt: "Number of solver samples (2–1000)", value: "8",
+            validateInput: value => /^(?:[2-9]|[1-9]\d{1,2}|1000)$/.test(value) ? undefined : "Enter 2–1000." });
+          if (!samples) return;
+          const object = choice.mode === "samplePacked" ? await vscode.window.showInputBox({
+            prompt: "Hierarchical path of the class object being randomized",
+            validateInput: value => /^[\w$.[\]-]+$/.test(value) ? undefined : "Enter a hierarchical object path.",
+          }) : undefined;
+          if (choice.mode === "samplePacked" && !object) return;
+          if (vscode.debug.activeDebugSession === session) {
+            const { distribution, original, revision, packedLayouts } =
+              await session.customRequest("waveSolverRerandomize", { samples, object }) as
+                { distribution: string; original: string; revision: number; packedLayouts?: SolverPackedLayout[] };
+            if (vscode.debug.activeDebugSession === session)
+              showSolverDistribution(vscode, distribution, original, samples, variable =>
+                session.customRequest("waveSolverRelations", { revision, variable }),
+                () => openSolverMacroProject(session), packedLayouts);
+          }
+          return;
+        }
+        if (choice.mode === "remove") {
+          const { constraints } = await session.customRequest("waveSolverTemporaryConstraints") as
+            { constraints: { block: string; object: string; expression: string }[] };
+          if (!constraints.length) {
+            void vscode.window.showInformationMessage("This session has no temporary constraints.");
+            return;
+          }
+          const selected = await vscode.window.showQuickPick(constraints.map(({ block, object, expression }) => ({
+            label: expression, description: object, block,
+          })), { title: "Remove temporary VCS constraint" });
+          if (selected && vscode.debug.activeDebugSession === session)
+            await session.customRequest("waveSolverRemoveConstraint", { block: selected.block });
+          return;
+        }
+        const object = await vscode.window.showInputBox({ prompt: choice.mode === "once"
+          ? "Hierarchical path of the class object being randomized" : "Hierarchical class object path" });
+        if (!object) return;
+        if (choice.mode === "once") {
+          if (vscode.debug.activeDebugSession === session) {
+            const comparison: VcsSolverObjectComparison & { revision: number } =
+              await session.customRequest("waveSolverRerandomizeOnce", { object });
+            if (vscode.debug.activeDebugSession === session)
+              showSolverObjectComparison(vscode, comparison, variable =>
+                session.customRequest("waveSolverRelations", { revision: comparison.revision, variable }),
+                () => openSolverMacroProject(session));
+          }
+          return;
+        }
+        if (choice.mode === "add") {
+          const expression = await vscode.window.showInputBox({ prompt: "SystemVerilog constraint expression" });
+          if (expression?.trim() && vscode.debug.activeDebugSession === session)
+            await session.customRequest("waveSolverAddConstraint", { object, expression });
+          return;
+        }
+        const block = await vscode.window.showInputBox({ prompt: "Constraint block name" });
+        if (!block) return;
+        const id = await vscode.window.showInputBox({ prompt: "VCS constraint expression ID" });
+        if (id && vscode.debug.activeDebugSession === session)
+          await session.customRequest("waveSolverConstraint", { mode: choice.mode, object, block, id });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand(
+      "waveWorkbench.reverseFromWaveform",
+      async (point?: { tick?: WaveTick; signal?: Signal }) => {
+        try {
+          const session = reverseSession(true);
+          const viewer = getCurrent();
+          if (!viewer?.meta || ["frequency", "sweep"].includes(viewer.meta.axis ?? ""))
+            throw Error("Open a time-domain waveform first.");
+          const tick = parseWaveTick(point?.tick ?? (await viewer.ui("snapshot") as WaveState).cursorA);
+          if (tick === undefined || tick < BigInt(viewer.meta.start) || tick > BigInt(viewer.meta.end))
+            throw Error("Choose a time within the waveform's exact cursor range.");
+          const scale = femtosecondsPerTick(viewer.meta.scale);
+          const choices = [{ label: "Reverse to this time", request: "waveReverseToTime",
+            args: { timeFs: String(BigInt(tick) * scale) } as Record<string, unknown> }];
+          const signal = point?.signal;
+          if (signal?.supported && !signal.real && !signal.id.startsWith("@") &&
+              (signal.bitOffset === undefined || signal.packedRange)) {
+            const name = signal.name.replace(/\s*\[-?\d+\s*:\s*-?\d+\]$/, "");
+            const range = signal.packedRange;
+            const index = range && signal.bitOffset !== undefined
+              ? range[1] + Math.sign(range[0] - range[1]) * signal.bitOffset
+              : undefined;
+            const signalPath = [signal.scope, name].filter(Boolean).join(".") +
+              (index === undefined ? "" : "[" + index + "]");
+            const edges = [{ label: "Previous change of ", edge: "change" }];
+            if (signal.width === 1)
+              edges.push({ label: "Previous rising edge of ", edge: "rising" },
+                { label: "Previous falling edge of ", edge: "falling" });
+            for (const edge of edges)
+              choices.push({ label: edge.label + signalPath, request: "waveReverseToSignal",
+                args: session.configuration.reverseReplay
+                  ? { signal: [signal.scope, name].filter(Boolean).join("."), edge: edge.edge, bitOffset: signal.bitOffset }
+                  : { signal: signalPath, edge: edge.edge } });
+          }
+          const choice = await vscode.window.showQuickPick(choices, { title: "Reverse simulation from waveform" });
+          if (!choice || vscode.debug.activeDebugSession !== session || viewer.disposed) return;
+          const result = await session.customRequest(choice.request, choice.args) as { timeFs: string };
+          const physical = BigInt(result.timeFs);
+          const target = physical / scale;
+          if (!viewer.disposed && physical % scale === 0n &&
+              target >= BigInt(viewer.meta.start) && target <= BigInt(viewer.meta.end))
+            await editWaveView(viewer, { action: "cursor", tick: String(target), reveal: true }, new AbortController().signal);
+        } catch (error) {
+          report(error);
+        }
+      },
+    ),
+    vscode.commands.registerCommand("waveWorkbench.reverseToSource", async () => {
+      try {
+        const session = reverseSession(true);
+        const editor = vscode.window.activeTextEditor;
+        if (!editor || editor.document.uri.scheme !== "file")
+          throw Error("Choose an RTL or testbench source line.");
+        await session.customRequest("waveReverseToSource", {
+          path: editor.document.uri.fsPath, line: editor.selection.active.line + 1,
+        });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.reverseToObjectCreation", async () => {
+      try {
+        const session = reverseSession();
+        const object = (await vscode.window.showInputBox({
+          title: "VCS class variable path or object ID",
+          prompt: "For an object ID, include the qualified class name and @number.",
+        }))?.trim();
+        if (!object || vscode.debug.activeDebugSession !== session) return;
+        const path = await vscode.window.showInputBox({
+          title: "VCS constructor name",
+          prompt: "Leave blank to resolve the constructor from the selected object.",
+        });
+        if (path !== undefined && vscode.debug.activeDebugSession === session)
+          await session.customRequest("waveReverseToObjectCreation", {
+            path: path.trim() ? path : undefined,
+            ...(/ @\d+$/.test(object) ? { objectId: object } : { objectPath: object }),
+          });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.reverseToSelectedObjectCreation", async (selection?: {
+      sessionId?: string;
+      container?: unknown;
+      variable?: { evaluateName?: string; type?: string; variablesReference?: number };
+    }) => {
+      try {
+        const session = reverseSession();
+        const objectPath = selection?.variable?.evaluateName;
+        if (!objectPath || selection?.sessionId !== session.id) return;
+        const variablesReference = selection.variable?.variablesReference || undefined;
+        await session.customRequest("waveReverseToObjectCreation", !selection.container && selection.variable?.type === "VCS object"
+          ? { watchExpression: objectPath }
+          : { objectPath, variablesReference });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsGoToDeclaration", async (selection?: {
+      sessionId?: string;
+      container?: { variablesReference?: number; expression?: string };
+      variable?: { evaluateName?: string; variablesReference?: number };
+    }) => {
+      try {
+        const session = reverseSession();
+        const memberPath = selection?.variable?.evaluateName;
+        const reference = selection?.variable?.variablesReference;
+        if ((!memberPath && !reference) || selection?.sessionId !== session.id) return;
+        const result = await session.customRequest("waveVcsDeclaration", selection.container ? {
+          memberPath,
+          variablesReference: reference || selection.container.variablesReference,
+          watchExpression: selection.container.expression,
+        } : { watchExpression: memberPath?.trim() }) as { file: string; line: number; className?: string };
+        const root = session.workspaceFolder?.uri.fsPath ?? workspace ?? process.cwd();
+        const projectPath = session.configuration.breakpointProject;
+        const project = typeof projectPath === "string" ? await readWaveProject(path.resolve(root, projectPath)) : undefined;
+        const settings = vscode.workspace.getConfiguration("waveWorkbench", session.workspaceFolder?.uri);
+        const file = resolveBoundSource(result.file, root, project?.rtlBinding, settings.get("sourcePathMappings"));
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+        let position = new vscode.Position(result.line - 1, 0);
+        if (result.className) {
+          const constructorStart = document.offsetAt(new vscode.Position(result.line - 1, 0));
+          const source = codeOnly(document.getText()).slice(0, constructorStart);
+          const declaration = [...source.matchAll(/\b(?:(typedef)\s+class\b|class\s+(?:(?:automatic|static)\s+)?([\w$]+)|endclass\b)/g)];
+          const classes: { name: string; offset: number }[] = [];
+          for (const match of declaration) {
+            if (match[2]) classes.push({ name: match[2], offset: match.index! });
+            else if (!match[1]) classes.pop();
+          }
+          const declared = classes.at(-1);
+          if (declared?.name !== result.className.split("#")[0])
+            throw Error("The base class definition could not be located in " + file + ".");
+          position = document.positionAt(declared.offset);
+        }
+        if (session !== vscode.debug.activeDebugSession) return;
+        await vscode.window.showTextDocument(document, { selection: new vscode.Range(position, position) });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsToggleInheritedMembers", async () => {
+      try {
+        await reverseSession().customRequest("waveVcsToggleInheritedMembers");
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsBrowseObjects", async () => {
+      try {
+        const session = reverseSession();
+        type Handle = { path: string; type: string; state: string; identity?: string; reference: number };
+        type View = { scope?: string; reference?: number; label: string };
+        const views: View[] = [{ label: "Design root" }];
+        const known = new Map<string, Handle>();
+        const openedScopes = new Set<string>();
+        let pause: number | undefined;
+        while (views.length && vscode.debug.activeDebugSession === session) {
+          const view = views.at(-1)!;
+          const result = await session.customRequest("waveVcsBrowseObjects", {
+            scope: view.scope, variablesReference: view.reference,
+          }) as {
+            scopes: { path: string; type: string }[]; objects: Handle[];
+            tick: string; scale: string; pause: number; canReverse: boolean; truncated: boolean;
+          };
+          if (pause !== result.pause) known.clear();
+          pause = result.pause;
+          for (const handle of result.objects) known.set(handle.path, handle);
+          const selected = await vscode.window.showQuickPick([
+            ...result.scopes.map(scope => ({ label: scope.path, description: scope.type, scope: scope.path })),
+            ...result.objects.map(handle => ({
+              label: handle.path,
+              description: handle.identity ?? (handle.state === "null" ? handle.type + " · null" : handle.type + " · identity unavailable"),
+              handle,
+            })),
+            { label: "Open Scope…", openScope: true },
+            ...(views.length > 1 ? [{ label: "$(arrow-left) Back", back: true }] : []),
+          ], {
+            title: "VCS Objects · " + view.label + " · " + result.tick + " × " + result.scale,
+            matchOnDescription: true,
+            placeHolder: result.truncated ? "VCS limited the results. Open a smaller scope to inspect it." : undefined,
+          });
+          if (!selected || vscode.debug.activeDebugSession !== session) return;
+          if ("back" in selected) views.pop();
+          if ("scope" in selected) views.push({ label: selected.scope, scope: selected.scope });
+          if ("openScope" in selected) {
+            const scope = (await vscode.window.showInputBox({ title: "VCS scope or package name" }))?.trim();
+            if (scope) {
+              views.push({ label: scope, scope });
+              openedScopes.add(scope);
+            }
+          }
+          if (!("handle" in selected)) continue;
+          const handle = selected.handle;
+          const aliases = handle.identity ? [...known.values()].filter(row =>
+            row.identity === handle.identity && row.path !== handle.path,
+          ) : [];
+          const next = await vscode.window.showQuickPick([
+            ...(handle.state === "live" ? [{ label: "Browse Member Handles", members: true }] : []),
+            { label: "Go to Declaration", declaration: handle },
+            ...aliases.map(alias => ({ label: alias.path, description: "Reference to the same object", declaration: alias })),
+            ...(handle.identity ? [{ label: "Find Object References", scan: true }] : []),
+            ...(handle.state === "live" && result.canReverse ? [{ label: "Go to Object Creation", reverse: true }] : []),
+            { label: "$(arrow-left) Back" },
+          ], { title: handle.path, placeHolder: handle.identity ?? handle.type });
+          if (!next || vscode.debug.activeDebugSession !== session) return;
+          if ("members" in next) views.push({ label: handle.path, reference: handle.reference });
+          let declaration = "declaration" in next ? next.declaration : undefined;
+          if ("scan" in next) {
+            const scan = await vscode.window.withProgress({
+              location: vscode.ProgressLocation.Window, title: "Finding VCS object references",
+            }, async () => session.customRequest("waveVcsObjectReferences", {
+              variablesReference: handle.reference, scopes: [...openedScopes],
+            })) as {
+              identity: string; inspected: number; truncated: boolean; unavailable: number;
+              references: { path: string; reference: number; thread?: number }[];
+            };
+            if (vscode.debug.activeDebugSession !== session) return;
+            const coverage = [
+              scan.inspected + " scopes and objects inspected",
+              scan.truncated ? "limit reached" : "",
+              scan.unavailable ? scan.unavailable + " unavailable" : "",
+            ].filter(Boolean).join(" · ");
+            const reference = await vscode.window.showQuickPick(
+              scan.references.map(row => ({
+                label: row.path,
+                description: row.thread === undefined ? undefined : "VCS thread " + row.thread,
+                reference: row,
+              })),
+              { title: "VCS Object References · " + scan.identity, placeHolder: coverage },
+            );
+            if (reference) {
+              declaration = { ...handle, ...reference.reference };
+            }
+          }
+          if (declaration) {
+            await vscode.commands.executeCommand("waveWorkbench.vcsGoToDeclaration", {
+              sessionId: session.id, container: {},
+              variable: { evaluateName: declaration.path, variablesReference: declaration.reference },
+            });
+            return;
+          }
+          if ("reverse" in next) {
+            await session.customRequest("waveReverseToObjectCreation", {
+              objectPath: handle.path, variablesReference: handle.reference,
+            });
+            return;
+          }
+        }
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.exportLiveOutput", async () => {
+      try {
+        const session = vscode.debug.activeDebugSession;
+        if (session?.type !== liveDebugType || !liveTrace?.status().capabilities.bufferedOutput)
+          throw Error("Launch or attach to a Verilator harness with buffered output.");
+        const output = await vscode.window.showSaveDialog({
+          title: "Export Buffered Simulation Output",
+          defaultUri: vscode.Uri.file(path.join(workspace ?? process.cwd(), "simulation.out")),
+        });
+        if (!output || vscode.debug.activeDebugSession !== session) return;
+        await session.customRequest("waveExportLiveOutput", { path: output.fsPath });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.saveLiveCheckpoint", async () => {
+      try {
+        const session = vscode.debug.activeDebugSession;
+        const useVcs = session?.configuration.backend === "vcs-ucli";
+        if (session?.type !== liveDebugType || (!useVcs && !liveTrace?.status().capabilities.persistentCheckpoints))
+          throw Error("Launch or attach to a checkpoint-capable simulation.");
+        const directory = await vscode.window.showSaveDialog({
+          title: useVcs ? "Save VCS checkpoint to a new directory" : "Save Verilator checkpoint to a new directory",
+          saveLabel: "Save Checkpoint",
+          defaultUri: vscode.Uri.file(path.join(workspace ?? process.cwd(),
+            useVcs ? "simulation.wwvcscheckpoint" : "simulation.wwcheckpoint")),
+        });
+        if (!directory || vscode.debug.activeDebugSession !== session) return;
+        const saved = await session.customRequest("waveSaveCheckpoint", { path: directory.fsPath }) as
+          { path: string; tick: string; scale: string };
+        void vscode.window.showInformationMessage(`Saved checkpoint at ${saved.tick} × ${saved.scale}`);
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsDebugCheckpoints", async () => {
+      try {
+        const session = reverseSession();
+        const rows: { label: string; id?: string }[] = [{ label: "Create checkpoint…" }];
+        const { output } = await session.customRequest("waveCheckpoints") as { output: string };
+        for (const match of output.matchAll(/^\s*(\d+):\s*(Time\s*:.*)$/gm))
+          rows.push({ label: match[2], id: match[1] });
+        const choice = await vscode.window.showQuickPick(rows, { title: "VCS simulation checkpoints" });
+        if (!choice || vscode.debug.activeDebugSession !== session) return;
+        if (choice.id) await session.customRequest("waveRestoreCheckpoint", { checkpoint: choice.id });
+        else {
+          const label = await vscode.window.showInputBox({ title: "Checkpoint description", value: "Wave Workbench" });
+          if (label !== undefined && vscode.debug.activeDebugSession === session)
+            await session.customRequest("waveCheckpoint", { label });
+        }
+      } catch (error) { report(error); }
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "waveWorkbench.vcsNativeDebug",
+      async () => {
+        try {
+          if (!vscode.workspace.isTrusted)
+            throw Error("Launching a simulation requires a trusted workspace.");
+          if (!vcsUcli.status().active) {
+            const program = (
+              await vscode.window.showOpenDialog({
+                title: "Select a VCS simv executable",
+              })
+            )?.[0]?.fsPath;
+            if (!program) return;
+            const mode = await vscode.window.showQuickPick(
+              ["Statement debug", "Statement debug with reverse execution"],
+              { title: "VCS native debug mode" },
+            );
+            if (!mode) return;
+            await vcsUcli.invoke(
+              { action: "open", program, reverse: mode.includes("reverse") },
+              AbortSignal.timeout(30000),
+            );
+          }
+          const capabilities = vcsUcli.status();
+          const items = [
+            {
+              label: "Run for time",
+              action: "run",
+              field: "duration",
+              prompt: "Duration such as 10ns",
+            },
+            {
+              label: "Break at task",
+              action: "atTask",
+              field: "path",
+              prompt: "Task or function in the design",
+              supported: capabilities.breakpoints,
+            },
+            { label: "Step statement", action: "step", supported: capabilities.statementStep },
+            { label: "List simulator threads", action: "threads", supported: capabilities.threads },
+            {
+              label: "Select thread",
+              action: "thread",
+              field: "thread",
+              prompt: "Simulator thread ID",
+              supported: capabilities.threads,
+            },
+            { label: "Show call stack", action: "stack", supported: capabilities.stack },
+            {
+              label: "Show frame variables",
+              action: "variables",
+              field: "frame",
+              prompt: "Frame ID. Leave empty for current frame.",
+              supported: capabilities.variables,
+            },
+            {
+              label: "Read signal or variable",
+              action: "get",
+              field: "path",
+              prompt: "Fully qualified object path",
+              supported: capabilities.objects,
+            },
+            {
+              label: "Inspect a SystemVerilog object",
+              action: "object",
+              field: "path",
+              prompt: "Fully qualified class variable path",
+              supported: capabilities.objects,
+            },
+            {
+              label: "Step into constraint solver",
+              action: "stepSolver",
+              supported: capabilities.solver,
+            },
+            {
+              label: "Show solver call site",
+              action: "solverLocation",
+              supported: capabilities.solverActive,
+            },
+            {
+              label: "Show solver problem statistics",
+              action: "solverStats",
+              supported: capabilities.solverActive,
+            },
+            { label: "Show inconsistent constraints", action: "solverInconsistent", supported: capabilities.solverActive },
+            { label: "Show inconsistent variables", action: "solverVariables", supported: capabilities.solverActive },
+            ...(capabilities.reverseStep
+              ? [{ label: "Reverse statement step", action: "reverseStep" }]
+              : []),
+            ...(capabilities.checkpoint
+              ? [
+                  {
+                    label: "Create checkpoint",
+                    action: "checkpoint",
+                    field: "label",
+                    prompt: "Checkpoint description",
+                  },
+                  { label: "List checkpoints", action: "checkpoints" },
+                  {
+                    label: "Restore checkpoint",
+                    action: "rewind",
+                    field: "checkpoint",
+                    prompt: "Checkpoint ID",
+                  },
+                ]
+              : []),
+            { label: "Close VCS native debug", action: "close" },
+          ];
+          const choice = await vscode.window.showQuickPick(items.filter(
+            ({ supported }) => supported !== false,
+          ), {
+            title: "VCS native debug",
+          });
+          if (!choice) return;
+          const input = choice.field
+            ? await vscode.window.showInputBox({ prompt: choice.prompt })
+            : undefined;
+          if (choice.field && input === undefined) return;
+          const result = await vcsUcli.invoke(
+            {
+              action: choice.action,
+              ...(choice.field && input ? { [choice.field]: input } : {}),
+            },
+            AbortSignal.timeout(30000),
+          );
+          if ("output" in result) {
+            output.appendLine("VCS UCLI · " + choice.label);
+            if (result.output) output.appendLine(result.output);
+            if ("location" in result && result.location)
+              output.appendLine(result.location);
+            output.show(true);
+          }
+        } catch (error) {
+          report(error);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      "waveWorkbench.saveLiveEvidence",
+      async (specified?: {
+        project: vscode.Uri;
+        waveform?: vscode.Uri;
+        execution?: vscode.Uri;
+      }) => {
+        try {
+          const session = latestSimulation;
+          if (!session) throw Error("Start a simulation first.");
+          const filename =
+            specified?.project?.fsPath ??
+            (
+              await vscode.window.showSaveDialog({
+                filters: { "Wave project": ["waveproj"] },
+              })
+            )?.fsPath;
+          if (!filename) return;
+          const projectFile = /\.waveproj$/i.test(filename)
+            ? filename
+            : filename + ".waveproj";
+          const simulatorWaveform = specified
+            ? specified.waveform?.fsPath
+            : (
+                await vscode.window.showOpenDialog({
+                  title: "Select the simulator dump from this run, or skip",
+                  filters: { Waveform: ["vcd", "fst", "fsdb"] },
+                })
+              )?.[0]?.fsPath;
+          const executionRecording = specified
+            ? specified.execution?.fsPath
+            : (
+                await vscode.window.showOpenDialog({
+                  title: "Select this run's execution recording, or skip",
+                  filters: { Recording: ["jsonl"] },
+                })
+              )?.[0]?.fsPath;
+          const samples = projectFile.replace(/\.waveproj$/i, ".samples.vcd");
+          const evidence = await exportLiveCapture(
+            session,
+            samples,
+            AbortSignal.timeout(300000),
+          );
+          try {
+            const chosen = Object.keys(evidence.sampleStarts).map(
+              (full, index) => {
+                const boundary = full.lastIndexOf(".");
+                return {
+                  id: String(index),
+                  scope: full.substring(0, boundary),
+                  name: full.substring(boundary + 1),
+                };
+              },
+            );
+            const start = Number(evidence.start),
+              end = Number(evidence.end);
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end))
+              throw Error(
+                "This capture exceeds the waveform viewer's exact cursor range.",
+              );
+            await saveWaveProject(
+              projectFile,
+              samples,
+              {
+                chosen,
+                start,
+                end,
+                cursorA: end,
+                cursorB: null,
+                markers: [],
+                radix: "hex",
+                displayScale: null,
+                displayFactor: 1,
+                groupOrder: [],
+                activeGroup: "",
+                collapsedGroups: [],
+                expandedBuses: [],
+                signalFilter: "",
+                virtualDefinitions: [],
+              },
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              {
+                ...evidence,
+                simulatorWaveform,
+                executionRecording,
+              },
+            );
+          } catch (error) {
+            await rm(samples, { force: true });
+            throw error;
+          }
+          await vscode.commands.executeCommand(
+            "waveWorkbench.openProject",
+            vscode.Uri.file(projectFile),
+          );
+        } catch (error) {
+          report(error);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      "waveWorkbench.showLiveEvidence",
+      async () => {
+        const evidence = getCurrent()?.document.liveEvidence;
+        if (!evidence)
+          return void vscode.window.showInformationMessage(
+            "Open a saved live evidence project.",
+          );
+        const [waveformSummary, recordingSummary] =
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: "Reading simulation evidence",
+              cancellable: true,
+            },
+            async (_, token) => {
+              const controller = new AbortController();
+              const cancel = token.onCancellationRequested(() =>
+                controller.abort(),
+              );
+              try {
+                const operation = AbortSignal.any([
+                  controller.signal,
+                  AbortSignal.timeout(30000),
+                ]);
+                return await Promise.all([
+                  evidence.simulatorWaveform &&
+                    simulatorWaveSummary(
+                      context,
+                      vscode.workspace.getConfiguration(
+                        "waveWorkbench",
+                        vscode.Uri.file(evidence.simulatorWaveform),
+                      ),
+                      evidence.simulatorWaveform,
+                      operation,
+                      (line) => output.append(line),
+                    ).catch(
+                      (error) =>
+                        "Waveform metadata unavailable · " + String(error),
+                    ),
+                  evidence.executionRecording &&
+                    executionRecordingSummary(
+                      evidence.executionRecording,
+                      operation,
+                    ).catch(
+                      (error) =>
+                        "Execution metadata unavailable · " + String(error),
+                    ),
+                ]);
+              } finally {
+                cancel.dispose();
+              }
+            },
+          );
+        const entries = [
+          {
+            label: "Live samples at end of time slot",
+            detail:
+              evidence.start + "–" + evidence.end + " × " + evidence.scale,
+          },
+          ...(evidence.simulatorWaveform
+            ? [
+                {
+                  label: "Simulator waveform",
+                  description: waveformSummary,
+                  detail: evidence.simulatorWaveform,
+                  action: () =>
+                    vscode.commands.executeCommand(
+                      "waveWorkbench.open",
+                      vscode.Uri.file(evidence.simulatorWaveform!),
+                    ),
+                },
+              ]
+            : []),
+          ...(evidence.executionRecording
+            ? [
+                {
+                  label: "Execution recording",
+                  description: recordingSummary,
+                  detail: evidence.executionRecording,
+                  action: async () =>
+                    vscode.window.showTextDocument(
+                      await vscode.workspace.openTextDocument(
+                        evidence.executionRecording!,
+                      ),
+                    ),
+                },
+              ]
+            : []),
+          ...Object.entries(evidence.sampleStarts).map(([name, tick]) => ({
+            label: name,
+            detail: "Sampled from tick " + tick,
+          })),
+        ];
+        const chosen = await vscode.window.showQuickPick(entries, {
+          title: "Simulation evidence",
+        });
+        if (chosen && "action" in chosen) await chosen.action();
+      },
+    ),
     vscode.debug.registerDebugConfigurationProvider(liveDebugType, {
       resolveDebugConfiguration(_folder, configuration) {
         return {
@@ -156,6 +1086,8 @@ export function createLiveDebugSession(
             workspace ??
             process.cwd(),
           active: () => liveTrace,
+          canLaunchNative: () => vscode.workspace.isTrusted &&
+            !launchingSimulation && !simulationIsActive(liveTrace),
           start: async (...args) => {
             if (
               liveTrace &&
@@ -184,6 +1116,11 @@ export function createLiveDebugSession(
             return useLiveTrace(session, !fullEditor);
           },
           stop: stopLiveTrace,
+          replace: (previous, next) => {
+            if (liveDebugger !== adapter) throw Error("The debugger changed during replay.");
+            replaceLiveTrace(previous, next);
+            if (fullEditor) void openLiveWaveEditor(view).catch(report);
+          },
           showWave: fullEditor
             ? () => void openLiveWaveEditor(view).catch(report)
             : showLiveWave,
@@ -411,6 +1348,55 @@ export function createLiveDebugSession(
         ),
     ),
     vscode.commands.registerCommand(
+      "waveWorkbench.addLiveSampleSignal",
+      async (selected?: string) => {
+        try {
+          const session = liveTrace;
+          if (!session) throw Error("Start a live simulation first.");
+          if (!session.status().capabilities.dynamicSampling)
+            throw Error("This simulation provider cannot add sampled signals.");
+          if (session.status().state !== "paused")
+            throw Error("Pause the simulation before adding a sampled signal.");
+          const viewer = getCurrent();
+          let signal = selected;
+          const scope = viewer?.selectedScope;
+          if (
+            !signal &&
+            scope &&
+            session.status().capabilities.sampleCatalogue
+          ) {
+            const candidates = await session.availableSampleSignals(scope);
+            if (candidates.length) {
+              const pick = await vscode.window.showQuickPick(
+                [
+                  { label: "Enter a signal path…", signal: undefined },
+                  ...candidates.map((name) => ({ label: name, signal: name })),
+                ],
+                { title: "Add a sampled signal in " + scope },
+              );
+              if (!pick) return;
+              signal = pick.signal;
+            }
+          }
+          signal ??= await vscode.window.showInputBox({
+            title: "Add live sampled signal",
+            prompt: "Fully qualified VCS signal path",
+            placeHolder: "tb.dut.signal",
+          });
+          if (!signal) return;
+          const status = await session.addSampleSignal(signal.trim());
+          void vscode.window.showInformationMessage(
+            signal +
+              " is sampled from tick " +
+              status.sampleStarts[signal.trim()] +
+              ".",
+          );
+        } catch (error) {
+          report(error);
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
       "waveWorkbench.controlLiveTrace",
       async () => {
         const session = liveTrace;
@@ -422,6 +1408,10 @@ export function createLiveDebugSession(
             "Pause",
             "Resume",
             "Step Clock",
+            ...(session.status().capabilities.dynamicSampling &&
+            session.status().state === "paused"
+              ? ["Add Sampled Signal"]
+              : []),
             "Set Breakpoint",
             ...(session.status().capabilities.statementBreakpoints
               ? ["Set Statement Breakpoint"]
@@ -431,6 +1421,10 @@ export function createLiveDebugSession(
           if (!choice) return;
           if (choice === "Pause") await session.pause();
           if (choice === "Resume") session.resume();
+          if (choice === "Add Sampled Signal")
+            await vscode.commands.executeCommand(
+              "waveWorkbench.addLiveSampleSignal",
+            );
           if (choice === "Step Clock") {
             const clock = await vscode.window.showQuickPick(
               Object.keys(session.status().snapshot?.values ?? {}),
@@ -462,6 +1456,7 @@ export function createLiveDebugSession(
                 statementEventKinds: supported,
                 nbaCommitEvents,
                 modportCommitEvents,
+                blockingCommitEvents,
               } = session.status().capabilities;
               const selected = await vscode.window.showQuickPick(
                 (
@@ -494,7 +1489,8 @@ export function createLiveDebugSession(
                     supported.includes(option.eventKind) &&
                     (!("timing" in option) ||
                       nbaCommitEvents ||
-                      modportCommitEvents),
+                      modportCommitEvents ||
+                      blockingCommitEvents),
                 ),
               );
               if (!selected) return;
@@ -532,6 +1528,13 @@ export function createLiveDebugSession(
     args: Record<string, unknown>,
     operation: AbortSignal,
   ) {
+    if (name === "wave_vcs_ucli") {
+      if ((args.action === "open" || args.action === "openFailure") && !vscode.workspace.isTrusted)
+        throw Error("Launching a simulation requires a trusted workspace.");
+      if (args.action === "openFailure")
+        return openRegressionVcsFailure(vcsUcli, workspace ?? process.cwd(), args, operation);
+      return vcsUcli.invoke(args, operation);
+    }
     if (name === "wave_live_start") {
       if (!vscode.workspace.isTrusted)
         throw Error("Launching a simulation requires a trusted workspace.");

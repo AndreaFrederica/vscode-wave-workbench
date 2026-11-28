@@ -89,7 +89,7 @@ export function traceExecutionGraph(
 }
 
 export function liveTraceReport(evidence: LiveContext, trace: VideTrace) {
-  const { context, replayMatch, executionCoverage, execution } = evidence;
+  const { context, replayMatch, executionCoverage, execution, liveWriterCount } = evidence;
   const report = [
     observationReport(context, trace),
     ...(replayMatch
@@ -108,6 +108,9 @@ export function liveTraceReport(evidence: LiveContext, trace: VideTrace) {
     "## Live execution coverage",
     "",
     "- Live session · " + context.provider.liveSessionId,
+    ...(liveWriterCount === undefined
+      ? []
+      : ["- Transitions attributed from this session · " + liveWriterCount]),
     executionCoverage.available
       ? "Recorded events available."
       : "The harness did not declare execution events.",

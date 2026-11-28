@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // SPDX-License-Identifier: MPL-2.0
+import { cursorRange, waveTick, type WaveTick } from "./shared/wave-tick";
 import { pathToFileURL } from "node:url";
 import type { Uri } from "vscode";
 import type { Backend } from "./backend";
@@ -35,9 +36,9 @@ export class HeadlessWaveView {
     } as Uri;
     this.snapshot = state ?? {
       chosen: [],
-      start: Number(meta.start),
-      end: Number(meta.end),
-      cursorA: Number(meta.start),
+      start: waveTick(BigInt(meta.start)),
+      end: waveTick(BigInt(meta.end)),
+      cursorA: waveTick(BigInt(meta.start)),
       cursorB: null,
       markers: [],
       radix: "hex",
@@ -88,15 +89,24 @@ export class HeadlessWaveView {
     if (clear) this.selected.clear();
   }
 
-  private zoom(start: number, end: number) {
-    this.snapshot.start = Math.max(Number(this.meta.start), start);
-    this.snapshot.end = Math.min(Number(this.meta.end), end);
+  private zoom(start: bigint, end: bigint) {
+    const min = BigInt(this.meta.start);
+    const max = BigInt(this.meta.end);
+    this.snapshot.start = waveTick(start < min ? min : start);
+    this.snapshot.end = waveTick(end > max ? max : end);
   }
 
   async ui(action: string, args: any = {}) {
     const state = this.snapshot;
-    const min = Number(this.meta.start);
-    const max = Number(this.meta.end);
+    const min = BigInt(this.meta.start);
+    const max = BigInt(this.meta.end);
+    const centerWindow = (point: WaveTick) => {
+      const tick = BigInt(point);
+      const span = BigInt(state.end) - BigInt(state.start);
+      const center = tick - span / 2n;
+      const left = center < min ? min : center > max - span ? max - span : center;
+      this.zoom(left, left + span);
+    };
     switch (action) {
       case "snapshot":
         return structuredClone(state);
@@ -128,7 +138,9 @@ export class HeadlessWaveView {
         return before - state.chosen.length;
       }
       case "cursor":
-        state.cursorA = args.time;
+        state.cursorA = waveTick(BigInt(args.time));
+        if (args.reveal && (BigInt(args.time) < BigInt(state.start) || BigInt(args.time) > BigInt(state.end)))
+          centerWindow(state.cursorA);
         return 1;
       case "marker": {
         const name = String(args.name || "B").trim();
@@ -142,19 +154,14 @@ export class HeadlessWaveView {
         if (!args.independent || name === "B") state.cursorB = args.time;
         if (
           !args.keepView &&
-          (args.time < state.start || args.time > state.end)
+          (BigInt(args.time) < BigInt(state.start) || BigInt(args.time) > BigInt(state.end))
         ) {
-          const span = state.end - state.start;
-          const left = Math.max(
-            min,
-            Math.min(max - span, Math.round(args.time - span / 2)),
-          );
-          this.zoom(left, left + span);
+          centerWindow(args.time);
         }
         return 1;
       }
       case "window":
-        this.zoom(args.start, args.end);
+        this.zoom(BigInt(args.start), BigInt(args.end));
         return 1;
       case "fit":
         this.zoom(min, max);
@@ -162,30 +169,22 @@ export class HeadlessWaveView {
       case "between":
         if (state.cursorB === null || state.cursorB === state.cursorA)
           throw Error("Set distinct cursor and marker first");
-        this.zoom(
-          Math.min(state.cursorA, state.cursorB),
-          Math.max(state.cursorA, state.cursorB),
-        );
+        const [first, last] = cursorRange(state.cursorA, state.cursorB);
+        this.zoom(BigInt(first), BigInt(last));
         return 1;
       case "in":
       case "out": {
-        const span = Math.min(
-          max - min,
-          Math.max(
-            1,
-            Math.round((state.end - state.start) * (action === "in" ? 0.5 : 2)),
-          ),
-        );
-        const cursor = Math.max(
-          state.start,
-          Math.min(state.end, state.cursorA),
-        );
-        const ratio =
-          (cursor - state.start) / Math.max(1, state.end - state.start);
-        const start = Math.max(
-          min,
-          Math.min(max - span, Math.round(cursor - ratio * span)),
-        );
+        const first = BigInt(state.start);
+        const last = BigInt(state.end);
+        const duration = last - first;
+        const desired = action === "in" ? (duration + 1n) / 2n : duration * 2n;
+        const span = desired < 1n ? 1n : desired > max - min ? max - min : desired;
+        const point = BigInt(state.cursorA);
+        const cursor = point < first ? first : point > last ? last : point;
+        const numerator = (cursor - first) * span;
+        const distance = duration ? (numerator + duration / 2n) / duration : 0n;
+        const requested = cursor - distance;
+        const start = requested < min ? min : requested > max - span ? max - span : requested;
         this.zoom(start, start + span);
         return 1;
       }
@@ -243,30 +242,31 @@ export class HeadlessWaveView {
           end: String(action === "next" ? state.end : state.cursorA),
           limit: 100_000,
         });
-        let nearest: number | undefined;
+        let nearest: bigint | undefined;
         for (const row of selected) {
           const block = blocks[row.id];
           if (block?.truncated)
             throw Error("Too many events in the current window.");
           let previous: string | undefined;
           for (const [tick, value] of block?.events ?? []) {
-            const time = Number(tick);
+            const time = BigInt(tick);
             const next = project(value, row);
             if (
               previous !== undefined &&
               next !== previous &&
               (action === "next"
-                ? time > state.cursorA &&
+                ? time > BigInt(state.cursorA) &&
                   (nearest === undefined || time < nearest)
-                : time < state.cursorA &&
+                : time < BigInt(state.cursorA) &&
                   (nearest === undefined || time > nearest))
             )
               nearest = time;
             previous = next;
           }
         }
-        if (nearest !== undefined) state.cursorA = nearest;
-        return nearest ?? null;
+        if (nearest === undefined) return null;
+        state.cursorA = waveTick(nearest);
+        return state.cursorA;
       }
       default:
         throw Error("Unsupported waveform view operation: " + action);

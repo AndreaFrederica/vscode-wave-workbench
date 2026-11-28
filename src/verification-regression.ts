@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import { access, readFile, realpath, stat } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { indexLogLines, logRecordWindows, type LogCheckpoint, type LogWindow } from "./verification-log-index";
+import { dirname, isAbsolute, resolve } from "node:path";
+import {
+  readVerificationEvents,
+  isVerificationFailure,
+  vcsLogHeader,
+  type VerificationEvent,
+  type VerificationBackend,
+} from "./verification-events";
+import { femtosecondsPerTick } from "./wave-compare";
+import { parseComparisonOptions, readComparisonProject, type ComparisonOptions } from "./wave-compare-project";
+import { comparisonSettingsFor, type createComparisonRunner } from "./wave-compare-run";
+import type { createComparisonTracer } from "./wave-divergence";
+import { correlateRegressionChanges, mapRegressionSource, sourceWithinResolved } from "./regression-source-changes";
+
+const referenceIssues = ["missingReferenceRun", "ambiguousReferenceRun", "unavailableReferenceWaveform"] as const;
+export type RegressionReferenceIssue = typeof referenceIssues[number];
+
+interface RegressionRun {
+  name: string;
+  project?: string;
+  status?: "passed" | "failed" | "killed" | "running" | "archived" | "unknown";
+  reference?: string;
+  referenceRun?: string;
+  referenceIssue?: RegressionReferenceIssue;
+  referenceSourceRoot?: string;
+  referenceSourcePathMappings?: Record<string, string>;
+  dutScope?: string;
+  referenceDutScope?: string;
+  seed: string;
+  scale?: string;
+  build?: string;
+  inputs?: string[];
+  events?: string;
+  comparison?: string;
+  comparisonOptions?: ComparisonOptions;
+  sourceRoot?: string;
+  sourceWorkingDirectory?: string;
+  sourcePathMappings?: Record<string, string>;
+  traceFilelist?: string;
+  rebuildUnavailable?: true;
+  vcsDebug?: { program: string; cwd?: string; plusargs?: string[]; reverse?: boolean };
+  rerun?: unknown;
+}
+
+export type Group = {
+  key: string;
+  label: string;
+  category?: "constraint" | "nullObject" | "assertion";
+  failures: { run: string; file: string; event: VerificationEvent }[];
+};
+export type Triage = Awaited<ReturnType<typeof triageVerificationRegression>>;
+type Failure = Group["failures"][number];
+type Compare = ReturnType<typeof createComparisonRunner>["run"];
+type Trace = ReturnType<typeof createComparisonTracer>;
+export const regressionGroupRunLimit = 8;
+
+function dutLocation(scope: string | undefined, instances: (string | undefined)[]) {
+  if (scope === undefined) return undefined;
+  const inside = instances.some(instance => instance === scope || instance?.startsWith(scope + "."));
+  const outside = instances.some(instance => instance && instance !== scope && !instance.startsWith(scope + "."));
+  if (inside && outside) return "mixed";
+  if (instances.includes(undefined)) return "unresolved";
+  return inside ? "withinDut" : outside ? "outsideDut" : "unresolved";
+}
+
+export function failureTime(event: VerificationEvent, scaleFs?: bigint) {
+  const native = event.nativeTime;
+  const point = event.kind === "assertion" ? undefined : event.tick;
+  const tick = native
+    ? native.end ?? (event.kind === "assertion" ? undefined : native.start)
+    : event.endTick ?? point;
+  const scale = native ? BigInt(native.scaleFs) : scaleFs;
+  return tick === undefined || scale === undefined ? undefined : BigInt(tick) * scale;
+}
+
+export async function diagnoseRegressionFailure(
+  triage: Omit<Triage, "groups" | "gaps">,
+  failure: Failure,
+  compare: Compare,
+  trace: Trace,
+  operation: AbortSignal,
+) {
+  operation.throwIfAborted();
+  const run = triage.runs.find(({ name }) => name === failure.run)!;
+  const { event } = failure;
+  const evidence = { ...failure, seed: run.seed, comparison: run.comparison };
+  if (!run.comparison) return { evidence, reason: "missingComparison" };
+  const referenceProject = run.reference ?? triage.reference;
+  if (!run.project || !referenceProject) return { evidence, reason: "missingComparisonProjects" };
+  const cutoff = failureTime(event, !event.nativeTime && run.scale ? femtosecondsPerTick(run.scale) : undefined);
+  if (cutoff === undefined)
+    return { evidence, reason: "unresolvedFailureTime" };
+  const timing = { candidateFailureFs: String(cutoff) };
+  const project = await readComparisonProject(run.comparison);
+  if (!project || project.reference !== referenceProject || project.candidate !== run.project)
+    return { evidence, ...timing, reason: "comparisonRunMismatch" };
+  const result = await compare(project, operation);
+  const candidateScale = femtosecondsPerTick(result.candidate.scale);
+  const signals = new Set(event.signals);
+  const eligible = result.differences.flatMap((row, index) => {
+    const { alignment } = comparisonSettingsFor(result, row.pair);
+    const time = alignment.mode === "cycle"
+      ? BigInt(row.candidateSampleFs ?? BigInt(row.candidateTick) * candidateScale)
+      : (row.candidateStartFs === undefined
+        ? BigInt(row.startFs) - BigInt(alignment.candidateOffsetFs ?? "0")
+        : BigInt(row.candidateStartFs));
+    return time <= cutoff ? [{ row, index }] : [];
+  });
+  const matched = eligible.find(({ row }) => signals.has(result.pairs[row.pair].candidate));
+  const selection = matched ?? eligible[0];
+  const { candidateRange } = result;
+  const signalGroups = result.groups?.filter(group =>
+    result.pairs.slice(group.firstPair, group.firstPair + group.pairCount).some(pair => signals.has(pair.candidate)));
+  const candidateWindows = (signalGroups?.length ? signalGroups : result.groups ?? [result]).flatMap(settings =>
+    settings.windows?.map(window => window.candidate) ?? [settings.candidateRange]);
+  const coversFailure = candidateWindows.some(range => range &&
+    cutoff >= BigInt(range.startFs) && cutoff <= BigInt(range.endFs));
+  const coverage = {
+    complete: result.complete,
+    truncated: result.truncated,
+    issues: result.issues,
+    mappingIssues: result.mappingIssues,
+    omittedMappingIssues: result.omittedMappingIssues,
+    alignment: result.alignment,
+    range: result.range,
+    candidateRange,
+    ...(result.windows && { windows: result.windows }),
+    ...(result.groups && { groups: result.groups }),
+    coversFailure,
+  };
+  if (!selection)
+    return {
+      evidence, ...timing, coverage,
+      reason: !result.complete ? "incompleteComparison"
+        : !coversFailure ? "failureOutsideComparison"
+        : "noDifferenceAtOrBeforeFailure",
+    };
+  const { row, index } = selection;
+  const selected = {
+    reason: matched ? "recordedSignal" : "earliestComparedDifference",
+    pair: result.pairs[row.pair],
+    difference: row,
+  };
+  try {
+    const traced = await trace(project, result, operation, {
+      difference: index, sourceEvidence: true,
+      dutScope: run.dutScope ?? triage.dutScope,
+      referenceDutScope: run.referenceDutScope ?? triage.referenceDutScope,
+    });
+    const { sourceEvidence, ...divergence } = traced;
+    const findWorktree = cachedWorktreeRoots();
+    const rootFor = async (file: string) => (await findWorktree(dirname(file))) ?? dirname(file);
+    const [reference, candidate] = await Promise.all([
+      run.referenceSourceRoot ??
+        (referenceProject === triage.reference ? triage.referenceSourceRoot : undefined) ??
+        rootFor(referenceProject),
+      run.sourceRoot ?? rootFor(run.project),
+    ]);
+    const designChanges = await correlateRegressionChanges(
+      { reference, candidate }, sourceEvidence ?? [], operation,
+      {
+        reference: run.referenceSourcePathMappings ??
+          (referenceProject === triage.reference ? triage.referenceSourcePathMappings : undefined),
+        candidate: run.sourcePathMappings,
+      },
+    );
+    return { evidence, ...timing, coverage, selected, divergence, designChanges };
+  } catch (error) {
+    operation.throwIfAborted();
+    return { evidence, ...timing, coverage, selected, traceError: String(error) };
+  }
+}
+
+export function regressionGroupRepresentatives(triage: Triage, group: Group) {
+  const firstByRun = new Map<string, { failure: Failure; time?: bigint }>();
+  const scales = new Map(triage.runs.map(({ name, scale }) => {
+    try {
+      return [name, scale ? femtosecondsPerTick(scale) : undefined] as const;
+    } catch {
+      return [name, undefined] as const;
+    }
+  }));
+  for (const failure of group.failures) {
+    const time = failureTime(failure.event, scales.get(failure.run));
+    const previous = firstByRun.get(failure.run);
+    if (!previous || (time !== undefined && (previous.time === undefined || time < previous.time)))
+      firstByRun.set(failure.run, { failure, time });
+  }
+  return firstByRun;
+}
+
+export async function diagnoseRegressionGroup(
+  triage: Triage,
+  group: Group,
+  compare: Compare,
+  trace: Trace,
+  operation: AbortSignal,
+  maxRuns = regressionGroupRunLimit,
+) {
+  const firstByRun = regressionGroupRepresentatives(triage, group);
+  const runs = [];
+  const changes = new Map<string, {
+    file: string;
+    fingerprint: string;
+    reference: { start: number; count: number };
+    reports: {
+      run: string;
+      seed: string;
+      record: number;
+      candidate: { start: number; count: number };
+      paths: { reference: string; candidate: string };
+      origins: string[];
+      instances: string[];
+      dutLocation?: ReturnType<typeof dutLocation>;
+    }[];
+  }>();
+  const pending = triage.runs.filter(({ name }) => firstByRun.has(name));
+  for (const run of pending.slice(0, maxRuns)) {
+    operation.throwIfAborted();
+    const { failure } = firstByRun.get(run.name)!;
+    const row = { run: run.name, seed: run.seed, record: failure.event.record };
+    try {
+      const report = await diagnoseRegressionFailure(triage, failure, compare, trace, operation);
+      if (!("divergence" in report)) {
+        runs.push({
+          ...row,
+          reason: "reason" in report ? report.reason : report.traceError,
+          candidateFailureFs: "candidateFailureFs" in report ? report.candidateFailureFs : undefined,
+          comparisonCoverage: "coverage" in report ? report.coverage : undefined,
+        });
+        continue;
+      }
+      const { matches, ...sourceCoverage } = report.designChanges;
+      runs.push({
+        ...row, candidateFailureFs: report.candidateFailureFs,
+        selected: report.selected, comparisonCoverage: report.coverage,
+        earliestUpstream: report.divergence.earliestUpstream,
+        ...("dutBoundary" in report.divergence && { dutBoundary: report.divergence.dutBoundary }),
+        traceComplete: report.divergence.complete, traceIssues: report.divergence.issues,
+        sourceCoverage, matchedChanges: matches.length,
+      });
+      for (const { file, fingerprint, hunk, paths, evidence } of matches) {
+        // The reference anchor keeps identical changes at different source sites separate.
+        const key = JSON.stringify([file, hunk.reference.start, hunk.reference.count, fingerprint]);
+        const entry = changes.get(key) ?? { file, fingerprint, reference: hunk.reference, reports: [] };
+        const instances = [...new Set(evidence.map(({ instance }) => instance))];
+        const scope = run.dutScope ?? triage.dutScope;
+        entry.reports.push({
+          ...row, candidate: hunk.candidate, paths,
+          instances: instances.filter((instance): instance is string => instance !== undefined),
+          origins: [...new Set(evidence.map(({ support }) => support))],
+          dutLocation: dutLocation(scope, instances),
+        });
+        changes.set(key, entry);
+      }
+    } catch (error) {
+      operation.throwIfAborted();
+      runs.push({ ...row, reason: String(error) });
+    }
+  }
+  return {
+    key: group.key, label: group.label, totalFailures: group.failures.length,
+    runs, omittedRuns: pending.slice(maxRuns).map(({ name }) => name),
+    changes: [...changes.values()].map(change => ({
+      ...change, runCount: new Set(change.reports.map(({ run }) => run)).size,
+      seedCount: new Set(change.reports.map(({ seed }) => seed)).size,
+    })).sort((left, right) => right.runCount - left.runCount || right.seedCount - left.seedCount),
+  };
+}
+
+export async function regressionTriageTool(
+  workspace: string,
+  args: Record<string, unknown>,
+  operation: AbortSignal,
+  backend: VerificationBackend,
+  compare: ReturnType<typeof createComparisonRunner>["run"],
+  trace: ReturnType<typeof createComparisonTracer>,
+) {
+  const filename = resolve(workspace, String(args.path));
+  if (args.page !== undefined) {
+    if (args.group !== undefined || args.failure !== undefined)
+      throw Error("Select either a regression page or a diagnosis.");
+    const page = args.page as { group?: unknown; offset?: unknown; limit?: unknown } | null;
+    if (!page || typeof page !== "object" || Array.isArray(page))
+      throw Error("Specify a regression page object.");
+    const { group: key, offset = 0, limit = 100 } = page;
+    if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
+        typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+      throw Error("Specify a nonnegative offset and a page size from 1 to 1000.");
+    if (key !== undefined) {
+      if (typeof key !== "string") throw Error("Specify a regression failure group key.");
+      const index = await indexVerificationRegressionGroup(filename, key, operation, backend);
+      if (!index) throw Error("Regression failure group not found.");
+      const { key: groupKey, label, category, total, gaps } = index;
+      return {
+        key: groupKey, label, category, total, offset,
+        nextOffset: offset + limit < total ? offset + limit : undefined,
+        failures: await index.page(offset, limit, operation), gaps,
+      };
+    }
+    const triage = await summarizeVerificationRegression(filename, operation, backend);
+    const total = triage.groups.length;
+    return {
+      total, offset, nextOffset: offset + limit < total ? offset + limit : undefined,
+      groups: triage.groups.slice(offset, offset + limit),
+      gaps: triage.gaps,
+    };
+  }
+  const triage = await triageVerificationRegression(filename, operation, backend);
+  if (args.group !== undefined) {
+    if (args.failure !== undefined || typeof args.group !== "string")
+      throw Error("Select one regression failure or group.");
+    const group = triage.groups.find(({ key }) => key === args.group);
+    if (!group) throw Error("Regression failure group not found.");
+    const maxRuns = args.maxRuns ?? regressionGroupRunLimit;
+    if (typeof maxRuns !== "number" || !Number.isSafeInteger(maxRuns) || maxRuns < 1 || maxRuns > 32)
+      throw Error("Select between 1 and 32 regression runs.");
+    return diagnoseRegressionGroup(triage, group, compare, trace, operation, maxRuns);
+  }
+  if (args.failure === undefined) return triage;
+  const selection = args.failure as { run?: unknown; record?: unknown } | null;
+  if (typeof selection?.run !== "string" ||
+      typeof selection.record !== "number" ||
+      !Number.isSafeInteger(selection.record) || selection.record < 1)
+    throw Error("Specify a regression run name and positive failure record number.");
+  const failure = triage.groups.flatMap(({ failures }) => failures).find(
+    ({ run, event }) => run === selection.run && event.record === selection.record,
+  );
+  if (!failure) throw Error("Regression failure record not found.");
+  return diagnoseRegressionFailure(triage, failure, compare, trace, operation);
+}
+
+function cachedWorktreeRoots() {
+  const roots = new Map<string, Promise<string | undefined>>();
+  function find(directory: string): Promise<string | undefined> {
+    const cached = roots.get(directory);
+    if (cached) return cached;
+    const pending = access(resolve(directory, ".git")).then(
+      () => directory,
+      () => {
+        const parent = dirname(directory);
+        return parent === directory ? undefined : find(parent);
+      },
+    );
+    roots.set(directory, pending);
+    return pending;
+  }
+  return find;
+}
+
+function failureLabel(event: VerificationEvent) {
+  if (event.kind === "assertion" || !event.message) return event.path;
+  const header = event.kind === "log" ? vcsLogHeader.exec(event.message) : null;
+  const message = header
+    ? event.message.slice(header[0].length)
+    : event.message;
+  return (
+    message
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^[:,]\s*/, "") || event.path
+  );
+}
+
+export async function readRegressionManifest(
+  filename: string,
+  operation: AbortSignal,
+) {
+  const info = await stat(filename);
+  if (!info.isFile() || info.size > 4 * 1024 * 1024)
+    throw Error("Invalid regression manifest size.");
+  const manifest = JSON.parse(
+    await readFile(filename, { encoding: "utf8", signal: operation }),
+  );
+  if (
+    manifest?.version !== 1 ||
+    !Array.isArray(manifest.runs) ||
+    manifest.runs.length > 200
+  )
+    throw Error(
+      "Specify up to 200 runs in a version 1 regression manifest.",
+    );
+  const root = dirname(filename);
+  const file = (value: unknown) => {
+    if (typeof value !== "string" || !value || value.includes("\0"))
+      throw Error("Invalid regression evidence path.");
+    return resolve(root, value);
+  };
+  const optionalFile = (value: unknown) =>
+    value === undefined ? undefined : file(value);
+  const sourceMappings = (value: unknown) => {
+    if (value === undefined) return;
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw Error("Specify source mappings from original absolute paths to local paths.");
+    return Object.fromEntries(Object.entries(value).map(([from, to]) => {
+      if (!isAbsolute(from) || from.includes("\0"))
+        throw Error("Source mapping prefixes must be absolute paths.");
+      return [resolve(from), file(to)];
+    }));
+  };
+  const optionalScope = (value: unknown) => {
+    if (value === undefined) return;
+    if (typeof value !== "string" || !value || value.includes("\0"))
+      throw Error("Specify a DUT instance path.");
+    return value;
+  };
+  const vcsDebug = (value: unknown): RegressionRun["vcsDebug"] => {
+    if (value === undefined) return;
+    const config = value as NonNullable<RegressionRun["vcsDebug"]>;
+    if (!config || typeof config !== "object" || Array.isArray(config) ||
+        (config.plusargs !== undefined &&
+          (!Array.isArray(config.plusargs) || config.plusargs.length > 127 ||
+           config.plusargs.some(arg => typeof arg !== "string" || !arg.startsWith("+") || /[\0\r\n]/.test(arg)))) ||
+        (config.reverse !== undefined && typeof config.reverse !== "boolean"))
+      throw Error("Specify a VCS debug executable, working directory, plusargs and optional reverse mode.");
+    return { program: file(config.program), cwd: optionalFile(config.cwd), plusargs: config.plusargs, reverse: config.reverse };
+  };
+  const runs: RegressionRun[] = manifest.runs.map((data: RegressionRun) => {
+    if (
+      !data ||
+      typeof data.name !== "string" ||
+      !data.name ||
+      typeof data.seed !== "string" ||
+      !data.seed ||
+      (data.project === undefined && data.events === undefined) ||
+      (data.status !== undefined && !["passed", "failed", "killed", "running", "archived", "unknown"].includes(data.status)) ||
+      (data.referenceRun !== undefined && (typeof data.referenceRun !== "string" || !data.referenceRun || data.referenceRun.includes("\0"))) ||
+      (data.referenceIssue !== undefined && !referenceIssues.includes(data.referenceIssue)) ||
+      (data.rebuildUnavailable !== undefined && data.rebuildUnavailable !== true) ||
+      (data.scale !== undefined && typeof data.scale !== "string") ||
+      (data.inputs !== undefined &&
+        (!Array.isArray(data.inputs) || data.inputs.length > 200))
+    )
+      throw Error("Each regression run requires a name, seed and a project or evidence file.");
+    return {
+      name: data.name,
+      seed: data.seed,
+      scale: data.scale,
+      project: optionalFile(data.project),
+      status: data.status,
+      reference: optionalFile(data.reference),
+      referenceRun: data.referenceRun,
+      referenceIssue: data.referenceIssue,
+      referenceSourceRoot: optionalFile(data.referenceSourceRoot),
+      referenceSourcePathMappings: sourceMappings(data.referenceSourcePathMappings),
+      dutScope: optionalScope(data.dutScope),
+      referenceDutScope: optionalScope(data.referenceDutScope),
+      build: optionalFile(data.build),
+      events: optionalFile(data.events),
+      comparison: optionalFile(data.comparison),
+      comparisonOptions: data.comparisonOptions === undefined
+        ? undefined
+        : parseComparisonOptions({ ...data.comparisonOptions }),
+      sourceRoot: optionalFile(data.sourceRoot),
+      sourceWorkingDirectory: optionalFile(data.sourceWorkingDirectory),
+      sourcePathMappings: sourceMappings(data.sourcePathMappings),
+      traceFilelist: optionalFile(data.traceFilelist),
+      rebuildUnavailable: data.rebuildUnavailable,
+      vcsDebug: vcsDebug(data.vcsDebug),
+      inputs: data.inputs?.map(file),
+      rerun: data.rerun,
+    };
+  });
+  if (new Set(runs.map(({ name }) => name)).size !== runs.length)
+    throw Error("Regression run names must be unique.");
+  return {
+    filename,
+    reference: optionalFile(manifest.reference),
+    referenceSourceRoot: optionalFile(manifest.referenceSourceRoot),
+    referenceSourcePathMappings: sourceMappings(manifest.referenceSourcePathMappings),
+    dutScope: optionalScope(manifest.dutScope),
+    referenceDutScope: optionalScope(manifest.referenceDutScope),
+    runs,
+  };
+}
+
+type GroupIdentity = Omit<Group, "failures">;
+
+export function resolveRegressionSource(
+  run: Pick<RegressionRun, "sourceRoot" | "sourceWorkingDirectory" | "sourcePathMappings">,
+  filename: string,
+  fallbackDirectory: string,
+) {
+  const original = resolve(run.sourceWorkingDirectory ?? run.sourceRoot ?? fallbackDirectory, filename);
+  return mapRegressionSource(original, run.sourcePathMappings);
+}
+
+function classifyRegressionFailures(
+  run: RegressionRun,
+  eventsFile: string,
+  findWorktree: ReturnType<typeof cachedWorktreeRoots>,
+) {
+  const sourceKeys = new Map<string, string>();
+  return (event: VerificationEvent, accept: (group: GroupIdentity) => void) => {
+    const label = failureLabel(event);
+    const severity = event.severity?.replace(/^UVM_/, "");
+    const category = event.diagnostic?.type ?? (event.kind === "assertion" ? "assertion" : undefined);
+    const classify = (sourceKey?: string) => {
+      const key = JSON.stringify([event.kind, event.path, event.result ?? severity, label, sourceKey, event.source?.line]);
+      accept({ key, label, category });
+    };
+    const filename = event.source?.file;
+    if (filename === undefined) return classify();
+    const cached = sourceKeys.get(filename);
+    if (cached !== undefined) return classify(cached);
+    const fallback = dirname(run.project ?? eventsFile);
+    const absolute = resolveRegressionSource(run, filename, fallback);
+    return (async () => {
+      let sourceRoot = run.sourceRoot;
+      if (sourceRoot === undefined) {
+        if (isAbsolute(filename) || run.sourceWorkingDirectory) {
+          const physical = await realpath(absolute).catch(() => undefined);
+          sourceRoot = await findWorktree(dirname(physical ?? absolute));
+          if (sourceRoot === undefined && physical !== undefined && physical !== absolute)
+            sourceRoot = await findWorktree(dirname(absolute));
+        } else sourceRoot = fallback;
+      }
+      const sourceKey = (sourceRoot && await sourceWithinResolved(sourceRoot, absolute)) ||
+        (run.sourceWorkingDirectory ? absolute : filename);
+      sourceKeys.set(filename, sourceKey);
+      classify(sourceKey);
+    })();
+  };
+}
+
+function duplicateDiagnosticKey(event: VerificationEvent) {
+  if (event.kind === "log" && event.message?.startsWith('Error: "'))
+    return JSON.stringify([event.path, event.source, event.tick]);
+}
+
+function assertionDiagnosticKey(event: VerificationEvent) {
+  if (event.kind === "assertion" && event.result === "fail")
+    return JSON.stringify([event.path, event.source, event.endTick]);
+}
+
+type GroupCount = GroupIdentity & { failureCount: number };
+type FailurePosition = { tick?: bigint; record: number };
+type OrderedGroupCount = FailurePosition & { group: GroupCount };
+
+function failurePosition(event: VerificationEvent, fsdb: boolean): FailurePosition {
+  const rawTick = fsdb ? event.nativeTime?.end ?? event.nativeTime?.start
+    : event.tick === undefined ? undefined : event.endTick ?? event.tick;
+  return { tick: rawTick === undefined ? undefined : BigInt(rawTick), record: event.record };
+}
+
+function compareFailurePosition(a: FailurePosition, b: FailurePosition) {
+  if (a.tick === b.tick) return a.record - b.record;
+  return b.tick === undefined || (a.tick !== undefined && a.tick < b.tick) ? -1 : 1;
+}
+
+type EvidenceRead = (
+  visitFailure?: (event: VerificationEvent) => void | Promise<void>,
+  signal?: AbortSignal,
+  assertionRecords?: readonly number[],
+  textWindow?: LogWindow,
+) => ReturnType<typeof readVerificationEvents>;
+
+function sameEvidenceFile(before: BigIntStats, after: BigIntStats) {
+  return before.dev === after.dev && before.ino === after.ino &&
+    before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+
+function addGroupCount(groups: Map<string, OrderedGroupCount>, entry: OrderedGroupCount) {
+  const previous = groups.get(entry.group.key);
+  if (!previous) {
+    groups.set(entry.group.key, entry);
+    return;
+  }
+  const { tick } = entry;
+  const earlier = tick === previous.tick ? entry.record < previous.record
+    : tick !== undefined && (previous.tick === undefined || tick < previous.tick);
+  if (earlier) {
+    previous.tick = tick;
+    previous.record = entry.record;
+    previous.group.category = entry.group.category;
+  }
+  previous.group.failureCount += entry.group.failureCount;
+}
+
+async function scanRegression(
+  filename: string, operation: AbortSignal, backend: VerificationBackend | undefined,
+  visitRun: (
+    run: RegressionRun, eventsFile: string,
+    classify: ReturnType<typeof classifyRegressionFailures>,
+    read: EvidenceRead,
+  ) => Promise<Awaited<ReturnType<typeof readVerificationEvents>>>,
+) {
+  const manifest = await readRegressionManifest(filename, operation);
+  const findWorktree = cachedWorktreeRoots();
+  const gaps = [];
+  for (const run of manifest.runs) {
+    operation.throwIfAborted();
+    if (!run.project) gaps.push({ run: run.name, reason: "missingWaveformProject" });
+    if (run.referenceIssue) gaps.push({ run: run.name, reason: run.referenceIssue });
+    if (run.rebuildUnavailable) gaps.push({ run: run.name, reason: "rebuildUnavailable" });
+    const eventsFile = run.events;
+    if (!eventsFile) {
+      gaps.push({ run: run.name, reason: "missingEvents" });
+      continue;
+    }
+    try {
+      const result = await visitRun(run, eventsFile, classifyRegressionFailures(run, eventsFile, findWorktree),
+        (visitFailure, signal = operation, assertionRecords, textWindow) => readVerificationEvents(eventsFile, {
+          scale: run.scale, backend, visitFailure, assertionRecords, textWindow,
+          failuresOnly: true, limit: Infinity,
+          ...(/\.fsdb$/i.test(eventsFile) && { kind: "assertion" }),
+        }, signal),
+      );
+      if (result.truncated || result.invalid || result.coverage?.complete === false)
+        gaps.push({
+          run: run.name,
+          reason: "partialEvents",
+          truncated: result.truncated,
+          invalid: result.invalid,
+          ...(result.coverage && { coverage: result.coverage }),
+        });
+    } catch (error) {
+      operation.throwIfAborted();
+      gaps.push({ run: run.name, reason: String(error) });
+    }
+  }
+  return { ...manifest, gaps };
+}
+
+export async function summarizeVerificationRegression(
+  filename: string, operation: AbortSignal, backend?: VerificationBackend,
+) {
+  const groups = new Map<string, GroupCount>();
+  const result = await scanRegression(filename, operation, backend, async (_run, eventsFile, classify, read) => {
+    const fsdb = /\.fsdb$/i.test(eventsFile);
+    const snapshot = fsdb ? undefined : await stat(eventsFile, { bigint: true });
+    const counts = new Map<string, OrderedGroupCount>();
+    const candidates = new Map<string, Map<string, OrderedGroupCount>>();
+    const evidence = await read(event => {
+      const position = failurePosition(event, fsdb);
+      return classify(event, group => {
+        const key = duplicateDiagnosticKey(event);
+        let bucket = counts;
+        if (key !== undefined) {
+          bucket = candidates.get(key) ?? new Map();
+          candidates.set(key, bucket);
+        }
+        addGroupCount(bucket, {
+          group: { ...group, failureCount: 1 }, ...position,
+        });
+      });
+    });
+    if (candidates.size) {
+      // Pair VCS diagnostics even when the corresponding assertion is earlier in the log.
+      await read(event => {
+        const key = assertionDiagnosticKey(event);
+        if (key !== undefined) candidates.delete(key);
+      });
+      const current = await stat(eventsFile, { bigint: true });
+      const fields = ["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const;
+      if (!snapshot || fields.some(field => snapshot[field] !== current[field]))
+        throw Error("The log changed while matching paired VCS diagnostics.");
+      for (const bucket of candidates.values())
+        for (const entry of bucket.values()) addGroupCount(counts, entry);
+    }
+    const ordered = [...counts.values()].sort(compareFailurePosition);
+    for (const { group } of ordered) {
+      const previous = groups.get(group.key);
+      if (previous) previous.failureCount += group.failureCount;
+      else groups.set(group.key, group);
+    }
+    return evidence;
+  });
+  return { ...result, groups: [...groups.values()].sort((a, b) => b.failureCount - a.failureCount) };
+}
+
+export async function indexVerificationRegressionGroup(
+  filename: string, groupKey: string, operation: AbortSignal, backend?: VerificationBackend,
+) {
+  type IndexedRun = {
+    run: string;
+    file: string;
+    records: Float64Array;
+    read: EvidenceRead;
+    snapshot: BigIntStats;
+    sampled: boolean;
+    checkpoints?: LogCheckpoint[];
+  };
+  const indexed: IndexedRun[] = [];
+  let identity: GroupIdentity | undefined;
+  let total = 0;
+  const manifest = await scanRegression(filename, operation, backend, async (run, file, classify, read) => {
+    const fsdb = /\.fsdb$/i.test(file);
+    const snapshot = await stat(file, { bigint: true });
+    const positions: FailurePosition[] = [];
+    const diagnostics = new Map<string, FailurePosition[]>();
+    let first: { position: FailurePosition; group: GroupIdentity } | undefined;
+    const evidence = await read(event => classify(event, group => {
+      if (group.key !== groupKey) return;
+      const position = failurePosition(event, fsdb);
+      if (!first || compareFailurePosition(position, first.position) < 0)
+        first = { position, group };
+      const key = duplicateDiagnosticKey(event);
+      if (key === undefined) positions.push(position);
+      else {
+        const candidates = diagnostics.get(key) ?? [];
+        candidates.push(position);
+        diagnostics.set(key, candidates);
+      }
+    }));
+    if (diagnostics.size) {
+      await read(event => {
+        const key = assertionDiagnosticKey(event);
+        if (key !== undefined) diagnostics.delete(key);
+      });
+      for (const candidates of diagnostics.values())
+        for (const position of candidates) positions.push(position);
+    }
+    const sampled = "hasAssertionSamples" in evidence && evidence.hasAssertionSamples === true;
+    const checkpoints = positions.length && !fsdb && !sampled && !evidence.coverage && snapshot.isFile()
+      ? await indexLogLines(file, operation) : undefined;
+    if (!sameEvidenceFile(snapshot, await stat(file, { bigint: true })))
+      throw Error("The regression evidence changed while indexing its failure group.");
+    if (positions.length) {
+      positions.sort(compareFailurePosition);
+      const records = Float64Array.from(positions, position => position.record);
+      indexed.push({ run: run.name, file, records, read, snapshot, sampled, checkpoints });
+      identity ??= first?.group;
+      total += positions.length;
+    }
+    return evidence;
+  });
+  if (!identity) return;
+  const runs = indexed.map(run => run.run);
+  const load = async (run: IndexedRun, pageRecords: Float64Array | number[], signal: AbortSignal) => {
+    if (!pageRecords.length) return [];
+    signal.throwIfAborted();
+    if (!sameEvidenceFile(run.snapshot, await stat(run.file, { bigint: true })))
+      throw Error("The regression evidence changed. Reopen the failure group.");
+    const records = new Set(pageRecords);
+    const events = new Map<number, VerificationEvent>();
+    const collect = (event: VerificationEvent) => {
+      if (records.has(event.record)) events.set(event.record, event);
+    };
+    if (run.sampled) {
+      // Sample values can be ambiguous across assertions outside the requested page.
+      const evidence = await run.read(undefined, signal);
+      for (const event of evidence.events) collect(event);
+    } else if (run.checkpoints) {
+      for (const window of logRecordWindows(run.checkpoints, records)) {
+        const evidence = await run.read(undefined, signal, undefined, window);
+        for (const event of evidence.events) collect(event);
+      }
+    } else {
+      const nativeRecords = /\.fsdb$/i.test(run.file) ? [...records].sort((a, b) => a - b) : undefined;
+      await run.read(collect, signal, nativeRecords);
+    }
+    if (!sameEvidenceFile(run.snapshot, await stat(run.file, { bigint: true })) || events.size !== records.size)
+      throw Error("The regression evidence changed. Reopen the failure group.");
+    return Array.from(pageRecords, record => ({ run: run.run, file: run.file, event: events.get(record)! }));
+  };
+  return {
+    ...manifest, ...identity, total, groupRuns: runs,
+    async page(offset: number, limit: number, signal: AbortSignal) {
+      const failures: Failure[] = [];
+      for (const run of indexed) {
+        if (offset >= run.records.length) {
+          offset -= run.records.length;
+          continue;
+        }
+        const selected = run.records.subarray(offset, offset + limit - failures.length);
+        const details = await load(run, selected, signal);
+        failures.push(...details);
+        if (failures.length === limit) break;
+        offset = 0;
+      }
+      return failures;
+    },
+    find(record: number, runName?: string) {
+      let match: IndexedRun | undefined;
+      for (const run of indexed) {
+        if (runName !== undefined && runName !== run.run) continue;
+        if (!run.records.includes(record)) continue;
+        if (match) return;
+        match = run;
+      }
+      if (!match) return;
+      const run = match;
+      return async (signal: AbortSignal) => (await load(run, [record], signal))[0];
+    },
+  };
+}
+
+export async function triageVerificationRegression(
+  filename: string, operation: AbortSignal, backend?: VerificationBackend, groupKey?: string,
+) {
+  const groups = new Map<string, Group>();
+  const result = await scanRegression(filename, operation, backend, async (run, eventsFile, classify, read) => {
+    const evidence = await read();
+    const duplicateCandidates = new Set<string>();
+    for (const event of evidence.events) {
+      const key = duplicateDiagnosticKey(event);
+      if (key !== undefined) duplicateCandidates.add(key);
+    }
+    const assertionFailures = new Set<string>();
+    if (duplicateCandidates.size) {
+      for (const event of evidence.events) {
+        const key = assertionDiagnosticKey(event);
+        if (key !== undefined && duplicateCandidates.has(key)) assertionFailures.add(key);
+      }
+    }
+    for (const event of evidence.events) {
+      operation.throwIfAborted();
+      if (!isVerificationFailure(event)) continue;
+      const duplicate = duplicateDiagnosticKey(event);
+      if (duplicate !== undefined && assertionFailures.has(duplicate)) continue;
+      const classified = classify(event, identity => {
+        if (groupKey !== undefined && identity.key !== groupKey) return;
+        const group = groups.get(identity.key) ?? { ...identity, failures: [] };
+        group.failures.push({ run: run.name, file: eventsFile, event });
+        groups.set(group.key, group);
+      });
+      if (classified) await classified;
+    }
+    return evidence;
+  });
+  return { ...result, groups: [...groups.values()].sort((a, b) => b.failures.length - a.failures.length) };
+}

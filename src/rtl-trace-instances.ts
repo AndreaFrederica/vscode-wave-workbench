@@ -14,7 +14,8 @@ import type {
   TraceOptions,
   VideTrace,
 } from "./rtl-trace";
-import { evaluateTraceValue, traceInteger } from "./rtl-trace-values";
+import { convertTracePortValue, evaluateTraceValue, traceInteger } from "./rtl-trace-values";
+import { packedCoordinateRange } from "./wave-compare-project";
 import {
   portSources,
   type DesignPortEndpoint as Port,
@@ -150,26 +151,31 @@ export async function seedModportAlias(
   return trace;
 }
 
+type BoundSelection = Extract<AssignmentValue, { op: "boundSelect" | "packedBoundSelect" }>;
+type BoundSelectionTransform = (selection: BoundSelection) => AssignmentValue;
+
 function remap(
   expression: GuardExpression,
   ids: Map<number, number>,
   scopedIds?: ReadonlyMap<number | string, number>,
   generateIndices?: ReadonlyMap<string, number>,
+  packedDimensions?: ReadonlyMap<number, [number, number][]>,
+  transformBounds?: BoundSelectionTransform,
 ): GuardExpression | null {
   if (expression.op === "signal") {
     const id = ids.get(expression.args);
     return id === undefined ? null : { op: "signal", args: id };
   }
   if (expression.op === "not") {
-    const value = remap(expression.args, ids, scopedIds, generateIndices);
+    const value = remap(expression.args, ids, scopedIds, generateIndices, packedDimensions, transformBounds);
     return value && { op: "not", args: value };
   }
   if (expression.op === "value") {
-    const value = remapValue(expression.args, ids, scopedIds, generateIndices);
+    const value = remapValue(expression.args, ids, scopedIds, generateIndices, packedDimensions, transformBounds);
     return value ? { op: "value", args: value } : null;
   }
-  const left = remap(expression.args[0], ids, scopedIds, generateIndices);
-  const right = remap(expression.args[1], ids, scopedIds, generateIndices);
+  const left = remap(expression.args[0], ids, scopedIds, generateIndices, packedDimensions, transformBounds);
+  const right = remap(expression.args[1], ids, scopedIds, generateIndices, packedDimensions, transformBounds);
   return left && right && { op: expression.op, args: [left, right] };
 }
 
@@ -192,9 +198,11 @@ export function remapValue(
   ids: Pick<ReadonlyMap<number, number>, "get">,
   scopedIds?: ReadonlyMap<number | string, number>,
   generateIndices?: ReadonlyMap<string, number>,
+  packedDimensions?: ReadonlyMap<number, [number, number][]>,
+  transformBounds?: BoundSelectionTransform,
 ): AssignmentValue | undefined {
   const remapChild = (child: AssignmentValue) =>
-    remapValue(child, ids, scopedIds, generateIndices);
+    remapValue(child, ids, scopedIds, generateIndices, packedDimensions, transformBounds);
   switch (node.op) {
     case "signal": {
       const id = ids.get(node.args);
@@ -202,7 +210,7 @@ export function remapValue(
     }
     case "scopedSignal": {
       const id = scopedIds?.get(node.args[1]);
-      if (!scopedIds && generateIndices) {
+      if (!scopedIds && (generateIndices || transformBounds)) {
         const signal = ids.get(node.args[0]);
         return signal === undefined
           ? undefined
@@ -212,7 +220,7 @@ export function remapValue(
     }
     case "scopedSelect": {
       const [signal, offset, left, right] = node.args;
-      if (!scopedIds && generateIndices) {
+      if (!scopedIds && (generateIndices || transformBounds)) {
         const id = ids.get(signal);
         return id === undefined
           ? undefined
@@ -225,7 +233,7 @@ export function remapValue(
     }
     case "scopedComponent": {
       const [signal, offset, component, range] = node.args;
-      if (!scopedIds && generateIndices) {
+      if (!scopedIds && (generateIndices || transformBounds)) {
         const id = ids.get(signal);
         return id === undefined
           ? undefined
@@ -258,14 +266,53 @@ export function remapValue(
         ? undefined
         : { op: "select", args: [id, left, right] };
     }
+    case "packedCoordinateSelect": {
+      const [old, coordinates] = node.args;
+      const id = ids.get(old);
+      if (id === undefined) return;
+      if (!packedDimensions) return { op: node.op, args: [id, coordinates] };
+      const range = packedCoordinateRange(packedDimensions.get(id), coordinates);
+      return range && { op: "select", args: [id, ...range] };
+    }
+    case "packedIndexedSelect": {
+      const [old, selectors, shape] = node.args;
+      const id = ids.get(old);
+      const coordinates = selectors.map(remapChild);
+      if (id === undefined || coordinates.some(item => !item)) return;
+      const dimensions = packedDimensions?.get(id) ?? shape;
+      if (packedDimensions && !dimensions) return;
+      return { op: node.op, args: [id, coordinates as AssignmentValue[], dimensions] };
+    }
+    case "packedPartSelect": {
+      const [old, prefix, shape, base, part] = node.args;
+      const id = ids.get(old);
+      const coordinates = prefix.map(remapChild);
+      const index = remapChild(base);
+      if (id === undefined || !index || coordinates.some(item => !item)) return;
+      const dimensions = packedDimensions?.get(id) ?? shape;
+      if (packedDimensions && !dimensions) return;
+      return { op: node.op, args: [id, coordinates as AssignmentValue[], dimensions, index, part] };
+    }
+    case "packedBoundSelect": {
+      const [old, prefix, shape, first, last] = node.args;
+      const id = ids.get(old);
+      const coordinates = prefix.map(remapChild);
+      const left = remapChild(first);
+      const right = remapChild(last);
+      if (id === undefined || !left || !right || coordinates.some(item => !item)) return;
+      const selection: BoundSelection = {
+        op: node.op, args: [id, coordinates as AssignmentValue[], packedDimensions?.get(id) ?? shape, left, right],
+      };
+      return transformBounds ? transformBounds(selection) : selection;
+    }
     case "boundSelect": {
       const [old, first, last] = node.args;
       const id = ids.get(old);
       const left = remapChild(first);
       const right = remapChild(last);
-      return id === undefined || !left || !right
-        ? undefined
-        : { op: "boundSelect", args: [id, left, right] };
+      if (id === undefined || !left || !right) return;
+      const selection: BoundSelection = { op: "boundSelect", args: [id, left, right] };
+      return transformBounds ? transformBounds(selection) : selection;
     }
     case "bitSelect":
     case "indexedPartSelect": {
@@ -332,6 +379,54 @@ export function remapValue(
     default:
       return node;
   }
+}
+
+export function specializePackedCoordinates(
+  trace: VideTrace,
+  packedDimensions: ReadonlyMap<number, [number, number][]>,
+): VideTrace {
+  const ids = new Map(trace.signals.map(({ id }) => [id, id]));
+  const specialize = (value?: AssignmentValue | null) =>
+    value ? remapValue(value, ids, undefined, undefined, packedDimensions) : value;
+  return {
+    ...trace,
+    frontier: [
+      ...trace.frontier,
+      ...trace.signals.flatMap(({ id, packedDimensionCount }) =>
+        packedDimensionCount !== undefined && !packedDimensions.has(id)
+          ? [{ signal: id, reason: "packedCoordinateShapeUnavailable" }]
+          : []),
+    ],
+    signals: trace.signals.map(signal => {
+      const dimensions = packedDimensions.get(signal.id);
+      const width = dimensions?.reduce((width, [left, right]) => width * (Math.abs(left - right) + 1), 1);
+      return dimensions && width && Number.isSafeInteger(width)
+        ? { ...signal, packedDimensions: dimensions, packedRange: [width - 1, 0] }
+        : signal;
+    }),
+    assignments: trace.assignments.map(assignment => {
+      const { targetCoordinates, targets, targetRange } = assignment;
+      const range = targetCoordinates
+        ? packedCoordinateRange(packedDimensions.get(targets[0]), targetCoordinates)
+        : targetRange;
+      const value = targetCoordinates && !range ? undefined : specialize(assignment.value);
+      return {
+        ...assignment,
+        targetRange: range,
+        value,
+        hasUnresolvedOperands: assignment.hasUnresolvedOperands ||
+          (!!assignment.value && !value) || (!!targetCoordinates && !range),
+        fieldValue: specialize(assignment.fieldValue),
+        elementValue: specialize(assignment.elementValue),
+        targetIndex: specialize(assignment.targetIndex),
+        targetElementIndex: specialize(assignment.targetElementIndex),
+        guards: assignment.guards?.map(guard => ({
+          ...guard,
+          expression: guard.expression && remap(guard.expression, ids, undefined, undefined, packedDimensions),
+        })),
+      };
+    }),
+  };
 }
 
 export async function expandInstanceTrace(
@@ -1300,11 +1395,7 @@ export async function expandInstanceTrace(
       )
         value = { op: "signal", args: from };
     }
-    if (value && link.conversion?.twoState)
-      value = {
-        op: "cast",
-        args: [link.conversion.toWidth, false, true, value],
-      };
+    if (value) value = convertTracePortValue(value, link.conversion);
     addAssignment(
       {
         kind: "port",
@@ -1730,7 +1821,7 @@ async function bindGenerateAssignments(
         assignment.targetIndex &&
         remapValue(assignment.targetIndex, ids, undefined, indices);
       const constant =
-        targetIndex &&
+        targetIndex && targetIndex.op !== "packedIndexedSelect" && targetIndex.op !== "packedPartSelect" &&
         evaluateTraceValue(targetIndex, undefined, () => undefined);
       const fixedBit = constant && traceInteger(constant.bits, constant.signed);
       const bit =
@@ -1981,26 +2072,17 @@ async function resolveInterfacePaths(
     return pending;
   }
 
-  async function resolveBoundSelection(
-    value: AssignmentValue | undefined,
-    owner: string,
-  ): Promise<AssignmentValue | undefined> {
-    if (value?.op !== "boundSelect") return value;
-    const [signal, left, right] = value.args;
-    const ids = new Set<number>();
-    for (const bound of [left, right])
-      remapValue(bound, {
-        get(id) {
-          ids.add(id);
-          return id;
-        },
-      });
-    const values = new Map(
-      await Promise.all(
-        [...ids].map(async (id) => [id, await parameter(id, owner)] as const),
-      ),
-    );
-    const bounds = [left, right].map((bound) => {
+  function selectionBounds(value: BoundSelection) {
+    return value.op === "packedBoundSelect" ? [value.args[3], value.args[4]] : [value.args[1], value.args[2]];
+  }
+
+  function resolveBoundSelection(
+    value: BoundSelection,
+    values: ReadonlyMap<number, VideTrace["signals"][number]["parameterValue"]>,
+  ): AssignmentValue {
+    const packed = value.op === "packedBoundSelect" ? value.args : undefined;
+    const signal = value.args[0];
+    const bounds = selectionBounds(value).map((bound) => {
       const result = evaluateTraceValue(bound, undefined, (id) => {
         const parameter = values.get(id);
         return parameter && { ...parameter, width: parameter.bits.length };
@@ -2018,9 +2100,58 @@ async function resolveInterfacePaths(
       Math.abs(Number(first - last)) >= 4096
     )
       return value;
-    for (const [id, parameter] of values)
-      if (parameter) declarations.get(id)!.parameterValue = parameter;
+    if (packed)
+      return { op: "packedPartSelect", args: [
+        signal, packed[1], packed[2],
+        { op: "literal", args: [BigInt.asUintN(32, last).toString(2).padStart(32, "0"), true] },
+        { width: Math.abs(Number(first - last)) + 1, ascendingIndices: first >= last, fixedBounds: true },
+      ] };
     return { op: "select", args: [signal, Number(first), Number(last)] };
+  }
+
+  const identityIds = new Map(trace.signals.map(({ id }) => [id, id]));
+
+  function mapAssignmentSelections(
+    assignment: VideTrace["assignments"][number],
+    transform: BoundSelectionTransform,
+  ) {
+    const value = (expression?: AssignmentValue) =>
+      expression && (remapValue(expression, identityIds, undefined, undefined, undefined, transform) ?? expression);
+    const guard = (expression: GuardExpression) =>
+      remap(expression, identityIds, undefined, undefined, undefined, transform) ?? expression;
+    return {
+      value: value(assignment.value),
+      fieldValue: value(assignment.fieldValue),
+      elementValue: value(assignment.elementValue),
+      targetIndex: value(assignment.targetIndex),
+      targetElementIndex: value(assignment.targetElementIndex),
+      wordRead: assignment.wordRead && { ...assignment.wordRead, index: value(assignment.wordRead.index)! },
+      guards: assignment.guards?.map(entry => ({
+        ...entry, expression: entry.expression && guard(entry.expression),
+      })),
+      waitPredicates: assignment.waitPredicates?.map(entry => ({ ...entry, expression: guard(entry.expression) })),
+    };
+  }
+
+  async function resolveAssignmentSelections(assignment: VideTrace["assignments"][number], owner: string) {
+    let hasBounds = false;
+    const parameterIds = new Set<number>();
+    mapAssignmentSelections(assignment, selection => {
+      hasBounds = true;
+      for (const bound of selectionBounds(selection))
+        remapValue(bound, { get: id => { parameterIds.add(id); return id; } });
+      return selection;
+    });
+    if (!hasBounds) return;
+    const values = new Map(await Promise.all([...parameterIds].map(async id => {
+      const declaration = declarations.get(id);
+      const value = declaration?.packageParameterValue ?? declaration?.enumValue ?? await parameter(id, owner);
+      return [id, value] as const;
+    })));
+    const result = mapAssignmentSelections(assignment, selection => resolveBoundSelection(selection, values));
+    for (const [id, value] of values)
+      if (value && declarations.has(id)) declarations.get(id)!.parameterValue = value;
+    return result;
   }
 
   async function resolve<
@@ -2077,30 +2208,20 @@ async function resolveInterfacePaths(
   }
   const assignments = await Promise.all(
     trace.assignments.map(async (assignment) => {
+      const owner = assignment.instance ?? instance;
+      const selections = await resolveAssignmentSelections(assignment, owner);
       if (
+        !selections &&
         !assignment.inputs.some((input) => input.interfaceIndex) &&
         !assignment.hierarchicalTargets?.some(
           (target) => target.interfaceIndex,
-        ) &&
-        assignment.value?.op !== "boundSelect" &&
-        assignment.wordRead?.index.op !== "boundSelect" &&
-        assignment.targetElementIndex?.op !== "boundSelect"
+        )
       )
         return assignment;
-      const owner = assignment.instance ?? instance;
       const indices = new Map(Object.entries(assignment.generateIndices ?? {}));
-      const word = assignment.wordRead;
       return {
         ...assignment,
-        value: await resolveBoundSelection(assignment.value, owner),
-        wordRead: word && {
-          ...word,
-          index: (await resolveBoundSelection(word.index, owner))!,
-        },
-        targetElementIndex: await resolveBoundSelection(
-          assignment.targetElementIndex,
-          owner,
-        ),
+        ...selections,
         inputs: await Promise.all(
           assignment.inputs.map((input) => resolve(input, owner, indices)),
         ),

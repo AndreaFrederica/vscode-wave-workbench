@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { createReadStream, type BigIntStats } from "node:fs";
 import { open, readFile, realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { VideTrace } from "./rtl-trace";
+import type { IndexedPartSelect } from "./shared/protocol";
 import {
   temporalTransitionKey,
   type buildTemporalTrace,
@@ -18,15 +19,21 @@ import {
 } from "./rtl-trace-candidates";
 import type { readTraceObservations } from "./rtl-trace-observations";
 import {
+  caseEntryOperandIds,
   evaluateTraceValue,
   normalizeBits,
+  resolvePackedPartSelection,
   sliceTraceBits,
   traceInteger,
+  type TraceOperand,
 } from "./rtl-trace-values";
 import { createMermaidFlowchart } from "./trace-mermaid";
 import {
   codeOnly,
+  packedExecutionIndexOperand,
   vcsCaseEntry,
+  vcsCaseCaptureSite,
+  vcsCaseSelectorOperands,
   vcsStandaloneWait,
   vcsWaitEntry,
   vcsWaitOperands,
@@ -34,9 +41,23 @@ import {
   vscOperandExpression,
 } from "./rtl-selection";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
+import {
+  packedCoordinateRange,
+  packedCoordinateSelectionWidth,
+  packedCoordinatesAtOffset,
+} from "./wave-compare-project";
 
 const tickPattern = /^(?:0|[1-9]\d{0,19})$/;
 const hashPattern = /^[a-f0-9]{64}$/;
+
+function indexedTargetWidth(assignment: VideTrace["assignments"][number]) {
+  const index = assignment.targetIndex;
+  if (index?.op === "packedIndexedSelect" && index.args[2])
+    return packedCoordinateSelectionWidth(index.args[2], index.args[1].length);
+  if (index?.op === "packedPartSelect" && index.args[2])
+    return index.args[4].width * packedCoordinateSelectionWidth(index.args[2], index.args[1].length + 1);
+  return assignment.targetIndexedPart?.width ?? 1;
+}
 
 function modportProcessId(
   owner: string,
@@ -147,6 +168,8 @@ export async function vcsExecutionStatements(
     const { hash, code, text, starts } = await sourceFile;
     const { line, character } = location.range.start;
     const start = starts[line] + character;
+    const macro = assignment.macroOperator;
+    const rewrite = macro?.rewrite;
     if (modport) {
       const left =
         /^([A-Za-z_][\w$]*)\s*\.\s*([A-Za-z_][\w$]*)\s*(?==(?!=))/.exec(
@@ -200,9 +223,10 @@ export async function vcsExecutionStatements(
       });
       continue;
     }
-    if (!code.startsWith(name, start)) continue;
     const token = kind === "blocking" ? "=" : "<=";
-    let suffix = code.slice(start + name.length);
+    const assignmentText = rewrite ? rewrite.lhs + " " + token : code.slice(start);
+    if (!assignmentText.startsWith(name)) continue;
+    let suffix = assignmentText.slice(name.length);
     let arrayElement: { selector: string } | undefined;
     let arraySelectionLength = 0;
     if (word !== undefined) {
@@ -228,8 +252,45 @@ export async function vcsExecutionStatements(
       arraySelectionLength = selection[0].length;
       suffix = suffix.slice(arraySelectionLength);
     }
-    const selection = /^\s*\[\s*(-?\d+)\s*(?::\s*(-?\d+)\s*)?\]/.exec(suffix);
-    const dynamic = assignment.targetIndex
+    const packedIndex = assignment.targetIndex?.op === "packedIndexedSelect" ||
+      assignment.targetIndex?.op === "packedPartSelect"
+      ? assignment.targetIndex : undefined;
+    let packedTarget: { selectors: string[]; dimensions: [number, number][]; part?: IndexedPartSelect } | undefined;
+    let packedLength = 0;
+    if (packedIndex) {
+      const [target, prefix, dimensions] = packedIndex.args;
+      if (target !== trace.root || !dimensions ||
+          packedCoordinateSelectionWidth(dimensions, 0) > 4096) continue;
+      const part = packedIndex.op === "packedPartSelect" ? packedIndex.args[4] : undefined;
+      const indices = packedIndex.op === "packedPartSelect" ? [...prefix, packedIndex.args[3]] : prefix;
+      const selectors: string[] = [];
+      for (const [axis, index] of indices.entries()) {
+        const match = /^\s*\[\s*([A-Za-z_][\w$]*(?:\s*\[\s*-?\d+\s*(?::\s*-?\d+\s*)?\])?|-?\d+)\s*(?:([+-]):\s*(\d+)\s*)?\]/.exec(suffix.slice(packedLength));
+        if (!match) break;
+        const finalPart = axis === indices.length - 1 ? part : undefined;
+        if (finalPart) {
+          if (!match[2] || finalPart.width !== Number(match[3]) ||
+              finalPart.ascendingIndices !== (match[2] === "+")) break;
+        } else if (match[2]) break;
+        const constant = evaluateTraceValue(index, undefined, () => undefined);
+        const operand = index.op === "select" ? signals.get(index.args[0])?.name : undefined;
+        const expected = index.op === "signal"
+          ? signals.get(index.args)?.name
+          : index.op === "select" && operand
+            ? operand + "[" + index.args[1] +
+              (index.args[1] === index.args[2] ? "" : ":" + index.args[2]) + "]"
+            : constant && traceInteger(constant.bits, constant.signed)?.toString();
+        const selector = match[1].replace(/\s/g, "");
+        if (expected !== selector || (!packedExecutionIndexOperand(selector) &&
+            !/^-?\d{1,10}$/.test(selector))) break;
+        selectors.push(selector);
+        packedLength += match[0].length;
+      }
+      if (selectors.length !== indices.length) continue;
+      packedTarget = { selectors, dimensions, ...(part ? { part } : {}) };
+    }
+    const selection = !packedTarget && /^\s*\[\s*(-?\d+)\s*(?::\s*(-?\d+)\s*)?\]/.exec(suffix);
+    const dynamic = assignment.targetIndex && !packedTarget
       ? /^\s*\[\s*([A-Za-z_$][\w$]*)\s*(?:([+-]):\s*(\d+)\s*)?\]/.exec(suffix)
       : undefined;
     const targetIndexedPart = dynamic?.[2]
@@ -252,7 +313,7 @@ export async function vcsExecutionStatements(
         assignment.targetRange?.[1] !== targetRange[1])
     )
       continue;
-    const selectionLength = (selection ?? dynamic)?.[0].length ?? 0;
+    const selectionLength = packedLength || ((selection || dynamic)?.[0].length ?? 0);
     const spaces = /^\s*/.exec(suffix.slice(selectionLength))[0];
     const offset =
       start +
@@ -260,9 +321,84 @@ export async function vcsExecutionStatements(
       arraySelectionLength +
       selectionLength +
       spaces.length;
-    if (!code.startsWith(token, offset) || code[offset + token.length] === "=")
+    if (!assignmentText.startsWith(token, offset - start) ||
+        assignmentText[offset - start + token.length] === "=")
       continue;
+    const indexedTags = kind === "nonblocking" &&
+      (dynamic || packedTarget?.selectors.some(packedExecutionIndexOperand)) &&
+      trace.frontier?.some(({ signal, reason, location: loop }) => {
+        if (signal !== trace.root || reason !== "unresolvedProceduralLoop" ||
+            loop?.uri !== location.uri || !loop.range.end) return false;
+        const { start: first, end: last } = loop.range;
+        return starts[first.line] + first.character <= start &&
+          start < starts[last.line] + last.character;
+      });
+    if (rewrite) {
+      if (kind !== "nonblocking" || word !== undefined || !macro.source.uri.startsWith("file:")) continue;
+      const definitionFile = fileURLToPath(macro.source.uri);
+      if (dirtyFiles.has(definitionFile))
+        throw Error("Save the RTL macro definition before generating its execution map.");
+      const end = location.range.end;
+      if (!end || text[start] !== "`") continue;
+      const invocationEnd = starts[end.line] + end.character;
+      if (!Number.isSafeInteger(invocationEnd) || invocationEnd <= start ||
+          text[invocationEnd - 1] !== ")") continue;
+      const definition = {
+        file: definitionFile,
+        line: macro.source.range.start.line + 1,
+        column: macro.source.range.start.character + 1,
+        sha256: digest(await readFile(definitionFile)),
+      };
+      const wrapperDefinitions = await Promise.all(
+        (macro.wrapperDefinitions ?? []).map(async (location) => {
+          const wrapperFile = fileURLToPath(location.uri);
+          if (dirtyFiles.has(wrapperFile))
+            throw Error("Save the RTL macro definition before generating its execution map.");
+          return {
+            file: wrapperFile,
+            line: location.range.start.line + 1,
+            column: location.range.start.character + 1,
+            sha256: wrapperFile === definition.file ? definition.sha256
+              : wrapperFile === file ? hash : digest(await readFile(wrapperFile)),
+          };
+        }),
+      );
+      const source = { file, line: line + 1, column: character + 1, sha256: hash,
+        macro: { name: macro.name, definition,
+          ...(rewrite.site ? { statementOffset: rewrite.site.statement } : {}),
+          ...(wrapperDefinitions.length ? { wrapperDefinitions } : {}) } };
+      const expression = captureOperands && !dynamic && vscOperandExpression(rewrite.rhs);
+      const inputs = new Set(assignment.inputs.flatMap(input => {
+        const operand = signals.get(input.signal);
+        return input.kind === "data" && !input.hierarchical && operand?.instance === owner
+          ? [operand.name] : [];
+      }));
+      const sampleOperands = expression && expression.names.every(name => inputs.has(name))
+        ? expression.names : undefined;
+      statements.push({
+        kind, source, operator: { file, line: source.line, column: source.column },
+        macroRewrite: { ...rewrite, length: invocationEnd - start },
+        ...(targetRange ? { targetRange } : {}),
+        ...(dynamic ? { targetIndex: dynamic[1] } : {}),
+        ...(targetIndexedPart ? { targetIndexedPart } : {}),
+        ...(packedTarget ? { packedTarget } : {}),
+        ...(indexedTags ? { indexedTags: true } : {}),
+        ...(sampleOperands?.length ? { sampleOperands } : {}),
+        processId: rewrite.site
+          ? digest(JSON.stringify([instance, hash, source.line, source.column, rewrite.site.process]))
+          : modportProcessId(instance, hash, process.range.start),
+        statementId: digest(JSON.stringify([instance, signal, kind, hash, source.line,
+          source.column, definition.sha256, definition.line, definition.column,
+          ...(rewrite.site ? [rewrite.site.statement] : []),
+          ...wrapperDefinitions.map(({ sha256 }) => sha256)])),
+      });
+      continue;
+    }
     let sampleOperands: string[] | undefined;
+    const packedSelectors = packedTarget?.selectors.flatMap(selector => {
+      const operand = packedExecutionIndexOperand(selector);
+      return operand ? [operand] : [];
+    }) ?? [];
     const canCaptureGuards =
       (captureGuardEntry &&
         (!!assignment.caseEntries?.length ||
@@ -292,14 +428,21 @@ export async function vcsExecutionStatements(
           ]
         : [];
     type Position = { line: number; column: number };
-    const guardEntries: {
+    type GuardEntry = {
       first: Position;
       last: Position;
       names: string[];
       takenWhenTrue?: false;
-      caseBody?: { first: Position; last: Position; defaultBranch: boolean };
+    };
+    const guardEntries: (GuardEntry & {
+      caseBody?: {
+        first: Position; last: Position; defaultBranch: boolean;
+        wrapBlock?: true; moduleRead?: true;
+        localCaptureScope?: { first: Position; last: Position };
+        localCaptureIfs?: GuardEntry[];
+      };
       wait?: true | "standalone";
-    }[] = [];
+    })[] = [];
     if (captureGuardEntry && guardNames.length && guardNames.length <= 8) {
       for (const guard of assignment.guards ?? []) {
         const { start: first, end: last } = guard.location.range;
@@ -413,7 +556,9 @@ export async function vcsExecutionStatements(
           wait: standalone ? "standalone" : true,
         });
       }
-      for (const { selector, body, defaultBranch } of (kind === "nonblocking"
+      for (const {
+        selector, body, defaultBranch, wrapBlock, moduleRead, localCaptureScope, localCaptureIfPredicates = [],
+      } of (kind === "nonblocking"
         ? assignment.caseEntries
         : undefined) ?? []) {
         if (
@@ -425,27 +570,77 @@ export async function vcsExecutionStatements(
           continue;
         const from = offsetAt(selector.range.start);
         const to = offsetAt(selector.range.end);
-        const name = code.slice(from, to);
-        const onSelector = assignment.inputs.some(
-          (input) =>
-            input.kind === "control" &&
-            !input.hierarchical &&
-            input.location.uri === selector.uri &&
-            offsetAt(input.location.range.start) === from &&
-            signals.get(input.signal)?.name === name,
-        );
+        const scopeEnd = localCaptureScope?.range.end;
+        const localIfs = localCaptureIfPredicates.flatMap(predicate => {
+          const end = predicate.range.end;
+          if (!end || predicate.uri !== location.uri) return [];
+          const from = offsetAt(predicate.range.start);
+          const to = offsetAt(end);
+          const guard = assignment.guards?.find(guard => !guard.caseSelector && guard.expression &&
+            guard.location.uri === predicate.uri && offsetAt(guard.location.range.start) === from);
+          const operands = vcsWaitOperands(text.slice(from, to));
+          if (!guard || !operands) return [];
+          const first = position(predicate.range.start);
+          const prefix = "g" + first.line + "_" + first.column + (guard.takenWhenTrue ? "_" : "f_");
+          if (!operands.names.every(name => prefix.length + name.length <= 64 && guardNames.includes(name) &&
+            assignment.inputs.some(input => input.kind === "control" && !input.hierarchical &&
+              input.location.uri === predicate.uri && signals.get(input.signal)?.name === name &&
+              offsetAt(input.location.range.start) >= from && offsetAt(input.location.range.start) < to))) return [];
+          const entry: GuardEntry = {
+            first, last: position(end), names: operands.names,
+            ...(!guard.takenWhenTrue ? { takenWhenTrue: false } : {}),
+          };
+          return [{ from, to, entry }];
+        });
+        if (localIfs.length !== localCaptureIfPredicates.length) continue;
+        if (localCaptureScope && (!scopeEnd || localCaptureScope.uri !== location.uri ||
+            !vcsCaseCaptureSite(code, from, offsetAt(localCaptureScope.range.start), offsetAt(scopeEnd), start, localIfs)))
+          continue;
+        const selectorNames = vcsCaseSelectorOperands(text.slice(from, to));
+        if (!selectorNames) continue;
+        const selectorInputs = assignment.inputs.filter(input =>
+          input.kind === "control" && !input.hierarchical &&
+          input.location.uri === selector.uri &&
+          offsetAt(input.location.range.start) >= from &&
+          offsetAt(input.location.range.start) < to);
         const first = position(selector.range.start);
+        const names = new Set(selectorNames);
+        let validSelector = false;
+        for (const guard of assignment.guards ?? []) {
+          const caseSelector = guard.caseSelector;
+          const expression = guard.expression;
+          if (
+            caseSelector?.uri !== selector.uri ||
+            offsetAt(caseSelector.range.start) !== from ||
+            expression?.op !== "value" ||
+            expression.args.op !== "caseMatch"
+          )
+            continue;
+          const [value, labels, [firstLabel, lastLabel]] = expression.args.args;
+          const ids = caseEntryOperandIds(value, true);
+          if (!ids || ids.length !== selectorNames.length ||
+              !ids.every(id => {
+                const signal = signals.get(id);
+                return signal?.instance === owner && selectorNames.includes(signal.name) &&
+                  selectorInputs.some(input => input.signal === id);
+              })) continue;
+          validSelector = true;
+          for (const [label, end] of labels.slice(firstLabel, lastLabel)) {
+            const labelIds = caseEntryOperandIds(label, !end) ?? [];
+            const endIds = end ? caseEntryOperandIds(end) ?? [] : [];
+            for (const id of [...labelIds, ...endIds]) {
+              const signal = signals.get(id);
+              if (signal?.instance === owner && assignment.inputs.some(input =>
+                input.signal === id && input.kind === "control" &&
+                !input.hierarchical && input.location.uri === selector.uri))
+                names.add(signal.name);
+            }
+          }
+        }
+        const prefix = "c" + first.line + "_" + first.column + (defaultBranch ? "d_" : "_");
         if (
-          !onSelector ||
-          !guardNames.includes(name) ||
-          (
-            "c" +
-            first.line +
-            "_" +
-            first.column +
-            (defaultBranch ? "d_" : "_") +
-            name
-          ).length > 64 ||
+          !validSelector ||
+          [...names].some(name => !guardNames.includes(name) || prefix.length + name.length > 64) ||
           !vcsCaseEntry(
             code,
             from,
@@ -454,24 +649,34 @@ export async function vcsExecutionStatements(
             offsetAt(body.range.end),
             start,
             text,
+            wrapBlock,
+            moduleRead || !!localCaptureScope,
           )
         )
           continue;
         guardEntries.push({
           first,
           last: position(selector.range.end),
-          names: [name],
+          names: [...names],
           caseBody: {
             first: position(body.range.start),
             last: position(body.range.end),
             defaultBranch,
+            ...(wrapBlock ? { wrapBlock: true } : {}),
+            ...(moduleRead ? { moduleRead: true } : {}),
+            ...(localCaptureScope && scopeEnd ? {
+              localCaptureScope: {
+                first: position(localCaptureScope.range.start),
+                last: position(scopeEnd),
+              },
+            } : {}),
+            ...(localIfs.length ? { localCaptureIfs: localIfs.map(({ entry }) => entry) } : {}),
           },
         });
       }
     }
     if (
       captureOperands &&
-      !dynamic &&
       !arrayElement &&
       assignment.value &&
       (!assignment.hasUnresolvedOperands || assignment.unresolvedControlOnly)
@@ -483,7 +688,13 @@ export async function vcsExecutionStatements(
           : undefined;
       if (expression) {
         const inputs = assignment.inputs.filter(
-          (input) => input.kind === "data",
+          (input) => {
+            if (input.kind !== "data" || (!dynamic && !packedTarget))
+              return input.kind === "data";
+            if (input.location?.uri !== location.uri) return false;
+            const { line, character } = input.location.range.start;
+            return starts[line] + character >= offset + token.length;
+          },
         );
         const bound = new Set(
           inputs.flatMap((input) => {
@@ -496,15 +707,20 @@ export async function vcsExecutionStatements(
           }),
         );
         if (
-          inputs.length === expression.names.length &&
-          expression.names.every((name) => bound.has(name))
+          inputs.every(input => !input.hierarchical && signals.get(input.signal)?.instance === owner) &&
+          new Set(inputs.map(input => input.signal)).size === expression.names.length &&
+          expression.names.every((name) => bound.has(name)) &&
+          new Set([...expression.names, ...packedSelectors, ...(dynamic ? [dynamic[1]] : [])]).size <= 8
         )
           sampleOperands = expression.names;
       }
     }
     const guardsFit =
       guardNames.length > 0 &&
-      new Set([...(sampleOperands ?? []), ...guardNames]).size <= 8;
+      new Set([
+        ...(sampleOperands ?? []), ...guardNames, ...packedSelectors,
+        ...(dynamic && sampleOperands ? [dynamic[1]] : []),
+      ]).size <= 8;
     const operatorLine =
       line + (code.slice(start, offset).match(/\n/g)?.length ?? 0);
     const source = {
@@ -526,12 +742,15 @@ export async function vcsExecutionStatements(
       ...(targetRange ? { targetRange } : {}),
       ...(arrayElement ? { arrayElement } : {}),
       ...(dynamic ? { targetIndex: dynamic[1] } : {}),
+      ...(packedTarget ? { packedTarget } : {}),
+      ...(indexedTags ? { indexedTags: true } : {}),
       ...(targetIndexedPart ? { targetIndexedPart } : {}),
       ...(sampleOperands ? { sampleOperands } : {}),
       ...(guardsFit ? { sampleGuards: guardNames } : {}),
       ...(guardsFit &&
       guardEntries.length &&
-      guardEntries.reduce((count, entry) => count + entry.names.length, 0) <= 8
+      guardEntries.reduce((count, entry) => count + entry.names.length +
+        (entry.caseBody?.localCaptureIfs?.reduce((total, guard) => total + guard.names.length, 0) ?? 0), 0) <= 8
         ? { guardEntries }
         : {}),
       processId: digest(
@@ -574,6 +793,11 @@ type EventKind =
   | "assignment-no-target"
   | "assignment-superseded"
   | "external-observation"
+  | "signal-forced"
+  | "signal-released"
+  | "force-entered"
+  | "release-entered"
+  | "contention-sampled"
   | "signal-value-changed";
 
 type WriteKind = "blocking" | "nonblocking" | "subroutineCall";
@@ -585,13 +809,139 @@ type ExternalStep = {
   captured?: { tick: string; ordinal: number };
 };
 
+export type RecordedContinuousDriver = {
+  kind?: "primitive" | "port";
+  port?: string;
+  primitive?: string;
+  net?: string;
+  value: "0" | "1" | "z";
+  strength: number;
+  sourceStrength?: number;
+  file: string;
+  line: number;
+};
+
+const switchKinds = ["tran", "tranif0", "tranif1", "rtran", "rtranif0", "rtranif1"] as const;
+export type RecordedSwitchHop = {
+  from: string;
+  to: string;
+  name: string;
+  kind: typeof switchKinds[number];
+  control?: string;
+  controlValue?: "x" | "z";
+  controlRequires?: "0" | "1";
+  file?: string;
+  line?: number;
+};
+
+export type RecordedDefiniteContention = {
+  drivers: RecordedContinuousDriver[];
+  switchRoutes: RecordedSwitchHop[];
+};
+
+export function binarySwitchPathConflicts(
+  drivers: readonly RecordedContinuousDriver[], routes: readonly RecordedSwitchHop[],
+) {
+  type Requirement = { signal: string; value: "0" | "1" };
+  const exits = new Map<string, RecordedSwitchHop[]>();
+  for (const hop of routes) {
+    const parallel = exits.get(hop.from);
+    if (parallel) parallel.push(hop);
+    else exits.set(hop.from, [hop]);
+  }
+  const clauses = new Map<string, Requirement[]>();
+  for (const [net, parallel] of exits) {
+    // Delayed or legacy hops may conduct independently of the control at this instant.
+    if (parallel.every(hop => hop.control !== undefined && hop.controlRequires !== undefined))
+      clauses.set(net, parallel.map(hop => ({ signal: hop.control!, value: hop.controlRequires! })));
+  }
+  const blockedDrivers: number[] = [];
+  const blockedPairs: [number, number][] = [];
+  const feasible = { "0": [] as { index: number; stages: Requirement[][] }[],
+    "1": [] as { index: number; stages: Requirement[][] }[] };
+  const paths = new Map<string, { stages: Requirement[][]; possible: boolean }>();
+  for (const [index, driver] of drivers.entries()) {
+    if (!driver.net || driver.value === "z" || driver.strength === 1) continue;
+    const source = driver.net;
+    let path = paths.get(source);
+    if (!path) {
+      const stages: Requirement[][] = [];
+      let net = source;
+      for (let step = 0; step < exits.size; step++) {
+        const parallel = exits.get(net);
+        if (!parallel) break;
+        const clause = clauses.get(net);
+        if (clause) stages.push(clause);
+        net = parallel[0].to;
+      }
+      path = { stages, possible: satisfies(stages, new Map()) };
+      paths.set(source, path);
+    }
+    if (path.possible) feasible[driver.value].push({ index, stages: path.stages });
+    else blockedDrivers.push(index);
+  }
+  for (const zero of feasible["0"]) {
+    for (const one of feasible["1"]) {
+      if (!zero.stages.length || !one.stages.length) continue;
+      const joint = [...new Set([...zero.stages, ...one.stages])];
+      if (!satisfies(joint, new Map())) blockedPairs.push([zero.index, one.index]);
+    }
+  }
+  return { blockedDrivers, blockedPairs };
+
+  function satisfies(stages: Requirement[][], assigned: Map<string, "0" | "1">): boolean {
+    if (!stages.length) return true;
+    const [stage, ...remaining] = stages;
+    for (const { signal, value } of stage) {
+      const previous = assigned.get(signal);
+      if (previous !== undefined && previous !== value) continue;
+      assigned.set(signal, value);
+      const matched = satisfies(remaining, assigned);
+      if (previous === undefined) assigned.delete(signal);
+      if (matched) return true;
+    }
+    return false;
+  }
+}
+
+export function recordedSwitchStrengths(drivers: readonly RecordedContinuousDriver[], routes: readonly RecordedSwitchHop[]) {
+  const byNet = new Map(routes.map(hop => [hop.from, hop]));
+  const used = new Set<string>();
+  const fixedDrivers = new Set<RecordedContinuousDriver>();
+  const definite = { "0": 1, "1": 1 };
+  const possible = { "0": 1, "1": 1 };
+  for (const driver of drivers) {
+    if (driver.value === "z" || driver.strength === 1) continue;
+    possible[driver.value] = Math.max(possible[driver.value], driver.strength);
+    let net = driver.net;
+    let crossesUncertain = false;
+    for (let step = 0; net !== undefined && step < routes.length; step++) {
+      const hop = byNet.get(net);
+      if (!hop) break;
+      if (hop.control !== undefined) {
+        crossesUncertain = true;
+        used.add(net);
+      }
+      net = hop.to;
+    }
+    if (!crossesUncertain) {
+      fixedDrivers.add(driver);
+      definite[driver.value] = Math.max(definite[driver.value], driver.strength);
+    }
+  }
+  const mixed = definite["0"] === definite["1"] && definite["0"] > 1 &&
+    (possible["0"] > definite["0"] || possible["1"] > definite["1"]);
+  return { used, definite, possible, mixed, fixedDrivers };
+}
+
 export interface ExecutionEvent {
   tick: string;
   ordinal: number;
   instance: string;
   processId?: string;
   statementId?: string;
-  statementSite?: { file: string; line: number };
+  statementSite?: { file: string; line: number; column?: number; ambiguous?: true };
+  lhsUnavailable?: true;
   kind: EventKind;
   signal?: string;
   interfaceAccesses?: (ExecutionSignal & { direction: "read" | "write" })[];
@@ -599,6 +949,19 @@ export interface ExecutionEvent {
   targetPackedRange?: [number, number];
   attemptedTargetRange?: [number, number];
   value?: string;
+  continuousDrivers?: RecordedContinuousDriver[];
+  switchRoutes?: RecordedSwitchHop[];
+  definiteContention?: RecordedDefiniteContention;
+  continuousDriverBits?: { offset: number; drivers: RecordedContinuousDriver[];
+    switchRoutes?: RecordedSwitchHop[]; definiteContention?: RecordedDefiniteContention }[];
+  rhsSample?: string;
+  targetValueAtEntry?: string;
+  statementSelection?: (
+    | { wholeWidth: number; packedPrefix?: never }
+    | (({ range: [number, number] } | { spanWidth: number } | { partOperands: [number, number] } |
+      (StatementIndex & { width: number; direction?: "+:" | "-:"; projectedWidth?: number }))
+      & { packedPrefix?: StatementIndex[] })
+  );
   writeKind?: WriteKind;
   timing?: "end-of-slot" | "simulator-commit";
   evaluationOrdinal?: number;
@@ -609,6 +972,41 @@ export interface ExecutionEvent {
   guardEntryValues?: Record<string, string>;
   guardEntryTicks?: Record<string, string>;
   guardEntryNextOrdinals?: Record<string, number>;
+}
+
+type StatementIndex = { indexBits: string; signed: boolean };
+
+function validStatementIndex(value: unknown): value is StatementIndex {
+  return !!value && typeof value === "object" && "indexBits" in value &&
+    typeof value.indexBits === "string" && /^[01xz]{1,64}$/i.test(value.indexBits) &&
+    "signed" in value && typeof value.signed === "boolean";
+}
+
+function validStatementSelection(selection: NonNullable<ExecutionEvent["statementSelection"]>) {
+  if (!selection || typeof selection !== "object") return false;
+  if ("wholeWidth" in selection)
+    return Number.isInteger(selection.wholeWidth) && selection.wholeWidth > 0 &&
+      selection.wholeWidth <= 4096 && Object.keys(selection).length === 1;
+  if (selection.packedPrefix !== undefined &&
+      (!Array.isArray(selection.packedPrefix) || !selection.packedPrefix.length ||
+        selection.packedPrefix.length > 7 || !selection.packedPrefix.every(validStatementIndex))) return false;
+  if ("spanWidth" in selection)
+    return Number.isInteger(selection.spanWidth) && selection.spanWidth > 0 &&
+      selection.spanWidth <= 4096 &&
+      Object.keys(selection).every(key => key === "spanWidth" || key === "packedPrefix");
+  if ("partOperands" in selection)
+    return !!selection.packedPrefix && Array.isArray(selection.partOperands) &&
+      selection.partOperands.length === 2 && selection.partOperands.every(index =>
+        Number.isInteger(index) && index >= -0x80000000 && index <= 0x7fffffff) &&
+      Object.keys(selection).every(key => key === "partOperands" || key === "packedPrefix");
+  if ("range" in selection)
+    return validExecutionRange(selection.range) && !Object.hasOwn(selection, "indexBits");
+  return validStatementIndex(selection) && Number.isInteger(selection.width) &&
+    selection.width > 0 && selection.width <= 4096 &&
+    (selection.projectedWidth === undefined ||
+      (selection.width === 1 && selection.direction === undefined && Number.isInteger(selection.projectedWidth) &&
+        selection.projectedWidth > 1 && selection.projectedWidth <= 4096)) &&
+    (selection.direction === undefined || selection.direction === "+:" || selection.direction === "-:");
 }
 
 function validExecutionRange(value: unknown): value is [number, number] {
@@ -672,12 +1070,68 @@ function unobservedWriteMayAffect(
   );
 }
 
-interface SourceStatement {
+interface SourcePosition {
   file: string;
   line: number;
   column: number;
   sha256?: string;
-  macro?: { name: string; definition: Omit<SourceStatement, "macro"> };
+}
+
+interface SourceStatement extends SourcePosition {
+  localWidths?: Record<string, number>;
+  localShapes?: Record<string, LocalOperandShape>;
+  macro?: {
+    name: string;
+    definition: SourcePosition;
+    statementOffset?: number;
+    wrapperDefinitions?: SourcePosition[];
+  };
+}
+
+export interface LocalOperandShape {
+  signed: boolean;
+  range?: [number, number];
+  dimensions?: [number, number][];
+  unpacked?: (
+    { range: [number, number]; dimensions?: never } |
+    { dimensions: [number, number][]; range?: never }
+  ) & { twoState: boolean };
+}
+
+export function sampledUnpackedMember(name: string) {
+  const match = /^(.+?)(\[(?:-?\d+)\](?:\[-?\d+\])*)$/.exec(name);
+  if (!match) return;
+  const indices = [...match[2].matchAll(/\[(-?\d+)\]/g)].map(([, index]) => Number(index));
+  if (indices.every(Number.isSafeInteger)) return { name: match[1], indices };
+}
+
+export function isLocalOperandShapes(value: unknown, widths: Record<string, number> | undefined): value is Record<string, LocalOperandShape> {
+  if (!widths || !value || typeof value !== "object" || Array.isArray(value)) return false;
+  const isRange = (range: unknown): range is [number, number] =>
+    Array.isArray(range) && range.length === 2 && range.every(Number.isSafeInteger);
+  return Object.entries(value).every(([name, shape]) => {
+    if (!Object.hasOwn(widths, name) || !shape || typeof shape !== "object" ||
+        Array.isArray(shape) || typeof shape.signed !== "boolean") return false;
+    if (shape.unpacked !== undefined) {
+      const member = sampledUnpackedMember(name);
+      const array = shape.unpacked;
+      if (!member || !array || typeof array.twoState !== "boolean") return false;
+      const dimensions = array.dimensions === undefined ? [array.range] : array.dimensions;
+      if ((array.dimensions !== undefined && array.range !== undefined) ||
+          !Array.isArray(dimensions) || dimensions.length > 8 || dimensions.length !== member.indices.length ||
+          !dimensions.every((range, axis) => isRange(range) &&
+            member.indices[axis] >= Math.min(...range) && member.indices[axis] <= Math.max(...range))) return false;
+    }
+    if (shape.dimensions !== undefined) {
+      return shape.range === undefined && Array.isArray(shape.dimensions) &&
+        shape.dimensions.length >= 2 && shape.dimensions.length <= 8 &&
+        shape.dimensions.every(isRange) && shape.dimensions.reduce(
+          (size: number, [left, right]: [number, number]) => size * (Math.abs(left - right) + 1), 1,
+        ) === widths[name];
+    }
+    return shape.range === undefined ||
+      (isRange(shape.range) && Math.abs(shape.range[0] - shape.range[1]) + 1 === widths[name]);
+  });
 }
 
 type SourceIdentity = "matched" | "changed" | "missing" | "unverified";
@@ -686,7 +1140,34 @@ export type ResolvedExternalStep = ExternalStep & { source: ResolvedSource };
 type ResolvedEvent = ExecutionEvent & {
   source?: ResolvedSource;
   resolvedExternalSteps?: ResolvedExternalStep[];
+  statementTarget?: {
+    assignment: number;
+    status: "selected" | "outOfRange" | "unknownIndex" | "candidateRanges";
+    attemptedRange?: [number, number];
+    writableRange?: [number, number];
+    candidateRanges?: [number, number][];
+    rangeSource?: NativeStatementWrite["rangeSource"];
+  };
 };
+
+function sourcePaths(statement: SourceStatement, recording: string): SourceStatement {
+  const directory = path.dirname(recording);
+  const macro = statement.macro;
+  const resolve = (position: SourcePosition): SourcePosition => ({
+    ...position,
+    file: path.resolve(directory, position.file),
+  });
+  return {
+    ...resolve(statement),
+    ...(macro ? {
+      macro: {
+        ...macro,
+        definition: resolve(macro.definition),
+        ...(macro.wrapperDefinitions ? { wrapperDefinitions: macro.wrapperDefinitions.map(resolve) } : {}),
+      },
+    } : {}),
+  };
+}
 
 interface TaskTransferProbes {
   instance: string;
@@ -750,6 +1231,7 @@ interface ExecutionHeader {
   statements: Record<string, SourceStatement>;
   coverage?: ExecutionCoverage | ExecutionCoverage[];
   observationCoverage?: { start: string; signals: ExecutionSignal[] };
+  statementScopes?: string[];
   taskTransferProbes?: TaskTransferProbes;
 }
 
@@ -767,13 +1249,27 @@ interface ReplayCheckpoint {
 
 export type ExecutionSignal = { instance: string; signal: string };
 
+export type NativeStatementSite = { file: string; line: number; kind: WriteKind };
+type ReplayTarget = ExecutionSignal & { statementSites?: readonly NativeStatementSite[] };
+
+export function matchesNativeStatementSite(
+  event: ExecutionEvent,
+  sites: readonly NativeStatementSite[],
+  sourceDirectory: string,
+) {
+  const site = event.statementSite;
+  if (!event.lhsUnavailable || !site) return false;
+  const file = path.resolve(sourceDirectory, site.file);
+  return sites.some(entry => entry.file === file && entry.line === site.line && entry.kind === event.writeKind);
+}
+
 const executionSignalKey = ({ instance, signal }: ExecutionSignal) =>
   JSON.stringify([instance, signal]);
 
 export class ExecutionRecordingIdentityError extends Error {}
 
 type ReplaySignal = {
-  target: ExecutionSignal;
+  target: ReplayTarget;
   coverage?: ExecutionCoverage;
   latestCommit?: ResolvedEvent;
   lastUnobservedOrdinal?: number;
@@ -879,7 +1375,12 @@ const eventKinds = new Set<EventKind>([
   "assignment-no-target",
   "assignment-superseded",
   "external-observation",
+  "signal-forced",
+  "signal-released",
+  "force-entered",
+  "release-entered",
   "signal-value-changed",
+  "contention-sampled",
 ]);
 
 function isCoverage(value: unknown): value is ExecutionCoverage {
@@ -921,28 +1422,38 @@ export function isObservationCoverage(
   );
 }
 
-export async function readExecutionSourceMap(filename: string) {
+export function isStatementScopes(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 16 &&
+    new Set(value).size === value.length &&
+    value.every((scope) => typeof scope === "string" && scope.length > 0 &&
+      scope.length <= 4096 && !/[\x00-\x1f]/.test(scope));
+}
+
+export async function readExecutionSourceMap(filename: string, expectedSha256?: string) {
   const source = await realpath(filename);
   if (!(await stat(source)).isFile())
     throw Error("Execution source map must be a regular file.");
-  for await (const { line } of executionLines(source, 0)) {
-    if (!line.trim()) continue;
+  const digest = expectedSha256 === undefined ? undefined : createHash("sha256");
+  let statements: Map<string, SourceStatement> | undefined;
+  for await (const { line } of executionLines(source, 0, undefined, digest)) {
+    if (statements || !line.trim()) continue;
     const header: unknown = JSON.parse(line);
     if (!isHeader(header)) throw Error("Unsupported execution trace header.");
-    return new Map(
+    statements = new Map(
       Object.entries(header.statements).map(
         ([id, statement]) =>
           [
             id,
-            {
-              ...statement,
-              file: path.resolve(path.dirname(source), statement.file),
-            },
+            sourcePaths(statement, source),
           ] as const,
       ),
     );
+    if (!digest) return statements;
   }
-  throw Error("The execution recording has no header.");
+  if (digest && digest.digest("hex") !== expectedSha256)
+    throw Error("The execution source map SHA-256 differs from the Verilator live build manifest.");
+  if (!statements) throw Error("The execution recording has no header.");
+  return statements;
 }
 
 function isHeader(value: unknown): value is ExecutionHeader {
@@ -971,19 +1482,38 @@ function isHeader(value: unknown): value is ExecutionHeader {
         (source.sha256 === undefined ||
           (typeof source.sha256 === "string" &&
             hashPattern.test(source.sha256))) &&
+        (source.localWidths === undefined ||
+          (!!source.localWidths && typeof source.localWidths === "object" &&
+            !Array.isArray(source.localWidths) &&
+            Object.keys(source.localWidths).length <= 64 &&
+            Object.entries(source.localWidths).every(([name, width]) =>
+              /^[A-Za-z_][\w$]{0,127}$/.test(name) &&
+              Number.isSafeInteger(width) && width >= 1 && width <= 4096))) &&
+        (source.localShapes === undefined || isLocalOperandShapes(source.localShapes, source.localWidths)) &&
         (source.macro === undefined ||
           (!!source.macro &&
             typeof source.macro.name === "string" &&
             /^[A-Za-z_$][\w$]*$/.test(source.macro.name) &&
             !!source.macro.definition &&
-            source.macro.definition.file === source.file &&
-            source.sha256 !== undefined &&
-            source.macro.definition.sha256 === source.sha256 &&
+            typeof source.macro.definition.file === "string" &&
+            source.macro.definition.file.length > 0 &&
+            typeof source.sha256 === "string" &&
+            typeof source.macro.definition.sha256 === "string" &&
+            hashPattern.test(source.macro.definition.sha256) &&
             Number.isSafeInteger(source.macro.definition.line) &&
             source.macro.definition.line > 0 &&
-            source.macro.definition.line < source.line &&
             Number.isSafeInteger(source.macro.definition.column) &&
-            source.macro.definition.column > 0)),
+            source.macro.definition.column > 0 &&
+            (source.macro.statementOffset === undefined ||
+              (Number.isSafeInteger(source.macro.statementOffset) && source.macro.statementOffset > 0)) &&
+            (source.macro.wrapperDefinitions === undefined ||
+              (Array.isArray(source.macro.wrapperDefinitions) &&
+                source.macro.wrapperDefinitions.length <= 32 &&
+                source.macro.wrapperDefinitions.every((wrapper) =>
+                  !!wrapper && typeof wrapper.file === "string" && wrapper.file.length > 0 &&
+                  typeof wrapper.sha256 === "string" && hashPattern.test(wrapper.sha256) &&
+                  Number.isSafeInteger(wrapper.line) && wrapper.line > 0 &&
+                  Number.isSafeInteger(wrapper.column) && wrapper.column > 0))))),
     ) &&
     (header.coverage === undefined ||
       (Array.isArray(header.coverage)
@@ -996,6 +1526,7 @@ function isHeader(value: unknown): value is ExecutionHeader {
         : isCoverage(header.coverage))) &&
     (header.observationCoverage === undefined ||
       isObservationCoverage(header.observationCoverage)) &&
+    (header.statementScopes === undefined || isStatementScopes(header.statementScopes)) &&
     (header.taskTransferProbes === undefined ||
       isTaskTransferProbes(header.taskTransferProbes))
   );
@@ -1045,9 +1576,109 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
       typeof event.instance === "string" &&
       event.instance.length > 0 &&
       !Object.hasOwn(event, "resolvedExternalSteps") &&
+      !Object.hasOwn(event, "statementTarget") &&
       eventKinds.has(event.kind)
     )
   )
+    return false;
+  const validDrivers = (drivers: RecordedContinuousDriver[], minimum = 2) =>
+    Array.isArray(drivers) && drivers.length >= minimum && drivers.length <= 32 &&
+        drivers.every(driver => !!driver &&
+          (driver.kind === "port"
+            ? typeof driver.port === "string" && driver.port.length > 0 &&
+              driver.port.length <= 4096 && !driver.port.includes("\0")
+            : (driver.kind === undefined || driver.kind === "primitive") && driver.port === undefined) &&
+          (driver.primitive === undefined || driver.kind === "primitive" &&
+            typeof driver.primitive === "string" && driver.primitive.length > 0 &&
+            driver.primitive.length <= 4096 && !driver.primitive.includes("\0")) &&
+          (driver.net === undefined || typeof driver.net === "string" && driver.net.length > 0 &&
+            driver.net.length <= 4096 && !driver.net.includes("\0")) &&
+          (driver.value === "0" || driver.value === "1" || driver.value === "z") &&
+          [1, 2, 4, 8, 16, 32, 64, 128].includes(driver.strength) &&
+          (driver.sourceStrength === undefined ||
+            ([8, 32, 64, 128].includes(driver.sourceStrength) && driver.sourceStrength > driver.strength)) &&
+          (driver.value !== "z" || driver.strength === 1) &&
+          typeof driver.file === "string" && driver.file.length > 0 && driver.file.length <= 4096 &&
+          !driver.file.includes("\0") && Number.isSafeInteger(driver.line) && driver.line > 0);
+  const validSwitchRoutes = (routes: RecordedSwitchHop[] | undefined, drivers: RecordedContinuousDriver[],
+                             fixed?: RecordedDefiniteContention) => {
+    if (routes === undefined) return true;
+    const validText = (value: unknown) => typeof value === "string" && value.length > 0 &&
+      value.length <= 512 && !value.includes("\0");
+    if (!Array.isArray(routes) || !routes.length || routes.length > 15 ||
+        !routes.every(hop => !!hop && validText(hop.from) && validText(hop.to) &&
+          validText(hop.name) && switchKinds.includes(hop.kind) &&
+          (hop.control === undefined && hop.controlValue === undefined ||
+            hop.kind.includes("if") && validText(hop.control) &&
+            (hop.controlValue === "x" || hop.controlValue === "z")) &&
+          (hop.controlRequires === undefined || hop.control !== undefined &&
+            hop.controlRequires === (hop.kind.endsWith("1") ? "1" : "0")) &&
+          (hop.file === undefined && hop.line === undefined ||
+            validText(hop.file) && typeof hop.line === "number" && Number.isSafeInteger(hop.line) && hop.line > 0)))
+      return false;
+    const byNet = new Map<string, string>();
+    const representatives = new Map<string, RecordedSwitchHop>();
+    const switches = new Set<string>();
+    for (const hop of routes) {
+      const edge = representatives.get(hop.from);
+      if (switches.has(hop.name) || edge && (edge.to !== hop.to || !edge.control || !hop.control)) return false;
+      switches.add(hop.name);
+      representatives.set(hop.from, hop);
+      byNet.set(hop.from, hop.to);
+    }
+    const roots = new Set(routes.map(hop => hop.to).filter(net => !byNet.has(net)));
+    if (roots.size !== 1 ||
+        !drivers.every(driver => !!driver.net && (roots.has(driver.net) || byNet.has(driver.net)))) return false;
+    const uncertain = new Set(routes.filter(hop => hop.control !== undefined).map(hop => hop.from));
+    if (uncertain.size) {
+      const { used, definite, possible, mixed } = recordedSwitchStrengths(drivers, routes);
+      if (used.size !== uncertain.size) return false;
+      if (fixed) {
+        const baseline = recordedSwitchStrengths(fixed.drivers, fixed.switchRoutes).definite;
+        if (baseline["0"] <= 1 || baseline["0"] !== baseline["1"] ||
+            possible["0"] < baseline["0"] || possible["1"] < baseline["1"] ||
+            possible["0"] === baseline["0"] && possible["1"] === baseline["1"] ||
+            !fixed.switchRoutes.some(hop => roots.has(hop.to))) return false;
+      } else {
+        if (event.kind === "contention-sampled" && !mixed ||
+            definite["0"] === definite["1"] && definite["0"] > 1 && !mixed ||
+            definite["0"] > definite["1"] && possible["1"] < definite["0"] ||
+            definite["1"] > definite["0"] && possible["0"] < definite["1"]) return false;
+      }
+    }
+    for (const { from } of routes) {
+      let net = from;
+      for (let step = 0; step < routes.length && byNet.has(net); step++) net = byNet.get(net)!;
+      if (!roots.has(net)) return false;
+    }
+    return true;
+  };
+  const validDriverEvidence = (drivers: RecordedContinuousDriver[], routes?: RecordedSwitchHop[],
+                               fixed?: RecordedDefiniteContention) =>
+    validDrivers(drivers, 1) &&
+    (fixed === undefined || !!fixed && Array.isArray(fixed.switchRoutes) && validDrivers(fixed.drivers) &&
+      validSwitchRoutes(fixed.switchRoutes, fixed.drivers) && fixed.switchRoutes.every(hop => hop.control === undefined) &&
+      Array.isArray(routes) && routes.some(hop => hop?.control !== undefined)) &&
+    validSwitchRoutes(routes, drivers, fixed) &&
+    (drivers.length >= 2 || routes?.some(hop => hop.control !== undefined));
+  if ((event.switchRoutes !== undefined || event.definiteContention !== undefined) &&
+      event.continuousDrivers === undefined) return false;
+  if (event.kind === "contention-sampled" &&
+      (event.continuousDrivers === undefined) === (event.continuousDriverBits === undefined)) return false;
+  if (event.continuousDrivers !== undefined &&
+      ((event.kind !== "signal-value-changed" && event.kind !== "contention-sampled") ||
+        event.value !== "x" ||
+        !validDriverEvidence(event.continuousDrivers, event.switchRoutes, event.definiteContention)))
+    return false;
+  if (event.continuousDriverBits !== undefined &&
+      ((event.kind !== "signal-value-changed" && event.kind !== "contention-sampled") ||
+        typeof event.value !== "string" || event.value.length <= 1 ||
+        !Array.isArray(event.continuousDriverBits) || !event.continuousDriverBits.length ||
+        event.continuousDriverBits.length > 16 ||
+        !event.continuousDriverBits.every((sample, index, all) => !!sample &&
+          Number.isSafeInteger(sample.offset) && sample.offset >= 0 && event.value?.[sample.offset] === "x" &&
+          (index === 0 || all[index - 1].offset < sample.offset) &&
+          validDriverEvidence(sample.drivers, sample.switchRoutes, sample.definiteContention))))
     return false;
   if (event.interfaceAccesses !== undefined) {
     const accesses = event.interfaceAccesses;
@@ -1098,7 +1729,7 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
     event.valueChangeOrdinal !== undefined &&
     (event.kind !== "assignment-committed" ||
       event.timing !== "simulator-commit" ||
-      event.writeKind !== "blocking" ||
+      (event.writeKind !== "blocking" && event.writeKind !== "nonblocking") ||
       typeof event.value !== "string" ||
       !Number.isSafeInteger(event.valueChangeOrdinal) ||
       !Number.isSafeInteger(event.evaluationOrdinal) ||
@@ -1178,11 +1809,31 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
     )
       return false;
   }
-  if (event.kind === "assignment-entered") {
+  const overrideEntry = event.kind === "force-entered" || event.kind === "release-entered";
+  const statementEntry = event.kind === "assignment-entered" || overrideEntry;
+  if (event.lhsUnavailable !== undefined &&
+      (event.lhsUnavailable !== true || event.kind !== "assignment-entered" ||
+        event.signal !== undefined || event.statementSelection !== undefined)) return false;
+  if (
+    event.rhsSample !== undefined &&
+    (!statementEntry || event.kind === "release-entered" ||
+      typeof event.rhsSample !== "string" ||
+      !/^[01xz]{1,4096}$/i.test(event.rhsSample) ||
+      (!event.signal && !event.lhsUnavailable))
+  )
+    return false;
+  if (event.targetValueAtEntry !== undefined &&
+      (!statementEntry || !event.signal ||
+        typeof event.targetValueAtEntry !== "string" || !/^[01xz]{1,4096}$/i.test(event.targetValueAtEntry)))
+    return false;
+  if (statementEntry) {
     const site = event.statementSite;
+    const selection = event.statementSelection;
+    if (selection !== undefined && (!event.signal || !validStatementSelection(selection))) return false;
+    if (overrideEntry && !event.signal) return false;
     return (
       typeof event.statementId === "string" &&
-      /^vcs-\d+$/.test(event.statementId) &&
+      (/^(?:vcs|verilator)-\d+$/.test(event.statementId) || hashPattern.test(event.statementId)) &&
       !!site &&
       typeof site.file === "string" &&
       site.file.length > 0 &&
@@ -1190,6 +1841,8 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
       !site.file.includes("\0") &&
       Number.isSafeInteger(site.line) &&
       site.line > 0 &&
+      (site.column === undefined || (Number.isSafeInteger(site.column) && site.column > 0)) &&
+      (site.ambiguous === undefined || (event.lhsUnavailable && site.ambiguous === true)) &&
       (event.signal === undefined ||
         (typeof event.signal === "string" && !!event.signal)) &&
       (event.writeKind === "blocking" || event.writeKind === "nonblocking") &&
@@ -1201,7 +1854,7 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
       event.externalSteps === undefined
     );
   }
-  if (event.statementSite !== undefined) return false;
+  if (event.statementSite !== undefined || event.statementSelection !== undefined) return false;
   if (event.kind === "external-observation")
     return (
       typeof event.signal === "string" &&
@@ -1218,7 +1871,8 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
       isExternalStep(event.externalSteps[0], event.tick) &&
       event.externalSteps[0].captured !== undefined
     );
-  if (event.kind === "signal-value-changed")
+  if (event.kind === "signal-value-changed" || event.kind === "contention-sampled" || event.kind === "signal-forced" ||
+      event.kind === "signal-released")
     return (
       typeof event.signal === "string" &&
       !!event.signal &&
@@ -1341,9 +1995,14 @@ async function executionSourceIdentity(
   if (!statement.sha256) return "unverified";
   try {
     if (!(await stat(statement.file)).isFile()) return "unverified";
-    return (await waveformHash(statement.file)) === statement.sha256
-      ? "matched"
-      : "changed";
+    if ((await waveformHash(statement.file)) !== statement.sha256) return "changed";
+    if (!statement.macro) return "matched";
+    for (const definition of [statement.macro.definition, ...(statement.macro.wrapperDefinitions ?? [])]) {
+      if (definition.file === statement.file && definition.sha256 === statement.sha256) continue;
+      const identity = await executionSourceIdentity(definition);
+      if (identity !== "matched") return identity;
+    }
+    return "matched";
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT"
       ? "missing"
@@ -1355,6 +2014,7 @@ async function* executionLines(
   file: string,
   start: number,
   operation?: AbortSignal,
+  digest?: Hash,
 ) {
   const stream = createReadStream(file, { start, signal: operation });
   const maxLine = 4 * 1024 * 1024;
@@ -1362,6 +2022,7 @@ async function* executionLines(
   let offset = start;
   for await (const bytes of stream) {
     operation?.throwIfAborted();
+    digest?.update(bytes);
     const block = pending.length
       ? Buffer.concat([pending, bytes])
       : (bytes as Buffer);
@@ -1390,15 +2051,32 @@ export function reconcileRecordedWordHistory(
   end: string,
 ) {
   if (
-    observation.projected ||
-    observation.historyTruncated ||
     recording.truncated ||
     recording.waveformMatch !== "verified" ||
     recording.observationCoverage?.status !== "complete"
   )
     return;
+  return reconcileExecutionCallbacks(
+    observation,
+    recording.events,
+    start,
+    end,
+    recording.start,
+  );
+}
+
+function reconcileExecutionCallbacks(
+  observation: Awaited<
+    ReturnType<typeof readTraceObservations>
+  >["observations"][number],
+  events: readonly ExecutionEvent[],
+  start: string,
+  end: string,
+  captureStart = start,
+) {
+  if (observation.projected || observation.historyTruncated) return;
   const width = observation.width;
-  const callbackSamples = recording.events.flatMap((event) =>
+  const callbackSamples = events.flatMap((event) =>
     event.kind === "signal-value-changed" && BigInt(event.tick) <= BigInt(end)
       ? [
           {
@@ -1433,7 +2111,7 @@ export function reconcileRecordedWordHistory(
   );
   if (
     (initial && initial.value !== normalizedInitial) ||
-    (!initial && observation.initial && recording.start !== start)
+    (!initial && observation.initial && captureStart !== start)
   )
     return;
   const waveform = observation.history.map(({ tick, value }) => ({
@@ -1617,14 +2295,63 @@ export function restoreRecordedSignalHistory(
     Awaited<ReturnType<typeof readExecutionEvidence>>
   >,
 ) {
+  return restoreSignalHistory(evidence, (whole) => {
+    const recording = recordings.get(whole.signal);
+    const refined =
+      recording &&
+      reconcileRecordedWordHistory(
+        whole,
+        recording,
+        evidence.historyStart,
+        evidence.historyEnd,
+      );
+    return recording &&
+      refined &&
+      committedHistoryMatches(whole, recording, refined)
+      ? refined
+      : undefined;
+  });
+}
+
+export function restoreLiveSignalHistory(
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  streams: ReadonlyMap<number, readonly ExecutionEvent[]>,
+) {
+  return restoreSignalHistory(evidence, (whole) => {
+    const events = streams.get(whole.signal);
+    return (
+      events &&
+      reconcileExecutionCallbacks(
+        whole,
+        events,
+        evidence.historyStart,
+        evidence.historyEnd,
+      )
+    );
+  });
+}
+
+export function restoreLiveCommitHistory(
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  histories: ReadonlyMap<number, LiveCommitHistory>,
+) {
+  return restoreSignalHistory(evidence, (whole) => histories.get(whole.signal));
+}
+
+function restoreSignalHistory(
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  reconcile: (
+    observation: Awaited<
+      ReturnType<typeof readTraceObservations>
+    >["observations"][number],
+  ) => { history: LiveCommitHistory["history"] } | undefined,
+) {
   let wholeRoot = evidence.wholeRoot;
   let restored = false;
   const observations = evidence.observations.map((item) => {
-    const recording = recordings.get(item.signal);
     const whole = item.projected ? wholeRoot : item;
     const bit = item.bit;
     if (
-      !recording ||
       !whole ||
       whole.signal !== item.signal ||
       item.status !== "observed" ||
@@ -1633,14 +2360,8 @@ export function restoreRecordedSignalHistory(
       (item.projected && (bit === undefined || item.width !== 1))
     )
       return item;
-    const refined = reconcileRecordedWordHistory(
-      whole,
-      recording,
-      evidence.historyStart,
-      evidence.historyEnd,
-    );
+    const refined = reconcile(whole);
     if (!refined) return item;
-    if (!committedHistoryMatches(whole, recording, refined)) return item;
     function withHistory(
       observation: typeof item,
       history: typeof refined.history,
@@ -1790,10 +2511,7 @@ export async function attachRecordedTaskTransfers(
       pending = (async () => {
         const mapping = header!.statements[id];
         if (!mapping) return;
-        const source = {
-          ...mapping,
-          file: path.resolve(path.dirname(file), mapping.file),
-        };
+        const source = sourcePaths(mapping, file);
         if (
           !dirtySources.has(source.file) &&
           (await executionSourceIdentity(source)) === "matched"
@@ -2066,7 +2784,7 @@ export async function readExecutionEvidenceBatch(
   filename: string,
   waveform: string | undefined,
   scale: string | undefined,
-  targets: readonly ExecutionSignal[],
+  targets: readonly ReplayTarget[],
   start: string,
   end: string,
   limit = 256,
@@ -2081,6 +2799,7 @@ export async function readExecutionEvidenceBatch(
     throw Error("Invalid execution trace tick window.");
   }
   const source = await realpath(filename);
+  const sourceDirectory = path.dirname(path.resolve(filename));
   const info = await stat(source, { bigint: true });
   if (!info.isFile()) throw Error("Execution trace must be a regular file.");
   const lower = BigInt(start);
@@ -2213,7 +2932,7 @@ export async function readExecutionEvidenceBatch(
     if (!isExecutionEvent(data)) throw Error("Invalid execution event.");
     const tick = BigInt(data.tick);
     if (
-      data.kind === "signal-value-changed" &&
+      (data.kind === "signal-value-changed" || data.kind === "contention-sampled") &&
       observedSignals &&
       (!observedSignals.has(
         executionSignalKey({ instance: data.instance, signal: data.signal }),
@@ -2235,7 +2954,10 @@ export async function readExecutionEvidenceBatch(
     const matching =
       data.signal === undefined
         ? data.kind === "assignment-entered"
-          ? undefined
+          ? data.lhsUnavailable && header.statementScopes?.includes(data.instance)
+            ? byInstance.get(data.instance)?.filter(({ target }) =>
+                matchesNativeStatementSite(data, target.statementSites ?? [], sourceDirectory))
+            : undefined
           : byInstance.get(data.instance)
         : bySignal.get(data.instance)?.get(data.signal);
     const interfaceSignals = data.interfaceAccesses?.flatMap(
@@ -2250,6 +2972,10 @@ export async function readExecutionEvidenceBatch(
       (signal) =>
         signal === signals[0] ||
         data.kind === "signal-value-changed" ||
+        data.kind === "signal-forced" ||
+        data.kind === "signal-released" ||
+        data.kind === "force-entered" ||
+        data.kind === "release-entered" ||
         data.kind === "assignment-entered" ||
         data.kind === "external-observation" ||
         (signal.coverage &&
@@ -2265,15 +2991,13 @@ export async function readExecutionEvidenceBatch(
       if (!Object.hasOwn(sources, statementId))
         throw Error("Execution event has no statement source mapping.");
       const statement = sources[statementId];
-      return {
-        ...statement,
-        file: path.resolve(path.dirname(source), statement.file),
-      };
+      return sourcePaths(statement, source);
     };
     const recordedEvent: ResolvedEvent = {
       ...data,
       source:
-        data.statementId && data.kind !== "assignment-entered"
+        data.statementId && data.kind !== "assignment-entered" &&
+          data.kind !== "force-entered" && data.kind !== "release-entered"
           ? resolveSource(data.statementId)
           : undefined,
       ...(data.externalSteps
@@ -2307,19 +3031,7 @@ export async function readExecutionEvidenceBatch(
       } else if (finishesEvaluation(data)) {
         const evaluation = evaluations.get(data.evaluationOrdinal!);
         const expectedRange = data.attemptedTargetRange ?? data.targetRange;
-        const clipOffset =
-          data.attemptedTargetRange && data.writeKind === "blocking"
-            ? Math.abs(data.attemptedTargetRange[0] - data.targetRange![0])
-            : undefined;
-        const expectedValue =
-          clipOffset !== undefined
-            ? evaluation?.value?.slice(
-                clipOffset,
-                clipOffset + data.value!.length,
-              )
-            : data.attemptedTargetRange
-              ? evaluation?.value?.slice(-data.value!.length)
-              : evaluation?.value;
+        const expectedValue = evaluatedCommitValue(data, evaluation?.value);
         if (data.kind === "assignment-superseded") {
           const replacement = evaluations.get(data.replacementOrdinal!);
           if (
@@ -2476,7 +3188,7 @@ export async function readExecutionEvidenceBatch(
             ...(resolvedExternalSteps?.map(({ source }) => source) ?? []),
           ])
           .map(async (source) => {
-            const key = JSON.stringify([source.file, source.sha256]);
+            const key = JSON.stringify([source.file, source.sha256, source.macro]);
             let identity = sourceIdentities.get(key);
             if (!identity) {
               identity = executionSourceIdentity(source);
@@ -2498,6 +3210,7 @@ export async function readExecutionEvidenceBatch(
         truncated,
         scannedAfterOrdinal: checkpoint?.ordinal,
         cursor,
+        ...(header.statementScopes?.includes(signal.target.instance) ? { statementScope: true as const } : {}),
         ...(observationStart === undefined
           ? {}
           : {
@@ -2529,6 +3242,20 @@ export async function readExecutionEvidenceBatch(
 
 const clean = (value: string) =>
   value.replace(/[\\*_`#[\]<>|]/g, "\\$&").replace(/[\r\n]/g, " ");
+function entryTargetText(event: ResolvedEvent) {
+  const target = event.targetValueAtEntry;
+  if (target === undefined) return;
+  const selection = event.statementSelection;
+  const whole = selection && "wholeWidth" in selection && selection.wholeWidth === target.length;
+  const rhs = event.rhsSample;
+  const comparison = whole && rhs?.length === target.length
+    ? rhs.toLowerCase() === target.toLowerCase()
+      ? " · RHS matches target at entry"
+      : " · RHS differs from target at entry"
+    : "";
+  return "Target at entry " + target + comparison;
+}
+
 export function executionEventLines(events: readonly ResolvedEvent[]) {
   return events.flatMap((event) => {
     const source =
@@ -2541,6 +3268,7 @@ export function executionEventLines(events: readonly ResolvedEvent[]) {
         " · Source " +
         event.source.identity;
     const site = event.statementSite;
+    const target = entryTargetText(event);
     return [
       "- Tick " +
         event.tick +
@@ -2560,6 +3288,21 @@ export function executionEventLines(events: readonly ResolvedEvent[]) {
           : "") +
         (event.timing ? " · " + event.timing : "") +
         (event.value === undefined ? "" : " · " + event.value) +
+        (event.rhsSample === undefined ? "" : " · RHS at entry " + event.rhsSample) +
+        (target === undefined ? "" : " · " + target) +
+        (event.statementTarget?.attemptedRange
+          ? " · Selection at entry [" + event.statementTarget.attemptedRange.join(":") + "]"
+          : "") +
+        (event.statementTarget?.writableRange
+          ? " · In-range bits [" + event.statementTarget.writableRange.join(":") + "]"
+          : event.statementTarget?.status === "unknownIndex" ? " · Unknown index"
+          : event.statementTarget?.status === "outOfRange" ? " · Out of range" : "") +
+        (event.statementTarget?.candidateRanges
+          ? " · Possible ranges " + event.statementTarget.candidateRanges.map(range => "[" + range.join(":") + "]").join(", ")
+          : "") +
+        (event.statementTarget?.rangeSource === "rtl" ? " · Range from RTL" :
+          event.statementTarget?.rangeSource === "waveform" ? " · Range from stable index operands" :
+          event.statementTarget?.rangeSource === "waveform-candidates" ? " · Range candidates from index transitions" : "") +
         (event.evaluationOrdinal === undefined
           ? ""
           : " · Evaluation " + event.evaluationOrdinal) +
@@ -2578,7 +3321,7 @@ export function executionEventLines(events: readonly ResolvedEvent[]) {
         ? [
             "  - Macro " +
               clean(event.source.macro.name) +
-              " · Definition L" +
+              " · Definition " + clean(event.source.macro.definition.file) + " L" +
               event.source.macro.definition.line +
               " C" +
               event.source.macro.definition.column,
@@ -2678,9 +3421,285 @@ export function executionReport(
   return lines.join("\n") + "\n";
 }
 
+function nativePackedPartTarget(
+  assignment: VideTrace["assignments"][number],
+  layout: readonly [number, number],
+) {
+  const { targetIndex, targetElementIndex, targetField, targets } = assignment;
+  if (targets.length !== 1 || targetElementIndex || targetField || targetIndex?.op !== "packedPartSelect") return;
+  const [, prefix, dimensions] = targetIndex.args;
+  if (!dimensions || prefix.length >= dimensions.length ||
+      layout[0] !== packedCoordinateSelectionWidth(dimensions, 0) - 1 || layout[1] !== 0) return;
+  return targetIndex;
+}
+
+function nativePackedPartRange(
+  targetIndex: NonNullable<ReturnType<typeof nativePackedPartTarget>>,
+  readOperand: (id: number) => TraceOperand | undefined,
+): [number, number] | undefined {
+  const window = resolvePackedPartSelection(
+    targetIndex, operand => evaluateTraceValue(operand, undefined, readOperand),
+  );
+  if (window && !window.empty && !window.before && !window.after && validExecutionRange(window.range))
+    return window.range;
+}
+
+function nativePackedPartRanges(
+  targetIndex: NonNullable<ReturnType<typeof nativePackedPartTarget>>,
+  readOperand: (id: number) => readonly TraceOperand[] | undefined,
+) {
+  let usedOperand = false;
+  const stableRange = nativePackedPartRange(targetIndex, id => {
+    const samples = readOperand(id);
+    if (samples?.length !== 1) return;
+    usedOperand = true;
+    return samples[0];
+  });
+  if (stableRange && usedOperand) return { ranges: [stableRange], changed: false };
+  const [, prefix, , base] = targetIndex.args;
+  const dependencies = [...prefix, base].map(operand => caseEntryOperandIds(operand, true));
+  if (dependencies.some(ids => ids === undefined)) return;
+  const ids = [...new Set(dependencies.flatMap(ids => ids!))];
+  if (!ids.length) return;
+  const sources = ids.map(readOperand);
+  if (sources.some(values => !values?.length)) return;
+  const combinations = sources.reduce((total, values) => total * values!.length, 1);
+  if (combinations > 32) return;
+  const ranges = new Map<string, [number, number]>();
+  for (let index = 0; index < combinations; index++) {
+    let remaining = index;
+    const values = new Map(ids.map((id, offset) => {
+      const options = sources[offset]!;
+      const value = options[remaining % options.length];
+      remaining = Math.floor(remaining / options.length);
+      return [id, value] as const;
+    }));
+    const range = nativePackedPartRange(targetIndex, id => values.get(id));
+    if (!range) return;
+    ranges.set(range.join(":"), range);
+  }
+  return { ranges: [...ranges.values()], changed: combinations > 1 };
+}
+
+export function nativeStatementSites(
+  trace: VideTrace,
+  target: number,
+  instance: string,
+  layout: readonly [number, number] | undefined,
+  dirtySources: ReadonlySet<string>,
+): NativeStatementSite[] {
+  if (!layout) return [];
+  return trace.assignments.flatMap(assignment => {
+    const { targets, location, kind } = assignment;
+    if (assignment.instance !== instance || !targets.includes(target) || !location.uri.startsWith("file:") ||
+        (kind !== "blocking" && kind !== "nonblocking") || !nativePackedPartTarget(assignment, layout)) return [];
+    const file = fileURLToPath(location.uri);
+    return dirtySources.has(file) ? [] : [{ file, line: location.range.start.line + 1, kind }];
+  });
+}
+
+export function resolveStatementTargets(
+  trace: VideTrace,
+  events: readonly ResolvedEvent[],
+  target: number,
+  layout: readonly [number, number] | undefined,
+  sourceDirectory: string,
+  dirtySources: ReadonlySet<string>,
+  readOperand?: (signal: number, tick: string) => readonly TraceOperand[] | undefined,
+) {
+  if (!layout) return;
+  const byLocation = new Map<string, number[]>();
+  for (const [id, assignment] of trace.assignments.entries()) {
+    const { targets, location, kind, instance } = assignment;
+    if (!instance || !targets.includes(target) || !location.uri.startsWith("file:") ||
+        (kind !== "blocking" && kind !== "nonblocking")) continue;
+    const file = fileURLToPath(location.uri);
+    if (dirtySources.has(file)) continue;
+    const key = JSON.stringify([instance, kind, file, location.range.start.line + 1]);
+    const matches = byLocation.get(key) ?? [];
+    matches.push(id);
+    byLocation.set(key, matches);
+  }
+  for (const event of events) {
+    const { statementSelection: selection, statementSite: site } = event;
+    if ((!selection && !event.lhsUnavailable && !(event.signal && readOperand)) || !site || site.ambiguous) continue;
+    const file = path.resolve(sourceDirectory, site.file);
+    const ids = byLocation.get(JSON.stringify([event.instance, event.writeKind, file, site.line]));
+    if (ids?.length !== 1) continue;
+    const assignment = ids[0];
+    if (!selection) {
+      const partTarget = nativePackedPartTarget(trace.assignments[assignment], layout);
+      if (!partTarget) continue;
+      const rangeFromRtl = event.lhsUnavailable ? nativePackedPartRange(partTarget, () => undefined) : undefined;
+      const possibilities = !rangeFromRtl && readOperand
+        ? nativePackedPartRanges(partTarget, id => readOperand(id, event.tick)) : undefined;
+      const rangeSource = rangeFromRtl ? "rtl" : possibilities?.changed ? "waveform-candidates" : "waveform";
+      if (possibilities && possibilities.ranges.length > 1) {
+        event.statementTarget = {
+          assignment, status: "candidateRanges", candidateRanges: possibilities.ranges, rangeSource,
+        };
+      } else {
+        const range = rangeFromRtl ?? possibilities?.ranges[0];
+        if (range)
+          event.statementTarget = {
+            assignment, status: "selected", attemptedRange: range, writableRange: range,
+            rangeSource,
+          };
+      }
+      continue;
+    }
+    const { targets, value, targetField, targetIndex, targetIndexedPart, targetRange, targetElementIndex,
+      targetCoordinates } = trace.assignments[assignment];
+    if (targetElementIndex || targetCoordinates) continue;
+    if ("wholeWidth" in selection) {
+      if (targets.length !== 1 || !value || targetField || targetIndex || targetIndexedPart || targetRange ||
+          selection.wholeWidth !== Math.abs(layout[0] - layout[1]) + 1) continue;
+      const range: [number, number] = [layout[0], layout[1]];
+      event.statementTarget = { assignment, status: "selected", attemptedRange: range, writableRange: range };
+      continue;
+    }
+    if (targetIndex?.op === "packedIndexedSelect") {
+      if ("spanWidth" in selection || "partOperands" in selection) continue;
+      const [, selectors, dimensions] = targetIndex.args;
+      const prefix = selection.packedPrefix ?? [];
+      if (!dimensions || selectors.length !== prefix.length + 1 ||
+          layout[0] !== packedCoordinateSelectionWidth(dimensions, 0) - 1 || layout[1] !== 0)
+        continue;
+      if ("range" in selection
+        ? selection.range[0] !== selection.range[1]
+        : selection.width !== 1 || selection.direction !== undefined ||
+          (selection.projectedWidth !== undefined &&
+            selection.projectedWidth !== packedCoordinateSelectionWidth(dimensions, selectors.length))) continue;
+      const coordinates = [
+        ...prefix.map(({ indexBits, signed }) => traceInteger(indexBits, signed)),
+        "range" in selection ? BigInt(selection.range[0]) : traceInteger(selection.indexBits, selection.signed),
+      ];
+      if (coordinates.some(index => index === undefined)) {
+        event.statementTarget = { assignment, status: "unknownIndex" };
+        continue;
+      }
+      const range = packedCoordinateRange(dimensions, coordinates.map(Number));
+      if (range)
+        event.statementTarget = { assignment, status: "selected", attemptedRange: range, writableRange: range };
+      continue;
+    }
+    if (targetIndex?.op === "packedPartSelect") {
+      const [, prefix, dimensions, selector, part] = targetIndex.args;
+      const samples = selection.packedPrefix ?? [];
+      if (!dimensions ||
+          layout[0] !== packedCoordinateSelectionWidth(dimensions, 0) - 1 || layout[1] !== 0)
+        continue;
+      let fixed = "range" in selection || "spanWidth" in selection;
+      if (samples.length !== prefix.length && (samples.length || !fixed)) continue;
+      const values = prefix.map((operand, index) => {
+        const sample = samples[index];
+        return sample ? { bits: sample.indexBits, signed: sample.signed }
+          : evaluateTraceValue(operand, undefined, () => undefined);
+      });
+      if ("spanWidth" in selection) {
+        const base = evaluateTraceValue(selector, undefined, () => undefined);
+        if (!part.fixedBounds || !base ||
+            selection.spanWidth !== part.width * packedCoordinateSelectionWidth(dimensions, prefix.length + 1))
+          continue;
+        values.push(base);
+      } else if ("range" in selection) {
+        const base = evaluateTraceValue(selector, undefined, () => undefined);
+        if (!base || traceInteger(base.bits, base.signed) !== BigInt(selection.range[1]) ||
+            selection.range[0] !== selection.range[1] + (part.width - 1) * (part.ascendingIndices ? 1 : -1))
+          continue;
+        values.push(base);
+      } else if ("partOperands" in selection) {
+        const [first, last] = selection.partOperands;
+        const base = evaluateTraceValue(selector, undefined, () => undefined);
+        if (!base) continue;
+        const index = traceInteger(base.bits, base.signed);
+        fixed = index === BigInt(last) &&
+          first === last + (part.width - 1) * (part.ascendingIndices ? 1 : -1);
+        const indexed = !part.fixedBounds && index === BigInt(first) && last === part.width;
+        if (!fixed && !indexed) continue;
+        values.push(base);
+      } else {
+        // VCS can expose an indexed selection on an outer axis as a
+        // projection of one element. Its size corroborates the axis stride.
+        const projected = selection.projectedWidth !== undefined;
+        if ((projected
+          ? selection.projectedWidth !== packedCoordinateSelectionWidth(dimensions, prefix.length + 1)
+          : selection.width !== part.width) ||
+            (selection.direction !== undefined && part.ascendingIndices !== (selection.direction === "+:")))
+          continue;
+        values.push({ bits: selection.indexBits, signed: selection.signed });
+      }
+      if (values.some(value => !value)) continue;
+      const indices = values.map(value => traceInteger(value!.bits, value!.signed));
+      if (indices.some((index) => index === undefined)) {
+        event.statementTarget = { assignment, status: "unknownIndex" };
+        continue;
+      }
+      // VCS flattens a valid starting coordinate, but out-of-axis starts can
+      // affect unexpected bits. Leave those changes without an attribution.
+      if (!packedCoordinateRange(dimensions, indices.map(Number))) continue;
+      const operands = new Map([...prefix, selector].map((operand, index) =>
+        [operand, { bits: values[index]!.bits.toLowerCase(), signed: values[index]!.signed }]));
+      const window = resolvePackedPartSelection(targetIndex, (operand) => operands.get(operand), !fixed);
+      if (!window || window.empty) continue;
+      const attempted: [number, number] = [window.range[0] + window.before, window.range[1] - window.after];
+      if (validExecutionRange(attempted))
+        event.statementTarget = { assignment, status: "selected", attemptedRange: attempted, writableRange: window.range };
+      continue;
+    }
+    if (selection.packedPrefix || "spanWidth" in selection || "partOperands" in selection) continue;
+    let attempted: [number, number];
+    if ("range" in selection) {
+      if (targetIndex || !targetRange) continue;
+      const dimensions = trace.signals[target]?.packedDimensions;
+      if (selection.range[0] !== targetRange[0] || selection.range[1] !== targetRange[1]) {
+        if (!dimensions || dimensions.length < 2 ||
+            layout[0] !== packedCoordinateSelectionWidth(dimensions, 0) - 1 || layout[1] !== 0 ||
+            targetRange[0] > layout[0] || targetRange[1] < 0 || targetRange[0] < targetRange[1]) continue;
+        // VCS can collapse a constant outer selection. Compare the reported
+        // leaf against the corresponding coordinates of the static flat range.
+        const first = packedCoordinatesAtOffset(dimensions, targetRange[0]);
+        const last = packedCoordinatesAtOffset(dimensions, targetRange[1]);
+        if (!dimensions.some((_, axis) =>
+          first[axis] === selection.range[0] && last[axis] === selection.range[1] &&
+          packedCoordinateRange(dimensions, first.slice(0, axis + 1))?.[0] === targetRange[0] &&
+          packedCoordinateRange(dimensions, last.slice(0, axis + 1))?.[1] === targetRange[1] &&
+          first.slice(0, axis).every((coordinate, index) => coordinate === last[index]))) continue;
+      }
+      attempted = targetRange;
+    } else {
+      const width = targetIndexedPart?.width ?? 1;
+      const ascending = targetIndexedPart?.ascendingIndices ?? true;
+      if ((!targetIndex && (!targetRange || targetRange[0] !== targetRange[1])) ||
+          width !== selection.width ||
+          (selection.direction !== undefined && ascending !== (selection.direction === "+:")))
+        continue;
+      const index = traceInteger(selection.indexBits, selection.signed);
+      if (index === undefined) {
+        event.statementTarget = { assignment, status: "unknownIndex" };
+        continue;
+      }
+      const delta = BigInt(width - 1);
+      const low = ascending ? index : index - delta;
+      const high = ascending ? index + delta : index;
+      attempted = layout[0] <= layout[1] ? [Number(low), Number(high)] : [Number(high), Number(low)];
+      if (!validExecutionRange(attempted) || (!targetIndex && attempted[0] !== targetRange?.[0]))
+        continue;
+    }
+    const lower = Math.min(...layout);
+    const upper = Math.max(...layout);
+    const low = Math.max(Math.min(...attempted), lower);
+    const high = Math.min(Math.max(...attempted), upper);
+    event.statementTarget = low > high
+      ? { assignment, status: "outOfRange", attemptedRange: attempted }
+      : { assignment, status: "selected", attemptedRange: attempted,
+          writableRange: layout[0] <= layout[1] ? [low, high] : [high, low] };
+  }
+}
+
 export function linkExecutionAssignments(
   trace: VideTrace,
-  evidence: Awaited<ReturnType<typeof readExecutionEvidence>>,
+  evidence: Pick<Awaited<ReturnType<typeof readExecutionEvidence>>, "events" | "cursor">,
   dirtySources?: ReadonlySet<string>,
   target = trace.root,
   word?: ObservedTraceWord,
@@ -2732,6 +3751,8 @@ export function linkExecutionAssignments(
     if (
       source?.identity !== "matched" ||
       dirtySources?.has(source.file) ||
+      (source.macro && dirtySources?.has(source.macro.definition.file)) ||
+      source.macro?.wrapperDefinitions?.some(({ file }) => dirtySources?.has(file)) ||
       (word &&
         (event.instance !== word.instance || event.signal !== word.name)) ||
       (event.kind !== "assignment-evaluated" && !finishesEvaluation(event))
@@ -2765,11 +3786,12 @@ export function linkExecutionAssignments(
       )
         return false;
       return (
+        matchesExpandedAssignment(source, assignment) &&
         (!event.writeKind || assignment.kind === event.writeKind) &&
         (!targetRange ||
           (assignment.targetIndex !== undefined &&
             Math.abs(targetRange[0] - targetRange[1]) + 1 ===
-              (assignment.targetIndexedPart?.width ?? 1)) ||
+              indexedTargetWidth(assignment)) ||
           (assignment.targetRange?.[0] === targetRange[0] &&
             assignment.targetRange?.[1] === targetRange[1]))
       );
@@ -2783,6 +3805,18 @@ export function linkExecutionAssignments(
       });
   }
   return links.sort((left, right) => left.ordinal - right.ordinal);
+}
+
+function matchesExpandedAssignment(source: SourceStatement, assignment: VideTrace["assignments"][number]) {
+  const offset = source.macro?.statementOffset;
+  if (offset === undefined) return true;
+  const operator = assignment.macroOperator;
+  const definition = source.macro!.definition;
+  return operator?.rewrite?.site?.statement === offset &&
+    operator.source.uri.startsWith("file:") &&
+    fileURLToPath(operator.source.uri) === definition.file &&
+    operator.source.range.start.line + 1 === definition.line &&
+    operator.source.range.start.character + 1 === definition.column;
 }
 
 export function executionAssignmentReport(
@@ -2873,6 +3907,13 @@ export function correlateExecutionTransitions(
   const assignmentsByOrdinal = new Map(
     assignments.map(({ ordinal, assignment }) => [ordinal, assignment]),
   );
+  const evaluationsByTick = new Map<string, Map<number, ExecutionEvent>>();
+  for (const event of execution.events) {
+    if (event.kind !== "assignment-evaluated") continue;
+    const evaluations = evaluationsByTick.get(event.tick) ?? new Map();
+    evaluations.set(event.ordinal, event);
+    evaluationsByTick.set(event.tick, evaluations);
+  }
   const comparisons = [];
   const unobservedTicks = new Set(
     execution.events
@@ -2893,15 +3934,12 @@ export function correlateExecutionTransitions(
     const anchoredCommits = commits.filter(
       ({ valueChangeOrdinal }) => valueChangeOrdinal !== undefined,
     );
+    const hasObservedCommit = anchoredCommits.length > 0 || commits.some(
+      (event) => event.writeKind === "blocking" && event.timing === "simulator-commit",
+    );
     const useCallbacks =
       commits.length === 0 ||
-      (!options.word &&
-        unobservedTicks.has(tick) &&
-        commits.some(
-          (event) =>
-            event.writeKind === "blocking" &&
-            event.timing === "simulator-commit",
-        ));
+      (!options.word && unobservedTicks.has(tick) && hasObservedCommit);
     const observationCoverage = execution.observationCoverage;
     const callbacks =
       useCallbacks || anchoredCommits.length || observationCoverage
@@ -3290,6 +4328,26 @@ export function correlateExecutionTransitions(
       });
       continue;
     }
+    const packedNode = bit === undefined && waveformValues.length === 1 &&
+      nodes.find(({ value, orderAtTick }) => value === observed && (orderAtTick ?? 1) === 1);
+    const evaluations = evaluationsByTick.get(tick);
+    if (!sequenceMatches && !unknownValue && packedNode && initial && observed && layout &&
+        evaluations && completeCallbacks && callbacks.length === 1) {
+      const callback = callbacks[0];
+      const packed = matchCoalescedPackedWrites(
+        initial, observed, layout, callback, commits, evaluations, assignmentsByOrdinal,
+      );
+      if (packed) {
+        comparisons.push({
+          ...base,
+          status: "packedChangesMatched" as const,
+          callbackOrdinals,
+          callbackLinks: [{ node: packedNode.id, ordinal: callback.ordinal }],
+          packedChanges: { node: packedNode.id, ...packed },
+        });
+        continue;
+      }
+    }
     if (unknownValue) {
       comparisons.push({ ...base, status: "incomplete" as const });
     } else if (!sequenceMatches) {
@@ -3547,6 +4605,183 @@ function matchesCommitCallback(commit: ResolvedEvent, callback: ResolvedEvent) {
       : undefined
     : value;
   return written === commit.value.toLowerCase();
+}
+
+export type NativeStatementWrite = {
+  assignment: number;
+  entryOrdinal: number;
+  range: [number, number];
+  rhsSample: string;
+  rangeSource?: "rtl" | "waveform" | "waveform-candidates";
+};
+
+type TraceObservation = Awaited<ReturnType<typeof readTraceObservations>>["observations"][number];
+
+export function nativeOperandSamples(
+  observation: TraceObservation | undefined,
+  events: readonly ExecutionEvent[],
+) {
+  if (!observation || observation.status !== "observed" || observation.historyTruncated ||
+      observation.historyLimitedToTransition) return;
+  const range = nativeStatementLayout(observation);
+  if (!range || observation.width !== Math.abs(range[0] - range[1]) + 1) return;
+  const callbacks = events.filter(({ kind }) => kind === "signal-value-changed");
+  function firstAtOrAfter(history: readonly { tick: string }[], cursor: bigint) {
+    let lo = 0;
+    let hi = history.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (BigInt(history[mid].tick) < cursor) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  return (tick: string): TraceOperand[] | undefined => {
+    const cursor = BigInt(tick);
+    const sampleIndex = firstAtOrAfter(observation.history, cursor);
+    const callbackIndex = firstAtOrAfter(callbacks, cursor);
+    const prior = sampleIndex ? observation.history[sampleIndex - 1] : observation.initial;
+    const bits = normalizeBits(prior?.value, observation.width);
+    const lastCallback = callbacks[callbackIndex - 1];
+    if (!prior || BigInt(prior.tick) >= cursor || bits === undefined ||
+        (lastCallback && normalizeBits(lastCallback.value, observation.width) !== bits)) return;
+    const known = new Set([bits]);
+    let sample = sampleIndex;
+    let callback = callbackIndex;
+    // Keep the entering value and every value observed in this slot. The
+    // delivered callback order need not be the statement's evaluation order.
+    while (observation.history[sample]?.tick === tick || callbacks[callback]?.tick === tick) {
+      if (sample - sampleIndex >= 16 ||
+          observation.history[sample]?.tick !== tick || callbacks[callback]?.tick !== tick) return;
+      const value = normalizeBits(observation.history[sample++].value, observation.width);
+      if (value === undefined || normalizeBits(callbacks[callback++].value, observation.width) !== value) return;
+      known.add(value);
+    }
+    return [...known].map(bits => ({ bits, range, width: observation.width, signed: observation.signed }));
+  };
+}
+
+export function nativeStatementLayout(observation: TraceObservation): readonly [number, number] | undefined {
+  if (observation.real || observation.projected) return;
+  return observation.range ?? (observation.width === 1 ? [0, 0] : undefined);
+}
+
+function nativeEntryPositions(slot: readonly ResolvedEvent[], values: readonly (string | undefined)[]) {
+  const positions = new Map<number, number>();
+  let delivered = 0;
+  let earliest = 0;
+  for (const event of slot) {
+    if (event.kind === "signal-value-changed") {
+      delivered++;
+      continue;
+    }
+    earliest = Math.max(earliest, delivered);
+    const sample = event.targetValueAtEntry;
+    if (sample !== undefined) {
+      const bits = sample.toLowerCase();
+      // The sample may already see a change whose callback is delivered later.
+      // Keep the earliest feasible position when the same value recurs.
+      while (earliest < values.length && values[earliest] !== bits) earliest++;
+      if (earliest === values.length) return;
+    }
+    positions.set(event.ordinal, earliest);
+  }
+  return positions;
+}
+
+export function matchNativeStatementWrites(
+  events: readonly ResolvedEvent[],
+  observation: TraceObservation | undefined,
+) {
+  const matches = new Map<number, NativeStatementWrite>();
+  const changes = new Map<string, { before: string; callbacks: { ordinal: number; value: string }[] }>();
+  const layout = observation && nativeStatementLayout(observation);
+  if (!observation || !layout || observation.historyTruncated ||
+      observation.width !== Math.abs(layout[0] - layout[1]) + 1)
+    return { matches, changes };
+  const slots = new Map<string, ResolvedEvent[]>();
+  for (const event of events) {
+    if (event.kind !== "assignment-entered" && event.kind !== "signal-value-changed") continue;
+    const slot = slots.get(event.tick) ?? [];
+    slot.push(event);
+    slots.set(event.tick, slot);
+  }
+  let previous = observation.initial;
+  let historyIndex = 0;
+  for (const [tick, slot] of slots) {
+    while (historyIndex < observation.history.length &&
+        BigInt(observation.history[historyIndex].tick) < BigInt(tick)) {
+      previous = observation.history[historyIndex++];
+    }
+    const prior = normalizeBits(previous?.value, observation.width);
+    if (!previous || !prior || BigInt(previous.tick) >= BigInt(tick)) continue;
+    const callbacks = slot.filter(({ kind }) => kind === "signal-value-changed");
+    const entries = slot.filter(({ kind }) => kind === "assignment-entered");
+    if (!callbacks.length || callbacks.length > 32) continue;
+    // Validate the full vector even when the graph displays only one bit.
+    const captured = callbacks.map(({ value }) => normalizeBits(value, observation.width));
+    const dumped: (string | undefined)[] = [];
+    for (let index = historyIndex; observation.history[index]?.tick === tick; index++)
+      dumped.push(normalizeBits(observation.history[index].value, observation.width));
+    if (captured.length !== dumped.length ||
+        captured.some((value, index) => value === undefined || value !== dumped[index])) continue;
+    changes.set(tick, {
+      before: prior,
+      callbacks: callbacks.map(({ ordinal }, index) => ({ ordinal, value: captured[index]! })),
+    });
+    if (entries.length > 128 || entries.some(({ statementTarget }) => !statementTarget)) continue;
+    const entryPositions = nativeEntryPositions(slot, [prior, ...captured]);
+    if (!entryPositions) continue;
+    const candidates = new Map<number, number[]>();
+    const matchingRanges = new Map<number, Map<number, [number, number][]>>();
+    for (const [index, callback] of callbacks.entries()) {
+      const before = index ? captured[index - 1] : prior;
+      const after = captured[index];
+      if (!before || !after) break;
+      const options = new Map<number, [number, number][]>();
+      for (const entry of entries) {
+        // VCS can dispatch a blocking write's callback after later statement entries.
+        if (entry.ordinal >= callback.ordinal || entryPositions.get(entry.ordinal)! > index) continue;
+        const { attemptedRange, writableRange, candidateRanges } = entry.statementTarget!;
+        const ranges = candidateRanges ?? (writableRange ? [writableRange] : []);
+        const possible = ranges.filter(range => {
+          const attempted = attemptedRange ?? range;
+          const rhsWidth = Math.abs(attempted[0] - attempted[1]) + 1;
+          const value = modportWriteValue(before, after, layout, range);
+          if (value === undefined) return false;
+          // A write with an unsampled RHS can still account for a change in its range.
+          if (!entry.rhsSample || entry.rhsSample.length < rhsWidth) return true;
+          const rhs = entry.rhsSample.slice(-rhsWidth).toLowerCase();
+          const offset = entry.writeKind === "blocking"
+            ? Math.abs(range[0] - attempted[0])
+            : rhs.length - value.length;
+          return value === rhs.slice(offset, offset + value.length);
+        });
+        if (possible.length) options.set(entry.ordinal, possible);
+      }
+      candidates.set(callback.ordinal, [...options.keys()]);
+      matchingRanges.set(callback.ordinal, options);
+    }
+    if (candidates.size !== callbacks.length) continue;
+    const byOrdinal = new Map(entries.map((entry) => [entry.ordinal, entry]));
+    for (const [callback, ordinal] of uniqueCallbackEvaluations(candidates)) {
+      const entry = byOrdinal.get(ordinal)!;
+      const ranges = matchingRanges.get(callback)?.get(ordinal);
+      if (ranges?.length !== 1) continue;
+      const [range] = ranges;
+      const attempted = entry.statementTarget?.attemptedRange ?? range;
+      if (!entry.rhsSample ||
+          entry.rhsSample.length < Math.abs(attempted[0] - attempted[1]) + 1) continue;
+      matches.set(callback, {
+        assignment: entry.statementTarget!.assignment,
+        entryOrdinal: ordinal,
+        range,
+        rhsSample: entry.rhsSample!,
+        ...(entry.statementTarget?.rangeSource ? { rangeSource: entry.statementTarget.rangeSource } : {}),
+      });
+    }
+  }
+  return { matches, changes };
 }
 
 function verifiedObservedCommits(
@@ -3966,6 +5201,8 @@ export function executionTransitionReport(
       "A recorded commit supplies the initial waveform sample.",
     initialPackedSampleMatched:
       "Recorded commits account for bits in the initial packed sample.",
+    packedChangesMatched:
+      "Several recorded commits account for the changed bits in one waveform transition.",
     partiallyMatched:
       "Recorded commits match the unaffected bits at the end of this time slot.",
     incomplete:
@@ -3999,6 +5236,7 @@ export function executionTransitionReport(
         recordedChangeValues,
         links,
         startupPacked,
+        packedChanges,
       }) => [
         "- Tick " + tick + " · " + messages[status],
         ...(restoredFromCallbacks
@@ -4044,6 +5282,9 @@ export function executionTransitionReport(
               ? ""
               : " · RTL assignment " + (assignment + 1)),
         ),
+        ...(packedChanges
+          ? ["  - Verified changed bits · " + packedChanges.bitLinks.length]
+          : []),
         ...(startupPacked
           ? [
               "  - Verified bits · " +
@@ -4092,42 +5333,16 @@ export function recordedWriters(
     unobserved.set(event.tick, pending);
   }
   for (const comparison of comparisons) {
-    const startup = comparison.startupPacked;
-    if (startup) {
-      const { node, layout, bitLinks } = startup;
-      const byCommit = new Map<
-        number,
-        { assignment: number; offsets: number[] }
-      >();
-      const unmatched = new Set(
-        Array.from(
-          { length: Math.abs(layout[0] - layout[1]) + 1 },
-          (_, offset) => offset,
-        ),
-      );
-      for (const { offset, ordinal, assignment } of bitLinks) {
-        const group = byCommit.get(ordinal) ?? { assignment, offsets: [] };
-        group.offsets.push(offset);
-        byCommit.set(ordinal, group);
-        unmatched.delete(offset);
-      }
-      const wordWriters = [...byCommit].map(
-        ([ordinal, { assignment, offsets }]) => {
-          const commit = byOrdinal.get(ordinal)!;
-          return {
-            ...recordedWriter(
-              assignment,
-              ordinal,
-              commit,
-              byOrdinal.get(commit.evaluationOrdinal!),
-              dirtySources,
-            ),
-            contributingRanges: packedOffsetRanges(layout, offsets),
-          };
-        },
-      );
+    const packed = comparison.startupPacked ?? comparison.packedChanges;
+    if (packed) {
+      const { node, layout, bitLinks } = packed;
+      const matched = new Set(bitLinks.map(({ offset }) => offset));
+      const unmatched = comparison.startupPacked
+        ? Array.from({ length: Math.abs(layout[0] - layout[1]) + 1 }, (_, offset) => offset)
+            .filter(offset => !matched.has(offset))
+        : [];
       writers.set(temporalTransitionKey(temporal.nodes[node]), {
-        wordWriters,
+        wordWriters: packedBitWriters(packed, byOrdinal, dirtySources),
         unresolved: packedOffsetRanges(layout, unmatched),
       });
       continue;
@@ -4273,6 +5488,79 @@ export function recordedWriters(
   return writers;
 }
 
+type PackedBitAttribution = {
+  layout: readonly [number, number];
+  bitLinks: { offset: number; ordinal: number; assignment: number }[];
+};
+
+function matchCoalescedPackedWrites(
+  before: string,
+  after: string,
+  layout: readonly [number, number],
+  callback: ExecutionEvent,
+  commits: readonly ExecutionEvent[],
+  evaluations: ReadonlyMap<number, ExecutionEvent>,
+  assignments: ReadonlyMap<number, number>,
+): PackedBitAttribution | undefined {
+  const width = Math.abs(layout[0] - layout[1]) + 1;
+  if (commits.length < 2 || commits.length !== evaluations.size ||
+      commits.length > width || before.length !== width ||
+      normalizeBits(callback.value, width) !== after) return;
+  const expected = [...before];
+  const covered = new Set<number>();
+  const bitLinks: PackedBitAttribution["bitLinks"] = [];
+  const writers = new Set<number>();
+  const finished = new Set<number>();
+  for (const commit of commits) {
+    const evaluation = evaluations.get(commit.evaluationOrdinal!);
+    const assignment = assignments.get(commit.ordinal);
+    const range = commit.targetRange;
+    const packed = commit.targetPackedRange;
+    if (commit.writeKind !== "nonblocking" || !evaluation || !matchesLiveEvaluation(commit, evaluation) ||
+        finished.has(evaluation.ordinal) || assignment === undefined || assignments.get(evaluation.ordinal) !== assignment ||
+        callback.instance !== commit.instance || callback.signal !== commit.signal || callback.tick !== commit.tick ||
+        evaluation.ordinal >= callback.ordinal || callback.ordinal >= commit.ordinal ||
+        (commit.valueChangeOrdinal !== undefined && commit.valueChangeOrdinal !== callback.ordinal) ||
+        !packed || packed[0] !== layout[0] || packed[1] !== layout[1] || !range || !rangeWithin(range, layout))
+      return;
+    finished.add(evaluation.ordinal);
+    const start = Math.abs(range[0] - layout[0]);
+    const bits = normalizeBits(commit.value, Math.abs(range[0] - range[1]) + 1);
+    if (!bits) return;
+    for (let index = 0; index < bits.length; index++) {
+      const offset = start + index;
+      if (covered.has(offset)) return;
+      covered.add(offset);
+      const value = bits[index];
+      expected[offset] = value;
+      if (before[offset] === value) continue;
+      writers.add(commit.ordinal);
+      bitLinks.push({ offset, ordinal: commit.ordinal, assignment });
+    }
+  }
+  if (writers.size > 1 && expected.join("") === after) return { layout, bitLinks };
+}
+
+function packedBitWriters(
+  { layout, bitLinks }: PackedBitAttribution,
+  events: ReadonlyMap<number, ResolvedEvent>,
+  dirtySources?: ReadonlySet<string>,
+): RecordedWordWriter[] {
+  const byCommit = new Map<number, { assignment: number; offsets: number[] }>();
+  for (const { offset, ordinal, assignment } of bitLinks) {
+    const group = byCommit.get(ordinal) ?? { assignment, offsets: [] };
+    group.offsets.push(offset);
+    byCommit.set(ordinal, group);
+  }
+  return [...byCommit].map(([ordinal, { assignment, offsets }]) => {
+    const commit = events.get(ordinal);
+    return {
+      ...recordedWriter(assignment, ordinal, commit, events.get(commit?.evaluationOrdinal ?? -1), dirtySources),
+      contributingRanges: packedOffsetRanges(layout, offsets),
+    };
+  });
+}
+
 function packedOffsetRanges(
   layout: readonly [number, number],
   offsets: Iterable<number>,
@@ -4335,6 +5623,545 @@ function recordedWriter(
         }
       : {}),
   };
+}
+
+type LiveCommitHistory = {
+  history: { tick: string; value: string | undefined }[];
+};
+
+export async function prepareLiveWriteTrace(
+  trace: VideTrace,
+  target: ExecutionSignal & { id: number },
+  events: readonly ExecutionEvent[],
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  dirtyFiles: ReadonlySet<string>,
+  sampled?: {
+    probes: ReadonlySet<string>;
+    statements: readonly LiveSourceStatement[];
+  },
+  vcsProbes?: ReadonlySet<string>,
+) {
+  const observation = evidence.observations.find(
+    ({ signal }) => signal === target.id,
+  );
+  const whole = observation?.projected ? evidence.wholeRoot : observation;
+  if (
+    observation?.status !== "observed" ||
+    whole?.signal !== target.id ||
+    whole.historyTruncated ||
+    !events.some(({ kind }) => kind === "assignment-committed") ||
+    !/^[A-Za-z_$][\w$]*$/.test(target.signal)
+  )
+    return;
+
+  const candidateAssignments = trace.assignments.filter(
+    ({ location }) =>
+      !location.uri.startsWith("file:") ||
+      !dirtyFiles.has(fileURLToPath(location.uri)),
+  );
+  const statements =
+    sampled?.statements ??
+    (await vcsExecutionStatements(
+      { ...trace, root: target.id, assignments: candidateAssignments },
+      target.instance,
+      target.signal,
+      dirtyFiles,
+    ));
+  const sources = new Map(
+    statements.map((statement) => [statement.statementId, statement] as const),
+  );
+  if (sampled && !coversLiveWriters(trace, target.id, sampled, dirtyFiles))
+    return;
+  const resolved = events.map((event): ResolvedEvent => {
+    const statement = event.statementId && sources.get(event.statementId);
+    return statement && event.processId === statement.processId
+      ? { ...event, source: { ...statement.source, identity: "matched" } }
+      : event;
+  });
+  const links = linkExecutionAssignments(
+    trace,
+    { events: resolved, cursor: undefined },
+    dirtyFiles,
+    target.id,
+  );
+  const assignments = new Map(
+    links.map(({ ordinal, assignment }) => [ordinal, assignment]),
+  );
+  const slots = new Map<string, ExecutionEvent[]>();
+  const evaluations = new Map<number, ExecutionEvent>();
+  for (const event of events) {
+    if (event.signal !== target.signal || event.instance !== target.instance)
+      continue;
+    if (event.kind === "assignment-evaluated")
+      evaluations.set(event.ordinal, event);
+    const slot = slots.get(event.tick) ?? [];
+    slot.push(event);
+    slots.set(event.tick, slot);
+  }
+  const transitions = new Map<
+    string,
+    {
+      before: string;
+      value: string;
+      callback?: ExecutionEvent;
+      writer?: { commit: ExecutionEvent; evaluation: ExecutionEvent };
+    }[]
+  >();
+  const coalesced = new Map<string, { callback: ExecutionEvent; packed: PackedBitAttribution }>();
+  const coversVcsRuntime = vcsProbes && coversLiveWriters(
+    { ...trace, assignments: trace.assignments.filter(({ initializationAtStart }) => !initializationAtStart) },
+    target.id, { probes: vcsProbes, statements }, dirtyFiles, true,
+  );
+  const selectedValue = (value: string) =>
+    observation.bit === undefined
+      ? value
+      : sliceTraceBits(value, whole.range, observation.bit, observation.bit);
+  const touchesSelection = (event: ExecutionEvent) =>
+    unobservedWriteMayAffect(event.targetRange, observation.bit);
+  let cursorWrite: RecordedCursorWrite | undefined;
+  for (const [tick, slot] of slots) {
+    if (
+      slot.some(
+        (event) =>
+          (event.kind === "assignment-evaluated" ||
+            event.kind === "assignment-unobserved" ||
+            event.kind === "assignment-committed") &&
+          touchesSelection(event),
+      )
+    )
+      cursorWrite = undefined;
+    const initial =
+      whole.history.findLast((sample) => BigInt(sample.tick) < BigInt(tick)) ??
+      whole.initial;
+    let value = normalizeBits(initial?.value, whole.width);
+    if (!value) continue;
+    const changes = slot.filter(({ kind }) => kind === "signal-value-changed");
+    const commits = slot.filter(({ kind }) => kind === "assignment-committed");
+    const settled =
+      whole.history.findLast((sample) => BigInt(sample.tick) <= BigInt(tick)) ??
+      whole.initial;
+    const losses = slot.filter(({ kind }) => kind === "assignment-unobserved");
+    if (losses.length) {
+      if (sampled) continue;
+      const anchored = verifiedObservedCommits(commits, changes, whole.range, value);
+      const projected = observation.bit !== undefined && !losses.some(touchesSelection)
+        ? matchLiveBitCommits(
+            commits.filter(touchesSelection), changes, evaluations, value, whole.range, observation.bit,
+          )
+        : undefined;
+      const matched = [];
+      let valid = true;
+      for (const callback of changes) {
+        const next = normalizeBits(callback.value, whole.width);
+        if (!next) {
+          valid = false;
+          break;
+        }
+        const commit = anchored.get(callback.ordinal) ?? projected?.get(callback.ordinal);
+        const evaluation = evaluations.get(commit?.evaluationOrdinal ?? -1);
+        if (next !== value) {
+          const writer = commit && evaluation && matchesLiveEvaluation(commit, evaluation)
+            ? { commit, evaluation } : undefined;
+          matched.push({ before: value, value: next, callback, writer });
+        }
+        value = next;
+      }
+      if (valid && matched.some(({ writer }) => writer) &&
+          normalizeBits(settled?.value, whole.width) === value)
+        transitions.set(tick, matched);
+      continue;
+    }
+    if (!sampled && coversVcsRuntime && commits.length > 1 && changes.length === 1) {
+      const finalValue = normalizeBits(settled?.value, whole.width);
+      const slotEvaluations = new Map(slot.filter(({ kind }) => kind === "assignment-evaluated")
+        .map(event => [event.ordinal, event]));
+      const packed = finalValue && whole.range &&
+        verifiedLiveOperandOutcomes(slot, slotEvaluations, assignments) &&
+        matchCoalescedPackedWrites(
+          value, finalValue, whole.range, changes[0], commits, slotEvaluations, assignments,
+        );
+      if (packed) {
+        coalesced.set(tick, { callback: changes[0], packed });
+        continue;
+      }
+    }
+    if (sampled) {
+      const finished = new Set(
+        slot
+          .filter(finishesEvaluation)
+          .map(({ evaluationOrdinal }) => evaluationOrdinal),
+      );
+      if (
+        slot.some(
+          ({ kind, ordinal }) =>
+            kind === "assignment-evaluated" && !finished.has(ordinal),
+        )
+      )
+        continue;
+    }
+    const matched: NonNullable<ReturnType<typeof transitions.get>> = [];
+    let after = -1;
+    let valid = true;
+    let selectedCommit:
+      | { commit: ExecutionEvent; evaluation: ExecutionEvent }
+      | undefined;
+    for (const [index, commit] of commits.entries()) {
+      const evaluation = evaluations.get(commit.evaluationOrdinal ?? -1);
+      if (
+        !evaluation ||
+        !matchesLiveEvaluation(commit, evaluation) ||
+        (sampled &&
+          (!assignments.has(commit.ordinal) ||
+            assignments.get(commit.ordinal) !==
+              assignments.get(evaluation.ordinal)))
+      ) {
+        valid = false;
+        break;
+      }
+      const written = applyWholeCommit(commit, whole.width, whole.range, value);
+      if (!written) {
+        valid = false;
+        break;
+      }
+      if (touchesSelection(commit)) selectedCommit = { commit, evaluation };
+      if (written !== value) {
+        const callback = changes[matched.length];
+        // VCS can deliver the watched value before or after its commit probe.
+        // In either case a later commit would make the match ambiguous.
+        const nextCommit = commits[index + 1];
+        if (
+          !sampled &&
+          (!callback ||
+            callback.ordinal <= Math.max(after, evaluation.ordinal) ||
+            (nextCommit !== undefined &&
+              callback.ordinal >= nextCommit.ordinal) ||
+            (commit.valueChangeOrdinal !== undefined &&
+              commit.valueChangeOrdinal !== callback.ordinal) ||
+            normalizeBits(callback.value, whole.width) !== written)
+        ) {
+          valid = false;
+          break;
+        }
+        matched.push({
+          before: value,
+          value: written,
+          callback,
+          writer: { commit, evaluation },
+        });
+      }
+      value = written;
+      after = commit.ordinal;
+    }
+    if (
+      valid &&
+      (sampled || matched.length === changes.length) &&
+      normalizeBits(settled?.value, whole.width) === value
+    ) {
+      if (matched.length) transitions.set(tick, matched);
+      if (
+        target.id === trace.root &&
+        selectedCommit &&
+        !matched.some(
+          ({ before, value }) => selectedValue(before) !== selectedValue(value),
+        )
+      ) {
+        const { commit, evaluation } = selectedCommit;
+        const assignment = assignments.get(commit.ordinal);
+        const held = selectedValue(value);
+        if (
+          held !== undefined &&
+          held === observation.value &&
+          assignment !== undefined &&
+          assignment === assignments.get(evaluation.ordinal)
+        )
+          cursorWrite = {
+            tick,
+            value: held,
+            writer: recordedWriter(
+              assignment,
+              commit.ordinal,
+              commit,
+              evaluation,
+            ),
+          };
+      }
+    }
+  }
+
+  const expandedTicks = new Set(
+    [...transitions]
+      .filter(([, writes]) => sampled && writes.length > 1)
+      .map(([tick]) => tick),
+  );
+  let expansion: LiveCommitHistory | undefined;
+  if (expandedTicks.size) {
+    const history = whole.history.filter(
+      ({ tick }) => !expandedTicks.has(tick),
+    );
+    for (const tick of expandedTicks)
+      history.push(
+        ...transitions.get(tick)!.map(({ value }) => ({ tick, value })),
+      );
+    history.sort((left, right) =>
+      BigInt(left.tick) < BigInt(right.tick)
+        ? -1
+        : left.tick === right.tick
+          ? 0
+          : 1,
+    );
+    expansion = { history };
+  }
+  const covered = sampled?.probes ?? vcsProbes;
+  const operandHistory =
+    covered &&
+    coversLiveWriters(
+      trace,
+      target.id,
+      { probes: covered, statements },
+      dirtyFiles,
+      !!vcsProbes,
+    ) &&
+    verifiedLiveOperandOutcomes(resolved, evaluations, assignments)
+      ? operandCommitHistory(resolved, links, evidence.historyStart, dirtyFiles)
+      : undefined;
+  return {
+    expansion,
+    cursorWrite,
+    operandHistory,
+    match(temporal: ReturnType<typeof buildTemporalTrace>) {
+      const writers = new Map<string, RecordedWriter | RecordedWordAttribution>();
+      const callbacks = new Map<string, number>();
+      const expanded = new Set<string>();
+      const byOrdinal = new Map(resolved.map(event => [event.ordinal, event]));
+      for (const point of temporal.nodes) {
+        if (
+          point.signal !== target.id ||
+          point.initialSample ||
+          point.sampleOnly ||
+          point.executionOnly
+        )
+          continue;
+        const selection = (value: string) =>
+          point.bit === undefined
+            ? value
+            : sliceTraceBits(value, whole.range, point.bit, point.bit);
+        const packed = coalesced.get(point.tick);
+        if (packed && (point.orderAtTick ?? 1) === 1 &&
+            selection(packed.callback.value!) === point.value) {
+          const key = temporalTransitionKey(point);
+          if (point.bit === undefined) {
+            writers.set(key, { wordWriters: packedBitWriters(packed.packed, byOrdinal), unresolved: [] });
+            callbacks.set(key, packed.callback.ordinal);
+            continue;
+          }
+          const offset = Math.abs(point.bit - packed.packed.layout[0]);
+          const link = packed.packed.bitLinks.find(candidate => candidate.offset === offset);
+          if (link) {
+            const commit = byOrdinal.get(link.ordinal);
+            writers.set(key, recordedWriter(link.assignment, link.ordinal, commit,
+              byOrdinal.get(commit?.evaluationOrdinal ?? -1)));
+            callbacks.set(key, packed.callback.ordinal);
+          }
+          continue;
+        }
+        const changes = transitions
+          .get(point.tick)
+          ?.filter(
+            ({ before, value }) => selection(before) !== selection(value),
+          );
+        const change = changes?.[(point.orderAtTick ?? 1) - 1];
+        if (!change || selection(change.value) !== point.value) continue;
+        const key = temporalTransitionKey(point);
+        if (change.callback) callbacks.set(key, change.callback.ordinal);
+        if (expandedTicks.has(point.tick)) expanded.add(key);
+        if (!change.writer) continue;
+        const { commit, evaluation } = change.writer;
+        const assignment = assignments.get(commit.ordinal);
+        if (
+          assignment !== undefined &&
+          assignment === assignments.get(evaluation.ordinal)
+        )
+          writers.set(
+            key,
+            recordedWriter(
+              assignment,
+              commit.ordinal,
+              commit,
+              evaluation,
+            ),
+          );
+      }
+      return { writers, callbacks, expanded };
+    },
+  };
+}
+
+function matchLiveBitCommits(
+  commits: readonly ExecutionEvent[],
+  callbacks: readonly ExecutionEvent[],
+  evaluations: ReadonlyMap<number, ExecutionEvent>,
+  initial: string,
+  layout: readonly [number, number] | undefined,
+  bit: number,
+) {
+  const initialBit = sliceTraceBits(initial, layout, bit, bit);
+  if (initialBit === undefined) return;
+  let value = initialBit;
+  const expected = [];
+  let priorCommit = -1;
+  for (const [index, commit] of commits.entries()) {
+    const evaluation = evaluations.get(commit.evaluationOrdinal ?? -1);
+    const next = committedSelectionValue(commit, {
+      bit, projected: true, width: 1, range: layout,
+    });
+    const packed = commit.targetPackedRange;
+    if (!evaluation || !matchesLiveEvaluation(commit, evaluation) || next === undefined ||
+        (packed && (packed[0] !== layout?.[0] || packed[1] !== layout?.[1])))
+      return;
+    if (next !== value) expected.push({
+      commit, value: next, after: Math.max(priorCommit, evaluation.ordinal),
+      before: commits[index + 1]?.ordinal,
+    });
+    value = next;
+    priorCommit = commit.ordinal;
+  }
+  value = initialBit;
+  const matched = new Map<number, ExecutionEvent>();
+  for (const callback of callbacks) {
+    const next = callback.value && sliceTraceBits(callback.value, layout, bit, bit);
+    if (!next) return;
+    if (next === value) continue;
+    const expectedChange = expected[matched.size];
+    if (!expectedChange || next !== expectedChange.value ||
+        callback.ordinal <= expectedChange.after ||
+        (expectedChange.before !== undefined && callback.ordinal >= expectedChange.before) ||
+        (expectedChange.commit.valueChangeOrdinal !== undefined &&
+          expectedChange.commit.valueChangeOrdinal !== callback.ordinal)) return;
+    matched.set(callback.ordinal, expectedChange.commit);
+    value = next;
+  }
+  if (matched.size === expected.length) return matched;
+}
+
+type LiveSourceStatement = {
+  statementId?: string;
+  processId?: string;
+  kind: string;
+  source: SourceStatement;
+};
+
+function coversLiveWriters(
+  trace: VideTrace,
+  target: number,
+  {
+    probes,
+    statements,
+  }: {
+    probes: ReadonlySet<string>;
+    statements: readonly LiveSourceStatement[];
+  },
+  dirty: ReadonlySet<string>,
+  vcs = false,
+) {
+  const drivers = trace.assignments.filter(({ targets }) =>
+    targets.includes(target),
+  );
+  if (
+    !drivers.length ||
+    drivers.length !== statements.length ||
+    probes.size !== statements.length ||
+    // Vide retains procedural loop writes, but cannot infer all dynamic operands.
+    trace.frontier.some(
+      ({ signal, reason }) =>
+        signal === target && !(vcs && reason === "unresolvedProceduralLoop"),
+    )
+  )
+    return false;
+  const matched = new Set<number>();
+  for (const { statementId, processId, source, kind } of statements) {
+    if (
+      !statementId ||
+      !processId ||
+      !source.sha256 ||
+      !probes.has(statementId) ||
+      dirty.has(source.file)
+    )
+      return false;
+    const candidates = drivers.flatMap((driver, index) => {
+      const { uri, range } = driver.location;
+      return driver.kind === kind &&
+        uri.startsWith("file:") &&
+        source.file === fileURLToPath(uri) &&
+        source.line === range.start.line + 1 &&
+        source.column === range.start.character + 1 &&
+        matchesExpandedAssignment(source, driver)
+        ? [index]
+        : [];
+    });
+    if (candidates.length !== 1 || matched.has(candidates[0])) return false;
+    matched.add(candidates[0]);
+  }
+  return true;
+}
+
+function verifiedLiveOperandOutcomes(
+  events: readonly ResolvedEvent[],
+  evaluations: ReadonlyMap<number, ExecutionEvent>,
+  assignments: ReadonlyMap<number, number>,
+) {
+  const finished = new Set<number>();
+  for (const event of events) {
+    if (!finishesEvaluation(event)) continue;
+    const ordinal = event.evaluationOrdinal!;
+    const evaluation = evaluations.get(ordinal);
+    if (
+      !evaluation ||
+      finished.has(ordinal) ||
+      ordinal >= event.ordinal ||
+      evaluation.statementId !== event.statementId ||
+      evaluation.processId !== event.processId ||
+      evaluation.signal !== event.signal ||
+      evaluation.instance !== event.instance ||
+      evaluation.writeKind !== event.writeKind ||
+      !assignments.has(event.ordinal) ||
+      assignments.get(event.ordinal) !== assignments.get(ordinal) ||
+      (event.kind === "assignment-committed" &&
+        !matchesLiveEvaluation(event, evaluation))
+    )
+      return false;
+    finished.add(ordinal);
+  }
+  return finished.size === evaluations.size;
+}
+
+function evaluatedCommitValue(event: ExecutionEvent, value?: string) {
+  if (!event.attemptedTargetRange || !event.targetRange || !event.value)
+    return value;
+  if (event.writeKind !== "blocking") return value?.slice(-event.value.length);
+  const offset = Math.abs(event.attemptedTargetRange[0] - event.targetRange[0]);
+  return value?.slice(offset, offset + event.value.length);
+}
+
+function matchesLiveEvaluation(
+  commit: ExecutionEvent,
+  evaluation: ExecutionEvent,
+) {
+  const attempted = commit.attemptedTargetRange ?? commit.targetRange;
+  return (
+    !!commit.value &&
+    evaluation.ordinal < commit.ordinal &&
+    evaluation.tick === commit.tick &&
+    evaluation.statementId === commit.statementId &&
+    evaluation.processId === commit.processId &&
+    evaluation.writeKind === commit.writeKind &&
+    (commit.writeKind === "blocking" ||
+      (commit.writeKind === "nonblocking" &&
+        commit.timing === "simulator-commit")) &&
+    evaluation.targetRange?.[0] === attempted?.[0] &&
+    evaluation.targetRange?.[1] === attempted?.[1] &&
+    evaluatedCommitValue(commit, evaluation.value)?.toLowerCase() ===
+      commit.value.toLowerCase()
+  );
 }
 
 export function hasWriteEventCoverage(
@@ -4415,18 +6242,12 @@ export function recordedCursorWrite(
   links: ReturnType<typeof linkExecutionAssignments>,
   dirtySources?: ReadonlySet<string>,
 ): RecordedCursorWrite | undefined {
-  const commit = recording.cursor?.latestCommit;
+  const latest = recording.cursor?.latestCommit;
   if (
     recording.waveformMatch !== "verified" ||
     recording.coverage.status !== "complete" ||
     recording.truncated ||
-    commit?.kind !== "assignment-committed" ||
-    (commit.writeKind !== "blocking" &&
-      commit.writeKind !== "subroutineCall" &&
-      !(
-        commit.writeKind === "nonblocking" &&
-        commit.timing === "simulator-commit"
-      ))
+    latest?.kind !== "assignment-committed"
   )
     return;
   const root = evidence.observations.find(
@@ -4439,46 +6260,66 @@ export function recordedCursorWrite(
     root.bit === undefined ||
     !event.targetRange ||
     rangeWithin([root.bit, root.bit], event.targetRange);
-  if (
-    recording.events.some(
-      (event) =>
-        event.tick === commit.tick &&
-        event.ordinal !== commit.ordinal &&
-        (event.kind === "assignment-committed" ||
-          event.kind === "signal-value-changed") &&
-        overlapsRoot(event),
-    )
-  )
-    return;
-
-  const value = committedSelectionValue(commit, root);
-  if (value === undefined || root.value !== value) return;
-
-  const assignment = links.find(
-    ({ ordinal }) => ordinal === commit.ordinal,
-  )?.assignment;
-  const evaluation = recording.events.find(
-    ({ ordinal }) => ordinal === commit.evaluationOrdinal,
+  const selected = overlapsRoot(latest) ? latest : recording.events.findLast(
+    (event) => event.kind === "assignment-committed" && overlapsRoot(event),
   );
-  if (
-    assignment === undefined ||
-    evaluation?.kind !== "assignment-evaluated" ||
-    !links.some(
-      ({ ordinal, assignment: id }) =>
-        ordinal === evaluation.ordinal && id === assignment,
+  if (!selected) return;
+  const slot = recording.events.filter(({ tick }) => tick === selected.tick);
+  const commits = slot.filter((event) =>
+    event.kind === "assignment-committed" && overlapsRoot(event),
+  ).reverse();
+  if (!commits.length) commits.push(selected);
+  const selectedTick = BigInt(selected.tick);
+  const callbacks = recording.events.filter(({ kind, tick }) =>
+    kind === "signal-value-changed" && BigInt(tick) >= selectedTick,
+  );
+  const multiple = commits.length > 1;
+  if (multiple || selected !== latest || callbacks.length) {
+    const coverage = recording.observationCoverage;
+    // A change to another bit in the same slot does not invalidate these writes.
+    if (
+      coverage?.status !== "complete" ||
+      BigInt(coverage.start) > selectedTick ||
+      (callbacks.length > 0 && !root.projected) ||
+      callbacks.some((event) => committedSelectionValue(event, root) !== root.value)
     )
-  )
-    return;
+      return;
+  }
+  const assignments = new Map(
+    links.map(({ ordinal, assignment }) => [ordinal, assignment]),
+  );
+  const evaluations = new Map(
+    recording.events
+      .filter(({ kind }) => kind === "assignment-evaluated")
+      .map((event) => [event.ordinal, event]),
+  );
+  const writers: RecordedWriter[] = [];
+  for (const commit of commits) {
+    const nonblocking =
+      commit.writeKind === "nonblocking" && commit.timing === "simulator-commit";
+    const synchronous = commit.writeKind === "blocking" ||
+      (!multiple && commit.writeKind === "subroutineCall");
+    if (
+      (!nonblocking && !synchronous) ||
+      committedSelectionValue(commit, root) !== root.value
+    )
+      return;
+    const assignment = assignments.get(commit.ordinal);
+    const evaluation = evaluations.get(commit.evaluationOrdinal!);
+    if (
+      assignment === undefined ||
+      !evaluation ||
+      assignments.get(evaluation.ordinal) !== assignment
+    )
+      return;
+    writers.push(recordedWriter(assignment, commit.ordinal, commit, evaluation, dirtySources));
+  }
+  const [writer, ...earlierWriters] = writers;
   return {
-    tick: commit.tick,
-    value,
-    writer: recordedWriter(
-      assignment,
-      commit.ordinal,
-      commit,
-      evaluation,
-      dirtySources,
-    ),
+    tick: selected.tick,
+    value: root.value,
+    writer,
+    ...(earlierWriters.length ? { earlierWriters } : {}),
   };
 }
 
@@ -4495,13 +6336,24 @@ export function recordedOperandHistory(
     !declared
   )
     return;
-  const commits = recording.events.filter(
+  if (recording.coverage.status !== "complete" &&
+      !recording.events.some(({ kind }) => kind === "assignment-unobserved"))
+    return;
+  return operandCommitHistory(recording.events, links, declared.start, dirtySources);
+}
+
+function operandCommitHistory(
+  events: readonly ResolvedEvent[],
+  links: ReturnType<typeof linkExecutionAssignments>,
+  start: string,
+  dirtySources?: ReadonlySet<string>,
+) {
+  const commits = events.filter(
     (event) => event.kind === "assignment-committed",
   );
-  const unobserved = recording.events.filter(
+  const unobserved = events.filter(
     (event) => event.kind === "assignment-unobserved",
   );
-  if (recording.coverage.status !== "complete" && !unobserved.length) return;
   const layout = commits.find(
     ({ targetPackedRange }) => targetPackedRange,
   )?.targetPackedRange;
@@ -4525,7 +6377,7 @@ export function recordedOperandHistory(
   )
     return;
   const byOrdinal = new Map(
-    recording.events.map((event) => [event.ordinal, event]),
+    events.map((event) => [event.ordinal, event]),
   );
   const assignments = new Map(
     links.map(({ ordinal, assignment }) => [ordinal, assignment]),
@@ -4533,7 +6385,7 @@ export function recordedOperandHistory(
   return (tick: string, ordinal: number, value: string, bit?: number) => {
     const time = BigInt(tick);
     if (
-      time < BigInt(declared.start) ||
+      time < BigInt(start) ||
       (width !== undefined && value.length !== width) ||
       (bit !== undefined && (!layout || !rangeWithin([bit, bit], layout)))
     )
@@ -4575,7 +6427,7 @@ export function recordedOperandHistory(
                 other.tick === tick &&
                 partValue(other) !== undefined,
             ))) ||
-        BigInt(commit.tick) < BigInt(declared.start) ||
+        BigInt(commit.tick) < BigInt(start) ||
         partValue(commit) !== captured
       )
         return;
@@ -4675,6 +6527,8 @@ export function executionMermaidPages(evidence: {
           ":" +
           event.statementSite.line,
       event.value,
+      event.rhsSample && "RHS at entry " + event.rhsSample,
+      entryTargetText(event),
     ]
       .filter((part) => part !== undefined)
       .join(" · ");

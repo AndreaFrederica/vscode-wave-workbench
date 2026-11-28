@@ -3,18 +3,26 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { dirname } from "node:path";
 import { isFsdb } from "./backend-selection";
 import * as WaveSignal from "./shared/signals";
 import { KdbSession } from "./kdb";
-import { declaredSignalName } from "./rtl-trace";
+import { VerilatorDesign } from "./verilator";
+import { declaredSignalName, traceSignalScope } from "./rtl-trace";
 import { readTraceObservations } from "./rtl-trace-observations";
+import { sliceTraceBits } from "./rtl-trace-values";
+import { coordinateEndpoint, packedCoordinatesAtOffset } from "./wave-compare-project";
 import { traceRuntimeInputs } from "./rtl-runtime-inputs";
 import {
   buildTemporalTrace,
+  temporalTransitionKey,
   traceAssignmentCandidates,
   traceCursorWriters,
   type ObservedTraceWord,
   type RecordedOperandHistory,
+  type RecordedCursorWrite,
+  type RecordedWriter,
+  type RecordedWordAttribution,
   type RecordedValueCallbacks,
   type RecordedTraceField,
   type TemporalLimits,
@@ -27,12 +35,20 @@ import {
   ExecutionRecordingIdentityError,
   linkExecutionAssignments,
   matchRecordedModportComponents,
+  matchNativeStatementWrites,
+  nativeStatementLayout,
+  nativeStatementSites,
   preserveDumpedTransitionEvidence,
   readExecutionEvidenceBatch,
   reachedWriteEvents,
   recordedCursorWrite,
   recordedOperandHistory,
   recordedWriters,
+  resolveStatementTargets,
+  nativeOperandSamples,
+  prepareLiveWriteTrace,
+  restoreLiveCommitHistory,
+  restoreLiveSignalHistory,
   restoreRecordedSignalHistory,
 } from "./rtl-execution";
 import {
@@ -60,20 +76,20 @@ export function createAnalysisObservations<V extends AnalysisView>(
     AnalysisBindings<V>,
     | "withElaboratedPackedRanges"
     | "bindObservedTraceWords"
-    | "readRecordedTraceFields"
+    | "readTraceFields"
   >,
 ) {
   const {
     withElaboratedPackedRanges,
     bindObservedTraceWords,
-    readRecordedTraceFields,
+    readTraceFields,
   } = bindings;
 
   async function traceObservedContext(
     viewer: V,
     result: WaveTraceResult,
     evidence: Awaited<ReturnType<typeof readTraceObservations>>,
-    { bindings, issues, packedRanges }: TraceBindings,
+    { bindings, issues, packedRanges, packedBindings }: TraceBindings,
     verification?:
       | Awaited<ReturnType<typeof verifyTraceBuild>>
       | ReturnType<typeof verifyLiveTraceBuild>,
@@ -106,13 +122,12 @@ export function createAnalysisObservations<V extends AnalysisView>(
       trace.frontier.some(
         ({ reason }) => reason === "unverifiedVcsParameterPath",
       );
-    const readRecording =
-      executionFile &&
-      (!live ||
-        (verification &&
-          "executionReplayEligible" in verification &&
-          verification.executionReplayEligible &&
-          !runtimeMismatches?.length));
+    const verifiedLive = !!live && verification &&
+      "executionReplayEligible" in verification &&
+      verification.executionReplayEligible && !runtimeMismatches?.length;
+    const readRecording = executionFile && (!live || verifiedLive);
+    const readLive = verifiedLive && !executionFile &&
+      (design instanceof KdbSession || design instanceof VerilatorDesign);
     let temporalTrace = mismatched
       ? undefined
       : buildObservedTrace(
@@ -165,21 +180,25 @@ export function createAnalysisObservations<V extends AnalysisView>(
       }
     }
     let fields: RecordedTraceField[] | undefined;
-    if (!live && executionFile && temporalTrace) {
-      const recorded = await readRecordedTraceFields(
+    let waveformStructFields: number[] | undefined;
+    if (!live && temporalTrace) {
+      const observedFields = await readTraceFields(
         viewer,
         trace,
-        instance,
+        result,
         temporalTrace,
         evidence,
         executionFile,
         operation,
       );
-      if (recorded.fields.length) {
-        fields = recorded.fields;
+      if (observedFields.fields.length) {
+        fields = observedFields.fields;
+        if (observedFields.bindings.size) waveformStructFields = [...observedFields.bindings.keys()];
+        for (const [id, binding] of observedFields.bindings)
+          waveformBindings.set(id, binding);
         evidence = {
           ...evidence,
-          observations: [...evidence.observations, ...recorded.observations],
+          observations: [...evidence.observations, ...observedFields.observations],
         };
         temporalTrace = buildObservedTrace(
           trace,
@@ -206,6 +225,8 @@ export function createAnalysisObservations<V extends AnalysisView>(
             operation,
           );
           if (extra.words.length) {
+            for (const [id, binding] of extra.bindings)
+              waveformBindings.set(id, binding);
             const samples = await readTraceObservations(
               viewer.backend,
               viewer.meta,
@@ -244,7 +265,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
     const rootIndex = trace.signals.find(
       ({ id }) => id === trace.root,
     )?.selectedElement;
-    const rootSignal = declaredSignalName(signal.name);
+    const rootSignal = result.packedRoot?.declaration ?? declaredSignalName(signal.name);
     const rootWord: ObservedTraceWord | undefined =
       rootIndex === undefined || live || !(design instanceof KdbSession)
         ? undefined
@@ -315,9 +336,9 @@ export function createAnalysisObservations<V extends AnalysisView>(
       }
     }
     const sampled = new Set(
-      readRecording
-        ? evidence.observations.flatMap(({ signal, history }) =>
-            history.length ? [signal] : [],
+      readRecording || readLive
+        ? evidence.observations.flatMap(({ signal, history, status }) =>
+            history.length || (readLive && status === "observed") ? [signal] : [],
           )
         : [],
     );
@@ -336,7 +357,8 @@ export function createAnalysisObservations<V extends AnalysisView>(
       ...trace.signals
         .flatMap((entry) =>
           entry.id !== trace.root && sampled.has(entry.id) && entry.instance
-            ? [{ id: entry.id, instance: entry.instance, signal: entry.name }]
+            ? [{ id: entry.id, instance: live && !executionFile
+                ? traceSignalScope(entry) : entry.instance, signal: entry.name }]
             : [],
         )
         .sort((left, right) => left.id - right.id),
@@ -349,13 +371,30 @@ export function createAnalysisObservations<V extends AnalysisView>(
           }))
         : []),
     ];
+    const dirtySources = new Set(
+      host.workspace.textDocuments.flatMap((document) =>
+        document.uri.scheme === "file" && document.isDirty
+          ? [document.uri.fsPath]
+          : [],
+      ),
+    );
+    const statementSites = selected.map(({ id, instance, word }) => {
+      if (word || mismatched || verification?.status !== "matched") return [];
+      const observation = evidence.wholeRoot?.signal === id
+        ? evidence.wholeRoot : evidence.observations.find(({ signal }) => signal === id);
+      return observation?.status === "observed"
+        ? nativeStatementSites(trace, id, instance, nativeStatementLayout(observation), dirtySources)
+        : [];
+    });
     let replayIdentityMismatch = false;
     const [execution, ...upstream] = readRecording
       ? await readExecutionEvidenceBatch(
           executionFile,
           viewer.uri.fsPath,
           evidence.scale,
-          selected.map(({ instance, signal }) => ({ instance, signal })),
+          selected.map(({ instance, signal }, index) => ({
+            instance, signal, ...(statementSites[index].length ? { statementSites: statementSites[index] } : {}),
+          })),
           evidence.historyStart,
           evidence.tick,
           live ? LIVE_EXECUTION_BUFFER_LIMIT : undefined,
@@ -384,6 +423,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
                     evidence.historyStart,
                     evidence.tick,
                     LIVE_EXECUTION_BUFFER_LIMIT,
+                    statementSites[0],
                   ),
                   true,
                 )
@@ -412,6 +452,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
                       evidence.historyStart,
                       evidence.tick,
                       LIVE_EXECUTION_BUFFER_LIMIT,
+                      statementSites[index + 1],
                     ),
                     false,
                   ),
@@ -420,13 +461,26 @@ export function createAnalysisObservations<V extends AnalysisView>(
             }),
           }
         : undefined;
-    const dirtySources = new Set(
-      host.workspace.textDocuments.flatMap((document) =>
-        document.uri.scheme === "file" && document.isDirty
-          ? [document.uri.fsPath]
-          : [],
-      ),
-    );
+    if (executionFile && verification?.status === "matched" && !mismatched) {
+      const recordings = [execution, ...upstream];
+      const operandSamples = new Map(recordings.flatMap((recording, index) => {
+        const target = selected[index];
+        if (!target || target.word || recording?.waveformMatch !== "verified" ||
+            recording.observationCoverage?.status !== "complete") return [];
+        const observation = evidence.observations.find(({ signal }) => signal === target.id);
+        const read = nativeOperandSamples(observation, recording.events);
+        return read ? [[target.id, read] as const] : [];
+      }));
+      for (const [index, recording] of recordings.entries()) {
+        const target = selected[index];
+        if (!recording || !target || target.word) continue;
+        const observation = evidence.wholeRoot?.signal === target.id
+          ? evidence.wholeRoot : evidence.observations.find(({ signal }) => signal === target.id);
+        if (observation?.status === "observed" && recording.waveformMatch === "verified")
+          resolveStatementTargets(trace, recording.events, target.id, nativeStatementLayout(observation),
+            dirname(executionFile), dirtySources, (id, tick) => operandSamples.get(id)?.(tick));
+      }
+    }
     const executionAssignments =
       execution &&
       !mismatched &&
@@ -472,6 +526,146 @@ export function createAnalysisObservations<V extends AnalysisView>(
       ];
     });
     const waveformEvidence = evidence;
+    let liveWriterCount: number | undefined;
+    let liveCursorWrite: RecordedCursorWrite | undefined;
+    if (readLive && live && temporalTrace) {
+      const streams = new Map(selected.flatMap((target, index) => {
+        const { id, instance, signal } = target;
+        const full = instance + "." + signal;
+        const livePath = design instanceof VerilatorDesign
+          ? live.sampledPath(full, design.liveScopeAliases(instance).map((scope) => scope + "." + signal))
+          : full;
+        const scope = livePath.slice(0, -(signal.length + 1));
+        const probes = live.compiledWriteProbes(scope, signal);
+        const { events, coverage } = live.executionWindow(
+          scope, signal, evidence.historyStart, evidence.tick, LIVE_EXECUTION_BUFFER_LIMIT,
+          statementSites[index],
+        );
+        return (probes?.size || coverage.valueChangeEvents) && !coverage.missingOrdinals &&
+          !coverage.olderEventsDiscarded && !coverage.responseOmitted
+          ? [[id, { events, scope, probes, callbacks: coverage.valueChangeEvents,
+              statementScope: coverage.statementScope }] as const] : [];
+      }));
+      const prepared = (await Promise.all(selected.filter(({ id }) => streams.has(id)).map(async (target) => {
+        const { events, scope, probes } = streams.get(target.id)!;
+        const sampled = design instanceof VerilatorDesign && probes
+          ? { probes, statements: await design.executionStatements(scope, target.signal, target.instance) }
+          : undefined;
+        return [target.id, await prepareLiveWriteTrace(
+          trace, { ...target, instance: scope }, events, waveformEvidence, dirtySources, sampled,
+          design instanceof KdbSession ? probes : undefined,
+        )] as const;
+      }))).flatMap(([id, entry]) => entry ? [[id, entry] as const] : []);
+      const restored = restoreLiveSignalHistory(evidence, new Map([...streams].flatMap(([id, stream]) =>
+        stream.callbacks ? [[id, stream.events] as const] : [])));
+      const expanded = restoreLiveCommitHistory(restored ?? evidence, new Map(prepared.flatMap(([id, entry]) =>
+        entry.expansion ? [[id, entry.expansion] as const] : [])));
+      if (limits?.changeOrder === undefined)
+        liveCursorWrite = prepared.find(([id]) => id === trace.root)?.[1].cursorWrite;
+      const refined = expanded ?? restored;
+      const liveCallbacks = new Map<number, Map<string, { ordinal: number; value: string }[]>>();
+      for (const [id, { events, callbacks }] of streams) {
+        if (!callbacks) continue;
+        const slots = new Map<string, { ordinal: number; value: string }[]>();
+        for (const { kind, tick, ordinal, value } of events) {
+          if (kind !== "signal-value-changed" || value === undefined) continue;
+          const changes = slots.get(tick) ?? [];
+          changes.push({ ordinal, value });
+          slots.set(tick, changes);
+        }
+        liveCallbacks.set(id, slots);
+      }
+      evidence = refined ?? evidence;
+      const liveEvidence = {
+        ...evidence,
+        recordedValueCallbacks: (id: number, tick: string) => {
+          const slots = liveCallbacks.get(id);
+          return slots && (slots.get(tick) ?? []);
+        },
+      };
+      const liveOperands = new Map(prepared.map(([id, entry]) => [id, entry.operandHistory]));
+      const liveOperandHistory: RecordedOperandHistory = (id, tick, ordinal, value, bit) =>
+        liveOperands.get(id)?.(tick, ordinal, value, bit);
+      if (refined || liveCursorWrite || liveCallbacks.size) {
+        temporalTrace = buildObservedTrace(
+          trace, liveEvidence, undefined, expandReachable, liveOperandHistory, limits,
+          undefined, undefined, liveCursorWrite,
+        );
+      }
+      let writers = new Map<string, RecordedWriter | RecordedWordAttribution>();
+      let callbacks = new Map<string, number>();
+      let expandedPoints = new Set<string>();
+      for (let pass = 0; pass < 8; pass++) {
+        operation?.throwIfAborted();
+        const graph = temporalTrace;
+        const points = new Set(graph.nodes.filter(({ sampleOnly }) => !sampleOnly)
+          .map(({ signal }) => signal));
+        const matches = prepared.flatMap(([id, entry]) => points.has(id) ? [entry.match(graph)] : []);
+        const nextWriters = new Map(matches.flatMap(({ writers }) => [...writers]));
+        callbacks = new Map(matches.flatMap(({ callbacks }) => [...callbacks]));
+        expandedPoints = new Set(matches.flatMap(({ expanded }) => [...expanded]));
+        if ([...nextWriters.keys()].every((key) => writers.has(key))) break;
+        writers = new Map([...writers, ...nextWriters]);
+        temporalTrace = buildObservedTrace(
+          trace, liveEvidence, writers, expandReachable, liveOperandHistory, limits,
+          undefined, undefined, liveCursorWrite,
+        );
+      }
+      liveWriterCount = 0;
+      for (const node of temporalTrace.nodes) {
+        const key = temporalTransitionKey(node);
+        const ordinal = callbacks.get(key);
+        if (ordinal !== undefined) node.valueChangeOrdinal = ordinal;
+        if (expandedPoints.has(key)) node.restoredFromCommits = true;
+        if (node.recordedWriter || node.recordedWordWriters?.length) liveWriterCount++;
+      }
+      if (verification?.status === "matched") {
+        const sourceDirectory = live.runtimeInputs().workingDirectory;
+        const operandSamples = new Map([...streams].flatMap(([id, stream]) => {
+          if (!stream.callbacks) return [];
+          const observation = evidence.observations.find(({ signal }) => signal === id);
+          const read = nativeOperandSamples(observation, stream.events);
+          return read ? [[id, read] as const] : [];
+        }));
+        for (const [id, stream] of streams) {
+          if (!stream.statementScope) continue;
+          const whole = evidence.wholeRoot?.signal === id
+            ? evidence.wholeRoot : evidence.observations.find(({ signal }) => signal === id);
+          if (whole?.status !== "observed") continue;
+          const layout = nativeStatementLayout(whole);
+          if (!layout) continue;
+          const events = stream.events.map((event) => ({ ...event }));
+          resolveStatementTargets(trace, events, id, layout, sourceDirectory, dirtySources,
+            (signal, tick) => operandSamples.get(signal)?.(tick));
+          const { matches, changes } = matchNativeStatementWrites(events, whole);
+          for (const node of temporalTrace.nodes) {
+            if (node.signal !== id || node.initialSample || node.sampleOnly ||
+                node.executionOnly || node.recordedWriter) continue;
+            const slot = changes.get(node.tick);
+            if (!slot) continue;
+            const bit = node.bit;
+            const project = (value: string) => bit === undefined
+              ? value : sliceTraceBits(value, layout, bit, bit);
+            let previous = project(slot.before);
+            const projected = slot.callbacks.flatMap(({ ordinal, value }) => {
+              const next = project(value);
+              const changed = next !== undefined && next !== previous;
+              previous = next;
+              return changed ? [{ ordinal, value: next }] : [];
+            });
+            const callback = projected[(node.orderAtTick ?? 1) - 1];
+            if (!callback || callback.value !== node.value) continue;
+            node.valueChangeOrdinal = callback.ordinal;
+            const writer = matches.get(callback.ordinal);
+            if (writer) {
+              node.nativeStatementWrite = writer;
+              liveWriterCount++;
+            }
+          }
+        }
+      }
+      annotateRecordedValueChanges(temporalTrace, []);
+    }
     const recordings = new Map([
       ...(execution ? [[trace.root, execution] as const] : []),
       ...upstreamRecordings.map(
@@ -593,6 +787,10 @@ export function createAnalysisObservations<V extends AnalysisView>(
         return resolve ? [[id, resolve] as const] : [];
       }),
     );
+    if (execution && executionAssignments && !rootWord) {
+      const resolve = recordedOperandHistory(execution, executionAssignments, dirtySources);
+      if (resolve) operandHistories.set(trace.root, resolve);
+    }
     const operandHistory: RecordedOperandHistory = (
       id,
       tick,
@@ -609,7 +807,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
             executionAssignments,
             dirtySources,
           )
-        : undefined;
+        : liveCursorWrite;
     const callbackDriven =
       execution &&
       trace.assignments.some(
@@ -621,7 +819,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
     if (
       temporalTrace &&
       (callbackDriven ||
-        (cursorWrite &&
+        (execution && cursorWrite &&
           BigInt(cursorWrite.tick) <= BigInt(evidence.historyEnd)))
     )
       temporalTrace = buildObservedTrace(
@@ -743,6 +941,21 @@ export function createAnalysisObservations<V extends AnalysisView>(
         ...(comparisons.root ?? []),
         ...comparisons.upstream.flatMap(({ transitions }) => transitions),
       ]);
+      const nativeWrites = new Map<number, ReturnType<typeof matchNativeStatementWrites>>();
+      for (const node of temporalTrace.nodes) {
+        if (node.valueChangeOrdinal === undefined || node.recordedWriter || !recordings.has(node.signal)) continue;
+        if (!nativeWrites.has(node.signal)) {
+          const observation = evidence.wholeRoot?.signal === node.signal ? evidence.wholeRoot :
+            evidence.observations.find(({ signal }) => signal === node.signal);
+          const recording = recordings.get(node.signal)!;
+          if (!recording.statementScope || recording.truncated ||
+              recording.waveformMatch !== "verified" || recording.observationCoverage?.status !== "complete")
+            continue;
+          nativeWrites.set(node.signal, matchNativeStatementWrites(recording.events, observation));
+        }
+        const writer = nativeWrites.get(node.signal)?.matches.get(node.valueChangeOrdinal);
+        if (writer) node.nativeStatementWrite = writer;
+      }
     }
     if (!live && executionFile && temporalTrace)
       await attachRecordedTaskTransfers(
@@ -904,9 +1117,32 @@ export function createAnalysisObservations<V extends AnalysisView>(
       value: selectedNode.value,
       orderAtTick: selectedNode.orderAtTick ?? 1,
     };
-    const { wholeRoot: _wholeRoot, ...observations } = waveformEvidence;
+    const { wholeRoot: _wholeRoot, packedFragments: _packedFragments, ...observations } = waveformEvidence;
+    const recordedFragment = execution && result.packedRoot &&
+      (_wholeRoot ?? observations.observations.find(point => point.signal === trace.root && !point.projected));
+    const recordedVector = !result.packedRoot && execution?.events.some(event => event.continuousDriverBits) &&
+      (_wholeRoot ?? observations.observations.find(point => point.signal === trace.root && point.width > 1));
     const waveformSelections: Record<string, string> = {};
+    const waveformCoordinates: Record<string, string> = {};
+    const rootBit = waveformEvidence.observations.find(({ signal }) => signal === trace.root)?.bit;
     for (const { signal, bit } of temporalTrace?.nodes ?? []) {
+      const key = signal + ":" + (bit ?? "");
+      if (signal === trace.root && result.packedRoot && bit === rootBit && bit !== undefined) {
+        const { name, dimensions } = result.packedRoot;
+        waveformCoordinates[key] = coordinateEndpoint(name, dimensions, [packedCoordinatesAtOffset(dimensions, bit)]);
+      }
+      const packed = packedBindings.get(signal);
+      if (packed && bit !== undefined) {
+        const piece = packed.pieces.find(({ offset, signal }) => bit >= offset && bit < offset + signal.width);
+        if (!piece) continue;
+        if (!packed.struct)
+          waveformCoordinates[key] = coordinateEndpoint(packed.name, packed.dimensions,
+            [packedCoordinatesAtOffset(packed.dimensions, bit)]);
+        const fragment = piece.signal;
+        const name = WaveSignal.label({ ...fragment, bitOffset: bit - piece.offset, displayName: undefined });
+        waveformSelections[key] = [fragment.scope, name].filter(Boolean).join(".");
+        continue;
+      }
       const binding = waveformBindings.get(signal);
       if (!binding?.supported) continue;
       const name =
@@ -915,7 +1151,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
         binding.width > 1
           ? declaredSignalName(binding.name) + "[" + bit + "]"
           : WaveSignal.label({ ...binding, displayName: undefined });
-      waveformSelections[signal + ":" + (bit ?? "")] = [binding.scope, name]
+      waveformSelections[key] = [binding.scope, name]
         .filter(Boolean)
         .join(".");
     }
@@ -939,6 +1175,17 @@ export function createAnalysisObservations<V extends AnalysisView>(
         sourceMatch: verification?.status ?? ("unverified" as const),
         sourceVerification: verification,
         ...(selectedTransition ? { selectedTransition } : {}),
+        ...(recordedFragment && result.packedRoot && {
+          recordedPackedRoot: {
+            ...result.packedRoot,
+            recordedPath: instance + "." + rootSignal,
+            fragment: recordedFragment,
+          },
+        }),
+        ...(recordedVector && { recordedVectorRoot: {
+          recordedPath: instance + "." + rootSignal,
+          fragment: recordedVector,
+        } }),
         ...(runtimeInputs.length
           ? {
               runtimeInputs,
@@ -956,14 +1203,18 @@ export function createAnalysisObservations<V extends AnalysisView>(
           : traceCursorWriters(trace, evidence),
         temporalTrace,
         waveformBindings: waveformSelections,
+        ...(waveformStructFields && { waveformStructFields }),
+        ...(Object.keys(waveformCoordinates).length ? { waveformCoordinates } : {}),
         unmapped: trace.signals
           .filter(
             ({ id, enumValue, enumValueUnavailable }) =>
-              !enumValue && !enumValueUnavailable && !bindings.has(id),
+              !enumValue && !enumValueUnavailable && !bindings.has(id) &&
+              (live || !packedBindings.get(id)?.pieces.length),
           )
           .map(({ id }) => id),
       },
       execution,
+      liveWriterCount,
       replayMatch,
       executionAssignments,
       executionTransitions: comparisons?.root,

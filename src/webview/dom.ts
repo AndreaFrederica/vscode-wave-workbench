@@ -133,6 +133,7 @@ interface Elements {
   rows: HTMLElement;
   plot: HTMLElement;
   markerLayer: HTMLElement;
+  transactionBoundaryLayer: HTMLElement;
   canvas: HTMLCanvasElement;
   console: HTMLDetailsElement;
   commandLog: HTMLElement;

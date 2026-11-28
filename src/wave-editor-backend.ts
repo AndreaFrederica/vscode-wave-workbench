@@ -84,10 +84,6 @@ export function configureWaveEditorBackend(
       liveVcd: actions.live || undefined,
     });
     for (const warning of meta.warnings ?? []) log(warning + "\n");
-    if (BigInt(meta.end) > BigInt(Number.MAX_SAFE_INTEGER))
-      throw Error(
-        "Time range exceeds exact canvas tick precision (2^53). Native backend retains u64 timestamps.",
-      );
     await backend.request(
       "cacheConfigure",
       cacheBudgets(

@@ -6,6 +6,10 @@
 import type { Backend } from "./backend";
 import type { Signal } from "./shared/protocol";
 import * as W from "./shared/signals";
+
+export function packedExecutionIndexOperand(selector: string) {
+  return /^([A-Za-z_][\w$]*)(?:\[-?\d{1,10}(?::-?\d{1,10})?\])?$/.exec(selector)?.[1];
+}
 const KEYWORDS = new Set(
   "accept_on alias always always_comb always_ff always_latch and assert assign assume automatic before begin bind bins binsof bit break buf byte case casex casez cell chandle checker class clocking const constraint context continue cover covergroup coverpoint cross deassign default defparam disable dist do edge else end endcase endchecker endclass endclocking endfunction endgenerate endgroup endinterface endmodule endpackage endprimitive endprogram endproperty endsequence endspecify endtable endtask enum event eventually expect export extends extern final first_match for force foreach forever fork forkjoin function generate genvar global highz0 highz1 if iff ifnone ignore_bins illegal_bins implements implies import incdir include initial inout input inside int integer interconnect interface intersect join join_any join_none large let liblist library local localparam logic longint macromodule matches medium modport module nand negedge nettype new nexttime nmos nor not notif0 notif1 null or output package packed parameter pmos posedge primitive priority program property protected pull0 pull1 pulldown pullup pure rand randc randcase randsequence rcmos real realtime ref reg reject_on release repeat restrict return rnmos rpmos rtran rtranif0 rtranif1 s_always s_eventually s_nexttime s_until s_until_with scalared sequence shortint shortreal showcancelled signed small solve specify specparam static string strong strong0 strong1 struct super supply0 supply1 sync_accept_on sync_reject_on table tagged task this throughout time timeprecision timeunit tran tranif0 tranif1 tri tri0 tri1 triand trior trireg type typedef union unique unique0 unsigned until until_with untyped use uwire var vectored virtual void wait wait_order wand weak weak0 weak1 while wildcard wire with within wor xnor xor".split(
     /\s+/,
@@ -16,6 +20,24 @@ function codeOnly(text: string) {
     /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|\b\d[\d_]*(?:\.[\d_]+(?:[eE][+-]?[\d_]+)?|[eE][+-]?[\d_]+)\b|(?:\d[\d_]*)?'[sS]?[bBoOdDhH][0-9a-fA-F_xXzZ?]+|'[01xXzZ]/g,
     (s) => " ".repeat(s.length),
   );
+}
+
+export function synchronousCallEnd(
+  lexical: string,
+  start: number,
+  call: number,
+  callee: string,
+  assignment: boolean,
+) {
+  if (!/^[A-Za-z_][\w$]*$/.test(callee) ||
+      !lexical.startsWith(callee, call) ||
+      (assignment
+        ? !/^[A-Za-z_][\w$]*\s*(?:=|<=)\s*$/.test(lexical.slice(start, call))
+        : start !== call))
+    return undefined;
+  // AST validation has already limited arguments to local variables and literals.
+  const suffix = /^\s*\([\w$,\s]*\)\s*;/.exec(lexical.slice(call + callee.length));
+  return suffix && call + callee.length + suffix[0].length;
 }
 
 export function simpleAssignmentMacro(
@@ -104,6 +126,16 @@ export function vscOperandExpression(text: string) {
     );
   if (fixedSelection && !KEYWORDS.has(fixedSelection[1]))
     return { code, names: [fixedSelection[1]] };
+  const packedSelection =
+    /^\s*([A-Za-z_][\w$]{0,63})((?:\s*\[\s*(?:-?\d+|[A-Za-z_][\w$]{0,63})\s*\]){2,8})\s*$/.exec(code);
+  if (packedSelection) {
+    const selectors = Array.from(
+      packedSelection[2].matchAll(/\[\s*([A-Za-z_][\w$]*)\s*\]/g),
+      ([, name]) => name,
+    );
+    const names = [...new Set([packedSelection[1], ...selectors])];
+    if (names.length <= 8 && names.every(name => !KEYWORDS.has(name))) return { code, names };
+  }
   const tokens = code.match(
     /<<<|>>>|<<|>>|&&|\|\||~[&|^]|\^~|[A-Za-z_][\w$]*|[^\s]/g,
   );
@@ -120,8 +152,7 @@ export function vscOperandExpression(text: string) {
         if (
           !/^[A-Za-z_][\w$]{0,63}$/.test(token) ||
           KEYWORDS.has(token) ||
-          names.has(token) ||
-          names.size === 8
+          (!names.has(token) && names.size === 8)
         )
           return;
         names.add(token);
@@ -209,6 +240,43 @@ export function vcsGuardEntry(
   return { at: entry, bare: false };
 }
 
+const caseHeader = /^\s*(?:(?:unique0?|priority)\s+)?case[xz]?\s*\(/;
+
+export function vcsCaseCaptureSite(
+  code: string, selector: number, scope: number, end: number, assignment: number,
+  predicates: { from: number; to: number }[] = [],
+) {
+  if (scope < 0 || selector <= scope || assignment <= selector || assignment >= end) return;
+  const begin = /^begin\b(?:\s*:\s*[A-Za-z_][\w$]*)?/.exec(code.slice(scope, selector));
+  if (!begin) return;
+  const declarations = scope + begin[0].length;
+  const header = /\b(?:(?:unique0?|priority)\s+)?case[xz]?\s*\(\s*$/.exec(
+    code.slice(declarations, selector),
+  );
+  if (!header) return;
+  const caseStart = declarations + header.index;
+  let previous = declarations;
+  let statement = caseStart;
+  for (const [index, { from, to }] of predicates.entries()) {
+    if (from <= previous || to <= from || to >= caseStart || !/^\s*\)/.test(code.slice(to, caseStart))) return;
+    const conditional = /\b(?:(?:unique0?|priority)\s+)?if\s*\(\s*$/.exec(code.slice(previous, from));
+    if (!conditional) return;
+    if (index === 0) statement = previous + conditional.index;
+    previous = to;
+  }
+  return { declarations, statement };
+}
+
+function caseDepth(code: string) {
+  if (!caseHeader.test(code)) return;
+  let depth = 0;
+  for (const match of code.matchAll(/\b(case[xz]?|endcase)\b/g)) {
+    if (match[1] !== "endcase") depth++;
+    else if (--depth === 0 && code.slice(match.index + match[0].length).trim()) return;
+  }
+  return depth;
+}
+
 export function vcsCaseEntry(
   code: string,
   first: number,
@@ -217,6 +285,8 @@ export function vcsCaseEntry(
   end: number,
   assignment: number,
   source = code,
+  wrapBlock = false,
+  moduleRead = false,
 ) {
   if (
     first < 0 ||
@@ -228,12 +298,48 @@ export function vcsCaseEntry(
     !/^\s*\)/.test(code.slice(last, body))
   )
     return;
+  if (wrapBlock) {
+    const block = code.slice(body, end);
+    if (!/^begin\b(?!\s*:)/.test(block) || !/\bend\s*$/.test(block)) return;
+    // Keep declarations and their original block together. A shadowed
+    // selector must be read before entering the block's scope.
+    let depth = 0;
+    for (const match of block.matchAll(/\b(begin|end)\b/g)) {
+      if (match[1] === "begin") depth++;
+      else if (--depth === 0) {
+        if (!block.slice(match.index + match[0].length).trim() && assignment < body + match.index)
+          return { at: body, bare: false, wrapEnd: end };
+        return;
+      }
+    }
+    return;
+  }
   if (assignment === body) return { at: assignment, bare: true };
 
   const begin = /^begin\b(?:\s*:\s*[A-Za-z_][\w$]*)?/.exec(
     code.slice(body, assignment),
   );
-  if (!begin) return;
+  if (moduleRead) {
+    if (!begin?.[0].includes(":")) return;
+    const at = body + begin[0].length;
+    let depth = 1;
+    for (const match of code.slice(at, end).matchAll(/\b(begin|end)\b/g)) {
+      if (match[1] === "begin") depth++;
+      else if (--depth === 0) {
+        const closing = code.slice(at + match.index + match[0].length, end);
+        if (assignment < at + match.index && /^\s*(?::\s*[A-Za-z_][\w$]*)?\s*$/.test(closing))
+          return { at, bare: false };
+        return;
+      }
+    }
+    return;
+  }
+  if (!begin) {
+    const depth = caseDepth(code.slice(body, assignment));
+    if (depth && caseDepth(code.slice(body, end)) === 0)
+      return { at: body, bare: false, wrapEnd: end };
+    return;
+  }
   const at = body + begin[0].length;
   // Use the simulator timestamp saved at entry for standalone decimal
   // delays. codeOnly can mask numeric literals in the examined source.
@@ -246,6 +352,7 @@ export function vcsCaseEntry(
   const wait = /^\s*wait\s*\(([\s\S]*)\)\s*$/.exec(remaining);
   if (
     !remaining.trim() ||
+    (caseDepth(remaining) ?? 0) > 0 ||
     (wait &&
       vcsWaitOperands(
         source.slice(
@@ -264,6 +371,32 @@ const waitToken = new RegExp(
     String.raw`|===|!==|==|!=|<=|>=|&&|\|\||[A-Za-z_][\w$]*|\S`,
   "gi",
 );
+
+const caseSelectorToken = new RegExp("<<<|>>>|<<|>>|" + waitToken.source, "gi");
+
+export function vcsCaseSelectorOperands(source: string) {
+  const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, " ");
+  const tokens = code.match(caseSelectorToken);
+  if (!tokens || code.length > 4096) return;
+  const names = new Set<string>();
+  const closing: string[] = [];
+  for (const [index, token] of tokens.entries()) {
+    if (token === "(" || token === "{" || token === "[") {
+      if (token === "(" && /^[A-Za-z_][\w$]*$/.test(tokens[index - 1] ?? ""))
+        return; // A selector containing a call has no entry snapshot.
+      closing.push(token === "(" ? ")" : token === "{" ? "}" : "]");
+    } else if (token === ")" || token === "}" || token === "]") {
+      if (closing.pop() !== token) return;
+    } else if (/^[A-Za-z_][\w$]{0,63}$/.test(token) && !KEYWORDS.has(token)) {
+      names.add(token);
+      if (names.size > 8) return;
+    } else if (
+      !(/^[\d']/.test(token) && token.match(waitInteger)?.[0] === token) &&
+      !/^(?:<<<|>>>|<<|>>|===?|!==?|<=?|>=?|&&|\|\||[~!&|^?:,+*/%\-])$/.test(token)
+    ) return;
+  }
+  if (names.size && !closing.length) return [...names];
+}
 
 export function vcsWaitOperands(source: string) {
   if (source.length > 4096) return;

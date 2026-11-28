@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import type { Signal } from "./shared/protocol";
+import type { IndexedPartSelect, Signal } from "./shared/protocol";
 import {
   traceFeedback,
   type AssignmentValue,
@@ -8,14 +8,23 @@ import {
   type VideTrace,
 } from "./rtl-trace";
 import { tracePackedSelection } from "./rtl-trace-observations";
+import { packedCoordinateSelectionWidth } from "./wave-compare-project";
 import {
+  convertTracePortValue,
   evaluateTraceValue,
+  isTraceArithmetic,
+  resolvePackedPartSelection,
+  resolvePackedSelection,
   traceInteger,
   traceValueShapes,
+  type TraceOperand,
 } from "./rtl-trace-values";
 
 type Assignment = VideTrace["assignments"][number];
 type Range = readonly [number, number];
+type IntegerRange = readonly [bigint, bigint];
+type IntegerRanges = { ranges: IntegerRange[]; exact: boolean };
+type PackedInterval = [number, number];
 type Demand = { signal: number; bit?: number };
 type Reads = Map<number, Set<number>>;
 type Relation = { assignment: number; source: number; target: number };
@@ -26,6 +35,79 @@ function contains([left, right]: Range, bit: number) {
 
 function indexFromRight([left, right]: Range, slot: number) {
   return right + (left >= right ? slot : -slot);
+}
+
+function integerRange(width: number, signed: boolean | undefined): IntegerRange {
+  const signBit = 1n << BigInt(width - 1);
+  return [signed === false ? 0n : -signBit,
+    signed === true ? signBit - 1n : 2n * signBit - 1n];
+}
+
+function wrapIntegerRange(
+  [first, last]: IntegerRange,
+  width: number,
+  signed: boolean,
+): IntegerRange[] {
+  const [minimum, maximum] = integerRange(width, signed);
+  const span = last - first;
+  if (span >= maximum - minimum) return [[minimum, maximum]];
+  const fit = signed ? BigInt.asIntN : BigInt.asUintN;
+  const start = fit(width, first);
+  const end = start + span;
+  return end <= maximum
+    ? [[start, end]]
+    : [[minimum, fit(width, last)], [start, maximum]];
+}
+
+function mergeIntegerRanges(ranges: IntegerRange[], exact: boolean): IntegerRanges {
+  ranges.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+  const merged: IntegerRange[] = [];
+  for (const [first, last] of ranges) {
+    const previous = merged.at(-1);
+    if (!previous || first > previous[1] + 1n) merged.push([first, last]);
+    else if (last > previous[1]) merged[merged.length - 1] = [previous[0], last];
+  }
+  // Bound the cost of composing ranges for nested expressions.
+  if (merged.length <= 4) return { ranges: merged, exact };
+  return { ranges: [[merged[0][0], merged.at(-1)![1]]], exact: false };
+}
+
+function flattenCoordinateRanges(
+  dimensions: [number, number][],
+  selectors: IntegerRange[][],
+  part?: IndexedPartSelect,
+): PackedInterval[] | undefined {
+  const limit = 4096;
+  let stride = packedCoordinateSelectionWidth(dimensions, selectors.length);
+  let intervals: PackedInterval[] = [[0, stride]];
+  for (let axis = selectors.length - 1; axis >= 0; axis--) {
+    const [left, right] = dimensions[axis];
+    const min = BigInt(Math.min(left, right));
+    const max = BigInt(Math.max(left, right));
+    const extension = part && axis === selectors.length - 1 ? BigInt(part.width - 1) : 0n;
+    const next: PackedInterval[] = [];
+    for (const [first, last] of selectors[axis]) {
+      const firstBit = part?.ascendingIndices ? first : first - extension;
+      const lastBit = part?.ascendingIndices ? last + extension : last;
+      const low = firstBit < min ? min : firstBit;
+      const high = lastBit > max ? max : lastBit;
+      if (low > high) continue;
+      const begin = Number(left >= right ? low - min : max - high);
+      const end = Number(left >= right ? high - min : max - low) + 1;
+      if (intervals.length === 1 && intervals[0][0] === 0 && intervals[0][1] === stride) {
+        next.push([begin * stride, end * stride]);
+        continue;
+      }
+      if (next.length + (end - begin) * intervals.length > limit) return;
+      for (let index = begin; index < end; index++)
+        for (const [start, stop] of intervals)
+          next.push([index * stride + start, index * stride + stop]);
+    }
+    if (!next.length) return [];
+    intervals = next;
+    stride *= Math.abs(left - right) + 1;
+  }
+  return intervals;
 }
 
 export function directPortValue(
@@ -58,13 +140,7 @@ export function directPortValue(
   const value: AssignmentValue = range
     ? { op: "select", args: [signal, ...range] }
     : { op: "signal", args: signal };
-  const conversion = port.conversion;
-  return conversion?.twoState
-    ? ({
-        op: "cast",
-        args: [conversion.toWidth, false, true, value],
-      } satisfies AssignmentValue)
-    : value;
+  return convertTracePortValue(value, port.conversion);
 }
 
 export function hasPackedSelection(
@@ -75,6 +151,8 @@ export function hasPackedSelection(
     case "slice":
     case "bitSelect":
     case "indexedPartSelect":
+    case "packedIndexedSelect":
+    case "packedPartSelect":
       return true;
     case "concat":
       return value.args.some(hasPackedSelection);
@@ -98,7 +176,7 @@ export function hasPackedSelection(
   }
 }
 
-export function packedDependencies(
+export function packedIndexAnalysis(
   rangeOf: (id: number) => Range | undefined,
   signedness: (id: number) => boolean | undefined,
 ) {
@@ -115,6 +193,7 @@ export function packedDependencies(
     AssignmentValue,
     ReturnType<typeof evaluateTraceValue>
   >();
+  const indexRanges = new Map<AssignmentValue, Map<string, IntegerRanges>>();
   function constantValue(value: AssignmentValue) {
     if (!constants.has(value))
       constants.set(
@@ -124,43 +203,294 @@ export function packedDependencies(
     return constants.get(value);
   }
 
+  function possibleRanges(
+    node: AssignmentValue,
+    width: number,
+    signed: boolean | undefined,
+  ): IntegerRanges {
+    const cached = indexRanges.get(node) ?? new Map<string, IntegerRanges>();
+    const key = width + ":" + signed;
+    const previous = cached.get(key);
+    if (previous) return previous;
+    const ranges = calculateRanges(node, width, signed);
+    cached.set(key, ranges);
+    indexRanges.set(node, cached);
+    return ranges;
+  }
+
+  function calculateRanges(
+    node: AssignmentValue,
+    width: number,
+    signed: boolean | undefined,
+  ): IntegerRanges {
+    const type = shape(node);
+    const full = { ranges: [integerRange(width, signed)], exact: false };
+    if (!type || signed === undefined) return full;
+    if (type.width === width && type.signed === signed) {
+      const constant = constantValue(node);
+      if (constant) {
+        const value = traceInteger(constant.bits, signed);
+        return { ranges: value === undefined ? [] : [[value, value]], exact: true };
+      }
+    }
+    switch (node.op) {
+      case "signal":
+        return { ranges: [integerRange(Math.min(type.width, width), signed)], exact: true };
+      case "select": {
+        const [id, left, right] = node.args;
+        const range = rangeOf(id);
+        const exact = !!range && contains(range, left) && contains(range, right) &&
+          (left === right || (left < right) === (range[0] < range[1]));
+        return { ranges: [integerRange(Math.min(type.width, width), signed)], exact };
+      }
+      case "slice":
+      case "bitSelect":
+      case "indexedPartSelect":
+        return { ranges: [integerRange(Math.min(type.width, width), signed)], exact: false };
+      case "unsignedBit": {
+        const value = node.args ? 1n : 0n;
+        return { ranges: [[value, value]], exact: true };
+      }
+      case "literal": {
+        if (/[xz]/i.test(node.args[0])) return { ranges: [], exact: true };
+        const value = traceInteger(node.args[0], signed);
+        return value === undefined ? full : {
+          ranges: wrapIntegerRange([value, value], width, signed), exact: true,
+        };
+      }
+      case "cast": {
+        const [, , twoState, child] = node.args;
+        const childType = shape(child);
+        // Unknown bits can become zero during a two-state conversion.
+        if (!childType || twoState)
+          return { ranges: [integerRange(Math.min(type.width, width), signed)], exact: false };
+        const input = possibleRanges(child, Math.max(type.width, childType.width), childType.signed);
+        return mergeIntegerRanges(input.ranges.flatMap(range =>
+          wrapIntegerRange(range, Math.min(type.width, width), signed)), input.exact);
+      }
+      case "binary": {
+        const [op, left, right] = node.args;
+        if (op !== "add" && op !== "subtract") return full;
+        const lhs = possibleRanges(left, width, signed);
+        const rhs = possibleRanges(right, width, signed);
+        const singleton = (ranges: IntegerRange[]) =>
+          ranges.length === 1 && ranges[0][0] === ranges[0][1];
+        const ranges: IntegerRange[] = [];
+        for (const [lhsFirst, lhsLast] of lhs.ranges)
+          for (const [rhsFirst, rhsLast] of rhs.ranges) {
+            const result: IntegerRange = op === "add"
+              ? [lhsFirst + rhsFirst, lhsLast + rhsLast]
+              : [lhsFirst - rhsLast, lhsLast - rhsFirst];
+            ranges.push(...wrapIntegerRange(result, width, signed));
+          }
+        // A single varying operand avoids assuming independence between signals.
+        return mergeIntegerRanges(ranges, lhs.exact && rhs.exact &&
+          (!ranges.length || singleton(lhs.ranges) || singleton(rhs.ranges)));
+      }
+      default:
+        return full;
+    }
+  }
+
+  function selectorRanges(node: AssignmentValue, exact = false) {
+    const type = shape(node);
+    if (!type) return;
+    const result = possibleRanges(node, type.width, type.signed);
+    if (!exact || result.exact) return result.ranges;
+  }
+
+  function collectReads(node: AssignmentValue, reads: Map<number, Range[]>): boolean {
+    if (constantValue(node)) return true;
+    switch (node.op) {
+      case "signal":
+      case "select": {
+        const id = node.op === "signal" ? node.args : node.args[0];
+        const range = rangeOf(id);
+        if (!range) return false;
+        const bounds: Range = node.op === "signal" ? range : [node.args[1], node.args[2]];
+        const spans = reads.get(id) ?? [];
+        spans.push(bounds);
+        reads.set(id, spans);
+        return true;
+      }
+      case "cast":
+        return collectReads(node.args[3], reads);
+      case "binary": {
+        const [operator, left, right] = node.args;
+        return (operator === "add" || operator === "subtract") &&
+          collectReads(left, reads) && collectReads(right, reads);
+      }
+      default:
+        return false;
+    }
+  }
+
+  function coordinateRanges(
+    selectors: AssignmentValue[],
+    dimensions: [number, number][],
+    part?: IndexedPartSelect,
+  ): PackedInterval[] | undefined {
+    if (!selectors.length || selectors.length > dimensions.length ||
+        (part && (!Number.isSafeInteger(part.width) || part.width < 1)) ||
+        dimensions.some(range => !range.every(Number.isSafeInteger)) ||
+        !Number.isSafeInteger(packedCoordinateSelectionWidth(dimensions, 0))) return;
+    const spans = new Map<number, Range[]>();
+    let overlapping = false;
+    for (const selector of selectors) {
+      const reads = new Map<number, Range[]>();
+      if (!collectReads(selector, reads)) return;
+      for (const [id, ranges] of reads) {
+        const previous = spans.get(id) ?? [];
+        overlapping ||= ranges.some(range => previous.some(other =>
+          Math.max(Math.min(...range), Math.min(...other)) <=
+          Math.min(Math.max(...range), Math.max(...other))));
+        spans.set(id, [...previous, ...ranges]);
+      }
+    }
+    const starts = selectors.map(selector => selectorRanges(selector, true));
+    if (!overlapping && starts.every(range => range !== undefined))
+      return flattenCoordinateRanges(dimensions, starts, part);
+
+    // Evaluate jointly when a bit contributes to more than one index.
+    const operands = new Map<number, TraceOperand>();
+    const readBits: { id: number; offset: number }[] = [];
+    for (const [id, ranges] of spans) {
+      const range = rangeOf(id)!;
+      const positions = new Set<number>();
+      for (const span of ranges) {
+        if (!contains(range, span[0]) || !contains(range, span[1])) return;
+        for (let bit = Math.min(...span); bit <= Math.max(...span); bit++) {
+          positions.add(Math.abs(bit - range[0]));
+          if (readBits.length + positions.size > 4) return;
+        }
+      }
+      const width = Math.abs(range[1] - range[0]) + 1;
+      if (width > 4096) return;
+      operands.set(id, { range, width, signed: signedness(id) });
+      for (const offset of positions) readBits.push({ id, offset });
+    }
+    const intervals = new Map<number, PackedInterval>();
+    const states = "01xz";
+    for (let pattern = 0; pattern < 4 ** readBits.length; pattern++) {
+      const bits = new Map(Array.from(operands, ([id, operand]) => [id, Array<string>(operand.width).fill("0")]));
+      for (const [bit, { id, offset }] of readBits.entries())
+        bits.get(id)![offset] = states[(pattern >> (2 * bit)) & 3];
+      for (const [id, operand] of operands) operand.bits = bits.get(id)!.join("");
+      const indices = selectors.map(selector => evaluateTraceValue(selector, undefined, id => operands.get(id)));
+      if (indices.some(value => value && /[xz]/i.test(value.bits))) continue;
+      const point = indices.map(value => value && traceInteger(value.bits, value.signed));
+      if (!point.every(index => index !== undefined)) return;
+      const ranges = flattenCoordinateRanges(dimensions, point.map(index => [[index, index]]), part);
+      if (!ranges) return;
+      for (const [start, end] of ranges)
+        intervals.set(start, [start, Math.max(end, intervals.get(start)?.[1] ?? end)]);
+    }
+    return [...intervals.values()];
+  }
+
+  return { shape, constantValue, selectorRanges, coordinateRanges };
+}
+
+export function packedDependencies(
+  rangeOf: (id: number) => Range | undefined,
+  signedness: (id: number) => boolean | undefined,
+  structural = false,
+) {
+  const { shape, constantValue, selectorRanges } = packedIndexAnalysis(rangeOf, signedness);
+  const selectorStarts = new Map<AssignmentValue, ReadonlySet<bigint> | undefined>();
   return function dependencies(
     assignment: Parameters<typeof directPortValue>[0] &
-      Pick<Assignment, "value" | "unresolvedControlOnly" | "targetIndex">,
+      Pick<Assignment, "value" | "unresolvedControlOnly" | "targetIndex" | "targetIndexedPart">,
     ordinal: number,
     resolveSelector?: (
       selector: AssignmentValue,
-      use: "index" | "shift" | "condition",
+      use: "index" | "packedIndex" | "shift" | "condition",
     ) => ReturnType<typeof evaluateTraceValue>,
     targetWidth?: number,
+    spendStructuralWork?: (count: number) => boolean,
+    observedBits?: {
+      visit(expression: AssignmentValue, slot: number, width: number): boolean;
+      read(signal: number, bit: number, selection?: Range | "declaration"): void;
+      value?(expression: AssignmentValue, width: number): string | undefined;
+      zeroDivisor?(operator: "divide" | "modulo"): void;
+    },
   ) {
     const value = assignment.value ?? directPortValue(assignment);
     if (
       !value ||
       (assignment.hasUnresolvedOperands && !assignment.unresolvedControlOnly) ||
-      assignment.targetIndex ||
+      (assignment.targetIndex && !structural) ||
       assignment.targets.length !== 1
     )
       return;
     const reads = new Map<number, Set<number>>();
-    function record(signal: number, index: number) {
+    const spend = (count: number) => spendStructuralWork?.(count) ?? true;
+    function record(signal: number, index: number, selection?: Range | "declaration") {
       const indices = reads.get(signal) ?? new Set<number>();
       indices.add(index);
       reads.set(signal, indices);
+      observedBits?.read(signal, index, selection);
+    }
+    function visitLanes(operand: AssignmentValue, width: number, signed: boolean | undefined): boolean {
+      if (structural && !spend(width)) return false;
+      for (let bit = 0; bit < width; bit++)
+        if (!visit(operand, bit, signed, width)) return false;
+      return true;
     }
     function visitTruth(operand: AssignmentValue): boolean {
       const type = shape(operand);
-      if (!type) return false;
-      for (let bit = 0; bit < type.width; bit++)
-        if (!visit(operand, bit, type.signed, type.width)) return false;
-      return true;
+      return !!type && visitLanes(operand, type.width, type.signed);
+    }
+    function possibleStarts(index: AssignmentValue): ReadonlySet<bigint> | undefined {
+      if (selectorStarts.has(index)) return selectorStarts.get(index);
+      const operands = new Map<number, TraceOperand>();
+      let width = 0;
+      for (const id of reads.keys()) {
+        const range = rangeOf(id);
+        if (!range) return;
+        const bits = Math.abs(range[0] - range[1]) + 1;
+        width += bits;
+        if (width > 4) {
+          selectorStarts.set(index, undefined);
+          return;
+        }
+        operands.set(id, { range, width: bits, signed: signedness(id) });
+      }
+      const patternCount = 4 ** width;
+      if (!spend(patternCount)) return;
+      // Include X and Z because a two-state cast can turn either into a valid index.
+      const states = "01xz";
+      const starts = new Set<bigint>();
+      for (let pattern = 0; pattern < patternCount; pattern++) {
+        let remaining = pattern;
+        for (const operand of operands.values()) {
+          let bits = "";
+          for (let bit = 0; bit < operand.width; bit++) {
+            bits = states[remaining & 3] + bits;
+            remaining >>= 2;
+          }
+          operand.bits = bits;
+        }
+        const value = evaluateTraceValue(index, undefined, id => operands.get(id));
+        if (value && /[xz]/i.test(value.bits)) continue;
+        const start = value && traceInteger(value.bits, value.signed);
+        if (start === undefined) {
+          selectorStarts.set(index, undefined);
+          return;
+        }
+        starts.add(start);
+      }
+      selectorStarts.set(index, starts);
+      return starts;
     }
     function visit(
       node: AssignmentValue,
       slot: number,
       signed: boolean | undefined,
       width: number,
+      wholeShiftOperand = false,
     ): boolean {
+      if (observedBits && !observedBits.visit(node, slot, width)) return true;
       const type = shape(node);
       if (!type) return false;
       const contextSized =
@@ -176,12 +506,30 @@ export function packedDependencies(
         case "signal": {
           const range = rangeOf(node.args);
           if (!range) return false;
-          record(node.args, indexFromRight(range, slot));
+          record(node.args, indexFromRight(range, slot), wholeShiftOperand ? "declaration" : undefined);
           return true;
         }
         case "select": {
           const [id, left, right] = node.args;
-          record(id, indexFromRight([left, right], slot));
+          record(id, indexFromRight([left, right], slot), [left, right]);
+          return true;
+        }
+        case "packedIndexedSelect": {
+          const selected = resolvePackedSelection(node, selector =>
+            constantValue(selector) ?? resolveSelector?.(selector, "packedIndex"));
+          if (!selected) return false;
+          if (selected.range) record(node.args[0], indexFromRight(selected.range, slot));
+          return true;
+        }
+        case "packedPartSelect": {
+          const selected = resolvePackedPartSelection(node, selector =>
+            constantValue(selector) ?? resolveSelector?.(selector, "packedIndex"));
+          if (!selected) return false;
+          if (!selected.empty) {
+            const bit = selected.range[1] + slot - selected.after;
+            if (bit >= selected.range[1] && bit <= selected.range[0])
+              record(node.args[0], bit);
+          }
           return true;
         }
         case "slice": {
@@ -198,21 +546,30 @@ export function packedDependencies(
           if (!range) return false;
           const resolved =
             constantValue(index) ?? resolveSelector?.(index, "index");
-          const start =
-            resolved && traceInteger(resolved.bits, resolved.signed);
-          if (start === undefined) return false;
           const up = node.op === "bitSelect" || node.args[2].ascendingIndices;
           const leftToRight = range[0] <= range[1];
-          const last =
-            leftToRight === up
-              ? start + BigInt(type.width - 1) * (up ? 1n : -1n)
-              : start;
-          const selected = last + BigInt(slot) * (leftToRight ? -1n : 1n);
-          if (
-            selected >= BigInt(Math.min(...range)) &&
-            selected <= BigInt(Math.max(...range))
-          )
-            record(id, Number(selected));
+          const lastOffset =
+            leftToRight === up ? (type.width - 1) * (up ? 1 : -1) : 0;
+          const offset = BigInt(lastOffset + slot * (leftToRight ? -1 : 1));
+          if (resolved) {
+            const start = traceInteger(resolved.bits, resolved.signed);
+            if (start === undefined) return structural && /[xz]/i.test(resolved.bits);
+            const selected = start + offset;
+            if (selected >= BigInt(Math.min(...range)) &&
+                selected <= BigInt(Math.max(...range)))
+              record(id, Number(selected), constantValue(index) ? undefined : "declaration");
+            return true;
+          }
+          if (!structural) return false;
+          const ranges = selectorRanges(index);
+          if (!ranges || !visitTruth(index)) return false;
+          for (const [low, high] of ranges) {
+            const first = Math.max(Math.min(...range), Number(low + offset));
+            const last = Math.min(Math.max(...range), Number(high + offset));
+            if (last < first) continue;
+            if (!spend(last - first + 1)) return false;
+            for (let bit = first; bit <= last; bit++) record(id, bit);
+          }
           return true;
         }
         case "concat":
@@ -246,6 +603,22 @@ export function packedDependencies(
           const [op, left, right] = node.args;
           if (op === "and" || op === "or")
             return slot > 0 || (visitTruth(left) && visitTruth(right));
+          if (observedBits && isTraceArithmetic(op)) {
+            if ((op === "divide" || op === "modulo") &&
+                /^[01]+$/.test(observedBits.value?.(left, width) ?? "") &&
+                /^0+$/.test(observedBits.value?.(right, width) ?? "")) {
+              observedBits.zeroDivisor?.(op);
+              return true;
+            }
+            return visitLanes(left, width, signed) && visitLanes(right, width, signed);
+          }
+          if (structural && (op === "add" || op === "subtract")) {
+            if (!spend(slot + 1)) return false;
+            for (let bit = 0; bit <= slot; bit++)
+              if (!visit(left, bit, signed, width) ||
+                  !visit(right, bit, signed, width)) return false;
+            return true;
+          }
           if (
             op === "shiftLeft" ||
             op === "shiftRight" ||
@@ -254,15 +627,32 @@ export function packedDependencies(
             const amount = (
               constantValue(right) ?? resolveSelector?.(right, "shift")
             )?.bits;
-            if (amount === undefined) return false;
-            if (/[xz]/.test(amount)) return true;
-            const shift = BigInt("0b" + amount);
-            const offset = shift >= BigInt(width) ? width : Number(shift);
-            const source = op === "shiftLeft" ? slot - offset : slot + offset;
-            if (source < 0) return true;
-            if (source < width) return visit(left, source, signed, width);
-            if (op !== "arithmeticShiftRight" || signed === false) return true;
-            return signed === true && visit(left, width - 1, signed, width);
+            const shiftLeft = op === "shiftLeft";
+            const arithmetic = op === "arithmeticShiftRight";
+            const visitAtShift = (offset: number): boolean => {
+              const source = shiftLeft ? slot - offset : slot + offset;
+              if (source < 0) return true;
+              if (source < width) return visit(left, source, signed, width, true);
+              if (!arithmetic || signed === false) return true;
+              return signed === true && visit(left, width - 1, signed, width, true);
+            };
+            if (amount !== undefined) {
+              if (/[xz]/.test(amount))
+                return !observedBits || visitTruth(right);
+              const shift = BigInt("0b" + amount);
+              return visitAtShift(shift >= BigInt(width) ? width : Number(shift));
+            }
+            if (!structural) return false;
+            const shiftType = shape(right);
+            if (!shiftType || !visitTruth(right)) return false;
+            // Once the shift fills this lane, greater amounts have the same effect.
+            const limit = shiftLeft ? slot : width - slot - (arithmetic ? 1 : 0);
+            const maximum = integerRange(shiftType.width, false)[1];
+            const last = maximum > BigInt(limit) ? limit : Number(maximum);
+            if (!spend(last + 1)) return false;
+            for (let offset = 0; offset <= last; offset++)
+              if (!visitAtShift(offset)) return false;
+            return true;
           }
           return (
             ["bitAnd", "bitOr", "bitXor"].includes(op) &&
@@ -276,8 +666,23 @@ export function packedDependencies(
             constantValue(condition) ??
             resolveSelector?.(condition, "condition")
           )?.bits;
-          if (test === undefined) return false;
+          if (test === undefined)
+            return (
+              structural &&
+              visitTruth(condition) &&
+              visit(yes, slot, signed, width) &&
+              visit(no, slot, signed, width)
+            );
           if (test.includes("1")) return visit(yes, slot, signed, width);
+          if (/[xz]/.test(test) && observedBits?.value) {
+            const yesBit = observedBits.value(yes, width)?.at(-1 - slot);
+            const noBit = observedBits.value(no, width)?.at(-1 - slot);
+            // An unknown condition can change this bit if at least one arm
+            // supplies a known value and the arm values differ.
+            if (yesBit === undefined || noBit === undefined) return false;
+            if (yesBit !== noBit && /[01]/.test(yesBit + noBit) && !visitTruth(condition))
+              return false;
+          }
           return (
             visit(no, slot, signed, width) &&
             (!/[xz]/.test(test) || visit(yes, slot, signed, width))
@@ -305,19 +710,60 @@ export function packedDependencies(
       }
     }
     const result = shape(value);
-    if (
-      !result ||
-      !visit(
-        value,
-        ordinal,
-        result.signed,
-        Math.max(targetWidth ?? result.width, result.width),
-      )
-    )
-      return;
+    if (!result) return;
+    const index = assignment.targetIndex;
+    if (index) {
+      const range = rangeOf(assignment.targets[0]);
+      if (!range || index.op === "packedIndexedSelect" ||
+          index.op === "packedPartSelect" || index.op === "packedCoordinateSelect")
+        return;
+      const partWidth = assignment.targetIndexedPart?.width ?? 1;
+      const up = assignment.targetIndexedPart?.ascendingIndices ?? true;
+      const leftToRight = range[0] <= range[1];
+      const rightOffset = leftToRight === up ? (partWidth - 1) * (up ? 1 : -1) : 0;
+      const bit = BigInt(indexFromRight(range, ordinal) - rightOffset);
+      const constant = constantValue(index);
+      const start = constant && traceInteger(constant.bits, constant.signed);
+      if (constant && start === undefined)
+        return /[xz]/i.test(constant.bits) ? null : undefined;
+      const ranges: IntegerRange[] | undefined = start === undefined
+        ? selectorRanges(index) : [[start, start]];
+      if (!ranges) return;
+      const slots = ranges.flatMap(([low, high]) => {
+        const first = leftToRight ? low - bit : bit - high;
+        const last = leftToRight ? high - bit : bit - low;
+        const begin = Math.max(0, Number(first));
+        const end = Math.min(partWidth - 1, Number(last));
+        return begin <= end ? [[begin, end]] : [];
+      });
+      if (!slots.length) return null;
+      if (!constant && !visitTruth(index)) return;
+      const starts = !constant && index.op !== "signal"
+        ? possibleStarts(index)
+        : undefined;
+      const width = Math.max(partWidth, result.width);
+      let reachable = false;
+      for (const [begin, end] of slots) {
+        if (!spend(end - begin + 1)) return;
+        for (let slot = begin; slot <= end; slot++) {
+          const start = bit + BigInt(leftToRight ? slot : -slot);
+          if (starts && !starts.has(start)) continue;
+          reachable = true;
+          if (!visit(value, slot, result.signed, width)) return;
+        }
+      }
+      if (!reachable) return null;
+    } else if (!visit(
+      value,
+      ordinal,
+      result.signed,
+      Math.max(targetWidth ?? result.width, result.width),
+    )) return;
     const dataInputs = new Set(
       assignment.inputs
-        .filter(({ kind }) => kind === "data")
+        .filter(({ kind }) =>
+          kind === "data" || (structural && kind === "control"),
+        )
         .map(({ signal }) => signal),
     );
     if ([...reads.keys()].every((signal) => dataInputs.has(signal)))

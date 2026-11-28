@@ -12,8 +12,247 @@ const { Backend } = require("../dist/backend");
 const { VerilatorDesign } = require("../dist/verilator");
 const { annotateRecordedValueChanges, attachRecordedTaskTransfers, correlateExecutionTransitions, readExecutionEvidence, readExecutionEvidenceBatch, reachedWriteEvents, executionMermaid, executionReport, linkExecutionAssignments, matchRecordedModportComponents, reconcileRecordedWordHistory, recordedCursorWrite, recordedOperandHistory, recordedWriters, restoreRecordedSignalHistory, vcsExecutionStatements } = require("../dist/rtl-execution");
 const { buildTemporalTrace, temporalTransitionKey } = require("../dist/rtl-trace-candidates");
+const { unknownPessimism } = require("../dist/wave-trace-unknown");
 const { LiveTraceSession, matchLiveExecution } = require("../dist/rtl-live-trace");
 const { codeOnly, vcsCaseEntry, vcsGuardEntry, vcsStandaloneWait, vcsWaitEntry, vcsWaitOperands } = require("../dist/rtl-selection");
+const { prepareLiveWriteTrace, restoreLiveCommitHistory, restoreLiveSignalHistory } = require("../dist/rtl-execution");
+
+test("live attribution matches both writes of a pulse and rejects incomplete probe coverage", async (t) => {
+  const directory = await fs.mkdtemp(
+    path.join(os.tmpdir(), "wave-live-writers-"),
+  );
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "top.sv");
+  await fs.writeFile(
+    file,
+    "module top;\nbit q;\ninitial begin\n  q = 1;\n  q = 0;\nend\nendmodule\n",
+  );
+  const uri = pathToFileURL(file).href;
+  const location = (line, character) => ({
+    uri,
+    range: { start: { line, character } },
+  });
+  const target = { id: 0, instance: "top", signal: "q" };
+  const trace = {
+    root: 0,
+    frontier: [],
+    signals: [{ id: 0, name: "q", instance: "top" }],
+    assignments: [3, 4].map((line) => ({
+      instance: "top",
+      kind: "blocking",
+      targets: [0],
+      inputs: [],
+      process: location(2, 0),
+      location: location(line, 2),
+    })),
+  };
+  const clean = new Set();
+  const sites = await vcsExecutionStatements(
+    trace,
+    target.instance,
+    target.signal,
+    clean,
+  );
+  assert.equal(sites.length, 2);
+  const events = sites.flatMap(({ statementId, processId }, index) => {
+    const ordinal = index * 3;
+    const base = {
+      tick: "5",
+      instance: "top",
+      signal: "q",
+      value: index ? "0" : "1",
+    };
+    const write = { ...base, processId, statementId, writeKind: "blocking" };
+    return [
+      { ...write, ordinal, kind: "assignment-evaluated" },
+      { ...base, ordinal: ordinal + 1, kind: "signal-value-changed" },
+      {
+        ...write,
+        ordinal: ordinal + 2,
+        kind: "assignment-committed",
+        evaluationOrdinal: ordinal,
+      },
+    ];
+  });
+  const evidence = {
+    tick: "5",
+    historyStart: "0",
+    historyEnd: "5",
+    observations: [
+      {
+        signal: 0,
+        status: "observed",
+        width: 1,
+        value: "0",
+        history: [{ tick: "0", value: "0" }],
+      },
+    ],
+  };
+  const graph = {
+    nodes: [
+      { signal: 0, tick: "5", orderAtTick: 1, value: "1" },
+      { signal: 0, tick: "5", orderAtTick: 2, value: "0" },
+    ],
+  };
+  const resolve = async (entries, dirty = clean) =>
+    (
+      await prepareLiveWriteTrace(trace, target, entries, evidence, dirty)
+    )?.match(graph) ?? { writers: new Map(), callbacks: new Map() };
+  const { writers, callbacks } = await resolve(events);
+  assert.deepEqual(
+    [...writers.values()].map(({ assignment, commitOrdinal, evaluation }) => [
+      assignment,
+      commitOrdinal,
+      evaluation.ordinal,
+    ]),
+    [
+      [0, 2, 0],
+      [1, 5, 3],
+    ],
+  );
+  assert.deepEqual([...callbacks.values()], [1, 4]);
+  const afterCommit = events
+    .map((event) => ({
+      ...event,
+      ordinal:
+        event.kind === "signal-value-changed"
+          ? event.ordinal + 1
+          : event.kind === "assignment-committed"
+            ? event.ordinal - 1
+            : event.ordinal,
+    }))
+    .sort((left, right) => left.ordinal - right.ordinal);
+  const delayed = await resolve(afterCommit);
+  assert.deepEqual(
+    [...delayed.writers.values()].map(({ commitOrdinal }) => commitOrdinal),
+    [1, 4],
+  );
+  assert.deepEqual([...delayed.callbacks.values()], [2, 5]);
+  const outsideCommit = afterCommit
+    .map((event) => (event.ordinal === 2 ? { ...event, ordinal: 6 } : event))
+    .sort((left, right) => left.ordinal - right.ordinal);
+  assert.equal((await resolve(outsideCommit)).writers.size, 0);
+  const settled = {
+    ...evidence,
+    observations: [
+      {
+        ...evidence.observations[0],
+        value: "1",
+        history: [
+          ...evidence.observations[0].history,
+          { tick: "5", value: "1" },
+        ],
+      },
+    ],
+  };
+  const sampled = (entries, probes, samples = settled) =>
+    prepareLiveWriteTrace(trace, target, entries, samples, clean, {
+      probes: new Set(probes),
+      statements: sites,
+    });
+  const ids = sites.map(({ statementId }) => statementId);
+  const commits = events.filter(({ kind }) => kind !== "signal-value-changed");
+  const readBefore = async (entries, probes, tick = "6", ordinal = 6) =>
+    (
+      await prepareLiveWriteTrace(
+        trace,
+        target,
+        entries,
+        evidence,
+        clean,
+        undefined,
+        probes,
+      )
+    )?.operandHistory?.(tick, ordinal, "0");
+  const prior = await readBefore(commits, new Set(ids));
+  assert.equal(prior[0].writer.commitOrdinal, 5);
+  assert.equal(await readBefore(commits, new Set(ids.slice(0, 1))), undefined);
+  assert.equal(await readBefore(commits.slice(0, 3), new Set(ids)), undefined);
+  const later = [
+    { ...commits[0], tick: "7", ordinal: 7 },
+    { ...commits[1], tick: "7", ordinal: 8, evaluationOrdinal: 7 },
+  ];
+  const beforeLater = await readBefore(
+    [...commits, ...later],
+    new Set(ids),
+    "7",
+    6,
+  );
+  assert.equal(beforeLater[0].writer.commitOrdinal, 5);
+  const single = (await sampled(commits.slice(0, 2), ids)).match(graph);
+  assert.deepEqual(
+    [...single.writers.values()].map(({ commitOrdinal }) => commitOrdinal),
+    [2],
+  );
+  assert.equal(single.callbacks.size, 0);
+  assert.equal(await sampled(commits.slice(0, 2), ids.slice(0, 1)), undefined);
+  assert.equal((await sampled(commits, ids)).match(graph).writers.size, 0);
+  assert.equal(
+    (await sampled(commits.slice(0, 3), ids)).match(graph).writers.size,
+    0,
+  );
+  const pulse = await sampled(commits, ids, evidence);
+  assert.equal(pulse.cursorWrite, undefined);
+  assert.deepEqual(
+    restoreLiveCommitHistory(evidence, new Map([[0, pulse.expansion]]))
+      .observations[0].history,
+    [
+      { tick: "0", value: "0" },
+      { tick: "5", value: "1" },
+      { tick: "5", value: "0" },
+    ],
+  );
+  const inferred = pulse.match(graph);
+  assert.deepEqual(
+    [...inferred.writers.values()].map(({ commitOrdinal }) => commitOrdinal),
+    [2, 5],
+  );
+  assert.equal(inferred.callbacks.size, 0);
+  assert.equal(inferred.expanded.size, 2);
+  const held = commits.slice(2);
+  const sameValue = await sampled(held, ids, {
+    ...evidence,
+    tick: "7",
+    historyEnd: "7",
+  });
+  assert.deepEqual(
+    [
+      sameValue.cursorWrite.tick,
+      sameValue.cursorWrite.value,
+      sameValue.cursorWrite.writer.commitOrdinal,
+    ],
+    ["5", "0", 5],
+  );
+  const pending = { ...held[0], tick: "7", ordinal: 6 };
+  assert.equal(
+    (await sampled([...held, pending], ids, evidence)).cursorWrite,
+    undefined,
+  );
+  const lost = {
+    ...held[1],
+    tick: "7",
+    ordinal: 7,
+    kind: "assignment-unobserved",
+    evaluationOrdinal: 6,
+  };
+  assert.equal(
+    (await sampled([...held, pending, lost], ids, evidence)).cursorWrite,
+    undefined,
+  );
+  const partial = events.filter(
+    ({ ordinal }) => ordinal !== 3 && ordinal !== 5,
+  );
+  assert.equal((await resolve(partial)).writers.size, 0);
+  const restored = restoreLiveSignalHistory(evidence, new Map([[0, partial]]));
+  assert.deepEqual(restored.observations[0].history, [
+    { tick: "0", value: "0" },
+    { tick: "5", value: "1" },
+    { tick: "5", value: "0" },
+  ]);
+  assert.equal((await resolve(events, new Set([file]))).writers.size, 0);
+  await fs.appendFile(file, "// updated\n");
+  assert.equal((await resolve(events)).writers.size, 0);
+});
 
 test("verified array callbacks refine coalesced waveform history only when slot values match", () => {
   const observation = {
@@ -92,6 +331,45 @@ test("complete callbacks restore a packed bit that returns to its prior value at
     [{ tick: "0", value: "0" }, ...restored.observations[0].history]);
 });
 
+test("live attribution retains a verified bit when a disjoint write is unobserved", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wave-live-packed-bit-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "top.sv");
+  const source = "module top; logic [3:0] q; always @(c) q[3:2] <= a; endmodule\n";
+  await fs.writeFile(file, source);
+  const uri = pathToFileURL(file).href;
+  const location = (character) => ({ uri, range: { start: { line: 0, character } } });
+  const target = { id: 0, instance: "top", signal: "q" };
+  const trace = {
+    root: 0, frontier: [], signals: [{ ...target, name: "q" }],
+    assignments: [{ instance: "top", kind: "nonblocking", targets: [0], inputs: [],
+      process: location(source.indexOf("always")), location: location(source.indexOf("q[")),
+      targetRange: [3, 2] }],
+  };
+  const [statement] = await vcsExecutionStatements(trace, "top", "q", new Set());
+  const { statementId, processId } = statement;
+  const write = { statementId, processId, writeKind: "nonblocking", targetRange: [3, 2] };
+  const events = [
+    { ...write, ordinal: 1, kind: "assignment-evaluated", value: "10" },
+    { ordinal: 2, kind: "signal-value-changed", value: "1001" },
+    { ordinal: 3, kind: "assignment-unobserved", targetRange: [1, 0] },
+    { ...write, ordinal: 4, kind: "assignment-committed", value: "10",
+      evaluationOrdinal: 1, targetPackedRange: [3, 0], timing: "simulator-commit" },
+  ].map(event => ({ ...event, signal: "q", instance: "top", tick: "5" }));
+  const evidence = {
+    tick: "5", historyStart: "0", observations: [
+      { signal: 0, status: "observed", projected: true, bit: 3, range: [3, 0], width: 1 },
+    ],
+    wholeRoot: { signal: 0, range: [3, 0], width: 4,
+      history: [{ tick: "0", value: "0000" }, { tick: "5", value: "1001" }] },
+  };
+  const graph = { nodes: [{ signal: 0, bit: 3, tick: "5", value: "1" }] };
+  const match = async () => (await prepareLiveWriteTrace(trace, target, events, evidence, new Set())).match(graph);
+  assert.deepEqual([...(await match()).writers.values()].map(writer => writer.commitOrdinal), [4]);
+  events[2].targetRange = [3, 3];
+  assert.equal((await match()).writers.size, 0);
+});
+
 test("a commit with a verified callback survives a mixed packed-signal slot", () => {
   const instance = "tb.dut";
   const signal = "q";
@@ -124,9 +402,95 @@ test("a commit with a verified callback survives a mixed packed-signal slot", ()
   const compare = () => correlateExecutionTransitions(0, restored, temporal, recording, links)[0];
   assert.deepEqual(compare().callbackLinks, [{ node: 0, ordinal: 1 }, { node: 1, ordinal: 4 }]);
   assert.deepEqual(compare().links, [{ node: 1, ordinal: 5, assignment: 0 }]);
+  const nonblocking = events.at(-1);
+  nonblocking.writeKind = "nonblocking";
+  assert.deepEqual(compare().links, [{ node: 1, ordinal: 5, assignment: 0 }]);
+  // A change outside the captured part cannot be attributed to this NBA.
+  nonblocking.targetRange = [2, 1];
+  nonblocking.value = "01";
+  assert.deepEqual(compare().links, undefined);
+  nonblocking.value = "1011";
+  delete nonblocking.targetRange;
+  delete nonblocking.targetPackedRange;
+  assert.deepEqual(compare().links, [{ node: 1, ordinal: 5, assignment: 0 }]);
   events.at(-1).valueChangeOrdinal = 1;
   assert.equal(compare().links, undefined);
   assert.equal(restoreRecordedSignalHistory(evidence, new Map([[0, recording]])), undefined);
+});
+
+test("a single waveform callback attributes disjoint changed bits to their own commits", () => {
+  const tick = "5";
+  const layout = [5, 0];
+  const event = { tick, instance: "top", signal: "q", writeKind: "nonblocking",
+    processId: "process", statementId: "same-loop-site" };
+  const evaluations = [[1, 0], [3, 2]].map((targetRange, ordinal) => ({
+    ...event, ordinal, targetRange, kind: "assignment-evaluated", value: "01",
+  }));
+  const commits = evaluations.map(({ ordinal, ...evaluation }) => ({
+    ...evaluation, ordinal: ordinal + 3, evaluationOrdinal: ordinal,
+    kind: "assignment-committed", timing: "simulator-commit", targetPackedRange: layout,
+  }));
+  const history = [{ tick, value: "000101" }];
+  const observation = { signal: 0, status: "observed", range: layout, width: 6,
+    initial: { tick: "0", value: "000000" }, history };
+  const evidence = { tick, observations: [observation] };
+  const temporal = { nodes: [{ signal: 0, tick, value: "000101" }] };
+  const callback = { tick, instance: "top", signal: "q", ordinal: 2,
+    kind: "signal-value-changed", value: "000101" };
+  const recording = { start: "0", waveformMatch: "verified",
+    events: [...evaluations, callback, ...commits],
+    coverage: { status: "complete", declared: { start: "0" } },
+    observationCoverage: { status: "complete", start: "0", gaps: [] } };
+  const links = [0, 1, 3, 4].map(ordinal => ({ ordinal, assignment: 0 }));
+  const compare = () => correlateExecutionTransitions(0, evidence, temporal, recording, links);
+  assert.equal(compare()[0].status, "packedChangesMatched");
+  const [attribution] = recordedWriters(temporal, compare(), recording.events).values();
+  assert.deepEqual(attribution.wordWriters.map(({ commitOrdinal, contributingRanges }) =>
+    [commitOrdinal, contributingRanges]), [[3, [[0, 0]]], [4, [[2, 2]]]]);
+  // Matching the final value alone does not prove a contribution when ranges overlap.
+  evaluations[1].targetRange = commits[1].targetRange = [2, 1];
+  evaluations[1].value = commits[1].value = "10";
+  assert.equal(compare()[0].status, "sequenceDiffers");
+});
+
+test("X completion overlays only the surviving ranges from each packed writer", () => {
+  const tick = "7";
+  const location = {
+    uri: "file:///top.sv",
+    range: { start: { line: 5, character: 0 }, end: { line: 5, character: 18 } },
+  };
+  const trace = {
+    scope: "elaborated", root: 0, frontier: [],
+    signals: [
+      { id: 0, name: "q", instance: "top", packedRange: [5, 0] },
+      { id: 1, name: "a", instance: "top", packedRange: [3, 0], signed: false },
+      { id: 2, name: "b", instance: "top", packedRange: [2, 0], signed: false },
+    ],
+    assignments: [[1, [5, 2], "bitXor"], [2, [3, 1], "bitOr"]].map(
+      ([signal, targetRange, operator]) => ({
+        kind: "nonblocking", instance: "top", location, targetRange, targets: [0],
+        inputs: [{ kind: "data", signal, location }],
+        value: { op: "binary", args: [operator, { op: "signal", args: signal }, { op: "signal", args: signal }] },
+      }),
+    ),
+  };
+  const recordedWordWriters = [{
+    assignment: 0, commitOrdinal: 4, targetRange: [5, 2], contributingRanges: [[5, 4]],
+    evaluation: { tick, ordinal: 2, value: "xxxx", operandValues: { a: "xxxx" } },
+  }, {
+    assignment: 1, commitOrdinal: 5, targetRange: [3, 1], contributingRanges: [[3, 1]],
+    evaluation: { tick, ordinal: 3, value: "x0x", operandValues: { b: "x0x" } },
+  }];
+  const point = { signal: 0, tick, value: "xxx0xx", recordedWordWriters, recordedWordUnresolved: [[0, 0]] };
+  const graph = { nodes: [point], edges: [] };
+  const result = unknownPessimism(trace, graph);
+  assert.equal(result.binaryCompletions, "00x0xx");
+  assert.equal(result.testedCompletions, 64);
+  assert.equal(result.evaluation.commitOrdinal, 4);
+  assert.deepEqual(result.writes.map(writer => [writer.evaluation.commitOrdinal, writer.contributingRanges]),
+    [[4, [[5, 4]]], [5, [[3, 1]]]]);
+  recordedWordWriters[0].contributingRanges = [[5, 3]];
+  assert.equal(unknownPessimism(trace, graph), undefined);
 });
 
 test("complete commit replay verifies the callback for each change independently", () => {
@@ -542,7 +906,7 @@ test("VCS execution maps and the generator agree on opt-in operand capture", asy
   const plain = await vcsExecutionStatements(trace, "top", "q", new Set());
   const captured = await vcsExecutionStatements(trace, "top", "q", new Set(), true);
   assert.deepEqual(captured.map(({ sampleOperands }) => sampleOperands), [
-    ["a", "b"], undefined, undefined, ["a"], ["a", "b"], ["enable", "a", "b"],
+    ["a", "b"], undefined, ["b"], ["a"], ["a", "b"], ["enable", "a", "b"],
   ]);
   assert.deepEqual(captured.map(({ sampleOperands, ...site }) => site), plain);
   const guarded = await vcsExecutionStatements(trace, "top", "q", new Set(), true, true);
@@ -560,6 +924,7 @@ test("VCS execution maps and the generator agree on opt-in operand capture", asy
   await runGenerator(guarded, "generated");
   const generated = await fs.readFile(path.join(dir, "generated", "top.sv"), "utf8");
   assert.match(generated, /a=%b,b=%b,enable=%b/);
+  assert.match(generated, /([\w$]+_operand_0) \^ \1;/);
   assert.match(generated, /_operand_0\[0\]; wave_workbench_probe::wave_workbench_blocking_evaluate_sampled/);
   assert.match(generated, /_operand_0 << [\w$]+_operand_1/);
   assert.match(generated, /_operand_0 \? [\w$]+_operand_1 : [\w$]+_operand_2/);
@@ -567,6 +932,155 @@ test("VCS execution maps and the generator agree on opt-in operand capture", asy
   const bad = captured.map((site, index) => index === 1 ? { ...site, sampleOperands: ["a"] } : site);
   await assert.rejects(runGenerator(bad, "invalid"), (error) =>
     /Operand capture requires a supported expression/.test(error.stderr.toString()));
+});
+
+test("VCS gives separate dynamic NBA tags to macro-generated processes", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wave-macro-nba-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "top.sv");
+  const uri = pathToFileURL(file).href;
+  const calls = ["`STORE(q, idx, a, clk)", "`STORE(q, idx, b, clk)"];
+  const original = [
+    "`define STORE(Q, I, D, C) always @(posedge C) Q[I+:2] <= D;",
+    "module top(input logic clk, input int idx, input logic [1:0] a, b, output logic [7:0] q);",
+    ...calls,
+    "endmodule",
+    "",
+  ].join("\n");
+  await fs.writeFile(file, original);
+  const trace = {
+    root: 0,
+    signals: ["q", "idx"].map((name, id) => ({ id, name, instance: "top" })),
+    assignments: calls.map((call, index) => {
+      const line = index + 2;
+      const location = { uri, range: { start: { line, character: 0 }, end: { line, character: call.length } } };
+      return {
+        instance: "top", kind: "nonblocking", location, process: location, targets: [0], inputs: [],
+        targetIndex: { op: "signal", args: 1 },
+        targetIndexedPart: { width: 2, ascendingIndices: true },
+        macroOperator: {
+          name: "STORE", source: { uri, range: { start: { line: 0, character: original.indexOf("<=") } } },
+          rewrite: { prefix: "always @(posedge clk)", lhs: "q [ idx +: 2 ]", rhs: index ? "b" : "a", suffix: "" },
+        },
+      };
+    }),
+  };
+  const statements = await vcsExecutionStatements(trace, "top", "q", new Set());
+  assert.equal(statements.length, 2);
+  const input = path.join(dir, "map.json");
+  const output = path.join(dir, "generated");
+  await fs.writeFile(input, JSON.stringify([{ schemaVersion: 1, instance: "top", signal: "q", statements }]));
+  execFileSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
+    "generate-vcs-nba", input, output,
+  ], { stdio: "pipe" });
+  const { sites } = JSON.parse(await fs.readFile(path.join(output, "execution-probes.json"), "utf8"));
+  assert.deepEqual(sites.map(({ targetIndex }) => targetIndex), ["idx", "idx"]);
+  assert(sites.every(({ nbaTag }) => nbaTag));
+  assert.equal(new Set(sites.map(({ nbaTag }) => nbaTag)).size, 2);
+});
+
+test("VCS records separate NBA tags for writes to the same runtime coordinate", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wave-nba-coordinates-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "top.sv");
+  const uri = pathToFileURL(file).href;
+  const lines = [
+    "module top(input logic clk, a, b, input int i, j, output logic [3:0] q, output logic [1:0][1:0] r);",
+    "  always @(posedge clk) begin",
+    "    q[i] <= a;",
+    "    q[i] <= b;",
+    "    r[i][j] <= a;",
+    "    r[i][j] <= b;",
+    "  end",
+    "endmodule",
+  ];
+  await fs.writeFile(file, lines.join("\n"));
+  const location = (line, character) => ({ uri, range: { start: { line, character } } });
+  const selector = (args) => ({ op: "signal", args });
+  const maps = await Promise.all(["q", "r"].map(async (signal, index) => {
+    const trace = {
+      root: 0,
+      signals: [signal, "i", "j"].map((name, id) => ({ name, id, instance: "top" })),
+      frontier: index ? [] : [{ signal: 0, reason: "unresolvedProceduralLoop", location: {
+        uri, range: { start: { line: 2, character: 0 }, end: { line: 3, character: 0 } },
+      } }],
+      assignments: [2 + index * 2, 3 + index * 2].map(line => ({
+        instance: "top", kind: "nonblocking", targets: [0], inputs: [],
+        location: location(line, 4), process: location(1, 2),
+        targetIndex: index
+          ? { op: "packedIndexedSelect", args: [0, [selector(1), selector(2)], [[1, 0], [1, 0]]] }
+          : selector(1),
+      })),
+    };
+    const statements = await vcsExecutionStatements(trace, "top", signal, new Set());
+    assert.equal(statements.length, 2);
+    assert.deepEqual(statements.map(({ indexedTags }) => indexedTags), [index ? undefined : true, undefined]);
+    return { schemaVersion: 1, instance: "top", signal, statements };
+  }));
+  const input = path.join(dir, "map.json");
+  const output = path.join(dir, "generated");
+  await fs.writeFile(input, JSON.stringify(maps));
+  execFileSync(process.execPath, [path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
+    "generate-vcs-nba", input, output], { stdio: "pipe" });
+  const probes = JSON.parse(await fs.readFile(path.join(output, "execution-probes.json"), "utf8"));
+  const generated = await fs.readFile(path.join(output, "top.sv"), "utf8");
+  const indexed = probes.sites.filter(({ indexedTags }) => indexedTags);
+  assert.equal(indexed.length, 1);
+  assert(generated.includes("bit [63:0] " + indexed[0].nbaTag + " [0:7];"));
+  for (const { signal } of maps) {
+    const sites = probes.sites.filter(site => site.signal === signal);
+    assert.equal(sites.length, 2);
+    assert.equal(new Set(sites.map(({ nbaTag }) => nbaTag)).size, 2);
+  }
+});
+
+test("VCS instruments sibling assignments at one macro invocation and links them individually", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wave-macro-siblings-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "top.sv");
+  const uri = pathToFileURL(file).href;
+  const processHeader = "always @ ( posedge clk )";
+  const expansion = ["q <= a ;", "q <= b ;", "r <= a ;"].map(s => processHeader + " " + s);
+  const call = "`WRITES(q, r, a, b, clk)";
+  const definition = "`define WRITES(Q, R, A, B, C) always @(posedge C) Q <= A; always @(posedge C) Q <= B; always @(posedge C) R <= A;";
+  const operators = Array.from(definition.matchAll(/<=/g), match => match.index);
+  await fs.writeFile(file, [
+    definition,
+    "module top(input logic clk, a, b, output logic q, r);",
+    call,
+    "endmodule",
+  ].join("\n"));
+  const location = { uri, range: { start: { line: 2, character: 0 }, end: { line: 2, character: call.length } } };
+  const trace = {
+    root: 0,
+    signals: [{ id: 0, name: "q", instance: "top" }],
+    assignments: ["a", "b"].map((rhs, index) => ({
+      instance: "top", kind: "nonblocking", targets: [0], inputs: [], location, process: location,
+      macroOperator: {
+        name: "WRITES", source: { uri, range: { start: { line: 0, character: operators[index] } } },
+        rewrite: { lhs: "q", rhs, site: { process: 10 * index, statement: 6 + 10 * index },
+          prefix: [...expansion.slice(0, index), processHeader].join(" "),
+          suffix: expansion.slice(index + 1).join(" ") },
+      },
+    })),
+  };
+  const statements = await vcsExecutionStatements(trace, "top", "q", new Set());
+  assert.equal(new Set(statements.map(({ processId }) => processId)).size, 2);
+  const input = path.join(dir, "map.json");
+  const output = path.join(dir, "generated");
+  await fs.writeFile(input, JSON.stringify([{ schemaVersion: 1, instance: "top", signal: "q", statements }]));
+  execFileSync(process.execPath, [path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
+    "generate-vcs-nba", input, output], { stdio: "pipe" });
+  const probes = JSON.parse(await fs.readFile(path.join(output, "execution-probes.json"), "utf8"));
+  assert.equal(new Set(probes.sites.map(({ nbaTag }) => nbaTag)).size, 2);
+  const generated = await fs.readFile(path.join(output, "top.sv"), "utf8");
+  assert.equal(generated.split(expansion[2]).length, 2);
+  const events = probes.sites.map(({ statementId, processId }, ordinal) => ({
+    ordinal, processId, tick: "5", instance: "top", signal: "q", writeKind: "nonblocking",
+    kind: "assignment-evaluated", source: { ...probes.statements[statementId], identity: "matched" },
+  }));
+  assert.deepEqual(linkExecutionAssignments(trace, { events }).map(({ assignment }) => assignment), [0, 1]);
 });
 
 test("VCS maps and generates one guarded source edit for multiple selected array words", async (t) => {
@@ -663,7 +1177,23 @@ test("VCS case entry capture keeps a simple procedural delay", () => {
   assert.deepEqual(locate(delay, "begin"), { at: delay.indexOf("begin") + 5, bare: false });
   assert.equal(locate("case (selector) default: begin #DELAY q <= b; end endcase", "begin"), undefined);
   assert.equal(locate("case (selector) default: begin int selector; q <= b; end endcase", "begin"), undefined);
+  const shadowed = "case (selector) default: begin int selector; q <= b; end endcase";
+  const startOfSelector = shadowed.indexOf("selector");
+  const blockStart = shadowed.indexOf("begin");
+  const blockEnd = shadowed.indexOf("end endcase") + "end".length;
+  assert.deepEqual(vcsCaseEntry(codeOnly(shadowed), startOfSelector,
+    startOfSelector + "selector".length, blockStart, blockEnd,
+    shadowed.indexOf("q <="), shadowed, true),
+  { at: blockStart, bare: false, wrapEnd: blockEnd });
   assert.equal(locate("case (selector) default: begin wait (ready); q <= b; end endcase", "begin"), undefined);
+  const scoped = "case (selector) default: begin #1; case (inner) default: q <= b; endcase end endcase";
+  assert.deepEqual(locate(scoped, "begin"), { at: scoped.indexOf("begin") + 5, bare: false });
+  const nested = "case (selector) default: case (inner) default: q <= b; endcase endcase";
+  const start = nested.indexOf("selector");
+  const end = nested.indexOf("endcase") + "endcase".length;
+  assert.deepEqual(vcsCaseEntry(codeOnly(nested), start, start + "selector".length,
+    nested.indexOf("case (inner)"), end, nested.indexOf("q <=")),
+  { at: nested.indexOf("case (inner)"), bare: false, wrapEnd: end });
 });
 
 test("VCS wait capture binds the NBA that the wait directly controls", () => {
@@ -696,6 +1226,27 @@ test("VCS wait operands preserve logical grouping and reject function calls and 
   for (const expression of ["ready &&", "!()", "(ready", "ready || sample()", "++ready", "top.ready",
     "status = 4'b1010", "status == 2.0", "ready && 4'b1010garbage", "ready === \"go\"", "ready ==? 1'bx"])
     assert.equal(vcsWaitOperands(expression), undefined, expression);
+});
+
+const nestedForceFixture = process.env.WAVE_TEST_VCS_X_NESTED_FORCE_CAPTURE;
+test("VCS override recording preserves outer packed coordinates", { skip: !nestedForceFixture }, async () => {
+  const recording = await readExecutionEvidence(
+    path.join(nestedForceFixture, "sealed.jsonl"), path.join(nestedForceFixture, "trace.fsdb"),
+    "1ns", "x_nested_force_tb", "q", "0", "8",
+  );
+  assert.equal(recording.waveformMatch, "verified");
+  assert.equal(recording.observationCoverage?.status, "complete");
+  const outer = value => [{ indexBits: value.toString(2).padStart(32, "0"), signed: true }];
+  const entries = recording.events.filter(event => event.kind === "force-entered" || event.kind === "release-entered");
+  assert.deepEqual(entries.map(event => [
+    event.kind, event.tick, event.statementSite?.line, event.statementSelection,
+  ]), [
+    ["force-entered", "3", 9, { range: [5, 5], packedPrefix: outer(2) }],
+    ["force-entered", "4", 10, { range: [5, 5], packedPrefix: outer(3) }],
+    ["force-entered", "5", 11, { range: [5, 5], packedPrefix: outer(3) }],
+    ["release-entered", "6", 12, { range: [5, 5], packedPrefix: outer(2) }],
+    ["release-entered", "7", 13, { range: [5, 5], packedPrefix: outer(3) }],
+  ]);
 });
 
 test("VPI replay retains ordered value changes without fabricating assignment evidence", async t => {
@@ -1486,6 +2037,24 @@ test("the time graph follows a verified same-value cursor write", () => {
   assert.equal(recover({
     ...recording, events: [evaluation, packed], cursor: { latestCommit: packed },
   }, { ...evidence, observations: [{ ...projected, bit: 1 }] }), undefined);
+
+  const second = { ...evaluation, ordinal: 6, targetRange: [3, 3] };
+  const secondCommit = { ...commit, ordinal: 7, evaluationOrdinal: 6, targetRange: [3, 3] };
+  const disjoint = { ...commit, ordinal: 8, targetRange: [0, 0] };
+  const callback = { ...commit, ordinal: 9, kind: "signal-value-changed", value: "1001" };
+  const competing = {
+    ...recording,
+    cursor: { latestCommit: disjoint },
+    events: [evaluation, packed, second, secondCommit, disjoint, callback],
+    observationCoverage: { status: "complete", start: "0" },
+  };
+  const replay = (entry) => recordedCursorWrite(trace, { ...evidence, observations: [projected] },
+    entry, [...links, { ordinal: 6, assignment: 1 }, { ordinal: 7, assignment: 1 }]);
+  assert.equal(replay(competing).writer.commitOrdinal, 7);
+  assert.deepEqual(replay(competing).earlierWriters.map(({ commitOrdinal }) => commitOrdinal), [5]);
+  assert.equal(replay({ ...competing, observationCoverage: { status: "complete", start: "4" } }), undefined);
+  assert.equal(replay({ ...competing, events: [...competing.events, { ...callback, value: "1000" }] }),
+    undefined);
 });
 
 test("a verified startup commit supplies an initial sample and can recover its actual operand", () => {
@@ -1669,6 +2238,95 @@ test("wait cause uses a unique transition or verified callback order", () => {
   assert.deepEqual(graph(rise(1), { ...observation(2, "1", []), historyTruncated: true }), []);
 });
 
+test("a recorded evaluation excludes later same-tick trigger callbacks", () => {
+  const trace = {
+    root: 0,
+    assignments: [{
+      kind: "blocking", targets: [0],
+      inputs: [{ signal: 1, kind: "trigger", edge: "any" }],
+    }],
+  };
+  const sample = (tick, value) => ({ tick, value });
+  const observation = (signal, history) => ({
+    signal, width: 1, initial: sample("0", "0"), history,
+  });
+  const graph = (callbacks) => {
+    const evidence = {
+      tick: "7", historyStart: "0",
+      observations: [
+        observation(0, [sample("7", "1")]),
+        observation(1, [sample("7", "1"), sample("7", "0")]),
+      ],
+      recordedValueCallbacks: (signal) => signal === 1 ? callbacks : undefined,
+    };
+    const [root] = buildTemporalTrace(trace, evidence).nodes;
+    const writers = new Map([[temporalTransitionKey(root), {
+      assignment: 0, commitOrdinal: 5,
+      evaluation: { tick: "7", ordinal: 4, value: "1" },
+    }]]);
+    const result = buildTemporalTrace(trace, evidence, writers);
+    return result.edges.filter(({ kind }) => kind === "trigger")
+      .map(({ source }) => result.nodes[source].orderAtTick);
+  };
+  const earlier = { ordinal: 3, value: "1" };
+  const later = { ordinal: 6, value: "0" };
+  assert.deepEqual(graph([earlier, later]), [1]);
+  assert.deepEqual(graph([{ ...earlier, ordinal: 2 }, { ...later, ordinal: 3 }]), [1, 2]);
+  assert.deepEqual(graph(undefined), [1, 2]);
+  assert.deepEqual(graph([earlier]), [1, 2]);
+  assert.deepEqual(graph([{ ...earlier, value: "0" }, later]), [1, 2]);
+});
+
+test("packed reads use the selector and data at a recorded evaluation", () => {
+  const trace = {
+    root: 0,
+    signals: [
+      { id: 0, name: "q" }, { id: 1, name: "lanes" },
+      { id: 2, name: "selector", signed: false },
+    ],
+    assignments: [{
+      kind: "blocking", targets: [0],
+      value: { op: "packedIndexedSelect", args: [1, [{ op: "signal", args: 2 }], [[1, 0], [1, 0]]] },
+      inputs: [1, 2].map(signal => ({ signal, kind: "data" })),
+    }],
+  };
+  const observation = (signal, initial, values) => ({
+    signal, width: initial.length, range: [initial.length - 1, 0],
+    initial: { tick: "0", value: initial },
+    history: values.map(value => ({ tick: "7", value })),
+  });
+  const changes = new Map([
+    [1, [{ ordinal: 3, value: "0011" }, { ordinal: 8, value: "1100" }]],
+    [2, [{ ordinal: 7, value: "1" }]],
+  ]);
+  const evidence = {
+    tick: "7", historyStart: "0", observations: [
+      observation(0, "00", ["11"]), observation(1, "0000", ["0011", "1100"]),
+      observation(2, "0", ["1"]),
+    ],
+  };
+  const [root] = buildTemporalTrace(trace, evidence).nodes;
+  const writers = new Map([[temporalTransitionKey(root), {
+    assignment: 0, commitOrdinal: 6,
+    evaluation: { tick: "7", ordinal: 5, value: "11" },
+  }]]);
+  const build = (recordedValueCallbacks) => buildTemporalTrace(
+    trace, { ...evidence, recordedValueCallbacks }, writers,
+  );
+  const graph = build(signal => changes.get(signal));
+  const laneBits = graph.edges.filter(({ source }) => graph.nodes[source].signal === 1);
+  assert.deepEqual(laneBits.map(({ source, timing }) => {
+    const { bit, value } = graph.nodes[source];
+    return [bit, value, timing];
+  }).sort(), [[0, "1", undefined], [1, "1", undefined]]);
+  const indexEdge = graph.edges.find(({ role }) => role === "index");
+  assert.equal(graph.nodes[indexEdge.source].value, "0");
+
+  const unverified = build(signal => signal === 2 ? [] : changes.get(signal));
+  assert(unverified.edges.some(({ source }) =>
+    unverified.nodes[source].signal === 1 && unverified.nodes[source].bit === undefined));
+});
+
 test("recorded writes select one assignment and trace its inputs at evaluation time", () => {
   const location = { uri: "file:///trace.sv", range: { start: { line: 4, character: 0 } } };
   const trace = {
@@ -1732,6 +2390,15 @@ test("recorded writes select one assignment and trace its inputs at evaluation t
   assert.equal(held.nodes[heldEdge.source].tick, "5");
   assert.equal(held.nodes[heldEdge.source].recordedWriter.commitOrdinal, 3);
   assert.equal(held.nodes[heldEdge.source].executionOnly, true);
+  const stableWindow = { ...heldEvidence, historyStart: "4", observations: [
+    heldEvidence.observations[0], { ...observation(1, []), initial: { tick: "3", value: "1" } },
+  ] };
+  const inWindow = buildTemporalTrace(heldTrace, stableWindow, heldWriters, false, recover("5"));
+  assert.equal(inWindow.edges[0].sourceWriteEvidence, "recordedSameValueWrite");
+  assert.equal(inWindow.nodes[inWindow.edges[0].source].tick, "5");
+  const outside = buildTemporalTrace(heldTrace, stableWindow, heldWriters, false, recover("3"));
+  assert.equal(outside.edges[0].sourceWriteEvidence, undefined);
+  assert.equal(outside.nodes[outside.edges[0].source].sampleOnly, true);
   const matched = buildTemporalTrace(heldTrace, heldEvidence, heldWriters, false, recover("2"));
   assert.equal(matched.nodes[matched.edges[0].source].recordedWriter, undefined);
   const sameSlot = buildTemporalTrace(heldTrace, concurrent, heldWriters, false, recover("5"));

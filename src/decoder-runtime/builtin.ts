@@ -5,7 +5,7 @@ import {
   uartFrameLabel,
   type DecoderProfile,
 } from "../shared/decoders";
-import { decodeUart } from "../shared/uart";
+import { decodeUartExact } from "../shared/uart";
 import { scriptEvents } from "./event-batch";
 import {
   maxTransactions,
@@ -50,18 +50,16 @@ export function builtinRuntime(
     async flush() {
       if (!profile.uart)
         return { transactions: label(end), warnings: [], truncated: false };
-      if (!Number.isSafeInteger(Number(end)))
-        throw Error("Builtin UART requires a safe integer tick range.");
-      const frames = decodeUart(
+      const { frames, denominator } = decodeUartExact(
         profile.uart,
         context.scale,
         uartEvents,
-        Number(end),
+        BigInt(end),
       );
       return {
         transactions: frames.slice(0, maxTransactions).map((frame) => ({
-          start: String(Math.floor(frame.start)),
-          end: String(Math.ceil(frame.end)),
+          start: String(frame.start),
+          end: String((frame.endNumerator + denominator - 1n) / denominator),
           label: uartFrameLabel(profile, frame),
           fields: { value: frame.word, errors: frame.errors },
           ...(frame.errors.length ? { severity: "warning" as const } : {}),

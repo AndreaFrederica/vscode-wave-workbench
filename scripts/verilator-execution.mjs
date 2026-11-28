@@ -7,10 +7,19 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
+import { Backend } from "../dist/backend.js";
+import {
+  digitalValue, femtosecondsPerTick, findComparisonSignal, readSignalEvents,
+} from "../dist/wave-compare.js";
 import {
   codeOnly,
+  packedExecutionIndexOperand,
+  synchronousCallEnd,
   simpleAssignmentMacro,
   vcsCaseEntry,
+  vcsCaseCaptureSite,
+  vcsCaseSelectorOperands,
   vcsStandaloneWait,
   vcsGuardEntry,
   vcsWaitEntry,
@@ -19,8 +28,13 @@ import {
 } from "../dist/rtl-selection.js";
 import {
   isObservationCoverage,
+  isStatementScopes,
+  readExecutionSourceMap,
+  isLocalOperandShapes,
   isTaskTransferProbes,
+  waveformHash,
 } from "../dist/rtl-execution.js";
+import { VerilatorDesign, verilatorTreeFile } from "../dist/verilator.js";
 import { instrumentScheduler } from "./verilator-scheduler.mjs";
 
 const identifier = /^[A-Za-z_$][\w$]*$/;
@@ -28,6 +42,53 @@ const instancePath =
   /^[A-Za-z_$][\w$]*(?:\[-?\d+\])?(?:\.[A-Za-z_$][\w$]*(?:\[-?\d+\])?)*$/;
 const hash = /^[a-f0-9]{64}$/;
 const digest = (data) => createHash("sha256").update(data).digest("hex");
+const nbaIndexTagCount = 8;
+
+function packedWidth(dimensions, prefix = 0) {
+  return dimensions.slice(prefix).reduce(
+    (width, [left, right]) => width * (Math.abs(left - right) + 1), 1,
+  );
+}
+
+function capturedPackedIndex(selector, operands) {
+  const name = packedExecutionIndexOperand(selector);
+  return name && operands.has(name) ? operands.get(name) + selector.slice(name.length) : selector;
+}
+
+function packedPartSuffix(part) {
+  return part ? (part.ascendingIndices ? "+:" : "-:") + part.width : "";
+}
+
+function packedLeftHandSide(base, { selectors, part }, operands = new Map()) {
+  return base + selectors.map((selector, axis) => "[" + capturedPackedIndex(selector, operands) +
+    (axis === selectors.length - 1 ? packedPartSuffix(part) : "") + "]").join("");
+}
+
+function packedIndexDeclaration({ selectors, dimensions, part }, operands, name) {
+  const indices = selectors.map(selector => capturedPackedIndex(selector, operands));
+  const valid = [];
+  const offsets = [];
+  for (const [i, index] of indices.entries()) {
+    const [left, right] = dimensions[i];
+    // Widen before converting so every unsigned index remains nonnegative.
+    const value = "$signed(($bits(" + index + ") + 1)'(" + index + "))";
+    let delta = left >= right ? value + " - (" + right + ")" : right + " - " + value;
+    valid.push(value + " >= " + Math.min(left, right), value + " <= " + Math.max(left, right));
+    if (part && i === indices.length - 1 && (left >= right) !== part.ascendingIndices) {
+      delta += " - " + (part.width - 1);
+    }
+    offsets.push("(" + delta + ") * " + packedWidth(dimensions, i + 1));
+  }
+  if (part) {
+    // VCS may still modify storage when a part-select base is outside its axis.
+    // Keep the original assignment without a tag when the layout is uncertain.
+    return "automatic string " + name + " = (" + valid.join(" && ") +
+      ") === 1'b1 ? $sformatf(\"%0d\", 64'(" + offsets.join(" + ") + ")) : \"?\";";
+  }
+  return "automatic logic signed [63:0] " + name + " = " +
+    (valid.length ? "(" + valid.join(" && ") + ") ? (" + offsets.join(" + ") + ") : " +
+      packedWidth(dimensions) : "(" + offsets.join(" + ") + ")") + ";";
+}
 
 function offset(lineStarts, position) {
   if (
@@ -44,7 +105,7 @@ function offset(lineStarts, position) {
   return offset;
 }
 
-async function generate(mapsFile, output, externalFile, vcsNba = false) {
+async function generate(mapsFile, output, externalFile, vcsNba = false, liveScale) {
   const maps = JSON.parse(await readFile(mapsFile, "utf8"));
   if (!Array.isArray(maps) || !maps.length)
     throw Error("Supply an array of execution maps.");
@@ -55,6 +116,18 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
   const seen = new Set();
   const externalAssignments = new Set();
   const fileReads = new Map();
+  const registerFile = (filename, sha256) => {
+    const file = files.get(filename) ?? {
+      replacements: new Map(),
+      processes: new Map(),
+      modports: new Map(),
+      calls: new Map(),
+      sha256,
+    };
+    if (file.sha256 !== sha256) throw Error("Conflicting source hashes for " + filename);
+    files.set(filename, file);
+    return file;
+  };
   if (externalFile) {
     const external = JSON.parse(await readFile(externalFile, "utf8"));
     if (
@@ -140,17 +213,58 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         kind,
         processBody,
         branches = [],
+        frameLocals: mappedLocals,
         targetRange,
         targetIndex,
         targetIndexedPart,
+        packedTarget,
+        indexedTags,
         sampleOperands,
         sampleGuards,
         guardEntries,
         arrayElement,
         modport,
         macro,
+        macroRewrite,
       } = entry;
+      const frameLocals = liveScale ? mappedLocals : undefined;
+      if (frameLocals !== undefined && (
+          !frameLocals || typeof frameLocals.routine !== "string" ||
+          !/^[A-Za-z_$][\w$]{0,127}$/.test(frameLocals.routine) ||
+          !Array.isArray(frameLocals.names) || !frameLocals.names.length || frameLocals.names.length > 64 ||
+          new Set(frameLocals.names).size !== frameLocals.names.length ||
+          !frameLocals.names.every(name => typeof name === "string" && /^[A-Za-z_][\w$]{0,127}$/.test(name)) ||
+          (frameLocals.widths !== undefined &&
+            (!frameLocals.widths || typeof frameLocals.widths !== "object" ||
+              Array.isArray(frameLocals.widths) ||
+              Object.keys(frameLocals.widths).length !== frameLocals.names.length ||
+              !frameLocals.names.every(name => Object.hasOwn(frameLocals.widths, name) &&
+                Number.isSafeInteger(frameLocals.widths[name]) &&
+                frameLocals.widths[name] >= 1 && frameLocals.widths[name] <= 4096))) ||
+          (frameLocals.shapes !== undefined && !isLocalOperandShapes(frameLocals.shapes, frameLocals.widths)) || macro))
+        throw Error("Invalid Verilator local variable probe.");
       const arraySelector = arrayElement?.selector;
+      if (indexedTags !== undefined && (indexedTags !== true || !vcsNba ||
+          kind !== "nonblocking" || word !== undefined ||
+          !(targetIndex || (Array.isArray(packedTarget?.selectors) &&
+            packedTarget.selectors.some(packedExecutionIndexOperand)))))
+        throw Error("Indexed NBA tags require a dynamic packed write.");
+      if (packedTarget !== undefined) {
+        const { selectors, dimensions, part } = packedTarget ?? {};
+        if (!vcsNba || !["blocking", "nonblocking"].includes(kind) || targetIndex || targetRange ||
+            arrayElement || !Array.isArray(selectors) || !Array.isArray(dimensions) ||
+            dimensions.length < 2 || dimensions.length > 8 ||
+            !selectors.length || selectors.length > dimensions.length ||
+            !selectors.every(value => typeof value === "string" &&
+              (packedExecutionIndexOperand(value) || /^-?\d{1,10}$/.test(value))) ||
+            !dimensions.every(range => Array.isArray(range) && range.length === 2 &&
+              range.every(bound => Number.isInteger(bound) && Math.abs(bound) <= 0x7fffffff)) ||
+            packedWidth(dimensions) > 4096 ||
+            (part !== undefined && (!part || typeof part.ascendingIndices !== "boolean" ||
+              !Number.isSafeInteger(part.width) || part.width < 1 ||
+              part.width * packedWidth(dimensions, selectors.length) > 4096)))
+          throw Error("A packed VCS probe target requires a validated layout and simple coordinate indices.");
+      }
       if (
         word === undefined
           ? arrayElement !== undefined
@@ -163,22 +277,23 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         throw Error(
           "Select a VCS array word write with a fixed packed range or a whole word.",
         );
+      const packedSelectors = packedTarget?.selectors.map(packedExecutionIndexOperand).filter(Boolean) ?? [];
       if (
         sampleOperands !== undefined &&
         (!vcsNba ||
           (kind !== "nonblocking" && kind !== "blocking") ||
-          targetIndex !== undefined ||
           !Array.isArray(sampleOperands) ||
           !sampleOperands.length ||
           sampleOperands.length > 8 ||
           new Set(sampleOperands).size !== sampleOperands.length ||
+          new Set([...sampleOperands, ...packedSelectors, ...(targetIndex ? [targetIndex] : [])]).size > 8 ||
           !sampleOperands.every(
             (name) =>
               typeof name === "string" && /^[A-Za-z_][\w$]{0,63}$/.test(name),
           ))
       )
         throw Error(
-          "VCS operand capture requires up to eight distinct local operands on a fixed assignment.",
+          "VCS operand capture requires up to eight distinct local operands on a supported assignment.",
         );
       if (
         sampleGuards !== undefined &&
@@ -186,7 +301,10 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
           !Array.isArray(sampleGuards) ||
           !sampleGuards.length ||
           new Set(sampleGuards).size !== sampleGuards.length ||
-          new Set([...(sampleOperands ?? []), ...sampleGuards]).size > 8 ||
+          new Set([
+            ...(sampleOperands ?? []), ...sampleGuards, ...packedSelectors,
+            ...(targetIndex && sampleOperands ? [targetIndex] : []),
+          ]).size > 8 ||
           !sampleGuards.every(
             (name) =>
               typeof name === "string" && /^[A-Za-z_][\w$]{0,63}$/.test(name),
@@ -211,8 +329,20 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
                 typeof entry.takenWhenTrue !== "boolean") ||
               (entry.caseBody !== undefined &&
                 (typeof entry.caseBody?.defaultBranch !== "boolean" ||
-                  entry.takenWhenTrue !== undefined ||
-                  entry.names.length !== 1)) ||
+                  (entry.caseBody.wrapBlock !== undefined && entry.caseBody.wrapBlock !== true) ||
+                  (entry.caseBody.moduleRead !== undefined && entry.caseBody.moduleRead !== true) ||
+                  (entry.caseBody.wrapBlock && entry.caseBody.moduleRead) ||
+                  (entry.caseBody.localCaptureScope !== undefined &&
+                    (!entry.caseBody.localCaptureScope?.first || !entry.caseBody.localCaptureScope?.last ||
+                      entry.caseBody.wrapBlock || entry.caseBody.moduleRead)) ||
+                  (entry.caseBody.localCaptureIfs !== undefined &&
+                    (!entry.caseBody.localCaptureScope || !Array.isArray(entry.caseBody.localCaptureIfs) ||
+                      !entry.caseBody.localCaptureIfs.length || entry.caseBody.localCaptureIfs.length > 8 ||
+                      entry.caseBody.localCaptureIfs.some(guard =>
+                        !guard?.first || !guard.last || !Array.isArray(guard.names) ||
+                        !guard.names.length || guard.names.some(name => !sampleGuards.includes(name)) ||
+                        (guard.takenWhenTrue !== undefined && guard.takenWhenTrue !== false)))) ||
+                  entry.takenWhenTrue !== undefined)) ||
               (entry.wait !== undefined &&
                 ((entry.wait !== true && entry.wait !== "standalone") ||
                   entry.caseBody !== undefined ||
@@ -220,7 +350,8 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
               new Set(entry.names).size !== entry.names.length ||
               entry.names.some((name) => !sampleGuards.includes(name)),
           ) ||
-          guardEntries.reduce((count, entry) => count + entry.names.length, 0) >
+          guardEntries.reduce((count, entry) => count + entry.names.length +
+            (entry.caseBody?.localCaptureIfs?.reduce((total, guard) => total + guard.names.length, 0) ?? 0), 0) >
             8)
       )
         throw Error("Invalid VCS guard entry capture.");
@@ -242,6 +373,26 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
           macro.definition?.sha256 !== source.sha256)
       )
         throw Error("Invalid Verilator macro source mapping.");
+      if (macroRewrite !== undefined && (
+        !vcsNba || kind !== "nonblocking" || word !== undefined || modport ||
+        !source.macro || !identifier.test(source.macro.name ?? "") ||
+        !hash.test(source.macro.definition?.sha256 ?? "") ||
+        !source.macro.definition?.file || !macroRewrite ||
+        (macroRewrite.invocation !== undefined && !identifier.test(macroRewrite.invocation)) ||
+        !Number.isInteger(macroRewrite.length) || macroRewrite.length < 2 ||
+        typeof macroRewrite.lhs !== "string" ||
+        typeof macroRewrite.prefix !== "string" ||
+        !/^always(?:_ff)?\s+@\s*\(/.test(macroRewrite.prefix) ||
+        typeof macroRewrite.rhs !== "string" || !macroRewrite.rhs.trim() ||
+        typeof macroRewrite.suffix !== "string" ||
+        (macroRewrite.site === undefined
+          ? source.macro.statementOffset !== undefined
+          : (!macroRewrite.site ||
+            !Number.isSafeInteger(macroRewrite.site.process) || macroRewrite.site.process < 0 ||
+            !Number.isSafeInteger(macroRewrite.site.statement) ||
+            macroRewrite.site.statement <= macroRewrite.site.process ||
+            source.macro.statementOffset !== macroRewrite.site.statement))
+      )) throw Error("Invalid VCS macro source mapping.");
       if (
         targetRange !== undefined &&
         (!vcsNba ||
@@ -311,15 +462,9 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         );
       seen.add(statementId);
       const filename = path.resolve(source.file);
-      const file = files.get(filename) ?? {
-        replacements: new Map(),
-        processes: new Map(),
-        modports: new Map(),
-        sha256: source.sha256,
-      };
-      if (file.sha256 !== source.sha256)
-        throw Error("Conflicting source hashes for " + filename);
-      files.set(filename, file);
+      if (liveScale && /[\x00-\x1f]/.test(filename))
+        throw Error("Live statement probes require source paths without control characters.");
+      const file = registerFile(filename, source.sha256);
       if (modport) {
         const key = digest(
           JSON.stringify([source.sha256, source.line, source.column]),
@@ -368,9 +513,14 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         continue;
       }
       const site = digest(
-        JSON.stringify([source.sha256, source.line, source.column, map.signal]),
+        JSON.stringify([source.sha256, source.line, source.column, map.signal,
+          ...(macroRewrite?.site ? [macroRewrite.site.statement] : [])]),
       );
       const previous = file.replacements.get(site);
+      if (frameLocals && previous?.frameLocals &&
+          (frameLocals.routine !== previous.frameLocals.routine ||
+            JSON.stringify(frameLocals.names) !== JSON.stringify(previous.frameLocals.names)))
+        throw Error("Conflicting local variable probes in " + filename + ":" + source.line);
       if (
         previous &&
         (JSON.stringify(previous.sampleOperands) !==
@@ -378,7 +528,10 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
           JSON.stringify(previous.sampleGuards) !==
             JSON.stringify(sampleGuards) ||
           JSON.stringify(previous.guardEntries) !==
-            JSON.stringify(guardEntries))
+            JSON.stringify(guardEntries) ||
+          JSON.stringify(previous.packedTarget) !== JSON.stringify(packedTarget) ||
+          previous.indexedTags !== indexedTags ||
+          JSON.stringify(previous.macroRewrite) !== JSON.stringify(macroRewrite))
       )
         throw Error(
           "Conflicting operand capture options for " +
@@ -403,10 +556,14 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         source,
         operator,
         macro,
+        macroRewrite,
         kind,
+        frameLocals: frameLocals ?? previous?.frameLocals,
         targetRange,
         targetIndex,
         targetIndexedPart,
+        packedTarget,
+        indexedTags,
         sampleOperands,
         sampleGuards,
         guardEntries,
@@ -415,7 +572,13 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
           externalAssignments.has(statementId) ||
           file.replacements.get(site)?.recordExternal,
       });
-      statements[statementId] = macro ? { ...source, macro } : source;
+      statements[statementId] = macro
+        ? { ...source, macro }
+        : frameLocals?.widths ? {
+          ...source,
+          localWidths: frameLocals.widths,
+          ...(frameLocals.shapes ? { localShapes: frameLocals.shapes } : {}),
+        } : source;
       sites.push({
         site,
         instance: map.instance,
@@ -423,9 +586,12 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         statementId,
         processId,
         kind,
+        ...(frameLocals ? { frameLocals } : {}),
         ...(targetRange ? { targetRange } : {}),
         ...(targetIndex ? { targetIndex } : {}),
         ...(targetIndexedPart ? { targetIndexedPart } : {}),
+        ...(packedTarget ? { packedTarget } : {}),
+        ...(indexedTags ? { indexedTags } : {}),
         ...(sampleOperands ? { sampleOperands } : {}),
         ...(sampleGuards ? { sampleGuards } : {}),
         ...(guardEntries ? { guardEntries } : {}),
@@ -444,6 +610,27 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         processSites.set(site, bySite);
       }
     }
+    if (!liveScale || map.callSites === undefined) continue;
+    if (!Array.isArray(map.callSites)) throw Error("Expected an array of Verilator call sites.");
+    for (const call of map.callSites) {
+      if (typeof call?.file !== "string" || !call.file ||
+          !hash.test(call.sha256 ?? "") || typeof call.assignment !== "boolean" ||
+          typeof call.caller !== "string" || !call.caller || call.caller.length > 4096 ||
+          /[\x00-\x1f]/.test(call.caller) || !identifier.test(call.callee ?? ""))
+        throw Error("Invalid Verilator call site.");
+      const filename = path.resolve(call.file);
+      if (Buffer.byteLength(filename) > 4096 || /[\x00-\x1f]/.test(filename))
+        throw Error("Verilator call probes require a valid source path.");
+      const file = registerFile(filename, call.sha256);
+      const key = JSON.stringify([call.startLine, call.startColumn]);
+      const previous = file.calls.get(key);
+      const location = { ...call, file: filename };
+      if (previous && JSON.stringify(previous.location) !== JSON.stringify(location))
+        throw Error("Conflicting Verilator call locations in " + filename);
+      const instances = previous?.instances ?? new Set();
+      instances.add(map.instance);
+      file.calls.set(key, { location, instances });
+    }
   }
   for (const assignment of externalAssignments)
     if (!seen.has(assignment))
@@ -454,6 +641,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
     "wave_workbench_probe.sv",
     "wave_workbench_probes.h",
     "execution-probes.json",
+    ...(liveScale ? ["execution-source.jsonl"] : []),
   ]);
   for (const [filename, file] of files) {
     const bytes = await readFile(filename);
@@ -467,10 +655,31 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       text.length,
     ];
     const edits = [];
+    const macroEdits = new Map();
     const nbaDeclarations = new Map();
     const nbaGroups = new Map();
     const arrayWrites = new Map();
     const guardLocals = new Map();
+    const guardWraps = new Map();
+    const guardReaders = new Map();
+    const caseSnapshots = new Map();
+    const calls = new Map();
+    for (const { location, instances } of file.calls.values()) {
+      const start = offset(lineStarts, { line: location.startLine, column: location.startColumn });
+      const end = synchronousCallEnd(lexical, start, offset(lineStarts, location),
+        location.callee, location.assignment);
+      if (!end) throw Error("Source does not match the synchronous call at " + filename + ":" + location.line);
+      const site = digest(JSON.stringify(location));
+      const scope = '$sformatf("%m")';
+      const enter = "wave_workbench_probe::wave_workbench_call_enter_scoped(" +
+        [JSON.stringify(site), scope, ...[location.caller, location.callee, filename, location.line, location.column]
+          .map(value => JSON.stringify(value))].join(", ") + ");";
+      const leave = "wave_workbench_probe::wave_workbench_call_leave_scoped(" +
+        [JSON.stringify(site), scope, JSON.stringify(location.callee)].join(", ") + ");";
+      calls.set(start, { end, enter, leave });
+      for (const instance of instances)
+        sites.push({ site, instance, processId: "", statementId: "", signal: "", kind: "call" });
+    }
     if (vcsNba) {
       for (const write of file.replacements.values()) {
         if (write.kind !== "nonblocking") continue;
@@ -482,11 +691,11 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         nbaGroups.set(key, group);
       }
       for (const { headerEnd, writes } of nbaGroups.values()) {
-        const declarations = nbaDeclarations.get(headerEnd) ?? new Set();
+        const declarations = nbaDeclarations.get(headerEnd) ?? new Map();
         for (const [tag, group] of groupVcsNbaTags(writes)) {
           if (lexical.includes(tag))
             throw Error("NBA probe variable already exists in " + filename);
-          declarations.add(tag);
+          declarations.set(tag, group[0].indexedTags);
           for (const write of group) nbaTags.set(write.site, tag);
         }
         nbaDeclarations.set(headerEnd, declarations);
@@ -498,10 +707,14 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       source,
       operator,
       macro,
+      macroRewrite,
       kind,
+      frameLocals,
       targetRange,
       targetIndex,
       targetIndexedPart,
+      packedTarget,
+      indexedTags,
       sampleOperands,
       sampleGuards,
       guardEntries,
@@ -513,9 +726,26 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       const start = offset(lineStarts, source);
       const op = offset(lineStarts, operator);
       const token = kind === "blocking" ? "=" : "<=";
-      const expanded =
+      if (macroRewrite) {
+        const { definition, wrapperDefinitions = [] } = source.macro;
+        if (!Array.isArray(wrapperDefinitions))
+          throw Error("Invalid VCS wrapper definition mapping.");
+        for (const position of [definition, ...wrapperDefinitions]) {
+          if (!position?.file || !hash.test(position.sha256 ?? ""))
+            throw Error("Invalid VCS macro source mapping.");
+          if (digest(await readFile(position.file)) !== position.sha256)
+            throw Error("Macro definition changed since mapping " + position.file);
+        }
+        const invocation = text.slice(start, start + macroRewrite.length);
+        const macroName = macroRewrite.invocation ?? source.macro.name;
+        if (/^`([A-Za-z_$][\w$]*)\s*\(/.exec(invocation)?.[1] !== macroName || invocation.at(-1) !== ")")
+          throw Error("Macro invocation changed since mapping " + filename);
+      }
+      const expanded = macroRewrite ??
+        (
         macro &&
-        simpleAssignmentMacro(text.split(/\r?\n/), source.line, source.column);
+        simpleAssignmentMacro(text.split(/\r?\n/), source.line, source.column)
+        );
       if (
         macro &&
         (!expanded ||
@@ -535,7 +765,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         ? start + expanded.length - 1
         : lexical.indexOf(";", op + token.length);
       const left =
-        expanded?.lhs ?? lexical.slice(start, op).trim().replace(/\s+/g, "");
+        (expanded?.lhs ?? lexical.slice(start, op)).replace(/\s+/g, "");
       const base =
         arraySelector === undefined
           ? signal
@@ -553,17 +783,17 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
           targetIndexedPart.width
         : "";
       if (
-        !expanded &&
-        (op <= start ||
-          !(
+        !(
             selection ?? [
+              packedTarget
+                ? packedLeftHandSide(base, packedTarget)
+                :
               targetIndex
                 ? base + "[" + targetIndex + indexedSuffix + "]"
                 : base,
             ]
           ).includes(left) ||
-          !lexical.startsWith(token, op) ||
-          end < 0)
+        (!expanded && (op <= start || !lexical.startsWith(token, op) || end < 0))
       )
         throw Error(
           "Source does not match a complete assignment at " +
@@ -572,31 +802,35 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
             source.line,
         );
       const originalRhs = expanded?.rhs ?? text.slice(op + token.length, end);
+      const call = calls.get(start);
+      if (call) {
+        if (call.end !== end + 1) throw Error("Overlapping call and assignment in " + filename);
+        calls.delete(start);
+      }
+      const lexicalRhs = macroRewrite ? codeOnly(originalRhs) : lexical.slice(op + token.length, end);
       let rhs = vcsNba ? originalRhs : originalRhs.trim();
       const descriptor =
         fileRead &&
         /^\s*\$fgetc\s*\(\s*([A-Za-z_][\w$]*)\s*\)\s*$/.exec(
-          lexical.slice(op + token.length, end),
+          lexicalRhs,
         )?.[1];
       if (
         fileRead &&
-        (kind !== "blocking" || !descriptor || targetRange || targetIndex)
+        (kind !== "blocking" || !descriptor || targetRange || targetIndex || packedTarget)
       )
         throw Error(
           "File reads require a blocking whole-variable assignment from $fgetc with a simple descriptor.",
         );
       if (
         !rhs.trim() ||
-        (!expanded && /[`#]/.test(lexical.slice(op + token.length, end)))
+        ((!expanded || macroRewrite) && /[`#]/.test(lexicalRhs))
       )
         throw Error(
           "Select an assignment without macros or intra-assignment delays.",
         );
       if (
-        (targetIndex || arraySelector !== undefined) &&
-        /(?:[\w$]\s*\(|\+\+|--|(?<![=!<>])=(?!=))/.test(
-          lexical.slice(op + token.length, end),
-        )
+        (targetIndex || packedTarget || arraySelector !== undefined) &&
+        /(?:[\w$]\s*\(|\+\+|--|(?<![=!<>])=(?!=))/.test(lexicalRhs)
       )
         throw Error(
           "Select a dynamic or array word assignment with a side-effect-free RHS.",
@@ -611,6 +845,9 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         lineStarts,
         start,
         guardLocals,
+        guardWraps,
+        guardReaders,
+        caseSnapshots,
         filename,
       );
       if (arraySelector !== undefined) {
@@ -663,6 +900,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         continue;
       }
       const operandLocals = new Map();
+      const savedIndex = (targetIndex || packedTarget) && sample + "_index";
       if (sampleOperands) {
         const expression = vscOperandExpression(originalRhs);
         if (
@@ -672,17 +910,23 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
           !expression.names.every((name) => sampleOperands.includes(name))
         )
           throw Error(
-            "Operand capture requires a supported expression that reads each listed local once.",
+            "Operand capture requires a supported expression using the listed local signals.",
           );
         for (const [index, name] of expression.names.entries())
-          operandLocals.set(name, sample + "_operand_" + index);
+          operandLocals.set(name, name === targetIndex ? savedIndex : sample + "_operand_" + index);
         rhs = expression.code.replace(/[A-Za-z_][\w$]*/g, (name) =>
           operandLocals.get(name),
         );
       }
+      if (targetIndex && sampleOperands) operandLocals.set(targetIndex, savedIndex);
       for (const name of sampleGuards ?? [])
         if (!operandLocals.has(name))
           operandLocals.set(name, sample + "_operand_" + operandLocals.size);
+      for (const selector of packedTarget?.selectors ?? []) {
+        const name = packedExecutionIndexOperand(selector);
+        if (name && !operandLocals.has(name))
+          operandLocals.set(name, sample + "_operand_" + operandLocals.size);
+      }
       const operandArguments = operandLocals.size
         ? ", $sformatf(" +
           JSON.stringify(
@@ -703,29 +947,36 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         vcsGuardArguments(entryValues) +
         ");";
       const probe = (value, committed) =>
-        "wave_workbench_probe::wave_workbench_write(" +
+        "wave_workbench_probe::wave_workbench_write" + (liveScale ? "_scoped(" : "(") +
         JSON.stringify(site) +
+        (liveScale ? ', $sformatf("%m")' : "") +
         ', $sformatf("%b", ' +
         value +
         "), " +
         committed +
         ");";
-      const savedIndex = targetIndex && sample + "_index";
       const sampledNbaIndex =
         kind === "nonblocking" && savedIndex && operandLocals.size;
       const guardArguments = vcsGuardArguments(entryValues);
-      const savedTarget = savedIndex
+      const savedTarget = packedTarget
+        ? packedLeftHandSide(signal, packedTarget, operandLocals)
+        : savedIndex
         ? signal + "[" + savedIndex + indexedSuffix + "]"
         : left;
       const indexedBlocking = kind === "blocking" && !!savedIndex;
+      const blockingPart = targetIndexedPart || packedTarget;
+      const indexText = packedTarget?.part ? savedIndex : '$sformatf("%0d", ' + savedIndex + ")";
+      const packedLeft = packedTarget
+        ? packedWidth(packedTarget.dimensions) - 1
+        : "$left(" + signal + ")";
       const blockingPartProbe = (committed) =>
         "wave_workbench_probe::wave_workbench_blocking_write_part(" +
         [
           JSON.stringify(site),
           '$sformatf("%b", ' + sample + ")",
-          '$sformatf("%0d", ' + savedIndex + ")",
-          "$left(" + signal + ")",
-          "$right(" + signal + ")",
+          indexText,
+          packedLeft,
+          packedTarget ? 0 : "$right(" + signal + ")",
           committed,
           committed ? '$sformatf("%b", ' + signal + ")" : '""',
         ].join(", ") +
@@ -759,26 +1010,47 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       let write = savedTarget + " " + token + " " + sample + ";";
       let nbaToken;
       if (kind === "nonblocking" && vcsNba) {
-        const tag = nbaTags.get(site);
         nbaToken = sample + "_ordinal";
+        const tag = nbaTags.get(site) +
+          (indexedTags ? "[" + nbaToken + " % " + nbaIndexTagCount + "]" : "");
+        const taggedWrite = "{ " + savedTarget + ", " + tag + " } <= { " +
+          sample + ", " + nbaToken + " };";
+        let observedWrite = taggedWrite;
+        if (targetIndexedPart) {
+          const base = "$signed(64'(" + savedIndex + "))";
+          const delta = targetIndexedPart.width - 1;
+          const first = targetIndexedPart.ascendingIndices ? base : base + " - " + delta;
+          const last = targetIndexedPart.ascendingIndices ? base + " + " + delta : base;
+          // VCS can drop an in-range write when a partially clipped vector is
+          // part of the tag concatenation. Schedule the original write first.
+          observedWrite = "begin if (" + first + " < $low(" + signal + ") || " +
+            last + " > $high(" + signal + ")) begin " + write + " " +
+            tag + " <= " + nbaToken + "; end else " + taggedWrite + " end";
+        }
         write =
           "if (" +
           nbaToken +
-          " != 0) { " +
-          savedTarget +
-          ", " +
-          tag +
-          " } <= { " +
-          sample +
-          ", " +
-          nbaToken +
-          " }; else " +
+          " != 0) " +
+          observedWrite +
+          " else " +
           write;
       }
+      const localArguments = frameLocals ? ", " + JSON.stringify(frameLocals.routine) + ", $sformatf(" +
+        JSON.stringify(frameLocals.names.map(name => name + "=%b").join(",")) + ", " +
+        frameLocals.names.join(", ") + ")" : "";
       const replacement = [
+        ...(liveScale ? [
+          "begin",
+          "wave_workbench_probe::" + (frameLocals
+            ? "wave_workbench_statement_entry_locals("
+            : "wave_workbench_statement_entry_scoped(") +
+            JSON.stringify(site) + ', $sformatf("%m"), ' +
+            [filename, source.line, source.column].map(value => JSON.stringify(value)).join(", ") +
+            localArguments + ");",
+        ] : []),
         "begin",
         ...vcsGuardDeclarations(bareCaptures),
-        ...(savedIndex
+        ...(targetIndex
           ? [
               "automatic type(" +
                 targetIndex +
@@ -790,15 +1062,17 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
             ]
           : []),
         ...Array.from(
-          operandLocals,
+          [...operandLocals].filter(([, local]) => local !== savedIndex),
           ([name, local]) =>
             "automatic type(" + name + ") " + local + " = " + name + ";",
         ),
+        ...(packedTarget ? [packedIndexDeclaration(packedTarget, operandLocals, savedIndex)] : []),
         "automatic type(" +
           savedTarget +
           ") " +
           sample +
-          (recordExternal ? ";" : " = " + rhs + ";"),
+          (recordExternal || call ? ";" : " = " + rhs + ";"),
+        ...(call ? [call.enter, sample + " = " + rhs + ";", call.leave] : []),
         ...(descriptor
           ? [
               "automatic int " + sample + "_offset;",
@@ -845,14 +1119,14 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
                 ', $sformatf("%b", ' +
                 sample +
                 ")" +
-                (savedIndex ? ', $sformatf("%0d", ' + savedIndex + ")" : "") +
+                (savedIndex ? ", " + indexText : "") +
                 operandArguments +
                 (guardArguments || (sampledNbaIndex ? ', ""' : "")) +
                 ");",
             ]
           : [
               indexedBlocking
-                ? targetIndexedPart
+                ? blockingPart
                   ? blockingPartProbe(0)
                   : indexedProbe(sample, 0)
                 : operandLocals.size
@@ -863,14 +1137,27 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         ...(kind === "blocking"
           ? [
               indexedBlocking
-                ? targetIndexedPart
+                ? blockingPart
                   ? blockingPartProbe(1)
                   : indexedProbe(savedTarget, 1)
                 : probe(left, 1),
             ]
           : []),
         "end",
+        ...(liveScale ? ["end"] : []),
       ].join(vcsNba ? " " : "\n");
+      if (macroRewrite) {
+        const before = macroRewrite.prefix + " ";
+        const after = macroRewrite.suffix ? " " + macroRewrite.suffix : "";
+        const original = macroRewrite.lhs + " <= " + originalRhs + " ;";
+        const expansion = before + original + after;
+        const invocation = macroEdits.get(start) ?? { end: end + 1, expansion, edits: [] };
+        if (invocation.end !== end + 1 || invocation.expansion !== expansion)
+          throw Error("Conflicting expansions for the selected macro in " + filename);
+        invocation.edits.push({ start: before.length, end: before.length + original.length, replacement });
+        macroEdits.set(start, invocation);
+        continue;
+      }
       edits.push(
         wrapStandaloneWait(
           text,
@@ -890,6 +1177,22 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
           standaloneWait,
         ),
       );
+    }
+    for (const [start, { end, enter, leave }] of calls)
+      edits.push({ start, end, replacement: "begin " + enter + " " + text.slice(start, end) + " " + leave + " end" });
+    for (const [start, invocation] of macroEdits) {
+      const { end, expansion } = invocation;
+      let replacement = expansion;
+      let previous = expansion.length;
+      for (const edit of invocation.edits.sort((a, b) => b.start - a.start)) {
+        if (edit.end > previous)
+          throw Error("Selected macro assignments overlap in " + filename);
+        replacement = replacement.slice(0, edit.start) + edit.replacement + replacement.slice(edit.end);
+        previous = edit.start;
+      }
+      // Keep source lines stable for modules and statements after the invocation.
+      replacement += "\n".repeat(text.slice(start, end).match(/\n/g)?.length ?? 0);
+      edits.push({ start, end, replacement });
     }
     for (const write of arrayWrites.values())
       edits.push(
@@ -957,18 +1260,45 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       });
     }
     for (const [position, captures] of guardLocals) {
+      const wrapEnd = guardWraps.get(position);
       edits.push({
         start: position,
         end: position,
-        replacement: " " + vcsGuardDeclarations(captures).join(" "),
+        replacement: (wrapEnd === undefined ? " " : "begin ") +
+          vcsGuardDeclarations(captures, guardReaders).join(" ") + " ",
       });
+      if (wrapEnd !== undefined)
+        edits.push({ start: wrapEnd, end: wrapEnd, replacement: " end " });
     }
+    const readersByModule = new Map();
+    for (const { moduleEnd, name, operand } of guardReaders.values()) {
+      if (moduleEnd === undefined) continue;
+      const declarations = readersByModule.get(moduleEnd) ?? [];
+      declarations.push(` function automatic string ${name}(); return $sformatf("%b", ${operand}); endfunction `);
+      readersByModule.set(moduleEnd, declarations);
+    }
+    for (const [position, declarations] of readersByModule)
+      edits.push({ start: position, end: position, replacement: declarations.join("") });
+    const snapshotsByPosition = new Map();
+    for (const { declarations, statement, operands } of caseSnapshots.values()) {
+      const locals = snapshotsByPosition.get(declarations) ?? [];
+      const samples = snapshotsByPosition.get(statement) ?? [];
+      for (const [operand, name] of operands) {
+        locals.push(` automatic string ${name}; `);
+        samples.push(` ${name} = $sformatf("%b", ${operand}); `);
+      }
+      snapshotsByPosition.set(declarations, locals);
+      snapshotsByPosition.set(statement, samples);
+    }
+    for (const [position, statements] of snapshotsByPosition)
+      edits.push({ start: position, end: position, replacement: statements.join("") });
     for (const [offset, declarations] of nbaDeclarations)
       edits.push({
         start: offset,
         end: offset,
         replacement: [...declarations]
-          .map((tag) => " bit [63:0] " + tag + ";")
+          .map(([tag, indexed]) => " bit [63:0] " + tag +
+            (indexed ? " [0:" + (nbaIndexTagCount - 1) + "]" : "") + ";")
           .join(""),
       });
     for (const [site, { body, kind }] of file.processes) {
@@ -988,8 +1318,9 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         replacement:
           "wave_workbench_probe::wave_workbench_" +
           kind +
-          "(" +
+          (liveScale ? "_scoped(" : "(") +
           JSON.stringify(site) +
+          (liveScale ? ', $sformatf("%m")' : "") +
           ");\n",
       });
       for (const [instance, processId] of processSites.get(site)) {
@@ -1030,6 +1361,10 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       if (nbaTags.has(site.site)) site.nbaTag = nbaTags.get(site.site);
     }
   const hasModports = sites.some(({ owner }) => owner);
+  const hasBlockingParts = sites.some(
+    ({ kind, targetIndexedPart, packedTarget }) =>
+      kind === "blocking" && (targetIndexedPart || packedTarget),
+  );
   const probeMap =
     JSON.stringify(
       {
@@ -1042,9 +1377,12 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       2,
     ) + "\n";
   const vcsMetadata = vcsNba
-    ? "#define WAVE_WORKBENCH_VCS_NBA_TAGS 1\n#define WAVE_WORKBENCH_VCS_PROBE_TARGETS { " +
+    ? "#define WAVE_WORKBENCH_VCS_NBA_TAGS 1\n" +
+      (sites.some(({ indexedTags }) => indexedTags)
+        ? "#define WAVE_WORKBENCH_NBA_INDEX_TAG_COUNT " + nbaIndexTagCount + "\n" : "") +
+      "#define WAVE_WORKBENCH_VCS_PROBE_TARGETS { " +
       sites
-        .map(({ nbaTag, targetRange, targetIndex, targetIndexedPart }) => {
+        .map(({ nbaTag, targetRange, targetIndex, targetIndexedPart, packedTarget, indexedTags }) => {
           const tag = nbaTag ? JSON.stringify(nbaTag) : "0";
           const delta = targetIndexedPart
             ? (targetIndexedPart.width - 1) *
@@ -1054,14 +1392,18 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
             "{ " +
             [
               tag,
-              targetIndex ? 2 : targetRange ? 1 : 0,
-              ...(targetRange ?? [delta, 0]),
+              packedTarget ? 3 : targetIndex ? 2 : targetRange ? 1 : 0,
+              ...(packedTarget
+                ? [(packedTarget.part?.width ?? 1) * packedWidth(packedTarget.dimensions, packedTarget.selectors.length) - 1, packedWidth(packedTarget.dimensions)]
+                : targetRange ?? [delta, 0]),
+              indexedTags ? 1 : 0,
             ].join(", ") +
             " }"
           );
         })
         .join(", ") +
-      " }\n"
+      " }\n" +
+      (hasBlockingParts ? "#define WAVE_WORKBENCH_VCS_BLOCKING_PARTS 1\n" : "")
     : "";
   const probeOwners = hasModports
     ? "#define WAVE_WORKBENCH_VCS_MODPORT_CALLBACKS 1\n#define WAVE_WORKBENCH_VCS_PROBE_OWNERS { " +
@@ -1077,19 +1419,38 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
       writeFile(path.join(output, file.name), file.contents),
     ),
     writeFile(path.join(output, "execution-probes.json"), probeMap),
+    ...(liveScale ? [writeFile(path.join(output, "execution-source.jsonl"), JSON.stringify({
+      format: "wave-workbench-execution",
+      schemaVersion: 1,
+      buildId: digest(probeMap),
+      waveformSha256: "0".repeat(64),
+      scale: liveScale,
+      statements,
+    }) + "\n")] : []),
     writeFile(
       path.join(output, "wave_workbench_probe.sv"),
       [
         "/* verilator lint_off TIMESCALEMOD */",
         "package wave_workbench_probe;",
         '  import "DPI-C" context function void wave_workbench_write(input string site, input string value, input bit committed);',
+        ...(liveScale ? [
+          '  import "DPI-C" context function void wave_workbench_statement_entry_scoped(input string site, input string scope_name, input string file, input int line, input int column);',
+          '  import "DPI-C" context function void wave_workbench_statement_entry_locals(input string site, input string scope_name, input string file, input int line, input int column, input string routine_name, input string values);',
+          '  import "DPI-C" context function void wave_workbench_write_scoped(input string site, input string scope_name, input string value, input bit committed);',
+          '  import "DPI-C" context function void wave_workbench_process_scoped(input string site, input string scope_name);',
+          '  import "DPI-C" context function void wave_workbench_branch_scoped(input string site, input string scope_name);',
+          '  import "DPI-C" function void wave_workbench_call_enter(input string caller, input string callee, input string file, input int line, input int column);',
+          '  import "DPI-C" function void wave_workbench_call_leave(input string callee);',
+          '  import "DPI-C" function void wave_workbench_call_enter_scoped(input string site, input string scope_name, input string caller, input string callee, input string file, input int line, input int column);',
+          '  import "DPI-C" function void wave_workbench_call_leave_scoped(input string site, input string scope_name, input string callee);',
+        ] : []),
         ...(vcsNba
           ? [
               '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate(input string site, input string value);',
               '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_index(input string site, input string value, input string index_value);',
               ...(sites.some(
-                ({ kind, targetIndex, sampleGuards }) =>
-                  kind === "nonblocking" && targetIndex && sampleGuards,
+                ({ kind, targetIndex, sampleOperands, sampleGuards, packedTarget }) =>
+                  kind === "nonblocking" && (packedTarget || (targetIndex && (sampleOperands || sampleGuards))),
               )
                 ? [
                     '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_index_sampled(input string site, input string value, input string index_value, input string operands, input string guards);',
@@ -1102,10 +1463,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
                     '  import "DPI-C" context function void wave_workbench_blocking_write_index(input string site, input string value, input string index_value, input int low_index, input int high_index, input bit committed, input string operands);',
                   ]
                 : []),
-              ...(sites.some(
-                ({ kind, targetIndexedPart }) =>
-                  kind === "blocking" && targetIndexedPart,
-              )
+              ...(hasBlockingParts
                 ? [
                     '  import "DPI-C" context function void wave_workbench_blocking_write_part(input string site, input string value, input string index_value, input int left, input int right, input bit committed, input string storage, input string operands, input string guards);',
                   ]
@@ -1172,6 +1530,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false) {
         '"\n' +
         vcsMetadata +
         probeOwners +
+        (liveScale ? "#define WAVE_WORKBENCH_VERILATOR_LIVE_STATEMENTS 1\n" : "") +
         sites
           .map(
             (site) =>
@@ -1243,22 +1602,23 @@ function groupVcsNbaTags(writes) {
     signal +
     (word === undefined ? "" : "_word_" + encode(word));
   const groups = new Map();
-  // Reuse a tag for identical lvalues. Distinct selections can be observed
-  // independently, even when their evaluated target bits overlap.
+  // VCS can commit distinct dynamic writes independently even when their
+  // runtime targets coincide. Fixed lvalues can coalesce within a process.
   for (const write of writes) {
     let tag = prefix;
-    if (write.targetRange) {
+    const dynamic = write.targetIndex !== undefined ||
+      write.packedTarget?.selectors.some(packedExecutionIndexOperand);
+    if (dynamic) {
+      tag += "_statement_" + write.site.slice(0, 16);
+    } else if (write.targetRange) {
       const low = Math.min(...write.targetRange);
       const high = Math.max(...write.targetRange);
       tag += "_" + encode(low) + "_" + encode(high);
-    } else if (write.targetIndex) {
-      const part = write.targetIndexedPart;
-      const selection = [
-        write.targetIndex,
-        part?.width,
-        part?.ascendingIndices,
-      ];
-      tag += "_dynamic_" + digest(JSON.stringify(selection)).slice(0, 16);
+    }
+    if (!dynamic && write.macroRewrite?.site) {
+      // A sibling process can commit this same selection in the same time slot.
+      const site = [write.source.line, write.source.column, write.macroRewrite.site.process];
+      tag += "_process_" + digest(JSON.stringify(site)).slice(0, 16);
     }
     const group = groups.get(tag) ?? [];
     group.push(write);
@@ -1267,14 +1627,17 @@ function groupVcsNbaTags(writes) {
   return groups;
 }
 
-function vcsGuardDeclarations(captures) {
-  return [...(captures ?? [])].flatMap(([name, local]) => [
-    "automatic type(" + name + ") " + local + " = " + name + ";",
-    "automatic longint unsigned " +
-      local +
-      "_tick = wave_workbench_probe::wave_workbench_guard_tick();",
-    `automatic longint unsigned ${local}_ordinal = wave_workbench_probe::wave_workbench_guard_next_ordinal();`,
-  ]);
+function vcsGuardDeclarations(captures, readers) {
+  return [...(captures ?? [])].flatMap(([name, local]) => {
+    const reader = readers?.get(local);
+    const value = reader ? reader.expression : name;
+    const type = reader ? "string" : `type(${name})`;
+    return [
+      `automatic ${type} ${local} = ${value};`,
+      `automatic longint unsigned ${local}_tick = wave_workbench_probe::wave_workbench_guard_tick();`,
+      `automatic longint unsigned ${local}_ordinal = wave_workbench_probe::wave_workbench_guard_next_ordinal();`,
+    ];
+  });
 }
 
 function vcsGuardCaptures(
@@ -1284,6 +1647,9 @@ function vcsGuardCaptures(
   lineStarts,
   assignment,
   guardLocals,
+  guardWraps,
+  guardReaders,
+  caseSnapshots,
   filename,
 ) {
   const bareCaptures = new Map();
@@ -1294,6 +1660,7 @@ function vcsGuardCaptures(
     const last = offset(lineStarts, entry.last);
     const takenWhenTrue = entry.takenWhenTrue !== false;
     const arm = entry.caseBody;
+    const selectorNames = arm && vcsCaseSelectorOperands(source.slice(first, last));
     const waitOperands =
       entry.wait && vcsWaitOperands(source.slice(first, last));
     if (
@@ -1312,7 +1679,7 @@ function vcsGuardCaptures(
         : entry.wait
           ? vcsWaitEntry(lexical, first, last, assignment)
           : arm
-            ? lexical.slice(first, last) === entry.names[0] &&
+            ? selectorNames?.every((name, index) => name === entry.names[index]) &&
               vcsCaseEntry(
                 lexical,
                 first,
@@ -1321,10 +1688,18 @@ function vcsGuardCaptures(
                 offset(lineStarts, arm.last),
                 assignment,
                 source,
+                arm.wrapBlock,
+                arm.moduleRead || !!arm.localCaptureScope,
               )
             : vcsGuardEntry(lexical, first, last, assignment, takenWhenTrue);
     if (!branch && !standalone)
       throw Error("VCS guard entry differs from its source map.");
+    if (branch?.wrapEnd !== undefined) {
+      const previousEnd = guardWraps.get(branch.at);
+      if (previousEnd !== undefined && previousEnd !== branch.wrapEnd)
+        throw Error("Conflicting VCS case arm ranges.");
+      guardWraps.set(branch.at, branch.wrapEnd);
+    }
     const captures = new Map(
       entry.names.map((name, index) => [
         name,
@@ -1333,13 +1708,66 @@ function vcsGuardCaptures(
           (entry.wait
             ? "_wait_"
             : arm
-              ? "_case_"
+              ? arm.moduleRead || arm.localCaptureScope ? "_case_" + branch.at + "_" : "_case_"
               : takenWhenTrue
                 ? "_"
                 : "_else_") +
           index,
       ]),
     );
+    if (arm?.moduleRead) {
+      const terminator = /\b(module|macromodule|endmodule)\b/g;
+      terminator.lastIndex = assignment;
+      const next = terminator.exec(lexical);
+      if (next?.[0] !== "endmodule")
+        throw Error("Cannot find the VCS case operand's module in " + filename);
+      for (const [operand, local] of captures) {
+        const name = local + "_read";
+        if (lexical.includes(name))
+          throw Error("Case operand reader already exists in " + filename);
+        guardReaders.set(local, { moduleEnd: next.index, name, operand, expression: name + "()" });
+      }
+    }
+    if (arm?.localCaptureScope) {
+      const predicates = (arm.localCaptureIfs ?? []).map(guard => {
+        const from = offset(lineStarts, guard.first);
+        const to = offset(lineStarts, guard.last);
+        const operands = vcsWaitOperands(source.slice(from, to));
+        if (!operands || operands.names.length !== guard.names.length ||
+            operands.names.some((name, index) => name !== guard.names[index]))
+          throw Error("VCS case predicate operands differ from its source map.");
+        return { from, to, guard };
+      });
+      const site = vcsCaseCaptureSite(lexical, first,
+        offset(lineStarts, arm.localCaptureScope.first),
+        offset(lineStarts, arm.localCaptureScope.last), assignment, predicates);
+      if (!site) throw Error("VCS case snapshot differs from its enclosing scope.");
+      const snapshot = caseSnapshots.get(first) ?? { ...site, operands: new Map() };
+      if (snapshot.declarations !== site.declarations || snapshot.statement !== site.statement)
+        throw Error("Conflicting VCS case snapshot scope.");
+      const snapshotOperand = operand => {
+        const name = `wave_case_${first}_${operand}`;
+        if (lexical.includes(name))
+          throw Error("Case snapshot variable already exists in " + filename);
+        snapshot.operands.set(operand, name);
+        return name;
+      };
+      for (const [operand, local] of captures)
+        guardReaders.set(local, { expression: snapshotOperand(operand) });
+      // The original named arm supplies the entry coordinates for these samples.
+      for (const { from, guard } of predicates) {
+        const prefix = "g" + guard.first.line + "_" + guard.first.column +
+          (guard.takenWhenTrue === false ? "f_" : "_");
+        for (const [index, operand] of guard.names.entries()) {
+          const key = prefix + operand;
+          const local = `wave_guard_${first}_case_${branch.at}_if_${from}_${index}`;
+          if (key.length > 64) throw Error("Guard entry capture name is too long.");
+          captures.set(local, local);
+          guardReaders.set(local, { expression: snapshotOperand(operand), sampleKey: key });
+        }
+      }
+      caseSnapshots.set(first, snapshot);
+    }
     if (standalone) {
       if (
         standaloneWait ||
@@ -1366,15 +1794,16 @@ function vcsGuardCaptures(
       } else guardLocals.set(branch.at, captures);
     }
     for (const [name, local] of captures) {
-      const key =
+      const key = guardReaders.get(local)?.sampleKey ?? (
         (entry.wait ? (waitOperands.compound ? "p" : "w") : arm ? "c" : "g") +
         entry.first.line +
         "_" +
         entry.first.column +
         (arm ? (arm.defaultBranch ? "d_" : "_") : takenWhenTrue ? "_" : "f_") +
-        name;
+        name
+      );
       if (key.length > 64) throw Error("Guard entry capture name is too long.");
-      entryValues.push([key, local]);
+      entryValues.push([key, local, arm?.moduleRead || arm?.localCaptureScope ? "%s" : "%b"]);
     }
   }
   return { bareCaptures, entryValues, standaloneWait };
@@ -1401,7 +1830,7 @@ function vcsGuardArguments(entryValues) {
   return entryValues.length
     ? ", $sformatf(" +
         JSON.stringify(
-          entryValues.map(([key]) => key + "=%b@%0d#%0d").join(","),
+          entryValues.map(([key, , format]) => key + "=" + format + "@%0d#%0d").join(","),
         ) +
         ", " +
         entryValues
@@ -1668,6 +2097,7 @@ async function sealVpi(
   probesFile,
   coverageFile,
   taskTransferFile,
+  referenceWave,
 ) {
   const probes = probesFile && (await readFile(probesFile));
   const { statements = {}, sites } = probes ? JSON.parse(probes) : {};
@@ -1708,10 +2138,22 @@ async function sealVpi(
     const coverage = header.observationCoverage;
     if (coverage !== undefined && !isObservationCoverage(coverage))
       throw Error("The VPI recording declares invalid observation coverage.");
+    const statementScopes = header.statementScopes;
+    if (statementScopes !== undefined && (probes || !isStatementScopes(statementScopes)))
+      throw Error("The VPI recording declares invalid native statement scopes.");
     if ((header.dpiExecutionEvents === true) !== Boolean(probes))
       throw Error("Supply the matching probe map for a VCS DPI recording.");
     if (probes && header.probeMapSha256 !== digest(probes))
       throw Error("The VCS capture and probe map SHA-256 differ.");
+    if (referenceWave) {
+      const targets = new Set(
+        (sites ?? coverage?.signals ?? [])
+          .filter(({ signal }) => signal)
+          .map(({ instance, signal }) => instance + "." + signal),
+      );
+      if (!targets.size) throw Error("Reference validation needs recorded signal names.");
+      await checkReferenceHistory(referenceWave, waveform, targets);
+    }
     const unit = Math.ceil(-precision / 3);
     const scale =
       10 ** (precision + 3 * unit) + ["s", "ms", "us", "ns", "ps", "fs"][unit];
@@ -1732,11 +2174,60 @@ async function sealVpi(
       statements,
       ...(writerCoverage ? { coverage: writerCoverage } : {}),
       ...(coverage ? { observationCoverage: coverage } : {}),
+      ...(statementScopes ? { statementScopes } : {}),
       ...(taskTransferProbes ? { taskTransferProbes } : {}),
     });
   } finally {
     lines.close();
     capture.destroy();
+  }
+}
+
+async function checkReferenceHistory(reference, waveform, signals) {
+  const binary = process.env.WAVE_WORKBENCH_BACKEND_PATH ??
+    fileURLToPath(new URL("../native/target/release/wave-backend", import.meta.url));
+  const backends = [new Backend(binary), new Backend(binary)];
+  try {
+    const sources = await Promise.all([reference, waveform].map(async (filename, index) => {
+      const backend = backends[index];
+      const meta = await backend.request("open", { path: path.resolve(filename) });
+      if (!meta.supportsOrderedHistory || (meta.axis && meta.axis !== "time"))
+        throw Error("Reference validation requires ordered waveform history: " + filename);
+      return { backend, meta, scale: femtosecondsPerTick(meta.scale) };
+    }));
+    const [base, probe] = sources;
+    for (const edge of ["start", "end"]) {
+      if (BigInt(base.meta[edge]) * base.scale !== BigInt(probe.meta[edge]) * probe.scale)
+        throw Error("Reference and recorded waveform time ranges differ.");
+    }
+    const operation = new AbortController().signal;
+    for (const signal of signals) {
+      const descriptors = await Promise.all(
+        sources.map(({ backend }) => findComparisonSignal(backend, signal)),
+      );
+      if (descriptors.some(({ real, width }) => real || width !== descriptors[0].width))
+        throw Error("Reference and recorded digital signal shapes differ: " + signal);
+      const histories = sources.map((source, index) =>
+        readSignalEvents(source, descriptors[index], BigInt(source.meta.start),
+          BigInt(source.meta.end), operation, true),
+      );
+      let hasSamples = false;
+      while (true) {
+        const [left, right] = await Promise.all(histories.map(history => history.next()));
+        if (left.done && right.done) break;
+        const leftTime = left.done ? undefined : left.value[0] * base.scale;
+        const rightTime = right.done ? undefined : right.value[0] * probe.scale;
+        const leftValue = left.done ? undefined : digitalValue(left.value[1], descriptors[0]);
+        const rightValue = right.done ? undefined : digitalValue(right.value[1], descriptors[1]);
+        if (leftTime !== rightTime || leftValue === undefined || leftValue !== rightValue)
+          throw Error("Reference waveform differs for " + signal +
+            " (reference " + (leftTime ?? "end") + ", probe " + (rightTime ?? "end") + " fs).");
+        hasSamples = true;
+      }
+      if (!hasSamples) throw Error("Reference validation found no values for " + signal);
+    }
+  } finally {
+    for (const backend of backends) backend.dispose();
   }
 }
 
@@ -1772,8 +2263,30 @@ async function sealRecording(
 }
 
 const [command, ...args] = process.argv.slice(2);
-if (command === "generate" && [2, 3].includes(args.length))
+if (command === "seal-live-build" && (args.length === 3 ||
+    (args.length === 5 && args[3] === "--execution-log"))) {
+  const [executable, declarationFile, output, , executionLog] = args;
+  const tree = verilatorTreeFile(declarationFile);
+  if (!tree) throw Error("Supply the Verilator .tree.json or .tree.meta.json.");
+  const design = await VerilatorDesign.open(tree, [], [path.dirname(path.resolve(tree))]);
+  try {
+    const executionLogSha256 = executionLog === undefined ? undefined : await waveformHash(executionLog);
+    if (executionLog !== undefined) await readExecutionSourceMap(executionLog, executionLogSha256);
+    const manifest = {
+      schemaVersion: 1,
+      kind: "verilator-live-build",
+      executableSha256: await waveformHash(executable),
+      verilatorArtifacts: design.verilatorArtifacts,
+      executionLogSha256,
+    };
+    await writeFile(output, JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });
+  } finally {
+    design.dispose();
+  }
+} else if (command === "generate" && [2, 3].includes(args.length))
   await generate(...args);
+else if (command === "generate-verilator-live" && args.length === 3 && /^(?:1|10|100)(?:fs|ps|ns|us|ms|s)$/.test(args[2]))
+  await generate(args[0], args[1], undefined, false, args[2]);
 else if (command === "generate-vcs-nba" && [2, 3].includes(args.length))
   await generate(args[0], args[1], args[2], true);
 else if (command === "generate-vcs-pli" && args.length === 2)
@@ -1782,21 +2295,26 @@ else if (command === "scheduler" && args.length === 3)
   await instrumentScheduler(...args);
 else if (command === "seal" && [5, 6].includes(args.length))
   await seal(...args);
-else if (
-  command === "seal-vpi" &&
-  args.length === 6 &&
-  args[4] === "--task-transfers"
-)
-  await sealVpi(...args.slice(0, 4), undefined, args[5]);
-else if (
-  command === "seal-vpi" &&
-  args.length === 7 &&
-  args[5] === "--task-transfers"
-)
-  await sealVpi(...args.slice(0, 5), args[6]);
-else if (command === "seal-vpi" && [3, 4, 5].includes(args.length))
-  await sealVpi(...args);
+else if (command === "seal-vpi") {
+  const optionStart = args.findIndex((argument) => argument.startsWith("--"));
+  const positionals = optionStart < 0 ? args : args.slice(0, optionStart);
+  const flags = optionStart < 0 ? [] : args.slice(optionStart);
+  const options = new Map();
+  for (let index = 0; index < flags.length; index += 2) {
+    const [option, value] = flags.slice(index, index + 2);
+    if (!["--task-transfers", "--reference-wave"].includes(option) ||
+        !value || value.startsWith("--") || options.has(option))
+      throw Error("Invalid seal-vpi option: " + option);
+    options.set(option, value);
+  }
+  if (positionals.length < 3 || positionals.length > 5 ||
+      (options.has("--task-transfers") && positionals.length < 4))
+    throw Error("Use seal-vpi WAVEFORM RAW_JSONL NEW_OUTPUT_JSONL [PROBES_JSON [COVERAGE_JSON]].");
+  const [waveform, raw, output, probes, coverage] = positionals;
+  await sealVpi(waveform, raw, output, probes, coverage,
+    options.get("--task-transfers"), options.get("--reference-wave"));
+}
 else
   throw Error(
-    "Usage: verilator-execution.mjs generate MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-vcs-nba MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-vcs-pli CALLS_JSON NEW_OUTPUT_DIRECTORY, scheduler PROBES_JSON MODEL_DIRECTORY NEW_MODEL_DIRECTORY, seal PROBES_JSON WAVEFORM SCALE RAW_JSONL NEW_OUTPUT_JSONL [COVERAGE_JSON], or seal-vpi WAVEFORM RAW_JSONL NEW_OUTPUT_JSONL [PROBES_JSON [COVERAGE_JSON] [--task-transfers TASK_PROBES_JSON]]",
+    "Usage: verilator-execution.mjs generate MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-verilator-live MAPS_JSON NEW_OUTPUT_DIRECTORY SCALE, generate-vcs-nba MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-vcs-pli CALLS_JSON NEW_OUTPUT_DIRECTORY, scheduler PROBES_JSON MODEL_DIRECTORY NEW_MODEL_DIRECTORY, seal-live-build EXECUTABLE TREE_JSON NEW_MANIFEST_JSON [--execution-log SOURCE_JSONL], seal PROBES_JSON WAVEFORM SCALE RAW_JSONL NEW_OUTPUT_JSONL [COVERAGE_JSON], or seal-vpi WAVEFORM RAW_JSONL NEW_OUTPUT_JSONL [PROBES_JSON [COVERAGE_JSON]] [--task-transfers TASK_PROBES_JSON] [--reference-wave WAVEFORM]",
   );

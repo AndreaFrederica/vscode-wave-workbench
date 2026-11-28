@@ -6,6 +6,7 @@
 import type * as vscode from "vscode";
 import type { Backend } from "./backend";
 import * as WaveSignal from "./shared/signals";
+import { parseWaveTick } from "./shared/wave-tick";
 import { registerVirtuals } from "./view-state";
 import type { Viewer } from "./viewer";
 
@@ -85,12 +86,13 @@ export function createWaveEditorQueries(
   }
 
   async function overview(backend: Backend, surface: vscode.Webview, msg) {
+    const start = parseWaveTick(msg.start);
+    const end = parseWaveTick(msg.end);
     if (
       typeof msg.signal !== "string" ||
-      !Number.isSafeInteger(msg.start) ||
-      !Number.isSafeInteger(msg.end) ||
-      msg.start < 0 ||
-      msg.end < msg.start ||
+      start === undefined ||
+      end === undefined ||
+      end < start ||
       !Number.isSafeInteger(msg.bins) ||
       msg.bins < 1 ||
       msg.bins > 4096
@@ -99,8 +101,8 @@ export function createWaveEditorQueries(
     try {
       const result = await backend.request("overview", {
         name: msg.signal,
-        start: String(msg.start),
-        end: String(msg.end),
+        start: String(start),
+        end: String(end),
         bins: msg.bins,
       });
       await surface.postMessage({
@@ -118,20 +120,25 @@ export function createWaveEditorQueries(
   }
 
   async function query(backend: Backend, surface: vscode.Webview, msg) {
+    const start = parseWaveTick(msg.start);
+    const end = parseWaveTick(msg.end);
     if (
       !viewer.meta ||
       !Array.isArray(msg.signals) ||
       msg.signals.length > 64 ||
-      !Number.isSafeInteger(msg.start) ||
-      !Number.isSafeInteger(msg.end) ||
-      msg.start < 0 ||
-      msg.end < msg.start
+      start === undefined ||
+      end === undefined ||
+      end < start
     )
       return;
     const result = await backend.request("query", {
       signals: msg.signals,
-      start: String(msg.start),
-      end: String(msg.end),
+      start: String(start),
+      end: String(end),
+      sampleOnly:
+        start === end &&
+        typeof msg.request === "string" &&
+        msg.request.startsWith("cursor:"),
       limit:
         typeof msg.request === "string" &&
         msg.request.startsWith("uart:") &&

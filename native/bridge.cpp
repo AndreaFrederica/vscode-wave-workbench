@@ -17,7 +17,7 @@
 #include <locale>
 #include <sstream>
 using SigCB = void (*)(void*, uint32_t, const char*, const char*, uint32_t, int);
-using EventCB = int (*)(void*, uint64_t, const char*);
+using EventCB = int (*)(void*, uint64_t, const char*, int64_t);
 struct Reader {
     ffrObject* obj = nullptr;
     SigCB cb; void* user;
@@ -27,7 +27,13 @@ struct Reader {
 static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
     auto* r = static_cast<Reader*>(user);
     if (type == FSDB_TREE_CBT_SCOPE) r->scopes.emplace_back(static_cast<fsdbTreeCBDataScope*>(data)->name);
-    else if (type == FSDB_TREE_CBT_UPSCOPE) { if (!r->scopes.empty()) r->scopes.pop_back(); }
+    // Struct members use leaf names in the SDK. Retain their containing
+    // struct so members with the same name in one module remain distinct.
+    else if (type == FSDB_TREE_CBT_STRUCT_BEGIN)
+        r->scopes.emplace_back(static_cast<fsdbTreeCBDataStructBegin*>(data)->name);
+    else if (type == FSDB_TREE_CBT_UPSCOPE || type == FSDB_TREE_CBT_STRUCT_END) {
+        if (!r->scopes.empty()) r->scopes.pop_back();
+    }
     else if (type == FSDB_TREE_CBT_VAR) {
         auto* v = static_cast<fsdbTreeCBDataVar*>(data);
         std::string scope;
@@ -53,6 +59,7 @@ void* wave_open(const char* path, SigCB cb, void* user) {
 }
 void wave_close(void* ptr) { delete static_cast<Reader*>(ptr); }
 const char* wave_scale(void* ptr) { return static_cast<Reader*>(ptr)->obj->ffrGetScaleUnit(); }
+int wave_has_sequence(void* ptr) { return static_cast<Reader*>(ptr)->obj->ffrIsThereSeqNum(); }
 uint64_t wave_bound(void* ptr, int maximum) {
     fsdbTag64 t = {};
     auto* o = static_cast<Reader*>(ptr)->obj;
@@ -61,15 +68,22 @@ uint64_t wave_bound(void* ptr, int maximum) {
 }
 // Only requested signals are loaded. SDK view-window support varies by FSDB version;
 // traversal always seeks to start and stops at end even when SDK loads extra blocks.
-int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, EventCB cb, void* user) {
+int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, int ordered,
+               int include_sequence, EventCB cb, void* user) {
     auto* o = static_cast<Reader*>(ptr)->obj;
     int result = 0;
     try {
         o->ffrUnloadSignals(); o->ffrResetSignalList();
         o->ffrAddToSignalList(id);
         fsdbXTag a = {}, b = {};
-        a.hltag.H = start >> 32; a.hltag.L = start;
+        // A seek to an exact tag positions the handle on its last change.
+        // Include the previous tick to retain both the carry-in and all
+        // changes on the requested window boundary.
+        const uint64_t seek = ordered && start > 0 ? start - 1 : start;
+        a.hltag.H = seek >> 32; a.hltag.L = seek;
         b.hltag.H = end >> 32; b.hltag.L = end;
+        o->ffrSetShowGlitchStartXtag(ordered != 0, a);
+        o->ffrSetShowGlitchEndXtag(ordered != 0, b);
         if (o->ffrIsViewWindowSet()) o->ffrResetViewWindow(&a, &b);
         else o->ffrSetViewWindow(&a, &b);
         if (o->ffrLoadSignals() != FSDB_RC_SUCCESS) return -1;
@@ -81,8 +95,10 @@ int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, EventCB cb,
         if (!real && (bytes != FSDB_BYTES_PER_BIT_1B || h->ffrGetBitSize() > 65536)) {
             h->ffrFree(); o->ffrUnloadSignals(); return -2;
         }
-        fsdbTag64 t = {}; t.H = start >> 32; t.L = start;
-        if (h->ffrHasIncoreVC() && h->ffrGotoXTag(&t) == FSDB_RC_SUCCESS) {
+        fsdbTag64 t = {}; t.H = seek >> 32; t.L = seek;
+        const bool positioned = h->ffrHasIncoreVC() &&
+            (ordered && start == 0 ? h->ffrGotoTheFirstVC() : h->ffrGotoXTag(&t)) == FSDB_RC_SUCCESS;
+        if (positioned) {
             // On a view-window boundary, GetXTag can expose a carry-in
             // sample at the window start. GotoXTag returns its original tag.
             const uint64_t seek_time = (uint64_t(t.H) << 32) | t.L;
@@ -91,9 +107,12 @@ int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, EventCB cb,
                 byte_T* raw = nullptr;
                 if (h->ffrGetXTag(&t) != FSDB_RC_SUCCESS || h->ffrGetVC(&raw) != FSDB_RC_SUCCESS || !raw) { result = -1; break; }
                 uint64_t time = (uint64_t(t.H) << 32) | t.L;
-                if (first && time == start && seek_time < start) time = seek_time;
+                if (first && time == seek && seek_time < seek) time = seek_time;
                 first = false;
                 if (time > end) break;
+                fsdbSeqNum sequence = 0;
+                const int64_t order = include_sequence && h->ffrGetSeqNum(&sequence) == FSDB_RC_SUCCESS
+                    ? static_cast<int64_t>(sequence) : -1;
                 if (real) {
                     double number;
                     if (bytes == FSDB_BYTES_PER_BIT_4B) {
@@ -106,14 +125,14 @@ int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, EventCB cb,
                     std::ostringstream text;
                     text.imbue(std::locale::classic());
                     text << std::setprecision(std::numeric_limits<double>::max_digits10) << number;
-                    if (!cb(user, time, text.str().c_str())) { result = 1; break; }
+                    if (!cb(user, time, text.str().c_str(), order)) { result = 1; break; }
                     continue;
                 }
                 std::string value(h->ffrGetBitSize(), 'x');
                 for (size_t i = 0; i < value.size(); ++i) {
                     switch(raw[i]) { case FSDB_BT_VCD_0: value[i]='0'; break; case FSDB_BT_VCD_1: value[i]='1'; break; case FSDB_BT_VCD_Z: value[i]='z'; break; default: break; }
                 }
-                if (!cb(user, time, value.c_str())) { result = 1; break; }
+                if (!cb(user, time, value.c_str(), order)) { result = 1; break; }
             } while (h->ffrGotoNextVC() == FSDB_RC_SUCCESS);
         }
         h->ffrFree(); o->ffrUnloadSignals();

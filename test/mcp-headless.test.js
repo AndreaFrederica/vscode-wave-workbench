@@ -77,6 +77,30 @@ test("standalone MCP maps both Verilator assignment macro sites in each instance
   assert(statements.every(({statementId}) => /^[a-f0-9]{64}$/.test(statementId)));
 });
 
+const callMapFixture = process.env.WAVE_TEST_VERILATOR_CALL_MAP;
+test("standalone MCP maps nested synchronous task and function calls at their lexical sites", {
+  skip: !callMapFixture,
+}, () => {
+  const fixture = path.resolve(callMapFixture);
+  const waveform = path.join(fixture, "trace.vcd");
+  const options = { waveform, instance: "TOP", signal: "value" };
+  const [, , map, plain] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "tree/Vcalls_tb.tree.json") }],
+    ["wave_execution_map", { ...options, captureCalls: true }],
+    ["wave_execution_map", options],
+  ]);
+  assert.deepEqual(map.statements, plain.statements);
+  assert.equal(plain.callSites, undefined);
+  assert.deepEqual(map.callSites
+    .map(({ caller, callee, line, column, assignment }) => ({ caller, callee, line, column, assignment }))
+    .sort((a, b) => a.line - b.line), [
+    { caller: "outer", callee: "leaf", line: 8, column: 14, assignment: true },
+    { caller: "posedge clk", callee: "outer", line: 17, column: 7, assignment: false },
+    { caller: "posedge clk", callee: "outer", line: 19, column: 7, assignment: false },
+  ]);
+});
+
 const driverLoadFixture = process.env.WAVE_TEST_VCS_DRIVER_LOAD;
 test("standalone MCP traces VCS case data, NBA overrides, holds and async reset", {
   skip: !driverLoadFixture,
@@ -1385,7 +1409,6804 @@ function checkAnonymousLoop(fixture, verilator) {
   }
 }
 
-function callTraceMcp(workspace, calls, timeout = 20000) {
+const uvmTransactions = process.env.WAVE_TEST_VCS_UVM_TRANSACTIONS;
+const tlulComparisons = process.env.WAVE_TEST_VCS_TLUL_COMPARE;
+const traceXFixture = process.env.WAVE_TEST_VCS_TRACE_X_BATCH;
+const xPessimismFixture = process.env.WAVE_TEST_VCS_X_PESSIMISM;
+const xRecordedFixture = process.env.WAVE_TEST_VCS_X_RECORDED;
+const xGuardedFixture = process.env.WAVE_TEST_VCS_X_GUARDED;
+const xWaitFixture = process.env.WAVE_TEST_VCS_X_WAIT;
+const xCaseFixture = process.env.WAVE_TEST_VCS_X_CASE;
+const xCasezFixture = process.env.WAVE_TEST_VCS_X_CASEZ;
+const xCaseInsideFixture = process.env.WAVE_TEST_VCS_X_CASE_INSIDE;
+const xCaseDynamicFixture = process.env.WAVE_TEST_VCS_X_CASE_DYNAMIC;
+const xCaseCrossTickFixture = process.env.WAVE_TEST_VCS_X_CASE_CROSS_TICK;
+const xPartialWriteFixture = process.env.WAVE_TEST_VCS_X_PARTIAL_WRITE;
+const xIndexedWriteFixture = process.env.WAVE_TEST_VCS_X_INDEXED_WRITE;
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_DOMAINS],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_DOMAINS],
+]) {
+  test(simulator + " clock domains preserve inversion, aliases and generated clocks", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_domains_tb";
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: [prefix + ".clk_a", prefix + ".clk_b"] }],
+    ]);
+    assert.equal(result.moduleCount, 6);
+    assert.deepEqual(Object.fromEntries(result.sourceGroups.map((group) => [
+      group.id, group.registerCount,
+    ])), {
+      [prefix + ".clk_a:rising"]: 3,
+      [prefix + ".clk_a:falling"]: 1,
+      [prefix + ".clk_b:rising"]: 1,
+      [prefix + ".dut.divided_clk:rising"]: 1,
+    });
+    const divided = result.sourceGroups.find((group) => group.source.endsWith(".divided_clk"));
+    assert.deepEqual(divided.parentClockGroups, [prefix + ".clk_a:rising"]);
+    assert.deepEqual(result.crossings.map(({ destination }) => destination).sort(), [
+      ".dut.divided_domain.sample_o", ".dut.inverted_domain.sample_o", ".dut.other_domain.sample_o",
+    ].map((suffix) => prefix + suffix));
+    assert.ok(result.crossings.every(({ path }) =>
+      path[0] === prefix + ".dut.launch" && path[1] === prefix + ".dut.bridge_data"));
+  });
+  test(simulator + " SDC clock constraints annotate crossings and retain structural evidence", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_domains_tb";
+    const sdc = path.join(__dirname, "fixtures/trace/clock_domains.sdc");
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { sdc }],
+    ]);
+    assert.deepEqual(result.constraints.issues, []);
+    const first = result.constraints.clocks.find(({ name }) => name === "sys_a");
+    assert.deepEqual(first, { name: "sys_a", targets: [prefix + ".clk_a"], period: 4, waveform: [0, 2] });
+    const divided = result.sourceGroups.find((group) => group.sdcClockNames.includes("sys_div"));
+    assert.deepEqual(divided.parentClockGroups, [prefix + ".clk_a:rising"]);
+    assert.equal(result.crossings.length, 3);
+    const crossing = result.crossings.find(({ destination }) => destination.endsWith("other_domain.sample_o"));
+    assert.deepEqual(crossing.sdc, {
+      from: ["sys_a"], to: ["sys_b"], relations: ["asynchronous"], falsePathRules: [1],
+    });
+    assert.ok(result.crossings.filter((row) => row !== crossing)
+      .every(({ sdc }) => !sdc.relations.length && !sdc.falsePathRules.length));
+  });
+  test(simulator + " SDC object patterns bind scoped ports, nets and hierarchical pins", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-clock-sdc-patterns-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sdc = path.join(dir, "patterns.sdc");
+    fs.writeFileSync(sdc, [
+      "create_clock -name sys_a -period 4 [get_ports clk?a]",
+      "create_clock -name sys_b -period 6 [get_ports clk_b*]",
+      "create_generated_clock -name sys_div -source [get_ports clk_a*] -divide_by 2 [get_nets divided_cl?]",
+      "set_false_path -from [get_clocks sys_a] -through [get_nets bridge_*] -through [get_pins other_*/data_?] -to [get_clocks sys_b]",
+      "set_false_path -through [get_pins other_*/unknown*]",
+      "create_clock -name internal -period 4 [get_ports divided_cl*]",
+    ].join("\n") + "\n");
+    const scope = "clock_domains_tb.dut";
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, sdc }],
+    ]);
+    assert.deepEqual(result.constraints.issues, [
+      { command: "set_false_path", reason: "Unbound design object pattern: other_*/unknown*" },
+      { command: "create_clock", reason: "Unbound design object pattern: divided_cl*" },
+    ]);
+    assert.deepEqual(result.constraints.clocks.map(({ name, targets }) => [name, targets]), [
+      ["sys_a", [scope + ".clk_a"]],
+      ["sys_b", [scope + ".clk_b"]],
+      ["sys_div", [scope + ".divided_clk"]],
+    ]);
+    assert.deepEqual(result.constraints.falsePaths[0].through.map(({ values }) => values), [
+      [scope + ".bridge_data"], [scope + ".other_domain.data_i"],
+    ]);
+    assert.deepEqual(result.crossings.filter(({ sdc }) => sdc.falsePathRules.length)
+      .map(({ destination, sdc }) => [destination, sdc.falsePathRules]), [
+      [scope + ".other_domain.sample_o", [1]],
+    ]);
+  });
+  test(simulator + " SDC generated waveforms preserve shifted and repeated master edges", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sdc-clock-edges-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sdc = path.join(dir, "generated.sdc");
+    fs.writeFileSync(sdc, [
+      "create_clock -name sys_a -period 4 -waveform {0 1.25} [get_ports clk_a]",
+      "create_generated_clock -name derived -source [get_ports clk_a] -edges {2 4 6} -edge_shift {0.25 -0.5 0.25} [get_nets divided_clk]",
+      "create_generated_clock -name duty -source [get_ports clk_a] -multiply_by 2 -duty_cycle 25 -add [get_nets divided_clk]",
+      "create_generated_clock -name preinv -source [get_ports clk_a] -divide_by 2 -preinvert -add [get_nets divided_clk]",
+      "create_generated_clock -name negative -source [get_ports clk_a] -edges {1 2 3} -edge_shift {-0.5 -0.25 -0.5} -add [get_nets divided_clk]",
+      "create_generated_clock -name repeated -source [get_ports clk_a] -edges {1 1 2 2 3} -edge_shift {0 0.5 0 0.5 0} -add [get_nets divided_clk]",
+      "create_generated_clock -name chained -source [get_nets divided_clk] -master_clock [get_clocks repeated] -edges {2 4 6} [get_nets inverted_clk]",
+      "create_generated_clock -name bad_count -source [get_ports clk_a] -edges {1 2 3 4} -add [get_nets divided_clk]",
+      "create_generated_clock -name collapsed -source [get_ports clk_a] -edges {1 1 3} -add [get_nets divided_clk]",
+      "create_generated_clock -name ambiguous -source [get_nets divided_clk] -edges {1 2 3} -add [get_nets inverted_clk]",
+    ].join("\n") + "\n");
+    const scope = "clock_domains_tb.dut";
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, sdc }],
+    ]);
+    assert.deepEqual(result.constraints.issues.map(({ reason }) => reason), [
+      "Expected an odd list of at least three nondecreasing positive edge indices",
+      "collapsed: Derived edges must have finite, increasing times",
+      "ambiguous: Ambiguous source clocks",
+    ]);
+    const clocks = new Map(result.constraints.clocks.map(clock => [clock.name, clock]));
+    for (const [name, period, waveform, master] of [
+      ["derived", 8, [1.5, 4.75], "sys_a"],
+      ["duty", 2, [0, 0.5], "sys_a"],
+      ["preinv", 8, [1.25, 5.25], "sys_a"],
+      ["negative", 4, [-0.5, 1], "sys_a"],
+      ["repeated", 4, [0, 0.5, 1.25, 1.75], "sys_a"],
+      ["chained", 4, [0.5, 1.75], "repeated"],
+    ]) {
+      const clock = clocks.get(name);
+      assert.deepEqual([clock.period, clock.waveform, clock.generated.resolvedMaster], [period, waveform, master]);
+    }
+    assert.equal(clocks.get("collapsed").waveform, undefined);
+    assert.equal(clocks.get("ambiguous").waveform, undefined);
+    const divided = result.sourceGroups.find(group => group.source === scope + ".divided_clk");
+    assert.ok(divided.parentClockGroups.includes(scope + ".clk_a:falling"));
+    assert.equal(result.complete, false);
+  });
+  test(simulator + " SDC false paths respect clock source edges and preserve data qualifiers", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sdc-path-edges-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sdc = path.join(dir, "edges.sdc");
+    fs.writeFileSync(sdc, [
+      "create_clock -name sys_a -period 4 [get_ports clk_a]",
+      "create_clock -name sys_b -period 6 [get_ports clk_b]",
+      "create_generated_clock -name sys_div -source [get_ports clk_a] -divide_by 2 [get_nets divided_clk]",
+      "set_false_path -rise_from [get_clocks sys_a] -fall_to [get_clocks sys_a]",
+      "set_false_path -rise_from [get_clocks sys_a] -rise_to [get_clocks sys_a]",
+      "set_false_path -fall_from [get_clocks sys_a] -fall_to [get_clocks sys_a]",
+      "set_false_path -setup -rise_from [get_clocks sys_a] -rise_to [get_clocks sys_b] -comment {only max}",
+      "set_false_path -from [get_clocks sys_a] -rise_through [get_nets launch] -through [get_nets bridge_data] -to [get_clocks sys_b]",
+      "set_false_path -from [get_clocks sys_a] -through [get_nets bridge_data] -rise_through [get_nets launch] -to [get_clocks sys_b]",
+      "set_false_path -rise -from [get_clocks sys_a] -to [get_clocks sys_b]",
+      "set_false_path -hold -fall_through [get_nets bridge_data] -rise_to [get_clocks sys_div]",
+      "set_false_path -rise_from [get_nets launch] -fall_to [get_clocks sys_a]",
+      "set_false_path -from [get_clocks sys_a] -rise_from [get_clocks sys_a]",
+    ].join("\n") + "\n");
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: "clock_domains_tb.dut", sdc }],
+    ]);
+    assert.deepEqual(result.constraints.issues, [
+      { command: "set_false_path", reason: "Use only one start and one end option per false path" },
+    ]);
+    const crossings = new Map(result.crossings.map(crossing => [
+      crossing.destination.split(".").at(-2), crossing.sdc,
+    ]));
+    assert.deepEqual(crossings.get("inverted_domain").falsePathRules, [1]);
+    assert.deepEqual(crossings.get("inverted_domain").conditionalFalsePathRules, [9]);
+    assert.deepEqual(crossings.get("other_domain").falsePathRules, []);
+    assert.deepEqual(crossings.get("other_domain").conditionalFalsePathRules, [4, 5, 7]);
+    assert.deepEqual(crossings.get("divided_domain").falsePathRules, []);
+    assert.deepEqual(crossings.get("divided_domain").conditionalFalsePathRules, [8]);
+    assert.equal(result.constraints.falsePaths[3].check, "setup");
+    assert.equal(result.constraints.falsePaths[3].comment, "only max");
+    assert.equal(result.constraints.falsePaths[6].endpointTransition, "rising");
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_PARALLEL_CLOCK_PATHS],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_PARALLEL_CLOCK_PATHS],
+]) {
+  test(simulator + " SDC through rules distinguish parallel routes between the same registers", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sdc-parallel-paths-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sdc = path.join(dir, "parallel.sdc");
+    fs.writeFileSync(sdc, [
+      "create_clock -name sys_a -period 4 [get_ports clk_a]",
+      "create_clock -name sys_b -period 6 [get_ports clk_b]",
+      "set_false_path -through [get_nets slow] -through [get_nets slow_end]",
+      "set_false_path -through [get_nets merged]",
+      "set_false_path -through [get_nets slow_end] -through [get_nets slow]",
+      "set_false_path -through [get_nets fast]",
+      "set_false_path -through [get_nets {fast slow_end}]",
+    ].join("\n") + "\n");
+    const scope = "parallel_tb.dut";
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, sdc }],
+    ]);
+    assert.deepEqual(result.constraints.issues, []);
+    assert.equal(result.crossings.length, 1);
+    const { path: representative, sdc: annotations } = result.crossings[0];
+    const fast = ["launch", "fast", "merged", "captured"].map(name => scope + "." + name);
+    const slow = ["launch", "slow", "slow_end", "merged", "captured"].map(name => scope + "." + name);
+    assert.deepEqual(representative, fast);
+    assert.deepEqual(annotations.falsePathRules, [2, 5]);
+    assert.deepEqual(annotations.conditionalFalsePathRules, [1, 4]);
+    assert.deepEqual(annotations.falsePathPaths, [
+      { rule: 1, complete: true, matching: slow, unmatched: fast },
+      { rule: 4, complete: true, matching: fast, unmatched: slow },
+    ]);
+  });
+  test(simulator + " SDC path resets subtract only matching exception selectors and check types", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sdc-reset-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scope = "parallel_tb.dut";
+    const statements = [
+      ["subset", [
+        "set_false_path -through [get_nets {slow fast}]",
+        "reset_path -through [get_nets slow]",
+      ]],
+      ["different qualifier", [
+        "set_false_path -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "reset_path -from [get_clocks sys_a] -through [get_nets slow] -to [get_clocks sys_b]",
+        "reset_path -rise_from [get_clocks sys_a]",
+      ]],
+      ["ordered", [
+        "set_false_path -through [get_nets slow] -through [get_nets merged] -through [get_nets captured]",
+        "reset_path -through [get_nets captured] -through [get_nets slow]",
+      ]],
+      ["subsequence", [
+        "set_false_path -through [get_nets slow] -through [get_nets merged] -through [get_nets captured]",
+        "reset_path -through [get_nets slow] -through [get_nets captured]",
+      ]],
+      ["timing", [
+        "set_false_path -through [get_nets merged]",
+        "reset_path -setup -rise -through [get_nets merged]",
+      ]],
+      ["modifier", [
+        "set_false_path -through [get_nets merged]",
+        "set_false_path -setup -rise -reset_path -through [get_nets merged]",
+      ]],
+      ["readded", [
+        "set_false_path -through [get_nets slow]",
+        "reset_path -through [get_nets slow]",
+        "set_false_path -through [get_nets slow]",
+      ]],
+    ];
+    const reports = statements.map(([name, constraints]) => {
+      const sdc = path.join(dir, name + ".sdc");
+      fs.writeFileSync(sdc, [
+        "create_clock -name sys_a -period 4 [get_ports clk_a]",
+        "create_clock -name sys_b -period 6 [get_ports clk_b]",
+        ...constraints,
+      ].join("\n") + "\n");
+      return ["wave_clock_domains", { instance: scope, sdc }];
+    });
+    const [, subset, qualifier, ordered, subsequence, timing, modifier, readded] =
+      callTraceMcp(path.resolve(fixture), [["wave_open", { path: "run.waveproj" }], ...reports]);
+    for (const report of [subset, qualifier, ordered, subsequence, timing, modifier, readded])
+      assert.deepEqual(report.constraints.issues, []);
+    const kept = report => report.constraints.effectiveFalsePaths;
+    const rules = report => report.crossings[0].sdc;
+    assert.deepEqual(kept(subset)[0].through[0].values, [scope + ".fast"]);
+    assert.deepEqual(rules(subset).conditionalFalsePathRules, [1]);
+    assert.deepEqual(rules(qualifier).falsePathRules, [1]);
+    assert.deepEqual(rules(ordered).conditionalFalsePathRules, [1]);
+    assert.deepEqual(kept(subsequence), []);
+    assert.deepEqual(rules(subsequence).falsePathRules, []);
+    assert.deepEqual(kept(timing)[0].timing, [
+      { check: "setup", transition: "falling" },
+      { check: "hold", transition: "rising" },
+      { check: "hold", transition: "falling" },
+    ]);
+    assert.deepEqual(rules(timing).conditionalFalsePathRules, [1]);
+    assert.deepEqual(kept(modifier).map(({ rule, timing }) => [rule, timing.length]), [[1, 3], [2, 1]]);
+    assert.deepEqual(rules(readded).conditionalFalsePathRules, [2]);
+  });
+  test(simulator + " SDC timing exceptions retain path checks and route coverage after resets", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sdc-timing-exceptions-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sdc = path.join(dir, "timing.sdc");
+    fs.writeFileSync(sdc, [
+      "create_clock -name sys_a -period 4 [get_ports clk_a]",
+      "create_clock -name sys_b -period 6 [get_ports clk_b]",
+      "set_multicycle_path 3 -setup -end -through [get_nets {slow fast}]",
+      "set_min_delay 1.75 -through [get_nets {slow fast}]",
+      "reset_path -setup -through [get_nets slow]",
+      "reset_path -hold -through [get_nets fast]",
+      "set_max_delay -ignore_clock_latency 9.5 -through [get_nets slow]",
+      "set_false_path -hold -reset_path -through [get_nets slow]",
+      "set_multicycle_path -hold 1 -start -from [get_clocks sys_a] -to [get_clocks sys_b]",
+      "set_min_delay -fall -0.25 -through [get_nets merged]",
+      "set_multicycle_path 2 -through [get_nets captured]",
+      "reset_path -setup -fall -through [get_nets captured]",
+    ].join("\n") + "\n");
+    const scope = "parallel_tb.dut";
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, sdc }],
+    ]);
+    assert.deepEqual(result.constraints.issues, []);
+    assert.deepEqual(result.constraints.effectiveTimingPaths.map(({ rule }) => rule), [1, 3, 4, 5, 6]);
+    assert.deepEqual(result.crossings[0].sdc.conditionalFalsePathRules, [1]);
+    const annotations = result.crossings[0].sdc.timingExceptions;
+    assert.deepEqual(annotations.map(({ exception, conditional }) => [exception, conditional]), [
+      [{ kind: "multicycle", cycles: 3, relativeTo: "end" }, true],
+      [{ kind: "maxDelay", delay: 9.5, ignoreClockLatency: true }, true],
+      [{ kind: "multicycle", cycles: 1, relativeTo: "start" }, false],
+      [{ kind: "minDelay", delay: -0.25 }, false],
+      [{ kind: "multicycle", cycles: 2, defaultHoldCycles: 0 }, false],
+    ]);
+    assert.deepEqual(annotations.map(({ timing }) => timing.map(({ check, transition }) => [check, transition])), [
+      [["setup", "rising"], ["setup", "falling"]],
+      [["setup", "rising"], ["setup", "falling"]],
+      [["hold", "rising"], ["hold", "falling"]],
+      [["hold", "falling"]],
+      [["setup", "rising"], ["hold", "rising"], ["hold", "falling"]],
+    ]);
+    assert.ok(annotations[0].paths.matching.includes(scope + ".fast"));
+    assert.ok(annotations[1].paths.matching.includes(scope + ".slow_end"));
+  });
+  test(simulator + " SDC precedence selects exceptions separately for each route and timing check", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sdc-precedence-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const scope = "parallel_tb.dut";
+    const paths = [
+      ["branch", [
+        "set_multicycle_path -setup 3 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_max_delay 9.5 -through [get_nets slow]",
+        "set_false_path -setup -through [get_nets fast]",
+      ]],
+      ["identical", [
+        "set_max_delay 5 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_max_delay 9 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_min_delay 5 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_min_delay 2 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+      ]],
+      ["latency", [
+        "set_max_delay 9 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_max_delay -ignore_clock_latency 5 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+      ]],
+      ["specific", [
+        "set_max_delay 5 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_max_delay 9 -through [get_nets slow]",
+      ]],
+      ["edges", [
+        "set_max_delay -rise 9 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_max_delay 5 -from [get_clocks sys_a] -to [get_clocks sys_b]",
+      ]],
+      ["cycles", [
+        "set_multicycle_path 2 -setup -start -from [get_clocks sys_a] -to [get_clocks sys_b]",
+        "set_multicycle_path 3 -setup -end -from [get_clocks sys_a] -to [get_clocks sys_b]",
+      ]],
+      ["uncertain", [
+        "set_max_delay 9 -through [get_nets slow]",
+        "set_false_path -setup -rise_through [get_nets slow]",
+      ]],
+    ];
+    const calls = paths.map(([name, declarations]) => {
+      const sdc = path.join(dir, name + ".sdc");
+      fs.writeFileSync(sdc, [
+        "create_clock -name sys_a -period 4 [get_ports clk_a]",
+        "create_clock -name sys_b -period 6 [get_ports clk_b]",
+        ...declarations,
+      ].join("\n") + "\n");
+      return ["wave_clock_domains", { instance: scope, sdc }];
+    });
+    const [, branch, identical, latency, specific, edges, cycles, uncertain] =
+      callTraceMcp(path.resolve(fixture), [["wave_open", { path: "run.waveproj" }], ...calls]);
+    const winners = (report, check = "setup", transition = "rising") => {
+      assert.deepEqual(report.constraints.issues, []);
+      const row = report.crossings[0].sdc.exceptionPrecedence.find(item =>
+        item.check === check && item.transition === transition);
+      assert.equal(row.unresolved, undefined);
+      return row.outcomes;
+    };
+    assert.deepEqual(winners(branch).map(({ kind, rule }) => [kind, rule]).sort(), [
+      ["falsePath", 1], ["maxDelay", 2],
+    ]);
+    assert.deepEqual(winners(identical).map(({ rule }) => rule), [2]);
+    assert.deepEqual(winners(identical, "hold").map(({ rule }) => rule), [4]);
+    assert.deepEqual(winners(latency).map(({ rule }) => rule), [1]);
+    assert.deepEqual(winners(specific).map(({ rule, path }) => [
+      rule, path.some(signal => signal === scope + ".slow"),
+    ]).sort(), [[1, false], [2, true]]);
+    assert.deepEqual(winners(edges).map(({ rule }) => rule), [2]);
+    assert.deepEqual(winners(cycles).map(({ rule }) => rule), [2]);
+    const row = uncertain.crossings[0].sdc.exceptionPrecedence[0];
+    assert.equal(row.unresolved, true);
+    assert.deepEqual(row.outcomes.map(({ kind }) => kind).sort(), ["default", "falsePath", "maxDelay"]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_GATE_PINS],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_GATE_PINS],
+]) {
+  test(simulator + " SDC timing pin and cell selectors bind to the corresponding gate routes", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-sdc-gate-pins-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sdc = path.join(dir, "gate.sdc");
+    fs.writeFileSync(sdc, [
+      "create_clock -name sys_a -period 4 [get_ports clk_a]",
+      "create_clock -name sys_b -period 6 [get_ports clk_b]",
+      "set_false_path -setup -from [get_pins launch/CP] -through [get_cells br?nch] -to [get_pins capture/D]",
+      "set_false_path -from [get_cells launch] -to [get_cells capt*]",
+      "set_false_path -rise_from [get_pins launch/CP] -to [get_pins capture/D]",
+      "set_false_path -fall_from [get_pins launch/CP] -to [get_pins capture/D]",
+      "set_false_path -from [get_pins launch/D] -to [get_pins capture/D]",
+      "set_false_path -from [get_pins launch/CP] -to [get_pins capture/CP]",
+      "set_false_path -from [get_cells launch] -through [get_cells delayed] -to [get_cells capture]",
+    ].join("\n") + "\n");
+    const scope = "gate_pin_tb.dut";
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, sdc }],
+    ]);
+    assert.deepEqual(result.constraints.issues, []);
+    assert.equal(result.crossings.length, 1);
+    const [crossing] = result.crossings;
+    assert.equal(crossing.source, scope + ".launch.Q");
+    assert.equal(crossing.destination, scope + ".capture.Q");
+    assert.deepEqual(crossing.sdc.falsePathRules, [2, 3]);
+    assert.deepEqual(crossing.sdc.conditionalFalsePathRules, [1, 7]);
+    const first = crossing.sdc.falsePathPaths.find(({ rule }) => rule === 1);
+    assert.ok(first.matching.includes(scope + ".branch.Z"));
+    assert.ok(first.unmatched.includes(scope + ".join_branches.A"));
+    assert.equal(first.matching.at(-2), scope + ".capture.D");
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_CELLS],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_CELLS],
+]) {
+  const library = process.env.WAVE_TEST_CLOCK_LIBERTY;
+  test(simulator + " Liberty resolves clock domains and SDC routes for empty cell modules", {
+    skip: !fixture || !library,
+  }, () => {
+    const scope = "gate_pin_tb.dut";
+    const options = { instance: scope, sdc: "gate.sdc" };
+    const [, without, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", options],
+      ["wave_clock_domains", { ...options, liberty: [path.resolve(library)] }],
+    ]);
+    assert.deepEqual(without.sourceGroups, []);
+    assert.deepEqual(without.crossings, []);
+    assert.deepEqual(result.constraints.issues, []);
+    assert.deepEqual(result.issues.filter(({ reason }) => reason.startsWith("liberty")), []);
+    assert.deepEqual(result.libertyCells.map(({ instance, cell }) =>
+      [instance.slice(scope.length + 1), cell]).sort(), [
+      ["branch", "AN2"], ["capture", "FD1"], ["delayed", "IV"],
+      ["join_branches", "EO"], ["launch", "FD1"],
+    ]);
+    assert.deepEqual(result.sourceGroups.map(({ registerCount }) => registerCount), [1, 1]);
+    const [crossing] = result.crossings;
+    assert.equal(result.crossings.length, 1);
+    assert.equal(crossing.source, scope + ".launch.Q");
+    assert.equal(crossing.destination, scope + ".capture.Q");
+    assert.deepEqual(crossing.sdc.conditionalFalsePathRules, [1]);
+    assert.ok(crossing.sdc.falsePathPaths[0].matching.includes(scope + ".branch.Z"));
+    assert.ok(crossing.sdc.falsePathPaths[0].unmatched.includes(scope + ".join_branches.A"));
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_BANK],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_BANK],
+]) {
+  const library = process.env.WAVE_TEST_CLOCK_LIBERTY;
+  test(simulator + " Liberty banks and independent states preserve the lane and clock identity", {
+    skip: !fixture || !library,
+  }, () => {
+    const scope = "bank_tb.dut";
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", {
+        instance: scope,
+        clockSources: ["clk_a", "clk_b", "clk_c"].map(name => scope + "." + name),
+        liberty: [path.resolve(library), path.join(__dirname, "fixtures/trace/clock_liberty_pair.lib")],
+      }],
+    ]);
+    assert.deepEqual(result.issues.filter(({ reason }) => reason.startsWith("liberty")), []);
+    assert.deepEqual(result.sourceGroups.map(({ id, registerCount, latchCount }) =>
+      [id.slice(scope.length + 1), registerCount, latchCount]).sort(), [
+      ["clk_a:rising", 3, 0], ["clk_b:rising", 4, 4], ["clk_c:falling", 1, 0],
+    ]);
+    assert.deepEqual(result.crossings.map(({ source, destination }) =>
+      [source.slice(scope.length + 1), destination.slice(scope.length + 1)]).sort(), [
+      ["launch0.Q", "capture.Q0"], ["launch1.Q", "capture.Q1"],
+      ["pair.Q0", "capture.Q2"], ["pair.Q1", "capture.Q3"],
+    ]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_BUS],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_BUS],
+]) {
+  test(simulator + " Liberty FF bank connects opposite packed port directions by position", {
+    skip: !fixture,
+  }, (t) => {
+    const scope = "clock_liberty_bus_tb.dut";
+    const library = path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-liberty-bus-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const mismatchedLibrary = path.join(dir, "mismatched.lib");
+    fs.writeFileSync(mismatchedLibrary, fs.readFileSync(library, "utf8")
+      .replace("bit_from : 0", "bit_from : 4")
+      .replace("bit_to : 2", "bit_to : 6"));
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const [, result, mismatch] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty: [library] }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty: [mismatchedLibrary] }],
+    ]);
+    assert.deepEqual(result.issues.filter(({ reason }) => reason.startsWith("liberty")), []);
+    assert.deepEqual(result.sourceGroups.map(({ registerCount }) => registerCount), [3, 3]);
+    const expected = [5, 4, 3].map((output, lane) => [
+      scope + ".launch.Q[" + output + "]",
+      scope + ".launch.QN[" + output + "]",
+      scope + ".transfer[" + (9 - lane) + "]",
+      scope + ".capture.D[" + lane + "]",
+      scope + ".capture.Q[" + output + "]",
+    ]).sort();
+    assert.deepEqual(result.crossings.map(({ path }) => path).sort(), expected);
+    assert.deepEqual(mismatch.sourceGroups, []);
+    assert.deepEqual(mismatch.crossings, []);
+    assert.deepEqual(mismatch.issues.filter(({ reason, message }) =>
+      reason === "libertyPinBinding" && message === "D"
+    ).map(({ scope }) => scope).sort(), [scope + ".capture", scope + ".launch"]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_RTL],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_RTL],
+]) {
+  test(simulator + " Liberty bank crossing keeps RTL data lanes and mux control", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_liberty_rtl_tb.dut";
+    const liberty = [path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib")];
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.sourceGroups.map(({ id, registerCount }) =>
+      [id.slice(scope.length + 1), registerCount]).sort(), [
+      ["clk_a:rising", 4], ["clk_b:rising", 3],
+    ]);
+    const dataPaths = [[3, 0, 0], [5, 1, 1], [4, 2, 1], [4, 2, 2], [5, 1, 2]]
+      .map(([source, intermediate, lane]) => [
+        "launch.Q[" + source + "]", "launch.QN[" + source + "]",
+        "launch_data[" + (source + 4) + "]", "reordered[" + intermediate + "]",
+        "route[" + lane + "]", "capture.D[" + lane + "]",
+        "capture.Q[" + (5 - lane) + "]",
+      ]);
+    const controlPaths = [0, 1, 2].map(lane => [
+      "choose_q", "route[" + lane + "]", "capture.D[" + lane + "]",
+      "capture.Q[" + (5 - lane) + "]",
+    ]);
+    assert.deepEqual(result.crossings.map(({ path }) =>
+      path.map(signal => signal.slice(scope.length + 1))).sort(),
+      [...dataPaths, ...controlPaths].sort());
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_DYNAMIC],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_DYNAMIC],
+]) {
+  test(simulator + " Liberty bank resolves possible lanes of dynamic selections and shifts", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_liberty_dynamic_tb.dut";
+    const liberty = [path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib")];
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.sourceGroups.map(({ id, registerCount }) =>
+      [id.slice(scope.length + 1), registerCount]).sort(), [
+      ["clk_a:rising", 4], ["clk_b:rising", 12],
+    ]);
+    const expectedLanes = {
+      select: [[3, 4], [4, 5], [3, 4]],
+      shift: [[4, 5], [3, 4], [3]],
+      arithmetic: [[5], [4, 5], [3, 4]],
+      descending: [[], [3, 4], [3]],
+    };
+    const expected = Object.entries(expectedLanes).flatMap(([capture, lanes]) =>
+      lanes.flatMap((data, index) => {
+        const destination = "capture_" + capture + ".Q[" + (5 - index) + "]";
+        return data.length ? [
+          ["select_q", destination],
+          ...data.map(bit => ["launch.Q[" + bit + "]", destination]),
+        ] : [];
+      }));
+    const relative = signal => signal.slice(scope.length + 1);
+    assert.deepEqual(result.crossings.map(({ source, destination }) =>
+      [relative(source), relative(destination)]).sort(), expected.sort());
+    const ascending = result.crossings.find(({ source, destination }) =>
+      relative(source) === "launch.Q[5]" &&
+      relative(destination) === "capture_select.Q[4]");
+    assert.deepEqual(ascending.path.map(relative), [
+      "launch.Q[5]", "launch_data[2]", "ascending_data[0]", "selected[1]",
+      "capture_select.D[1]", "capture_select.Q[4]",
+    ]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_WRITE],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_WRITE],
+]) {
+  test(simulator + " Liberty bank retains only reachable lanes of dynamic writes", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_liberty_write_tb.dut";
+    const liberty = [path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib")];
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.sourceGroups.map(({ registerCount }) => registerCount).sort((a, b) => a - b), [4, 9]);
+    const expectedLanes = {
+      single: [[], [5], [5]],
+      ascending: [[5], [4, 5], [4]],
+      descending: [[], [4], [3, 4]],
+    };
+    const expected = Object.entries(expectedLanes).flatMap(([capture, lanes]) =>
+      lanes.flatMap((sources, offset) => {
+        const destination = "capture_" + capture + ".Q[" + (5 - offset) + "]";
+        return sources.length ? [
+          ["choose_q", destination],
+          ...sources.map(bit => ["launch.Q[" + bit + "]", destination]),
+        ] : [];
+      }));
+    const relative = signal => signal.slice(scope.length + 1);
+    assert.deepEqual(result.crossings.map(({ source, destination }) =>
+      [relative(source), relative(destination)]).sort(), expected.sort());
+    const clipped = result.crossings.find(({ source, destination }) =>
+      relative(source) === "launch.Q[4]" &&
+      relative(destination) === "capture_descending.Q[3]");
+    assert.deepEqual(clipped.path.map(relative), [
+      "launch.Q[4]", "launch_data[1]", "descending_write[0]",
+      "capture_descending.D[2]", "capture_descending.Q[3]",
+    ]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_PORT_WIDTH],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_PORT_WIDTH],
+]) {
+  test(simulator + " Liberty bank preserves truncation and sign extension across ports", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_liberty_port_width_tb.dut";
+    const liberty = [path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib")];
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(
+      result.sourceGroups.map(({ registerCount }) => registerCount).sort((a, b) => a - b),
+      [6, 15],
+    );
+    const expected = [
+      ["zero", "launch", [null, 4, 3]],
+      ["sign", "launch", [4, 4, 3]],
+      ["slice", "launch", [null, 4, 3]],
+      ["truncate", "launch_wide", [5, 4, 3]],
+      ["wide", "launch_wide", [5, 5, 5]],
+    ].flatMap(([capture, launch, bits]) => bits.flatMap((bit, offset) =>
+      bit === null ? [] : [
+        [launch + ".Q[" + bit + "]", "capture_" + capture + ".Q[" + (5 - offset) + "]"],
+      ],
+    ));
+    const relative = signal => signal.slice(scope.length + 1);
+    assert.deepEqual(result.crossings.map(({ source, destination }) =>
+      [relative(source), relative(destination)]).sort(), expected.sort());
+    const extension = result.crossings.find(({ destination }) =>
+      relative(destination) === "capture_sign.Q[5]");
+    assert.deepEqual(extension.path.map(relative), [
+      "launch.Q[4]", "narrow[1]", "signed_narrow[1]", "capture_sign.D[0]", "capture_sign.Q[5]",
+    ]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LIBERTY_PORT_SELECT],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_PORT_SELECT],
+]) {
+  test(simulator + " Liberty bank follows dynamic input-port data and selector bits", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_liberty_port_select_tb.dut";
+    const liberty = [path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib")];
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.sourceGroups.map(({ registerCount }) => registerCount).sort((a,b) => a - b), [4, 6]);
+    const expected = [
+      ["capture_bit.Q[3]", [3, 4]],
+      ["capture_pair.Q[3]", [3, 4]],
+      ["capture_pair.Q[4]", [4, 5]],
+    ].flatMap(([destination, bits]) => [
+      ["choose_q", destination],
+      ...bits.map(bit => ["launch.Q[" + bit + "]", destination]),
+    ]);
+    const relative = signal => signal.slice(scope.length + 1);
+    assert.deepEqual(result.crossings.map(({ source, destination }) =>
+      [relative(source), relative(destination)]).sort(), expected.sort());
+    const control = result.crossings.find(({ source, destination }) =>
+      relative(source) === "choose_q" && relative(destination) === "capture_pair.Q[4]");
+    assert.deepEqual(control.path.map(relative), ["choose_q", "capture_pair.D[1]", "capture_pair.Q[4]"]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS KDB", process.env.WAVE_TEST_VCS_LIBERTY_PORT_OUTPUT],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_PORT_OUTPUT],
+]) {
+  test(simulator + " Liberty bank follows dynamic output-port data and selector bits", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_liberty_port_select_tb.dut";
+    const liberty = [path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib")];
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.sourceGroups.map(({ registerCount }) => registerCount)
+      .sort((a, b) => a - b), [4, 6]);
+    const expected = [
+      ["capture_bit.Q[3]", [3]],
+      ["capture_pair.Q[3]", [3]],
+      ["capture_pair.Q[4]", [3, 4]],
+      ["capture_pair.Q[5]", [4, 5]],
+    ].flatMap(([destination, bits]) => [
+      ["choose_q", destination],
+      ...bits.map(bit => ["launch.Q[" + bit + "]", destination]),
+    ]);
+    const relative = signal => signal.slice(scope.length + 1);
+    assert.deepEqual(result.crossings.map(({ source, destination }) =>
+      [relative(source), relative(destination)]).sort(), expected.sort());
+    const crossing = result.crossings.find(({ source, destination }) =>
+      relative(source) === "launch.Q[3]" && relative(destination) === "capture_pair.Q[4]");
+    assert.deepEqual(crossing.path.map(relative), [
+      "launch.Q[3]", "launch_data[1]", "capture_pair.D[1]", "capture_pair.Q[4]",
+    ]);
+  });
+}
+for (const [simulator, fixture, wide] of [
+  ["VCS KDB", process.env.WAVE_TEST_VCS_LIBERTY_PORT_OFFSET, false],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_LIBERTY_PORT_OFFSET, false],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_PORT_OFFSET, false],
+  ["VCS KDB", process.env.WAVE_TEST_VCS_LIBERTY_PORT_WIDE_OFFSET, true],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_LIBERTY_PORT_WIDE_OFFSET, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LIBERTY_PORT_WIDE_OFFSET, true],
+]) {
+  test(simulator + " Liberty bank excludes unreachable lanes of " +
+    (wide ? "a wide" : "an") + " offset output part", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_liberty_port_select_tb.dut";
+    const liberty = [path.join(__dirname, "fixtures/trace/clock_liberty_bus.lib")];
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const open = simulator === "Verdi NPI"
+      ? { path: "sdk.waveproj", backend: "verdi" }
+      : { path: "run.waveproj" };
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", open],
+      ["wave_clock_domains", { instance: scope, clockSources, liberty }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.sourceGroups.map(({ registerCount }) => registerCount)
+      .sort((a, b) => a - b), [4, 6]);
+    const expected = [
+      ["capture_bit.Q[4]", [3]],
+      ["capture_pair.Q[3]", [3]],
+      ["capture_pair.Q[4]", [3, 4]],
+      ["capture_pair.Q[5]", wide ? [3, 4, 5] : [4, 5]],
+    ].flatMap(([destination, bits]) => [
+      ["choose_q", destination],
+      ...bits.map(bit => ["launch.Q[" + bit + "]", destination]),
+    ]);
+    const relative = signal => signal.slice(scope.length + 1);
+    assert.deepEqual(result.crossings.map(({ source, destination }) =>
+      [relative(source), relative(destination)]).sort(), expected.sort());
+    const crossing = result.crossings.find(({ source, destination }) =>
+      relative(source) === "launch.Q[3]" && relative(destination) === "capture_bit.Q[4]");
+    assert.deepEqual(crossing.path.map(relative), [
+      "launch.Q[3]", "launch_data[1]", "capture_bit.D[1]", "capture_bit.Q[4]",
+    ]);
+    if (wide) {
+      assert.deepEqual(result.sourceGroups.map(group => [
+        group.source.slice(scope.length + 1), group.flipFlopCount,
+        group.latchBitCount, group.storageCountComplete,
+      ]).sort(), [["clk_a", 8, 0, true], ["clk_b", 6, 0, true]]);
+      const selector = result.crossings.find(({ source, destination }) =>
+        relative(source) === "choose_q" && relative(destination) === "capture_bit.Q[4]");
+      assert.deepEqual(selector.path.map(relative), [
+        "choose_q", "choose_q[0]", "launch_data[1]", "capture_bit.D[1]", "capture_bit.Q[4]",
+      ]);
+    }
+  });
+}
+for (const [simulator, fixture, mode] of [
+  ["VCS KDB", process.env.WAVE_TEST_VCS_CLOCK_STORAGE, "fixed"],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_CLOCK_STORAGE, "fixed"],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_STORAGE, "fixed"],
+  ["VCS KDB", process.env.WAVE_TEST_VCS_DYNAMIC_CLOCK_STORAGE, "dynamic"],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_DYNAMIC_CLOCK_STORAGE, "dynamic"],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_DYNAMIC_CLOCK_STORAGE, "dynamic"],
+  ["VCS KDB", process.env.WAVE_TEST_VCS_SIGNED_CLOCK_STORAGE, "signed"],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_SIGNED_CLOCK_STORAGE, "signed"],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_SIGNED_CLOCK_STORAGE, "signed"],
+  ["VCS KDB", process.env.WAVE_TEST_VCS_MATRIX_CLOCK_STORAGE, "matrix"],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_MATRIX_CLOCK_STORAGE, "matrix"],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_MATRIX_CLOCK_STORAGE, "matrix"],
+  ["VCS KDB", process.env.WAVE_TEST_VCS_MATRIX_PART_STORAGE, "matrix-part"],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_MATRIX_PART_STORAGE, "matrix-part"],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_MATRIX_PART_STORAGE, "matrix-part"],
+]) {
+  test(simulator + " clock storage counts " + mode + " lanes once per source group", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_storage_tb.dut";
+    const clockSources = ["clk_a", "clk_b"].map(name => scope + "." + name);
+    const open = simulator === "Verdi NPI"
+      ? { path: "sdk.waveproj", backend: "verdi" }
+      : { path: "run.waveproj" };
+    const [, result] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", open],
+      ["wave_clock_domains", { instance: scope, clockSources }],
+    ]);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.sourceGroups.map(group => [
+      group.source.slice(scope.length + 1), group.flipFlopCount,
+      group.latchBitCount, group.storageCountComplete,
+    ]).sort(), {
+      fixed: [["clk_a", 8, 3, true], ["clk_b", 2, 0, true]],
+      dynamic: [["clk_a", 8, 12, true], ["clk_b", 7, 0, true]],
+      signed: [["clk_a", 8, 7, true], ["clk_b", 7, 0, true]],
+      matrix: [["clk_a", 8, 3, true], ["clk_b", 10, 0, true]],
+      "matrix-part": [["clk_a", 8, 3, true], ["clk_b", 10, 0, true]],
+    }[mode]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS KDB", process.env.WAVE_TEST_VCS_MATRIX_SPILL],
+  ["Verdi NPI", process.env.WAVE_TEST_NPI_MATRIX_SPILL],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_MATRIX_SPILL],
+]) {
+  test(simulator + " temporal trace observes a packed part write crossing a row boundary", {
+    skip: !fixture,
+  }, () => {
+    const open = simulator === "Verdi NPI"
+      ? { path: "sdk.waveproj", backend: "verdi" }
+      : { path: "run.waveproj" };
+    const [, trace] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", open],
+      ["wave_trace_context", {
+        signal: "clock_storage_tb.dut.matrix_q", filelist: "sources.f",
+        tick: "3", historyStart: "0",
+      }],
+    ]);
+    const [candidate] = trace.context.assignmentCandidates.candidates;
+    assert.equal(candidate.status, "consistentWithObservations");
+    assert.equal(candidate.targetIndex.layout, "flattenedObserved");
+    assert.deepEqual(candidate.targetIndex.targetRange, [4, 3]);
+    assert.deepEqual(
+      [candidate.value.expected, candidate.value.observed, candidate.value.match],
+      ["10", "10", true],
+    );
+  });
+}
+test("VCS packed indexed part writes retain recorded ranges and same-value commits", {
+  skip: !process.env.WAVE_TEST_VCS_MATRIX_PART_COMMIT,
+}, () => {
+  const workspace = path.resolve(process.env.WAVE_TEST_VCS_MATRIX_PART_COMMIT);
+  const waveform = path.join(workspace, "probed-linked/trace.vcd");
+  const buildManifest = path.join(workspace, "build.json");
+  const executionLog = path.join(workspace, "sealed.jsonl");
+  const design = process.env.WAVE_TEST_VCS_MATRIX_SPILL;
+  assert.ok(design);
+  const [, , spill, sameValue] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(design, "simv.daidir") }],
+    ...[["matrix_q[4]", "3"], ["matrix_q[2]", "15"]].map(([leaf, tick]) =>
+      ["wave_trace_context", {
+        waveform, buildManifest, executionLog, tick, historyStart: "0", detail: "full",
+        signal: "clock_storage_tb.dut." + leaf,
+      }]),
+  ]);
+  const changed = spill.context.temporalTrace.nodes[0];
+  assert.deepEqual(changed.recordedWriter.targetRange, [4, 3]);
+  assert.equal(changed.recordedWriter.evaluation.operandValues.d, "00000110");
+  assert.equal(changed.valueChangeOrdinal, 5);
+  const stable = sameValue.context.temporalTrace.nodes[0];
+  assert.equal(stable.executionOnly, true);
+  assert.equal(stable.sameValueWrite, true);
+  assert.equal(stable.recordedWriter.commitOrdinal, 16);
+  assert.deepEqual(stable.recordedWriter.targetRange, [2, 1]);
+});
+test("VCS native callback selections resolve direction and signedness against verified RTL", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_RANGE,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_RANGE);
+  const waveform = path.join(fixture, "native/trace.vcd");
+  const cases = [
+    ["up", [1, -1], [1, 0], [2, 0], [2, 0]],
+    ["down", [-1, -3], undefined, [0, -2], [0, 0]],
+    ["asc", [6, 8], [6, 7], [7, 9], [7, 7]],
+    ["fixed_q", [7, 5], [7, 5], [7, 5], [7, 5]],
+    ["bit_q", [-1, -1], undefined, [0, 0], [0, 0]],
+  ];
+  const query = (name, verified = true) => ["wave_trace_context", {
+    waveform, signal: "range_tb.dut." + name, tick: "5", historyStart: "0",
+    executionLog: "native/sealed.jsonl", detail: "full",
+    ...(verified ? { buildManifest: "native/build.json" } : {}),
+  }];
+  const [, , unverified, ...results] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "native/simv.daidir" }],
+    query("up", false),
+    ...cases.map(([name]) => query(name)),
+  ]);
+  assert.equal(unverified.context.sourceMatch, "unverified");
+  assert(!unverified.execution.events.some(event => event.statementTarget));
+  for (const [index, [name, attempt1, range1, attempt3, range3]] of cases.entries()) {
+    const trace = results[index];
+    assert.equal(trace.context.sourceMatch, "matched");
+    assert(!trace.execution.events.some(event => event.kind === "assignment-committed"));
+    const entries = trace.execution.events.filter(event => event.kind === "assignment-entered");
+    assert.deepEqual(entries.map(event => event.tick), ["1", "3", "5"]);
+    for (const [event, attemptedRange, writableRange] of [
+      [entries[0], attempt1, range1], [entries[1], attempt3, range3],
+    ]) {
+      const target = event.statementTarget;
+      assert.equal(target.status, writableRange ? "selected" : "outOfRange");
+      assert.deepEqual(target.attemptedRange, attemptedRange);
+      assert.deepEqual(target.writableRange, writableRange);
+      assert.ok(trace.assignments[target.assignment].targets.includes(trace.root));
+    }
+    if (name !== "fixed_q") {
+      assert.match(entries[2].statementSelection.indexBits, /[xz]/);
+      assert.equal(entries[2].statementTarget.status, "unknownIndex");
+    }
+  }
+  assert.match(results[0].report, /Selection at entry \[1:-1\] · In-range bits \[1:0\]/);
+});
+
+test("VCS native replay pairs ordered changes without claiming ambiguous or same-value writes", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_WRITES,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_WRITES, "fixed");
+  const waveform = path.join(fixture, "trace.vcd");
+  const cases = [
+    ["q", "2"], ["q", "4"], ["q[0]", "6"], ["q[0]", "8"],
+  ];
+  const [, , first, held, changed, ambiguous] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ...cases.map(([name, tick]) => ["wave_trace_context", {
+      waveform, signal: "mixed_store_tb.dut." + name, tick,
+      executionLog: "sealed.jsonl", buildManifest: "build.json", historyStart: "0", detail: "full",
+    }]),
+  ]);
+  const at = (trace, tick) => trace.context.temporalTrace.nodes.filter(node =>
+    node.signal === trace.root && node.tick === tick);
+  const links = (trace, tick) => at(trace, tick).map(node => [
+    node.valueChangeOrdinal, node.nativeStatementWrite?.entryOrdinal,
+    node.nativeStatementWrite?.range, node.nativeStatementWrite?.rhsSample,
+  ]);
+  assert.deepEqual(links(first, "2"), [
+    [5, 3, [7, 7], "0"], [4, 0, [1, 0], "001"], [2, 1, [0, 0], "100"],
+  ]);
+  assert.equal(first.execution.statementScope, true);
+  assert.deepEqual(at(held, "4"), []);
+  assert.deepEqual(links(changed, "6"), [[9, 8, [0, 0], "000"]]);
+  assert.deepEqual(links(ambiguous, "8"), [[12, undefined, undefined, undefined]]);
+  for (const trace of [first, held, changed, ambiguous]) {
+    assert(!trace.execution.events.some(event => event.kind === "assignment-committed"));
+    assert(!trace.context.temporalTrace.nodes.some(node => node.recordedWriter));
+  }
+});
+
+test("VCS native whole writes distinguish observed changes from same-value entries", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_HOLD,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_HOLD, "final");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "native_hold_tb.dut";
+  const cases = [["q", "3"], ["q", "6"], ["q", "8"], ["pair", "6"], ["packed_q", "6"], ["forced_q", "6"]];
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const query = (name, tick) => ({
+    waveform, signal: scope + "." + name, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const [, , held, ambiguous, disabled, invalid, packed, forced] = callTraceMcp(fixture, [
+    ...opener,
+    ...cases.map(([name, tick]) => ["wave_trace_context", {
+      ...query(name, tick), executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  const at = (trace, tick) => trace.execution.events.filter(event => event.tick === tick);
+  const nodeAt = (trace, tick) =>
+    trace.context.temporalTrace.nodes.find(node => node.signal === trace.root && node.tick === tick);
+  for (const trace of [held, ambiguous, disabled, invalid, packed])
+    assert.equal(trace.buildVerification.status, "matched");
+  assert.deepEqual(at(held, "3").map(event => [
+    event.kind, event.writeKind, event.statementTarget?.writableRange, event.rhsSample,
+  ]), [
+    ["assignment-entered", "blocking", [0, 0], "0"],
+    ["assignment-entered", "nonblocking", [0, 0], "0"],
+  ]);
+  assert.equal(nodeAt(held, "3"), undefined);
+  assert.deepEqual(at(disabled, "8"), []);
+  assert.equal(at(invalid, "6").length, 1);
+  assert.equal(at(invalid, "6")[0].statementTarget.status, "outOfRange");
+  assert.equal(at(forced, "6").length, 1);
+  assert.equal(at(forced, "6")[0].kind, "assignment-entered");
+  assert.equal(at(forced, "6")[0].rhsSample, "1");
+  assert.equal(nodeAt(forced, "6"), undefined);
+
+  const verifyAmbiguous = (events, node) => {
+    const [blocking, nba, change] = events;
+    assert.deepEqual(events.map(event => event.kind),
+      ["assignment-entered", "assignment-entered", "signal-value-changed"]);
+    assert.equal(blocking.writeKind, "blocking");
+    assert.equal(nba.writeKind, "nonblocking");
+    assert.ok(blocking.ordinal < nba.ordinal && nba.ordinal < change.ordinal);
+    assert.equal(node.valueChangeOrdinal, change.ordinal);
+    assert.equal(node.nativeStatementWrite, undefined);
+  };
+  verifyAmbiguous(at(ambiguous, "6"), nodeAt(ambiguous, "6"));
+  const packedEntry = at(packed, "6").find(event => event.kind === "assignment-entered");
+  assert.deepEqual(packedEntry.statementSelection, { wholeWidth: 3 });
+  assert.deepEqual(nodeAt(packed, "6").nativeStatementWrite, {
+    assignment: packedEntry.statementTarget.assignment, entryOrdinal: packedEntry.ordinal,
+    range: [0, 2], rhsSample: "101",
+  });
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , , paused, liveQ, livePacked] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [scope + ".q", scope + ".packed_q", clock],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 3 }],
+    ["wave_live_trace", query("q", "6")],
+    ["wave_live_trace", query("packed_q", "6")],
+  ]);
+  assert.equal(paused.snapshot.tick, "6");
+  assert.equal(liveQ.buildVerification.status, "matched");
+  verifyAmbiguous(liveQ.execution.filter(event => event.tick === "6"), nodeAt(liveQ, "6"));
+  assert.equal(livePacked.buildVerification.status, "matched");
+  assert.deepEqual(nodeAt(livePacked, "6").nativeStatementWrite.range, [0, 2]);
+});
+
+test("VCS native entry samples constrain delayed callback attribution without creating commits", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_ENTRY,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_ENTRY, "final");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "native_hold_tb.dut";
+  const query = (signal, tick) => ({
+    waveform, signal: scope + "." + signal, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const [, , held, mixed, forced, pair] = callTraceMcp(fixture, [
+    ...opener,
+    ...[["q", "3"], ["q", "6"], ["forced_q", "6"], ["pair", "3"]].map(([name, tick]) => [
+      "wave_trace_context", { ...query(name, tick), executionLog: "sealed.jsonl" },
+    ]),
+  ]);
+  const at = (events, tick) => events.filter(event => event.tick === tick && event.kind === "assignment-entered")
+    .map(event => [event.writeKind, event.targetValueAtEntry, event.rhsSample]);
+  const checkBlockingWriter = (trace, events) => {
+    const [blocking, nba, change] = events.filter(event => event.tick === "6");
+    assert.ok(blocking.ordinal < nba.ordinal && nba.ordinal < change.ordinal);
+    const node = trace.context.temporalTrace.nodes.find(node => node.signal === trace.root && node.tick === "6");
+    assert.equal(node.valueChangeOrdinal, change.ordinal);
+    assert.equal(node.nativeStatementWrite.entryOrdinal, blocking.ordinal);
+    assert.deepEqual(node.nativeStatementWrite.range, [0, 0]);
+  };
+  assert.deepEqual(at(held.execution.events, "3"), [["blocking", "0", "0"], ["nonblocking", "0", "0"]]);
+  assert.match(held.report, /Target at entry 0 · RHS matches target at entry/);
+  assert.deepEqual(at(mixed.execution.events, "6"), [["blocking", "0", "1"], ["nonblocking", "1", "1"]]);
+  checkBlockingWriter(mixed, mixed.execution.events);
+  assert.deepEqual(at(forced.execution.events, "6"), [["blocking", "0", "1"]]);
+  assert.match(forced.report, /Target at entry 0 · RHS differs from target at entry/);
+  assert.deepEqual(at(pair.execution.events, "3"), [["nonblocking", "x0", "0"]]);
+  assert.ok([held, mixed, forced, pair].every(trace =>
+    trace.execution.events.every(event => event.kind !== "assignment-committed")));
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const inconsistentLog = path.join(run, "inconsistent.jsonl");
+  const records = fs.readFileSync(path.join(fixture, "sealed.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse);
+  const nbaEntry = records.find(event => event.tick === "6" && event.signal === "q" && event.writeKind === "nonblocking");
+  nbaEntry.targetValueAtEntry = "x";
+  fs.writeFileSync(inconsistentLog, records.map(event => JSON.stringify(event)).join("\n") + "\n");
+  const [, , inconsistent] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_trace_context", { ...query("q", "6"), executionLog: inconsistentLog }],
+  ]);
+  assert.equal(at(inconsistent.execution.events, "6")[1][1], "x");
+  const inconsistentNode = inconsistent.context.temporalTrace.nodes.find(node =>
+    node.signal === inconsistent.root && node.tick === "6");
+  const observedChange = mixed.execution.events.find(event => event.tick === "6" && event.kind === "signal-value-changed");
+  assert.equal(inconsistentNode.valueChangeOrdinal, observedChange.ordinal);
+  assert.equal(inconsistentNode.nativeStatementWrite, undefined);
+
+  const clock = scope + ".clk";
+  const [, , , paused, live] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [scope + ".q", clock],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 3 }],
+    ["wave_live_trace", query("q", "6")],
+  ]);
+  assert.equal(paused.snapshot.tick, "6");
+  assert.deepEqual(at(live.execution, "6"), at(mixed.execution.events, "6"));
+  checkBlockingWriter(live, live.execution);
+  assert.ok(live.execution.every(event => event.kind !== "assignment-committed"));
+});
+
+test("VCS native packed part changes resolve sampled coordinates against the verified waveform", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_PACKED,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_PACKED, "native");
+  const waveform = path.join(fixture, "trace.vcd");
+  const cases = [
+    { name: "up_q", tick: "3", prefix: "1", attempt: [9, 7], range: [7, 7], value: "1xxxxxxx" },
+    { name: "down_q", tick: "3", prefix: "1", attempt: [7, 5], range: [7, 5], value: "001xxxxx" },
+    { name: "down_q", tick: "7", prefix: "0", value: "101xxxxx" },
+    { name: "down_q", tick: "11", prefix: "0", attempt: [0, -2], range: [0, 0], value: "101xxxx1" },
+    { name: "blocking_q", tick: "11", prefix: "0", attempt: [0, -2], range: [0, 0], value: "101xxxx0" },
+    { name: "down_q", tick: "17", prefix: "0", value: "001xxxx1" },
+    { name: "down_q", tick: "19", prefix: "0", unknown: true },
+  ];
+  const [, , ...traces] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ...cases.map(({ name, tick }) => ["wave_trace_context", {
+      waveform, signal: "packed_edge_tb.dut." + name, tick, historyStart: "0", detail: "full",
+      executionLog: "packed-sealed.jsonl", buildManifest: "build.json",
+    }]),
+  ]);
+  for (const [index, expected] of cases.entries()) {
+    const { tick, prefix, attempt, range, value, unknown } = expected;
+    const trace = traces[index];
+    assert.equal(trace.context.sourceMatch, "matched");
+    const events = trace.execution.events.filter(event => event.tick === tick);
+    const entry = events.find(event => event.kind === "assignment-entered");
+    assert.deepEqual(entry.statementSelection.packedPrefix, [{ indexBits: prefix, signed: false }]);
+    const callback = events.find(event => event.kind === "signal-value-changed");
+    assert.equal(callback?.value, value);
+    const node = trace.context.temporalTrace.nodes.find(node => node.signal === trace.root && node.tick === tick);
+    if (range) {
+      assert.deepEqual(entry.statementTarget.attemptedRange, attempt);
+      assert.deepEqual(entry.statementTarget.writableRange, range);
+      const { assignment } = entry.statementTarget;
+      assert.equal(node.valueChangeOrdinal, callback.ordinal);
+      assert.deepEqual(node.nativeStatementWrite, {
+        assignment, entryOrdinal: entry.ordinal, range, rhsSample: "001",
+      });
+    } else {
+      assert.equal(entry.statementTarget?.status, unknown ? "unknownIndex" : undefined);
+      assert.equal(node?.nativeStatementWrite, undefined);
+    }
+    assert(!events.some(event => event.kind === "assignment-committed"));
+  }
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const scope = "packed_edge_tb.dut";
+  const signal = scope + ".down_q";
+  const [, , , paused, live] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [signal, scope + ".clk"],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: scope + ".clk", cycles: 4 }],
+    ["wave_live_trace", {
+      waveform, signal, tick: "7", historyStart: "0", detail: "full", buildManifest: "build.json",
+    }],
+  ]);
+  assert.equal(paused.snapshot.tick, "7");
+  assert.equal(live.buildVerification.status, "matched");
+  const change = live.execution.find(event => event.tick === "7" && event.kind === "signal-value-changed");
+  const node = live.context.temporalTrace.nodes.find(node => node.signal === live.root && node.tick === "7");
+  assert.equal(node.valueChangeOrdinal, change.ordinal);
+  assert.equal(node.nativeStatementWrite, undefined);
+});
+
+test("VCS native packed bits, rows and fixed slices retain their flat write ranges", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_PACKED_SELECT,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_PACKED_SELECT, "native");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "packed_select_tb.dut";
+  const cases = [
+    ["dyn_q", "3", [6, 6], "1", "x1xxxxxx"],
+    ["dyn_q", "7", [1, 1], "1", "x1xxxx1x"],
+    ["slice_q", "3", [6, 5], "11", "x11xxxxx"],
+    ["slice_q", "7", [2, 1], "01", "x11xx01x"],
+    ["row_q", "3", [7, 4], "0011", "0011xxxx"],
+    ["row_q", "7", [3, 0], "0101", "00110101"],
+    ["fixed_q", "3", [2, 1], "11", "xxxxx11x"],
+    ["bit_q", "3", [2, 2], "1", "xxxxx1xx"],
+  ];
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const query = (name, tick) => ({
+    waveform, signal: scope + "." + name, tick, historyStart: "0", detail: "full",
+    buildManifest: "build.json",
+  });
+  const replay = (name, tick) => ["wave_trace_context", {
+    ...query(name, tick), executionLog: "sealed.jsonl",
+  }];
+  const [, , ...traces] = callTraceMcp(fixture, [
+    ...opener,
+    ...cases.map(([name, tick]) => replay(name, tick)),
+    ...["9", "11", "13", "15"].map(tick => replay("dyn_q", tick)),
+  ]);
+  const nodeAt = (trace, tick) =>
+    trace.context.temporalTrace.nodes.find(node => node.signal === trace.root && node.tick === tick);
+  for (const [index, [, tick, range, rhsSample, value]] of cases.entries()) {
+    const trace = traces[index];
+    assert.equal(trace.buildVerification.status, "matched");
+    const entry = trace.execution.events.find(event => event.tick === tick && event.kind === "assignment-entered");
+    const node = nodeAt(trace, tick);
+    assert.deepEqual(entry.statementTarget.writableRange, range);
+    assert.equal(node.value, value);
+    assert.deepEqual(node.nativeStatementWrite, {
+      assignment: entry.statementTarget.assignment, entryOrdinal: entry.ordinal, range, rhsSample,
+    });
+  }
+  for (const [index, tick] of ["9", "11", "13", "15"].entries()) {
+    const trace = traces[cases.length + index];
+    const entry = trace.execution.events.find(event => event.tick === tick && event.kind === "assignment-entered");
+    assert.equal(entry.statementTarget?.status, index < 2 ? undefined : "unknownIndex");
+    assert.equal(nodeAt(trace, tick), undefined);
+  }
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const watched = [...new Set(cases.map(([name]) => scope + "." + name)), scope + ".clk"];
+  const [, , , paused, dyn, slice, row, fixed] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: watched,
+    }],
+    ["wave_live_control", { action: "stepClock", signal: scope + ".clk", cycles: 2 }],
+    ...["dyn_q", "slice_q", "row_q", "fixed_q"].map(name => ["wave_live_trace", query(name, "3")]),
+  ]);
+  assert.equal(paused.snapshot.tick, "3");
+  for (const [trace, range] of [[dyn, [6, 6]], [slice, [6, 5]], [row, [7, 4]], [fixed, [2, 1]]]) {
+    assert.equal(trace.buildVerification.status, "matched");
+    assert.deepEqual(nodeAt(trace, "3").nativeStatementWrite.range, range);
+  }
+});
+
+test("VCS native fixed packed slices resolve parameter bounds per instance", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_PACKED_BOUNDS,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_PACKED_BOUNDS, "native");
+  const waveform = path.join(fixture, "trace.vcd");
+  const cases = [
+    ["dut.q", "3", [10, 8], "x101xxxxxxxx"],
+    ["dut.q", "7", [4, 2], "x101xxx001xx"],
+    ["dut.asc", "3", [9, 7], "xx101xxxxxxx"],
+    ["dut.asc", "7", [3, 1], "xx101xxx001x"],
+    ["other.q", "3", [8, 7], "xxx01xxxxxxx"],
+    ["other.q", "7", [2, 1], "xxx01xxxx01x"],
+    ["other.asc", "3", [7, 6], "xxxx01xxxxxx"],
+    ["other.asc", "7", [1, 0], "xxxx01xxxx01"],
+  ];
+  const query = (name, tick) => ({
+    waveform, signal: "packed_bounds_tb." + name, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const [, , ...traces] = callTraceMcp(fixture, [
+    ...opener,
+    ...cases.map(([name, tick]) => ["wave_trace_context", {
+      ...query(name, tick), executionLog: "sealed.jsonl",
+    }]),
+    ...["dut.read_q", "other.read_q"].map(name => ["wave_trace_context", query(name, "3")]),
+  ]);
+  const nodeAt = (trace, tick) =>
+    trace.context.temporalTrace.nodes.find(node => node.signal === trace.root && node.tick === tick);
+  for (const [index, [, tick, range, value]] of cases.entries()) {
+    const trace = traces[index];
+    assert.equal(trace.buildVerification.status, "matched");
+    const entry = trace.execution.events.find(event => event.tick === tick && event.kind === "assignment-entered");
+    assert.equal(entry.statementSelection.spanWidth, range[0] - range[1] + 1);
+    assert.deepEqual(entry.statementTarget.writableRange, range);
+    const node = nodeAt(trace, tick);
+    assert.equal(node.value, value);
+    assert.deepEqual(node.nativeStatementWrite, {
+      assignment: entry.statementTarget.assignment, entryOrdinal: entry.ordinal,
+      range, rhsSample: tick === "3" ? "101" : "001",
+    });
+  }
+  for (const [index, [width, value]] of [[3, "101"], [2, "001"]].entries()) {
+    const trace = traces[cases.length + index];
+    const assignment = trace.assignments.find(assignment => assignment.targets.includes(trace.root));
+    assert.equal(assignment.value.op, "packedPartSelect");
+    assert.deepEqual(assignment.value.args[4], { width, ascendingIndices: true, fixedBounds: true });
+    assert.equal(nodeAt(trace, "3").value, value);
+  }
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = "packed_bounds_tb.dut.clk";
+  const names = ["dut.q", "other.asc"];
+  const [, , , paused, ...live] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: ["packed_bounds_tb.dut", "packed_bounds_tb.other"],
+      signals: [clock, ...names.map(name => "packed_bounds_tb." + name)],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 2 }],
+    ...names.map(name => ["wave_live_trace", query(name, "3")]),
+  ]);
+  assert.equal(paused.snapshot.tick, "3");
+  for (const [index, range] of [[10, 8], [7, 6]].entries()) {
+    assert.equal(live[index].buildVerification.status, "matched");
+    assert.deepEqual(nodeAt(live[index], "3").nativeStatementWrite.range, range);
+  }
+});
+
+test("VCS outer packed slices recover missing left values from verified RTL", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_OUTER_SLICE,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_OUTER_SLICE, "final");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "outer_slice_tb.dut";
+  const names = ["all_q", "partial_q", "nested_q", "competition_q", "ambiguous_a"];
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const query = (name, tick) => ({
+    waveform, signal: scope + "." + name, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const replay = (name, tick) => ["wave_trace_context", {
+    ...query(name, tick), executionLog: "sealed.jsonl",
+  }];
+  const unverified = replay("all_q", "3");
+  delete unverified[1].buildManifest;
+  const [, , all, partial, nested, split, competing, sameLine, untrusted] = callTraceMcp(fixture, [
+    ...opener, ...names.slice(0, 3).map(name => replay(name, "3")),
+    replay("competition_q", "5"), replay("competition_q", "7"),
+    replay("ambiguous_a", "3"), unverified,
+  ]);
+  const changes = (trace, tick) =>
+    trace.context.temporalTrace.nodes.filter(node => node.signal === trace.root && node.tick === tick);
+  for (const [trace, range] of [[all, [7, 0]], [partial, [11, 4]], [nested, [11, 4]]]) {
+    assert.equal(trace.buildVerification.status, "matched");
+    const entry = trace.execution.events.find(event => event.tick === "3" && event.kind === "assignment-entered");
+    assert.equal(entry.lhsUnavailable, true);
+    assert.equal(entry.signal, undefined);
+    assert.deepEqual(changes(trace, "3")[0].nativeStatementWrite, {
+      assignment: entry.statementTarget.assignment, entryOrdinal: entry.ordinal,
+      range, rhsSample: "10100111", rangeSource: "rtl",
+    });
+    assert.match(trace.report, /Range from RTL/);
+  }
+  const writes = changes(split, "5").map(node => node.nativeStatementWrite);
+  assert.deepEqual(writes.map(write => [write.rhsSample, write.rangeSource]),
+    [["11001001", undefined], ["00000110", "rtl"]]);
+  for (const [trace, tick] of [[competing, "7"], [sameLine, "3"], [untrusted, "3"]]) {
+    assert.equal(changes(trace, tick)[0].nativeStatementWrite, undefined);
+    assert.ok(Number.isInteger(changes(trace, tick)[0].valueChangeOrdinal));
+  }
+  const sameLineEntries = sameLine.execution.events.filter(event =>
+    event.tick === "3" && event.kind === "assignment-entered");
+  assert.equal(sameLineEntries.length, 2);
+  assert.ok(sameLineEntries.every(event => event.statementSite.ambiguous && !event.statementTarget));
+  assert.ok(!untrusted.execution.events.some(event => event.lhsUnavailable));
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , , paused, ...live] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [clock, ...names.map(name => scope + "." + name)],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 2 }],
+    ...names.slice(0, 3).map(name => ["wave_live_trace", query(name, "3")]),
+  ]);
+  assert.equal(paused.snapshot.tick, "3");
+  for (const [index, range] of [[7, 0], [11, 4], [11, 4]].entries()) {
+    assert.equal(live[index].buildVerification.status, "matched");
+    assert.ok(live[index].execution.some(event => event.lhsUnavailable && event.tick === "3"));
+    const write = changes(live[index], "3")[0].nativeStatementWrite;
+    assert.deepEqual(write.range, range);
+    assert.equal(write.rangeSource, "rtl");
+  }
+});
+
+test("VCS trace specializes nested fixed selections in expressions and guards per instance", {
+  skip: !process.env.WAVE_TEST_VCS_NESTED_BOUNDS,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NESTED_BOUNDS, "final");
+  const waveform = path.join(fixture, "trace.vcd");
+  const cases = [
+    { instance: "dut", width: 3, maskRange: [2, 0], values: ["10110", "11110", "10000"] },
+    { instance: "other", width: 2, maskRange: [3, 2], values: ["01000", "01110", "01000"] },
+  ];
+  const query = (instance, signal, tick) => ["wave_trace_context", {
+    waveform, signal: "nested_bounds_tb." + instance + "." + signal, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  }];
+  const [, , ...traces] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ...cases.flatMap(({ instance }) => [
+      query(instance, "combo", "2"),
+      ...["3", "5", "9"].map(tick => query(instance, "sampled_q", tick)),
+      query(instance, "checked_q", "2"),
+    ]),
+  ]);
+  for (const [index, { width, maskRange, values }] of cases.entries()) {
+    const [combo, ...rows] = traces.slice(index * 5, index * 5 + 5);
+    const checked = rows.pop();
+    for (const trace of [combo, ...rows]) {
+      assert.equal(trace.buildVerification.status, "matched");
+      const assignment = trace.assignments.find(assignment => assignment.targets.includes(trace.root));
+      const [, xor] = assignment.value.args;
+      const [, conditional, mask] = xor.args;
+      assert.equal(xor.op, "binary");
+      assert.equal(conditional.op, "conditional");
+      for (const branch of conditional.args.slice(1)) {
+        assert.equal(branch.op, "packedPartSelect");
+        assert.equal(branch.args[4].width, width);
+        assert.equal(branch.args[4].fixedBounds, true);
+      }
+      assert.equal(mask.op, "select");
+      assert.deepEqual(mask.args.slice(1), maskRange);
+    }
+    for (const [i, trace] of rows.entries()) {
+      const [candidate] = trace.context.assignmentCandidates.candidates;
+      assert.equal(candidate.status, "consistentWithObservations");
+      assert.deepEqual([candidate.value.expected, candidate.value.observed, candidate.value.match],
+        [values[i], values[i], true]);
+    }
+    assert.equal(checked.buildVerification.status, "matched");
+    const guards = checked.context.assignmentCandidates.candidates.flatMap(candidate => candidate.guards);
+    assert.deepEqual(guards.map(({ value, match }) => [value, match]), [[1, true], [1, false]]);
+  }
+});
+
+test("VCS native outer projections retain coordinates when the index changes within the slot", {
+  skip: !process.env.WAVE_TEST_VCS_DYNAMIC_OUTER,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_DYNAMIC_OUTER, "native");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "dynamic_outer_tb.dut";
+  const cases = [
+    ["q", "3", [11, 4], [11, 4], "10101111"],
+    ["q", "5", [15, 8], [15, 8], "11001001"],
+    ["q", "7", [15, 8], [15, 8], "00011011"],
+    ["q", "11", [19, 12], [15, 12], "01010110"],
+    ["nested_q", "3", [27, 20], [27, 20], "10101111"],
+    ["nested_q", "5", [15, 8], [15, 8], "11001001"],
+    ["nested_q", "7", [15, 8], [15, 8], "00011011"],
+    ["nested_q", "11", [19, 12], [19, 12], "01010110"],
+  ];
+  const query = (name, tick) => ({
+    waveform, signal: scope + "." + name, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const [, , ...traces] = callTraceMcp(fixture, [
+    ...opener,
+    ...[...cases, ["q", "9"], ["nested_q", "9"]].map(([name, tick]) => ["wave_trace_context", {
+      ...query(name, tick), executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  const nodeAt = (trace, tick) => trace.context.temporalTrace.nodes.find(node =>
+    node.signal === trace.root && node.tick === tick);
+  const entryAt = (trace, tick) => trace.execution.events.find(event =>
+    event.tick === tick && event.kind === "assignment-entered");
+  for (const [index, [name, tick, attemptedRange, range, rhsSample]] of cases.entries()) {
+    const trace = traces[index];
+    assert.equal(trace.buildVerification.status, "matched");
+    const entry = entryAt(trace, tick);
+    assert.deepEqual(entry.statementTarget.attemptedRange, attemptedRange);
+    assert.deepEqual(entry.statementTarget.writableRange, range);
+    assert.deepEqual(nodeAt(trace, tick).nativeStatementWrite, {
+      assignment: entry.statementTarget.assignment, entryOrdinal: entry.ordinal, range, rhsSample,
+    });
+    if (name === "q" && (tick === "5" || tick === "7")) {
+      assert.equal(entry.statementSelection.projectedWidth, 4);
+      assert.equal(entry.statementSelection.indexBits, "0010");
+    }
+  }
+  for (const trace of traces.slice(cases.length)) {
+    assert.equal(entryAt(trace, "9").statementTarget.status, "unknownIndex");
+    assert.equal(nodeAt(trace, "9"), undefined);
+  }
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , , paused, direct, nested] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [clock, scope + ".q", scope + ".nested_q", scope + ".slot"],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 4 }],
+    ...["q", "nested_q"].map(name => ["wave_live_trace", query(name, "7")]),
+  ]);
+  assert.equal(paused.snapshot.tick, "7");
+  for (const trace of [direct, nested]) {
+    assert.equal(trace.buildVerification.status, "matched");
+    assert.deepEqual(nodeAt(trace, "7").nativeStatementWrite.range, [15, 8]);
+  }
+});
+
+test("VCS native zero-width packed handles retain fixed and indexed part operands", {
+  skip: !process.env.WAVE_TEST_VCS_ZERO_WIDTH_PART,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_ZERO_WIDTH_PART, "native");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "zero_width_tb.dut";
+  const cases = [
+    ["fixed_q", [2, 1]], ["indexed_q", [1, 2]],
+    ["reverse_q", [2, 2]], ["ascending_q", [1, 2]],
+  ];
+  const ticks = ["3", "5", "7", "9", "11"];
+  const query = (name, tick) => ({
+    waveform, signal: scope + "." + name, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const [, , ...traces] = callTraceMcp(fixture, [
+    ...opener,
+    ...cases.flatMap(([name]) => ticks.map(tick => ["wave_trace_context", {
+      ...query(name, tick), executionLog: "sealed.jsonl",
+    }])),
+  ]);
+  const nodeAt = (trace, tick) => trace.context.temporalTrace.nodes.find(node =>
+    node.signal === trace.root && node.tick === tick);
+  for (const [i, [, partOperands]] of cases.entries()) {
+    for (const [j, tick] of ticks.entries()) {
+      const trace = traces[i * ticks.length + j];
+      assert.equal(trace.buildVerification.status, "matched");
+      const entry = trace.execution.events.find(event =>
+        event.tick === tick && event.kind === "assignment-entered");
+      assert.deepEqual(entry.statementSelection, {
+        partOperands,
+        packedPrefix: [{ indexBits: ["00", "01", "01", "xx", "10"][j], signed: false }],
+      });
+      if (j < 3) {
+        const range = j === 0 ? [27, 20] : [11, 4];
+        assert.deepEqual(entry.statementTarget.writableRange, range);
+        assert.deepEqual(nodeAt(trace, tick).nativeStatementWrite, {
+          assignment: entry.statementTarget.assignment, entryOrdinal: entry.ordinal,
+          range, rhsSample: ["10101111", "11001001", "00011011"][j],
+        });
+      } else {
+        assert.equal(entry.statementTarget?.status, tick === "9" ? "unknownIndex" : undefined);
+        assert.equal(nodeAt(trace, tick), undefined);
+      }
+    }
+  }
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , , paused, ...live] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [clock, ...cases.map(([name]) => scope + "." + name)],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 4 }],
+    ...cases.map(([name]) => ["wave_live_trace", query(name, "7")]),
+  ]);
+  assert.equal(paused.snapshot.tick, "7");
+  for (const trace of live) {
+    assert.equal(trace.buildVerification.status, "matched");
+    assert.deepEqual(nodeAt(trace, "7").nativeStatementWrite.range, [11, 4]);
+  }
+});
+
+test("VCS native expression coordinates preserve sign without invoking index functions", {
+  skip: !process.env.WAVE_TEST_VCS_EXPR_COORDINATE,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_EXPR_COORDINATE, "final");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "expression_index_tb.dut";
+  const query = (name, tick) => ({
+    waveform, signal: scope + "." + name, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const cases = [["matrix_q", "3"], ["matrix_q", "5"], ["scalar_q", "5"], ["scalar_q", "9"], ["side_q", "9"], ["calls", "9"]];
+  const [, , high, low, clipped, unknown, functionIndex, count] = callTraceMcp(fixture, [
+    ...opener,
+    ...cases.map(([name, tick]) => ["wave_trace_context", {
+      ...query(name, tick), executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  const nodeAt = (trace, tick) => trace.context.temporalTrace.nodes.find(node =>
+    node.signal === trace.root && node.tick === tick);
+  const entriesAt = (trace, tick) => trace.execution.events.filter(event =>
+    event.tick === tick && event.kind === "assignment-entered");
+  for (const trace of [high, low, clipped, unknown, functionIndex, count])
+    assert.equal(trace.buildVerification.status, "matched");
+  for (const [trace, tick, indexBits, range] of [[high, "3", "1", [6, 5]], [low, "5", "0", [2, 1]]]) {
+    const [entry] = entriesAt(trace, tick);
+    assert.deepEqual(entry.statementSelection.packedPrefix, [{ indexBits, signed: false }]);
+    assert.deepEqual(nodeAt(trace, tick).nativeStatementWrite.range, range);
+  }
+  const [signed] = entriesAt(clipped, "5");
+  assert.deepEqual(signed.statementSelection, { indexBits: "1111", signed: true, width: 2 });
+  assert.deepEqual(signed.statementTarget.attemptedRange, [0, -1]);
+  assert.deepEqual(nodeAt(clipped, "5").nativeStatementWrite.range, [0, 0]);
+  assert.equal(entriesAt(unknown, "9")[0].statementTarget.status, "unknownIndex");
+  assert.equal(nodeAt(unknown, "9"), undefined);
+  assert.ok(entriesAt(functionIndex, "9").length > 0);
+  assert.ok(entriesAt(functionIndex, "9").every(event => !event.statementSelection));
+  assert.equal(nodeAt(functionIndex, "9").nativeStatementWrite, undefined);
+  assert.equal(Number.parseInt(nodeAt(count, "9").value, 2), 5);
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , , paused, matrix, scalar, side] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [clock, ...["matrix_q", "scalar_q", "side_q", "calls"].map(name => scope + "." + name)],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 3 }],
+    ...["matrix_q", "scalar_q", "side_q"].map(name => ["wave_live_trace", query(name, "5")]),
+  ]);
+  assert.equal(paused.snapshot.tick, "5");
+  assert.equal(Number.parseInt(paused.snapshot.values[scope + ".calls"], 2), 3);
+  assert.deepEqual(nodeAt(matrix, "5").nativeStatementWrite.range, [2, 1]);
+  assert.deepEqual(nodeAt(scalar, "5").nativeStatementWrite.range, [0, 0]);
+  assert.equal(nodeAt(side, "5").nativeStatementWrite, undefined);
+});
+
+test("VCS native trace resolves missing coordinates from watched operand history", {
+  skip: !process.env.WAVE_TEST_VCS_STABLE_INDEX,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_STABLE_INDEX, "native");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "stable_index_tb.dut";
+  const signal = scope + ".q";
+  const query = tick => ({
+    waveform, signal, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const cases = [["3", [6, 5]], ["5", [2, 1]], ["7", [2, 1]], ["9", [2, 1]]];
+  const [, , ...traces] = callTraceMcp(fixture, [
+    ...opener,
+    ...cases.map(([tick]) => ["wave_trace_context", {
+      ...query(tick), executionLog: "sealed.jsonl",
+    }]),
+    ["wave_trace_context", { ...query("3"), executionLog: "unwatched.jsonl" }],
+  ]);
+  const nodeAt = (trace, tick) => trace.context.temporalTrace.nodes.find(node =>
+    node.signal === trace.root && node.tick === tick);
+  for (const [index, [tick, range]] of [...cases, ["3", undefined]].entries()) {
+    const trace = traces[index];
+    assert.equal(trace.buildVerification.status, "matched");
+    const entry = trace.execution.events.find(event => event.tick === tick && event.kind === "assignment-entered");
+    assert.equal(entry.statementSelection, undefined);
+    const changed = tick === "5" || tick === "7";
+    if (changed) {
+      const candidates = tick === "5" ? [[6, 5], [2, 1]] : [[2, 1], [6, 5]];
+      assert.deepEqual(entry.statementTarget.candidateRanges, candidates);
+    } else {
+      assert.deepEqual(entry.statementTarget?.writableRange, range);
+    }
+    const node = nodeAt(trace, tick);
+    assert.ok(Number.isInteger(node.valueChangeOrdinal));
+    assert.deepEqual(node.nativeStatementWrite?.range, range);
+    assert.equal(node.nativeStatementWrite?.rangeSource,
+      changed ? "waveform-candidates" : range ? "waveform" : undefined);
+  }
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , , ...steps] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [clock, signal, scope + ".address", scope + ".shift"],
+    }],
+    ...cases.flatMap(([tick], index) => [
+      ["wave_live_control", { action: "stepClock", signal: clock, cycles: index === 0 ? 2 : 1 }],
+      ["wave_live_trace", query(tick)],
+    ]),
+  ]);
+  for (const [index, [tick, range]] of cases.entries()) {
+    const [paused, trace] = steps.slice(index * 2, index * 2 + 2);
+    assert.equal(paused.snapshot.tick, tick);
+    assert.equal(trace.buildVerification.status, "matched");
+    const node = nodeAt(trace, tick);
+    assert.ok(Number.isInteger(node.valueChangeOrdinal));
+    assert.deepEqual(node.nativeStatementWrite?.range, range);
+  }
+});
+
+test("VCS native trace recovers a dynamic packed target when the whole LHS handle is withheld", {
+  skip: !process.env.WAVE_TEST_VCS_WITHHELD_LHS,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_WITHHELD_LHS, "withheld");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "stable_index_tb.dut";
+  const signal = scope + ".q";
+  const query = tick => ({
+    waveform, signal, tick, historyStart: "0",
+    detail: "full", buildManifest: "build.json",
+  });
+  const opener = [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+  ];
+  const cases = [["3", [6, 5]], ["5", [2, 1]], ["7", [2, 1]], ["9", [2, 1]]];
+  const [, , ...replayed] = callTraceMcp(fixture, [
+    ...opener,
+    ...cases.map(([tick]) => ["wave_trace_context", { ...query(tick), executionLog: "sealed.jsonl" }]),
+  ]);
+  function check(trace, tick, range, events) {
+    assert.equal(trace.buildVerification.status, "matched");
+    const entry = events.find(event => event.tick === tick && event.kind === "assignment-entered");
+    assert.equal(entry.lhsUnavailable, true);
+    assert.equal(entry.signal, undefined);
+    const node = trace.context.temporalTrace.nodes.find(node =>
+      node.signal === trace.root && node.tick === tick);
+    assert.ok(Number.isInteger(node.valueChangeOrdinal));
+    assert.deepEqual(node.nativeStatementWrite?.range, range);
+    assert.equal(node.nativeStatementWrite?.rangeSource,
+      tick === "5" || tick === "7" ? "waveform-candidates" : "waveform");
+  }
+  for (const [index, [tick, range]] of cases.entries()) {
+    const trace = replayed[index];
+    check(trace, tick, range, trace.execution.events);
+  }
+
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , , ...live] = callTraceMcp(fixture, [
+    ...opener,
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [clock, signal, scope + ".address", scope + ".shift"],
+    }],
+    ...cases.flatMap(([tick], index) => [
+      ["wave_live_control", { action: "stepClock", signal: clock, cycles: index === 0 ? 2 : 1 }],
+      ["wave_live_trace", query(tick)],
+    ]),
+  ]);
+  for (const [index, [tick, range]] of cases.entries()) {
+    const [paused, trace] = live.slice(index * 2, index * 2 + 2);
+    assert.equal(paused.snapshot.tick, tick);
+    check(trace, tick, range, trace.execution);
+  }
+});
+
+test("VCS native trace retains ambiguity when overlapping ranges can explain the same change", {
+  skip: !process.env.WAVE_TEST_VCS_OVERLAPPING_INDEX,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_OVERLAPPING_INDEX, "native");
+  const waveform = path.join(fixture, "trace.vcd");
+  const scope = "overlapping_index_tb.dut";
+  const signal = scope + ".q";
+  const query = { waveform, signal, tick: "5", historyStart: "0", detail: "full", buildManifest: "build.json" };
+  const run = fs.mkdtempSync(path.join(path.dirname(fixture), "live-test-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const clock = scope + ".clk";
+  const [, , replay, , paused, live] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_context", { ...query, executionLog: "sealed.jsonl" }],
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run,
+      statementScopes: [scope], signals: [clock, signal, ...["address", "shift", "row"].map(name => scope + "." + name)],
+    }],
+    ["wave_live_control", { action: "stepClock", signal: clock, cycles: 2 }],
+    ["wave_live_trace", query],
+  ]);
+  assert.equal(paused.snapshot.tick, "5");
+  const entry = replay.execution.events.find(event => event.tick === "5" && event.kind === "assignment-entered");
+  assert.deepEqual(entry.statementTarget.candidateRanges, [[1, 0], [2, 1]]);
+  for (const trace of [replay, live]) {
+    assert.equal(trace.buildVerification.status, "matched");
+    const node = trace.context.temporalTrace.nodes.find(node => node.signal === trace.root && node.tick === "5");
+    assert.equal(node.value, "00000111");
+    assert.ok(Number.isInteger(node.valueChangeOrdinal));
+    assert.equal(node.nativeStatementWrite, undefined);
+  }
+});
+
+test("VCS native live trace matches writes at slot pauses without a replay log", {
+  skip: !process.env.WAVE_TEST_VCS_LIVE_NATIVE_WRITES,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_LIVE_NATIVE_WRITES, "reference");
+  const run = fs.mkdtempSync(path.join(os.tmpdir(), "wave-live-native-"));
+  t.after(() => fs.rmSync(run, { recursive: true, force: true }));
+  const scope = "mixed_store_tb.dut";
+  const waveform = path.join(fixture, "trace.vcd");
+  const manifest = path.join(fixture, "build.json");
+  const cases = [["q", "2"], ["q", "4"], ["q[0]", "6"], ["q[0]", "8"]];
+  const query = (name, tick, buildManifest) => ["wave_live_trace", {
+    waveform, signal: scope + "." + name, tick, historyStart: "0", buildManifest, detail: "full",
+  }];
+  const [, , started, ...steps] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_live_start", {
+      backend: "vcs", program: path.join(fixture, "simv"), cwd: run, statementScopes: [scope],
+      signals: ["a", "b", "c", "first", "second", "av", "bv", "high_bit", "q"]
+        .map(leaf => scope + "." + leaf),
+    }],
+    ...cases.flatMap(([name, tick]) => [
+      ["wave_live_control", { action: "stepClock", signal: scope + ".a", cycles: 1 }],
+      query(name, tick, manifest),
+    ]),
+    query("q[0]", "6"),
+  ], 30000);
+  assert.equal(started.snapshot.statementEntryEvents, true);
+  for (const [index, [, tick]] of cases.entries()) {
+    assert.equal(steps[index * 2].snapshot.tick, tick);
+    const result = steps[index * 2 + 1];
+    assert.equal(result.buildVerification.status, "matched");
+    assert.equal(result.executionCoverage.statementScope, true);
+    assert.equal(result.executionCoverage.missingOrdinals, 0);
+  }
+  const [first, held, changed, ambiguous] = [steps[1], steps[3], steps[5], steps[7]];
+  const nodes = (trace, tick) => trace.context.temporalTrace.nodes.filter(node =>
+    node.signal === trace.root && node.tick === tick);
+  const matches = (trace, tick) => nodes(trace, tick).map(node => [
+    node.value, node.valueChangeOrdinal, node.nativeStatementWrite?.entryOrdinal,
+    node.nativeStatementWrite?.range, node.nativeStatementWrite?.rhsSample,
+  ]);
+  assert.deepEqual(matches(first, "2"), [
+    ["0xxxxx01", 12, 10, [7, 7], "0"],
+    ["xxxxxx01", 11, 5, [1, 0], "001"],
+    ["xxxxxxx1", 8, 7, [0, 0], "100"],
+  ]);
+  assert.deepEqual(nodes(held, "4"), []);
+  assert.equal(held.execution.filter(event =>
+    event.tick === "4" && event.kind === "assignment-entered").length, 2);
+  assert.deepEqual(matches(changed, "6"), [["0", 26, 25, [0, 0], "000"]]);
+  assert.deepEqual(matches(ambiguous, "8"), [["1", 35, undefined, undefined, undefined]]);
+  assert.equal(steps[8].buildVerification.status, "unverified");
+  assert.ok(!steps[8].context.temporalTrace.nodes.some(node => node.nativeStatementWrite));
+});
+
+test("VCS native callbacks report indexed assignment entry and RHS without changing the waveform", {
+  skip: !process.env.WAVE_TEST_VCS_NATIVE_MIXED_STORE,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_NATIVE_MIXED_STORE, "final");
+  const waveform = path.join(fixture, "trace.vcd");
+  const [, , trace] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_context", {
+      waveform, signal: "mixed_store_tb.dut.q[0]", tick: "8",
+      executionLog: "sealed.jsonl", buildManifest: "build.json", historyStart: "0", detail: "full",
+    }],
+  ]);
+  const { events, waveformMatch, observationCoverage } = trace.execution;
+  assert.equal(waveformMatch, "verified");
+  assert.equal(observationCoverage.status, "complete");
+  const entries = (tick) => events.filter(event => event.tick === tick && event.kind === "assignment-entered")
+    .map(({ signal, writeKind, rhsSample }) => [signal, writeKind, rhsSample]);
+  assert.deepEqual(entries("2"), [
+    ["q", "nonblocking", "001"], ["q", "blocking", "100"], ["q", "nonblocking", "0"],
+  ]);
+  assert.deepEqual(entries("4"), [["q", "blocking", "100"], ["q", "nonblocking", "001"]]);
+  assert.deepEqual(entries("6"), [["q", "blocking", "000"]]);
+  assert.deepEqual(events.filter(event => event.tick === "6" && event.kind === "signal-value-changed")
+    .map(event => event.value), ["0xxxxx00"]);
+  assert.ok(!events.some(event => event.kind === "assignment-committed"));
+  assert.match(trace.report, /RHS at entry 001/);
+});
+
+test("VCS mixed stores retain both writers across unrelated bit changes and check reference parity", {
+  skip: !process.env.WAVE_TEST_VCS_MIXED_STORE,
+}, (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_MIXED_STORE);
+  const workspace = path.join(fixture, "positive");
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), "wave-vcs-reference-"));
+  t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+  const sealed = path.join(output, "accepted.jsonl");
+  const rejected = path.join(output, "rejected.jsonl");
+  const seal = (cwd, target) => spawnSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
+    "seal-vpi", "probe/trace.vcd", "probe/raw.jsonl", target,
+    "probe-src/execution-probes.json", "coverage.json", "--reference-wave", "base/trace.vcd",
+  ], { cwd, encoding: "utf8", timeout: 20000 });
+  const good = seal(workspace, sealed);
+  assert.equal(good.status, 0, good.error || good.stderr);
+  const bad = seal(fixture, rejected);
+  assert.equal(bad.status, 1, bad.error || bad.stderr);
+  assert.match(bad.stderr, /Reference waveform differs for mixed_store_tb\.dut\.q/);
+  assert.equal(fs.existsSync(rejected), false);
+
+  const waveform = path.join(workspace, "probe/trace.vcd");
+  const cases = [
+    { cursor: "4", tick: "4", commits: [13, 11], held: true },
+    { cursor: "6", tick: "6", commits: [20, 17], held: false },
+    { cursor: "8", tick: "8", commits: [27, 25], held: true },
+    { cursor: "10", tick: "8", commits: [27, 25], held: true },
+  ];
+  const [, , ...results] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "base/simv.daidir" }],
+    ...cases.map(({ cursor }) => ["wave_trace_context", {
+      waveform, signal: "mixed_store_tb.dut.q[0]", tick: cursor,
+      executionLog: sealed, buildManifest: "probe/build.json", historyStart: "0", detail: "full",
+    }]),
+  ]);
+  for (const [index, { tick, commits, held }] of cases.entries()) {
+    const { context, root, signals } = results[index];
+    const { nodes, edges } = context.temporalTrace;
+    const roots = nodes.filter((node) => node.signal === root && node.tick === tick);
+    assert.deepEqual(roots.map((node) => node.recordedWriter?.commitOrdinal), commits);
+    assert.deepEqual(roots.map((node) => node.value), held ? ["1", "1"] : ["1", "0"]);
+    for (const [slot, node] of roots.entries()) {
+      const name = slot === 0 ? "av" : "bv";
+      const bit = slot === 0 ? 0 : 2;
+      assert.equal(node.sameValueWrite === true, held);
+      assert.ok(edges.some(({ source, target }) => target === nodes.indexOf(node) &&
+        nodes[source].bit === bit && signals.some(({ id, name: input }) =>
+          id === nodes[source].signal && input === name)));
+    }
+  }
+});
+
+test("VCS trace keeps same-tick clipped writers with and without a value change", {
+  skip: !process.env.WAVE_TEST_VCS_CLIPPED_RACE,
+}, () => {
+  const workspace = path.resolve(process.env.WAVE_TEST_VCS_CLIPPED_RACE);
+  const waveform = path.join(workspace, "before/trace.vcd");
+  const replay = {
+    waveform,
+    executionLog: "before/sealed.jsonl",
+    buildManifest: "before/build.json",
+    historyStart: "0",
+    detail: "full",
+  };
+  const cases = [
+    { signal: "q[1]", tick: "2", values: ["0", "1"], commits: [11, 7], callbacks: [10, 6] },
+    { signal: "q[0]", tick: "4", values: ["1", "0"], commits: [31, 27], callbacks: [30, 26] },
+    { signal: "two[0]", tick: "4", values: ["1", "0"], commits: [33, 29], callbacks: [32, 28] },
+    { signal: "q[0]", tick: "6", values: ["1", "1"], commits: [44, 42] },
+    { signal: "two[0]", tick: "6", values: ["1", "1"], commits: [45, 43] },
+  ];
+  const [, , ...results] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "base/simv.daidir" }],
+    ...cases.map(({ signal, tick }) => ["wave_trace_context", {
+      ...replay, tick, signal: "clipped_race_tb.dut." + signal,
+    }]),
+  ]);
+  for (const [index, { tick, values, commits, callbacks }] of cases.entries()) {
+    const { root, signals, context } = results[index];
+    const { nodes, edges } = context.temporalTrace;
+    const atTick = nodes.filter(node => node.signal === root && node.tick === tick);
+    assert.deepEqual(atTick.map(node => node.value), values);
+    assert.deepEqual(atTick.map(node => node.recordedWriter?.commitOrdinal), commits);
+    if (callbacks) {
+      assert.deepEqual(atTick.map(node => node.valueChangeOrdinal), callbacks);
+      continue;
+    }
+    for (const [node, input] of atTick.map((node, index) => [node, ["bv", "av"][index]])) {
+      assert.equal(node.executionOnly, true);
+      assert.equal(node.sameValueWrite, true);
+      assert.equal(node.valueChangeOrdinal, undefined);
+      assert.ok(edges.some(edge =>
+        edge.target === nodes.indexOf(node) &&
+        signals.find(signal => signal.id === nodes[edge.source].signal)?.name === input,
+      ));
+    }
+  }
+});
+
+test("VCS packed part execution distinguishes clipped commits from unresolved destinations", {
+  skip: !process.env.WAVE_TEST_VCS_PACKED_EDGE,
+}, () => {
+  const workspace = path.resolve(process.env.WAVE_TEST_VCS_PACKED_EDGE);
+  const waveform = path.join(workspace, "fixed-probe/trace.vcd");
+  const executionLog = path.join(workspace, "sealed.jsonl");
+  const buildManifest = path.join(workspace, "build.json");
+  const cases = [
+    { leaf: "up_q[7]", tick: "3", attempted: [9, 7], range: [7, 7], rhs: "001", rhsBit: 0 },
+    { leaf: "down_q[0]", tick: "11", attempted: [0, -2], range: [0, 0], rhs: "001", rhsBit: 0 },
+    { leaf: "blocking_q[0]", tick: "11", attempted: [0, -2], range: [0, 0], rhs: "001", rhsBit: 2 },
+    { leaf: "scalar_q[0]", tick: "7", attempted: [1, -1], range: [1, 0], rhs: "011", rhsBit: 0 },
+  ];
+  const trace = (leaf, tick) => ["wave_trace_context", {
+    waveform, executionLog, buildManifest, tick, historyStart: "0", detail: "full",
+    signal: "packed_edge_tb.dut." + leaf,
+  }];
+  const [, , ...results] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(workspace, "base/simv.daidir") }],
+    ...cases.map(({ leaf, tick }) => trace(leaf, tick)),
+    trace("down_q[7]", "7"),
+  ]);
+  for (const [index, { leaf, attempted, range, rhs, rhsBit }] of cases.entries()) {
+    const { context, signals } = results[index];
+    const { nodes, edges } = context.temporalTrace;
+    assert.deepEqual(nodes[0].recordedWriter.attemptedTargetRange, attempted);
+    assert.deepEqual(nodes[0].recordedWriter.targetRange, range);
+    assert.equal(nodes[0].recordedWriter.evaluation.operandValues.d, rhs);
+    const dependencies = edges.filter(edge => edge.target === 0).map(edge => ({
+      name: signals.find(signal => signal.id === nodes[edge.source].signal).name,
+      role: edge.role,
+      bit: nodes[edge.source].bit,
+    }));
+    assert.ok(dependencies.some(input => input.name === "d" && input.bit === rhsBit));
+    assert.ok(dependencies.some(input => input.name === "idx" && input.role === "index"));
+    if (!leaf.startsWith("scalar_q"))
+      assert.ok(dependencies.some(input => input.name === "row" && input.role === "index"));
+  }
+  const uncertain = results.at(-1).context.temporalTrace.nodes[0];
+  assert.equal(uncertain.value, "1");
+  assert.equal(uncertain.recordedWriter, undefined);
+  const events = fs.readFileSync(executionLog, "utf8").trim().split("\n").map(JSON.parse);
+  for (const signal of ["up_q", "down_q", "blocking_q"]) {
+    const invalid = events.filter(event => event.signal === signal &&
+      ["7", "13", "19"].includes(event.tick) && event.evaluationOrdinal !== undefined);
+    assert.deepEqual(invalid.map(({ kind, targetRange }) => [kind, targetRange]),
+      Array(3).fill(["assignment-unobserved", undefined]));
+  }
+});
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_DIVERGENCE],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_DIVERGENCE],
+]) {
+  test(simulator + " comparison traces a pipeline difference to earlier sampled inputs", {
+    skip: !fixture,
+  }, () => {
+    const project = "dual.waveproj";
+    const [full, bounded, limited, cycles, boundary] = callTraceMcp(path.resolve(fixture), [
+      ["wave_trace_divergence", { project }],
+      ["wave_trace_divergence", { project, startFs: "3000000" }],
+      ["wave_trace_divergence", { project, maxSignals: 1 }],
+      ["wave_trace_divergence", { project: "cycles.waveproj" }],
+      ["wave_trace_divergence", { project, dutScope: "dual_run_divergence_tb.dut" }],
+    ]);
+    const name = signal => "dual_run_divergence_tb.dut." + signal;
+    assert.equal(full.seed.difference.startFs, "6000000");
+    assert.equal(full.earliestUpstream.pair.reference, name("data_i"));
+    assert.equal(full.earliestUpstream.difference.startFs, "1000000");
+    assert.deepEqual(full.earliestUpstream.evidence[0].path, [
+      name("data_i"), name("stage"), name("q"),
+    ]);
+    assert.equal(bounded.earliestUpstream.pair.reference, name("stage"));
+    assert.equal(bounded.earliestUpstream.difference.startFs, "3000000");
+    assert.equal(limited.examinedSignals, 1);
+    assert.ok(limited.issues.some(({ reason }) => reason === "faninSignalLimit"));
+    assert.equal(limited.complete, false);
+    assert.equal(cycles.seed.difference.cycle, 1);
+    assert.equal(cycles.earliestUpstream.pair.reference, name("stage"));
+    assert.equal(cycles.earliestUpstream.difference.cycle, 0);
+    assert.equal(boundary.dutBoundary.inputCoverage, true);
+    assert.equal(boundary.dutBoundary.assessment, "tracedInputDifference");
+    const input = boundary.dutBoundary.changes.find(({ direction }) => direction === "input");
+    assert.equal(input.reference, name("data_i"));
+    assert.equal(input.difference.startFs, "1000000");
+    assert.equal(input.linked, true);
+  });
+  test(simulator + " regression failure follows candidate time and reports upstream evidence", {
+    skip: !fixture,
+  }, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-regression-diagnosis-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const name = signal => "dual_run_divergence_tb.dut." + signal;
+    const events = [
+      { kind: "log", path: name("q"), severity: "ERROR", tick: "5" },
+      { kind: "assertion", path: name("Match_A"), result: "fail", attempt: "1",
+        tick: "5", endTick: "6", signals: [name("q")] },
+      { kind: "log", path: name("untimed"), severity: "ERROR" },
+    ];
+    fs.writeFileSync(path.join(dir, "events.jsonl"), events.map(event => JSON.stringify(event)).join("\n") + "\n");
+    const candidate = path.resolve(fixture, "candidate/run.waveproj");
+    fs.writeFileSync(path.join(dir, "regression.json"), JSON.stringify({
+      version: 1,
+      reference: path.resolve(fixture, "reference/run.waveproj"),
+      runs: ["dual", "cycles", "mismatch", "noCompare"].map(comparison => ({
+        name: comparison, seed: "1", scale: "1ns", events: "events.jsonl",
+        project: comparison === "mismatch" ? path.resolve(fixture, "reference/run.waveproj") : candidate,
+        comparison: comparison === "noCompare" ? undefined
+          : path.resolve(fixture, (comparison === "mismatch" ? "dual" : comparison) + ".waveproj"),
+      })),
+    }));
+    const report = failure => ["wave_regression_triage", { path: "regression.json", failure }];
+    const [grouped, before, traced, clocked, untimed, mismatched, missing] = callTraceMcp(dir, [
+      report(), report({ run: "dual", record: 1 }), report({ run: "dual", record: 2 }),
+      report({ run: "cycles", record: 2 }), report({ run: "dual", record: 3 }),
+      report({ run: "mismatch", record: 2 }), report({ run: "noCompare", record: 2 }),
+    ]);
+    assert.equal(grouped.groups.length, 3);
+    assert.equal(before.reason, "noDifferenceAtOrBeforeFailure");
+    assert.equal(traced.candidateFailureFs, "6000000");
+    assert.equal(traced.selected.reason, "recordedSignal");
+    assert.equal(traced.selected.difference.startFs, "6000000");
+    assert.equal(traced.divergence.earliestUpstream.pair.candidate, name("data_i"));
+    assert.equal(clocked.selected.difference.cycle, 1);
+    assert.equal(clocked.divergence.earliestUpstream.pair.candidate, name("stage"));
+    assert.equal(untimed.reason, "unresolvedFailureTime");
+    assert.equal(mismatched.reason, "comparisonRunMismatch");
+    assert.equal(missing.reason, "missingComparison");
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_GATING],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_GATING],
+]) {
+  test(simulator + " clock analysis handles latch enables, gates and synchronizer fanout", {
+    skip: !fixture,
+  }, () => {
+    const root = "clock_gating_tb";
+    const dut = root + ".dut.";
+    const [, result, threeStages] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: [root + ".clk", root + ".other_clock"] }],
+      ["wave_clock_domains", { clockSources: [root + ".clk", root + ".other_clock"], synchronizerStages: 3 }],
+    ]);
+    assert.equal(result.moduleCount, 2);
+    const groups = new Map(result.sourceGroups.map((group) => [group.id, group]));
+    assert.deepEqual(Object.fromEntries([...groups].map(([id, group]) => [
+      id, [group.registerCount, group.latchCount],
+    ])), {
+      [root + ".clk:rising"]: [2, 1],
+      [root + ".clk:falling"]: [2, 2],
+      [root + ".other_clock:rising"]: [4, 0],
+      [dut + "gated_hold_clk:rising"]: [1, 0],
+      [dut + "gated_direct_clk:rising"]: [1, 0],
+      [dut + "ambiguous_clk:rising"]: [1, 0],
+    });
+    assert.equal(groups.get(dut + "gated_hold_clk:rising").gates[0].kind, "latchHeldEnable");
+    assert.equal(groups.get(dut + "gated_direct_clk:rising").gates[0].kind, "combinational");
+    assert.equal(groups.get(dut + "ambiguous_clk:rising").resolveType, "multipleClocks");
+    const crossing = (data, destination) => data.crossings.find((item) => item.destination === dut + destination);
+    assert.deepEqual(crossing(result, "sync_first").synchronizer.stages, [
+      dut + "sync_first", dut + "sync_q",
+    ]);
+    assert.equal(crossing(result, "tap_first").synchronizer, undefined);
+    assert.equal(crossing(threeStages, "sync_first").synchronizer, undefined);
+  });
+}
+test("VCS X trace groups shared waveform causes and reports missing evidence", {
+  skip: !traceXFixture,
+}, () => {
+  const signals = ["one", "two", "unknown_control", "missing_dump", "not_dumped"]
+    .map((name) => "trace_x_tb." + name);
+  const [, result] = callTraceMcp(path.resolve(traceXFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x_summary", {
+      waveform: "trace_x.vcd",
+      signals,
+      tick: "4",
+      maxDepth: 3,
+      filelist: "sources.f",
+    }],
+  ]);
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.possibleCauses.find(({ signal }) => signal === "d0").symptoms,
+    signals.slice(0, 2));
+  assert.deepEqual(result.possibleCauses.find(({ signal }) => signal === "select").kinds, ["control"]);
+  assert.equal(result.symptoms[3].coverage.status, "partial");
+  assert.match(result.symptoms[4].error, /Dumped signal not found/);
+});
+const recurringXFixture = process.env.WAVE_TEST_VCS_RECURRING_X;
+const xCauseFixture = process.env.WAVE_TEST_VCS_X_CAUSES;
+test("VCS X cause paging includes an operand that entered X after its intermediate net", {
+  skip: !xCauseFixture,
+}, () => {
+  const request = { signal: "x_cause_tb.q", tick: "5" };
+  const [, first, all, known] = callTraceMcp(path.resolve(xCauseFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x_causes", { ...request, maxCauses: 1 }],
+    ["wave_trace_x_causes", { ...request, maxCauses: 32 }],
+    ["wave_trace_x_causes", { ...request, tick: "1" }],
+  ]);
+  assert.deepEqual(all.causes.map(cause => [cause.signal, cause.tick]), [
+    ["x_cause_tb.c", "4"], ["x_cause_tb.b", "3"], ["x_cause_tb.a", "2"],
+  ]);
+  assert.deepEqual(first.causes, all.causes.slice(0, 1));
+  assert.ok(first.continuationCursor);
+  assert.equal(all.continuationCursor, undefined);
+  assert.deepEqual(known.causes, []);
+});
+const xFaninFixture = process.env.WAVE_TEST_VCS_X_FANIN;
+const xVectorFixture = process.env.WAVE_TEST_VCS_X_VECTOR;
+const xRangeFixture = process.env.WAVE_TEST_VCS_X_RANGE;
+const xDynamicFixture = process.env.WAVE_TEST_VCS_X_DYNAMIC;
+const xIndexExpressionFixture = process.env.WAVE_TEST_VCS_X_INDEX_EXPRESSION;
+const xIndexMergeFixture = process.env.WAVE_TEST_VCS_X_INDEX_MERGE;
+const xOrderFixture = process.env.WAVE_TEST_VCS_X_ORDER;
+const xArithmeticFixture = process.env.WAVE_TEST_VCS_X_ARITHMETIC;
+const xArithmeticWidthFixture = process.env.WAVE_TEST_VCS_X_ARITHMETIC_WIDTH;
+const xCauseClassFixture = process.env.WAVE_TEST_VCS_X_CAUSE_CLASS;
+const xCauseEvidenceFixture = process.env.WAVE_TEST_VCS_X_CAUSE_EVIDENCE;
+const xForceExecutionFixture = process.env.WAVE_TEST_VCS_X_FORCE_EXECUTION;
+const xSameValueExecutionFixture = process.env.WAVE_TEST_VCS_X_SAME_VALUE_EXECUTION;
+const xOrderedForceFixture = process.env.WAVE_TEST_VCS_X_ORDERED_FORCE;
+const xVectorForceFixture = process.env.WAVE_TEST_VCS_X_VECTOR_FORCE;
+const xPartialForceFixture = process.env.WAVE_TEST_VCS_X_PARTIAL_FORCE;
+const xProjectedForceFixture = process.env.WAVE_TEST_VCS_X_PROJECTED_FORCE;
+const xForceStatementFixture = process.env.WAVE_TEST_VCS_X_FORCE_STATEMENT;
+const xOrderedForceStatementFixture = process.env.WAVE_TEST_VCS_X_ORDERED_FORCE_STATEMENT;
+const xPackedForceFixture = process.env.WAVE_TEST_VCS_X_NESTED_FORCE_CAPTURE;
+const xOverlappingPackedForceFixture = process.env.WAVE_TEST_VCS_X_NESTED_FORCE_OVERLAP;
+const xPackedPartForceFixture = process.env.WAVE_TEST_VCS_X_NESTED_PART_FORCE;
+const xPackedIndexedForceFixture = process.env.WAVE_TEST_VCS_X_NESTED_INDEXED_FORCE;
+const xMultiDriverForceFixture = process.env.WAVE_TEST_VCS_X_MULTI_DRIVER_FORCE;
+const xDriveStrengthFixture = process.env.WAVE_TEST_VCS_X_DRIVE_STRENGTH;
+const xDelayedContentionFixture = process.env.WAVE_TEST_VCS_X_DELAYED_CONTENTION;
+const xOrderedContentionFixture = process.env.WAVE_TEST_VCS_X_ORDERED_CONTENTION;
+const xVectorContentionFixture = process.env.WAVE_TEST_VCS_X_VECTOR_CONTENTION;
+const xMixedDriveFixture = process.env.WAVE_TEST_VCS_X_MIXED_DRIVE;
+const xPortDriveFixture = process.env.WAVE_TEST_VCS_X_PORT_DRIVE;
+const xSwitchDriveFixture = process.env.WAVE_TEST_VCS_X_SWITCH_DRIVE;
+const xResistiveDriveFixture = process.env.WAVE_TEST_VCS_X_RESISTIVE_DRIVE;
+const xDelayedSwitchFixture = process.env.WAVE_TEST_VCS_X_DELAYED_SWITCH;
+const xBitSwitchFixture = process.env.WAVE_TEST_VCS_X_BIT_SWITCH;
+const xSwitchRoutesFixture = process.env.WAVE_TEST_VCS_X_SWITCH_ROUTES;
+const xHeldDriverFixture = process.env.WAVE_TEST_VCS_X_HELD_DRIVERS;
+const xHeldVectorDriverFixture = process.env.WAVE_TEST_VCS_X_HELD_VECTOR_DRIVERS;
+const xHeldPrimitiveFixture = process.env.WAVE_TEST_VCS_X_HELD_PRIMITIVE_DRIVERS;
+const xHeldPortDriverFixture = process.env.WAVE_TEST_VCS_X_HELD_PORT_DRIVERS;
+const xHeldSwitchDriverFixture = process.env.WAVE_TEST_VCS_X_HELD_SWITCH_DRIVERS;
+const xHeldDelayedSwitchFixture = process.env.WAVE_TEST_VCS_X_HELD_DELAYED_SWITCH;
+const xHeldFractionalSwitchFixture = process.env.WAVE_TEST_VCS_X_HELD_FRACTIONAL_SWITCH;
+const xHeldExpressionSwitchFixture = process.env.WAVE_TEST_VCS_X_HELD_EXPRESSION_SWITCH;
+for (const { fixture, prefix, backend, name, on = "12300", off = "16200" } of [
+  {
+    fixture: xHeldFractionalSwitchFixture,
+    prefix: "x_held_fractional_switch_tb.",
+    name: "rounds fractional switch delays to the declaring module precision",
+  },
+  {
+    fixture: xHeldExpressionSwitchFixture,
+    prefix: "x_held_expression_switch_tb.dut.",
+    name: "samples switch delays from overridden parameters and constant arithmetic",
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_HELD_EXPRESSION_SWITCH_INDEPENDENT,
+    prefix: "x_held_expression_switch_tb.dut.",
+    backend: "independent",
+    name: "resolves the same switch evidence through independent FSDB and KDB",
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_BEFORE,
+    prefix: "x_held_runtime_switch_tb.",
+    name: "samples a changed run-time delay at the next control edge",
+    on: "13300",
+    off: "15200",
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_AFTER,
+    prefix: "x_held_runtime_switch_tb.",
+    name: "keeps switch deadlines after a run-time delay changes",
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_SAME_BEFORE,
+    prefix: "x_held_runtime_switch_tb.",
+    name: "uses a delay assigned before an enable in the same tick",
+    on: "13300",
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_HELD_RUNTIME_SWITCH_SAME_AFTER,
+    prefix: "x_held_runtime_switch_tb.",
+    name: "ignores a delay assigned after an enable in the same tick",
+  },
+]) test(`VCS held X ${name}`, { skip: !fixture }, () => {
+  const query = (signal, from, to) => ["wave_trace_contention_range", {
+    signal: prefix + signal, from, to, executionLog: "sealed.jsonl",
+  }];
+  const [, target, first, second, pulse] = callTraceMcp(path.resolve(fixture), [
+    ["wave_open", { path: "run.waveproj", backend }],
+    query("q", "3000", "18000"), query("first", "3000", "18000"),
+    query("second", "3000", "18000"), query("q", "5000", "8000"),
+  ]);
+  assert.deepEqual(target.incidents.map(({ tick }) => tick), ["4000"]);
+  assert.deepEqual(second.incidents.map(({ tick }) => tick), [on]);
+  assert.deepEqual(target.driverChanges.map(({ tick, switchRoutes }) => [
+    tick, switchRoutes.map(({ name }) => name.slice(prefix.length)).sort(),
+  ]), [[on, ["first_path", "second_path"]], [off, ["second_path"]]]);
+  assert.equal(pulse.driverChanges, undefined);
+  for (const report of [target, first, second, pulse]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+  }
+});
+for (const { fixture, name, secondOnset, changes } of [
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_DEADLINE_BLOCKING,
+    name: "keeps a due turn-on when blocking deassertion follows it",
+    secondOnset: "12300",
+    changes: [["12300", ["first_path", "second_path"]], ["15600", ["first_path"]]],
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_DEADLINE_NBA,
+    name: "keeps a due turn-on with same-tick nonblocking deassertion",
+    secondOnset: "12300",
+    changes: [["12300", ["first_path", "second_path"]], ["15600", ["first_path"]]],
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_DEADLINE_CANCEL,
+    name: "does not invent conduction when an earlier process cancels a due turn-on",
+    changes: [],
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_DEADLINE_REVERSE,
+    name: "uses the turn-on delay when a due turn-off is followed by reassertion",
+    secondOnset: "10300",
+    changes: [
+      ["10300", ["first_path", "second_path"]],
+      ["13200", ["second_path"]],
+      ["15400", ["first_path", "second_path"]],
+    ],
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_DEADLINE_REPEAT_CLOSED,
+    name: "keeps a due turn-on after same-tick deassertion and reassertion",
+    secondOnset: "12300",
+    changes: [["12300", ["first_path", "second_path"]], ["16200", ["second_path"]]],
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_DEADLINE_REPEAT_OPEN,
+    name: "applies the final turn-off delay after repeated same-tick reversals",
+    secondOnset: "12300",
+    changes: [["12300", ["first_path", "second_path"]], ["15600", ["first_path"]]],
+  },
+]) test(`VCS held X ${name}`, { skip: !fixture }, () => {
+  const prefix = "x_held_switch_deadline_tb.";
+  const query = signal => ["wave_trace_contention_range", {
+    signal: prefix + signal, from: "3000", to: "18000", executionLog: "sealed.jsonl",
+  }];
+  const [, target, second] = callTraceMcp(path.resolve(fixture), [
+    ["wave_open", { path: "run.waveproj" }], query("q"), query("second"),
+  ]);
+  assert.deepEqual(target.incidents.map(({ tick }) => tick), ["4000"]);
+  assert.deepEqual(second.incidents.map(({ tick }) => tick), secondOnset ? [secondOnset] : []);
+  assert.deepEqual((target.driverChanges ?? []).map(({ tick, switchRoutes }) => [
+    tick, switchRoutes.map(({ name }) => name.slice(prefix.length)).sort(),
+  ]), changes);
+  for (const report of [target, second]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+  }
+});
+for (const { fixture, name, onset, changes, controlValue = "x" } of [
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_UNKNOWN_X,
+    name: "recovers after an X-controlled switch becomes definitely conducting",
+    onset: "40",
+    changes: ["163", "182"],
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_UNKNOWN_Z,
+    name: "recovers after a Z-controlled switch becomes definitely conducting",
+    onset: "40",
+    changes: ["163", "182"],
+    controlValue: "z",
+  },
+  {
+    fixture: process.env.WAVE_TEST_VCS_X_SWITCH_UNKNOWN_PENDING,
+    name: "keeps the previously conducting path before a delayed X control takes effect",
+    onset: "110",
+    changes: ["123", "163", "182"],
+  },
+]) test(`VCS held X ${name}`, { skip: !fixture }, () => {
+  const prefix = "x_held_switch_xz_tb.";
+  const query = signal => ["wave_trace_contention_range", {
+    signal: prefix + signal, from: "35", to: "210", executionLog: "sealed.jsonl",
+  }];
+  const [, target, isolated, causes] = callTraceMcp(path.resolve(fixture), [
+    ["wave_open", { path: "run.waveproj" }], query("q"), query("isolated"),
+    ["wave_trace_x_causes", { signal: prefix + "isolated", tick: "124", executionLog: "sealed.jsonl" }],
+  ]);
+  assert.deepEqual(target.incidents.map(({ tick, switchRoutes }) => [
+    tick, switchRoutes.map(({ name }) => name.slice(prefix.length)).sort(),
+  ]), [[onset, onset === "110" ? ["first_path", "second_path"] : ["first_path"]]]);
+  assert.deepEqual(target.driverChanges.map(({ tick, switchRoutes }) => [
+    tick, switchRoutes.map(({ name }) => name.slice(prefix.length)).sort(),
+  ]), changes.map(tick => [tick,
+    tick === "123" ? ["first_path"] : tick === "163" ? ["first_path", "second_path"] : ["second_path"]]));
+  assert.deepEqual(target.unresolved, []);
+  assert.equal(target.driverHistoryGap, undefined);
+  assert.deepEqual(isolated.incidents, []);
+  assert.equal(isolated.driverChanges, undefined);
+  assert.deepEqual(isolated.unresolved, []);
+  const [cause] = isolated.indeterminateSwitches;
+  assert.equal(isolated.indeterminateSwitches.length, 1);
+  assert.equal(cause.tick, "123");
+  assert.equal(cause.reason, "indeterminateSwitch");
+  assert.deepEqual(cause.switchRoutes.map(({ name, control, controlValue }) => [name, control, controlValue]),
+    [[prefix + "isolated_path", prefix + "second_en", controlValue]]);
+  assert.equal(cause.continuousDrivers.length, 1);
+  assert.equal(cause.continuousDrivers[0].net, prefix + "source");
+  assert.ok(causes.causes.some(row => row.reason === cause.reason && row.tick === "123"));
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  const diagram = contentionSchematic(cause, file => file);
+  assert.ok(diagram.graph.nodes.some(node => node.waveformSignal === prefix + "second_en" && node.detail === controlValue.toUpperCase()));
+  assert.ok(diagram.locations.has("switch-0"));
+});
+const xVectorSwitchUnknown = process.env.WAVE_TEST_VCS_X_VECTOR_SWITCH_UNKNOWN;
+test("VCS identifies indeterminate switch controls on ascending and descending vector bits", {
+  skip: !xVectorSwitchUnknown,
+}, () => {
+  const prefix = "x_vector_switch_xz_tb.";
+  const targets = ["descending", "ascending", "descending[3]", "ascending[1]", "descending[4]"];
+  const query = (signal, from = "50") => ["wave_trace_contention_range", {
+    signal: prefix + signal, from, to: "180", executionLog: "sealed.jsonl",
+  }];
+  const [, descending, ascending, low, high, middle, held, causes] =
+    callTraceMcp(path.resolve(xVectorSwitchUnknown), [
+      ["wave_open", { path: "run.waveproj" }], ...targets.map(signal => query(signal)),
+      query("descending", "129"),
+      ["wave_trace_x_causes", { signal: prefix + "descending", tick: "140", executionLog: "sealed.jsonl" }],
+    ]);
+  const entries = report => (report.indeterminateSwitches ?? []).map(({ signal, tick, switchRoutes, carriedIntoRangeAt }) => {
+    const [route] = switchRoutes;
+    return [signal.slice(prefix.length), tick, route.name.slice(prefix.length),
+      route.control.slice(prefix.length), route.controlValue, carriedIntoRangeAt];
+  });
+  const first = ["descending[5]", "123", "descending_high", "high_en", "x", undefined];
+  const second = ["descending[3]", "133", "descending_low", "low_en", "z", undefined];
+  const ascendingFirst = ["ascending[1]", "123", "ascending_low", "high_en", "x", undefined];
+  assert.deepEqual(entries(descending), [first, second]);
+  assert.deepEqual(entries(ascending), [ascendingFirst, ["ascending[3]", "133", "ascending_high", "low_en", "z", undefined]]);
+  assert.deepEqual(entries(low), [second]);
+  assert.deepEqual(entries(high), [ascendingFirst]);
+  assert.deepEqual(entries(middle), []);
+  assert.deepEqual(entries(held), [[...first.slice(0, -1), "129"], second]);
+  for (const report of [descending, ascending, low, high, middle, held]) {
+    assert.deepEqual(report.incidents, []);
+    assert.deepEqual(report.unresolved, []);
+  }
+  assert.deepEqual(causes.causes.map(({ signal, reason }) => [signal, reason]).sort(), [
+    [prefix + "descending[3]", "indeterminateSwitch"],
+    [prefix + "descending[5]", "indeterminateSwitch"],
+  ]);
+});
+const xSwitchUnknownNetwork = process.env.WAVE_TEST_VCS_X_SWITCH_UNKNOWN_NETWORK;
+test("VCS identifies controls in serial and parallel indeterminate switch networks", {
+  skip: !xSwitchUnknownNetwork,
+}, () => {
+  const prefix = "x_network_switch_xz_tb.";
+  const [, serial, parallel, mixed, shared, bypass, unequal, mixedUnequal,
+    fixedEqual, fixedZero, fixedOne, fixedRemote, fixedMasked, fixedSame] = callTraceMcp(path.resolve(xSwitchUnknownNetwork), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["serial_net", "parallel_net", "mixed_net", "shared_net", "bypass_net", "unequal_net", "unequal_mixed_net",
+      "fixed_equal_net", "fixed_zero_net", "fixed_one_net", "fixed_remote_net", "fixed_masked_net", "fixed_same_net"].map(signal =>
+      ["wave_trace_contention_range", { signal: prefix + signal, from: "50", to: "180", executionLog: "sealed.jsonl" }]),
+  ]);
+  const expectations = [
+    [serial, ["far_path", "near_path"], ["1"]],
+    [parallel, ["left_path", "right_path"], ["0", "0"]],
+    [shared, ["shared_left", "shared_right"], ["1"]],
+    [unequal, ["unequal_left", "unequal_right"], ["1"]],
+    [mixed, ["mixed_left", "mixed_right"], ["0", "1"]],
+    [mixedUnequal, ["pull_path", "strong_path"], ["0", "1"]],
+  ];
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  for (const [report, names, driverValues] of expectations) {
+    assert.deepEqual(report.incidents, []);
+    assert.deepEqual(report.unresolved, []);
+    const [cause] = report.indeterminateSwitches;
+    assert.equal(report.indeterminateSwitches.length, 1);
+    assert.equal(cause.tick, "123");
+    assert.deepEqual(cause.switchRoutes.map(route => route.name.slice(prefix.length)).sort(), names);
+    assert.deepEqual(cause.continuousDrivers.map(driver => driver.value).sort(), driverValues);
+    const { graph } = contentionSchematic(cause, file => file);
+    assert.deepEqual(graph.nodes.filter(node => node.waveformSignal?.endsWith("_en"))
+      .map(node => [node.waveformSignal, node.detail]).sort(), [
+      [prefix + "far_en", "Z"],
+      [prefix + "near_en", "X"],
+    ]);
+  }
+  const [sharedCause] = shared.indeterminateSwitches;
+  assert.deepEqual(sharedCause.switchRoutes.map(({ from, to }) => [from, to]),
+    Array(2).fill([prefix + "shared_source", prefix + "shared_net"]));
+  const sharedGraph = contentionSchematic(sharedCause, file => file).graph;
+  assert.ok(["shared_left", "shared_right"].every(name => sharedGraph.nodes.some(node => node.label === prefix + name)));
+  const [unequalCause] = unequal.indeterminateSwitches;
+  assert.equal(unequalCause.continuousDrivers[0].strength, 64);
+  const unequalGraph = contentionSchematic(unequalCause, file => file).graph;
+  assert.ok(unequalGraph.nodes.some(node =>
+    node.label === prefix + "unequal_right" && node.detail.includes("reduces drive strength")));
+  const [mixedUnequalCause] = mixedUnequal.indeterminateSwitches;
+  assert.deepEqual(mixedUnequalCause.continuousDrivers.map(driver => [driver.value, driver.strength]).sort(),
+    [["0", 32], ["1", 64]]);
+  const mixedUnequalGraph = contentionSchematic(mixedUnequalCause, file => file).graph;
+  assert.ok(["pull_path", "strong_path"].every(name =>
+    mixedUnequalGraph.nodes.some(node => node.label === prefix + name && node.contention)));
+  for (const [report, net, fixedDriverNet, pathName, control, value, strengths] of [
+    [fixedEqual, "fixed_equal_net", "fixed_equal_net", "fixed_equal_path", "near_en", "x", [64, 64]],
+    [fixedZero, "fixed_zero_net", "fixed_zero_net", "fixed_zero_path", "near_en", "x", [32, 64]],
+    [fixedOne, "fixed_one_net", "fixed_one_net", "fixed_one_path", "far_en", "z", [64, 32]],
+    [fixedRemote, "fixed_remote_net", "fixed_remote_source", "fixed_remote_path", "near_en", "x", [32, 64]],
+  ]) {
+    assert.deepEqual(report.incidents, []);
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.indeterminateSwitches.length, 1);
+    const [cause] = report.indeterminateSwitches;
+    assert.equal(cause.signal, prefix + net);
+    assert.equal(cause.tick, "123");
+    const [optional] = cause.switchRoutes.filter(route => route.control !== undefined);
+    assert.equal(optional.name, prefix + pathName);
+    assert.equal(optional.control, prefix + control);
+    assert.equal(optional.controlValue, value);
+    assert.deepEqual(cause.continuousDrivers.map(driver => [driver.value, driver.strength]).sort(),
+      [["0", strengths[0]], ["1", strengths[1]]]);
+    assert.ok(cause.continuousDrivers.some(driver => driver.net === prefix + fixedDriverNet));
+    const { graph } = contentionSchematic(cause, file => file);
+    assert.ok(graph.nodes.some(node => node.label === optional.name && node.contention));
+  }
+  assert.ok(fixedRemote.indeterminateSwitches[0].switchRoutes.some(route =>
+    route.name === prefix + "remote_link" && route.control === undefined));
+  for (const report of [bypass, fixedMasked, fixedSame]) {
+    assert.deepEqual(report.incidents, []);
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.indeterminateSwitches, undefined);
+  }
+});
+test("VCS confirms definite contention through an indeterminate switch interval", {
+  skip: !xSwitchUnknownNetwork,
+}, () => {
+  const prefix = "x_network_switch_xz_tb.";
+  const [, fixed, mixed, held, point] = callTraceMcp(path.resolve(xSwitchUnknownNetwork), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["contention_net", "mixed_contention_net", "held_mixed_net"].map(signal => ["wave_trace_contention_range", {
+      signal: prefix + signal, from: "60", to: "220", executionLog: "sealed.jsonl",
+    }]),
+    ["wave_trace_x_causes", { signal: prefix + "mixed_contention_net", tick: "140", executionLog: "sealed.jsonl" }],
+  ]);
+  assert.deepEqual(fixed.unresolved, []);
+  assert.equal(fixed.indeterminateSwitches, undefined);
+  assert.deepEqual(fixed.incidents.map(cause => cause.tick), ["140"]);
+  assert.deepEqual(fixed.driverChanges.map(cause => cause.tick), ["160"]);
+  for (const [cause, values] of [
+    [fixed.incidents[0], ["0", "1", "z"]], [fixed.driverChanges[0], ["0", "0", "1"]],
+  ]) {
+    assert.equal(cause.reason, "busContention");
+    assert.deepEqual(cause.continuousDrivers.map(driver => driver.value).sort(), values);
+    assert.deepEqual(cause.switchRoutes.map(route => [route.name, route.control]),
+      [[prefix + "contention_link", undefined]]);
+  }
+  assert.equal(mixed.indeterminateSwitches, undefined);
+  assert.deepEqual(mixed.unresolved, []);
+  assert.deepEqual(mixed.incidents.map(cause => [cause.tick, cause.reason]), [["140", "mixedContention"]]);
+  assert.deepEqual(point.causes, mixed.incidents);
+  assert.deepEqual(mixed.driverChanges.map(cause => cause.tick), ["213"]);
+  assert.deepEqual(mixed.driverChanges[0].continuousDrivers.map(driver => driver.strength), [32, 32]);
+  assert.deepEqual(held.incidents.map(cause => [cause.tick, cause.reason]), [["70", "busContention"]]);
+  assert.deepEqual(held.driverChanges.map(cause => [cause.tick, cause.reason]),
+    [["123", "mixedContention"], ["213", "busContention"]]);
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  for (const [cause, optional, control, polarity] of [
+    [mixed.incidents[0], "mixed_contention_optional", "near_en", "0"],
+    [held.driverChanges[0], "held_mixed_optional", "far_en", "1"],
+  ]) {
+    assert.deepEqual(cause.continuousDrivers.map(driver => [driver.value, driver.strength]),
+      [[polarity, 32], [polarity === "0" ? "1" : "0", 32], [polarity, 64]]);
+    assert.deepEqual(cause.switchRoutes.map(route => [route.name, route.control]),
+      [[prefix + optional, prefix + control]]);
+    const { graph } = contentionSchematic(cause, file => file);
+    assert.equal(graph.nodes.filter(node => node.contention && node.detail?.includes("definite contention")).length, 2);
+    assert.ok(graph.nodes.some(node => node.contention && node.label === prefix + optional));
+  }
+});
+test("VCS preserves a weaker definite path alongside an uncertain switch path", {
+  skip: !process.env.WAVE_TEST_VCS_X_ALT_CONTENTION,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_ALT_CONTENTION);
+  const prefix = "x_alt_contention_tb.";
+  const query = ["wave_trace_contention_range", {
+    signal: prefix + "q", from: "60", to: "220", executionLog: "sealed.jsonl",
+  }];
+  const calls = [["wave_open", { path: "run.waveproj" }], query];
+  const [, onset, point] = callTraceMcp(path.join(fixture, "onset"), [
+    ...calls, ["wave_trace_x_causes", { signal: prefix + "q", tick: "140", executionLog: "sealed.jsonl" }],
+  ]);
+  const [, held] = callTraceMcp(path.join(fixture, "held"), calls);
+  assert.deepEqual(onset.incidents.map(cause => [cause.tick, cause.reason]), [["140", "mixedContention"]]);
+  assert.deepEqual(point.causes, onset.incidents);
+  assert.deepEqual(held.incidents.map(cause => [cause.tick, cause.reason]), [["70", "busContention"]]);
+  assert.deepEqual(held.driverChanges.map(cause => [cause.tick, cause.reason]),
+    [["123", "mixedContention"], ["213", "busContention"]]);
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  for (const report of [onset, held]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+    const settled = report.driverChanges.at(-1);
+    assert.equal(settled.tick, "213");
+    assert.equal(settled.reason, "busContention");
+    const cause = report === onset ? report.incidents[0] : report.driverChanges[0];
+    assert.deepEqual(cause.switchRoutes.map(hop => hop.name), [prefix + "uncertain_path"]);
+    assert.deepEqual(cause.continuousDrivers.map(driver => [driver.value, driver.strength]).sort(),
+      [["0", 64], ["1", 32]]);
+    assert.deepEqual(cause.definiteContention.switchRoutes, settled.switchRoutes);
+    assert.deepEqual(cause.definiteContention.drivers, settled.continuousDrivers);
+    const fixed = cause.definiteContention.drivers.find(driver => driver.value === "0");
+    assert.deepEqual([fixed.net, fixed.sourceStrength, fixed.strength], [prefix + "remote_zero", 64, 32]);
+    const { graph, locations } = contentionSchematic(cause, file => file);
+    for (const [name, line] of [["fixed_path", 6], ["uncertain_path", 7]]) {
+      const node = graph.nodes.find(node => node.label === prefix + name);
+      assert.equal(locations.get(node.id).range.start.line, line - 1);
+    }
+  }
+});
+test("VCS traces X and Z controls on undelayed switches", {
+  skip: !process.env.WAVE_TEST_VCS_X_UNDELAYED_CONTROL,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_UNDELAYED_CONTROL);
+  const prefix = "x_undelayed_control_tb.";
+  const [, high, low, held, point] = callTraceMcp(fixture, [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["high_net", "low_net", "held"].map(signal => ["wave_trace_contention_range", {
+      signal: prefix + signal, from: "40", to: "180", executionLog: "sealed.jsonl",
+    }]),
+    ["wave_trace_x_causes", { signal: prefix + "low_net", tick: "100", executionLog: "sealed.jsonl" }],
+  ]);
+  for (const [report, pathName, kind, control, value, strengths] of [
+    [high, "high_path", "tranif1", "near_en", "x", [64, 32]],
+    [low, "low_path", "rtranif0", "far_en", "z", [32, 32]],
+  ]) {
+    assert.deepEqual(report.incidents, []);
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.indeterminateSwitches.length, 1);
+    const [cause] = report.indeterminateSwitches;
+    assert.equal(cause.tick, "100");
+    assert.deepEqual(cause.continuousDrivers.map(driver => [driver.value, driver.strength]).sort(),
+      [["0", strengths[0]], ["1", strengths[1]]]);
+    assert.deepEqual(cause.switchRoutes.map(hop => [hop.name, hop.kind, hop.control, hop.controlValue]),
+      [[prefix + pathName, kind, prefix + control, value]]);
+  }
+  assert.deepEqual(point.causes, low.indeterminateSwitches);
+  assert.equal(low.indeterminateSwitches[0].continuousDrivers.find(driver => driver.value === "1").sourceStrength, 64);
+  assert.deepEqual(held.unresolved, []);
+  assert.deepEqual(held.incidents.map(cause => [cause.tick, cause.reason]), [["50", "busContention"]]);
+  assert.deepEqual(held.driverChanges.map(cause => [cause.tick, cause.reason]),
+    [["100", "mixedContention"], ["150", "busContention"]]);
+});
+test("VCS reports conflicting binary requirements on and between recorded switch paths", {
+  skip: !process.env.WAVE_TEST_VCS_X_CORRELATED_SWITCH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_CORRELATED_SWITCH);
+  const prefix = "x_correlated_switch_tb.";
+  const [, series, parallel, distinct, together, middle, bypass, point, distinctPoint, middlePoint] = callTraceMcp(fixture, [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["series_net", "parallel_net", "distinct_net", "together_net", "middle", "bypass"].map(signal => ["wave_trace_contention_range", {
+      signal: prefix + signal, from: "40", to: "220", executionLog: "sealed.jsonl",
+    }]),
+    ["wave_trace_x_causes", { signal: prefix + "series_net", tick: "100", executionLog: "sealed.jsonl" }],
+    ["wave_trace_x_causes", { signal: prefix + "distinct_net", tick: "100", executionLog: "sealed.jsonl" }],
+    ["wave_trace_x_causes", { signal: prefix + "middle", tick: "100", executionLog: "sealed.jsonl" }],
+  ]);
+  assert.deepEqual(series.unresolved, []);
+  assert.deepEqual(parallel.unresolved, []);
+  const [blocked] = series.indeterminateSwitches;
+  assert.equal(blocked.tick, "100");
+  assert.deepEqual(blocked.binaryBlockedDrivers, [0]);
+  assert.deepEqual(blocked.switchRoutes.map(hop => [hop.name, hop.control, hop.controlRequires]),
+    [[prefix + "series_high", prefix + "en", "1"], [prefix + "series_low", prefix + "en", "0"]]);
+  assert.deepEqual(point.causes, series.indeterminateSwitches);
+  const [feasible] = parallel.indeterminateSwitches;
+  assert.equal(feasible.tick, "100");
+  assert.equal(feasible.binaryBlockedDrivers, undefined);
+  assert.deepEqual(feasible.switchRoutes.map(hop => hop.name).sort(),
+    ["parallel_high", "parallel_low", "shared_low"].map(name => prefix + name));
+  // With the target at the intermediate net, the onward branch has no driver.
+  // This also covers parallel uncertain edges on a single floating branch.
+  for (const [report, driver, hop] of [[middle, "one", "series_low"], [bypass, "other_one", "shared_low"]]) {
+    assert.deepEqual(report.unresolved, []);
+    const [cause] = report.indeterminateSwitches;
+    assert.equal(cause.tick, "100");
+    assert.equal(cause.binaryBlockedDrivers, undefined);
+    assert.deepEqual(cause.continuousDrivers.map(sample => sample.net), [prefix + driver]);
+    assert.deepEqual(cause.switchRoutes.map(route => [route.name, route.controlRequires]), [[prefix + hop, "0"]]);
+  }
+  assert.deepEqual(middlePoint.causes, middle.indeterminateSwitches);
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  const graph = contentionSchematic(blocked, file => file).graph;
+  assert.ok(graph.nodes.find(node => node.id === "driver-0").detail.includes("conflicting binary switch controls"));
+  assert.ok(graph.nodes.find(node => node.label === prefix + "series_low").detail.includes("requires 0"));
+  assert.deepEqual(distinct.unresolved, []);
+  assert.deepEqual(together.unresolved, []);
+  assert.deepEqual(distinctPoint.causes, distinct.indeterminateSwitches);
+  const [exclusive] = distinct.indeterminateSwitches;
+  assert.equal(exclusive.tick, "100");
+  assert.equal(exclusive.binaryBlockedDrivers, undefined);
+  const [zero, one] = ["0", "1"].map(value => exclusive.continuousDrivers.findIndex(driver => driver.value === value));
+  assert.deepEqual(exclusive.binaryBlockedDriverPairs, [[zero, one]]);
+  const exclusiveGraph = contentionSchematic(exclusive, file => file).graph;
+  assert.ok([zero, one].every(index => exclusiveGraph.nodes.find(node => node.id === "driver-" + index)
+    .detail.includes("cannot conduct with the paired opposite driver")));
+  const [compatible] = together.indeterminateSwitches;
+  assert.equal(compatible.tick, "100");
+  assert.equal(compatible.binaryBlockedDriverPairs, undefined);
+  assert.equal(compatible.continuousDrivers.length, 2);
+});
+
+test("VCS attributes a switched X before and after a high-impedance driver starts driving", {
+  skip: !process.env.WAVE_TEST_VCS_X_CORRELATED_SWITCH,
+}, () => {
+  const prefix = "x_correlated_switch_tb.";
+  const query = { signal: prefix + "highz_middle", executionLog: "sealed.jsonl" };
+  const [, range, first, second] = callTraceMcp(path.resolve(process.env.WAVE_TEST_VCS_X_CORRELATED_SWITCH), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_contention_range", { ...query, from: "90", to: "160" }],
+    ...["100", "140"].map(tick => ["wave_trace_x_causes", { ...query, tick }]),
+  ]);
+  assert.deepEqual(range.unresolved, []);
+  assert.deepEqual(range.incidents, []);
+  const [floating, driving] = range.indeterminateSwitches;
+  assert.deepEqual(range.indeterminateSwitches.map(cause => cause.tick), ["100", "140"]);
+  assert.deepEqual(first.causes, [floating]);
+  assert.deepEqual(second.causes, [driving]);
+  assert.deepEqual(floating.continuousDrivers.map(({ net, value }) => [net, value]), [[prefix + "highz_one", "1"]]);
+  assert.deepEqual(floating.switchRoutes.map(hop => hop.name), [prefix + "highz_low"]);
+  assert.deepEqual(driving.continuousDrivers.map(({ net, value }) => [net, value]).sort(),
+    [[prefix + "highz_far", "0"], [prefix + "highz_one", "1"]]);
+  assert.deepEqual(driving.switchRoutes.map(({ name, controlRequires }) => [name, controlRequires]).sort(),
+    [[prefix + "highz_high", "1"], [prefix + "highz_low", "0"]]);
+  const [zero, one] = ["0", "1"].map(value => driving.continuousDrivers.findIndex(driver => driver.value === value));
+  assert.deepEqual(driving.binaryBlockedDriverPairs, [[zero, one]]);
+});
+
+test("VCS traces driver strength changes while a switched net stays X", {
+  skip: !process.env.WAVE_TEST_VCS_X_HELD_SWITCH_STRENGTH,
+}, () => {
+  const query = { signal: "x_correlated_switch_tb.highz_middle", executionLog: "sealed.jsonl" };
+  const range = { ...query, from: "90", to: "170" };
+  const [, full, firstPage, secondPage, before, driving, restored, recovered] =
+    callTraceMcp(path.resolve(process.env.WAVE_TEST_VCS_X_HELD_SWITCH_STRENGTH), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_trace_contention_range", range],
+      ["wave_trace_contention_range", { ...range, maxOnsets: 1 }],
+      ["wave_trace_contention_range", { ...range, resumeFrom: { tick: "130" } }],
+      ...["120", "140", "155", "160"].map(tick => ["wave_trace_x_causes", { ...query, tick }]),
+    ]);
+  assert.deepEqual(full.unresolved, []);
+  assert.equal(full.driverHistoryGap, undefined);
+  assert.deepEqual(full.indeterminateSwitches.map(cause => cause.tick), ["100"]);
+  assert.deepEqual(full.driverChanges.map(cause => [cause.tick, cause.continuousDrivers.length]),
+    [["130", 2], ["150", 1]]);
+  assert.equal(full.driverChanges[0].binaryBlockedDriverPairs.length, 1);
+  assert.equal(full.driverChanges[1].binaryBlockedDriverPairs, undefined);
+  assert.deepEqual(firstPage.nextOnset, { tick: "130" });
+  assert.deepEqual(secondPage.driverChanges, full.driverChanges);
+  assert.deepEqual(before.causes, full.indeterminateSwitches);
+  assert.deepEqual(driving.causes, full.driverChanges.slice(0, 1));
+  assert.deepEqual(restored.causes, full.driverChanges.slice(1));
+  assert.deepEqual(recovered.causes, []);
+});
+
+test("VCS attributes held-X vector driver changes to the affected bit", {
+  skip: !process.env.WAVE_TEST_VCS_X_HELD_VECTOR_STRENGTH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_HELD_VECTOR_STRENGTH);
+  const args = signal => ({ signal: "x_correlated_switch_tb." + signal, executionLog: "sealed.jsonl" });
+  const range = (signal, options = {}) => ["wave_trace_contention_range", {
+    ...args(signal), from: "90", to: "170", ...options,
+  }];
+  const point = (signal, tick) => ["wave_trace_x_causes", { ...args(signal), tick }];
+  for (const [bus, bit, neighbor] of [["held_down", 5, 4], ["held_up", 1, 2]]) {
+    const target = `${bus}[${bit}]`;
+    const [, vector, projected, adjacent, firstPage, resumed, carried, before, during, after] = callTraceMcp(fixture, [
+      ["wave_open", { path: "run.waveproj" }],
+      range(bus), range(target), range(`${bus}[${neighbor}]`), range(bus, { maxOnsets: 1 }),
+      range(bus, { resumeFrom: { tick: "130", driverSample: true } }), range(target, { from: "135" }),
+      point(target, "110"), point(bus, "140"), point(target, "155"),
+    ]);
+    for (const report of [vector, projected, adjacent, resumed, carried]) {
+      assert.deepEqual(report.unresolved, []);
+      assert.equal(report.driverHistoryGap, undefined);
+    }
+    assert.deepEqual(vector.driverChanges.map(cause => [cause.signal, cause.tick, cause.continuousDrivers.length]), [
+      [args(target).signal, "130", 2], [args(target).signal, "150", 1],
+    ]);
+    assert.deepEqual(projected.driverChanges, vector.driverChanges);
+    assert.equal(adjacent.driverChanges, undefined);
+    assert.deepEqual(firstPage.nextOnset, { tick: "130", driverSample: true });
+    assert.deepEqual(resumed.driverChanges, vector.driverChanges);
+    assert.deepEqual(carried.indeterminateSwitches, [{ ...vector.driverChanges[0], carriedIntoRangeAt: "135" }]);
+    assert.deepEqual(carried.driverChanges, vector.driverChanges.slice(1));
+    assert.equal(before.causes[0].tick, "100");
+    assert.equal(during.causes.find(cause => cause.signal === args(target).signal).tick, "130");
+    assert.deepEqual(after.causes, vector.driverChanges.slice(1));
+  }
+});
+const xDeltaSwitchFixture = process.env.WAVE_TEST_VCS_X_DELTA_SWITCH;
+test("VCS retains both same-tick driver updates on a held X", {
+  skip: !process.env.WAVE_TEST_VCS_X_SAME_TICK_STRENGTH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_SAME_TICK_STRENGTH);
+  for (const target of ["highz_middle", "held_down[5]", "held_up[1]"]) {
+    const args = { signal: "x_correlated_switch_tb." + target, executionLog: "sealed.jsonl" };
+    const range = { ...args, from: "90", to: "170" };
+    const [, full, first, resumed, settled] = callTraceMcp(fixture, [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_trace_contention_range", range],
+      ["wave_trace_contention_range", { ...range, maxOnsets: 1 }],
+      ["wave_trace_contention_range", { ...range, resumeFrom: { tick: "130", driverSample: true } }],
+      ["wave_trace_x_causes", { ...args, tick: "130" }],
+    ]);
+    assert.deepEqual(full.unresolved, []);
+    assert.equal(full.driverHistoryGap, undefined);
+    assert.deepEqual(full.indeterminateSwitches.map(cause => cause.tick), ["100"]);
+    assert.deepEqual(full.driverChanges.map(cause => [cause.tick, cause.driverSampleOrder, cause.continuousDrivers.length]),
+      [["130", 1, 2], ["130", 2, 1]]);
+    assert.equal(full.driverChanges[0].binaryBlockedDriverPairs.length, 1);
+    assert.equal(full.driverChanges[1].binaryBlockedDriverPairs, undefined);
+    assert.deepEqual(first.nextOnset, { tick: "130", driverSample: true });
+    assert.deepEqual(resumed.driverChanges, full.driverChanges);
+    assert.equal(settled.causes[0].tick, "130");
+    assert.deepEqual(settled.causes[0].continuousDrivers, full.driverChanges[1].continuousDrivers);
+  }
+});
+test("VCS separates the first switched X from later drivers in the same tick", {
+  skip: !process.env.WAVE_TEST_VCS_X_ONSET_TICK_STRENGTH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_ONSET_TICK_STRENGTH);
+  for (const target of ["highz_middle", "held_down[5]", "held_up[1]"]) {
+    const args = { signal: "x_correlated_switch_tb." + target, executionLog: "sealed.jsonl" };
+    const range = { ...args, from: "90", to: "170" };
+    const [, full, first, resumed, transition, settled] = callTraceMcp(fixture, [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_trace_contention_range", range],
+      ["wave_trace_contention_range", { ...range, maxOnsets: 1 }],
+      ["wave_trace_contention_range", { ...range, resumeFrom: { tick: "100", driverSample: true } }],
+      ["wave_trace_x_causes", { ...args, tick: "100", changeOrder: 1 }],
+      ["wave_trace_x_causes", { ...args, tick: "100" }],
+    ]);
+    assert.deepEqual(full.unresolved, []);
+    assert.equal(full.driverHistoryGap, undefined);
+    const [onset] = full.indeterminateSwitches;
+    assert.equal(full.indeterminateSwitches.length, 1);
+    assert.equal(onset.tick, "100");
+    assert.equal(onset.changeOrder, 1);
+    assert.equal(onset.continuousDrivers.length, 1);
+    assert.deepEqual(full.driverChanges.map(cause => [cause.tick, cause.driverSampleOrder, cause.continuousDrivers.length]),
+      [["100", 1, 2], ["130", undefined, 1]]);
+    assert.deepEqual(first.nextOnset, { tick: "100", driverSample: true });
+    assert.deepEqual(resumed.driverChanges, full.driverChanges);
+    assert.deepEqual(transition.causes, [onset]);
+    assert.equal(settled.causes[0].tick, "100");
+    assert.equal(settled.causes[0].changeOrder, undefined);
+    assert.deepEqual(settled.causes[0].continuousDrivers, full.driverChanges[0].continuousDrivers);
+  }
+});
+test("VCS preserves driver updates in both X episodes within one tick", {
+  skip: !process.env.WAVE_TEST_VCS_X_REPEATED_ONSET_STRENGTH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_REPEATED_ONSET_STRENGTH);
+  for (const target of ["highz_middle", "held_down[5]", "held_up[1]"]) {
+    const args = { signal: "x_correlated_switch_tb." + target, executionLog: "sealed.jsonl" };
+    const range = { ...args, from: "90", to: "170" };
+    const rangeCall = (options = {}) => ["wave_trace_contention_range", { ...range, ...options }];
+    const [, report, first, second, third, enter1, enter2, settled] = callTraceMcp(fixture, [
+      ["wave_open", { path: "run.waveproj" }],
+      rangeCall(), rangeCall({ maxOnsets: 1 }),
+      rangeCall({ maxOnsets: 1, resumeFrom: { tick: "100", changeOrder: 3 } }),
+      rangeCall({ resumeFrom: { tick: "100", driverSample: true } }),
+      ...[1, 3, undefined].map(changeOrder => ["wave_trace_x_causes", { ...args, tick: "100", changeOrder }]),
+    ]);
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+    assert.deepEqual(report.indeterminateSwitches.map(cause => [cause.changeOrder, cause.continuousDrivers.length]),
+      [[1, 1], [3, 2]]);
+    assert.deepEqual(report.driverChanges.map(cause =>
+      [cause.tick, cause.afterChangeOrder, cause.driverSampleOrder, cause.continuousDrivers.length]),
+      [["100", 1, 1, 2], ["100", 3, 2, 1]]);
+    assert.deepEqual(first.nextOnset, { tick: "100", changeOrder: 3 });
+    assert.deepEqual(second.nextOnset, { tick: "100", driverSample: true });
+    assert.deepEqual(third.driverChanges, report.driverChanges);
+    assert.deepEqual(enter1.causes, report.indeterminateSwitches.slice(0, 1));
+    assert.deepEqual(enter2.causes, report.indeterminateSwitches.slice(1));
+    assert.deepEqual(settled.causes[0].continuousDrivers, report.driverChanges[1].continuousDrivers);
+  }
+});
+test("VCS retains driver changes before the first value change of a held X", {
+  skip: !process.env.WAVE_TEST_VCS_X_HELD_PREFIX_STRENGTH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_HELD_PREFIX_STRENGTH);
+  for (const target of ["highz_middle", "held_down[5]", "held_up[1]"]) {
+    const args = { signal: "x_correlated_switch_tb." + target, executionLog: "sealed.jsonl" };
+    const range = { ...args, from: "80", to: "170" };
+    const scan = (options = {}) => ["wave_trace_contention_range", { ...range, ...options }];
+    const [, report, clipped, page1, page2, resumed] = callTraceMcp(fixture, [
+      ["wave_open", { path: "run.waveproj" }],
+      scan(), scan({ from: "100" }), scan({ maxOnsets: 1 }),
+      scan({ maxOnsets: 1, resumeFrom: { tick: "100", changeOrder: 2 } }),
+      scan({ resumeFrom: { tick: "100", driverSample: true } }),
+    ]);
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+    assert.deepEqual(report.indeterminateSwitches.map(cause => [cause.tick, cause.changeOrder]),
+      [["90", 1], ["100", 2]]);
+    assert.deepEqual(report.driverChanges.map(cause =>
+      [cause.tick, cause.afterChangeOrder, cause.driverSampleOrder, cause.continuousDrivers.length]),
+      [["100", 0, 1, 2], ["100", 2, 2, 1]]);
+    assert.deepEqual(clipped.driverChanges, report.driverChanges);
+    assert.deepEqual(clipped.indeterminateSwitches, report.indeterminateSwitches.slice(1));
+    assert.deepEqual(page1.nextOnset, { tick: "100", changeOrder: 2 });
+    assert.deepEqual(page2.nextOnset, { tick: "100", driverSample: true });
+    assert.deepEqual(resumed.driverChanges, report.driverChanges);
+  }
+});
+test("VCS attributes both same-tick X pulses through a short switch path", {
+  skip: !xDeltaSwitchFixture,
+}, () => {
+  const prefix = "x_delta_switch_tb.";
+  const executionLog = "sealed.jsonl";
+  const query = signal => ["wave_trace_contention_range", {
+    signal: prefix + signal, from: "30", to: "180", executionLog,
+  }];
+  const [, held, pulse, firstX, firstRecovery, secondX, secondRecovery] =
+    callTraceMcp(path.resolve(xDeltaSwitchFixture), [
+      ["wave_open", { path: "run.waveproj" }], query("q"), query("second"),
+      ...[1, 2, 3, 4].map(changeOrder => ["wave_trace_x_causes", {
+        signal: prefix + "second", tick: "100", changeOrder, executionLog,
+      }]),
+    ]);
+  assert.deepEqual(held.incidents.map(cause => cause.tick), ["40"]);
+  assert.deepEqual(pulse.unresolved, []);
+  assert.deepEqual(pulse.incidents.map(cause => [cause.tick, cause.changeOrder]), [["100", 1], ["100", 3]]);
+  for (const [index, result] of [firstX, secondX].entries()) {
+    assert.deepEqual(result.gaps, []);
+    assert.deepEqual(result.causes, [pulse.incidents[index]]);
+    assert.equal(result.causes[0].reason, "busContention");
+    assert.deepEqual(result.causes[0].switchRoutes.map(route => route.name),
+      [prefix + "second_path", prefix + "first_path"]);
+  }
+  for (const recovery of [firstRecovery, secondRecovery]) assert.deepEqual(recovery.causes, []);
+});
+test("VCS retains repeated switch driver changes while the net stays X", {
+  skip: !xDeltaSwitchFixture,
+}, () => {
+  const prefix = "x_delta_switch_tb.";
+  const range = args => ["wave_trace_contention_range", {
+    signal: prefix + "q", from: "30", to: "180", executionLog: "sealed.jsonl", ...args,
+  }];
+  const [, complete, firstPage] = callTraceMcp(path.resolve(xDeltaSwitchFixture), [
+    ["wave_open", { path: "run.waveproj" }], range(), range({ maxOnsets: 1 }),
+  ]);
+  assert.deepEqual(complete.incidents.map(cause => cause.tick), ["40"]);
+  assert.deepEqual(complete.unresolved, []);
+  assert.equal(complete.driverHistoryGap, undefined);
+  assert.deepEqual(complete.driverChanges.map(cause => [
+    cause.tick, cause.driverSampleOrder, cause.continuousDrivers.length,
+    cause.switchRoutes.map(route => route.name.slice(prefix.length)),
+  ]), [
+    ["100", 1, 3, ["first_path", "second_path"]],
+    ["100", 2, 2, ["first_path"]],
+    ["100", 3, 3, ["first_path", "second_path"]],
+    ["100", 4, 2, ["first_path"]],
+  ]);
+  assert.deepEqual(firstPage.nextOnset, { tick: "100", driverSample: true });
+  const [, secondPage] = callTraceMcp(path.resolve(xDeltaSwitchFixture), [
+    ["wave_open", { path: "run.waveproj" }], range({ maxOnsets: 1, resumeFrom: firstPage.nextOnset }),
+  ]);
+  assert.deepEqual(secondPage.incidents, []);
+  assert.deepEqual(secondPage.driverChanges, complete.driverChanges);
+  assert.equal(secondPage.nextOnset, undefined);
+});
+test("VCS observes switch pulses through strength-only endpoint changes", {
+  skip: !process.env.WAVE_TEST_VCS_X_STRENGTH_SWITCH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_STRENGTH_SWITCH);
+  const prefix = "x_strength_switch_tb.";
+  const calls = [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["q", "delayed_q"].map(signal => ["wave_trace_contention_range", {
+      signal: prefix + signal, from: "30", to: "180", executionLog: "sealed.jsonl",
+    }]),
+  ];
+  const [, direct, delayed] = callTraceMcp(path.join(fixture, "verified"), calls);
+  for (const [report, names] of [
+    [direct, [["path"], []]],
+    [delayed, [["delayed_path", "settled_bias"], ["settled_bias"]]],
+  ]) {
+    assert.deepEqual(report.incidents.map(cause => cause.tick), ["40"]);
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+    assert.deepEqual(report.driverChanges.map(cause => [
+      cause.tick, cause.driverSampleOrder,
+      (cause.switchRoutes ?? []).map(route => route.name.slice(prefix.length)).sort(),
+    ]), names.map((routes, index) => ["100", index + 1, routes]));
+    assert.deepEqual(report.driverChanges[0].continuousDrivers.map(driver => driver.strength).sort((a, b) => a - b),
+      [8, 8, 64, 64]);
+    assert.ok(report.driverChanges[1].continuousDrivers.every(driver => driver.strength === 64));
+  }
+  const [, cancelledDirect, cancelledDelayed] = callTraceMcp(path.join(fixture, "inactive_control"), calls);
+  for (const report of [cancelledDirect, cancelledDelayed]) {
+    assert.deepEqual(report.incidents.map(cause => cause.tick), ["40"]);
+    assert.equal(report.driverChanges, undefined);
+  }
+});
+test("VCS retains both sides of an asymmetric delayed switch pulse in one tick", {
+  skip: !process.env.WAVE_TEST_VCS_X_ASYMMETRIC_SWITCH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_ASYMMETRIC_SWITCH);
+  const prefix = "x_delta_switch_tb.";
+  const calls = [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["q", "second"].map(signal => ["wave_trace_contention_range", {
+      signal: prefix + signal, from: "30", to: "180", executionLog: "sealed.jsonl",
+    }]),
+  ];
+  const [, held, endpoint] = callTraceMcp(path.join(fixture, "verified"), calls);
+  assert.deepEqual(held.incidents.map(cause => cause.tick), ["40"]);
+  assert.deepEqual(held.unresolved, []);
+  assert.equal(held.driverHistoryGap, undefined);
+  assert.deepEqual(held.driverChanges.map(cause => [
+    cause.tick, cause.driverSampleOrder, cause.switchRoutes.map(route => route.name.slice(prefix.length)),
+  ]), [["120", 1, ["first_path", "second_path"]], ["120", 2, ["first_path"]]]);
+  assert.deepEqual(endpoint.unresolved, []);
+  assert.deepEqual(endpoint.incidents.map(cause => [cause.tick, cause.changeOrder]), [["120", 1]]);
+  const [, cancelled, cancelledEndpoint] = callTraceMcp(path.join(fixture, "cancelled"), calls);
+  assert.deepEqual(cancelled.incidents.map(cause => cause.tick), ["40"]);
+  assert.equal(cancelled.driverChanges, undefined);
+  assert.deepEqual(cancelledEndpoint.incidents, []);
+});
+test("VCS resolves coincident delayed switch states from both endpoints", {
+  skip: !process.env.WAVE_TEST_VCS_X_COINCIDENT_SWITCH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_COINCIDENT_SWITCH);
+  const prefix = "x_coincident_switch_tb.";
+  const calls = [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_contention_range", {
+      signal: prefix + "q", from: "30", to: "180", executionLog: "sealed.jsonl",
+    }],
+  ];
+  for (const [recording, expected] of [
+    ["verified", [["path0"], ["path0", "path1"], ["path1"], []]],
+    ["cancelled", [["path0"], []]],
+  ]) {
+    const [, report] = callTraceMcp(path.join(fixture, recording), calls);
+    assert.deepEqual(report.incidents.map(cause => cause.tick), ["40"]);
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+    assert.deepEqual(report.driverChanges.map(cause => [
+      cause.tick, cause.driverSampleOrder, cause.continuousDrivers.length,
+      (cause.switchRoutes ?? []).map(route => route.name.slice(prefix.length)).sort(),
+    ]), expected.map((routes, index) => ["120", index + 1, 2 + 2 * routes.length, routes]));
+  }
+});
+test("VCS preserves all fourteen changes from seven coincident delayed switches", {
+  skip: !process.env.WAVE_TEST_VCS_X_WIDE_SWITCH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_X_WIDE_SWITCH);
+  const prefix = "x_wide_switch_tb.";
+  const [, report] = callTraceMcp(fixture, [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_contention_range", {
+      signal: prefix + "q", from: "30", to: "180", executionLog: "sealed.jsonl",
+    }],
+  ]);
+  const routes = Array.from({ length: 7 }, (_, index) => prefix + "path" + index);
+  const expected = [
+    ...routes.map((_route, index) => routes.slice(0, index + 1)),
+    ...routes.map((_route, index) => routes.slice(index + 1)),
+  ];
+  assert.deepEqual(report.incidents.map(cause => cause.tick), ["40"]);
+  assert.deepEqual(report.unresolved, []);
+  assert.equal(report.driverHistoryGap, undefined);
+  assert.deepEqual(report.driverChanges.map(cause => [
+    cause.tick, cause.driverSampleOrder, cause.continuousDrivers.length,
+    (cause.switchRoutes ?? []).map(route => route.name).sort(),
+  ]), expected.map((paths, index) => ["120", index + 1, 2 + 2 * paths.length, paths]));
+});
+test("VCS held X reports delayed switch deadlines and filters a cancelled pulse", {
+  skip: !xHeldDelayedSwitchFixture,
+}, () => {
+  const prefix = "x_held_delayed_switch_tb.";
+  const query = (from, to) => ["wave_trace_contention_range", {
+    signal: prefix + "q", from, to, executionLog: "sealed.jsonl",
+  }];
+  const [, whole, pulse, pending, recovery] = callTraceMcp(path.resolve(xHeldDelayedSwitchFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    query("3", "18"), query("5", "9"), query("13", "15"), query("18", "19"),
+  ]);
+  assert.deepEqual(whole.incidents.map(({ tick, switchRoutes }) => [tick, switchRoutes[0].name]),
+    [["4", prefix + "first_path"]]);
+  assert.deepEqual(whole.driverChanges.map(({ tick, switchRoutes }) => [
+    tick, switchRoutes.map(({ name }) => name.slice(prefix.length)).sort(),
+  ]), [["12", ["first_path", "second_path"]], ["16", ["second_path"]]]);
+  assert.equal(pulse.driverChanges, undefined);
+  assert.equal(pending.driverChanges, undefined);
+  assert.equal(recovery.driverChanges, undefined);
+  assert.deepEqual(recovery.incidents, []);
+  for (const report of [whole, pulse, pending, recovery]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+  }
+});
+test("VCS held X tracks conducting switch routes without reporting a disconnected driver's changes", {
+  skip: !xHeldSwitchDriverFixture,
+}, () => {
+  const prefix = "x_held_switch_driver_tb.";
+  const [, report] = callTraceMcp(path.resolve(xHeldSwitchDriverFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_contention_range", {
+      signal: prefix + "q", from: "2", to: "9", executionLog: "sealed.jsonl",
+    }],
+  ]);
+  assert.deepEqual(report.unresolved, []);
+  assert.equal(report.driverHistoryGap, undefined);
+  assert.deepEqual(report.incidents.map(({ tick }) => tick), ["3"]);
+  assert.deepEqual(report.driverChanges.map(({ tick, continuousDrivers, switchRoutes }) => [
+    tick,
+    continuousDrivers.map(({ net }) => net.slice(prefix.length)).sort(),
+    switchRoutes.map(({ name }) => name.slice(prefix.length)).sort(),
+  ]), [
+    ["5", ["alternate", "q", "remote"], ["first_path", "link_path", "second_path"]],
+    ["6", ["alternate", "q"], ["link_path", "second_path"]],
+  ]);
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  const { graph } = contentionSchematic(report.driverChanges[1], path.resolve);
+  const switches = graph.nodes.filter(node => node.id.startsWith("switch-"));
+  assert.deepEqual(switches.map(node => [node.label.slice(prefix.length), node.contention]).sort(),
+    [["link_path", true], ["second_path", true]]);
+});
+test("VCS held X tracks both child ports on a shared scalar net", {
+  skip: !xHeldPortDriverFixture,
+}, () => {
+  const prefix = "x_held_port_driver_tb.";
+  const [, report] = callTraceMcp(path.resolve(xHeldPortDriverFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_contention_range", {
+      signal: prefix + "q", from: "2", to: "9", executionLog: "sealed.jsonl",
+    }],
+  ]);
+  assert.deepEqual(report.unresolved, []);
+  assert.equal(report.driverHistoryGap, undefined);
+  assert.deepEqual(report.incidents.map(({ tick }) => tick), ["3"]);
+  assert.deepEqual(report.driverChanges.map(({ tick, continuousDrivers }) => [
+    tick, continuousDrivers.filter(driver => driver.kind === "port").map(({ port, value, strength }) =>
+      [port.slice(prefix.length), value, strength]).sort(),
+  ]), [
+    ["5", [["first_driver.drive", "1", 64], ["second_driver.drive", "1", 64]]],
+    ["6", [["first_driver.drive", "z", 1], ["second_driver.drive", "1", 64]]],
+  ]);
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  const { graph, locations } = contentionSchematic(report.driverChanges[1], path.resolve);
+  const ports = graph.nodes.filter(node => node.kind === "port");
+  assert.deepEqual(ports.map(node => [node.label, node.contention]).sort(), [
+    [prefix + "first_driver.drive", false], [prefix + "second_driver.drive", true],
+  ]);
+  assert.ok(ports.every(node => locations.get(node.id).range.start.line === 1));
+});
+test("VCS held X reports the effective output of a delayed three-state primitive", {
+  skip: !xHeldPrimitiveFixture,
+}, () => {
+  const signal = "x_held_primitive_driver_tb.q";
+  const range = (from, to) => ["wave_trace_contention_range", {
+    signal, from, to, executionLog: "sealed.jsonl",
+  }];
+  const [, whole, pending, disabled] = callTraceMcp(path.resolve(xHeldPrimitiveFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    range("2", "12"), range("5", "5"), range("9", "11"),
+  ]);
+  assert.deepEqual(whole.incidents.map(({ tick }) => tick), ["3"]);
+  assert.deepEqual(whole.driverChanges.map(({ tick, continuousDrivers }) => [
+    tick,
+    continuousDrivers.find(driver => driver.line === 5).value,
+    continuousDrivers.find(driver => driver.primitive === "x_held_primitive_driver_tb.delayed_gate").value,
+  ]), [["6", "1", "1"], ["7", "z", "1"], ["8", "1", "1"], ["11", "1", "z"]]);
+  assert.equal(pending.driverChanges, undefined);
+  assert.deepEqual(disabled.driverChanges.map(({ tick }) => tick), ["11"]);
+  for (const report of [whole, pending, disabled]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+  }
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  const { graph } = contentionSchematic(whole.driverChanges[1], path.resolve);
+  const gate = graph.nodes.find(node => node.label === "x_held_primitive_driver_tb.delayed_gate");
+  assert.equal(gate.contention, true);
+  assert.equal(gate.detail, "x_held_primitive_driver_tb.sv:6");
+});
+test("VCS contention range distinguishes a held vector bit from a sibling onset", {
+  skip: !xHeldVectorDriverFixture,
+}, () => {
+  const net = "x_held_vector_driver_tb.q";
+  const range = (options = {}) => ["wave_trace_contention_range", {
+    signal: net, from: "2", to: "9", executionLog: "sealed.jsonl", ...options,
+  }];
+  const [, whole, bit2, bit4, onset, settled, next] = callTraceMcp(path.resolve(xHeldVectorDriverFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    range(), range({ signal: net + "[2]" }), range({ signal: net + "[4]" }),
+    range({ maxOnsets: 1, resumeFrom: { tick: "6", changeOrder: 1 } }),
+    range({ maxOnsets: 1, resumeFrom: { tick: "6", driverSample: true } }),
+    range({ maxOnsets: 1, resumeFrom: { tick: "7", driverSample: true } }),
+  ]);
+  const events = rows => (rows ?? []).map(({ signal, tick }) => [signal.slice(net.length), tick]);
+  const changes = [["[2]", "5"], ["[2]", "6"], ["[4]", "7"]];
+  assert.deepEqual(events(whole.incidents), [["[2]", "3"], ["[4]", "6"]]);
+  assert.deepEqual(events(whole.driverChanges), changes);
+  assert.deepEqual(events(bit2.driverChanges), changes.slice(0, 2));
+  assert.deepEqual(events(bit4.driverChanges), changes.slice(2));
+  assert.deepEqual(events(onset.incidents), [["[4]", "6"]]);
+  assert.deepEqual(onset.nextOnset, { tick: "6", driverSample: true });
+  assert.deepEqual(settled.incidents, []);
+  assert.deepEqual(events(settled.driverChanges), [["[2]", "6"]]);
+  assert.deepEqual(settled.driverChanges[0].continuousDrivers.map(({ value }) => value), ["z", "1", "0"]);
+  assert.deepEqual(settled.nextOnset, { tick: "7", driverSample: true });
+  assert.deepEqual(events(next.driverChanges), [["[4]", "7"]]);
+  assert.equal(next.nextOnset, undefined);
+  for (const report of [whole, bit2, bit4, onset, settled, next]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+  }
+});
+test("VCS contention range reports changed drivers during uninterrupted X", {
+  skip: !xHeldDriverFixture,
+}, () => {
+  const range = (options) => ["wave_trace_contention_range", {
+    signal: "x_held_driver_tb.q", from: "2", to: "9", executionLog: "sealed.jsonl", ...options,
+  }];
+  const [, whole, first, next, final, clipped, recovery] = callTraceMcp(path.resolve(xHeldDriverFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    range(), range({ maxOnsets: 1 }),
+    range({ maxOnsets: 1, resumeFrom: { tick: "5" } }),
+    range({ maxOnsets: 1, resumeFrom: { tick: "6" } }),
+    range({ from: "6", to: "7" }), range({ from: "9" }),
+  ]);
+  const changes = report => (report.driverChanges ?? []).map(({ tick, continuousDrivers }) =>
+    [tick, continuousDrivers.map(({ line, value, strength }) => [line, value, strength])]);
+  const added = ["5", [[5, "1", 64], [6, "1", 64], [7, "0", 64]]];
+  const replaced = ["6", [[5, "z", 1], [6, "1", 64], [7, "0", 64]]];
+  assert.deepEqual(whole.incidents.map(({ tick }) => tick), ["3"]);
+  assert.deepEqual(changes(whole), [added, replaced]);
+  assert.deepEqual(first.nextOnset, { tick: "5" });
+  assert.deepEqual(changes(next), [added]);
+  assert.deepEqual(next.nextOnset, { tick: "6" });
+  assert.deepEqual(changes(final), [replaced]);
+  assert.equal(final.nextOnset, undefined);
+  assert.equal(clipped.incidents[0].carriedIntoRangeAt, "6");
+  assert.deepEqual(changes(clipped), [replaced]);
+  assert.deepEqual(recovery.incidents, []);
+  assert.deepEqual(changes(recovery), []);
+  for (const report of [whole, first, next, final, clipped, recovery]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.driverHistoryGap, undefined);
+  }
+});
+test("VCS contention schematic follows the recorded switches through an intermediate net", {
+  skip: !xSwitchRoutesFixture,
+}, () => {
+  const prefix = "x_bit_tran_tb.";
+  const [, report] = callTraceMcp(path.resolve(xSwitchRoutesFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_contention_range", {
+      signal: prefix + "q[5]", from: "4", to: "7", executionLog: "sealed.jsonl",
+    }],
+  ]);
+  assert.deepEqual(report.unresolved, []);
+  assert.equal(report.incidents.length, 1);
+  const [cause] = report.incidents;
+  assert.equal(cause.tick, "5");
+  assert.deepEqual(cause.switchRoutes.map(({ from, to, name, kind, line }) =>
+    [from.slice(prefix.length), to.slice(prefix.length), name.slice(prefix.length), kind, line]), [
+    ["link", "q[5]", "local_lane", "tranif1", 10],
+    ["remote[4]", "link", "remote_lane", "tran", 11],
+  ]);
+  const { contentionSchematic } = require("../dist/rtl-schematic");
+  const { graph, locations } = contentionSchematic(cause, path.resolve);
+  const byId = new Map(graph.nodes.map(node => [node.id, node]));
+  assert.deepEqual(graph.edges.filter(edge => edge.contention).map(({ from, to }) =>
+    [byId.get(from).label, byId.get(to).label]), [
+    ["Continuous assignment", prefix + "q[5]"],
+    ["Continuous assignment", prefix + "remote[4]"],
+    [prefix + "remote[4]", prefix + "remote_lane"],
+    [prefix + "remote_lane", prefix + "link"],
+    [prefix + "link", prefix + "local_lane"],
+    [prefix + "local_lane", prefix + "q[5]"],
+  ]);
+  const switchNode = graph.nodes.find(node => node.label === prefix + "remote_lane");
+  assert.equal(locations.get(switchNode.id).range.start.line, 10);
+});
+const xVectorContentionOrderFixture = process.env.WAVE_TEST_VCS_X_VECTOR_CONTENTION_ORDER;
+test("VCS contention range uses selected-bit order when other bits change first", {
+  skip: !xVectorContentionOrderFixture,
+}, () => {
+  const signal = "x_vector_contention_order_tb.q";
+  const [, full, bit1, bit3] = callTraceMcp(path.resolve(xVectorContentionOrderFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["", "[1]", "[3]"].map(selection => ["wave_trace_contention_range", {
+      signal: signal + selection, from: "3", to: "3", executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  const bits = (report) => {
+    assert.deepEqual(report.unresolved, []);
+    return report.incidents.map(({ signal: path, tick, changeOrder }) => {
+      assert.equal(tick, "3");
+      assert.equal(changeOrder, 1);
+      return path.slice(signal.length);
+    });
+  };
+  assert.deepEqual(bits(full), ["[2]", "[1]", "[3]"]);
+  assert.deepEqual(bits(bit1), ["[1]"]);
+  assert.deepEqual(bits(bit3), ["[3]"]);
+});
+test("VCS contention range finds new vector bits while an earlier bit remains unknown", {
+  skip: !xVectorContentionFixture,
+}, () => {
+  const signal = "x_vector_contention_tb.q";
+  const query = (from, to, options = {}) => ["wave_trace_contention_range", {
+    signal, from, to, executionLog: "sealed.jsonl", ...options,
+  }];
+  const [, all, clipped, first, next, bit, held, recovery, clippedFirst, clippedNext] =
+    callTraceMcp(path.resolve(xVectorContentionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    query("4", "10"), query("6", "8"), query("4", "10", { maxOnsets: 1 }),
+    query("4", "10", { maxOnsets: 1, resumeFrom: { tick: "8", changeOrder: 1 } }),
+    query("5", "5", { signal: signal + "[2]" }),
+    query("6", "7", { signal: signal + "[2]" }),
+    query("11", "12"),
+    query("6", "8", { maxOnsets: 1 }),
+    query("6", "8", { maxOnsets: 1, resumeFrom: { tick: "8", changeOrder: 1 } }),
+  ]);
+  const incident = (report) => {
+    assert.equal(report.ordered, true);
+    assert.deepEqual(report.unresolved, []);
+    return report.incidents.map(cause => [cause.signal, cause.tick, cause.changeOrder,
+      cause.continuousDrivers.map(({ line, value, strength }) => [line, value, strength])]);
+  };
+  const a = [signal + "[2]", "5", 1, [[5, "1", 64], [6, "0", 64]]];
+  const b = [signal + "[1]", "8", 1, [[5, "0", 64], [6, "1", 64]]];
+  assert.deepEqual(incident(all), [a, b]);
+  assert.deepEqual(incident(clipped), [a, b]);
+  assert.deepEqual(clipped.incidents.map(cause => cause.carriedIntoRangeAt), ["6", undefined]);
+  assert.deepEqual(incident(first), [a]);
+  assert.deepEqual(first.nextOnset, { tick: "8", changeOrder: 1 });
+  assert.deepEqual(incident(next), [b]);
+  assert.equal(next.nextOnset, undefined);
+  assert.deepEqual(incident(bit), [a]);
+  assert.deepEqual(incident(held), [a]);
+  assert.equal(held.incidents[0].carriedIntoRangeAt, "6");
+  assert.equal(held.scannedOnsets, 0);
+  assert.deepEqual(incident(recovery), []);
+  assert.deepEqual(incident(clippedFirst), [a, b]);
+  assert.deepEqual(incident(clippedNext), [b]);
+});
+test("VCS contention range resumes between ordered changes at the same tick", {
+  skip: !xOrderedContentionFixture,
+}, () => {
+  const signal = "x_contention_order_tb.q";
+  const query = (options) => ["wave_trace_contention_range", {
+    signal, from: "3", to: "3", executionLog: "sealed.jsonl", maxOnsets: 1, ...options,
+  }];
+  const [, first, second, noRecording] = callTraceMcp(path.resolve(xOrderedContentionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    query(), query({ resumeFrom: { tick: "3", changeOrder: 3 } }),
+    query({ executionLog: undefined, maxOnsets: 2 }),
+  ]);
+  const firstOrder = { tick: "3", changeOrder: 1 };
+  const secondOrder = { tick: "3", changeOrder: 3 };
+  assert.deepEqual(first.nextOnset, secondOrder);
+  assert.equal(second.nextOnset, undefined);
+  assert.equal(first.incidents[0].carriedIntoRangeAt, undefined);
+  for (const [report, order, driverValues] of [[first, firstOrder, ["1", "0"]], [second, secondOrder, ["0", "1"]]]) {
+    assert.deepEqual(report.unresolved, []);
+    assert.equal(report.incidents.length, 1);
+    const [cause] = report.incidents;
+    assert.equal(cause.tick, order.tick);
+    assert.equal(cause.changeOrder, order.changeOrder);
+    assert.deepEqual(cause.continuousDrivers.map(driver => driver.value), driverValues);
+  }
+  assert.deepEqual(noRecording.incidents, []);
+  assert.deepEqual(noRecording.unresolved.map(({ tick, changeOrder }) => ({ tick, changeOrder })),
+    [firstOrder, secondOrder]);
+});
+test("VCS Trace X follows a bidirectional switch between selected net bits", {
+  skip: !xBitSwitchFixture,
+}, () => {
+  const prefix = "x_bit_tran_tb.";
+  const requests = [["q", "6"], ["remote", "6"], ["link", "6"],
+    ["q[5]", "6"], ["remote[3]", "6"], ["q", "4"], ["q", "9"]];
+  const [, local, remote, link, bit, untouched, before, disconnected] = callTraceMcp(
+    path.resolve(xBitSwitchFixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...requests.map(([signal, tick]) => ["wave_trace_x_causes", {
+        signal: prefix + signal, tick, executionLog: "sealed.jsonl", presentation: "bit",
+      }]),
+    ]);
+  const direct = [["q[7]", 7, "1", 64], ["remote[2]", 8, "0", 64]];
+  const throughLink = [["q[5]", 7, "1", 64], ["remote[4]", 8, "0", 64]];
+  for (const [page, expected] of [
+    [local, [["q[5]", throughLink], ["q[7]", direct]]],
+    [remote, [["remote[2]", direct], ["remote[4]", throughLink]]],
+    [link, [["link", throughLink]]],
+    [bit, [["q[5]", throughLink]]],
+  ]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => {
+      assert.equal(cause.tick, "5");
+      assert.equal(cause.reason, "busContention");
+      return [cause.signal.slice(prefix.length),
+        cause.continuousDrivers.map(({ net, line, value, strength }) =>
+          [net.slice(prefix.length), line, value, strength]).sort()];
+    }).sort(), expected);
+  }
+  for (const page of [untouched, before, disconnected]) {
+    assert.deepEqual(page.causes, []);
+    assert.deepEqual(page.gaps, ["No X is observed at the selected point."]);
+  }
+});
+test("VCS Trace X follows a delayed switch at the actual conduction time", {
+  skip: !xDelayedSwitchFixture,
+}, () => {
+  const prefix = "x_delayed_tran_tb.";
+  const requests = [["q", "6"], ["q", "9"], ["q", "10"], ["remote", "10"], ["q", "12"], ["q", "14"]];
+  const [, cancelled, pending, onset, remote, held, cleared] = callTraceMcp(path.resolve(xDelayedSwitchFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...requests.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: prefix + signal, tick, executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  for (const [page, signal] of [[onset, "q"], [remote, "remote"], [held, "q"]]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[prefix + signal, "10", "busContention"]]);
+    assert.deepEqual(page.causes[0].continuousDrivers.map(({ net, value, strength }) =>
+      [net, value, strength]).sort(), [[prefix + "q", "1", 64], [prefix + "remote", "0", 64]]);
+  }
+  for (const page of [cancelled, pending, cleared]) {
+    assert.deepEqual(page.causes, []);
+    assert.deepEqual(page.gaps, ["No X is observed at the selected point."]);
+  }
+});
+test("VCS Trace X uses effective strengths across resistive and nonresistive paths", {
+  skip: !xResistiveDriveFixture,
+}, () => {
+  const prefix = "x_resistive_drive_tb.";
+  const [, before, bypass, supply, remote, recovered, supplyRecovered] = callTraceMcp(
+    path.resolve(xResistiveDriveFixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...[["q", "4"], ["q", "5"], ["q_supply", "6"], ["remote", "6"], ["q", "8"], ["q_supply", "9"]]
+        .map(([signal, tick]) => ["wave_trace_x_causes", {
+          signal: prefix + signal, tick, executionLog: "sealed.jsonl",
+        }]),
+    ]);
+  for (const [page, signal, tick, strength, originalStrength] of [
+    [bypass, "q", "5", 32, 64], [supply, "q_supply", "6", 64, 128],
+  ]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[prefix + signal, tick, "busContention"]]);
+    const remoteNet = signal === "q" ? "remote" : "remote_supply";
+    assert.deepEqual(page.causes[0].continuousDrivers.map(driver =>
+      [driver.net, driver.value, driver.strength, driver.sourceStrength]), [
+      [prefix + signal, "1", strength, undefined], [prefix + remoteNet, "0", strength, originalStrength],
+    ]);
+  }
+  for (const page of [before, remote, recovered, supplyRecovered]) {
+    assert.deepEqual(page.causes, []);
+    assert.deepEqual(page.gaps, ["No X is observed at the selected point."]);
+  }
+});
+test("VCS Trace X follows both sides of a conducting bidirectional switch", {
+  skip: !xSwitchDriveFixture,
+}, () => {
+  const prefix = "x_tran_drive_tb.";
+  const [, before, local, remote, held, disconnected] = callTraceMcp(path.resolve(xSwitchDriveFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[["q", "4"], ["q", "5"], ["remote", "5"], ["q", "6"], ["remote", "8"]]
+      .map(([signal, tick]) => ["wave_trace_x_causes", { signal: prefix + signal, tick, executionLog: "sealed.jsonl" }]),
+  ]);
+  for (const [page, signal] of [[local, "q"], [remote, "remote"], [held, "q"]]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[prefix + signal, "5", "busContention"]]);
+    assert.deepEqual(page.causes[0].continuousDrivers.map(({ net, line, value, strength }) =>
+      [net, line, value, strength]).sort(), [
+      [prefix + "q", 5, "1", 64], [prefix + "remote", 6, "0", 64],
+    ]);
+  }
+  for (const page of [before, disconnected]) assert.deepEqual(page.causes, []);
+});
+test("VCS Trace X distinguishes output ports of separate instances on the same net", {
+  skip: !xPortDriveFixture,
+}, () => {
+  const signal = "x_port_drive_tb.q";
+  const [, before, onset, held, resolved] = callTraceMcp(path.resolve(xPortDriveFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["4", "5", "6", "8"].map(tick => ["wave_trace_x_causes", { signal, tick, executionLog: "sealed.jsonl" }]),
+  ]);
+  for (const page of [onset, held]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[signal, "5", "busContention"]]);
+    assert.deepEqual(page.causes[0].continuousDrivers.map(({ port, value, strength, kind }) =>
+      [port, value, strength, kind]).sort(), [
+      ["x_port_drive_tb.a_driver.drive", "1", 64, "port"],
+      ["x_port_drive_tb.b_driver.drive", "0", 64, "port"],
+    ]);
+  }
+  for (const page of [before, resolved]) assert.deepEqual(page.causes, []);
+});
+test("VCS Trace X identifies contention between continuous assignment and primitive output", {
+  skip: !xMixedDriveFixture,
+}, () => {
+  const signal = "x_mixed_drive_tb.q";
+  const [, before, onset, held, resolved] = callTraceMcp(path.resolve(xMixedDriveFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["4", "5", "6", "8"].map(tick => ["wave_trace_x_causes", { signal, tick, executionLog: "sealed.jsonl" }]),
+  ]);
+  for (const page of [onset, held]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[signal, "5", "busContention"]]);
+    assert.deepEqual(page.causes[0].continuousDrivers.map(({ line, value, strength, kind }) =>
+      [line, value, strength, kind]).sort((a, b) => a[0] - b[0]), [[5, "1", 64, undefined], [6, "0", 64, "primitive"]]);
+  }
+  for (const page of [before, resolved]) assert.deepEqual(page.causes, []);
+});
+test("VCS Trace X reports vector contention bits at their own delayed onsets", {
+  skip: !xVectorContentionFixture,
+}, () => {
+  const prefix = "x_vector_contention_tb.q";
+  const requests = [["[1:3]", "5"], ["[1:3]", "9"], ["[2]", "9"], ["[1]", "8", 1],
+    ["[1:3]", "8", 1], ["[1:3]", "11"], ["[1:3]", "9", undefined, "bit"]];
+  const [, early, both, held, selectedBit, selectedVector, resolved, bitReport] = callTraceMcp(
+    path.resolve(xVectorContentionFixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...requests.map(([range, tick, changeOrder, presentation]) => ["wave_trace_x_causes", {
+        signal: prefix + range, tick, changeOrder, executionLog: "sealed.jsonl",
+        presentation: presentation ?? "declaration",
+      }]),
+    ]);
+  for (const page of [early, both, held, selectedBit, selectedVector, bitReport]) {
+    assert.deepEqual(page.gaps, []);
+    assert.ok(page.causes.every(cause => cause.reason === "busContention"));
+  }
+  const summarize = ({ signal, tick, continuousDrivers }) => [
+    signal.slice(prefix.length), tick,
+    continuousDrivers.map(({ line, value }) => [line, value]).sort((a, b) => a[0] - b[0]),
+  ];
+  const first = ["[2]", "5", [[5, "1"], [6, "0"]]];
+  const second = ["[1]", "8", [[5, "0"], [6, "1"]]];
+  for (const page of [both, selectedVector]) {
+    assert.deepEqual(page.causes.map(row => [row.signal, row.tick]), [[prefix + "[1:3]", "8"]]);
+    assert.deepEqual(page.causes[0].members.map(summarize), [second, first]);
+  }
+  assert.deepEqual(early.causes[0].members.map(summarize), [first]);
+  assert.deepEqual(held.causes.map(summarize), [first]);
+  assert.deepEqual(selectedBit.causes.map(summarize), [second]);
+  assert.deepEqual(bitReport.causes.map(summarize), [second, first]);
+  assert.deepEqual(resolved.causes, []);
+});
+test("VCS Trace X separates same-tick contention events and their override evidence", {
+  skip: !xOrderedContentionFixture,
+}, () => {
+  const signal = "x_contention_order_tb.q";
+  const [, first, cleared, second, resolved, settled] = callTraceMcp(path.resolve(xOrderedContentionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[1, 2, 3, 4, undefined].map(changeOrder => ["wave_trace_x_causes", {
+      signal, tick: "3", changeOrder, executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  for (const [page, order, values] of [[first, 1, ["1", "0"]], [second, 3, ["0", "1"]]]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.changeOrder, cause.reason]),
+      [[signal, "3", order, "busContention"]]);
+    assert.deepEqual(page.causes[0].continuousDrivers.map(driver => driver.value), values);
+  }
+  assert.equal(first.causes[0].recordedOverride, undefined);
+  assert.equal(first.causes[0].sameValueForce, undefined);
+  assert.deepEqual(second.causes[0].recordedOverride, { kind: "release", tick: "3", ordinal: 12 });
+  assert.deepEqual(second.causes[0].sameValueForce,
+    { tick: "3", ordinal: 9, file: "x_contention_order_tb.sv", line: 13 });
+  for (const page of [cleared, resolved, settled]) assert.deepEqual(page.causes, []);
+});
+test("VCS Trace X uses effective delayed driver values at the X transition", {
+  skip: !xDelayedContentionFixture,
+}, () => {
+  const signal = "x_delay_tb.q";
+  const [, cancelled, waiting, onset, held, recovered] = callTraceMcp(path.resolve(xDelayedContentionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["6", "9", "10", "12", "13"].map(tick => ["wave_trace_x_causes", {
+      signal, tick, executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  for (const page of [onset, held]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[signal, "10", "busContention"]]);
+    assert.deepEqual(page.causes[0].continuousDrivers.map(({ file, line, value, strength }) =>
+      [path.basename(file), line, value, strength]).sort(), [
+      ["x_delay_tb.sv", 5, "1", 64], ["x_delay_tb.sv", 6, "0", 64],
+    ]);
+  }
+  for (const page of [cancelled, waiting, recovered]) assert.deepEqual(page.causes, []);
+});
+test("VCS Trace X recognizes equal-strength contention and respects the dominant driver", {
+  skip: !xDriveStrengthFixture,
+}, () => {
+  const prefix = "x_strength_tb.";
+  const [, first, held, unequal, recovered] = callTraceMcp(path.resolve(xDriveStrengthFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[["equal_strength", "3"], ["equal_strength", "5"], ["unequal_strength", "3"], ["equal_strength", "6"]]
+      .map(([signal, tick]) => ["wave_trace_x_causes", {
+        signal: prefix + signal, tick, executionLog: "sealed.jsonl",
+      }]),
+  ]);
+  for (const page of [first, held]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[prefix + "equal_strength", "3", "busContention"]]);
+  }
+  for (const page of [unequal, recovered]) {
+    assert.deepEqual(page.causes, []);
+    assert.deepEqual(page.gaps, ["No X is observed at the selected point."]);
+  }
+});
+test("VCS Trace X identifies a recorded force on a scalar with multiple drivers", {
+  skip: !xMultiDriverForceFixture,
+}, () => {
+  const signal = "x_multi_force_tb.q";
+  const [, atEntry, ordered, held, released, contention, sameValue, stillContended] = callTraceMcp(
+    path.resolve(xMultiDriverForceFixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...[["3"], ["3", 1], ["4"], ["5"], ["6"], ["7"], ["8"]].map(([tick, changeOrder]) =>
+        ["wave_trace_x_causes", { signal, tick, changeOrder, executionLog: "sealed.jsonl" }]),
+    ]);
+  for (const page of [atEntry, ordered, held]) {
+    assert.deepEqual(page.gaps, []);
+    assert.equal(page.causes.length, 1);
+    assert.equal(page.causes[0].signal, signal);
+    assert.equal(page.causes[0].reason, "forcedX");
+    assert.equal(page.causes[0].tick, "3");
+    assert.deepEqual(page.causes[0].recordedOverride, { kind: "force", tick: "3", ordinal: 2 });
+  }
+  assert.deepEqual(released.causes, []);
+  for (const page of [contention, sameValue, stillContended]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.reason]),
+      [[signal, "6", "busContention"]]);
+  }
+  assert.equal(contention.causes[0].recordedOverride, undefined);
+  assert.deepEqual(sameValue.causes[0].recordedOverride, { kind: "force", tick: "7", ordinal: 10 });
+  assert.deepEqual(stillContended.causes[0].recordedOverride, { kind: "release", tick: "8", ordinal: 12 });
+  assert.deepEqual(sameValue.causes[0].sameValueForce,
+    { tick: "7", ordinal: 9, file: "x_multi_force_tb.sv", line: 14 });
+});
+test("VCS Trace X correlates packed bit forces with the matching FSDB fragment", {
+  skip: !xPackedForceFixture,
+}, () => {
+  const prefix = "x_nested_force_tb.";
+  const queries = [
+    ["q[2][5]", "3", 1], ["q[3][5]", "4", 1],
+    ["q[2][5]", "5"], ["q[3][5]", "5"],
+    ["q[2][5]", "6"], ["q[3][5]", "6"], ["q[3][5]", "7"],
+  ];
+  const [, ...pages] = callTraceMcp(path.resolve(xPackedForceFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...queries.map(([signal, tick, changeOrder]) =>
+      ["wave_trace_x_causes", { signal: prefix + signal, tick, changeOrder,
+        executionLog: "sealed.jsonl", presentation: "declaration" }]),
+  ]);
+  const cause = page => page.causes.map(row => [
+    row.signal.slice(prefix.length), row.tick, row.reason,
+    row.recordedOverride?.ordinal, row.sameValueForce?.line,
+  ]);
+  assert.deepEqual(pages.map(cause), [
+    [["q[2][5]", "3", "forcedX", 2, undefined]],
+    [["q[3][5]", "4", "forcedX", 5, undefined]],
+    [["q[2][5]", "3", "forcedX", 2, undefined]],
+    [["q[3][5]", "4", "forcedX", 5, 11]],
+    [],
+    [["q[3][5]", "4", "forcedX", 5, 11]],
+    [],
+  ]);
+  for (const index of [0, 1, 2, 3, 5]) assert.deepEqual(pages[index].gaps, []);
+});
+test("VCS Trace X reports a packed FSDB fragment with navigable bit causes", {
+  skip: !xPackedForceFixture,
+}, () => {
+  const prefix = "x_nested_force_tb.";
+  const [, first, second, selected, held, released, bits] = callTraceMcp(path.resolve(xPackedForceFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[[2, "5"], [3, "5"], [3, "4", 1], [3, "6"], [2, "6"], [3, "5", undefined, "bit"]]
+      .map(([index, tick, changeOrder, presentation]) => ["wave_trace_x_causes", {
+        signal: prefix + `q[${index}][7:4]`, tick, changeOrder, executionLog: "sealed.jsonl",
+        presentation: presentation ?? "declaration",
+      }]),
+  ]);
+  for (const [page, lane, origin, repeated] of [[first, 2, "3"], [second, 3, "4", 11],
+      [selected, 3, "4"], [held, 3, "4", 11]]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(row => [row.signal, row.tick, row.reason, row.sameValueForce?.line]),
+      [[prefix + `q[${lane}][7:4]`, origin, "forcedX", repeated]]);
+    assert.deepEqual(page.causes[0].members?.map(member => [member.signal, member.tick, member.changeOrder]),
+      [[prefix + `q[${lane}][5]`, origin, 1]]);
+  }
+  assert.deepEqual(released.causes, []);
+  assert.deepEqual(bits.causes.map(row => [row.signal, row.tick, row.sameValueForce?.line]),
+    [[prefix + "q[3][5]", "4", 11]]);
+});
+test("VCS Trace X combines overlapping packed bit causes under the selected declaration range", {
+  skip: !xOverlappingPackedForceFixture,
+}, () => {
+  const prefix = "x_nested_force_tb.q[3]";
+  const queries = [["[7:4]", "10"], ["[6:5]", "10"], ["[7:4]", "9", 1], ["[7:4]", "11"]];
+  const [, ...pages] = callTraceMcp(path.resolve(xOverlappingPackedForceFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...queries.map(([range, tick, changeOrder]) => ["wave_trace_x_causes", {
+      signal: prefix + range, tick, changeOrder, executionLog: "sealed.jsonl", presentation: "declaration",
+    }]),
+  ]);
+  for (const page of pages) {
+    assert.deepEqual(page.gaps, []);
+    assert.equal(page.causes.length, 1);
+    assert.equal(page.causes[0].reason, "forcedX");
+  }
+  assert.deepEqual(pages.map(page => {
+    const [row] = page.causes;
+    return [row.signal.slice(prefix.length), row.tick, row.value,
+      row.members?.map(member => [member.signal.slice(prefix.length), member.tick, member.sameValueForce?.tick])];
+  }), [
+    ["[7:4]", "9", "0xx1", [["[6]", "9", "10"], ["[5]", "8", undefined]]],
+    ["[6:5]", "9", "xx", [["[6]", "9", "10"], ["[5]", "8", undefined]]],
+    ["[7:4]", "9", "0xx1", [["[6]", "9", undefined], ["[5]", "8", undefined]]],
+    ["[7:4]", "11", "0x01", [["[6]", "9", "10"]]],
+  ]);
+});
+for (const [selection, fixture] of [
+  ["part-select", xPackedPartForceFixture],
+  ["indexed part-select", xPackedIndexedForceFixture],
+]) test(`VCS Trace X attributes a nested ${selection} force to both bits of the correct fragment`, {
+  skip: !fixture,
+}, () => {
+  const prefix = "x_nested_part_force_tb.q";
+  const queries = [[2, "5"], [3, "5"], [3, "6"], [2, "6"], [3, "7"]];
+  const [, ...pages] = callTraceMcp(path.resolve(fixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...queries.map(([lane, tick]) => ["wave_trace_x_causes", {
+      signal: prefix + `[${lane}][6:5]`, tick, executionLog: "sealed.jsonl", presentation: "declaration",
+    }]),
+  ]);
+  for (const [page, lane, origin, repeated] of [[pages[0], 2, "3"],
+      [pages[1], 3, "4", 11], [pages[2], 3, "4", 11]]) {
+    assert.deepEqual(page.gaps, []);
+    assert.deepEqual(page.causes.map(row => [row.signal, row.tick, row.value, row.reason, row.sameValueForce?.line]),
+      [[prefix + `[${lane}][6:5]`, origin, "xx", "forcedX", repeated]]);
+    assert.deepEqual(page.causes[0].members?.map(member => [member.signal, member.tick, member.sameValueForce?.line]),
+      [5, 6].map(bit => [prefix + `[${lane}][${bit}]`, origin, repeated]));
+  }
+  for (const page of pages.slice(3)) assert.deepEqual(page.causes, []);
+});
+test("VCS Trace X keeps same-value force statements within the selected change", {
+  skip: !xOrderedForceStatementFixture,
+}, () => {
+  const prefix = "x_ordered_force_statement_tb.";
+  const [, ...pages] = callTraceMcp(path.resolve(xOrderedForceStatementFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["q[1:4]", "q[4]"].flatMap(signal => [1, 2, 3, undefined].map(changeOrder =>
+      ["wave_trace_x_causes", { signal: prefix + signal, tick: "5", changeOrder, executionLog: "sealed.jsonl" }])),
+  ]);
+  const result = page => page.causes.map(cause => [
+    cause.signal.slice(prefix.length), cause.changeOrder, cause.recordedOverride?.ordinal,
+    cause.sameValueForce?.ordinal, cause.sameValueForce?.line,
+  ]);
+  const expected = [
+    [["q[4]", 1, 2, 3, 10]], [], [["q[4]", 3, 10, 11, 13]], [["q[4]", 3, 10, 11, 13]],
+  ];
+  assert.deepEqual(pages.slice(0, 4).map(result), expected);
+  assert.deepEqual(pages.slice(4, 7).map(result), expected.slice(0, 3));
+  assert.deepEqual(result(pages[7]), [["q[4]", undefined, 10, 11, 13]]);
+});
+test("VCS Trace X attributes a same-value force to the selected statement bit", {
+  skip: !xForceStatementFixture,
+}, () => {
+  const prefix = "x_partial_force_tb.";
+  const [, selectedBit, otherBit, vector, released] = callTraceMcp(path.resolve(xForceStatementFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[["q[4]", "7"], ["q[1]", "6"], ["q[1:4]", "6"], ["q[4]", "8"]].map(([signal, tick]) =>
+      ["wave_trace_x_causes", { signal: prefix + signal, tick, presentation: "declaration", executionLog: "sealed.jsonl" }]),
+  ]);
+  const repeated = { tick: "6", ordinal: 12, file: "x_partial_force_tb.sv", line: 13 };
+  assert.deepEqual(selectedBit.causes[0].sameValueForce, repeated);
+  assert.equal(selectedBit.causes[0].members[0].recordedOverride.ordinal, 11);
+  assert.equal(otherBit.causes[0].sameValueForce, undefined);
+  assert.equal(vector.causes[0].sameValueForce, undefined);
+  assert.deepEqual(vector.causes[0].members.map(member => [member.signal, member.sameValueForce]), [
+    [prefix + "q[4]", repeated], [prefix + "q[1]", undefined],
+  ]);
+  assert.deepEqual(released.causes, []);
+});
+test("VCS Trace X keeps the original force onset in projected history", {
+  skip: !xProjectedForceFixture,
+}, () => {
+  const [, atEntry, heldBit, heldDeclaration, otherBit, released] = callTraceMcp(
+    path.resolve(xProjectedForceFixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...[["q[4]", "6", "bit"], ["q[4]", "7", "bit"], ["q[4]", "7", "declaration"],
+        ["q[1]", "6", "declaration"], ["q[1]", "7", "bit"]].map(([signal, tick, presentation]) =>
+        ["wave_trace_x_causes", {
+          signal: "x_partial_force_tb." + signal, tick, presentation, executionLog: "parent-sealed.jsonl",
+        }]),
+    ]);
+  for (const page of [atEntry, heldBit, heldDeclaration, otherBit]) assert.deepEqual(page.gaps, []);
+  assert.deepEqual(atEntry.causes[0].recordedOverride, { kind: "force", tick: "6", ordinal: 7 });
+  assert.equal(heldBit.causes[0].tick, "6");
+  assert.equal(heldDeclaration.causes[0].tick, "7");
+  assert.equal(heldDeclaration.causes[0].members[0].tick, "6");
+  assert.equal(otherBit.causes[0].members[0].tick, "5");
+  assert.deepEqual(released.causes, []);
+});
+test("VCS Trace X keeps overlapping partial force onsets under the declaration row", {
+  skip: !xPartialForceFixture,
+}, () => {
+  const prefix = "x_partial_force_tb.";
+  const sample = [["q[1:4]", "3"], ["q[2]", "3"], ["q[1:4]", "5"],
+    ["q[1:4]", "6"], ["q[1:4]", "7"], ["q[1:4]", "8"]];
+  const [, ...pages] = callTraceMcp(path.resolve(xPartialForceFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...sample.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: prefix + signal, tick, presentation: "declaration", executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  assert.deepEqual(pages.map(page => page.causes.map(cause => [
+    cause.signal.slice(prefix.length), cause.tick, cause.reason,
+    cause.members?.map(member => [member.signal.slice(prefix.length), member.tick, member.recordedOverride.ordinal]),
+  ])), [
+    [["q[1:4]", "3", "forcedX", [["q[2]", "3", 1], ["q[3]", "3", 1]]]],
+    [["q[2]", "3", "forcedX", undefined]],
+    [["q[1:4]", "5", "forcedX", [["q[1]", "5", 5]]]],
+    [["q[1:4]", "6", "forcedX", [["q[4]", "6", 7], ["q[1]", "5", 5]]]],
+    [["q[1:4]", "7", "forcedX", [["q[4]", "6", 7]]]],
+    [],
+  ]);
+  assert.equal(pages[3].causes[0].recordedOverride, undefined);
+});
+test("VCS Trace X distinguishes whole-vector force and projected bit changes", {
+  skip: !xVectorForceFixture,
+}, () => {
+  const sample = [["q[1:3]", 1], ["q[1:3]", 3], ["q[1:3]", 5],
+    ["q[1]", 3], ["q[2]", 1], ["q[3]", 1], ["q[1]", undefined]];
+  const prefix = "x_vector_force_tb.";
+  const [, ...pages] = callTraceMcp(path.resolve(xVectorForceFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...sample.map(([signal, changeOrder]) => ["wave_trace_x_causes", {
+      signal: prefix + signal, tick: "5", changeOrder, executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  assert.deepEqual(pages.map(page => page.causes.map(cause => [
+    cause.signal.slice(prefix.length), cause.changeOrder, cause.recordedOverride?.ordinal,
+  ])), [
+    [["q[1]", 1, 1], ["q[3]", 1, 1]], [["data[1]", 1, undefined]], [["q[2]", 5, 9]],
+    [["data[1]", 1, undefined]], [["q[2]", 1, 9]], [["q[3]", 1, 1]], [],
+  ]);
+  for (const page of pages.slice(0, -1)) assert.deepEqual(page.gaps, []);
+});
+test("VCS Trace X matches same-tick force callbacks to the selected FSDB changes", {
+  skip: !xOrderedForceFixture,
+}, () => {
+  const q = "x_ordered_force_tb.q";
+  const [, ...pages] = callTraceMcp(path.resolve(xOrderedForceFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[undefined, 1, 2, 3, 4, 5, 6, 7].map(changeOrder => [
+      "wave_trace_x_causes", { signal: q, tick: "5", changeOrder, executionLog: "final-sealed.jsonl" },
+    ]),
+  ]);
+  assert.deepEqual(pages.map(page => page.causes.map(cause => [
+    cause.signal, cause.changeOrder, cause.reason, cause.recordedOverride?.ordinal,
+  ])), [
+    [[q, 7, "forcedX", 13]],
+    [[q, 1, "forcedX", 1]],
+    [],
+    [[q, 3, "forcedX", 5]],
+    [],
+    [["x_ordered_force_tb.data", 1, undefined, undefined]],
+    [],
+    [[q, 7, "forcedX", 13]],
+  ]);
+  for (const index of [0, 1, 3, 5, 7]) assert.deepEqual(pages[index].gaps, []);
+});
+test("VCS Trace X shows the recorded same-value assignment after release", {
+  skip: !xSameValueExecutionFixture,
+}, () => {
+  const [, atRelease, afterWrite] = callTraceMcp(path.resolve(xSameValueExecutionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["8", "9"].map(tick => ["wave_trace_x_causes", {
+      signal: "x_cause_evidence_tb.forced", tick, executionLog: "sealed.jsonl",
+    }]),
+  ]);
+  assert.equal(atRelease.causes[0].sameValueAssignment, undefined);
+  const [cause] = afterWrite.causes;
+  assert.equal(cause.tick, "7");
+  assert.equal(cause.recordedOverride.kind, "release");
+  assert.equal(cause.recordedOverride.tick, "8");
+  assert.equal(cause.sameValueAssignment.tick, "9");
+  assert.equal(cause.sameValueAssignment.file, "x_cause_evidence_tb.sv");
+  assert.equal(cause.sameValueAssignment.line, 38);
+  assert.ok(cause.sameValueAssignment.ordinal > cause.recordedOverride.ordinal);
+});
+test("VCS execution evidence keeps a held X onset and the later release", {
+  skip: !xForceExecutionFixture,
+}, () => {
+  const forced = "x_cause_evidence_tb.forced";
+  const request = (signal, tick, executionLog = "sealed.jsonl") => [
+    "wave_trace_x_causes", { signal, tick, executionLog },
+  ];
+  const [, active, released, held, net, skipped] = callTraceMcp(path.resolve(xForceExecutionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    request(forced, "7"),
+    request(forced, "8"),
+    request(forced, "9"),
+    request("x_cause_evidence_tb.forced_net", "9"),
+    request("x_cause_evidence_tb.skipped_force", "7"),
+  ]);
+  assert.deepEqual([active, released, held].map(page => page.causes.map(cause =>
+    [cause.signal, cause.tick, cause.reason, cause.recordedOverride?.kind, cause.recordedOverride?.tick])), [
+    [[forced, "7", "forcedX", "force", "7"]],
+    [[forced, "7", "forcedX", "release", "8"]],
+    [[forced, "7", "forcedX", "release", "8"]],
+  ]);
+  assert.deepEqual(held.gaps, []);
+  assert.deepEqual(net.causes, []);
+  assert.deepEqual(skipped.causes, []);
+});
+test("VCS Trace X classifies initial memory, constant writes and unambiguous force", {
+  skip: !xCauseEvidenceFixture,
+}, () => {
+  const samples = [
+    ["startup_mem", "1"], ["known_mem", "1"], ["known_mem", "3"], ["constant_x", "4"],
+    ["comb_x", "5"], ["comb_two", "1"], ["forced", "7"], ["forced_net", "7"],
+    ["forced_net", "9"], ["skipped_force", "7"],
+  ];
+  const prefix = "x_cause_evidence_tb.";
+  const [, ...pages] = callTraceMcp(path.resolve(xCauseEvidenceFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...samples.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: prefix + signal, tick, presentation: "declaration",
+    }]),
+  ]);
+  assert.deepEqual(pages.map(page => page.causes.map(cause =>
+    [cause.signal.slice(prefix.length), cause.tick, cause.reason])), [
+    [["mem[0]", "0", "uninitializedMemory"]],
+    [["mem[1]", "0", "uninitializedMemory"]],
+    [],
+    [["constant_x", "0", "constantX"]],
+    [["comb_x", "5", "constantX"]],
+    [["comb_two", "0", "constantX"]],
+    [["forced", "7", undefined]],
+    [["forced_net", "7", "forcedX"]],
+    [],
+    [],
+  ]);
+  assert.match(pages[6].gaps[0], /force activation/);
+});
+test("VCS X cause classifications distinguish startup, initial writes and bus contention", {
+  skip: !xCauseClassFixture,
+}, () => {
+  const samples = [
+    ["startup_plain", "1"], ["startup_integer[31:0]", "1"], ["startup_storage", "1"],
+    ["direct_init", "3"], ["clocked_x", "5"], ["bus", "1"], ["startup_init", "1"], ["floating", "1"],
+  ];
+  const prefix = "x_cause_class_tb.";
+  const [, ...pages] = callTraceMcp(path.resolve(xCauseClassFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...samples.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: prefix + signal, tick, presentation: "declaration",
+    }]),
+  ]);
+  assert.deepEqual(pages.map(page => page.causes.map(cause =>
+    [cause.signal.slice(prefix.length), cause.tick, cause.reason])), [
+    [["startup_plain", "0", "noDriver"]],
+    [["startup_integer[31:0]", "0", "uninitializedInteger"]],
+    [["startup_storage", "0", "uninitializedStorage"]],
+    [["direct_init", "3", "initialBlock"]],
+    [["clock_data", "4", "initialBlock"]],
+    [["bus", "0", "busContention"]],
+    [["startup_init", "0", "noDriver"]],
+    [],
+  ]);
+  assert.equal(pages[4].causes[0].evidence, "temporalCandidate");
+  assert.deepEqual(pages[4].gaps, [prefix + "clocked_x"]);
+});
+test("VCS nested arithmetic X causes use the effective width and signedness", {
+  skip: !xArithmeticWidthFixture,
+}, () => {
+  const samples = [
+    ["wide", "1"], ["wide[0]", "1"], ["signed_right", "1"], ["unsigned_right", "1"],
+    ["wide", "2"], ["unsigned_right", "2"], ["selected[0]", "1"], ["selected[0]", "2"],
+    ["nested_zero", "3"], ["nested_zero", "4"],
+  ];
+  const [, ...pages] = callTraceMcp(path.resolve(xArithmeticWidthFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...samples.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: "x_arithmetic_width_tb." + signal, tick, presentation: "declaration",
+    }]),
+  ]);
+  const prefix = "x_arithmetic_width_tb.";
+  const bits = page => page.causes
+    .flatMap(cause => (cause.members ?? []).map(member => [member.signal.slice(prefix.length), member.tick]));
+  assert.deepEqual(pages.map(bits), [
+    [["a[1]", "1"]], [["a[1]", "1"]], [["a[1]", "1"]], [],
+    [["shift[0]", "2"]], [["shift[0]", "2"]], [["a[1]", "1"]], [["shift[0]", "2"]],
+    [], [["other[0]", "4"]],
+  ]);
+  for (const page of [pages[4], pages[5], pages[7]]) {
+    assert.deepEqual(page.gaps, []);
+    assert.ok(page.causes.some(cause =>
+      cause.signal === prefix + "a[1:0]" && cause.evidence === "declarationRange"));
+  }
+  assert.deepEqual(pages[8].causes, []);
+  for (const page of pages.slice(8)) assert.match(page.gaps[0], /division by zero/);
+});
+test("VCS arithmetic X causes retain contributing bits and identify zero divisors", {
+  skip: !xArithmeticFixture,
+}, () => {
+  const samples = [["mul", "2"], ["rem", "3"], ["div[1]", "4"], ["div", "5"], ["rem", "5"], ["mul", "1"]];
+  const [, multiply, modulo, divide, zeroDiv, zeroRem, known] = callTraceMcp(path.resolve(xArithmeticFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...samples.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: "x_arithmetic_tb." + signal, tick, presentation: "declaration",
+    }]),
+  ]);
+  const bits = page => page.causes.flatMap(cause => (cause.members ?? []).map(member => member.signal));
+  assert.deepEqual(bits(multiply), ["x_arithmetic_tb.a[2]"]);
+  assert.deepEqual(bits(modulo), ["x_arithmetic_tb.b[0]", "x_arithmetic_tb.a[2]"]);
+  assert.deepEqual(bits(divide), ["x_arithmetic_tb.b[0]"]);
+  assert.equal(divide.causes[0].evidence, "declarationRange");
+  assert.deepEqual(bits(zeroDiv), []);
+  assert.deepEqual(bits(zeroRem), []);
+  assert.match(zeroDiv.gaps[0], /division by zero/);
+  assert.match(zeroRem.gaps[0], /remainder by zero/);
+  assert.deepEqual(known.causes, []);
+});
+test("VCS ordered X causes reconstruct the index value at each selected same-tick transition", {
+  skip: !xOrderFixture,
+}, () => {
+  const [, ...pages] = callTraceMcp(path.resolve(xOrderFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[1, 3, 5, 6].map(changeOrder => ["wave_trace_x_causes", {
+      signal: "x_order_tb.q", tick: "5000", changeOrder,
+    }]),
+  ]);
+  assert.deepEqual(pages.map(page => page.causes.map(({ signal, tick, changeOrder }) => [signal, tick, changeOrder])), [
+    [["x_order_tb.data_i[1]", "1000", 1]],
+    [["x_order_tb.data_i[2]", "2000", 1]],
+    [["x_order_tb.idx[1]", "5000", 5]],
+    [],
+  ]);
+  assert.deepEqual(pages.slice(0, 3).map(page => page.gaps), [[], [], []]);
+});
+test("VCS unknown index conditions attribute differing arms without blaming a shared X on the selector", {
+  skip: !xIndexMergeFixture,
+}, () => {
+  const request = { signal: "x_index_merge_tb.q", presentation: "declaration" };
+  const [, differing, shared, oneUnknown, known, highZ] = callTraceMcp(path.resolve(xIndexMergeFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["3", "4", "5", "6"].map(tick => ["wave_trace_x_causes", { ...request, tick }]),
+    ["wave_trace_x_causes", { ...request, tick: "8", presentation: "bit" }],
+  ]);
+  const causal = page => page.causes
+    .filter(cause => cause.evidence === "settledExpression")
+    .flatMap(cause => cause.members ?? [cause])
+    .map(({ signal, tick, value }) => [signal.replace("x_index_merge_tb.", ""), tick, value]);
+  assert.deepEqual(causal(differing), [["choose", "3", "x"]]);
+  assert.deepEqual(causal(shared), [["a[2]", "4", "x"], ["b[2]", "4", "x"]]);
+  assert.deepEqual(causal(oneUnknown), [["a[2]", "4", "x"], ["choose", "3", "x"]]);
+  assert.deepEqual(causal(known), [["data_i[0]", "1", "x"]]);
+  assert.deepEqual(causal(highZ), [["choose", "8", "z"], ["b[0]", "7", "x"]]);
+});
+test("VCS composite X indices retain declaration context and identify active unknown bits", {
+  skip: !xIndexExpressionFixture,
+}, () => {
+  const requests = [["masked", "4"], ["masked", "6"], ["sum", "6"], ["mux", "7"], ["part", "6"]];
+  const [, known, masked, sum, mux, part] = callTraceMcp(path.resolve(xIndexExpressionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...requests.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: "x_index_expr_tb." + signal, tick, presentation: "declaration",
+    }]),
+  ]);
+  const sourceBits = page => {
+    assert.deepEqual(page.gaps, []);
+    return page.causes.flatMap(cause => (cause.members ?? []).map(member =>
+      [member.signal.replace("x_index_expr_tb.", ""), member.tick]));
+  };
+  assert.deepEqual(sourceBits(known), [["data_i[0]", "2"]]);
+  assert.equal(known.causes.filter(cause => cause.evidence === "declarationRange").length, 2);
+  assert.deepEqual(sourceBits(masked), [["b[1]", "6"], ["a[2]", "5"]]);
+  assert.deepEqual(sourceBits(sum), [["b[0]", "4"], ["a[2]", "5"]]);
+  assert.deepEqual(sourceBits(mux), [["b[1]", "6"], ["b[0]", "4"]]);
+  assert.deepEqual(sourceBits(part), sourceBits(masked));
+});
+test("VCS dynamic X selections preserve data bits and distinguish invalid indices", {
+  skip: !xDynamicFixture,
+}, () => {
+  const requests = [["q", "5"], ["q", "7"], ["qa", "7"], ["down", "7"], ["q", "8"], ["up", "10"]];
+  const [, first, second, ascending, down, unknown, outside] = callTraceMcp(path.resolve(xDynamicFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...requests.map(([signal, tick]) => ["wave_trace_x_causes", {
+      signal: "x_dynamic_tb." + signal, tick, presentation: "declaration",
+    }]),
+  ]);
+  const selected = page => page.causes.flatMap(cause =>
+    cause.members?.map(member => [member.signal, member.tick, member.outputBits]) ?? []);
+  assert.deepEqual(selected(first), [["x_dynamic_tb.data_i[1]", "2", undefined]]);
+  assert.deepEqual(selected(second), [["x_dynamic_tb.data_i[4]", "3", undefined]]);
+  assert.deepEqual(selected(ascending), [["x_dynamic_tb.asc[4]", "4", undefined]]);
+  assert.deepEqual(selected(down), [["x_dynamic_tb.data_i[4]", "3", [2]]]);
+  assert.deepEqual(selected(unknown), [["x_dynamic_tb.idx[2]", "8", undefined]]);
+  assert.equal(unknown.causes[1].evidence, "declarationRange");
+  assert.deepEqual(outside.causes.map(cause => [cause.signal, cause.tick, cause.evidence]),
+    [["x_dynamic_tb.data_i[7:0]", "7", "declarationRange"]]);
+  assert.match(outside.gaps[0], /index outside the declared range/);
+});
+const xMaskReportFixture = process.env.WAVE_TEST_VCS_X_MASK_REPORT;
+test("VCS X declaration report retains masked ranges without fabricating bit causes", {
+  skip: !xMaskReportFixture,
+}, () => {
+  const request = { signal: "x_mask_report_tb.mixed[3:2]", tick: "8" };
+  const [, report, bit, later, inactive] = callTraceMcp(path.resolve(xMaskReportFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x_causes", { ...request, presentation: "declaration" }],
+    ["wave_trace_x_causes", request],
+    ["wave_trace_x_causes", { ...request, tick: "9", presentation: "declaration" }],
+    ["wave_trace_x_causes", { ...request, signal: "x_mask_report_tb.condition[3:2]", presentation: "declaration" }],
+  ]);
+  assert.deepEqual(report.causes.map(cause => [cause.signal, cause.tick, cause.evidence]), [
+    ["x_mask_report_tb.b[3:2]", "4", "declarationRange"],
+    ["x_mask_report_tb.a[3:2]", "2", "settledExpression"],
+  ]);
+  assert.equal(report.causes[0].members, undefined);
+  assert.deepEqual(bit.causes.map(cause => cause.signal), ["x_mask_report_tb.a[2]", "x_mask_report_tb.a[3]"]);
+  assert.deepEqual(later.causes.map(cause => cause.signal), ["x_mask_report_tb.a[3:2]"]);
+  assert.deepEqual(inactive.causes.map(cause => cause.signal), report.causes.map(cause => cause.signal));
+});
+test("VCS X cause reports keep distinct source ranges for concatenations and whole operands for shifts", {
+  skip: !xRangeFixture,
+}, () => {
+  const requests = ["passthru[3:2]", "swapped", "hi_lo", "high", "shift_left[1]"];
+  const [, direct, swapped, parts, slice, shift] = callTraceMcp(path.resolve(xRangeFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...requests.map(signal => ["wave_trace_x_causes", {
+      signal: "x_range_tb." + signal, tick: "6", presentation: "declaration",
+    }]),
+  ]);
+  const names = result => result.causes.map(cause => cause.signal);
+  assert.deepEqual(names(direct), ["x_range_tb.a[3:2]"]);
+  assert.deepEqual(names(swapped), ["x_range_tb.a[0]", "x_range_tb.a[3:2]"]);
+  assert.deepEqual(names(parts), ["x_range_tb.a[3:0]"]);
+  assert.deepEqual(names(slice), ["x_range_tb.a[3:2]"]);
+  assert.deepEqual(names(shift), ["x_range_tb.a[3:0]"]);
+  assert.deepEqual(shift.causes[0].members.map(member => [member.signal, member.tick]), [["x_range_tb.a[0]", "4"]]);
+});
+test("VCS X cause tracing preserves packed bit identity through masks, concatenation and shifts", {
+  skip: !xVectorFixture,
+}, () => {
+  const [, vector, bit, swapped, shift, slice, declaration, point] = callTraceMcp(path.resolve(xVectorFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["q", "q[3]", "swapped", "left_shift"].map(signal =>
+      ["wave_trace_x_causes", { signal: "x_vector_tb." + signal, tick: "10" }]),
+    ["wave_trace_x_causes", { signal: "x_vector_tb.q[3:2]", tick: "10" }],
+    ["wave_trace_x_causes", { signal: "x_vector_tb.q", tick: "10", presentation: "declaration" }],
+    ["wave_trace_x_causes", { signal: "x_vector_tb.q[3]", tick: "9", presentation: "declaration" }],
+  ]);
+  const causes = page => {
+    assert.deepEqual(page.gaps, []);
+    return page.causes.map(({ signal, tick, outputBits }) =>
+      [signal.replace("x_vector_tb.", ""), tick, outputBits]);
+  };
+  assert.deepEqual(causes(vector), [["b[0]", "10", [0]], ["a[2]", "9", [2]],
+    ["b[1]", "3", [1]], ["a[3]", "2", [3]]]);
+  assert.deepEqual(causes(bit), [["a[3]", "2", [3]]]);
+  assert.deepEqual(causes(swapped), [["asc[3]", "7", [3]], ["asc[0]", "6", [2]]]);
+  assert.deepEqual(causes(shift), [["a[2]", "9", [3]], ["a[0]", "4", [1]]]);
+  assert.deepEqual(causes(slice), [["a[2]", "9", [2]], ["a[3]", "2", [3]]]);
+  assert.deepEqual(causes(declaration), [["b[3:0]", "10", [1, 0]], ["a[3:0]", "9", [3, 2]]]);
+  assert.deepEqual(declaration.causes[1].members.map(cause => cause.tick), ["9", "2"]);
+  assert.deepEqual(causes(point), [["a[3]", "9", [3]]]);
+  assert.equal(point.causes[0].members[0].tick, "2");
+});
+test("VCS X trace fan-in distinguishes the active mux branch from the structural inputs", {
+  skip: !xFaninFixture,
+}, () => {
+  const signal = "x_fanin_tb.culprit";
+  const [, active, all] = callTraceMcp(path.resolve(xFaninFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x_fanin", { signal, tick: "4", mode: "active", maxDepth: 8 }],
+    ["wave_trace_x_fanin", { signal, tick: "4", mode: "all", maxDepth: 8 }],
+  ]);
+  const paths = names => names.map(name => "x_fanin_tb." + name).sort();
+  assert.deepEqual(active.signals.sort(), paths(["a", "choose_a", "mask", "prepared"]));
+  assert.deepEqual(all.signals.sort(), paths(["a", "b", "choose_a", "mask", "prepared"]));
+  assert.ok(active.possible.length);
+  assert.equal(active.complete, false);
+  assert.deepEqual(all.unmapped, []);
+});
+test("VCS X trace groups recurring causes and reports per-signal onset limits", {
+  skip: !recurringXFixture,
+}, () => {
+  const signals = ["x_repeat_tb.one", "x_repeat_tb.two"];
+  const request = { waveform: "trace.fsdb", signals, tick: "16", maxDepth: 4 };
+  const [, first, recurring, limited, windowed] = callTraceMcp(path.resolve(recurringXFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x_summary", request],
+    ["wave_trace_x_summary", { ...request, maxOnsetsPerSignal: 8 }],
+    ["wave_trace_x_summary", { ...request, maxOnsetsPerSignal: 2 }],
+    ["wave_trace_x_summary", { ...request, from: "6", maxOnsetsPerSignal: 8 }],
+  ]);
+  const ticks = result => result.symptoms.map(symptom => symptom.onsets.map(onset => onset.observed.tick));
+  assert.deepEqual(first.symptoms.map(symptom => symptom.firstUnknown.tick), ["4", "4"]);
+  assert.equal(first.causeGroups, undefined);
+  assert.deepEqual(ticks(recurring), [["4", "8"], ["4", "8", "12"]]);
+  const shared = recurring.causeGroups.find(group => group.signal === "data_i");
+  assert.deepEqual(shared.occurrences.map(cause => [cause.tick, cause.symptoms]), [["4", signals], ["8", signals]]);
+  assert.deepEqual(ticks(limited), [["4", "8"], ["4", "8"]]);
+  assert.deepEqual(limited.symptoms.map(symptom => symptom.truncated), [false, true]);
+  assert.equal(limited.complete, false);
+  assert.deepEqual(ticks(windowed), [["8"], ["8", "12"]]);
+});
+test("X onset continuation resumes on the same tick and skips exhausted signals", t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-x-onset-resume-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const waveform = "trace.vcd";
+  fs.writeFileSync(path.join(workspace, waveform), [
+    "$timescale 1ns $end", "$scope module tb $end",
+    "$var reg 1 q q $end", "$var reg 1 b other $end",
+    "$upscope $end", "$enddefinitions $end", "#0", "0q", "0b", "#4", "xq", "0q", "xq",
+    "#5", "0q", "#6", "xb", "#7", "0b", "#8", "xq", "#9", "0q", "",
+  ].join("\n"));
+  const signals = ["tb.q", "tb.other"];
+  const args = { waveform, signals, tick: "9", maxOnsetsPerSignal: 1 };
+  const [, first, second, last] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_trace_x_summary", args],
+    ["wave_trace_x_summary", { ...args, resumeFrom: [{ signal: signals[0], tick: "4", changeOrder: 3 }] }],
+    ["wave_trace_x_summary", { ...args, resumeFrom: [{ signal: signals[0], tick: "8", changeOrder: 1 }] }],
+  ]);
+  const observed = page => page.symptoms.map(({ signal, onsets }) =>
+    [signal, ...onsets.map(({ observed }) => [observed.tick, observed.changeOrder])]);
+  assert.deepEqual(observed(first), [[signals[0], ["4", 1]], [signals[1], ["6", 1]]]);
+  assert.deepEqual(first.nextOnsets, [{ signal: signals[0], tick: "4", changeOrder: 3 }]);
+  assert.deepEqual(observed(second), [[signals[0], ["4", 3]]]);
+  assert.deepEqual(second.nextOnsets, [{ signal: signals[0], tick: "8", changeOrder: 1 }]);
+  assert.deepEqual(observed(last), [[signals[0], ["8", 1]]]);
+  assert.deepEqual(last.nextOnsets, []);
+});
+test("VCS X trace evaluates correlated binary completions of a sampled expression", {
+  skip: !xPessimismFixture,
+}, () => {
+  const names = [
+    "cancel_xor", "cancel_and", "cancel_or", "partial", "cancel_vector", "mux_invariant",
+    "reconvergent", "genuine", "undumped", "z_input", "multiple",
+  ];
+  const signals = names.map(name => "x_pessimism_tb." + name);
+  const request = { waveform: "trace.vcd", tick: "5", maxDepth: 3, filelist: "sources.f" };
+  const [, single, summary] = callTraceMcp(path.resolve(xPessimismFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x", { ...request, signal: signals[0] }],
+    ["wave_trace_x_summary", { ...request, signals }],
+  ]);
+  assert.deepEqual(summary.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions), [
+    "0", "0", "1", "0x", "00", "0", undefined, undefined, undefined, undefined, undefined,
+  ]);
+  assert.deepEqual(single.pessimism, summary.symptoms[0].pessimism);
+  assert.equal(single.pessimism.testedCompletions, 2);
+  assert.deepEqual(single.unknownCandidates.map(({ signal }) => signal), ["a"]);
+});
+test("VCS X trace preserves sampled correlation across continuous assignments", {
+  skip: !xPessimismFixture,
+}, () => {
+  const signals = ["reconverges", "independent", "reconverges_twice", "parallel_partial", "out_missing_branch"]
+    .map(name => "x_pessimism_tb." + name);
+  const request = { waveform: "trace.vcd", tick: "5", maxDepth: 6, filelist: "sources.f" };
+  const [, single, summary] = callTraceMcp(path.resolve(xPessimismFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x", { ...request, signal: signals[0] }],
+    ["wave_trace_x_summary", { ...request, signals }],
+  ]);
+  assert.deepEqual(summary.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions),
+    ["1", undefined, "0", "1x", undefined]);
+  assert.deepEqual(single.pessimism, summary.symptoms[0].pessimism);
+  assert.deepEqual(single.pessimism.inputs.map(({ signal }) => signal), ["a"]);
+  assert.deepEqual(single.pessimism.through.map(({ signal }) => signal), ["path_a", "path_not_a"]);
+  assert.equal(single.pessimism.testedCompletions, 2);
+});
+test("VCS X trace binds procedural completions to the recorded evaluation and commit", {
+  skip: !xRecordedFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const request = { waveform, tick: "5", from: "2", maxDepth: 6, filelist: "sources.f" };
+  const signals = ["q", "different", "blocking_result"].map(name => "x_recorded_tb." + name);
+  const [, , waveformOnly, recorded, initializedUnknown] = callTraceMcp(path.resolve(xRecordedFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { ...request, signals }],
+    ["wave_trace_x_summary", { ...request, signals, executionLog: "probe-current/sealed.jsonl" }],
+    ["wave_trace_x", { ...request, from: "0", signal: signals[0], executionLog: "probe-current/sealed.jsonl" }],
+  ]);
+  assert(waveformOnly.symptoms.every(({ firstUnknown, pessimism }) =>
+    firstUnknown?.tick === "5" && pessimism === undefined));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions), ["0", undefined, "1"]);
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.evaluation), [
+    { tick: "5", ordinal: 10, commitOrdinal: 16 },
+    undefined,
+    { tick: "5", ordinal: 12, commitOrdinal: 14 },
+  ]);
+  assert.equal(initializedUnknown.firstUnknown.tick, "0");
+  assert.equal(initializedUnknown.firstUnknown.firstObservedSample, true);
+  assert.equal(initializedUnknown.firstUnknown.changeOrder, undefined);
+  assert.equal(initializedUnknown.context.temporalTrace.nodes[0].initialSample, true);
+  assert.equal(initializedUnknown.pessimism, undefined);
+});
+test("VCS X trace requires the recorded branch to survive binary completions", {
+  skip: !xGuardedFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const signals = ["known_guard", "invariant_else", "changing_else"].map(name => "x_guarded_tb." + name);
+  const request = { waveform, signals, tick: "5", from: "2", maxDepth: 6, filelist: "sources.f" };
+  const [, , waveformOnly, recorded] = callTraceMcp(path.resolve(xGuardedFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", request],
+    ["wave_trace_x_summary", { ...request, executionLog: "probe-current/sealed.jsonl" }],
+  ]);
+  assert(waveformOnly.symptoms.every(({ firstUnknown, pessimism }) =>
+    firstUnknown?.tick === "5" && pessimism === undefined));
+  assert(recorded.symptoms.every(({ firstUnknown, pessimism, error }) =>
+    firstUnknown?.tick === "5" && !error));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions), ["0", "0", undefined]);
+  assert.deepEqual(recorded.symptoms.slice(0, 2).map(({ pessimism }) =>
+    pessimism.branches.map(({ tick, takenWhenTrue, testedCompletions, nextOrdinal }) =>
+      [tick, takenWhenTrue, testedCompletions, nextOrdinal])),
+  [[["5", true, 1, 11]], [["5", false, 2, 12]]]);
+});
+test("VCS X trace evaluates the recorded wait resume before the recorded RHS", {
+  skip: !xWaitFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const signals = ["direct", "delayed", "x_only"].map(name => "x_wait_tb." + name);
+  const request = { waveform, signals, tick: "7", from: "2", maxDepth: 6, filelist: "sources.f" };
+  const [, , waveformOnly, recorded] = callTraceMcp(path.resolve(xWaitFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", request],
+    ["wave_trace_x_summary", { ...request, executionLog: "probe-current/sealed.jsonl" }],
+  ]);
+  assert.deepEqual(waveformOnly.symptoms.map(({ firstUnknown }) => firstUnknown?.tick), ["4", "6", "4"]);
+  assert(waveformOnly.symptoms.every(({ pessimism }) => pessimism === undefined));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions), ["0", "1", undefined]);
+  assert.deepEqual(recorded.symptoms.slice(0, 2).map(({ pessimism }) => [
+    pessimism.evaluation.tick,
+    pessimism.waits.map(({ tick, nextOrdinal, testedCompletions }) => [tick, nextOrdinal, testedCompletions]),
+  ]), [["4", [["4", 3, 2]]], ["6", [["4", 4, 1]]]]);
+});
+test("VCS X trace checks recorded case selection and priority across binary completions", {
+  skip: !xCaseFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const signals = ["exact_match", "stable_default", "wildcard_match", "priority_changes"]
+    .map(name => "x_case_tb." + name);
+  const request = { waveform, signals, tick: "5", from: "2", maxDepth: 6, filelist: "sources.f" };
+  const [, , waveformOnly, recorded] = callTraceMcp(path.resolve(xCaseFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", request],
+    ["wave_trace_x_summary", { ...request, executionLog: "probe-current/sealed.jsonl" }],
+  ]);
+  assert(waveformOnly.symptoms.every(({ firstUnknown, pessimism }) =>
+    firstUnknown?.tick === "5" && pessimism === undefined));
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "5" && !error));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions), ["0", "0", "1", undefined]);
+  assert.deepEqual(recorded.symptoms.slice(0, 3).map(({ pessimism }) =>
+    pessimism.cases.map(({ tick, nextOrdinal, testedCompletions, defaultBranch }) =>
+      [tick, nextOrdinal, testedCompletions, defaultBranch])),
+  [[["5", 11, 1, false]], [["5", 12, 2, true]], [["5", 13, 2, false]]]);
+});
+test("VCS X trace checks each binary completion of a mixed X/Z case selector", {
+  skip: !xCasezFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const signals = ["wildcard_match", "priority_changes", "plain_default"].map(name => "x_casez_tb." + name);
+  const request = { waveform, signals, tick: "5", from: "2", maxDepth: 6, filelist: "sources.f" };
+  const [, , recorded] = callTraceMcp(path.resolve(xCasezFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { ...request, executionLog: "probe-current/sealed.jsonl" }],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "5" && !error));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions), ["0", undefined, "1"]);
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) =>
+    pessimism?.cases.map(({ testedCompletions, defaultBranch }) => [testedCompletions, defaultBranch])),
+  [[[4, false]], undefined, [[4, true]]]);
+  assert(recorded.possibleCauses.some(({ value }) => value === "1zx"));
+});
+test("VCS X trace preserves case inside ranges and recorded item priority", {
+  skip: !xCaseInsideFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const signals = ["range_match", "stable_default", "wildcard_match", "priority_changes"]
+    .map(name => "x_case_inside_tb." + name);
+  const request = { waveform, signals, tick: "5", from: "2", maxDepth: 6, filelist: "sources.f" };
+  const [, , recorded] = callTraceMcp(path.resolve(xCaseInsideFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { ...request, executionLog: "probe-current/sealed.jsonl" }],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "5" && !error));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions), ["0", "1", "1", undefined]);
+  assert.deepEqual(recorded.symptoms.slice(0, 3).map(({ pessimism }) =>
+    pessimism.cases.map(({ nextOrdinal, testedCompletions, defaultBranch }) =>
+      [nextOrdinal, testedCompletions, defaultBranch])),
+  [[[13, 1, false]], [[14, 2, true]], [[15, 2, false]]]);
+});
+for (const [title, fixture, top] of [
+  ["dynamic case labels and range bounds", xCaseDynamicFixture, "x_case_dynamic_tb"],
+  ["case label and range expressions", process.env.WAVE_TEST_VCS_X_CASE_EXPRESSION, "x_case_expression_tb"],
+  ["case selector expressions", process.env.WAVE_TEST_VCS_X_CASE_SELECTOR_EXPRESSION, "x_case_selector_expr_tb"],
+]) test("VCS X trace checks " + title + " at entry", {
+  skip: !fixture,
+}, () => {
+  const workspace = path.resolve(fixture);
+  const waveform = "probe-current/trace.vcd";
+  const executionLog = "probe-current/sealed.jsonl";
+  const signals = ["label_match", "stable_default", "in_range", "range_priority",
+    "exact_changes", "stable_priority"].map(name => top + "." + name);
+  const request = { waveform, tick: "5", maxDepth: 6, filelist: "sources.f", executionLog };
+  const [, , recorded, ...contexts] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { ...request, signals, from: "2" }],
+    ...signals.slice(0, 2).map(signal =>
+      ["wave_trace_context", { ...request, signal, historyStart: "2" }]),
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "5" && !error));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.binaryCompletions),
+    ["0", "1", "0", undefined, undefined, "1"]);
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) => pessimism?.cases.map(
+    ({ tick, testedCompletions, defaultBranch }) => [tick, testedCompletions, defaultBranch])),
+  [[["5", 2, false]], [["5", 2, true]], [["5", 1, false]], undefined, undefined, [["5", 2, false]]]);
+
+  const evaluation = fs.readFileSync(path.join(workspace, executionLog), "utf8")
+    .trimEnd().split("\n").map(JSON.parse)
+    .find(row => row.kind === "assignment-evaluated" && row.tick === "5" && row.signal === "label_match");
+  assert.equal(evaluation.operandValues.tag, "000");
+  const tag = Object.keys(evaluation.guardEntryValues).find(key => key.endsWith("_tag") && !key.endsWith("_other_tag"));
+  assert.equal(evaluation.guardEntryValues[tag], "100");
+  assert(!Object.keys(evaluation.guardEntryValues).some(key => key.endsWith("_later_tag")));
+  if (top === "x_case_selector_expr_tb") {
+    const mask = Object.keys(evaluation.guardEntryValues).find(key => key.endsWith("_selector_mask"));
+    assert.equal(evaluation.guardEntryValues[mask], "111");
+    assert.equal(evaluation.operandValues.selector_mask, "000");
+    assert.equal(evaluation.guardEntryNextOrdinals[mask], evaluation.guardEntryNextOrdinals[tag]);
+    const trace = contexts[0];
+    const { nodes, edges } = trace.context.temporalTrace;
+    assert(edges.some(edge =>
+      edge.controlSampleEvidence === "recordedBranchEntry" &&
+      nodes[edge.target].signal === trace.root &&
+      trace.signals.find(({ id }) => id === nodes[edge.source].signal)?.name === "selector_mask" &&
+      nodes[edge.source].value === "111"));
+  }
+  assert.equal(recorded.symptoms[0].pessimism.cases[0].nextOrdinal, evaluation.guardEntryNextOrdinals[tag]);
+  for (const [index, [name, value]] of [["tag", "100"], ["other_tag", "00x"]].entries()) {
+    const trace = contexts[index];
+    const { nodes, edges } = trace.context.temporalTrace;
+    assert(edges.some(edge =>
+      edge.controlSampleEvidence === "recordedBranchEntry" &&
+      edge.branchEntry.tick === "5" &&
+      nodes[edge.target].signal === trace.root &&
+      trace.signals.find(({ id }) => id === nodes[edge.source].signal)?.name === name &&
+      nodes[edge.source].value === value));
+  }
+});
+const xCaseArithmeticFixture = process.env.WAVE_TEST_VCS_X_CASE_ARITHMETIC;
+test("VCS X trace checks arithmetic case expressions in their comparison context", {
+  skip: !xCaseArithmeticFixture,
+}, () => {
+  const workspace = path.resolve(xCaseArithmeticFixture);
+  const waveform = "probe-current/trace.vcd";
+  const executionLog = "probe-current/sealed.jsonl";
+  const names = ["wide_context", "signed_context", "label_match", "stable_default",
+    "in_range", "range_priority", "exact_changes", "stable_priority"];
+  const request = { waveform, executionLog, tick: "5", from: "2", maxDepth: 6,
+    filelist: "sources.f", signals: names.map(name => "x_case_arithmetic_tb." + name) };
+  const [, , recorded] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", request],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "5" && !error));
+  const results = recorded.symptoms.map(({ pessimism }) => pessimism);
+  assert.deepEqual(results.map(item => item?.binaryCompletions),
+    ["0", "1", "0", "1", "0", undefined, undefined, "1"]);
+  assert.deepEqual(results.slice(0, 3).map(item => item.cases[0].testedCompletions), [1, 1, 2]);
+
+  const evaluation = fs.readFileSync(path.join(workspace, executionLog), "utf8")
+    .trimEnd().split("\n").map(JSON.parse)
+    .find(row => row.kind === "assignment-evaluated" && row.tick === "5" && row.signal === "label_match");
+  const mask = Object.keys(evaluation.guardEntryValues).find(key => key.endsWith("_selector_mask"));
+  assert.equal(evaluation.guardEntryValues[mask], "000");
+  assert.equal(evaluation.operandValues.selector_mask, "111");
+});
+for (const [kind, fixture, top] of [
+  ["indexed reads", process.env.WAVE_TEST_VCS_X_CASE_INDEXED_READ, "x_case_indexed_read_tb"],
+  ["shifts and comparisons", process.env.WAVE_TEST_VCS_X_CASE_SHIFT_COMPARISON, "x_case_shift_comparison_tb"],
+]) test("VCS X trace checks " + kind + " with case-entry samples", {
+  skip: !fixture,
+}, () => {
+  const workspace = path.resolve(fixture);
+  const waveform = "probe-current/trace.vcd";
+  const executionLog = "probe-current/sealed.jsonl";
+  const names = ["bit_match", "ascending_match", "descending_match", "stable_lane", "changing_lane"];
+  const request = { waveform, executionLog, tick: "5", maxDepth: 6, filelist: "sources.f" };
+  const [, , recorded, context] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { ...request, from: "2", signals: names.map(name => top + "." + name) }],
+    ["wave_trace_context", { ...request, historyStart: "2", signal: top + ".bit_match" }],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "5" && !error));
+  const results = recorded.symptoms.map(({ pessimism }) => pessimism);
+  assert.deepEqual(results.map(item => item?.binaryCompletions), ["0", "1", "0", "1", undefined]);
+  assert.deepEqual(results.slice(0, 4).map(item => item.cases[0].testedCompletions), [1, 1, 1, 2]);
+  const { nodes, edges } = context.context.temporalTrace;
+  const index = context.signals.find(signal => signal.name === "bit_index").id;
+  const edge = edges.find(item => nodes[item.source].signal === index &&
+    item.controlSampleEvidence === "recordedBranchEntry");
+  assert(edge);
+  assert.equal(nodes[edge.source].value, "10");
+  assert.equal(nodes[edge.target].recordedWriter.evaluation.operandValues.bit_index, "00");
+});
+for (const [title, fixture, top, branches = []] of [
+  ["each entry of a nested case", process.env.WAVE_TEST_VCS_X_CASE_NESTED_ENTRY, "x_case_nested_entry_tb."],
+  ["a case entry outside the shadowing declaration", process.env.WAVE_TEST_VCS_X_CASE_SCOPE, "x_case_scope_tb."],
+  ["a named case entry with a shadowing declaration", process.env.WAVE_TEST_VCS_X_CASE_NAMED_ENTRY, "x_case_named_entry_tb."],
+  ["a named case entry that reads a procedural local", process.env.WAVE_TEST_VCS_X_CASE_LOCAL_ENTRY, "x_case_local_entry_tb."],
+  ["a named case entry directly under if", process.env.WAVE_TEST_VCS_X_CASE_LOCAL_IF, "x_case_local_entry_tb.", [true]],
+  ["a named case entry directly under else if", process.env.WAVE_TEST_VCS_X_CASE_LOCAL_ELSE, "x_case_local_entry_tb.", [false, true]],
+]) test("VCS X trace checks " + title, {
+  skip: !fixture,
+}, () => {
+  const workspace = path.resolve(fixture);
+  const waveform = "probe-current/trace.vcd";
+  const executionLog = "probe-current/sealed.jsonl";
+  const request = { waveform, executionLog, tick: "7", maxDepth: 6, filelist: "sources.f" };
+  const [, , recorded, context] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { ...request, from: "3",
+      signals: ["wrapped_match", "direct_match", "unstable_outer"].map(name => top + name) }],
+    ["wave_trace_context", { ...request, historyStart: "3", signal: top + "wrapped_match" }],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "7" && !error));
+  const results = recorded.symptoms.map(({ pessimism }) => pessimism);
+  assert.deepEqual(results.map(item => item?.binaryCompletions), ["0", "1", undefined]);
+  assert.deepEqual(results.slice(0, 2).map(item => item.cases.map(entry => entry.tick).sort()),
+    [["6", "7"], ["7", "7"]]);
+  const outerCase = results[0].cases.find(entry => entry.tick === "6");
+  assert.deepEqual((results[0].branches ?? []).map(entry =>
+    [entry.takenWhenTrue, entry.tick, entry.nextOrdinal]),
+  branches.map(takenWhenTrue => [takenWhenTrue, outerCase.tick, outerCase.nextOrdinal]));
+  const { nodes, edges } = context.context.temporalTrace;
+  const outer = context.signals.find(signal => signal.name === "outer").id;
+  const outerEdge = edges.find(edge => nodes[edge.source].signal === outer &&
+    edge.controlSampleEvidence === "recordedBranchEntry");
+  assert(outerEdge);
+  assert.equal(nodes[outerEdge.source].value, "1");
+  assert.equal(outerEdge.branchEntry.tick, "6");
+  assert.equal(nodes[outerEdge.target].recordedWriter.evaluation.operandValues.outer, "0");
+});
+test("VCS X trace separates cross-tick case entry from RHS evaluation", {
+  skip: !xCaseCrossTickFixture,
+}, () => {
+  const workspace = path.resolve(xCaseCrossTickFixture);
+  const waveform = "probe-current/trace.vcd";
+  const executionLog = "probe-current/sealed.jsonl";
+  const signals = ["stable_match", "stable_default", "priority_changes"]
+    .map(name => "x_case_cross_tick_tb." + name);
+  const request = { waveform, tick: "7", maxDepth: 6, filelist: "sources.f", executionLog };
+  const [, , recorded, context] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { ...request, signals, from: "4" }],
+    ["wave_trace_context", { ...request, signal: signals[0], historyStart: "4" }],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "7" && !error));
+  const pessimism = recorded.symptoms.map(symptom => symptom.pessimism);
+  assert.deepEqual(pessimism.map(item => item?.binaryCompletions), ["0", "1", undefined]);
+  for (const [index, item] of pessimism.slice(0, 2).entries()) {
+    assert.equal(item.evaluation.tick, "7");
+    assert.equal(item.cases.length, 1);
+    const [entry] = item.cases;
+    assert.deepEqual([entry.tick, entry.defaultBranch, entry.testedCompletions], ["5", index === 1, 2]);
+    assert(entry.nextOrdinal < item.evaluation.ordinal);
+  }
+
+  const { nodes, edges } = context.context.temporalTrace;
+  const target = nodes.findIndex(node => node.recordedWriter?.commitOrdinal === pessimism[0].evaluation.commitOrdinal);
+  assert(target >= 0);
+  const sources = edges.filter(edge => edge.target === target);
+  const tag = sources.find(edge => context.signals.find(({ id }) => id === nodes[edge.source].signal)?.name === "tag");
+  assert.equal(tag?.controlSampleEvidence, "recordedBranchEntry");
+  assert.equal(tag.branchEntry.tick, "5");
+  assert.equal(nodes[tag.source].value, "100");
+  assert.equal(nodes[target].recordedWriter.evaluation.operandValues.tag, "000");
+  assert(sources.some(edge =>
+    edge.rhsSampleEvidence === "recordedEvaluation" && nodes[edge.source].value === "x" &&
+    context.signals.find(({ id }) => id === nodes[edge.source].signal)?.name === "a"));
+});
+test("VCS X trace recomputes recorded packed slices at their assignment width", {
+  skip: !xPartialWriteFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const executionLog = "probe-current/sealed.jsonl";
+  const signals = ["descending", "ascending", "downstream"]
+    .map(name => "x_partial_write_tb." + name);
+  const [, , recorded] = callTraceMcp(path.resolve(xPartialWriteFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { waveform, executionLog, signals, from: "4", tick: "7",
+      filelist: "sources.f", maxDepth: 6 }],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "7" && !error));
+  const [descending, ascending, downstream] = recorded.symptoms.map(symptom => symptom.pessimism);
+  assert.deepEqual([descending.observed, descending.binaryCompletions,
+    descending.targetRange, descending.testedCompletions], ["1xx1", "10x1", [2, 1], 8]);
+  assert.equal(descending.cases[0].tick, "5");
+  assert.equal(descending.evaluation.tick, "7");
+  assert.deepEqual([ascending.observed, ascending.binaryCompletions,
+    ascending.targetRange, ascending.testedCompletions], ["xx00", "0000", [0, 1], 4]);
+  assert.equal(downstream.binaryCompletions, "10x1");
+  assert.deepEqual(downstream.through.map(({ signal, targetRange, evaluation }) =>
+    [signal, targetRange, evaluation.commitOrdinal]),
+  [["descending", [2, 1], descending.evaluation.commitOrdinal]]);
+});
+test("VCS X trace uses the recorded index and effective packed write range", {
+  skip: !xIndexedWriteFixture,
+}, () => {
+  const waveform = "probe-current/trace.vcd";
+  const executionLog = "probe-current/sealed.jsonl";
+  const signals = ["down", "up", "one_bit", "clipped"]
+    .map(name => "x_indexed_write_tb." + name);
+  const [, , recorded, graph] = callTraceMcp(path.resolve(xIndexedWriteFixture), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_x_summary", { waveform, executionLog, signals, from: "2", tick: "5",
+      filelist: "sources.f", maxDepth: 6 }],
+    ["wave_trace_context", { waveform, executionLog, signal: signals[3], historyStart: "2",
+      tick: "5", filelist: "sources.f", maxDepth: 6 }],
+  ]);
+  assert(recorded.symptoms.every(({ firstUnknown, error }) => firstUnknown?.tick === "5" && !error));
+  assert.deepEqual(recorded.symptoms.map(({ pessimism }) =>
+    [pessimism.observed, pessimism.binaryCompletions, pessimism.targetRange, pessimism.testedCompletions]),
+  [["1xx001", "100001", [4, 3], 4], ["10xx01", "100001", [2, 3], 4],
+    ["10x1", "1001", [1, 1], 4], ["10000x", "100000", [0, 0], 4]]);
+  const clipped = graph.context.temporalTrace.nodes.find(({ signal, recordedWriter }) =>
+    signal === graph.root && recordedWriter?.targetRange);
+  assert.deepEqual(clipped.recordedWriter.attemptedTargetRange, [0, -1]);
+
+  const rows = fs.readFileSync(path.join(xIndexedWriteFixture, executionLog), "utf8")
+    .trimEnd().split("\n").map(JSON.parse);
+  for (const [signal, index, expected] of [["down", "dest", "100"],
+    ["up", "next_dest", "010"], ["one_bit", "bit_index", "001"]]) {
+    const evaluation = rows.find(row => row.kind === "assignment-evaluated" && row.signal === signal);
+    const changed = rows.find(row => row.kind === "signal-value-changed" && row.signal === index);
+    assert.equal(evaluation.operandValues[index], expected);
+    assert.equal(changed.value, "000");
+    assert.equal(changed.tick, evaluation.tick);
+    assert(changed.ordinal > evaluation.ordinal);
+  }
+});
+test("VCS TL-UL comparison retains out-of-order responses, the error bit, and a repeated request", {
+  skip: !tlulComparisons,
+}, () => {
+  const workspace = path.resolve(tlulComparisons);
+  const top = "vcs_tlul_compare_tb.";
+  const reference = {
+    waveform: "reference/trace.vcd", decoderId: "opentitan.tlul",
+    bindings: {
+      clk: top + "clk", rst_n: top + "rst_n",
+      h2d: top + "h2d[108:0]", d2h: top + "d2h[65:0]",
+    },
+    start: "0", end: "16",
+  };
+  const candidate = { ...reference, waveform: "candidate/trace.vcd", end: "24" };
+  const [, , result] = callTraceMcp(workspace, [
+    ["wave_open", { path: reference.waveform }],
+    ["wave_open", { path: candidate.waveform }],
+    ["wave_decoder_compare", { reference, candidate, identity: ["source", "address"] }],
+  ]);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.rows.map(({ differences }) => differences), [[], ["severity", "d_error"], ["missingReference"]]);
+  assert.deepEqual(result.rows.map(({ candidate }) => candidate.fields.source), [3, 7, 7]);
+  assert.deepEqual(result.rows.map(({ candidate }) => candidate.points.map(({ tick }) => tick)), [
+    ["3", "15"], ["7", "11"], ["19", "23"],
+  ]);
+});
+
+test("VCS UVM sequence records link to the decoded TL-UL request and response", {
+  skip: !uvmTransactions,
+}, () => {
+  const workspace = path.resolve(uvmTransactions);
+  const top = "vcs_uvm_transactions_tb.link.";
+  const [, result] = callTraceMcp(workspace, [
+    ["wave_open", { path: "transactions.vcd" }],
+    ["wave_decoder_query", {
+      decoderId: "opentitan.tlul",
+      bindings: {
+        clk: top + "clk", rst_n: top + "rst_n",
+        h2d: top + "h2d[108:0]", d2h: top + "d2h[65:0]",
+      },
+      start: "0", end: "9",
+      verificationPath: "verification.jsonl",
+      verificationFields: { source_id: "source", address: "address" },
+    }],
+  ]);
+  assert.equal(result.transactions.length, 1);
+  assert.deepEqual(result.transactions[0].points.map(({ channel, tick }) => [channel, tick]), [["A", "5"], ["D", "7"]]);
+  assert.equal(result.transactions[0].fields.source, 3);
+  assert.equal(result.transactions[0].fields.address, 0x40002000);
+  assert.equal(result.verification.events[0].sequence, "request_sequence");
+  assert.equal(result.verification.events[0].component, "driver");
+  assert.deepEqual(result.verification.links, [{ record: 1, status: "linked", candidates: [0] }]);
+  assert.equal(result.verification.complete, true);
+});
+
+const nativeUvmTransactions = process.env.WAVE_TEST_VCS_NATIVE_TRANSACTIONS;
+test("native VCS UVM transaction streams preserve relations and link to decoded TL-UL", {
+  skip: !nativeUvmTransactions,
+}, () => {
+  const workspace = path.resolve(nativeUvmTransactions);
+  const top = "vcs_uvm_transactions_tb.link.";
+  const fsdb = "transactions.fsdb";
+  const [records, limited, , result] = callTraceMcp(workspace, [
+    ["wave_events", { path: fsdb, scale: "1ps" }],
+    ["wave_events", { path: fsdb, kind: "transaction", limit: 2 }],
+    ["wave_open", { path: "transactions.vcd" }],
+    ["wave_decoder_query", {
+      decoderId: "opentitan.tlul",
+      bindings: {
+        clk: top + "clk", rst_n: top + "rst_n",
+        h2d: top + "h2d[108:0]", d2h: top + "d2h[65:0]",
+      },
+      start: "0", end: "9", verificationPath: fsdb,
+      verificationFields: { source_id: "source", address: "address" },
+    }],
+  ]);
+  const byId = new Map(records.events.map(event => [event.nativeTransaction.id, event]));
+  assert.equal(byId.size, 3);
+  assert.equal(byId.get("1").tick, "5000");
+  assert.equal(byId.get("2").tick, "7000");
+  assert.deepEqual(records.relations, [
+    { name: "parent-child", master: "0", slave: "1" },
+    { name: "succ-predecessor", master: "1", slave: "2" },
+  ]);
+  assert.equal(records.coverage.complete, true);
+  assert.equal(limited.coverage.missingEndpoints, 1);
+  assert.equal(limited.truncated, true);
+  const request = result.verification.events.find(row => row.nativeTransaction.id === "1");
+  assert.deepEqual(request.attributes, { source_id: 3, address: 0x40002000 });
+  assert.deepEqual(result.verification.links.find(link => link.record === request.record),
+    { record: request.record, status: "linked", candidates: [0] });
+  assert.deepEqual(result.transactions[0].points.map(({ channel, tick }) => [channel, tick]),
+    [["A", "5"], ["D", "7"]]);
+});
+
+const transactionStackFixture = process.env.WAVE_TEST_VCS_TRANSACTION_STACKS;
+const transactionCompareFixture = process.env.WAVE_TEST_VCS_TRANSACTION_COMPARE;
+test("native FSDB comparison pairs repeated transactions by their cross-stream relation", {
+  skip: !transactionCompareFixture,
+}, () => {
+  const stream = "$trans_root.tb.requests";
+  const target = "$trans_root.tb.tags";
+  const reference = { path: "ref/compare.fsdb", stream };
+  const candidate = { path: "cand/compare.fsdb", stream };
+  const relationIdentity = {
+    name: "parent-child", direction: "master", referenceStream: target,
+    candidateStream: target, attributes: ["tag_key"],
+  };
+  const options = { reference, candidate, identity: ["user_id"], fields: ["data"], relationIdentity };
+  const tool = "wave_fsdb_transaction_compare";
+  const [result, window, truncated, missing, tolerant, unmapped, alias, stopped, exactLimit] = callTraceMcp(
+    path.resolve(transactionCompareFixture), [
+      [tool, options],
+      [tool, { ...options, reference: { ...reference, start: "3000", end: "4000", scale: "1ps" },
+        candidate: { ...candidate, start: "5", end: "6" } }],
+      [tool, { ...options, limit: 1 }],
+      [tool, { ...options, relationIdentity: { ...relationIdentity, attributes: ["absent"] } }],
+      [tool, { ...options, startToleranceFs: "7000000", endToleranceFs: "2000000" }],
+      [tool, { ...options, fields: ["payload"], attributeMap: { payload: "data" } }],
+      [tool, { ...options, attributeMap: { data: "user_id" } }],
+      [tool, { ...options, startToleranceFs: "7000000", endToleranceFs: "2000000", maxDifferences: 1 }],
+      [tool, { ...options, maxDifferences: 3 }],
+    ], 30000,
+  );
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.rows.map(({ reference, candidate, differences }) => [
+    reference?.native.id, candidate?.native.id, differences,
+  ]), [
+    ["0", "2", ["start", "end"]],
+    ["4", "10", ["start", "end", "data"]],
+    [undefined, "6", ["missingReference"]],
+  ]);
+  assert.equal(window.complete, true);
+  assert.deepEqual(window.rows.map(({ reference, candidate }) => [
+    reference.start, candidate.start, reference.relatedRecord.endpoint.id, candidate.relatedRecord.endpoint.id,
+  ]), [["3", "5", "1", "3"]]);
+  assert.equal(truncated.complete, false);
+  assert.ok(truncated.warnings.candidate.length);
+  assert.equal(missing.complete, false);
+  assert.deepEqual(missing.unresolvedRelations.candidate.map(row => row.reason),
+    ["missingAttribute", "missingAttribute", "missingAttribute"]);
+  assert.deepEqual(tolerant.rows.map(row => row.differences), [[], ["end", "data"], ["missingReference"]]);
+  assert.ok(unmapped.rows[0].differences.includes("payload"));
+  assert.deepEqual(alias.rows[0].differences, ["start", "end", "data"]);
+  assert.equal(alias.rows[0].candidate.native.id, "2");
+  assert.deepEqual(stopped.rows.map(row => row.differences), [[], ["end", "data"]]);
+  assert.deepEqual(stopped.differenceLimit, { maximum: 1, comparedRows: 2, comparableRows: 3 });
+  assert.equal(stopped.complete, false);
+  assert.equal(exactLimit.differenceLimit, undefined);
+  assert.equal(exactLimit.complete, true);
+});
+
+const transactionCaseFixture = process.env.WAVE_TEST_VCS_TRANSACTION_CASE;
+const multiRelationFixture = process.env.WAVE_TEST_VCS_TRANSACTION_MULTI_RELATION;
+test("native FSDB compares unordered related endpoints with duplicates and reads endpoints outside the limited scan", {
+  skip: !multiRelationFixture,
+}, () => {
+  const stream = "$trans_root.tb.requests";
+  const tags = "$trans_root.tb.tags";
+  const options = {
+    reference: { path: "ref/compare.fsdb", stream },
+    candidate: { path: "cand/compare.fsdb", stream },
+    identity: ["user_id"], fields: [],
+    relationIdentity: {
+      name: "parent-child", direction: "master", referenceStream: tags,
+      candidateStream: tags, attributes: ["tag_key"],
+    },
+  };
+  const tool = "wave_fsdb_transaction_compare";
+  const [compared, recovered, incomplete] = callTraceMcp(path.resolve(multiRelationFixture), [
+    [tool, options],
+    [tool, { ...options, limit: 2,
+      reference: { ...options.reference, start: "8", end: "9" },
+      candidate: { ...options.candidate, start: "15", end: "16" } }],
+    [tool, { ...options, candidate: { ...options.candidate, path: "incomplete/compare.fsdb" } }],
+  ], 30000);
+  assert.equal(compared.complete, true);
+  assert.deepEqual(compared.rows.map(row => [
+    row.reference?.start, row.candidate?.start, row.differences,
+  ]), [
+    ["3", "5", ["start", "end"]],
+    ["8", "15", ["start", "end"]],
+    [undefined, "10", ["missingReference"]],
+  ]);
+  const keys = record => record.relatedRecords.map(({ endpoint }) =>
+    Number.parseInt(endpoint.attributes.find(attr => attr.name === "tag_key").value, 2));
+  assert.deepEqual(keys(compared.rows[0].reference), [101, 101]);
+  assert.deepEqual(keys(compared.rows[1].reference), [202, 303]);
+  assert.deepEqual(keys(compared.rows[1].candidate), [303, 202]);
+  assert.equal(recovered.complete, true);
+  assert.deepEqual(recovered.rows.map(row => [keys(row.reference), keys(row.candidate)]),
+    [[[202, 303], [303, 202]]]);
+  assert.equal(incomplete.complete, false);
+  assert.deepEqual(incomplete.unresolvedRelations.candidate, [
+    { id: "16", reason: "missingAttribute", endpointIds: ["17", "21"] },
+  ]);
+  assert.deepEqual(incomplete.rows[1].differences, ["unresolvedRelationIdentity"]);
+});
+
+test("native FSDB text case applies to comparison and identities while preserving recorded values", {
+  skip: !transactionCaseFixture,
+}, () => {
+  const stream = "$trans_root.tb.messages";
+  const options = {
+    reference: { path: "ref/compare.fsdb", stream },
+    candidate: { path: "cand/compare.fsdb", stream },
+    identity: ["$label"], fields: ["$label", "status"],
+    compareStart: false, compareEnd: false,
+  };
+  const tool = "wave_fsdb_transaction_compare";
+  const [sensitive, folded, attribute] = callTraceMcp(path.resolve(transactionCaseFixture), [
+    [tool, options],
+    [tool, { ...options, caseSensitive: false }],
+    [tool, { ...options, identity: ["status"], caseSensitive: false }],
+  ]);
+  assert.deepEqual(sensitive.rows.map(row => row.differences), [["missingCandidate"], ["missingReference"]]);
+  assert.deepEqual(folded.rows.map(row => row.differences), [[]]);
+  assert.deepEqual(attribute.rows.map(row => row.differences), [[]]);
+  assert.deepEqual(folded.rows[0].reference.fields.status, ["text", "Ready"]);
+  assert.deepEqual(folded.rows[0].candidate.fields.status, ["text", "READY"]);
+});
+
+test("native FSDB retains recorded begin and end transaction frames in SDK order", {
+  skip: !transactionStackFixture,
+}, () => {
+  const [recording] = callTraceMcp(path.resolve(transactionStackFixture), [
+    ["wave_events", { path: "novas.fsdb", kind: "transaction" }],
+  ]);
+  const frames = (stream, label) => recording.events.find(({ nativeTransaction }) =>
+    nativeTransaction.stream === stream && nativeTransaction.label === label).nativeTransaction.callStacks;
+  const explicit = frames("$trans_root.uvm.driver.requests", "TL-UL request");
+  assert.deepEqual(explicit.begin.map(({ index, line }) => [index, line]),
+    [[0, 61], [1, 123], [2, 123], [3, 122], [4, 93]]);
+  assert.ok(explicit.begin.every(({ file }) => path.basename(file) === "vcs_uvm_transactions_tb.sv"));
+  const automatic = frames("$trans_root.sequencer", "transfer");
+  assert.equal(path.basename(automatic.begin[0].file), "uvm_verdi_pli.svh");
+  assert.equal(automatic.begin.length, 15);
+  const group = frames("$trans_root.uvm.sequencer.request_sequence", "request_sequence");
+  assert.deepEqual(group.end.map(({ index, line }) => [index, line]), [[0, 118], [1, 93]]);
+  assert.equal(group.begin, undefined);
+  assert.equal(recording.invalid, 0);
+});
+
+test("native FSDB resolves a transaction relation outside the selected stream by ID", {
+  skip: !transactionStackFixture,
+}, () => {
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [window, request, group] = callTraceMcp(path.resolve(transactionStackFixture), [
+    ["wave_events", { ...file, stream: "$trans_root.uvm.driver.requests", start: "5", end: "7" }],
+    ["wave_events", { ...file, transactionId: "4" }],
+    ["wave_events", { ...file, transactionId: "0" }],
+  ]);
+  assert.deepEqual(window.events.map(({ nativeTransaction }) => nativeTransaction.id), ["4"]);
+  assert.deepEqual(request.events[0].nativeTransaction, window.events[0].nativeTransaction);
+  assert.deepEqual(request.relations, window.relations);
+  assert.equal(group.coverage.visitedTransactions, 1);
+  assert.deepEqual(group.relations, [{ name: "parent-child", master: "0", slave: "4" }]);
+  assert.equal(group.events[0].nativeTransaction.callStacks.end[0].line, 118);
+});
+
+test("native FSDB reads several transaction IDs together and reports missing IDs", {
+  skip: !transactionStackFixture,
+}, () => {
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [batch, group, request, missing, limited] = callTraceMcp(path.resolve(transactionStackFixture), [
+    ["wave_events", { ...file, transactionIds: ["4", "0"] }],
+    ["wave_events", { ...file, transactionId: "0" }],
+    ["wave_events", { ...file, transactionId: "4" }],
+    ["wave_events", { ...file, transactionIds: ["32767", "4", "32768"] }],
+    ["wave_events", { ...file, transactionIds: ["4", "0"], limit: 1 }],
+  ]);
+  assert.equal(batch.idBatchApplied, true);
+  assert.deepEqual(batch.missingTransactionIds, []);
+  assert.equal(batch.coverage.visitedTransactions, 2);
+  const records = new Map(batch.events.map(({ nativeTransaction }) => [nativeTransaction.id, nativeTransaction]));
+  assert.deepEqual(records.get("0"), group.events[0].nativeTransaction);
+  assert.deepEqual(records.get("4"), request.events[0].nativeTransaction);
+  assert.deepEqual(batch.relations, request.relations);
+  assert.deepEqual(missing.events.map(event => event.nativeTransaction.id), ["4"]);
+  assert.deepEqual(missing.missingTransactionIds, ["32767", "32768"]);
+  assert.equal(missing.coverage.complete, false);
+  assert.equal(limited.truncated, true);
+  assert.deepEqual(limited.missingTransactionIds, ["0"]);
+});
+
+const transactionWindowFixture = process.env.WAVE_TEST_VCS_TRANSACTION_WINDOW;
+test("FSDB transaction windows retain overlapping and unfinished rows with exact tick conversion", {
+  skip: !transactionWindowFixture,
+}, () => {
+  const stream = "$trans_root.tb.bus";
+  const [catalog, scoped, boundary, limited] = callTraceMcp(path.resolve(transactionWindowFixture), [
+    ["wave_events", { path: "window.fsdb", streamsOnly: true }],
+    ["wave_events", { path: "window.fsdb", stream, start: "3001", end: "6001", scale: "1ps" }],
+    ["wave_events", { path: "window.fsdb", stream, start: "3", end: "6" }],
+    ["wave_events", { path: "window.fsdb", stream, start: "3", end: "6", limit: 2 }],
+  ]);
+  assert.deepEqual(catalog.transactionStreams, [stream, "$trans_root.tb.noise"]);
+  assert.equal(catalog.events.length, 0);
+  assert.equal(catalog.coverage.visitedTransactions, 0);
+  assert.deepEqual(scoped.events.map(({ message }) => message), ["Open", "Middle", "AtEnd", "Outer"]);
+  assert.equal(scoped.events.find(({ message }) => message === "Open").endTick, undefined);
+  assert.equal(scoped.events.find(({ message }) => message === "Middle").endTick, "5000");
+  assert.deepEqual(boundary.events.map(({ message }) => message), ["Nested", "Open", "Middle", "Outer"]);
+  assert.equal(boundary.coverage.visitedTransactions, 6);
+  assert.equal(boundary.coverage.missingEndpoints, 1);
+  assert.equal(boundary.truncated, false);
+  assert.equal(limited.events.length, 2);
+  assert.equal(limited.truncated, true);
+});
+
+const transactionIndexFixture = process.env.WAVE_TEST_VCS_TRANSACTION_INDEX;
+test("FSDB transaction index preserves same-tick records and invalidates on FSDB replacement", {
+  skip: !transactionIndexFixture,
+}, (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-transaction-index-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const cache = path.join(workspace, "cache");
+  const file = path.join(workspace, "transactions.fsdb");
+  fs.copyFileSync(path.join(transactionIndexFixture, "first/novas.fsdb"), file);
+  const read = (start, end, options = {}) => callTraceMcp(workspace, [
+    ["wave_events", { path: file, kind: "transaction", start, end, ...options }],
+  ], 20000, { ...process.env, WAVE_WORKBENCH_REPLAY_CACHE_DIR: cache })[0];
+
+  const cold = read("2902", "2903");
+  const warm = read("2902", "2903");
+  assert.equal(cold.coverage.transactionIndexUsed, undefined);
+  assert.equal(warm.coverage.transactionIndexUsed, true);
+  assert.ok(warm.coverage.visitedTransactions < cold.coverage.visitedTransactions / 4);
+  assert.deepEqual(warm.events, cold.events);
+  assert.equal(warm.events.filter(({ tick }) => tick === "2902").length, 6);
+  assert.deepEqual(warm.events.filter(({ tick }) => tick === "2902")
+    .flatMap(({ attributes }) => attributes.serial ?? []), [8700, 8701, 8702]);
+  assert.deepEqual(warm.events.filter(({ tick }) => tick !== "2902")
+    .map(({ message }) => message), ["unfinished", "long"]);
+  const limited = read("2902", "2903", { limit: 3 });
+  assert.equal(limited.coverage.transactionIndexUsed, true);
+  assert.equal(limited.truncated, true);
+  const wider = read("2902", "2904");
+  assert.equal(wider.coverage.transactionIndexUsed, undefined);
+  assert.equal(wider.events.filter(({ tick }) => tick === "2903").length, 6);
+  const replacement = file + ".new";
+  fs.copyFileSync(path.join(transactionIndexFixture, "second/novas.fsdb"), replacement);
+  fs.renameSync(replacement, file);
+  const updated = read("2902", "2903");
+  assert.equal(updated.coverage.transactionIndexUsed, undefined);
+  assert.ok(updated.events.some(({ message }) => message === "alternate"));
+  assert.ok(!updated.events.some(({ message }) => message === "boundary"));
+});
+
+const uvmHistoryFixture = process.env.WAVE_TEST_VCS_UVM_HISTORY;
+test("recorded UVM history keeps phase IDs, objection counts and factory source frames", {
+  skip: !uvmHistoryFixture,
+}, () => {
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [phase, objections, factory] = callTraceMcp(path.resolve(uvmHistoryFixture), [
+    ["wave_events", { ...file, stream: "$trans_root.UVM.PHASE_TRACE.PH_TRC_[common]" }],
+    ["wave_events", { ...file, stream: "$trans_root.UVM.OBJ_TRACE.OBJ_TRC_[run]" }],
+    ["wave_events", { ...file, stream: "$trans_root.UVM.FAC_TRACE.Factory_[payload]" }],
+  ]);
+  const run = phase.events.filter(event => event.attributes.phase === "run");
+  assert.deepEqual(run.map(({ tick, message }) => [tick, message]),
+    [["0", "SCHEDULED: run"], ["0", "STRT: run"], ["1", "DONE: run"]]);
+  assert.equal(new Set(run.map(event => event.attributes.inst_id)).size, 1);
+  assert.deepEqual(run[0].uvmHistory, { kind: "phase", subject: "common" });
+  assert.deepEqual(objections.events.map(event => [event.tick, event.attributes.total]),
+    [["0", 1], ["0", 1], ["1", 0], ["1", 0]]);
+  assert.deepEqual(objections.events[0].uvmHistory, { kind: "objection", subject: "run" });
+  assert.deepEqual(factory.events.map(({ message, attributes, uvmHistory }) =>
+    [message, attributes.instance, attributes.original_type, uvmHistory]), [
+    ["SET override_payload", "", "payload", { kind: "factory", subject: "payload" }],
+    ["CREATE override_payload", "request", "payload", { kind: "factory", subject: "payload" }],
+  ]);
+  for (const [index, line] of [[0, 58], [1, 44]]) {
+    assert.ok(factory.events[index].nativeTransaction.callStacks.begin.some(frame =>
+      path.basename(frame.file) === "vcs_native_debug_tb.sv" && frame.line === line));
+  }
+});
+
+const uvmFactoryFixture = process.env.WAVE_TEST_VCS_UVM_FACTORY;
+test("a complete UVM factory report preserves printed names and both override routes", {
+  skip: !uvmFactoryFixture,
+}, () => {
+  const [recording] = callTraceMcp(path.resolve(uvmFactoryFixture), [
+    ["wave_events", { path: "sim.log", kind: "uvm" }],
+  ]);
+  const event = recording.events.find(({ uvmFactorySnapshot }) => uvmFactorySnapshot);
+  assert.equal(event.tick, "3");
+  assert.ok(event.uvmFactorySnapshot.registeredTypeCount >= event.uvmFactorySnapshot.namedTypes.length);
+  for (const name of ["payload", "general_payload", "exact_payload", "factory_test"])
+    assert.ok(event.uvmFactorySnapshot.namedTypes.includes(name));
+  assert.deepEqual(event.uvmFactorySnapshot.overrides, [
+    { originalType: "payload", instance: "uvm_test_top.exact", overrideType: "exact_payload" },
+    { originalType: "payload", overrideType: "general_payload" },
+  ]);
+});
+
+test("saved waveform comparisons replay as JSON and text, recover from missing signals, and cancel", (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-compare-mcp-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  for (const [name, sample] of [["reference", "0"], ["candidate", "1"]]) {
+    fs.writeFileSync(path.join(workspace, name + ".vcd"),
+      "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! q $end\n" +
+      "$upscope $end\n$enddefinitions $end\n#0\n0!\n#2\n" + sample + "!\n#5\n");
+  }
+  const project = {
+    format: "wave-workbench-comparison", version: 1,
+    reference: "reference.vcd", candidate: "candidate.vcd",
+    pairs: [{ reference: "tb.q", candidate: "tb.q" }],
+  };
+  fs.writeFileSync(path.join(workspace, "good.waveproj"), JSON.stringify({ ...project, candidate: "reference.vcd" }));
+  fs.writeFileSync(path.join(workspace, "changed.waveproj"), JSON.stringify(project));
+  fs.writeFileSync(path.join(workspace, "missing.waveproj"), JSON.stringify({
+    ...project, pairs: [{ reference: "tb.q", candidate: "tb.absent" }],
+  }));
+  const [pass, changed, report, missing] = callTraceMcp(workspace, [
+    ["wave_compare", { project: "good.waveproj" }],
+    ["wave_compare", { project: "changed.waveproj" }],
+    ["wave_compare", { project: "changed.waveproj", format: "text" }],
+    ["wave_compare", { project: "missing.waveproj" }],
+  ]);
+  assert.equal(pass.complete, true);
+  assert.equal(pass.firstDifference, null);
+  assert.equal(changed.firstDifference.startFs, "2000000");
+  assert.match(report.text, /^2000000\t5000001\t2\t2\ttb\.q\ttb\.q\t0\t1/m);
+  assert.deepEqual(missing.issues, [{ pair: 0, reason: "missingSignal", side: "candidate" }]);
+  const call = (id, project) => ({
+    jsonrpc: "2.0", id, method: "tools/call", params: { name: "wave_compare", arguments: { project } },
+  });
+  const child = spawnSync(process.execPath, [path.resolve(__dirname, "../dist/mcp-headless.js"), workspace], {
+    input: [
+      call(1, "changed.waveproj"),
+      { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } },
+      call(2, "good.waveproj"),
+    ].map((request) => JSON.stringify(request)).join("\n") + "\n",
+    encoding: "utf8", timeout: 15000,
+  });
+  assert.equal(child.status, 0, child.error || child.stderr);
+  const responses = child.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(responses.map(({ id }) => id), [2]);
+  assert.equal(JSON.parse(responses[0].result.content[0].text).firstDifference, null);
+});
+
+for (const [simulator, splitDutBoundary] of [
+  ["VCS", process.env.WAVE_TEST_VCS_SPLIT_DUT_BOUNDARY],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_SPLIT_DUT_BOUNDARY],
+]) test(simulator + " traces renamed DUT ports through split buses and reports unmapped input bits", {
+  skip: !splitDutBoundary,
+}, () => {
+  const scope = { dutScope: "map_tb.new_dut", referenceDutScope: "map_tb.old_dut" };
+  const [compared, full, partial] = callTraceMcp(splitDutBoundary, [
+    ["wave_compare", { project: "compare.waveproj" }],
+    ["wave_trace_divergence", { ...scope, project: "compare.waveproj", difference: 1 }],
+    ["wave_trace_divergence", { ...scope, project: "partial.waveproj", difference: 1 }],
+  ]);
+  assert.deepEqual(compared.issues, []);
+  assert.equal(compared.differences.length, 2);
+  assert.equal(full.earliestUpstream.pair.reference, "map_tb.old_dut.data_i[1:0]");
+  assert.equal(full.earliestUpstream.difference.startFs, "1000000");
+  assert.equal(full.seed.difference.startFs, "6000000");
+  assert.equal(full.dutBoundary.assessment, "tracedInputDifference");
+  assert.equal(full.dutBoundary.inputCoverage, true);
+  assert.equal(partial.dutBoundary.assessment, "tracedInputDifference");
+  assert.equal(partial.dutBoundary.inputCoverage, false);
+  assert.deepEqual(partial.dutBoundary.unmatched.map(row => row.reason),
+    ["partialPackedPort", "unmappedPort"]);
+});
+
+for (const [simulator, mappedFixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_SPLIT_DUT_BOUNDARY],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_SPLIT_DUT_BOUNDARY],
+]) test(simulator + " compares packed bit permutations and tracks boundary coverage", {
+  skip: !mappedFixture,
+}, () => {
+  const scope = { dutScope: "map_tb.new_dut", referenceDutScope: "map_tb.old_dut" };
+  const [compared, full, partial, invalid, bitSeed] = callTraceMcp(mappedFixture, [
+    ["wave_compare", { project: "permuted.waveproj" }],
+    ["wave_trace_divergence", { ...scope, project: "permuted.waveproj", difference: 1 }],
+    ["wave_trace_divergence", { ...scope, project: "partial-permuted.waveproj", difference: 1 }],
+    ["wave_compare", { project: "invalid-permutation.waveproj" }],
+    ["wave_trace_divergence", { ...scope, project: "permuted.waveproj", difference: 0 }],
+  ]);
+  assert.deepEqual(compared.issues, []);
+  assert.equal(compared.differences.length, 2);
+  assert.deepEqual([compared.firstDifference.referenceValue, compared.firstDifference.candidateValue], ["00", "10"]);
+  assert.equal(full.dutBoundary.assessment, "tracedInputDifference");
+  assert.equal(full.dutBoundary.inputCoverage, true);
+  assert.equal(partial.dutBoundary.inputCoverage, false);
+  assert.deepEqual(invalid.issues.map(row => row.reason), ["invalidSlice", "invalidSlice"]);
+  assert.deepEqual(bitSeed.coverage.map(row => row.signal), [
+    "map_tb.old_dut.data_i[0]", "map_tb.old_dut.data_i[1]",
+    "map_tb.new_dut.lower_i[0]", "map_tb.new_dut.lower_i[1]",
+  ]);
+});
+
+const coordinateFixture = process.env.WAVE_TEST_PACKED_COORDINATES;
+test("compares SystemVerilog coordinates across VCS split FSDB and Verilator flattened VCD", {
+  skip: !coordinateFixture,
+}, () => {
+  const [comparison, invalid, trace, inferred, unbound, inferredTrace] = callTraceMcp(coordinateFixture, [
+    ["wave_compare", { project: "cross.waveproj" }],
+    ["wave_compare", { project: "invalid.waveproj" }],
+    ["wave_trace_divergence", { project: "cross.waveproj" }],
+    ["wave_compare", { project: "auto.waveproj" }],
+    ["wave_compare", { project: "auto-unbound.waveproj" }],
+    ["wave_trace_divergence", { project: "auto.waveproj" }],
+  ]);
+  assert.equal(comparison.complete, true);
+  assert.equal(comparison.pairs.length, 6);
+  assert.equal(comparison.differences.length, 1);
+  const difference = comparison.firstDifference;
+  assert.deepEqual(comparison.pairs[difference.pair], {
+    reference: "coords_tb.packed_bus@[1:0][0:3]{(0,3)}",
+    candidate: "coords_tb.flat_bus[0]",
+  });
+  assert.deepEqual([difference.startFs, difference.referenceValue, difference.candidateValue], ["5000000", "1", "0"]);
+  assert.deepEqual(invalid.issues.map(({ reason }) => reason),
+    ["invalidCoordinate", "unavailableCoordinate", "invalidCoordinate"]);
+  assert.deepEqual(trace.issues, []);
+  assert.equal(trace.coverage.length, 2);
+  assert.equal(inferred.complete, true);
+  assert.deepEqual(inferred.pairs, comparison.pairs);
+  assert.deepEqual(inferred.differences, comparison.differences);
+  assert.deepEqual(inferredTrace.seed, trace.seed);
+  assert.equal(unbound.complete, false);
+  assert.equal(unbound.firstDifference, null);
+  assert.ok(unbound.issues.length > 0);
+  assert.ok(unbound.issues.every(({ reason }) => reason === "coordinateDimensionsUnavailable"));
+});
+
+const coordinateBoundaryFixture = process.env.WAVE_TEST_PACKED_DUT_BOUNDARY;
+test("counts DUT packed coordinates across split FSDB records and flattened VCD", {
+  skip: !coordinateBoundaryFixture,
+}, () => {
+  const port = "coordinate_tb.dut.data_i";
+  const reports = callTraceMcp(coordinateBoundaryFixture,
+    ["full", "cross", "partial", "overlap", "absent"].map(project => [
+      "wave_trace_divergence", {
+        project: project + ".waveproj", difference: 1, dutScope: "coordinate_tb.dut",
+      },
+    ]));
+  const [full, cross, partial, overlap, absent] = reports.map(report => report.dutBoundary);
+  assert.ok(reports.every(({ seed }) => seed.difference.startFs === "6000000"));
+  for (const { earliestUpstream, issues, dutBoundary } of reports.slice(0, 2)) {
+    const endpoint = port + "@[1:0][0:3]{(1,0)}";
+    assert.equal(dutBoundary.assessment, "tracedInputDifference");
+    assert.equal(earliestUpstream.pair.candidate, endpoint);
+    assert.equal(earliestUpstream.difference.startFs, "1000000");
+    assert.ok(earliestUpstream.evidence.some(({ path }) =>
+      path.join(" ") === [endpoint, "coordinate_tb.dut.stage", "coordinate_tb.dut.q"].join(" ")));
+    assert.deepEqual(issues, []);
+  }
+  for (const boundary of [full, cross, partial, overlap]) {
+    const input = boundary.changes.find(row => row.direction === "input");
+    assert.equal(input.reference, port + "@[1:0][0:3]{(1,0)}");
+    assert.equal(input.difference.startFs, "1000000");
+    assert.deepEqual(boundary.issues, []);
+    assert.deepEqual(boundary.coordinateCoverage.map(row => [row.side, row.name, row.totalBits]),
+      [["reference", port, 8], ["candidate", port, 8]]);
+  }
+  for (const boundary of [full, cross]) {
+    assert.equal(boundary.inputCoverage, true);
+    assert.deepEqual(boundary.coordinateCoverage.map(row => [row.coveredBits, row.missingOffsets]),
+      [[8, []], [8, []]]);
+  }
+  assert.equal(partial.inputCoverage, false);
+  assert.deepEqual(partial.coordinateCoverage.map(row => [row.coveredBits, row.missingOffsets]),
+    [[7, [[0, 0]]], [7, [[0, 0]]]]);
+  assert.ok(partial.unmatched.every(row => row.reason === "partialPackedPort"));
+  assert.equal(overlap.inputCoverage, false);
+  assert.deepEqual(overlap.mappingIssues.map(row => row.reason), ["overlappingMappings", "overlappingMappings"]);
+  assert.deepEqual(overlap.coordinateCoverage.map(row => row.coveredBits), [8, 8]);
+  assert.equal(absent.inputCoverage, false);
+  assert.equal(absent.unmatched[0].reason, "unresolvedPackedPort");
+  assert.equal(absent.issues[0].reason, "unavailableCoordinate");
+});
+
+test("starts RTL traces from equivalent packed coordinate bits in FSDB and VCD", {
+  skip: !coordinateBoundaryFixture,
+}, () => {
+  const port = "coordinate_tb.dut.data_i";
+  const endpoint = port + "@[1:0][0:3]{(1,0)}";
+  const other = port + "@[1:0][0:3]{(0,0)}";
+  const cases = [
+    ["candidate.fsdb", "simv.daidir", port + "[1][0]"],
+    ["candidate.vcd", "obj_dir/Vcoordinate_tb.tree.json", port + "[7]"],
+  ];
+  const replies = callTraceMcp(coordinateBoundaryFixture, [
+    ...cases.flatMap(([waveform, design, physical]) => {
+      const args = { waveform, filelist: "sources.f", output: "trace" };
+      const timed = { ...args, tick: "1000", historyStart: "0" };
+      return [
+        ["wave_open", { path: waveform }],
+        ["wave_design_attach", { waveform, path: design }],
+        ["wave_trace_context", { ...timed, signal: physical }],
+        ["wave_trace_context", { ...timed, signal: port + "@{(1,0)}" }],
+        ["wave_trace_loads", { ...args, signal: endpoint }],
+        ["wave_trace_loads", { ...args, signal: other }],
+      ];
+    }),
+    ["wave_trace_divergence", { project: "cross.waveproj", difference: 0 }],
+  ]);
+  for (const [index, [, , physical]] of cases.entries()) {
+    const [direct, explicit, loads, otherLoads] = replies.slice(index * 6 + 2, index * 6 + 6);
+    for (const trace of [direct, explicit]) {
+      assert.equal(trace.bitSelection.bit, 7);
+      const key = trace.root + ":7";
+      assert.equal(trace.context.waveformBindings[key], physical);
+      assert.equal(trace.context.waveformCoordinates[key], endpoint);
+      assert.ok(trace.context.temporalTrace.nodes.some(node =>
+        node.signal === trace.root && node.bit === 7 &&
+        node.tick === "1000" && node.value === "1"));
+    }
+    assert.equal(loads.bitSelection.bit, 7);
+    assert.equal(loads.assignments.filter(row => row.kind === "nonblocking").length, 2);
+    assert.equal(otherLoads.bitSelection.bit, 3);
+    assert.deepEqual(otherLoads.assignments, []);
+  }
+  const divergence = replies.at(-1);
+  assert.deepEqual(divergence.issues, []);
+  assert.equal(divergence.seed.pair.reference, endpoint);
+  assert.equal(divergence.earliestUpstream.pair.reference, "coordinate_tb.data_i@[1:0][0:3]{(1,0)}");
+});
+
+const livePackedCoordinates = process.env.WAVE_TEST_VCS_LIVE_PACKED_COORDINATES;
+test("projects live samples using the full declaration when the reference FSDB stores rows", {
+  skip: !coordinateBoundaryFixture || !livePackedCoordinates,
+}, (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-live-coordinates-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const fixture = path.resolve(coordinateBoundaryFixture);
+  const port = "coordinate_tb.dut.data_i";
+  const waveform = path.join(fixture, "candidate.fsdb");
+  const query = { waveform, filelist: path.join(fixture, "sources.f"),
+    output: "trace", tick: "2000", historyStart: "0" };
+  const cases = [
+    [port + "@{(1,0)}", 7, "1", "[1][0]", "(1,0)"],
+    [port + "[1][0]", 7, "1", "[1][0]", "(1,0)"],
+    [port + "@{(0,0)}", 3, "0", "[0][0]", "(0,0)"],
+  ];
+  const [, , , stepped, ...traces] = callTraceMcp(directory, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "simv.daidir") }],
+    ["wave_live_start", { backend: "vcs", program: path.resolve(livePackedCoordinates),
+      cwd: directory, plusargs: ["+candidate"], signals: ["coordinate_tb.clk", port, "coordinate_tb.data_i"] }],
+    ["wave_live_control", { action: "stepClock", signal: "coordinate_tb.clk", cycles: 1 }],
+    ...cases.map(([signal]) => ["wave_live_trace", { ...query, signal }]),
+  ]);
+  assert.equal(stepped.snapshot.values[port], "10000000");
+  for (const [index, [, bit, value, physical, point]] of cases.entries()) {
+    const { context, root } = traces[index];
+    const key = root + ":" + bit;
+    const node = context.temporalTrace.nodes[0];
+    assert.deepEqual([node.signal, node.bit, node.value], [root, bit, value]);
+    assert.equal(context.waveformBindings[key], port + physical);
+    assert.equal(context.waveformCoordinates[key], port + "@[1:0][0:3]{" + point + "}");
+  }
+});
+
+const verilatorLiveCoordinates = process.env.WAVE_TEST_VERILATOR_LIVE_PACKED_COORDINATES;
+test("resolves Verilator live TOP scope for packed coordinates in an unprefixed VCD", {
+  skip: !verilatorLiveCoordinates,
+}, (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-verilator-coordinates-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const fixture = path.resolve(verilatorLiveCoordinates);
+  const dut = "coordinate_tb.dut";
+  const port = dut + ".data_i";
+  const waveform = path.join(fixture, "candidate.vcd");
+  const query = { waveform, filelist: path.join(fixture, "sources.f"),
+    output: "trace", tick: "2000", historyStart: "0" };
+  const step = ["wave_live_control", { action: "stepClock", signal: "TOP.coordinate_tb.clk", cycles: 1 }];
+  const [, , , paused, selected, other, physical, , downstream] = callTraceMcp(directory, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "obj_dir/Vcoordinate_tb.tree.json") }],
+    ["wave_live_start", { program: path.join(fixture, "obj_dir/Vcoordinate_tb"), cwd: directory, plusargs: ["+candidate"] }],
+    step,
+    ...["@{(1,0)}", "@{(0,0)}", "[7]"].map((suffix) => ["wave_live_trace", { ...query, signal: port + suffix }]),
+    step,
+    ["wave_live_trace", { ...query, signal: dut + ".q", tick: "6000" }],
+  ]);
+  assert.equal(paused.snapshot.values["TOP." + port], "10000000");
+  for (const [result, bit, value, point] of [
+    [selected, 7, "1", "(1,0)"], [other, 3, "0", "(0,0)"], [physical, 7, "1", "(1,0)"],
+  ]) {
+    const { context, root } = result;
+    const key = root + ":" + bit;
+    assert.deepEqual([context.temporalTrace.nodes[0].bit, context.temporalTrace.nodes[0].value], [bit, value]);
+    assert.equal(context.waveformBindings[key], port + "[" + bit + "]");
+    assert.equal(context.waveformCoordinates[key], port + "@[1:0][0:3]{" + point + "}");
+  }
+  const input = downstream.signals.find(({ instance, name }) => instance === dut && name === "data_i");
+  const graph = downstream.context.temporalTrace;
+  assert.ok(graph.nodes.some(({ signal, bit, tick, value }) =>
+    signal === input.id && bit === 7 && tick === "1000" && value === "1"));
+  assert.equal(downstream.context.waveformCoordinates[input.id + ":7"], port + "@[1:0][0:3]{(1,0)}");
+});
+
+const partialPackedDump = process.env.WAVE_TEST_VCS_PARTIAL_PACKED_DUMP;
+test("keeps captured packed fan-in and identifies required bits missing from a partial VCS FSDB", {
+  skip: !partialPackedDump,
+}, () => {
+  const waveform = "trimmed-candidate.fsdb";
+  const port = "coordinate_tb.dut.data_i";
+  const shape = port + "@[1:0][0:3]";
+  const [, , trace, compared, divergence] = callTraceMcp(partialPackedDump, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_trace_context", {
+      waveform, filelist: "sources.f", signal: "coordinate_tb.dut.q",
+      tick: "6000", historyStart: "0", output: "trace",
+    }],
+    ["wave_compare", { project: "full.waveproj" }],
+    ["wave_trace_divergence", { project: "full.waveproj", difference: 1, dutScope: "coordinate_tb.dut" }],
+  ]);
+  const input = trace.signals.find(entry => entry.instance === "coordinate_tb.dut" && entry.name === "data_i");
+  assert.equal(trace.context.waveformCoordinates[input.id + ":7"], shape + "{(1,0)}");
+  assert.ok(!trace.context.unmapped.includes(input.id));
+  assert.ok(trace.context.temporalTrace.gaps.some(gap =>
+    gap.signal === input.id && gap.bit === 3 && gap.reason === "waveformBitsUnavailable"));
+  const coverage = trace.context.packedWaveformCoverage.find(row => row.signal === input.id);
+  assert.deepEqual([coverage.coveredBits, coverage.totalBits, coverage.missingOffsets], [4, 8, [[0, 3]]]);
+  assert.equal(compared.issues.length, 8);
+  assert.ok(compared.issues.every(row => row.reason === "unavailableCoordinate"));
+  assert.equal(divergence.earliestUpstream.pair.candidate, shape + "{(1,0)}");
+  const boundary = divergence.dutBoundary;
+  assert.equal(boundary.assessment, "tracedInputDifference");
+  assert.equal(boundary.inputCoverage, false);
+  assert.deepEqual(boundary.unmatched.map(row => row.reason), ["partialPackedPort", "partialPackedPort"]);
+  assert.deepEqual(boundary.coordinateCoverage.map(row => [row.coveredBits, row.totalBits, row.missingOffsets]),
+    [[4, 8, [[0, 3]]], [4, 8, [[0, 3]]]]);
+  for (const row of boundary.coordinateCoverage)
+    assert.deepEqual(row.unavailableCoordinates, [0, 1, 2, 3].map(bit => shape + "{(0," + bit + ")}"));
+});
+
+const parameterizedCoordinates = process.env.WAVE_TEST_PARAMETERIZED_COORDINATES;
+test("specializes packed coordinate reads and writes using each elaborated instance", {
+  skip: !parameterizedCoordinates,
+}, () => {
+  for (const [run, waveform, design] of [
+    ["candidate", "candidate.fsdb", "simv.daidir"],
+    ["verilator", "candidate.vcd", "obj_dir/Vparameter_coordinate_tb.tree.json"],
+  ]) {
+    const instances = [["narrow", 3, 5], ["wide", 5, 9]];
+    const [, , ...replies] = callTraceMcp(parameterizedCoordinates, [
+      ["wave_open", { path: waveform }],
+      ["wave_design_attach", { waveform, path: design }],
+      ...instances.flatMap(([name]) => {
+        const instance = "parameter_coordinate_tb." + name;
+        const args = { waveform, filelist: "sources.f", output: "trace" };
+        return [
+          ["wave_trace_context", { ...args, signal: instance + ".q", tick: "6000", historyStart: "1" }],
+          ["wave_trace_drivers", { ...args, signal: instance + ".lanes@{(1,0)}" }],
+          ["wave_trace_divergence", { project: run + "-" + name + ".waveproj", difference: 1 }],
+        ];
+      }),
+    ]);
+    for (const [i, [name, cols, bit]] of instances.entries()) {
+      const [trace, drivers, divergence] = replies.slice(i * 3, i * 3 + 3);
+      const instance = "parameter_coordinate_tb." + name;
+      const endpoint = instance + ".lanes@[1:0][0:" + (cols - 1) + "]{(1,0)}";
+      const lanes = trace.signals.find(row => row.name === "lanes");
+      assert.deepEqual(lanes.packedDimensions, [[1, 0], [0, cols - 1]]);
+      assert.equal(trace.context.waveformCoordinates[lanes.id + ":" + bit], endpoint);
+      assert.ok(trace.assignments.some(({ value }) =>
+        value?.op === "select" && value.args.join(",") === [lanes.id, bit, bit].join(",")));
+      assert.equal(drivers.bitSelection.bit, bit);
+      assert.deepEqual(drivers.assignments.find(row => row.kind === "continuous").targetRange, [bit, bit]);
+      assert.deepEqual(divergence.issues, []);
+      assert.equal(divergence.earliestUpstream.pair.candidate, endpoint);
+      assert.equal(divergence.earliestUpstream.difference.startFs, "1000000");
+      assert.equal(divergence.seed.difference.startFs, "6000000");
+    }
+  }
+});
+
+const dynamicCoordinates = process.env.WAVE_TEST_DYNAMIC_COORDINATES;
+test("traces the sampled dynamic packed coordinates and their selector signals", {
+  skip: !dynamicCoordinates,
+}, () => {
+  const scope = "dynamic_coordinate_tb.dut.";
+  for (const [waveform, design] of [
+    ["candidate.fsdb", "simv.daidir"],
+    ["candidate.vcd", "obj_dir/Vdynamic_coordinate_tb.tree.json"],
+  ]) {
+    const [, , first, second, lane, outside] = callTraceMcp(dynamicCoordinates, [
+      ["wave_open", { path: waveform }],
+      ["wave_design_attach", { waveform, path: design }],
+      ...[["q", "2000"], ["q", "6000"], ["lane[0]", "2000"], ["q", "10000"]].map(([signal, tick]) => [
+        "wave_trace_context", { waveform, signal: scope + signal, tick, historyStart: "0", output: "trace", filelist: "sources.f" },
+      ]),
+    ]);
+    for (const [trace, bit, coordinate, selectors] of [
+      [first, 5, "1,0", ["col", "row"]],
+      [second, 4, "1,1", ["col", "row"]],
+      [lane, 5, "1,0", ["row"]],
+    ]) {
+      const lanes = trace.signals.find(row => row.name === "lanes" && row.instance === "dynamic_coordinate_tb.dut");
+      assert.equal(trace.context.waveformCoordinates[lanes.id + ":" + bit], scope + "lanes@[1:0][0:2]{(" + coordinate + ")}");
+      const { nodes, edges } = trace.context.temporalTrace;
+      const indexNames = edges.filter(edge => edge.role === "index")
+        .map(edge => trace.signals.find(signal => signal.id === nodes[edge.source].signal).name);
+      assert.deepEqual(indexNames.sort(), selectors);
+    }
+    if (waveform.endsWith(".fsdb")) {
+      assert.equal(outside.context.temporalTrace.nodes[0].value, "x");
+      assert.equal(outside.context.waveformCoordinates, undefined);
+    }
+  }
+});
+
+const partialDynamicCoordinates = process.env.WAVE_TEST_PARTIAL_DYNAMIC_COORDINATES;
+test("resolves dynamic reads backed by a partial packed dump", {
+  skip: !partialDynamicCoordinates,
+}, () => {
+  const scope = "dynamic_coordinate_tb.dut.";
+  const waveform = "trimmed-candidate.fsdb";
+  const [, , , ...traces] = callTraceMcp(partialDynamicCoordinates, [
+    ["wave_open", { path: waveform }],
+    ["wave_search", { waveform, query: scope + "lanes" }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ...["q", "lane[0]"].flatMap(signal => ["2000", "6000"].map(tick => [
+      "wave_trace_context", {
+        waveform, signal: scope + signal, tick, historyStart: "0",
+        output: "trace", filelist: "sources.f",
+      },
+    ])),
+  ]);
+  for (const [captured, missing] of [traces.slice(0, 2), traces.slice(2)]) {
+    const lanesId = trace => trace.signals.find(signal =>
+      signal.name === "lanes" && signal.instance === scope.slice(0, -1)).id;
+    const endpoint = scope + "lanes@[1:0][0:2]";
+    assert.equal(captured.context.waveformCoordinates[lanesId(captured) + ":5"], endpoint + "{(1,0)}");
+    assert.ok(captured.context.assignmentCandidates.candidates.some(candidate =>
+      candidate.status === "consistentWithObservations" && candidate.value?.match === true));
+    assert.ok(missing.context.temporalTrace.gaps.some(gap =>
+      gap.reason === "waveformBitsUnavailable" && gap.signal === lanesId(missing) &&
+      gap.bit === 2 && gap.coordinate === endpoint + "{(0,0)}"));
+    assert.ok(!missing.context.temporalTrace.nodes.some(node => node.signal === lanesId(missing)));
+  }
+});
+
+const sameTickPackedRead = process.env.WAVE_TEST_SAME_TICK_PACKED_READ;
+test("uses the recorded evaluation to resolve a packed index that changes in the same tick", {
+  skip: !sameTickPackedRead,
+}, () => {
+  const instance = "same_tick_coordinate_tb";
+  const waveform = "probe/trace.vcd";
+  const query = { waveform, signal: instance + ".q", tick: "5000", historyStart: "0", output: "trace", filelist: "sources.f" };
+  const [, , map, ambiguous, recorded] = callTraceMcp(sameTickPackedRead, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: "simv.daidir" }],
+    ["wave_execution_map", { waveform, instance, signal: "q", captureOperands: true }],
+    ["wave_trace_context", query],
+    ["wave_trace_context", { ...query, executionLog: "probe/sealed.jsonl" }],
+  ]);
+  assert.deepEqual(map.statements[0].sampleOperands, ["lanes", "row", "col"]);
+  assert.equal(ambiguous.context.waveformCoordinates, undefined);
+  const ambiguousCol = ambiguous.signals.find(signal => signal.name === "col").id;
+  assert.ok(ambiguous.context.temporalTrace.gaps.some(row =>
+    row.signal === ambiguousCol && row.tick === "5000" && row.reason === "unprovenPackedIndexOrder"));
+  const { nodes, edges } = recorded.context.temporalTrace;
+  assert.deepEqual(nodes[0].recordedWriter.evaluation.operandValues, { lanes: "110000", row: "1", col: "00" });
+  assert.equal(nodes[0].recordedWriter.evaluation.ordinal, 0);
+  assert.equal(nodes[0].recordedWriter.commitOrdinal, 3);
+  assert.deepEqual(Object.values(recorded.context.waveformCoordinates), [instance + ".lanes@[1:0][0:2]{(1,0)}"]);
+  const col = recorded.signals.find(signal => signal.name === "col").id;
+  assert.deepEqual(edges.filter(edge => edge.target === 0 && nodes[edge.source].signal === col)
+    .map(edge => [edge.role, edge.rhsSampleEvidence, nodes[edge.source].value]),
+  [["index", "recordedEvaluation", "00"]]);
+});
+
+for (const [name, kind, ordinal, range, operands, fixture] of [
+  ["NBA bit", "nonblocking", 3, [5, 5], { row: "1", col: "00" },
+    process.env.WAVE_TEST_SAME_TICK_PACKED_WRITE],
+  ["blocking bit", "blocking", 2, [5, 5], { row: "1", col: "00" },
+    process.env.WAVE_TEST_SAME_TICK_PACKED_BLOCKING_BIT],
+  ["blocking row", "blocking", 2, [5, 3], { row: "1" },
+    process.env.WAVE_TEST_SAME_TICK_PACKED_BLOCKING_ROW],
+]) {
+  test("matches a same-tick packed " + name + " commit to its captured destination", {
+    skip: !fixture,
+  }, () => {
+    const instance = "same_tick_write_tb";
+    const waveform = "probe/trace.vcd";
+    const query = { waveform, signal: instance + ".lanes[5]", tick: "5000", historyStart: "0", output: "trace", filelist: "sources.f" };
+    const [, , map, waveformOnly, recorded] = callTraceMcp(fixture, [
+      ["wave_open", { path: waveform }],
+      ["wave_design_attach", { waveform, path: "simv.daidir" }],
+      ["wave_execution_map", { waveform, instance, signal: "lanes" }],
+      ["wave_trace_context", query],
+      ["wave_trace_context", { ...query, executionLog: "probe/sealed.jsonl" }],
+    ]);
+    assert.equal(map.statements[0].kind, kind);
+    assert.deepEqual(map.statements[0].packedTarget, {
+      selectors: Object.keys(operands), dimensions: [[1, 0], [0, 2]],
+    });
+    assert.equal(waveformOnly.context.temporalTrace.nodes[0].recordedWriter, undefined);
+    const { nodes, edges } = recorded.context.temporalTrace;
+    assert.equal(nodes[0].bit, 5);
+    assert.deepEqual(nodes[0].recordedWriter.targetRange, range);
+    assert.equal(nodes[0].recordedWriter.commitOrdinal, ordinal);
+    assert.deepEqual(nodes[0].recordedWriter.evaluation.operandValues, operands);
+    for (const [selector, value] of Object.entries(operands)) {
+      const id = recorded.signals.find(signal => signal.name === selector).id;
+      assert.deepEqual(edges.filter(edge => edge.target === 0 && nodes[edge.source].signal === id)
+        .map(edge => [edge.role, edge.rhsSampleEvidence, nodes[edge.source].value]),
+      [["index", "recordedEvaluation", value]]);
+    }
+  });
+}
+
+const packedWrites = process.env.WAVE_TEST_PACKED_WRITES;
+test("attributes dynamic packed writes to the sampled bit or row", {
+  skip: !packedWrites,
+}, () => {
+  for (const [waveform, design] of [
+    ["candidate.fsdb", "simv.daidir"],
+    ["candidate.vcd", "obj_dir/Vpacked_write_tb.tree.json"],
+  ]) {
+    const [, , ...traces] = callTraceMcp(packedWrites, [
+      ["wave_open", { path: waveform }],
+      ["wave_design_attach", { waveform, path: design }],
+      ...[
+        ["lanes@{(1,0)}", "2000"], ["lanes@{(1,1)}", "6000"],
+        ["lane_bank@{(1,0)}", "2000"], ["lane_bank@{(0,1)}", "10000"],
+        ["lanes@{(1,0)}", "6000"], ["lanes@{(0,2)}", "14000"],
+      ].map(([signal, tick]) => ["wave_trace_context", {
+        waveform, filelist: "sources.f", signal: "packed_write_tb.dut." + signal,
+        tick, historyStart: "0", output: "trace",
+      }]),
+    ]);
+    for (const [index, range, selectors] of [
+      [0, [5, 5], ["col", "row"]], [1, [4, 4], ["col", "row"]],
+      [2, [5, 3], ["row"]], [3, [2, 0], ["row"]],
+    ]) {
+      const trace = traces[index];
+      const candidate = trace.context.assignmentCandidates.candidates.find(row => row.targetIndex);
+      assert.equal(candidate.status, "consistentWithObservations");
+      assert.equal(candidate.value.match, true);
+      assert.deepEqual(candidate.targetIndex.targetRange, range);
+      const graph = trace.context.temporalTrace;
+      const indexNames = graph.edges.filter(edge => edge.role === "index")
+        .map(edge => trace.signals.find(signal => signal.id === graph.nodes[edge.source].signal).name);
+      assert.deepEqual(indexNames.sort(), selectors);
+    }
+    for (const [index, status] of [[4, "differentBit"], [5, "outOfRange"]]) {
+      const candidate = traces[index].context.cursorWriters.candidates.find(row => row.targetIndex);
+      assert.equal(candidate.status, "contradictedByObservations");
+      assert.equal(candidate.targetIndex.status, status);
+    }
+  }
+});
+
+const projectedOrderFixture = process.env.WAVE_TEST_VCS_PROJECTED_ORDER;
+test("VCS FSDB anchors a permuted same-tick difference to each bit's recorded transition", {
+  skip: !projectedOrderFixture,
+}, () => {
+  const project = "ordered.waveproj";
+  const [comparison, trace] = callTraceMcp(projectedOrderFixture, [
+    ["wave_compare", { project }],
+    ["wave_trace_divergence", { project }],
+  ]);
+  assert.equal(comparison.firstDifference.startFs, "5000000");
+  assert.deepEqual(comparison.firstDifference.orderedChanges, {
+    reference: ["01", "00"],
+    candidate: ["01", "11", "00"],
+  });
+  assert.deepEqual(trace.projectedTransitions, [
+    { side: "reference", signal: "tb.q[0]", orderAtTick: 0 },
+    { side: "reference", signal: "tb.q[1]", orderAtTick: 2 },
+    { side: "candidate", signal: "tb.q[0]", orderAtTick: 1 },
+    { side: "candidate", signal: "tb.q[1]", orderAtTick: 1 },
+  ]);
+  assert.deepEqual(trace.coverage.map(({ side, signal }) => [side, signal]), [
+    ["reference", "tb.q[1]"], ["candidate", "tb.q[0]"], ["candidate", "tb.q[1]"],
+  ]);
+  assert.deepEqual(trace.issues, []);
+});
+
+const toleranceOrderFixture = process.env.WAVE_TEST_VCS_TOLERANCE_ORDER;
+test("VCS FSDB traces a zero-width tolerance mismatch to exact fan-in changes", {
+  skip: !toleranceOrderFixture,
+}, () => {
+  const project = "fanin.waveproj";
+  const [comparison, trace, restored] = callTraceMcp(toleranceOrderFixture, [
+    ["wave_compare", { project }],
+    ["wave_trace_divergence", { project }],
+    ["wave_trace_divergence", {
+      project: "fanin.nce", referenceProject: "fanin-reference.waveproj", candidateProject: "fanin-candidate.waveproj",
+    }],
+  ]);
+  assert.deepEqual(comparison.firstDifference.changeOrders, { reference: 0, candidate: 1 });
+  assert.equal(comparison.firstDifference.endFsExclusive, comparison.firstDifference.startFs);
+  assert.deepEqual(trace.upstream.map(item => item.evidence.map(event => [event.signal, event.tick, event.orderAtTick])), [
+    [["tb.intermediate", "5000", 1]], [["tb.drive", "5000", 1]],
+  ]);
+  assert.equal(restored.seed.difference.nativeCode, 510);
+  assert.equal(restored.nativeRule, path.resolve(toleranceOrderFixture, "fanin.ncr"));
+  assert.deepEqual(restored.seed.difference.changeOrders, comparison.firstDifference.changeOrders);
+  assert.deepEqual(restored.upstream, trace.upstream);
+});
+
+const openTitanRegression = process.env.WAVE_TEST_OPENTITAN_REGRESSION;
+const gatedFanInFixture = process.env.WAVE_TEST_VCS_GATED_FANIN;
+test("nCompare combined triggers retain native fan-in intervals and verify held inputs", {
+  skip: !gatedFanInFixture,
+}, () => {
+  const [trace] = callTraceMcp(gatedFanInFixture, [["wave_trace_divergence", {
+    project: "gated.nce", referenceProject: "reference.waveproj", candidateProject: "candidate.waveproj",
+  }]], 60000);
+  assert.deepEqual(trace.issues, []);
+  assert.equal(trace.seed.difference.startFs, "19000000");
+  const upstream = Object.fromEntries(trace.upstream.map(item => [item.pair.reference, item]));
+  for (const name of ["tb.intermediate", "tb.drive"]) {
+    assert.equal(upstream[name].difference.nativeCode, 510);
+    assert.equal(upstream[name].difference.endFsExclusive, "27000000");
+    assert.deepEqual(upstream[name].evidence.map(row => [row.side, row.tick, row.heldAtTick]), [
+      ["reference", "17000", "19000"], ["candidate", "8000", "19000"],
+    ]);
+  }
+});
+
+const gatedSoCFixture = process.env.WAVE_TEST_VCS_GATED_SOC;
+const changingGateFixture = process.env.WAVE_TEST_VCS_CHANGING_GATE;
+const gatedPhaseFixture = process.env.WAVE_TEST_VCS_GATED_PHASE;
+const gatedPartialFixture = process.env.WAVE_TEST_VCS_GATED_PARTIAL;
+const gatedSuffixFixture = process.env.WAVE_TEST_VCS_GATED_SUFFIX;
+const gatedOffsetCountFixture = process.env.WAVE_TEST_VCS_GATED_OFFSET_COUNT;
+const gatedCycleTouchFixture = process.env.WAVE_TEST_VCS_GATED_CYCLE_TOUCH;
+const gatedCycleFallFixture = process.env.WAVE_TEST_VCS_GATED_CYCLE_FALL;
+test("Workbench preserves directional spans from shifted single-enable strobes", {
+  skip: !gatedSuffixFixture,
+}, () => {
+  const rules = [
+    "a-b-cycle2", "b-a-cycle2", "d-a-clockh", "a-d-clockh",
+    "extra-full-late4-clockh", "extra-late4-full-clockh", "extra-late4-full-cycle2",
+  ];
+  const rows = callTraceMcp(gatedSuffixFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const extract = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(extract(workbench), extract(native), rule);
+  }
+});
+
+test("Workbench preserves Verdi's signed spans across multiple skipped strobes", {
+  skip: !gatedOffsetCountFixture,
+}, () => {
+  const rules = [
+    "n2-s2-rc-c2", "n2-s2-rc-ch", "n3-s3-rc-ch", "n5-s2-cr-c2",
+    "n5-s2-rc-ch", "n5-s3-rc-c0", "n5-s3-rc-c2", "n5-s3-rc-ch",
+  ];
+  const rows = callTraceMcp(gatedOffsetCountFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const spans = result => result.differences.map(row => [
+    row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    row.referenceValue, row.candidateValue,
+  ]);
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(spans(workbench), spans(native), rule);
+    assert.deepEqual(workbench.conditionExhaustions, [], rule);
+  }
+});
+
+test("Workbench counts zero-width cycle boundaries for differences and exhaustion", {
+  skip: !gatedCycleTouchFixture,
+}, () => {
+  const rules = [
+    "9-39_v_29-49_w2", "29-49_v_9-39_w2", "8-19_v_19-29_w2",
+    "9-39_v_39-59_w2", "39-59_v_9-39_w2", "9-29_v_10-29_w2", "10-29_v_9-29_w2",
+    "more/9-17_v_8-37_w1", "more/8-37_v_9-17_w1", "more/18-57_v_8-47_w1",
+  ];
+  const rows = callTraceMcp(gatedCycleTouchFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench preserves cycle closures, including a strobe at the falling enable edge", {
+  skip: !gatedCycleFallFixture,
+}, () => {
+  const rules = [
+    "10-27_v_10-27", "10-17_v_18-27", "18-27_v_10-17", "10-47_v_30-67", "40-67_v_10-37",
+    "10-17_v_12-16", "changing/cand-37-28-0", "changing/cand-37-28-1",
+    "changing/cand-37-38-1", "changing/pairs/a38-b0-q0", "changing/pairs/a38-b39-q0",
+    "changing/mixed/i0-t28-r0", "changing/mixed/i1-t18-r1",
+    "soc/titan-shift0", "soc/nova-shift0",
+    "soc/titan-shift-1", "soc/nova-shift-1",
+  ];
+  const rows = callTraceMcp(gatedCycleFallFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench reports partial strobes, signed spans and exhaustion for held signals", {
+  skip: !gatedPartialFixture,
+}, () => {
+  const rules = [
+    "pre-clockhr", "premid-cycle2c", "prefix-clocksc", "suffix-clockhr",
+    "after-clockhc", "beyond-cycle2r", "p-medium-late-one-clockh0",
+  ];
+  const rows = callTraceMcp(gatedPartialFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench compares equivalent strobes and reports an exhausted side with its own time", {
+  skip: !gatedPhaseFixture,
+}, () => {
+  const rules = [
+    "d-outer-cycle2c", "d-two-clocksr", "foreign-clockhc",
+    "e-pre-cycle2-d", "never-cycle2c", "e-narrow-clockh-d", "never-clockhc",
+  ];
+  const rows = callTraceMcp(gatedPhaseFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const extract = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(extract(workbench), extract(native), rule);
+  }
+});
+
+const cycleBoundaryFixture = process.env.WAVE_TEST_VCS_CYCLE_BOUNDARY;
+const cycleEnableGapFixture = process.env.WAVE_TEST_VCS_CYCLE_ENABLE_GAP;
+const cycleResumeFixture = process.env.WAVE_TEST_VCS_CYCLE_RESUME;
+const cyclePulseFixture = process.env.WAVE_TEST_VCS_CYCLE_PULSE;
+const cycleActiveFixture = process.env.WAVE_TEST_VCS_CYCLE_ACTIVE;
+const cycleMultiEdgeFixture = process.env.WAVE_TEST_VCS_CYCLE_MULTIEDGE;
+const cycleReopenFixture = process.env.WAVE_TEST_VCS_CYCLE_REOPEN;
+const cycleFinalGateFixture = process.env.WAVE_TEST_VCS_CYCLE_FINAL_GATE;
+const cycleAcrossEnablesFixture = process.env.WAVE_TEST_VCS_CYCLE_ACROSS_ENABLES;
+const cycleFinalGapFixture = process.env.WAVE_TEST_VCS_CYCLE_FINAL_GAP;
+const cycleCutoffFixture = process.env.WAVE_TEST_VCS_CYCLE_CUTOFF;
+const cycleInitialGapFixture = process.env.WAVE_TEST_VCS_CYCLE_INITIAL_GAP;
+const cycleFirstGapFixture = process.env.WAVE_TEST_VCS_CYCLE_FIRST_GAP;
+const cycleEarlierGapFixture = process.env.WAVE_TEST_VCS_CYCLE_EARLIER_GAP;
+for (const [gateCount, fixture, rules] of [
+  [2, cycleFirstGapFixture, [
+    "sim/vcs/19-28-38-53-i1-r",
+    "sim/verilator/19-28-38-72-i0-c",
+    "two-19_26_28-i0-e45-c",
+    "alt-21_28_48_59_69-i1-e90-r",
+    "boundary-19_29_38-i1-e52-c",
+    "boundary-19_28_48_59-i1-e95-r",
+  ]],
+  [3, cycleEarlierGapFixture, [
+    "sim/vcs/19-48-59-0-i1-c",
+    "sim/verilator/19-28-38-53-i0-r",
+    "early-19_28_38_85-i1-e95-c",
+    "early-19_28_53-i1-e62-c",
+    "phase-21_28_82-i1-e96-c",
+  ]],
+]) {
+  test(`Workbench matches nCompare for repeated changes after the first gap with ${gateCount} enable intervals`, {
+    skip: !fixture,
+  }, () => {
+    const results = callTraceMcp(fixture, rules.flatMap(rule => [
+      ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+      ["wave_compare", { project: rule + "/rule.nce" }],
+    ]));
+    const records = report => ({
+      differences: report.differences.map(row => [
+        row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+        row.referenceValue, row.candidateValue,
+      ]),
+      exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+        [side, startFs, endFs, startTick]),
+    });
+    for (const [index, rule] of rules.entries()) {
+      const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+      assert.equal(workbench.complete, true, rule);
+      assert.deepEqual(records(workbench), records(native), rule);
+    }
+  });
+}
+
+test("Four enable intervals with an early gap change use the native nCompare rule", {
+  skip: !cycleEarlierGapFixture,
+}, () => {
+  const project = "four/four-19_28_38-i0-e100-c/rule.ncr";
+  const [workbench, native] = callTraceMcp(cycleEarlierGapFixture, [
+    ["wave_compare", { project, engine: "workbench" }],
+    ["wave_compare", { project }],
+  ]);
+  assert.equal(workbench.complete, false);
+  assert.match(workbench.issues[0].reason, /requires Verdi nCompare/);
+  assert.equal(native.complete, true);
+  assert.deepEqual(native.differences.map(({ startFs, endFsExclusive }) => [startFs, endFsExclusive]), [
+    ["25000000", "28000000"], ["38000000", "48000000"],
+    ["57000000", "79000000"], ["87000000", "98000000"],
+  ]);
+});
+
+const cycleBothFutureFixture = process.env.WAVE_TEST_VCS_CYCLE_BOTH_FUTURE;
+const cyclePairedTransitionFixture = process.env.WAVE_TEST_VCS_CYCLE_PAIRED_TRANSITION;
+const cyclePairedCrossingFixture = process.env.WAVE_TEST_VCS_CYCLE_PAIRED_CROSSING;
+const cycleAsyncEnableFixture = process.env.WAVE_TEST_VCS_CYCLE_ASYNC_ENABLE;
+const cycleMissingStrobeFixture = process.env.WAVE_TEST_VCS_CYCLE_MISSING_STROBE;
+const cycleRepeatedLossFixture = process.env.WAVE_TEST_VCS_CYCLE_REPEATED_LOSS;
+const cycleFourEnableFixture = process.env.WAVE_TEST_VCS_CYCLE_FOUR_ENABLE;
+const cycleFiveEnableFixture = process.env.WAVE_TEST_VCS_CYCLE_FIVE_ENABLE;
+const cycleSixEnableFixture = process.env.WAVE_TEST_VCS_CYCLE_SIX_ENABLE;
+const cycleLaterEnableFixture = process.env.WAVE_TEST_VCS_CYCLE_LATER_ENABLE;
+const cycleLeadingEnableFixture = process.env.WAVE_TEST_VCS_CYCLE_LEADING_ENABLE;
+for (const [scope, fixture, rules] of [
+  ["during a shared enable", cyclePairedTransitionFixture, [
+    "sim/vcs/28-28-65-i1-ref", "sim/verilator/52-58-65-i1-cand",
+    "three-58-i0--three-58-i1-e95", "skew/phase-22-i0--phase-26-i0-e69",
+  ]],
+  ["across a shared enable boundary", cyclePairedCrossingFixture, [
+    "sim/vcs/19-28-45-i1-ref", "sim/verilator/49-65-95-i1-ref",
+    "sim/vcs/82-85-95-i0-cand", "sim/verilator/17-18-75-i1-ref",
+  ]],
+]) {
+  test(`Workbench retains nCompare values and endpoints when both sides change ${scope}`, {
+    skip: !fixture,
+  }, () => {
+    const results = callTraceMcp(fixture, rules.flatMap(rule => [
+      ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+      ["wave_compare", { project: rule + "/rule.nce" }],
+    ]));
+    const records = report => ({
+      differences: report.differences.map(row => [
+        row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+        row.referenceValue, row.candidateValue,
+      ]),
+      exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+        [side, startFs, endFs, startTick]),
+    });
+    for (const [index, rule] of rules.entries()) {
+      const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+      assert.equal(workbench.complete, true, rule);
+      assert.deepEqual(records(workbench), records(native), rule);
+    }
+  });
+}
+
+for (const [name, fixture, rules] of [
+  ["offset enable edges over the same cycle grid", cycleAsyncEnableFixture, [
+    "sim/vcs/gap-e65-p0-i1-ref",
+    "sim/verilator/close-e65-p0-i1-cand",
+    "sim/vcs/count-e95-p1-i0-ref",
+    "sim/verilator/middle-e65-p1-i0-cand",
+  ]],
+  ["missing strobes and skipped enables with held values", cycleMissingStrobeFixture, [
+    "sim/vcs/missing_first_cycle-e65-p0-i1-ref",
+    "sim/verilator/missing_middle_cycle-e95-p0-i1-cand",
+    "sim/vcs/narrow_cycle-e95-p0-i1-ref",
+    "sim/verilator/missing_middle_gate-e95-p0-i1-cand",
+  ]],
+  ["missing strobes across successive enables", cycleRepeatedLossFixture, [
+    "sim/vcs/repeated_open-e95-p0-i1-ref",
+    "sim/verilator/repeated_close-e75-p0-i1-cand",
+    "sim/vcs/middle_clip-e95-p0-i1-cand",
+    "base-steady-i0--left-3-steady-i1-e69",
+  ]],
+  ["resuming comparison in the fourth enable", cycleFourEnableFixture, [
+    "sim/vcs/repeated_close-e107-p0-i1-ref",
+    "sim/verilator/middle_empty-e107-p0-i1-cand",
+    "sim/vcs/middle_clip-e96-p0-i1-ref",
+    "base-steady-i0--short-third-steady-i1-e104",
+  ]],
+  ["resuming comparison in the fifth enable", cycleFiveEnableFixture, [
+    "sim/vcs/fourth_clip-e135-p0-i1-ref",
+    "sim/verilator/repeated_close-e119-p0-i1-cand",
+    "sim/vcs/repeated_open-e110-p0-i1-ref",
+    "empty-third-steady-i1--base-steady-i0-e136",
+  ]],
+  ["resuming comparison in the sixth enable", cycleSixEnableFixture, [
+    "sim/vcs/middle_clip-e149-p0-i1-ref",
+    "sim/verilator/repeated_open-e149-p0-i1-cand",
+    "sim/vcs/repeated_close-e132-p0-i1-ref",
+    "fourth-clip-steady-i1--base-steady-i0-e159",
+  ]],
+  ["resuming comparison in the seventh and eighth enables", cycleLaterEnableFixture, [
+    "sim/vcs/middle_clip-e214-p0-i1-ref",
+    "sim/verilator/repeated_open-e214-p0-i1-cand",
+    "sim/vcs/repeated_open-cutoff-e198",
+    "stable-steady-i1--base-steady-i0-e224",
+  ]],
+  ["paired transitions after a leading strobe boundary", cycleLeadingEnableFixture, [
+    "sim/vcs/28-29-e95-ref",
+    "sim/verilator/52-58-e95-cand",
+    "leading/base-27-i0--first-31-i0-e95",
+    "leading-gap/base-21-i0--first-28-i0-e95",
+    "leading-gap/base-22-i0--first-24-i0-e95",
+  ]],
+]) {
+  test(`Workbench matches nCompare for ${name}`, { skip: !fixture }, () => {
+    const results = callTraceMcp(fixture, rules.flatMap(rule => [
+      ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+      ["wave_compare", { project: rule + "/rule.nce" }],
+    ]));
+    const records = report => ({
+      differences: report.differences.map(row => [
+        row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+        row.referenceValue, row.candidateValue,
+      ]),
+      exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+        [side, startFs, endFs, startTick]),
+    });
+    for (const [index, rule] of rules.entries()) {
+      const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+      assert.equal(workbench.complete, true, rule);
+      assert.deepEqual(records(workbench), records(native), rule);
+    }
+  });
+}
+
+test("Workbench defers a ninth enable opening at the selection end to nCompare", {
+  skip: !cycleLeadingEnableFixture,
+}, () => {
+  const rule = "base-steady-i0--fourth-clip-steady-i1-e222/rule";
+  assert.throws(() => callTraceMcp(cycleLeadingEnableFixture, [
+    ["wave_compare", { project: rule + ".ncr", engine: "workbench" }],
+  ]), /Different enabled strobe windows require a Verdi nCompare rule/);
+  const [native] = callTraceMcp(cycleLeadingEnableFixture, [
+    ["wave_compare", { project: rule + ".ncr" }],
+  ]);
+  assert.equal(native.complete, true);
+  assert.deepEqual(native.differences.map(({ startFs, endFsExclusive }) => [startFs, endFsExclusive]).at(-1),
+    ["222000000", "199000000"]);
+});
+
+test("Workbench retains nCompare cycle results when both signals change at or after the selection end", {
+  skip: !cycleBothFutureFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/49-55-45-i0-ref",
+    "sim/verilator/65-74-65-i1-cand",
+    "phase-75-i0--phase-82-i1-e69",
+    "two-49-i0--two-49-i1-e25",
+    "two-65-i0--two-73-i1-e25",
+  ];
+  const results = callTraceMcp(cycleBothFutureFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = report => ({
+    differences: report.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench retains earlier endpoints when repeated cycle changes start during the final gap", {
+  skip: !cycleInitialGapFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/49-58-68-85-i0-r",
+    "sim/verilator/49-58-68-0-i1-r",
+    "last-49_51_55-i1-e95-c",
+    "last-49_58_68-i0-e55-c",
+    "last-49_65_74-i0-e65-r",
+    "alt-59_65_76-i1-e96-r",
+  ];
+  const results = callTraceMcp(cycleInitialGapFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = report => ({
+    differences: report.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench matches nCompare when cycle transitions straddle the selection end", {
+  skip: !cycleCutoffFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/39-49-0-0-i0-c",
+    "sim/verilator/47-49-0-0-i1-r",
+    "gap-35_49-i0-e47-r",
+    "gap-37_49-i0-e47-c",
+    "gap-38_49-i1-e38-r",
+    "gap-48_49-i1-e48-c",
+    "split-29_39-i1-e29-r",
+  ];
+  const results = callTraceMcp(cycleCutoffFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = report => ({
+    differences: report.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench retains the side-specific nCompare intervals after a transition during the final gap", {
+  skip: !cycleFinalGapFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/29-49-58-68-i0-c",
+    "sim/verilator/27-49-0-0-i1-r",
+    "gap-29_49_68-i1-e65-c",
+    "gap-28_38_49_58-i1-e95-r",
+    "phase-27_41_59_65-i0-e96-r",
+  ];
+  const results = callTraceMcp(cycleFinalGapFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = report => ({
+    differences: report.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench retains the nCompare intervals when a mismatch crosses an enable boundary", {
+  skip: !cycleAcrossEnablesFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/28-58-0-0-i0-r",
+    "sim/verilator/28-38-57-85-i1-c",
+    "cross-28_85-i0-e65-c",
+    "phase-27_89-i1-e79-r",
+    "four-37_57-i0-e97-c",
+    "four-48_57-i1-e97-r",
+  ];
+  const results = callTraceMcp(cycleAcrossEnablesFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = report => ({
+    differences: report.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: report.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = results.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench preserves earlier cycle endpoints when the first transition is in the final enable", {
+  skip: !cycleFinalGateFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/58-68-78-85-i1-r",
+    "sim/verilator/51-0-0-0-i0-c",
+    "last-60-i1-e60-c",
+    "phase-63-i0-e90-r",
+    "four-58_68_78_95-i1-e97-c",
+    "close-58_68_78-i0-e95-r",
+    "close-58_68-i1-e95-c",
+  ];
+  const rows = callTraceMcp(cycleFinalGateFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench retains Verdi cycle report endpoints when the next enable is outside the selection", {
+  skip: !cycleReopenFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/49-58-68-0-i0-c",
+    "sim/vcs/49-58-68-0-i1-r",
+    "sim/verilator/58-68-78-0-i1-c",
+    "main-55-i1-e47-r",
+    "phase-64-i1-e44-c",
+    "one-41-i1-e37-r",
+  ];
+  const rows = callTraceMcp(cycleReopenFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench retains native strobe differences across several transitions in one enable", {
+  skip: !cycleMultiEdgeFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/28-38-55-64-i0-c",
+    "sim/vcs/29-38-55-72-i1-r",
+    "sim/verilator/37-38-39-48-i1-c",
+    "two-27_28_28p5-i0-e90-r",
+    "pending/two-29_35_72-i0-e52-c",
+    "pending/phase-31_38_74-i0-e66-c",
+  ];
+  const rows = callTraceMcp(cycleMultiEdgeFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench matches native strobe clipping when data changes after an enable reopens", {
+  skip: !cycleActiveFixture,
+}, () => {
+  const rules = [
+    "sim/vcs/8-18-25-70-29-0-52-on-c",
+    "sim/vcs/8-18-25-70-29-55-52-on-r",
+    "sim/vcs/8-18-25-70-29-55-85-off-c",
+    "sim/vcs/8-18-25-70-29-72-85-off-r",
+    "sim/vcs/8-18-25-28-31-70-29-55-85-off-c",
+    "sim/vcs/8-18-25-28-31-70-29-55-85-off-r",
+    "sim/verilator/8-18-25-70-29-72-85-on-c",
+    "base-28-64-i0-e52-r",
+    "base-28-64-i1-e52-r",
+    "gap-restore/base-19-38-i1-e85-r",
+    "gap-restore/triple-29-31-i1-e85-c",
+  ];
+  const rows = callTraceMcp(cycleActiveFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench preserves native exhaustion and partial spans for a pulse through enable gaps", {
+  skip: !cyclePulseFixture,
+}, () => {
+  const rules = [
+    "three-19-55-i0-e52-r", "three-29-55-i0-e60-r", "three-29-72-i0-e85-r",
+    "late-19-72-i1-e52-r", "forward/three-19-38-i0-e85", "forward/three-19-69-i0-e85",
+  ];
+  const rows = callTraceMcp(cyclePulseFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench preserves native exhaustion when the enable reopens beyond the comparison range", {
+  skip: !cycleResumeFixture,
+}, () => {
+  const rules = [
+    "raw1-a80-b0-r", "raw1-a81-b75-r", "raw1-a84-b83-r",
+    "raw1-a85-b0-r", "raw1-a90-b0-r",
+    "reconvergence-wide/raw0-a69-b0-r-p5-d0-e79",
+    "reconvergence-wide/raw0-a70-b0-c-p3-d0-e74",
+    "reconvergence-wide/raw0-a71-b0-r-p5-d0-e74",
+    "reconvergence-wide/raw0-a74-b0-r-p3-d0-e74",
+    "reconvergence-wide/raw0-a74-b0-c-p10-d0-e74",
+  ];
+  const rows = callTraceMcp(cycleResumeFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const records = result => ({
+    differences: result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]),
+    exhaustions: result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+      [side, startFs, endFs, startTick]),
+  });
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(records(workbench), records(native), rule);
+  }
+});
+
+test("Workbench preserves native differences and exhaustion across enable gaps", {
+  skip: !cycleEnableGapFixture,
+}, () => {
+  const rules = [
+    "g0-gap0-21-off-c", "g0-gap1-29-on-c", "g0-gap1-29-on-r",
+    "g1-gap0-18-on-c", "g1-gap2-41-off-r", "g4-gap2-38-on-c",
+    "onset/e18-s19-c", "onset/e28-s29-r",
+    "truncated/late-29-0-i0-e52", "short/q15-tail0-e34",
+    "soc/titan-0-c", "soc/titan-2-r", "soc/nova-0-c", "soc/nova-2-r",
+  ];
+  const rows = callTraceMcp(cycleEnableGapFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const exhaustions = result => result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+    [side, startFs, endFs, startTick]);
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    const differences = result => result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(differences(workbench), differences(native), rule);
+    assert.deepEqual(exhaustions(workbench), exhaustions(native), rule);
+  }
+});
+
+test("Workbench compares multi-enable cycles whose data settles during the first enable", {
+  skip: !cycleBoundaryFixture,
+}, () => {
+  const rules = ["early-t16", "f3-t28-w2c", "f3-t28-w2r", "multi-wide-2-w3"];
+  const rows = callTraceMcp(cycleBoundaryFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + "/rule.nce" }],
+  ]));
+  const differences = ({ differences }) => differences.map(row => [
+    row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    row.referenceValue, row.candidateValue,
+  ]);
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(differences(workbench), differences(native), rule);
+    assert.deepEqual(workbench.conditionExhaustions, native.conditionExhaustions, rule);
+  }
+});
+
+test("Workbench matches synchronized condition transitions and condition exhaustion", {
+  skip: !changingGateFixture,
+}, () => {
+  const rules = [
+    "cycle2-8-10", "clockh-8-10", "clocks-16-18", "extra-constant-cycle2",
+    "extra-change-clockh", "extra-early-clocks", "end-three-26-clock0",
+    "extra-reverse-clocksh", "end-three-28-w2",
+  ];
+  const rows = callTraceMcp(changingGateFixture, [
+    ...rules.flatMap(rule => [
+      ["wave_compare", { project: rule + "/rule.ncr", engine: "workbench" }],
+      ["wave_compare", { project: rule + "/rule.nce" }],
+    ]),
+  ], 60000);
+  const differences = result => result.differences.map(row => [
+    row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    row.referenceValue, row.candidateValue,
+  ]);
+  const exhaustions = result => result.conditionExhaustions.map(({ side, startFs, endFs, startTick }) =>
+    [side, startFs, endFs, startTick]);
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.deepEqual(differences(workbench), differences(native), rule);
+    assert.deepEqual(exhaustions(workbench), exhaustions(native), rule);
+  }
+  assert.equal(rows.at(-2).conditionExhaustions[0].startFs, "31000000");
+});
+
+test("Workbench computes synchronized OpenTitan and Nova strobes from the rule file", {
+  skip: !gatedSoCFixture,
+}, () => {
+  const rules = [
+    "cycle-width/rule", "cycle-delay/rule", "setup-four/rule", "same-edge/rule",
+    "nova/cycle-width", "nova/clock-setup", "nova/clock-fall",
+  ];
+  const rows = callTraceMcp(gatedSoCFixture, rules.flatMap(rule => [
+    ["wave_compare", { project: rule + ".ncr", engine: "workbench" }],
+    ["wave_compare", { project: rule + ".nce" }],
+  ]), 60000);
+  const differences = result => result.differences.map(row => [
+    row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    row.referenceValue, row.candidateValue,
+  ]);
+  for (const [index, rule] of rules.entries()) {
+    const [workbench, native] = rows.slice(2 * index, 2 * index + 2);
+    assert.equal(workbench.complete, true, rule);
+    assert.equal(workbench.nativeReport, undefined, rule);
+    assert.deepEqual(differences(workbench), differences(native), rule);
+    assert.deepEqual(workbench.stabilityViolations, native.stabilityViolations, rule);
+    assert.deepEqual(workbench.conditionExhaustions, native.conditionExhaustions, rule);
+  }
+});
+
+test("OpenTitan combined triggers retain the arbiter divergence across sample intervals", {
+  skip: !gatedSoCFixture,
+}, () => {
+  const cases = [
+    ["cycle-width", "370000000", "375000000", undefined],
+    ["cycle-delay", "371000000", "374000000", "371000"],
+    ["setup-four", "371000000", "375000000", "371000"],
+  ];
+  const traces = callTraceMcp(gatedSoCFixture, cases.map(([name]) => [
+    "wave_trace_divergence", {
+      project: name + "/rule.nce", referenceProject: "../titan-reference.waveproj",
+      candidateProject: "../titan-candidate.waveproj",
+    },
+  ]), 180000);
+  for (const [index, [name, start, end, heldAtTick]] of cases.entries()) {
+    const trace = traces[index];
+    assert.deepEqual(trace.issues, [], name);
+    assert.equal(trace.seed.difference.startFs, start, name);
+    assert.equal(trace.seed.difference.endFsExclusive, end, name);
+    assert.equal(trace.earliestUpstream?.pair.candidate,
+      "rv32a_atomic_adapter_tb.dut.selected_hart[0:0]", name);
+    assert.ok(trace.earliestUpstream.evidence.some(event =>
+      event.side === "candidate" && event.tick === "370000" &&
+      event.value === "0" && event.heldAtTick === heldAtTick), name);
+  }
+});
+
+test("Nova combined triggers verify both packed arbiter layers with flat waveform vectors", {
+  skip: !gatedSoCFixture,
+}, () => {
+  const cases = [
+    ["cycle-width", "65000000", "69000000", undefined],
+    ["clock-setup", "71000000", "75000000", "71000"],
+    ["clock-fall", "70000000", "73000000", "70000"],
+  ];
+  const traces = callTraceMcp(path.join(gatedSoCFixture, "nova"), cases.map(([name]) => [
+    "wave_trace_divergence", {
+      project: name + "-converted.nce", referenceProject: "reference-converted.waveproj",
+      candidateProject: "candidate-converted.waveproj",
+    },
+  ]), 120000);
+  for (const [index, [name, start, end, heldAtTick]] of cases.entries()) {
+    const trace = traces[index];
+    assert.deepEqual(trace.issues, [], name);
+    assert.equal(trace.seed.difference.startFs, start, name);
+    assert.equal(trace.seed.difference.endFsExclusive, end, name);
+    assert.deepEqual(trace.upstream.map(row => row.pair.candidate), [
+      "dual_tag_tb.dut.arbiter_output[37:0]", "dual_tag_tb.dut.i_arbiter.data_o[37:0]",
+    ], name);
+    for (const row of trace.upstream) {
+      assert.deepEqual(row.evidence.map(event => [event.side, event.tick, event.heldAtTick]), [
+        ["reference", "65000", heldAtTick], ["candidate", "65000", heldAtTick],
+      ], name);
+    }
+  }
+});
+
+test("native VCS FSDB keeps packed struct members under their owning scopes", {
+  skip: !gatedSoCFixture,
+}, () => {
+  const workspace = path.join(gatedSoCFixture, "nova");
+  const arbiter = "dual_tag_tb.dut.arbiter_output";
+  const port = "dual_tag_tb.dut.i_arbiter.data_o";
+  const ref = "01000000010000000000000000000000";
+  const cand = "01000000100000000000000000000000";
+  const find = (scope, value) => ["wave_find_event", {
+    tick: "64000", start: "64000", end: "66000",
+    conditions: [{ signal: scope + ".result[31:0]", value }],
+  }];
+  const [reference, { signals }, { signals: flags }, refOutput, refPort, candidate, candOutput, candPort] =
+    callTraceMcp(workspace, [
+      ["wave_open", { path: "reference.waveproj" }],
+      ["wave_search", { query: "result", limit: 64 }],
+      ["wave_search", { query: "NV", limit: 64 }],
+      find(arbiter, ref), find(port, ref),
+      ["wave_open", { path: "candidate.waveproj" }],
+      find(arbiter, cand), find(port, cand),
+    ]);
+  assert.equal(reference.backend, "native-fsdb");
+  assert.equal(candidate.backend, "native-fsdb");
+  for (const scope of [arbiter, port]) {
+    assert.equal(signals.filter(signal => signal.scope === scope && signal.name === "result[31:0]").length, 1);
+    assert.equal(flags.filter(signal => signal.scope === scope + ".status" && signal.name === "NV").length, 1);
+  }
+  assert.equal(signals.filter(signal => signal.scope === "dual_tag_tb.dut" && signal.name === "result[31:0]").length, 0);
+  for (const [event, value] of [[refOutput, ref], [refPort, ref], [candOutput, cand], [candPort, cand]])
+    assert.deepEqual(event, { tick: "65000", values: [value] });
+});
+
+test("Nova native FSDB traces elaborated struct fields and distinguishes anchor samples", {
+  skip: !gatedSoCFixture,
+}, () => {
+  const workspace = path.join(gatedSoCFixture, "nova");
+  const paths = [
+    "dual_tag_tb.dut.arbiter_output.result[31:0]",
+    "dual_tag_tb.dut.i_arbiter.data_o.result[31:0]",
+  ];
+  const cases = [
+    ["cycle-width", "65000", undefined],
+    ["clock-setup", "71000", "71000"],
+    ["clock-fall", "70000", "70000"],
+  ];
+  const [opened, traced, ...reports] = callTraceMcp(workspace, [
+    ["wave_open", { path: "reference.waveproj" }],
+    ["wave_trace_context", {
+      signal: "dual_tag_tb.dut.result_o", tick: "71000", historyStart: "60000", output: "trace",
+    }],
+    ...cases.map(([name]) => ["wave_trace_divergence", {
+      project: name + ".nce", referenceProject: "reference.waveproj", candidateProject: "candidate.waveproj",
+    }]),
+  ], 120000);
+  assert.equal(opened.backend, "native-fsdb");
+  const context = traced.context;
+  const graph = context.temporalTrace;
+  assert.equal(context.provider.sampling, "orderedChanges");
+  const packed = context.observations.filter(({ aggregateHistory }) => aggregateHistory === "fsdbMemberChanges");
+  assert.deepEqual(packed.map(({ waveformSignal }) => waveformSignal), [
+    "dual_tag_tb.dut.arbiter_output", "dual_tag_tb.dut.i_arbiter.data_o",
+  ]);
+  const expected = [
+    ...["000000", "100000", "110000", "111000", "111100", "111110", "111111",
+      "011111", "001111", "000111", "000011", "000001"].map(flags => "1".repeat(32) + flags),
+    "01000000010000000000000000000000" + "000001",
+  ];
+  for (const observed of packed) {
+    assert.equal(observed.width, 38);
+    assert.equal(observed.value, expected.at(-1));
+    assert.deepEqual(observed.history.filter(({ tick }) => tick === "65000").map(({ value }) => value),
+      expected);
+  }
+  const scope = node => context.waveformBindings[node.signal + ":" + (node.bit ?? "")];
+  assert.ok(graph.edges.some(({ source, target }) =>
+    scope(graph.nodes[source]) === paths[1] && scope(graph.nodes[target]) === paths[0]));
+  for (const [index, [name, tick, heldAtTick]] of cases.entries()) {
+    const report = reports[index];
+    assert.equal(report.seed.difference.nativeCode, 510, name);
+    assert.equal(report.complete, false, name);
+    assert.deepEqual(report.upstream.map(row => row.pair.candidate), paths, name);
+    for (const row of report.upstream) {
+      assert.equal(row.sampleSource, "nativeDifferenceStart", name);
+      assert.equal(row.difference.nativeCode, undefined, name);
+      assert.equal(row.difference.startFs, tick + "000", name);
+      assert.equal(row.difference.endFsExclusive, row.difference.startFs, name);
+      assert.deepEqual(row.evidence.map(event => [event.side, event.tick, event.heldAtTick]), [
+        ["reference", "65000", heldAtTick], ["candidate", "65000", heldAtTick],
+      ], name);
+    }
+  }
+});
+
+const structSlotFixture = process.env.WAVE_TEST_VCS_FSDB_STRUCT_SLOT;
+test("Nova native FSDB keeps the aggregate order unknown with delta dumping disabled", {
+  skip: !structSlotFixture,
+}, () => {
+  const [, trace] = callTraceMcp(structSlotFixture, [
+    ["wave_open", { path: "slot.waveproj" }],
+    ["wave_trace_context", {
+      signal: "dual_tag_tb.dut.result_o", tick: "65000", historyStart: "60000", output: "trace",
+    }],
+  ]);
+  assert.equal(trace.context.provider.sampling, "waveformChanges");
+  const packed = trace.context.observations.filter(({ aggregateHistory }) => aggregateHistory === "fsdbMemberChanges");
+  assert.equal(packed.length, 2);
+  for (const observed of packed)
+    assert.deepEqual(observed.history.filter(({ tick }) => tick === "65000").map(({ value }) => value),
+      [undefined, "01000000010000000000000000000000000001"]);
+});
+
+const groupedRegression = process.env.WAVE_TEST_OPENTITAN_REGRESSION_GROUP;
+test("OpenTitan groups common RTL edits across VCS seeds with per-seed reference waveforms", {
+  skip: !groupedRegression,
+}, () => {
+  const request = options => ["wave_regression_triage", { path: "opentitan.json", ...options }];
+  const [listing] = callTraceMcp(groupedRegression, [request()]);
+  const group = listing.groups.find(({ label }) => label.endsWith(".RoundRobinPointerWins_A"));
+  assert.ok(group.failures.length > 2);
+  const [report, bounded] = callTraceMcp(groupedRegression, [
+    request({ group: group.key }),
+    request({ group: group.key, maxRuns: 1 }),
+  ], 90000);
+  assert.equal(report.totalFailures, group.failures.length);
+  assert.deepEqual(report.runs.map(({ seed, candidateFailureFs }) => [seed, candidateFailureFs]),
+    [["1", "375000000"], ["42", "275000000"]]);
+  assert.deepEqual(report.omittedRuns, []);
+  const boundary = report.runs[0].dutBoundary;
+  assert.equal(boundary.assessment, "internalDivergenceWithPartialInputCoverage");
+  assert.equal(boundary.inputCoverage, false);
+  assert.ok(boundary.issues.some(issue => issue.port.candidate.endsWith(".atomic_req_i")));
+  const [change] = report.changes;
+  assert.ok(change.file.endsWith("/rv32a_atomic_adapter.sv"));
+  assert.equal(change.reference.start, 408);
+  assert.equal(change.runCount, 2);
+  assert.equal(change.seedCount, 2);
+  assert.ok(change.reports.every(row => row.dutLocation === "withinDut"));
+  assert.deepEqual(bounded.omittedRuns, ["OpenTitan arbiter seed 42"]);
+  assert.equal(bounded.changes[0].runCount, 1);
+});
+
+test("OpenTitan regression correlates a waveform difference with the changed unsampled RTL driver", {
+  skip: !openTitanRegression,
+}, () => {
+  const [report] = callTraceMcp(openTitanRegression, [
+    ["wave_regression_triage", {
+      path: "opentitan.json",
+      failure: { run: "OpenTitan arbiter", record: 6 },
+    }],
+  ], 60000);
+  assert.equal(report.candidateFailureFs, "375000000");
+  assert.equal(report.divergence.earliestUpstream.pair.candidate,
+    "rv32a_atomic_adapter_tb.dut.selected_hart[0:0]");
+  assert.deepEqual(report.designChanges.issues, []);
+  assert.equal(report.designChanges.matches.length, 1);
+  const [change] = report.designChanges.matches;
+  assert.ok(change.file.endsWith("/rv32a_atomic_adapter.sv"));
+  assert.deepEqual(change.hunk, {
+    reference: { start: 408, count: 1 },
+    candidate: { start: 408, count: 1 },
+  });
+  assert.ok(change.evidence.some(row => row.side === "candidate" &&
+    row.source === "idx" && row.tick === "370000" && row.support === "unobservedOperand"));
+});
+
+function callTraceMcp(workspace, calls, timeout = 20000, env = process.env) {
   const child = spawnSync(process.execPath, [path.resolve(__dirname, "../dist/mcp-headless.js"), workspace], {
     input: calls.map(([name, args], id) =>
       JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })
@@ -1393,6 +8214,7 @@ function callTraceMcp(workspace, calls, timeout = 20000) {
     encoding: "utf8",
     maxBuffer: 8 * 1024 * 1024,
     timeout,
+    env,
   });
   assert.equal(child.status, 0, child.error || child.stderr);
   const values = child.stdout.trim().split("\n").map((line, index) => {

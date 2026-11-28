@@ -13,7 +13,8 @@ import type {
   DesignSession,
   VerilatorArtifacts,
 } from "./kdb";
-import { codeOnly, simpleAssignmentMacro } from "./rtl-selection";
+import { codeOnly, simpleAssignmentMacro, synchronousCallEnd } from "./rtl-selection";
+import { sampledUnpackedMember, type LocalOperandShape } from "./rtl-execution";
 import {
   portSources,
   type AssignmentValue,
@@ -63,10 +64,13 @@ interface AstNode {
   modName?: string;
   varType?: string;
   isParam?: boolean;
+  isFuncReturn?: boolean;
   direction?: string;
   modVarp?: string;
   varp?: string;
+  taskp?: string;
   dtypep?: string;
+  refDTypep?: string;
   cellp?: string;
   ifacep?: string;
   modportp?: string;
@@ -76,6 +80,7 @@ interface AstNode {
   edgeType?: string;
   rhsp?: AstNode[];
   pinsp?: AstNode[];
+  argsp?: AstNode[];
   exprp?: AstNode[];
   valuep?: AstNode[];
   fromp?: AstNode[];
@@ -83,6 +88,7 @@ interface AstNode {
   widthConst?: number;
   declRange?: string;
   range?: string;
+  signed?: boolean;
   declElWidth?: number;
   stmtsp?: AstNode[];
   itemsp?: AstNode[];
@@ -139,6 +145,7 @@ function packedPortConstant(expression: AstNode) {
 
 function packedPortSelection(
   expression: AstNode,
+  implicitRange?: [number, number],
 ): Pick<DesignPortEndpoint, "bit" | "range"> | undefined {
   if (expression.type === "VARREF") return {};
   if (expression.type !== "SEL" || (expression.declElWidth ?? 1) !== 1)
@@ -148,14 +155,14 @@ function packedPortSelection(
   const width = expression.widthConst;
   if (
     !index ||
-    !range ||
+    (!range && !implicitRange) ||
     width === undefined ||
     !Number.isSafeInteger(width) ||
     width < 1
   )
     return undefined;
   const offset = Number.parseInt(index[1], 16);
-  const [left, right] = range.slice(1).map(Number);
+  const [left, right] = range ? range.slice(1).map(Number) : implicitRange!;
   if (
     !Number.isSafeInteger(left) ||
     !Number.isSafeInteger(right) ||
@@ -234,6 +241,8 @@ export class VerilatorDesign implements DesignSession {
   private definitionsByName = new Map<string, AstNode | null>();
   private interfaceTypes = new Map<string, AstNode>();
   private packedRanges = new Map<string, [number, number]>();
+  private arrayTypes = new Map<string, AstNode>();
+  private integralTypes = new Map<string, LocalOperandShape & { width: number; twoState: boolean }>();
   private scopes = new Map<string, Scope>();
   private roots: Scope[] = [];
   private contents = new WeakMap<AstNode, Contents>();
@@ -301,6 +310,17 @@ export class VerilatorDesign implements DesignSession {
   ) {
     this.path = filename;
     for (const type of types) {
+      if (type.type === "BASICDTYPE" && type.addr &&
+          /^(?:bit|logic|reg|byte|shortint|int|longint|integer|time)$/.test(type.keyword ?? "")) {
+        const bounds = /^(-?\d+):(-?\d+)$/.exec(type.range ?? "");
+        if (type.range && !bounds) continue;
+        const range: [number, number] | undefined = bounds ? [Number(bounds[1]), Number(bounds[2])] : undefined;
+        const width = range ? Math.abs(range[0] - range[1]) + 1 : 1;
+        if ((!range || range.every(Number.isSafeInteger)) && Number.isSafeInteger(width) && width <= 4096)
+          this.integralTypes.set(type.addr, { width, range, signed: type.signed === true, twoState: type.keyword === "bit" });
+      }
+      if (type.addr && (type.type === "PACKARRAYDTYPE" || type.type === "UNPACKARRAYDTYPE"))
+        this.arrayTypes.set(type.addr, type);
       if (type.type === "IFACEREFDTYPE" && type.addr)
         this.interfaceTypes.set(type.addr, type);
       if (
@@ -743,6 +763,15 @@ export class VerilatorDesign implements DesignSession {
     });
   }
 
+  liveScopeAliases(instance: string) {
+    const top = this.top.record.fullname;
+    if (instance !== top && !instance.startsWith(top + ".")) return [];
+    const suffix = instance.slice(top.length);
+    const module = rtlName(this.top.definition);
+    return [...new Set([module + suffix, "TOP." + module + suffix, "TOP" + suffix])]
+      .filter((name) => name !== instance);
+  }
+
   private lookup(fullname: string): Scope | undefined {
     const found = this.scopes.get(fullname);
     if (found) return found;
@@ -786,6 +815,7 @@ export class VerilatorDesign implements DesignSession {
       parameter && node.valuep?.length === 1
         ? packedPortConstant(node.valuep[0])
         : undefined;
+    const packedDimensions = this.packedDimensionsFor(node.dtypep, name);
     return {
       ...parent.record,
       ...this.location(node.loc),
@@ -797,13 +827,121 @@ export class VerilatorDesign implements DesignSession {
           : "npiReg",
       module: rtlName(parent.definition),
       packedRange: node.dtypep && this.packedRanges.get(node.dtypep),
+      packedSigned: node.dtypep ? this.integralTypes.get(node.dtypep)?.signed : undefined,
+      ...(packedDimensions && { packedDimensions }),
       ...(value && { parameterValue: value }),
     };
   }
 
-  async executionStatements(instance: string, signal: string) {
+  private packedDimensionsFor(type: string | undefined, name: string) {
+    const selectors = [...name.matchAll(/\[(-?\d+)\]/g)].map(match => Number(match[1]));
+    let unpacked = 0;
+    const dimensions: [number, number][] = [];
+    while (type && dimensions.length <= 8) {
+      const array = this.arrayTypes.get(type);
+      if (!array) {
+        const inner = this.packedRanges.get(type);
+        if (!inner || !dimensions.length || selectors.length !== unpacked) return;
+        return [...dimensions, inner];
+      }
+      const match = /^\[(-?\d+):(-?\d+)\]$/.exec(array.declRange ?? "");
+      if (!match || !array.refDTypep || array.refDTypep === type) return;
+      const range: [number, number] = [Number(match[1]), Number(match[2])];
+      if (!range.every(Number.isSafeInteger)) return;
+      if (array.type === "UNPACKARRAYDTYPE") {
+        const index = selectors[unpacked++];
+        if (dimensions.length || index === undefined || index < Math.min(...range) || index > Math.max(...range)) return;
+      } else dimensions.push(range);
+      type = array.refDTypep;
+    }
+  }
+
+  private sampledIntegralType(type?: string, unpackedIndices: number[] = []): (LocalOperandShape & { width: number }) | undefined {
+    if (unpackedIndices.length > 8) return;
+    const unpackedRanges: [number, number][] = [];
+    for (const index of unpackedIndices) {
+      const array = type && this.arrayTypes.get(type);
+      if (!array || array.type !== "UNPACKARRAYDTYPE") return;
+      const range = /^\[(-?\d+):(-?\d+)\]$/.exec(array.declRange ?? "");
+      if (!range) return;
+      const bounds: [number, number] = [Number(range[1]), Number(range[2])];
+      if (!bounds.every(Number.isSafeInteger) || index < Math.min(...bounds) || index > Math.max(...bounds)) return;
+      unpackedRanges.push(bounds);
+      type = array.refDTypep;
+    }
+    let multiplier = 1;
+    const root = type && this.arrayTypes.get(type);
+    const visited = new Set<string>();
+    const dimensions: [number, number][] = [];
+    while (type && !visited.has(type)) {
+      const basic = this.integralTypes.get(type);
+      if (basic) {
+        const { twoState, ...scalar } = basic;
+        const unpacked: LocalOperandShape["unpacked"] = unpackedRanges.length === 1
+          ? { range: unpackedRanges[0], twoState }
+          : unpackedRanges.length > 1 ? { dimensions: unpackedRanges, twoState } : undefined;
+        if (!root) return { ...scalar, ...(unpacked && { unpacked }) };
+        if (basic.range) dimensions.push(basic.range);
+        const width = basic.width * multiplier;
+        if (width > 4096 || dimensions.length > 8) return;
+        return {
+          width,
+          signed: root.signed === true,
+          ...(unpacked && { unpacked }),
+          ...(dimensions.length === 1 ? { range: dimensions[0] } : { dimensions }),
+        };
+      }
+      const array = this.arrayTypes.get(type);
+      const range = /^\[(-?\d+):(-?\d+)\]$/.exec(array?.declRange ?? "");
+      if (array?.type !== "PACKARRAYDTYPE" || !range || dimensions.length >= 8) return;
+      const bounds: [number, number] = [Number(range[1]), Number(range[2])];
+      if (!bounds.every(Number.isSafeInteger)) return;
+      dimensions.push(bounds);
+      multiplier *= Math.abs(bounds[0] - bounds[1]) + 1;
+      if (!Number.isSafeInteger(multiplier) || multiplier > 4096) return;
+      visited.add(type);
+      type = array.refDTypep;
+    }
+  }
+
+  liveSignalShapes(values: Readonly<Record<string, string>>) {
+    const shapes = new Map<string, LocalOperandShape>();
+    const root = this.top.record.fullname;
+    for (const [name, bits] of Object.entries(values)) {
+      const separator = name.lastIndexOf(".");
+      if (separator < 0) continue;
+      const instance = name.slice(0, separator);
+      const signal = name.slice(separator + 1);
+      const element = sampledUnpackedMember(signal);
+      const candidates = new Set([instance]);
+      if (instance === "TOP") candidates.add(root);
+      else if (instance.startsWith("TOP.")) {
+        candidates.add(root + instance.slice(3));
+        candidates.add(instance.slice(4));
+      }
+      const declarations = [...candidates].flatMap(candidate => {
+        const scope = this.lookup(candidate);
+        if (!scope) return [];
+        const owner = scope.node.type === "CELL" ? scope.definition : scope.node;
+        return [...(owner.stmtsp ?? []), ...(owner.itemsp ?? [])]
+          .filter(node => node.type === "VAR" && !node.isTemp &&
+            (rtlName(node) === signal || rtlName(node) === element?.name));
+      });
+      if (declarations.length !== 1) continue;
+      const declaration = declarations[0];
+      const indices = rtlName(declaration) === signal ? undefined : element?.indices;
+      const type = this.sampledIntegralType(declaration.dtypep, indices);
+      if (type?.width === bits.length) {
+        const { width: _, ...shape } = type;
+        shapes.set(name, shape);
+      }
+    }
+    return shapes;
+  }
+
+  async executionStatements(instance: string, signal: string, designInstance = instance, captureLocals = false) {
     const scope =
-      this.lookup(instance) ?? this.lookup(instance.replace(/^TOP\./, ""));
+      this.lookup(designInstance) ?? this.lookup(designInstance.replace(/^TOP\./, ""));
     const variable = scope && this.scopeContents(scope).variables.get(signal);
     if (!scope || !variable?.addr)
       throw Error(
@@ -811,7 +949,34 @@ export class VerilatorDesign implements DesignSession {
       );
 
     const statements = [];
-    const processKinds = new Set(["ALWAYS", "INITIAL", "FINAL"]);
+    const processKinds = new Set(["ALWAYS", "INITIAL", "FINAL", "TASK", "FUNC"]);
+    const localsIn = (owner: AstNode, blocks: AstNode[], target: AstNode) => {
+      if (!captureLocals || (owner.type !== "TASK" && owner.type !== "FUNC") ||
+          !owner.name || !/^[A-Za-z_$][\w$]{0,127}$/.test(owner.name))
+        return;
+      const declarations = new Map<string, AstNode>();
+      for (const block of [owner, ...blocks])
+        for (const decl of [...(block.stmtsp ?? []), ...(block.varsp ?? [])])
+          if (decl.type === "VAR" && decl.name) declarations.set(decl.name, decl);
+      const use = this.sourcePosition(target.loc);
+      const entries = [...declarations].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).flatMap(([name, decl]) => {
+        if (decl.isFuncReturn || decl.isParam || decl.isTemp || !/^[A-Za-z_][\w$]{0,127}$/.test(name))
+          return [];
+        const at = this.sourcePosition(decl.loc);
+        if (!at.file || at.file !== use.file || at.line > use.line ||
+            (at.line === use.line && at.column >= use.column))
+          return [];
+        const type = this.sampledIntegralType(decl.dtypep);
+        if (!type || type.width < 1 || type.width > 4096) return [];
+        return [[name, type] as const];
+      }).slice(0, 64);
+      if (entries.length) return {
+        routine: owner.name,
+        names: entries.map(([name]) => name),
+        widths: Object.fromEntries(entries.map(([name, type]) => [name, type.width])),
+        shapes: Object.fromEntries(entries.map(([name, { width: _, ...shape }]) => [name, shape])),
+      };
+    };
     const beginSite = (body?: AstNode) => {
       const first = body?.stmtsp?.[0];
       if (body?.type !== "BEGIN" || !first) return undefined;
@@ -821,21 +986,27 @@ export class VerilatorDesign implements DesignSession {
       };
     };
     type BeginSite = NonNullable<ReturnType<typeof beginSite>>;
+    const container = scope.node.type === "CELL" ? scope.definition : scope.node;
     const pending =
-      (scope.node.type === "CELL" ? scope.definition : scope.node).stmtsp?.map(
+      [...(container.stmtsp ?? []), ...(container.itemsp ?? [])].map(
         (node) => ({
           node,
           process: undefined as AstNode | undefined,
           statement: true,
           branches: [] as BeginSite[],
+          blocks: [] as AstNode[],
         }),
-      ) ?? [];
+      );
     const visited = new Set<AstNode>();
     while (pending.length) {
-      const { node, process, statement, branches } = pending.pop()!;
-      if (visited.has(node) || isHierarchyNode(node)) continue;
+      const { node, process, statement, branches, blocks } = pending.pop()!;
+      if (visited.has(node) ||
+          (isHierarchyNode(node) && !(captureLocals && process && node.type === "BEGIN")))
+        continue;
       visited.add(node);
       const owner = processKinds.has(node.type) ? node : process;
+      const lexicalBlocks = owner === node ? [] :
+        captureLocals && owner && node.type === "BEGIN" ? [...blocks, node] : blocks;
       if (owner && node.type.startsWith("ASSIGN")) {
         const [target, ...others] = node.lhsp ?? [];
         if (
@@ -856,6 +1027,7 @@ export class VerilatorDesign implements DesignSession {
             operator: statement ? this.sourcePosition(node.loc) : undefined,
             processBody: beginSite(owner.stmtsp?.[0]),
             branches,
+            frameLocals: localsIn(owner, lexicalBlocks, target),
           });
         }
       }
@@ -875,6 +1047,7 @@ export class VerilatorDesign implements DesignSession {
             process: owner,
             statement,
             branches: branch ? [...branches, branch] : branches,
+            blocks: lexicalBlocks,
           });
         }
       }
@@ -900,7 +1073,7 @@ export class VerilatorDesign implements DesignSession {
     const id = (identity: unknown[]) =>
       createHash("sha256").update(JSON.stringify(identity)).digest("hex");
     return ordered.map(
-      ({ source, process, kind, operator, processBody, branches }) => {
+      ({ source, process, kind, operator, processBody, branches, frameLocals }) => {
         const sourceFile = contents.get(source.file);
         const processFile = contents.get(process.file);
         const lineText = sourceFile?.lines[source.line - 1];
@@ -994,6 +1167,7 @@ export class VerilatorDesign implements DesignSession {
           process: { ...process, sha256: processFile.sha256 },
           operator: macro ? source : operator,
           ...(macro ? { macro } : {}),
+          ...(!macro && frameLocals && operator ? { frameLocals } : {}),
           processBody: adjustEntry(processBody),
           branches: branches.length ? branches.map(adjustEntry) : undefined,
           processId: id([
@@ -1015,6 +1189,131 @@ export class VerilatorDesign implements DesignSession {
     );
   }
 
+  async executionCallSites(
+    instance: string,
+    statements: readonly { process?: { file: string; line: number; column: number } }[],
+  ) {
+    const scope = this.lookup(instance) ?? this.lookup(instance.replace(/^TOP\./, ""));
+    const items = scope && [...(scope.definition.stmtsp ?? []), ...(scope.definition.itemsp ?? [])];
+    if (!items?.length) return [];
+    const routines = new Map(items.filter(node => node.addr &&
+      (node.type === "TASK" || node.type === "FUNC")).map(node => [node.addr!, node]));
+    const sourceKey = (position: { file: string; line: number; column: number }) =>
+      JSON.stringify([position.file, position.line, position.column]);
+    const selected = new Set(statements.flatMap(({ process }) => process ? [sourceKey(process)] : []));
+    if (![...routines.values()].some(node => selected.has(sourceKey(this.sourcePosition(node.loc)))))
+      return [];
+
+    const sources = new Map<string, Promise<{ text: string; lexical: string; offsets: number[]; sha256: string } | undefined>>();
+    const sourceFile = (file: string) => {
+      let read = sources.get(file);
+      if (!read) {
+        read = fs.readFile(file).then(bytes => {
+          const text = bytes.toString("utf8");
+          return {
+            text, lexical: codeOnly(text),
+            offsets: [0, ...Array.from(text.matchAll(/\n/g), match => match.index + 1), text.length],
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+          };
+        }, () => undefined);
+        sources.set(file, read);
+      }
+      return read;
+    };
+    const suspendsOrEscapes = new Set([
+      "AWAIT", "DELAY", "EVENTCONTROL", "WAIT", "WAITFORK", "FORK", "DISABLE", "DISABLEFORK",
+      "METHODCALL", "CMETHODCALL", "CCALL", "NEW", "NEWCOPY", "NEWEXPR",
+    ]);
+    const statementFields = new Set(["stmtsp", "thensp", "elsesp", "bodysp"]);
+    const positionOffset = (offsets: number[], line: number, column: number) =>
+      column > 0 && offsets[line - 1] + column - 1 < offsets[line]
+        ? offsets[line - 1] + column - 1 : -1;
+    const siteFor = async (owner: AstNode, statement: AstNode, call: AstNode, target: AstNode) => {
+      const callee = target.name ?? "";
+      if (call.name !== callee || call.dotted ||
+          (call.argsp ?? []).some(arg => arg.type !== "ARG" || arg.name ||
+            arg.exprp?.length !== 1 || !["VARREF", "CONST"].includes(arg.exprp[0].type)))
+        return;
+      const assignment = statement.type !== "STMTEXPR";
+      const position = this.sourcePosition(call.loc);
+      const startPosition = this.sourcePosition(assignment ? statement.lhsp?.[0]?.loc : statement.loc);
+      if (!position.file || position.file !== startPosition.file) return;
+      const data = await sourceFile(position.file);
+      if (!data) return;
+      const start = positionOffset(data.offsets, startPosition.line, startPosition.column);
+      const callOffset = positionOffset(data.offsets, position.line, position.column);
+      if (start < 0 || callOffset < start ||
+          !synchronousCallEnd(data.lexical, start, callOffset, callee, assignment))
+        return;
+      const ownerPosition = this.sourcePosition(owner.loc);
+      const ownerSource = ownerPosition.file === position.file ? data : undefined;
+      const ownerOffset = ownerSource && positionOffset(ownerSource.offsets, ownerPosition.line, ownerPosition.column);
+      const edge = ownerOffset !== undefined && ownerOffset >= 0
+        ? /^(?:always|always_ff)\s*@\s*\(\s*((?:pos|neg)edge\s+[A-Za-z_][\w$]*)\s*\)/.exec(data.lexical.slice(ownerOffset))?.[1]
+        : undefined;
+      return {
+        ...position, sha256: data.sha256,
+        startLine: startPosition.line, startColumn: startPosition.column, assignment,
+        caller: owner.name || edge?.replace(/\s+/g, " ") || owner.keyword || owner.type.toLowerCase(),
+        callee,
+      };
+    };
+    type CallSite = NonNullable<Awaited<ReturnType<typeof siteFor>>>;
+    const descriptions = new Map<AstNode, { safe: boolean; calls: { target: AstNode; site?: CallSite }[] }>();
+    for (const owner of items) {
+      if (!["ALWAYS", "INITIAL", "FINAL", "TASK", "FUNC"].includes(owner.type)) continue;
+      const description: NonNullable<ReturnType<typeof descriptions.get>> = {
+        safe: owner.type !== "TASK" && owner.type !== "FUNC" || Boolean(owner.stmtsp?.length), calls: [],
+      };
+      descriptions.set(owner, description);
+      const pending = [{ node: owner, statement: undefined as AstNode | undefined, direct: undefined as AstNode | undefined }];
+      while (pending.length) {
+        const { node, statement, direct } = pending.pop()!;
+        if (suspendsOrEscapes.has(node.type)) description.safe = false;
+        if (node.type === "TASKREF" || node.type === "FUNCREF") {
+          const target = node.taskp && routines.get(node.taskp);
+          const site = target && statement && direct === node
+            ? await siteFor(owner, statement, node, target) : undefined;
+          if (target) description.calls.push({ target, site });
+          if (!site) description.safe = false;
+        }
+        for (const [field, nodes] of Object.entries(node)) {
+          if (!Array.isArray(nodes)) continue;
+          for (const child of nodes) {
+            if (!child?.type) continue;
+            const expression =
+              (node.type === "STMTEXPR" && field === "exprp") ||
+              ((node.type === "ASSIGN" || node.type === "ASSIGNDLY") && field === "rhsp");
+            pending.push({
+              node: child,
+              statement: statementFields.has(field) ? child : expression && statement === node ? node : undefined,
+              direct: expression && statement === node && nodes.length === 1 ? child : undefined,
+            });
+          }
+        }
+      }
+    }
+    const results = new Map<AstNode, { depth: number; selected: boolean } | undefined>();
+    const examine = (routine: AstNode, ancestors = new Set<AstNode>()): { depth: number; selected: boolean } | undefined => {
+      if (results.has(routine)) return results.get(routine);
+      const description = descriptions.get(routine);
+      if (!description?.safe || ancestors.has(routine) || ancestors.size >= 64) return;
+      ancestors.add(routine);
+      const callees = description.calls.map(({ target }) => examine(target, ancestors));
+      ancestors.delete(routine);
+      if (callees.some(result => !result)) return;
+      const depth = 1 + Math.max(0, ...callees.map(result => result!.depth));
+      const result = depth <= 64 ? {
+        depth,
+        selected: selected.has(sourceKey(this.sourcePosition(routine.loc))) || callees.some(entry => entry!.selected),
+      } : undefined;
+      results.set(routine, result);
+      return result;
+    };
+    return [...descriptions.values()].flatMap(({ calls }) =>
+      calls.flatMap(({ target, site }) => site && examine(target)?.selected ? [site] : []));
+  }
+
   async children(fullname = "", all = false) {
     const scope = fullname ? this.lookup(fullname) : undefined;
     const objects = fullname
@@ -1030,6 +1329,14 @@ export class VerilatorDesign implements DesignSession {
       .sort((a, b) =>
         a.fullname.localeCompare(b.fullname, "en", { numeric: true }),
       );
+  }
+
+  async signals(instance: string) {
+    const scope = this.lookup(instance);
+    if (!scope) return [];
+    return [...this.scopeContents(scope).variables]
+      .filter(([, node]) => !node.isParam && node.varType !== "GPARAM" && node.varType !== "LPARAM")
+      .map(([name]) => name);
   }
 
   async instances(module: string) {
@@ -1072,7 +1379,7 @@ export class VerilatorDesign implements DesignSession {
     return undefined;
   }
 
-  private outputSelectIndex(
+  private portSelectIndex(
     child: Scope,
     index: AstNode,
     range: [number, number],
@@ -1095,6 +1402,13 @@ export class VerilatorDesign implements DesignSession {
       }
       const constant = packedPortConstant(node);
       if (constant) return { op: "literal", args: [constant.bits, false] };
+      if (node.type === "EXTEND" || node.type === "EXTENDS") {
+        const input = node.lhsp?.[0];
+        const source = lowerChild(node.lhsp);
+        const type = input?.dtypep && this.integralTypes.get(input.dtypep);
+        if (!source || !type) return undefined;
+        return { op: "cast", args: [type.width, node.type === "EXTENDS", false, source] };
+      }
       if (node.type === "SEL") {
         const source = lowerChild(node.fromp);
         const first = node.lsbp?.[0] && packedPortConstant(node.lsbp[0]);
@@ -1182,23 +1496,70 @@ export class VerilatorDesign implements DesignSession {
       const inside = { instance: child.record.fullname, signal: portName };
       const input = port.direction !== "OUTPUT";
       const output = port.direction !== "INPUT";
+      const extension =
+        !output && ["EXTEND", "EXTENDS"].includes(expression.type) &&
+        expression.lhsp?.length === 1;
+      const actual = extension ? expression.lhsp![0] : expression;
       const ref =
-        expression.type === "SEL" ? expression.fromp?.[0] : expression;
-      const selection = packedPortSelection(expression);
+        actual.type === "SEL" ? actual.fromp?.[0] : actual;
+      const implicitRange =
+        !output && !actual.declRange && ref?.dtypep &&
+        this.packedRanges.get(ref.dtypep);
+      const selection = packedPortSelection(actual, implicitRange || undefined);
       const parent =
         ref?.type === "VARREF" ? this.portParent(child, ref) : undefined;
       const { file, line } = this.location(pin.loc);
+      const fromType = actual.dtypep ? this.integralTypes.get(actual.dtypep) : undefined;
+      const toType = port.dtypep ? this.integralTypes.get(port.dtypep) : undefined;
+      const conversion = extension && fromType && toType &&
+        fromType.width < toType.width
+        ? {
+            fromWidth: fromType.width,
+            toWidth: toType.width,
+            twoState: toType.twoState,
+            signExtend: expression.type === "EXTENDS",
+          }
+        : undefined;
       if (parent && selection && (!requireSource || (file && line >= 1))) {
         const outside = { ...parent, ...selection };
-        if (input) result.links.push({ from: outside, to: inside, file, line });
+        if (input && (!extension || conversion))
+          result.links.push({ from: outside, to: inside, file, line, ...(conversion && { conversion }) });
         if (output)
           result.links.push({ from: inside, to: outside, file, line });
-        continue;
+        if (!extension || conversion) continue;
       }
-      const width = expression.widthConst;
-      const index = expression.lsbp?.[0];
+      const width = actual.widthConst;
+      const index = actual.lsbp?.[0];
       const portRange = port.dtypep && this.packedRanges.get(port.dtypep);
-      const range = /^\[(-?\d+):(-?\d+)\]$/.exec(expression.declRange ?? "");
+      const range = /^\[(-?\d+):(-?\d+)\]$/.exec(actual.declRange ?? "");
+      if (
+        !output && parent && range && actual.type === "SEL" &&
+        actual.declElWidth === 1 && width && index &&
+        (!extension || conversion) && (!requireSource || (file && line >= 1))
+      ) {
+        const bounds: [number, number] = [Number(range[1]), Number(range[2])];
+        const selector = bounds.every(Number.isSafeInteger)
+          ? this.portSelectIndex(child, index, bounds, width)
+          : undefined;
+        if (selector) {
+          const data = selector.operands.findIndex(endpoint =>
+            endpoint.instance === parent.instance && endpoint.signal === parent.signal);
+          const base = data < 0 ? selector.operands.push(parent) - 1 : data;
+          result.links.push({
+            to: inside, file, line,
+            ...(conversion && { conversion }),
+            expression: {
+              operands: selector.operands,
+              value: selector.part
+                ? { op: "indexedPartSelect", args: [base, selector.value, selector.part] }
+                : { op: "bitSelect", args: [base, selector.value] },
+              indexOperands: selector.operands.map((_, index) => index)
+                .filter(index => index !== base || data >= 0),
+            },
+          });
+          continue;
+        }
+      }
       if (
         port.direction === "OUTPUT" &&
         expression.type === "SEL" &&
@@ -1213,7 +1574,7 @@ export class VerilatorDesign implements DesignSession {
       ) {
         const bounds: [number, number] = [Number(range[1]), Number(range[2])];
         const selector = bounds.every(Number.isSafeInteger)
-          ? this.outputSelectIndex(child, index, bounds, width)
+          ? this.portSelectIndex(child, index, bounds, width)
           : undefined;
         if (selector) {
           result.links.push({
@@ -1582,6 +1943,21 @@ export class VerilatorDesign implements DesignSession {
           ),
       ) ?? []
     );
+  }
+
+  async scanPorts(instance: string) {
+    const result = this.resolvePortConnections(instance);
+    const scope = this.lookup(instance);
+    const ports = scope ? [...this.scopeContents(scope).variables].flatMap(([signal, variable]) => {
+      const direction = portDirection(variable);
+      return direction ? [{ instance, signal, direction }] : [];
+    }) : [];
+    return {
+      links: result?.links ?? [],
+      ports,
+      truncated: false,
+      portsIncomplete: !result || !!(result.drivers.size || result.loads.size),
+    };
   }
 
   dispose() {

@@ -3,6 +3,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { displayWaveTick } from "./shared/wave-tick";
 import * as path from "node:path";
 import type * as vscode from "vscode";
 import type { Viewer } from "./viewer";
@@ -240,7 +241,7 @@ export function registerWaveRtlHover(
     const values = await readSignalsAt(viewer.backend, signals, cursor.tick);
     if (!valid() || values.every((value) => value === undefined)) return;
     const unit = cursor.displayScale || viewer.meta.scale;
-    const time = Number((cursor.tick / cursor.displayFactor).toPrecision(15));
+    const time = displayWaveTick(cursor.tick, cursor.displayFactor);
     const markdown = new vscode.MarkdownString();
     markdown.appendMarkdown("**Wave Workbench · 游标 A**\n\n");
     markdown.appendText(

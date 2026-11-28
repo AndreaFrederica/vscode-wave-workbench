@@ -5,10 +5,12 @@
 
 import { isFsdb } from "./backend-selection";
 import { KdbSession } from "./kdb";
-import { declaredSignalName } from "./rtl-trace";
-import { readTraceObservations } from "./rtl-trace-observations";
+import { declaredSignalName, traceSignalScope } from "./rtl-trace";
+import { readTraceObservations, tracePackedSelection } from "./rtl-trace-observations";
 import { type TemporalLimits } from "./rtl-trace-candidates";
 import { LiveTraceSession } from "./rtl-live-trace";
+import { nativeStatementLayout, nativeStatementSites } from "./rtl-execution";
+import { VerilatorDesign } from "./verilator";
 import {
   verifyLiveTraceBuild,
   verifyTraceBuild,
@@ -48,7 +50,7 @@ export function createAnalysisContext<V extends AnalysisView>(
     limits?: TemporalLimits,
   ) {
     const { trace } = result;
-    bindingResult ??= await bindTraceObservations(viewer, result);
+    bindingResult ??= await bindTraceObservations(viewer, result, undefined, operation);
     const observations = (anchor?: string) =>
       readTraceObservations(
         viewer.backend,
@@ -60,6 +62,7 @@ export function createAnalysisContext<V extends AnalysisView>(
         traceSignedness(trace),
         operation,
         anchor,
+        bindingResult.packedBindings,
       );
     const context = (
       evidence: Awaited<ReturnType<typeof readTraceObservations>>,
@@ -153,19 +156,30 @@ export function createAnalysisContext<V extends AnalysisView>(
     limits?: TemporalLimits,
     tick?: string,
   ) {
-    const bindingResult = await bindTraceObservations(viewer, result);
+    const bindingResult = await bindTraceObservations(viewer, result, undefined, operation);
     const verification = await verifyWaveTrace(viewer, result);
     operation.throwIfAborted();
     if (live !== getLive()) throw Error("The live simulation session changed.");
     if (viewer.disposed || viewer.kdb !== result.design)
       throw Error("The waveform design changed during live trace sampling.");
     const { trace, instance } = result;
+    const design = result.design;
+    const livePath = (scope: string, name: string) => {
+      const full = scope + "." + name;
+      if (!(design instanceof VerilatorDesign)) return full;
+      return live.sampledPath(
+        full,
+        design.liveScopeAliases(scope).map((alias) => alias + "." + name),
+      );
+    };
     const paths = new Map(
       trace.signals.map((node) => [
         node.id,
-        (node.instance ?? instance) + "." + node.name,
+        livePath(traceSignalScope(node, instance), node.name),
       ]),
     );
+    const packedRoot = result.packedRoot;
+    const packedBit = tracePackedSelection(result.signal).bit;
     const sampled = live.observations(
       paths,
       historyStart,
@@ -173,6 +187,7 @@ export function createAnalysisContext<V extends AnalysisView>(
       bindingResult.bindings,
       tick,
       trace.root,
+      packedRoot && packedBit !== undefined ? { width: packedRoot.width, bit: packedBit } : undefined,
     );
     const buildVerification = verifyLiveTraceBuild(
       result.buildManifest,
@@ -188,11 +203,22 @@ export function createAnalysisContext<V extends AnalysisView>(
       : undefined;
     operation.throwIfAborted();
     if (live !== getLive()) throw Error("The live simulation session changed.");
+    const rootName = packedRoot?.declaration ?? declaredSignalName(result.signal.name);
+    const rootPath = livePath(instance, rootName);
+    const rootObservation = sampled.wholeRoot ?? sampled.observations.find(({ signal }) => signal === trace.root);
+    const statementSites = buildVerification?.status === "matched" && !runtimeMismatches?.length &&
+      rootObservation?.status === "observed"
+      ? nativeStatementSites(trace, trace.root, instance, nativeStatementLayout(rootObservation),
+          new Set(host.workspace.textDocuments.flatMap(document =>
+            document.uri.scheme === "file" && document.isDirty ? [document.uri.fsPath] : [])))
+      : [];
     const { events, coverage: executionCoverage } = live.executionWindow(
-      instance,
-      declaredSignalName(result.signal.name),
+      rootPath.slice(0, -(rootName.length + 1)),
+      rootName,
       historyStart ?? sampled.historyStart,
       sampled.tick,
+      undefined,
+      statementSites,
     );
     const evidence = await traceObservedContext(
       viewer,

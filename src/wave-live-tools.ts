@@ -65,6 +65,8 @@ export async function controlSimulation(
   if (args.action === "resume") return session.resume();
   if (args.action === "stepClock" && typeof args.signal === "string")
     return session.stepClock(args.signal, Number(args.cycles ?? 1), operation);
+  if (args.action === "addSampleSignal" && typeof args.signal === "string")
+    return session.addSampleSignal(args.signal);
   if (
     args.action === "setBreakpoint" &&
     typeof args.signal === "string" &&

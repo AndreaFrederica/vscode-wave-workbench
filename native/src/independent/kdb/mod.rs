@@ -41,6 +41,10 @@ struct Location {
     #[serde(skip_serializing_if = "Option::is_none")]
     packed_range: Option<[i32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    packed_signed: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) packed_dimensions: Vec<[i32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     interface_range: Option<[i32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     interface_width: Option<u32>,
@@ -95,6 +99,8 @@ impl Node {
             instance: self.fullname.clone(),
             parameter_value: None,
             packed_range: None,
+            packed_signed: None,
+            packed_dimensions: Vec::new(),
             interface_range: None,
             interface_width: None,
             interface_two_state: None,
@@ -163,6 +169,18 @@ impl Session {
         match method {
             "kdbChildren" => Ok(json!(self.children(query, false)?)),
             "kdbScopes" => Ok(json!(self.children(query, true)?)),
+            "kdbSignals" => {
+                let index = self.node(query)?;
+                let owner = &self.nodes[index];
+                let view = self.objects.view(owner.unit)?;
+                let mut names: Vec<_> = self.declarations.scope(&view, owner)?
+                    .iter()
+                    .filter(|(_, (_, header))| !matches!(header & 255, 57 | 58))
+                    .map(|(name, _)| name)
+                    .collect();
+                names.sort_unstable();
+                Ok(json!(names))
+            }
             "kdbResolve" => Ok(json!([self.resolve(query)?])),
             "kdbInterfaceMember" => Ok(json!(self.interface_member(query)?)),
             "kdbInterfaceUsers" => Ok(json!(self.interface_users(query)?)),
@@ -391,6 +409,8 @@ impl Session {
             instance: context.map_or(String::new(), |row| row.fullname.clone()),
             parameter_value: None,
             packed_range: None,
+            packed_signed: None,
+            packed_dimensions: Vec::new(),
             interface_range: None,
             interface_width: None,
             interface_two_state: None,
@@ -398,20 +418,20 @@ impl Session {
         }
     }
 
-    pub fn checked_packed_range(
+    pub fn checked_packed_declaration(
         &mut self,
         query: &str,
         instance: &str,
         file: &str,
         line: u32,
-    ) -> Option<[i32; 2]> {
+    ) -> Option<(Option<[i32; 2]>, Vec<[i32; 2]>, Option<bool>)> {
         let location = self.resolve(query).ok()?;
         if location.fullname == query
             && location.instance == instance
             && location.file == file
             && location.line == line
         {
-            location.packed_range
+            Some((location.packed_range, location.packed_dimensions, location.packed_signed))
         } else {
             None
         }
@@ -458,6 +478,8 @@ impl Session {
             position,
             scope,
             packed,
+            packed_signed,
+            packed_dimensions,
             ..
         } = self.resolve_value(index, leaf)?;
         let mut location = self.location(
@@ -477,6 +499,8 @@ impl Session {
                 Some([i32::try_from(left).ok()?, i32::try_from(right).ok()?])
             });
         }
+        location.packed_dimensions = packed_dimensions;
+        location.packed_signed = packed_signed;
         Ok((location, scope.then_some(index)))
     }
 

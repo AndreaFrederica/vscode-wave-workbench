@@ -8,6 +8,7 @@ import type {
   Json,
 } from "../decoder-runtime/types";
 import { transactionFilter } from "../shared/transaction-filter";
+import { protocolTransactionKey } from "../shared/protocol-transaction-key";
 import type { protocolWorkspace } from "./protocol-workspace";
 import { localize } from "../shared/localization";
 
@@ -16,12 +17,13 @@ export function transactionView(
   items: HTMLElement,
   status: HTMLElement,
   instance: DecoderInstance,
-  windowRange: () => [number, number],
+  windowRange: () => [bigint, bigint],
   timeLabel: (tick: string) => string,
-  jump: (tick: number, channel?: string) => void,
-  zoom: (start: number, end: number) => void,
+  jump: (tick: bigint, channel?: string) => void,
+  zoom: (start: bigint, end: bigint) => void,
   persist: () => void,
   queryFilter: (text: string) => void,
+  publishSelection: (key: string, start: string, end: string) => void,
 ) {
   const pane = workspace.attach(instance, draw);
   const details = pane.details;
@@ -41,14 +43,16 @@ export function transactionView(
   root.append(browser);
   let result: DecodeResult | undefined,
     selected = "";
-  const identity = (item: DecoderTransaction) =>
-    JSON.stringify([
-      item.start,
-      item.end,
-      item.label,
-      item.fields?.source,
-      item.fields?.id,
-    ]);
+  const identities = new WeakMap<DecoderTransaction, string>();
+  function identity(item: DecoderTransaction) {
+    let key = identities.get(item);
+    if (key === undefined) {
+      key = protocolTransactionKey(item);
+      identities.set(item, key);
+    }
+    return key;
+  }
+  let pendingSelection: string | undefined;
   function format(value: Json) {
     if (
       typeof value === "number" &&
@@ -82,7 +86,7 @@ export function transactionView(
     const head = document.createElement("div");
     const fit = document.createElement("button");
     fit.textContent = localize("缩放到事务");
-    fit.onclick = () => zoom(Number(item.start), Number(item.end));
+    fit.onclick = () => zoom(BigInt(item.start), BigInt(item.end));
     head.append(title, radix, fit);
     const beats = document.createElement("div");
     beats.className = "transactionBeats";
@@ -90,7 +94,7 @@ export function transactionView(
       const button = document.createElement("button");
       button.textContent = point.label + " @ " + timeLabel(point.tick);
       button.onclick = () =>
-        jump(Number(point.tick), point.channel ?? point.label);
+        jump(BigInt(point.tick), point.channel ?? point.label);
       if (point.fields) {
         const row = document.createElement("div");
         row.append(button);
@@ -135,7 +139,8 @@ export function transactionView(
       details.append(fold);
     }
   }
-  function select(item: DecoderTransaction) {
+  function select(item: DecoderTransaction, synchronized = false) {
+    if (!synchronized) pendingSelection = undefined;
     selected = identity(item);
     const kind = item.kind ?? item.label,
       source = item.fields?.id ?? item.fields?.source;
@@ -154,9 +159,9 @@ export function transactionView(
     const [first, last] = windowRange();
     if (
       points.length &&
-      (Number(item.start) < first || Number(item.end) > last)
+      (BigInt(item.start) < first || BigInt(item.end) > last)
     )
-      zoom(Number(item.start), Number(item.end));
+      zoom(BigInt(item.start), BigInt(item.end));
     const channel = isAxiDecoder(instance.decoderId)
       ? item.kind === "Read"
         ? "read"
@@ -164,14 +169,27 @@ export function transactionView(
           ? "write"
           : points[0]?.channel
       : (points[0]?.channel ?? points[0]?.label);
-    jump(Number(item.start), channel);
+    if (!synchronized) {
+      jump(BigInt(item.start), channel);
+      publishSelection(selected, item.start, item.end);
+    }
+  }
+  function applySelection() {
+    if (pendingSelection === undefined) return false;
+    const matches = result?.transactions.filter(item => identity(item) === pendingSelection);
+    if (matches?.length !== 1) return false;
+    pendingSelection = undefined;
+    pane.revealExplorer();
+    select(matches[0], true);
+    return true;
   }
   function draw(timelineOnly = false) {
     const lineHeight = instance.rowHeight ?? 26;
     items.replaceChildren();
     if (!timelineOnly) streamTree.replaceChildren();
     const [start, end] = windowRange();
-    const rows: number[] = [];
+    const span = Number(end - start);
+    const rows: bigint[] = [];
     const query = search.value.trim().toLowerCase();
     const matchesFilter = transactionFilter(query);
     let current: DecoderTransaction | undefined;
@@ -183,17 +201,17 @@ export function transactionView(
     if (dense) {
       const peak = Math.max(1, ...result.overview.map((bin) => bin.count));
       for (const bin of result.overview) {
-        const a = Number(bin.start),
-          b = Number(bin.end);
-        const left = Math.max(start, a),
-          right = Math.min(end, b);
+        const a = BigInt(bin.start),
+          b = BigInt(bin.end);
+        const left = start > a ? start : a,
+          right = end < b ? end : b;
         if (!bin.count || left >= right) continue;
         const button = document.createElement("button");
         button.className =
           "protocolBin " +
           (bin.errors ? "error" : bin.warnings ? "warning" : "");
-        button.style.left = ((left - start) / (end - start)) * 100 + "%";
-        button.style.width = ((right - left) / (end - start)) * 100 + "%";
+        button.style.left = (Number(left - start) / span) * 100 + "%";
+        button.style.width = (Number(right - left) / span) * 100 + "%";
         button.style.height =
           4 +
           ((lineHeight - 4) * Math.log1p(bin.count)) / Math.log1p(peak) +
@@ -211,8 +229,10 @@ export function transactionView(
     }
     for (const item of result?.transactions ?? []) {
       if (!matchesFilter(item)) continue;
-      const first = Math.max(start, Number(item.start)),
-        last = Math.min(end, Number(item.end));
+      const itemStart = BigInt(item.start);
+      const itemEnd = BigInt(item.end);
+      const first = start > itemStart ? start : itemStart;
+      const last = end < itemEnd ? end : itemEnd;
       if (first > last || (first === last && first !== end)) continue;
       const id = identity(item);
       if (id === selected && pane.active()) current = item;
@@ -250,9 +270,9 @@ export function transactionView(
       button.style.height = lineHeight - 1 + "px";
       button.style.left =
         "min(" +
-        ((first - start) / (end - start)) * 100 +
+        (Number(first - start) / span) * 100 +
         "%, calc(100% - 3px))";
-      button.style.width = ((last - first) / (end - start)) * 100 + "%";
+      button.style.width = (Number(last - first) / span) * 100 + "%";
       button.onclick = () => select(item);
       if (id === selected && pane.active()) {
         current = item;
@@ -263,7 +283,7 @@ export function transactionView(
     if (current && !dense && current.points?.some((p) => p.channel)) {
       const channelRows = new Map<string, number>();
       for (const point of current.points) {
-        const tick = Number(point.tick);
+        const tick = BigInt(point.tick);
         if (tick < start || tick > end || !point.channel) continue;
         if (!channelRows.has(point.channel)) {
           channelRows.set(point.channel, rows.length);
@@ -272,7 +292,7 @@ export function transactionView(
         const marker = document.createElement("button");
         marker.className = "protocolPoint";
         marker.style.top = channelRows.get(point.channel)! * lineHeight + "px";
-        marker.style.left = ((tick - start) / (end - start)) * 100 + "%";
+        marker.style.left = (Number(tick - start) / span) * 100 + "%";
         marker.textContent = point.label;
         marker.title = point.label + " @ " + timeLabel(point.tick);
         marker.onclick = () => jump(tick, point.channel);
@@ -380,6 +400,14 @@ export function transactionView(
       queryFilter(search.value);
   };
   return {
+    selectLinked(key: string, start: bigint, end: bigint) {
+      pendingSelection = key;
+      if (search.value) {
+        search.value = "";
+        queryFilter("");
+      }
+      if (!applySelection()) zoom(start, end);
+    },
     toggle() {
       pane.revealExplorer();
       draw();
@@ -391,7 +419,7 @@ export function transactionView(
     dispose: pane.dispose,
     update(next?: DecodeResult) {
       result = next;
-      draw();
+      if (!applySelection()) draw();
     },
   };
 }

@@ -9,6 +9,1216 @@ const { LiveTraceSession, matchLiveExecution } = require("../dist/rtl-live-trace
 const { LiveWaveHistory } = require("../dist/live-wave-history");
 const { readExecutionEvidence, readExecutionEvidenceBatch } = require("../dist/rtl-execution");
 
+test("Verilator reuses recorded Unix socket replies through replay and resumes new exchanges once", {
+  skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE || process.platform === "win32",
+}, async (t) => {
+  const { startExchangeService } = require("./fixtures/trace/live-exchange-service.cjs");
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-exchange-"));
+  const service = await startExchangeService(path.join(root, "live.sock"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.dispose();
+    session?.disposeWaveHistory();
+    await service.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(6000));
+  async function waitFor(predicate) {
+    for (let i = 0; i < 400; i++) {
+      const status = session.status();
+      if (predicate(status)) return status;
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected a pause or connection error.");
+  }
+  const at = tick => waitFor(status => status.state === "paused" && status.snapshot.tick === String(tick));
+  const breakAt = async tick => request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == " + tick }] });
+  await request("launch", {
+    program, cwd: root, backend: "harness", externalServiceSocket: "live.sock",
+    reverseReplay: true, replayCheckpointInterval: 4,
+  });
+  await request("configurationDone");
+  await breakAt(19);
+  await request("continue");
+  const initial = (await at(19)).snapshot;
+  assert.equal(initial.nextExternalOrdinal, 11);
+  assert.deepEqual(service.requests.filter(entry => entry.tick === "9").map(entry => entry.ordinal), [4, 5]);
+  assert.equal(service.requests.length, 11);
+  assert.equal(service.connections, 1);
+  await assert.rejects(request("waveSaveCheckpoint", {path: "portable"}), /current reverse debug session/);
+  const original = session;
+  for (const fault of ["alter-exchange", "omit-exchange"]) {
+    const file = path.join(root, fault);
+    await fs.writeFile(file, "");
+    await assert.rejects(request("waveReverseToTime", {timeFs: "9000000"}), /external exchange/);
+    await fs.unlink(file);
+    assert.equal(session, original);
+    assert.equal(service.requests.length, 11);
+  }
+  const reply = await request("waveReverseToTime", {timeFs: "9000000"});
+  assert.equal(reply.body.checkpointTick, "8");
+  const restored = (await at(9)).snapshot;
+  assert.equal(restored.nextExternalOrdinal, 6);
+  assert.equal(service.requests.length, 11);
+  await request("continue");
+  assert.deepEqual((await at(19)).snapshot.values, initial.values);
+  assert.equal(service.requests.length, 11);
+  assert.equal(service.connections, 1);
+  await service.disconnect();
+  await breakAt(21);
+  await request("continue");
+  assert.equal((await at(21)).snapshot.nextExternalOrdinal, 12);
+  assert.equal(service.requests.length, 12);
+  assert.equal(service.requests.at(-1).connection, 2);
+  service.dropReply = true;
+  await breakAt(23);
+  await request("continue");
+  assert.match((await waitFor(status => status.state === "error")).failure, /unknown outcome/);
+  assert.deepEqual(service.requests.map(entry => entry.ordinal), Array.from({length: 13}, (_, index) => index));
+});
+
+test("Verilator restores an older durable exchange checkpoint without resending external requests", {
+  skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE || process.platform === "win32",
+}, async (t) => {
+  const { startExchangeService } = require("./fixtures/trace/live-exchange-service.cjs");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-journal-"));
+  const service = await startExchangeService(path.join(root, "live.sock"));
+  const sessions = [];
+  t.after(async () => {
+    for (const session of sessions) {
+      session.dispose();
+      session.disposeWaveHistory();
+    }
+    await service.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const launch = { externalServiceSocket: "live.sock", externalExchangeJournal: "journal" };
+  async function start(options) {
+    const session = await LiveTraceSession.start(program, root, () => {}, undefined, options);
+    sessions.push(session);
+    return session;
+  }
+  async function advance(session, target) {
+    while (Number(session.status().snapshot.tick) < target) {
+      const status = await session.stepSlot();
+      assert.equal(status.state, "paused", status.failure);
+    }
+    return session.status().snapshot;
+  }
+  const original = await start(launch);
+  await advance(original, 8);
+  await original.saveCheckpoint("c8");
+  const first = await advance(original, 19);
+  assert.equal(service.requests.length, 11);
+  original.dispose();
+  const restoredOptions = { ...launch, checkpointPath: "c8" };
+  await assert.rejects(start({ ...restoredOptions, externalServiceSocket: "wrong.sock" }), /matching external exchange journal/);
+  const file = path.join(root, "journal", "0.json.reply");
+  const content = await fs.readFile(file, "utf8");
+  const altered = JSON.parse(content);
+  altered.response = "0000";
+  await fs.writeFile(file, JSON.stringify(altered));
+  await assert.rejects(start(restoredOptions), /differs from its digest/);
+  await fs.writeFile(file, content);
+  const restored = await start(restoredOptions);
+  const competitor = await start(restoredOptions);
+  for (const session of [restored, competitor]) {
+    assert.deepEqual((await advance(session, 19)).values, first.values);
+    await advance(session, 20);
+  }
+  assert.equal(service.requests.length, 11);
+  const outcomes = await Promise.all([restored.stepSlot(), competitor.stepSlot()]);
+  assert.deepEqual(outcomes.map(status => status.state).sort(), ["error", "paused"]);
+  assert.match(outcomes.find(status => status.state === "error").failure, /already reserved/);
+  assert.equal(service.requests.length, 12);
+  assert.equal(new Set(service.requests.map(entry => entry.journalId)).size, 1);
+  const winner = outcomes[0].state === "paused" ? restored : competitor;
+  service.dropReply = true;
+  await advance(winner, 22);
+  assert.match((await winner.stepSlot()).failure, /unknown outcome/);
+  assert.equal((await fs.stat(path.join(root, "journal", "12.json"))).size, 0);
+  const reopened = await start(restoredOptions);
+  await advance(reopened, 22);
+  assert.match((await reopened.stepSlot()).failure, /unknown outcome/);
+  assert.deepEqual(service.requests.map(entry => entry.ordinal), Array.from({length: 13}, (_, index) => index));
+});
+
+test("Verilator recovers an unresolved exchange using a matching service reply", {
+  skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE || process.platform === "win32",
+}, async (t) => {
+  const { startExchangeService } = require("./fixtures/trace/live-exchange-service.cjs");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-lookup-"));
+  const service = await startExchangeService(path.join(root, "live.sock"));
+  const sessions = [];
+  t.after(async () => {
+    for (const session of sessions) {
+      session.dispose();
+      session.disposeWaveHistory();
+    }
+    await service.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const launch = { externalServiceSocket: "live.sock", externalExchangeJournal: "journal", externalExchangeLookup: true };
+  async function start(options) {
+    const session = await LiveTraceSession.start(program, root, () => {}, undefined, options);
+    sessions.push(session);
+    return session;
+  }
+  const original = await start(launch);
+  for (let tick = 1; tick <= 8; tick++) assert.equal((await original.stepSlot()).state, "paused");
+  await original.saveCheckpoint("c8");
+  service.dropReply = true;
+  assert.match((await original.stepSlot()).failure, /unknown outcome/);
+  service.dropReply = false;
+  const restore = { ...launch, checkpointPath: "c8" };
+  for (const map of [() => undefined, row => ({ ...row, tick: "10" }),
+    row => ({ ...row, journalId: "wrong" }), row => ({ ...row, request: "0000" })]) {
+    service.lookupReply = map;
+    const session = await start(restore);
+    assert.match((await session.stepSlot()).failure, /unknown outcome/);
+    assert.equal(service.requests.length, 5);
+    await assert.rejects(fs.stat(path.join(root, "journal", "4.json.reply")), {code: "ENOENT"});
+  }
+  service.lookupReply = row => row;
+  const restored = await start(restore);
+  const result = await restored.stepSlot();
+  assert.equal(result.state, "paused", result.failure);
+  assert.equal(result.snapshot.tick, "9");
+  assert.equal(result.snapshot.values["TOP.result"], "00111101000001001100001000000101");
+  assert.deepEqual(service.requests.map(row => row.ordinal), [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual(service.lookups.map(row => Object.keys(row).sort()),
+    Array.from({length: 5}, () => ["journalId", "lookup", "ordinal"]));
+  restored.dispose();
+  const reopened = await start({...restore, externalExchangeLookup: false});
+  assert.deepEqual((await reopened.stepSlot()).snapshot.values, result.snapshot.values);
+  assert.equal(service.lookups.length, 5);
+  assert.equal(service.requests.length, 6);
+});
+
+test("Verilator preserves asynchronous socket push batches and their collection ticks on replay", {
+  skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_PUSH || process.platform === "win32",
+}, async (t) => {
+  const { startExchangeService } = require("./fixtures/trace/live-exchange-service.cjs");
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_EXTERNAL_PUSH);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-push-"));
+  const service = await startExchangeService(path.join(root, "live.sock"));
+  service.beforeCollect = entry => entry.tick === "9" ? ["ff", "", "000d"] : [];
+  service.afterCollect = entry => entry.tick === "9" ? ["7f"] : [];
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.dispose();
+    session?.disposeWaveHistory();
+    await service.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(6000));
+  const at = async tick => {
+    for (let i = 0; i < 400; i++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot.tick === String(tick)) return status.snapshot;
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected a pause at " + tick);
+  };
+  const breakAt = async tick => request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == " + tick }] });
+  const collectResult = snapshot => Number.parseInt(snapshot.values["TOP.result"], 2);
+  await request("launch", {program, cwd: root, backend: "harness", externalServiceSocket: "live.sock",
+    externalExchangeJournal: "journal", reverseReplay: true, replayCheckpointInterval: 4 });
+  await request("configurationDone");
+  await breakAt(19);
+  await request("continue");
+  await at(19);
+  const op = AbortSignal.timeout(6000);
+  const first = await session.readWavePage(8n, 19n, 20, op);
+  assert.equal(service.collections.length, 10);
+  assert.equal(collectResult(first.samples.find(sample => sample.tick === "9")), 380719858);
+  assert.equal(collectResult(first.samples.find(sample => sample.tick === "11")), 193);
+  assert.equal(collectResult(first.samples.find(sample => sample.tick === "13")), 0);
+  assert.equal(JSON.parse(await fs.readFile(path.join(root, "journal", "4.json.reply"))).response,
+    "00000001ff0000000000000002000d");
+  service.push("a500");
+  const original = session;
+  const fault = path.join(root, "omit-exchange");
+  await fs.writeFile(fault, "");
+  await assert.rejects(request("waveReverseToTime", { timeFs: "9000000" }), /external exchange/);
+  await fs.unlink(fault);
+  assert.equal(session, original);
+  assert.equal((await request("waveReverseToTime", { timeFs: "9000000" })).body.checkpointTick, "8");
+  assert.equal(collectResult(await at(9)), 380719858);
+  await request("continue");
+  await at(19);
+  assert.deepEqual(await session.readWavePage(8n, 19n, 20, op), first);
+  assert.equal(service.collections.length, 10);
+  await breakAt(21);
+  await request("continue");
+  assert.equal(collectResult(await at(21)), 8712);
+  assert.equal(service.collections.length, 11);
+  assert.equal(service.connections, 1);
+});
+
+test("Verilator reconnects numbered pushes without advancing the original collection boundary", {
+  skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_PUSH || process.platform === "win32",
+}, async (t) => {
+  const { startExchangeService } = require("./fixtures/trace/live-exchange-service.cjs");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_EXTERNAL_PUSH);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-push-resume-"));
+  const service = await startExchangeService(path.join(root, "live.sock"));
+  const sessions = [];
+  let serviceOpen = true;
+  t.after(async () => {
+    for (const session of sessions) {
+      session.dispose();
+      session.disposeWaveHistory();
+    }
+    if (serviceOpen) await service.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const write = (socket, ...frames) => socket.write(frames.map(frame => JSON.stringify(frame)).join("\n") + "\n");
+  let idleSocket;
+  let interrupted = false;
+  service.handleCollect = (entry, socket) => {
+    const ack = pushThrough => ({ ordinal: entry.ordinal, response: "", pushThrough });
+    if (entry.tick === "7") idleSocket = socket;
+    if (entry.tick === "9") {
+      assert.equal(entry.pushAfter, 0);
+      write(socket, { sequence: 1, push: "ff" }, { sequence: 2, push: "" }, { sequence: 3, push: "000d" }, ack(3));
+    } else if (entry.tick === "11" && !interrupted) {
+      interrupted = true;
+      assert.equal(entry.pushAfter, 3);
+      socket.end('{"sequence":4,"push":"7');
+    } else if (entry.tick === "11") {
+      assert.equal(entry.pushAfter, 3);
+      write(socket, { sequence: 4, push: "7f" }, ack(4));
+    } else {
+      write(socket, ack(entry.pushAfter));
+    }
+  };
+  const launch = { externalServiceSocket: "live.sock", externalExchangeJournal: "journal", externalPushResume: true };
+  async function start(options) {
+    const session = await LiveTraceSession.start(program, root, () => {}, undefined, options);
+    sessions.push(session);
+    return session;
+  }
+  const session = await start(launch);
+  for (let tick = 1; tick <= 8; tick++) assert.equal((await session.stepSlot()).state, "paused");
+  await session.saveCheckpoint("c8");
+  const { once } = require("node:events");
+  const closed = once(idleSocket, "close");
+  idleSocket.end('{"sequence":1,"push":"ff"}\n');
+  await closed;
+  for (let tick = 9; tick <= 19; tick++) {
+    const status = await session.stepSlot();
+    assert.equal(status.state, "paused", status.failure);
+    if (tick === 9) assert.equal(parseInt(status.snapshot.values["TOP.result"], 2), 380719858);
+    if (tick === 11) assert.equal(parseInt(status.snapshot.values["TOP.result"], 2), 193);
+  }
+  const tick11 = service.collections.filter(entry => entry.tick === "11");
+  assert.equal(tick11.length, 2);
+  assert.deepEqual(tick11[0], tick11[1]);
+  assert.equal(service.connections, 3);
+  assert.equal(JSON.parse(await fs.readFile(path.join(root, "journal", "5.json.reply"))).pushThrough, 4);
+  const op = AbortSignal.timeout(6000);
+  const first = await session.readWavePage(8n, 19n, 20, op);
+  session.dispose();
+  await service.close();
+  serviceOpen = false;
+  await assert.rejects(start({...launch, checkpointPath: "c8", externalPushResume: false}), /matching external exchange journal/);
+  const restored = await start({...launch, checkpointPath: "c8"});
+  for (let tick = 9; tick <= 19; tick++) assert.equal((await restored.stepSlot()).state, "paused");
+  assert.deepEqual(await restored.readWavePage(8n, 19n, 20, op), first);
+});
+
+test("Verilator DAP stops before two statements in the same active evaluation slot", {
+  skip: !process.env.WAVE_TEST_VERILATOR_STATEMENT_PAUSE,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-statement-pause-"));
+  const filename = path.resolve(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv");
+  const source = await fs.readFile(filename, "utf8");
+  const sha256 = require("node:crypto").createHash("sha256").update(source).digest("hex");
+  const lines = source.split("\n");
+  const firstLine = lines.findIndex(line => line.includes("first_q = !first_q")) + 1;
+  const secondLine = lines.findIndex(line => line.includes("second_q = first_q")) + 1;
+  await fs.writeFile(path.join(root, "execution.jsonl"), JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: sha256,
+    waveformSha256: "0".repeat(64), scale: "1ns",
+    statements: {
+      "verilator-1": { file: filename, line: firstLine, column: 5, sha256 },
+      "verilator-2": { file: filename, line: secondLine, column: 5, sha256 },
+    },
+  }) + "\n");
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace: (previous, next) => { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(6000));
+  const at = async (tick, site) => {
+    for (let i = 0; i < 400; i++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === String(tick) &&
+          status.statementPaused === Boolean(site) && (!site || status.breakEvent.statementId === site))
+        return status.snapshot.values;
+      await delay(10);
+    }
+    assert.fail("Expected a pause at " + tick + " at " + site);
+  };
+  const pair = values => [values["TOP.first_q"], values["TOP.second_q"]];
+  await request("launch", {program: process.env.WAVE_TEST_VERILATOR_STATEMENT_PAUSE,
+    cwd: root, backend: "harness", executionLog: "execution.jsonl", reverseReplay: true,
+    replayCheckpointInterval: 1});
+  await request("configurationDone");
+  const sourceLocation = { path: filename };
+  const breakpoint = await request("setBreakpoints", {source: sourceLocation, breakpoints: [{line: firstLine}]});
+  assert.equal(breakpoint.body.breakpoints[0].verified, true);
+  await request("continue");
+  assert.deepEqual(pair(await at(1, "verilator-1")), ["0", "0"]);
+  assert.equal(session.waveUpdate().lastTick, "0");
+  assert.equal((await request("stackTrace", {})).body.stackFrames[0].line, firstLine);
+  await assert.rejects(request("waveSaveCheckpoint", {path: "partial"}), /Finish the current simulation slot/);
+  await request("stepIn");
+  assert.deepEqual(pair(await at(1, "verilator-2")), ["1", "0"]);
+  assert.equal((await request("stackTrace", {})).body.stackFrames[0].line, secondLine);
+  await request("next");
+  assert.deepEqual(pair(await at(1)), ["1", "1"]);
+  assert.equal(session.waveUpdate().lastTick, "1");
+  await request("setBreakpoints", {source: sourceLocation, breakpoints: [{line: secondLine, condition: "TOP.first_q == 0"}]});
+  await request("continue");
+  assert.deepEqual(pair(await at(3, "verilator-2")), ["0", "1"]);
+  await request("next");
+  assert.deepEqual(pair(await at(3)), ["0", "1"]);
+  const original = session;
+  const fault = path.join(root, "alter-statement-sample");
+  await fs.writeFile(fault, "");
+  await assert.rejects(request("waveReverseToSource", {path: filename, line: secondLine}),
+    /diverged before the recorded statement entry/);
+  assert.equal(session, original);
+  assert.deepEqual(pair(await at(3)), ["0", "1"]);
+  await fs.unlink(fault);
+  const second = await request("waveReverseToSource", {path: filename, line: secondLine});
+  assert.equal(second.body.pauseTiming, "statement-entry");
+  assert.equal(second.body.checkpointTick, "2");
+  assert.deepEqual(pair(await at(3, "verilator-2")), ["0", "1"]);
+  assert.equal(session.waveUpdate().lastTick, "2");
+  const first = await request("waveReverseToSource", {path: filename, line: firstLine});
+  assert.equal(first.body.pauseTiming, "statement-entry");
+  assert.equal(first.body.eventOrdinal, second.body.eventOrdinal - 1);
+  assert.deepEqual(pair(await at(3, "verilator-1")), ["1", "1"]);
+  await request("stepIn");
+  assert.deepEqual(pair(await at(3, "verilator-2")), ["0", "1"]);
+  await request("next");
+  assert.deepEqual(pair(await at(3)), ["0", "1"]);
+  const step = await request("stepBack");
+  assert.equal(step.body.eventOrdinal, second.body.eventOrdinal);
+  assert.equal(step.body.pauseTiming, "statement-entry");
+  assert.deepEqual(pair(await at(3, "verilator-2")), ["0", "1"]);
+  await request("stepBack");
+  assert.deepEqual(pair(await at(3, "verilator-1")), ["1", "1"]);
+  const prior = await request("stepBack");
+  assert.equal(prior.body.source.line, secondLine);
+  assert.deepEqual(pair(await at(1, "verilator-2")), ["1", "0"]);
+  await request("stepBack");
+  assert.deepEqual(pair(await at(1, "verilator-1")), ["0", "0"]);
+  await request("stepBack");
+  assert.deepEqual(pair(await at(0)), ["0", "0"]);
+});
+
+const localBreakpointFixture = process.env.WAVE_TEST_VERILATOR_LOCAL_BREAKPOINT;
+test("Verilator reverses to a local conditional breakpoint earlier in the same slot", {
+  skip: !localBreakpointFixture,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const fixture = path.resolve(localBreakpointFixture);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-local-breakpoint-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request(
+    { command, arguments: arguments_ }, AbortSignal.timeout(6000),
+  );
+  const at = async (routine, bits) => {
+    for (let i = 0; i < 300; i++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.frameLocals?.routine === routine) {
+        assert.equal(status.snapshot.tick, "1");
+        assert.equal(status.frameLocals.values.state, bits);
+        return status.breakEvent.ordinal;
+      }
+      await delay(10);
+    }
+    assert.fail("Expected the " + routine + " breakpoint at tick 1.");
+  };
+  await request("launch", {
+    program: path.join(fixture, "final-obj/Vcalls_tb"), cwd: root, backend: "harness",
+    executionLog: path.join(fixture, "final-overlay/execution-source.jsonl"), reverseReplay: true,
+  });
+  await request("configurationDone");
+  const { body } = await request("setBreakpoints", {
+    source: { path: path.join(fixture, "calls_tb.sv") },
+    breakpoints: [
+      { line: 15, condition: "state == 0111" },
+      { line: 9, condition: "shadow == 0011 && state == 1011 && TOP.value == 0" },
+    ],
+  });
+  assert(body.breakpoints.every(breakpoint => breakpoint.verified));
+  await request("continue");
+  const outer = await at("outer", "0111");
+  await request("continue");
+  assert((await at("leaf", "1011")) > outer);
+  const reverse = await request("reverseContinue");
+  assert.equal(reverse.body.pauseTiming, "statement-entry");
+  assert.equal(await at("outer", "0111"), outer);
+});
+
+const localIndexFixture = process.env.WAVE_TEST_VERILATOR_LOCAL_INDEX;
+test("Verilator conditions use declared local ranges and signed indices", {
+  skip: !localIndexFixture,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const fixture = path.resolve(localIndexFixture);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-local-index-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    stop: current => current.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request(
+    { command, arguments: arguments_ }, AbortSignal.timeout(6000),
+  );
+  await request("launch", {
+    cwd: root, backend: "harness",
+    program: path.join(fixture, "final-obj/Vcalls_tb"),
+    executionLog: path.join(fixture, "final-overlay/execution-source.jsonl"),
+  });
+  await request("configurationDone");
+  const source = { path: path.join(fixture, "calls_tb.sv") };
+  const condition = "sv: ascending[4] && descending[12] && delta[index] && delta < 0 && delta[8] === 1'bx";
+  const { body } = await request("setBreakpoints", { source, breakpoints: [{ line: 8, condition }] });
+  assert.equal(body.breakpoints[0].verified, true, body.breakpoints[0].message);
+  await request("continue");
+  for (let attempt = 0; attempt < 300; attempt++) {
+    const status = session.status();
+    if (status.state === "error") assert.fail(status.failure);
+    if (status.state === "paused" && status.frameLocals) {
+      assert.equal(status.snapshot.tick, "1");
+      assert.equal(status.frameLocals.values.delta, "1010");
+      assert.equal(status.debugHit, body.breakpoints[0].id);
+      return;
+    }
+    await delay(10);
+  }
+  assert.fail("Expected the local bit selection breakpoint at tick 1.");
+});
+
+const columnBreakpointFixture = process.env.WAVE_TEST_VERILATOR_COLUMN_BREAKPOINT;
+test("Verilator binds an inline breakpoint to the selected same-line assignment", {
+  skip: !columnBreakpointFixture,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const fixture = path.resolve(columnBreakpointFixture);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-column-breakpoint-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request(
+    { command, arguments: arguments_ }, AbortSignal.timeout(6000),
+  );
+  await request("launch", {
+    cwd: root, backend: "harness", reverseReplay: true,
+    program: path.join(fixture, "obj/Vauto_entry_tb"),
+    executionLog: path.join(fixture, "execution-source.jsonl"),
+  });
+  await request("configurationDone");
+  const source = { path: path.join(fixture, "auto_entry_tb.sv") };
+  const locations = await request("breakpointLocations", { source, line: 4 });
+  assert.deepEqual(locations.body.breakpoints, [{ line: 4, column: 5 }, { line: 4, column: 25 }]);
+  const bindings = await request("setBreakpoints", {
+    source,
+    breakpoints: [{ line: 4, column: 6 }, { line: 4, column: 25 }],
+  });
+  assert.deepEqual(bindings.body.breakpoints.map(({ column, verified }) => [column, verified]),
+    [[6, false], [25, true]]);
+  const at = async (partial) => {
+    for (let i = 0; i < 300; i++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === "1" && status.statementPaused === partial)
+        return status.snapshot.values;
+      await delay(10);
+    }
+    assert.fail("Expected a pause at tick 1.");
+  };
+  await request("continue");
+  assert.equal((await at(true))["TOP.first_q"], "1");
+  assert.equal((await request("stackTrace", {})).body.stackFrames[0].column, 25);
+  await request("next");
+  assert.equal((await at(false))["TOP.second_q"], "1");
+  const reverse = await request("reverseContinue");
+  assert.equal(reverse.body.source.column, 25);
+  assert.equal((await at(true))["TOP.second_q"], "0");
+});
+
+test("Verilator DAP restores an OpenTitan arbiter checkpoint in a new process", {
+  skip: !process.env.WAVE_TEST_VERILATOR_CHECKPOINT,
+}, async (t) => {
+  const { LiveDebugAdapter } = require("../dist/live-debug");
+  const executable = path.resolve(process.env.WAVE_TEST_VERILATOR_CHECKPOINT);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-checkpoint-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const contents = "0 0 15 15 15 15 15 15 7 7 15 15 15 15\n";
+  await fs.writeFile(path.join(root, "requests.txt"), contents);
+  const checkpoint = path.join(root, "saved state.wwcheckpoint");
+  const launch = { program: executable, cwd: root, backend: "harness", stimulusFiles: ["requests.txt"] };
+  async function open(args) {
+    let session;
+    let seq = 0;
+    const messages = [];
+    class EventEmitter {
+      event() {}
+      fire(message) { messages.push(message); }
+      dispose() {}
+    }
+    const adapter = new LiveDebugAdapter({ EventEmitter }, {
+      root,
+      start: async (...settings) => session = await LiveTraceSession.start(...settings),
+      replace: (previous, next) => {
+        assert.equal(previous, session);
+        session = next;
+      },
+      stop: value => value.dispose(),
+      release() {},
+    });
+    t.after(() => {
+      adapter.dispose();
+      session?.disposeWaveHistory();
+    });
+    async function waitFor(match) {
+      for (let retry = 0; retry < 500; retry++) {
+        const result = messages.find(match);
+        if (result) return result;
+        await delay(10);
+      }
+      assert.fail("The debug adapter did not respond.");
+    }
+    const request = async (command, arguments_, expectedError) => {
+      const id = ++seq;
+      adapter.handleMessage({ type: "request", seq: id, command, arguments: arguments_ });
+      const reply = await waitFor(message => message.request_seq === id);
+      if (expectedError) {
+        assert.equal(reply.success, false);
+        assert.match(reply.message, expectedError);
+        return;
+      }
+      assert.equal(reply.success, true, reply.message);
+      return reply.body;
+    };
+    await request("launch", args);
+    await request("configurationDone");
+    return {
+      request,
+      get session() { return session; },
+      messages,
+      async stepTo(tick) {
+        const prior = messages.at(-1)?.seq ?? 0;
+        await request("next");
+        return this.waitStop(tick, prior);
+      },
+      async waitStop(tick, prior) {
+        await waitFor(message => message.seq > prior && message.event === "stopped" &&
+          message.body.description.includes(tick + " × "));
+        assert.equal(session.status().snapshot.tick, tick);
+        return session.status().snapshot.values;
+      },
+    };
+  }
+  const first = await open(launch);
+  for (let tick = 1; tick <= 5; tick++) await first.stepTo(String(tick));
+  const atSave = first.session.status().snapshot.values;
+  const saved = await first.request("waveSaveCheckpoint", { path: checkpoint });
+  assert.deepEqual(saved, { path: checkpoint, tick: "5", scale: "1ns" });
+  await assert.rejects(first.session.saveCheckpoint(checkpoint), { code: "EEXIST" });
+  const suffix = [];
+  for (let tick = 6; tick <= 11; tick++) suffix.push(await first.stepTo(String(tick)));
+  await first.request("disconnect");
+
+  const resume = { workingDirectory: root, stimulusFiles: ["requests.txt"], checkpointPath: checkpoint };
+  await fs.writeFile(path.join(root, "requests.txt"), "0 0 15 15 15 0\n");
+  await assert.rejects(LiveTraceSession.start(executable, root, () => {}, undefined, resume), /same executable/);
+  await fs.writeFile(path.join(root, "requests.txt"), contents);
+  const second = await open({ ...launch, checkpointPath: checkpoint });
+  assert.notEqual(second.session.id, first.session.id);
+  assert.equal(second.session.waveUpdate().firstTick, "5");
+  assert.equal(second.session.status().snapshot.restoredCheckpoint, true);
+  assert.deepEqual(second.session.status().snapshot.values, atSave);
+  for (let tick = 6; tick <= 11; tick++) assert.deepEqual(await second.stepTo(String(tick)), suffix[tick - 6]);
+  assert.deepEqual(suffix.map(sample => sample["TOP.gnt_o"]), ["0000", "1000", "0001", "0010", "0010", "0100"]);
+  await second.request("disconnect");
+
+  await fs.appendFile(path.join(checkpoint, "state.bin"), "changed");
+  await assert.rejects(LiveTraceSession.start(executable, root, () => {}, undefined, resume), /differs from its manifest/);
+
+  const replay = await open({ ...launch, reverseReplay: true });
+  assert(replay.messages.some(message => message.event === "capabilities" && message.body.capabilities.supportsStepBack));
+  const observed = new Map();
+  for (let tick = 1; tick <= 11; tick++) observed.set(String(tick), await replay.stepTo(String(tick)));
+  const original = replay.session;
+  await replay.request("waveReverseToTime", { timeFs: "4000001" }, /between simulation ticks/);
+  await fs.writeFile(path.join(root, "requests.txt"), "0 0 15 15 15 0\n");
+  await replay.request("stepBack", {}, /same executable/);
+  assert.equal(replay.session, original);
+  assert.equal(replay.session.status().snapshot.tick, "11");
+  await fs.writeFile(path.join(root, "requests.txt"), contents);
+  assert.equal((await replay.request("stepBack")).tick, "10");
+  assert.notEqual(replay.session.id, original.id);
+  assert.deepEqual(replay.session.status().snapshot.values, observed.get("10"));
+  assert.equal(replay.session.waveUpdate().lastTick, "10");
+  assert.equal((await replay.request("waveReverseToSignal", { signal: "TOP.gnt_o" })).tick, "9");
+  assert.equal((await replay.request("waveReverseToSignal", {
+    signal: "TOP.gnt_o", edge: "rising", bitOffset: 0,
+  })).tick, "8");
+  assert.equal((await replay.request("waveReverseToTime", { timeFs: "5000000" })).tick, "5");
+  assert.equal(replay.session.waveUpdate().firstTick, "0");
+  assert.deepEqual(await replay.stepTo("6"), observed.get("6"));
+
+  const bindings = await replay.request("setFunctionBreakpoints", { breakpoints: [
+    { name: "$tick >= 7", hitCondition: "% 2" },
+  ] });
+  const id = bindings.breakpoints[0].id;
+  const continued = replay.messages.at(-1).seq;
+  await replay.request("continue");
+  await replay.waitStop("8", continued);
+  assert(replay.messages.some(message => message.event === "stopped" && message.body.hitBreakpointIds?.includes(id)));
+  assert.equal((await replay.request("stepBack")).tick, "7");
+  const resumed = replay.messages.at(-1).seq;
+  await replay.request("continue");
+  await replay.waitStop("8", resumed);
+  await replay.stepTo("9");
+  assert.equal((await replay.request("reverseContinue")).tick, "8");
+  assert.equal((await replay.request("reverseContinue")).tick, "0");
+  await replay.request("disconnect");
+
+  const unchecked = await open({ ...launch, stimulusFiles: undefined, reverseReplay: true, clock: "TOP.clk_i" });
+  await unchecked.stepTo("1");
+  await unchecked.stepTo("3");
+  await unchecked.stepTo("5");
+  assert.equal((await unchecked.request("stepBack")).tick, "3");
+  await unchecked.stepTo("5");
+  const lastVerified = unchecked.session;
+  await fs.writeFile(path.join(root, "requests.txt"), "0 0 7 7 15 15 15 15\n");
+  await unchecked.request("stepBack", {}, /diverged at recorded tick 2/);
+  assert.equal(unchecked.session, lastVerified);
+  await unchecked.stepTo("7");
+  await unchecked.request("disconnect");
+
+  await fs.writeFile(path.join(root, "requests.txt"), Array.from({ length: 1601 },
+    (_, tick) => tick < 2 ? 0 : tick % 8 < 4 ? 15 : 7).join(" "));
+  const long = await open({ ...launch, reverseReplay: true, replayCheckpointInterval: 128 });
+  await long.request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == 1510" }] });
+  await long.request("continue");
+  await long.waitStop("1510", 0);
+  const exact = { signal: new AbortController().signal };
+  const originalWave = await long.session.readWavePage(0n, 1510n, 1600, exact.signal);
+  const before = Date.now();
+  const firstRewind = await long.request("waveReverseToTime", { timeFs: "1499000000" });
+  assert.equal(firstRewind.checkpointTick, "1408");
+  assert.equal(firstRewind.tick, "1499");
+  assert.equal(long.session.waveUpdate().firstTick, "0");
+  assert.equal(long.session.waveUpdate().lastTick, "1499");
+  const replayWave = await long.session.readWavePage(0n, 1499n, 1600, exact.signal);
+  assert.deepEqual(replayWave.samples, originalWave.samples.slice(0, 1500));
+  t.diagnostic(`Restored 1408 and replayed 91 slots to 1499 in ${Date.now() - before} ms.`);
+  assert.deepEqual(await long.stepTo("1500"), originalWave.samples[1500].values);
+  assert.equal((await long.request("waveReverseToTime", { timeFs: "383000000" })).checkpointTick, "0");
+  assert.equal((await long.request("waveReverseToTime", { timeFs: "200000000" })).checkpointTick, "0");
+  await long.request("disconnect");
+});
+
+for (const { variable, chunked } of [
+  { variable: "WAVE_TEST_VERILATOR_OUTPUT_REPLAY", chunked: false },
+  { variable: "WAVE_TEST_VERILATOR_CHUNKED_OUTPUT", chunked: true },
+]) test("Verilator exports the selected replay branch with " + (chunked ? "sealed chunks" : "buffered output"), {
+  skip: !process.env[variable],
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const program = path.resolve(process.env[variable]);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-output-replay-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace: (previous, next) => { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(5000));
+  async function at(tick) {
+    for (let i = 0; i < 400; i++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot.tick === String(tick)) return status.snapshot.values;
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected a pause at " + tick);
+  }
+  await request("launch", { program, cwd: root, backend: "harness", reverseReplay: true, replayCheckpointInterval: 4 });
+  await request("configurationDone");
+  await request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == 19" }] });
+  await request("continue");
+  const originalValues = await at(19);
+  const recordSize = chunked ? 768 * 1024 + 2 : 2;
+  const expected = Buffer.concat(Array.from({ length: 10 }, (_, index) => {
+    const record = Buffer.alloc(recordSize, 38 * index & 255);
+    record[record.length - 1] = 0;
+    return record;
+  }));
+  assert.deepEqual(await fs.readdir(root), []);
+  const originalPath = path.join(root, "first.out");
+  await request("waveExportLiveOutput", {path: originalPath});
+  assert.deepEqual(await fs.readFile(originalPath), expected);
+  const originalSession = session;
+  const divergence = path.join(root, "alter-output");
+  await fs.writeFile(divergence, "");
+  await assert.rejects(request("waveReverseToTime", {timeFs: "9000000"}), /Replay diverged/);
+  assert.equal(session, originalSession);
+  assert.deepEqual(await fs.readFile(originalPath), expected);
+  await fs.unlink(divergence);
+  const reply = await request("waveReverseToTime", { timeFs: "9000000" });
+  assert.equal(reply.body.checkpointTick, "8");
+  await at(9);
+  const prefix = path.join(root, "prefix.out");
+  const result = await request("waveExportLiveOutput", {path: prefix});
+  assert.equal(result.body.tick, "9");
+  assert.deepEqual(await fs.readFile(prefix), expected.subarray(0, 5 * recordSize));
+  await assert.rejects(request("waveExportLiveOutput", {path: originalPath}), /EEXIST/);
+  assert.deepEqual(await fs.readFile(originalPath), expected);
+  await request("continue");
+  assert.deepEqual(await at(19), originalValues);
+  const replayed = path.join(root, "replayed.out");
+  await request("waveExportLiveOutput", {path: replayed});
+  assert.deepEqual(await fs.readFile(replayed), expected);
+  assert.deepEqual((await fs.readdir(root)).sort(), ["first.out", "prefix.out", "replayed.out"]);
+  if (chunked) {
+    const directory = path.join(root, "portable.checkpoint");
+    await request("waveSaveCheckpoint", {path: directory});
+    const manifest = JSON.parse(await fs.readFile(path.join(directory, "checkpoint.json")));
+    assert.match(manifest.outputSha256, /^[a-f0-9]{64}$/);
+    assert.equal((await fs.readdir(path.join(directory, "output"))).length, Math.floor(expected.length / (1024 * 1024)));
+    assert.ok((await fs.stat(path.join(directory, "state.bin"))).size < 1024 * 1024);
+    const savedChunk = path.join(directory, "output", "0.bin");
+    assert.equal((await fs.stat(savedChunk)).nlink, 1);
+    const restored = await LiveTraceSession.start(program, root, () => {}, undefined, { checkpointPath: directory });
+    t.after(() => { restored.dispose(); restored.disposeWaveHistory(); });
+    await fs.writeFile(savedChunk, Buffer.alloc(1024 * 1024, 1));
+    await assert.rejects(LiveTraceSession.start(program, root, () => {}, undefined, { checkpointPath: directory }),
+      /output chunks are missing or differ/);
+    const independent = path.join(root, "restored.out");
+    await restored.exportOutput(independent);
+    assert.deepEqual(await fs.readFile(independent), expected);
+    const second = await request("waveReverseToTime", {timeFs: "9000000"});
+    assert.equal(second.body.checkpointTick, "8");
+    const repeated = path.join(root, "second-prefix.out");
+    await request("waveExportLiveOutput", {path: repeated});
+    assert.deepEqual(await fs.readFile(repeated), expected.subarray(0, 5 * recordSize));
+  }
+  await request("disconnect");
+});
+
+test("Verilator replays recorded asynchronous inputs in capture order across checkpoints", {
+  skip: !process.env.WAVE_TEST_VERILATOR_ASYNC_REPLAY,
+}, async (t) => {
+  const { execFileSync } = require("node:child_process");
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_ASYNC_REPLAY);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-async-replay-"));
+  const log = path.join(root, "inputs.log");
+  let session, debug;
+  t.after(async () => {
+    debug?.dispose();
+    session?.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  execFileSync(program, ["--capture"], { cwd: root });
+  const recorded = await fs.readFile(log, "utf8");
+  debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace: (previous, next) => { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(5000));
+  async function at(tick) {
+    for (let i = 0; i < 400; i++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot.tick === String(tick)) return status;
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected a pause at " + tick);
+  }
+  await request("launch", { program, cwd: root, backend: "harness",
+    stimulusFiles: ["inputs.log"], reverseReplay: true, replayCheckpointInterval: 4 });
+  await request("configurationDone");
+  await request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == 19" }] });
+  await request("continue");
+  const original = await at(19);
+  assert.equal(parseInt(original.snapshot.values["TOP.accepted"], 2), 8);
+  const burst = original.events.filter(event => event.tick === "9");
+  assert.deepEqual(burst.map(event => parseInt(event.externalSteps[0].value, 2)), [255, 0, 13]);
+  assert.deepEqual(burst.map(event => event.externalSteps[0].captured.ordinal), [3, 4, 5]);
+  await fs.writeFile(log, recorded.replace("9 3 255\n9 4 0", "9 3 0\n9 4 255"));
+  const before = session;
+  await assert.rejects(request("waveReverseToTime", { timeFs: "9000000" }), /stimulus contents/);
+  assert.equal(session, before);
+  await fs.writeFile(log, recorded);
+  const rewound = (await request("waveReverseToTime", { timeFs: "9000000" })).body;
+  assert.equal(rewound.checkpointTick, "8");
+  const replayed = await at(9);
+  assert.equal(replayed.snapshot.nextEventOrdinal, 6);
+  assert.deepEqual(replayed.events.filter(event => event.tick === "9"), burst);
+  await request("continue");
+  const rerun = await at(19);
+  assert.deepEqual(rerun.snapshot.values, original.snapshot.values);
+  assert.deepEqual(rerun.events, original.events);
+  await request("disconnect");
+});
+
+test("Verilator restores a DPI file cursor and pending reply across checkpoint replay", {
+  skip: !process.env.WAVE_TEST_VERILATOR_DPI_REPLAY,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_DPI_REPLAY);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dpi-replay-"));
+  const file = path.join(root, "dpi-input.bin");
+  const bytes = Buffer.from([0, 255, 13, 10, 65]);
+  await fs.writeFile(file, bytes);
+  const settings = { stimulusFiles: ["dpi-input.bin"] };
+  let original, copy, session, debug;
+  t.after(async () => {
+    debug?.dispose();
+    for (const value of [original, copy, session]) {
+      value?.dispose();
+      value?.disposeWaveHistory();
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  original = await LiveTraceSession.start(program, root, () => {}, undefined, settings);
+  const samples = new Map();
+  const pending = path.join(root, "pending");
+  const eof = path.join(root, "end");
+  for (let tick = 1; tick <= 17; tick++) {
+    await original.stepSlot();
+    samples.set(tick, original.status().snapshot.values);
+    if (tick === 4) await original.saveCheckpoint(pending);
+    if (tick === 13) await original.saveCheckpoint(eof);
+  }
+  const result = tick => parseInt(samples.get(tick)["TOP.result"], 2) | 0;
+  assert.deepEqual([3, 5, 7, 9, 11, 13, 15, 17].map(result), [0, 255, -2, 13, 10, 65, -1, -1]);
+  assert.equal(parseInt(samples.get(4)["TOP.file_offset"], 2), 2);
+  assert.equal(samples.get(4)["TOP.reply_ready"], "1");
+  assert.equal(parseInt(samples.get(13)["TOP.file_offset"], 2), bytes.length);
+  original.dispose();
+  for (const [tick, checkpointPath] of [[4, pending], [13, eof]]) {
+    copy = await LiveTraceSession.start(program, root, () => {}, undefined, { ...settings, checkpointPath });
+    assert.deepEqual(copy.status().snapshot.values, samples.get(tick));
+    for (let next = tick + 1; next <= 17; next++) {
+      await copy.stepSlot();
+      assert.deepEqual(copy.status().snapshot.values, samples.get(next));
+    }
+    copy.dispose();
+    copy.disposeWaveHistory();
+  }
+  debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace: (previous, next) => { assert.equal(session, previous); session = next; },
+    stop: value => value.dispose(),
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(5000));
+  async function pauseAt(tick) {
+    for (let retry = 0; retry < 400; retry++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot.tick === String(tick)) return status.snapshot.values;
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected a pause at " + tick);
+  }
+  await request("launch", { program, backend: "harness", cwd: root, ...settings,
+    reverseReplay: true, replayCheckpointInterval: 4 });
+  await request("configurationDone");
+  await request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == 17" }] });
+  await request("continue");
+  assert.deepEqual(await pauseAt(17), samples.get(17));
+  const stillPaused = session;
+  await fs.writeFile(file, Buffer.from([0, 254, 13, 10, 65]));
+  await assert.rejects(request("waveReverseToTime", { timeFs: "9000000" }), /stimulus contents/);
+  assert.equal(session, stillPaused);
+  assert.deepEqual(await pauseAt(17), samples.get(17));
+  await fs.writeFile(file, bytes);
+  const restored = (await request("waveReverseToTime", { timeFs: "9000000" })).body;
+  assert.equal(restored.checkpointTick, "8");
+  assert.deepEqual(await pauseAt(9), samples.get(9));
+  await request("continue");
+  assert.deepEqual(await pauseAt(17), samples.get(17));
+  await request("disconnect");
+});
+
+test("Verilator restores RTL and driver random draws through persistent and reverse checkpoints", {
+  skip: !process.env.WAVE_TEST_VERILATOR_RANDOM_REPLAY,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const executable = path.resolve(process.env.WAVE_TEST_VERILATOR_RANDOM_REPLAY);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-random-replay-"));
+  const sessions = new Set();
+  let debug;
+  t.after(async () => {
+    debug?.dispose();
+    for (const value of sessions) {
+      value.dispose();
+      value.disposeWaveHistory();
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const remember = session => {
+    sessions.add(session);
+    return session;
+  };
+  const seed = "+verilator+seed+31415";
+  for (const preserve of [true, false]) {
+    const plusargs = preserve ? [seed] : [seed, "+skip-thread-rng"];
+    const settings = { plusargs };
+    const original = remember(await LiveTraceSession.start(executable, root, () => {}, undefined, settings));
+    const checkpointPath = path.join(root, preserve ? "saved" : "model-only");
+    for (let tick = 1; tick <= 8; tick++) await original.stepSlot();
+    await original.saveCheckpoint(checkpointPath);
+    const expected = new Map();
+    for (let tick = 9; tick <= 15; tick++) {
+      await original.stepSlot();
+      expected.set(String(tick), original.status().snapshot.values);
+    }
+    original.dispose();
+    const restored = remember(await LiveTraceSession.start(
+      executable, root, () => {}, undefined, { ...settings, checkpointPath },
+    ));
+    assert.equal(restored.status().snapshot.tick, "8");
+    let firstDifference;
+    for (const [tick, values] of expected) {
+      await restored.stepSlot();
+      const actual = restored.status().snapshot.values;
+      assert.equal(restored.status().snapshot.tick, tick);
+      assert.equal(actual["TOP.driver"], values["TOP.driver"]);
+      if (preserve) assert.deepEqual(actual, values);
+      else if (!firstDifference && actual["TOP.rtl_draw"] !== values["TOP.rtl_draw"]) firstDifference = tick;
+    }
+    if (!preserve) assert.equal(firstDifference, "9");
+    restored.dispose();
+  }
+
+  let session;
+  debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = remember(await LiveTraceSession.start(...args)),
+    replace: (previous, current) => { assert.equal(previous, session); session = remember(current); },
+    stop: value => value.dispose(),
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(5000));
+  async function pauseAt(tick) {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot.tick === tick) return status.snapshot.values;
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected a pause at " + tick);
+  }
+  await request("launch", {
+    program: executable, backend: "harness", cwd: root, plusargs: [seed],
+    reverseReplay: true, replayCheckpointInterval: 4,
+  });
+  await request("configurationDone");
+  await request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == 15" }] });
+  await request("continue");
+  const expected = await pauseAt("15");
+  const rewind = (await request("waveReverseToTime", { timeFs: "13000000" })).body;
+  assert.equal(rewind.checkpointTick, "12");
+  assert.equal(rewind.tick, "13");
+  await request("continue");
+  assert.deepEqual(await pauseAt("15"), expected);
+  await request("disconnect");
+});
+
+test("Verilator reverse source selects ordered same-line assignments at a verified slot", {
+  skip: !process.env.WAVE_TEST_VERILATOR_SOURCE_REPLAY,
+}, async (t) => {
+  const { createHash } = require("node:crypto");
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-source-replay-"));
+  const filename = path.join(root, "verilator_source_replay_tb.sv");
+  const source = await fs.readFile(path.join(__dirname, "fixtures/trace/verilator_source_replay_tb.sv"), "utf8");
+  const lines = source.split("\n");
+  const index = lines.findIndex(line => line.includes("first_q = !first_q"));
+  const line = index + 1;
+  const first = lines[index].indexOf("first_q") + 1;
+  const second = lines[index].indexOf("second_q") + 1;
+  const sha256 = createHash("sha256").update(source).digest("hex");
+  await fs.writeFile(filename, source);
+  await fs.writeFile(path.join(root, "execution.jsonl"), JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: sha256,
+    waveformSha256: "0".repeat(64), scale: "1ns",
+    statements: {
+      "write.1": { file: filename, line, column: first, sha256 },
+      "write.2": { file: filename, line, column: second, sha256 },
+    },
+  }) + "\n");
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace: (old, next) => { assert.equal(old, session); session = next; },
+    stop: current => current.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(5000));
+  async function at(tick) {
+    for (let i = 0; i < 400; i++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot?.tick === tick) return status.snapshot.values;
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected a pause at " + tick);
+  }
+  await request("launch", {
+    program: process.env.WAVE_TEST_VERILATOR_SOURCE_REPLAY,
+    backend: "harness", cwd: root, executionLog: "execution.jsonl",
+    reverseReplay: true, replayCheckpointInterval: 1,
+  });
+  await request("configurationDone");
+  await request("setFunctionBreakpoints", { breakpoints: [{name: "$tick == 10"}] });
+  await request("continue");
+  await at("10");
+  const original = session;
+  const originalEvents = original.status().events;
+  await fs.writeFile(path.join(root, "reverse-event-order"), "");
+  await assert.rejects(request("waveReverseToSource", { path: filename, line }), /diverged from the recorded statement sequence/);
+  assert.equal(session, original);
+  await at("10");
+  await fs.unlink(path.join(root, "reverse-event-order"));
+  for (const file of ["reset-ordinal", "drop-event"]) {
+    await fs.writeFile(path.join(root, file), "");
+    await assert.rejects(request("waveReverseToSource", { path: filename, line }), /next execution event ordinal/);
+    assert.equal(session, original);
+    await at("10");
+    await fs.unlink(path.join(root, file));
+  }
+  await fs.writeFile(filename, source + "\n");
+  await assert.rejects(request("waveReverseToSource", { path: filename, line }), /differs from the execution map/);
+  await fs.writeFile(filename, source);
+  const positioned = (await request("waveReverseToSource", { path: filename, line })).body;
+  assert.deepEqual(positioned.source, { path: filename, line, column: second });
+  assert.equal(positioned.tick, "9");
+  assert.equal(positioned.checkpointTick, "8");
+  assert.equal(positioned.pauseTiming, "end-of-slot");
+  assert.deepEqual(session.status().events, originalEvents.filter(event => Number(event.tick) <= 9));
+  assert.equal(session.status().missingOrdinals, 0);
+  const atNine = await at("9");
+  const slot = session;
+  const earlier = (await request("waveReverseToSource", { path: filename, line, column: first })).body;
+  assert.equal(earlier.tick, "9");
+  assert.equal(earlier.eventOrdinal, positioned.eventOrdinal - 1);
+  assert.equal(session, slot);
+  assert.deepEqual(await at("9"), atNine);
+  const stack = (await request("stackTrace")).body.stackFrames[0];
+  assert.equal(stack.column, first);
+  assert.equal(stack.line, line);
+  assert.equal(stack.source.path, filename);
+  const other = (await request("waveReverseToSource", { path: filename, line, column: second })).body;
+  assert.equal(other.tick, "7");
+  assert.equal(other.checkpointTick, "6");
+  assert.equal(other.source.column, second);
+  await request("next");
+  await at("8");
+  await request("next");
+  await at("9");
+  assert.equal(session.status().events.at(-1).ordinal, positioned.eventOrdinal);
+  assert.equal(session.status().missingOrdinals, 0);
+  await request("disconnect");
+});
+
 test("live waves grow from the first tick and can seek into spilled history", async (t) => {
   const history = new LiveWaveHistory(8, 640, 12);
   t.after(() => history.dispose());
@@ -37,6 +1247,21 @@ test("live waves grow from the first tick and can seek into spilled history", as
   const tail = await history.read(tick(4996), tick(4999), tick(4999));
   assert.deepEqual(tail.cursor, updated);
   assert.equal(tail.approximate, false);
+  const descending = [];
+  for await (const sample of history.before(tick(100), new AbortController().signal)) {
+    descending.push(sample.tick);
+    if (descending.length === 12) break;
+  }
+  assert.deepEqual(descending, Array.from({ length: 12 }, (_, index) => String(tick(99 - index))));
+  const signal = new AbortController().signal;
+  const prefix = await history.prefix(tick(256), signal);
+  t.after(() => prefix.dispose());
+  assert.equal(prefix.sampleCount, 257);
+  assert.equal(prefix.overviewFrame().lastTick, String(tick(256)));
+  assert.equal((await prefix.page(start, tick(399), 500, signal)).samples.length, 257);
+  prefix.push({ tick: String(tick(257)), values: { clk: "x" } });
+  assert.equal((await prefix.read(tick(257), tick(257), tick(257))).cursor.values.clk, "x");
+  assert.equal(history.overviewFrame().lastTick, String(tick(4999)));
 });
 
 test("the active launch preserves argument order and checks stimulus identity", {
@@ -300,6 +1525,2733 @@ input.on("line", (request) => {
 const directory = process.env.WAVE_TEST_EXECUTION_TRACE;
 const vcsDirectory = process.env.WAVE_TEST_VCS_LIVE;
 const vcsStatementDirectory = process.env.WAVE_TEST_VCS_STATEMENTS;
+
+test("VCS binds an editor breakpoint with a column to a native source-line callback", {
+  skip: !process.env.WAVE_TEST_VCS_LIVE_NATIVE_WRITES,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_LIVE_NATIVE_WRITES);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-native-dap-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_) => debug.request(
+    { command, arguments: arguments_ }, AbortSignal.timeout(6000),
+  );
+  const source = { path: path.join(fixture, "mixed_store_tb.sv") };
+  await request("launch", {
+    backend: "vcs", program: path.join(fixture, "reference", "simv"), cwd: root,
+    statementScopes: ["mixed_store_tb.dut"], signals: ["mixed_store_tb.dut.q"],
+  });
+  await request("configurationDone");
+  const reply = await request("setBreakpoints", { source, breakpoints: [{ line: 12, column: 5 }] });
+  assert.equal(reply.body.breakpoints[0].verified, false);
+  await request("continue");
+  for (let i = 0; i < 300; i++) {
+    const status = session.status();
+    if (status.state === "error" || status.state === "exited")
+      assert.fail(status.failure ?? "The VCS simulation exited before hitting the breakpoint.");
+    if (status.state === "paused" && status.debugHit !== undefined) {
+      assert.equal(status.debugHit, reply.body.breakpoints[0].id);
+      assert.equal(status.snapshot.tick, "2");
+      const result = await request("stackTrace", { threadId: 1 });
+      const [frame] = result.body.stackFrames;
+      assert.equal(frame.source.path, source.path);
+      assert.equal(frame.line, 12);
+      return;
+    }
+    await delay(10);
+  }
+  assert.fail("Expected the VCS source breakpoint at tick 2.");
+});
+
+const dynamicDirectory = process.env.WAVE_TEST_VCS_DYNAMIC;
+const conditionsDirectory = process.env.WAVE_TEST_VCS_CONDITIONS;
+const checkpointDirectory = process.env.WAVE_TEST_VCS_CHECKPOINT;
+const waveBreakpointDirectory = process.env.WAVE_TEST_VCS_WAVE_BREAKPOINTS;
+
+test("VCS restores waveform time and edge breakpoints from a wave project", {
+  skip: !waveBreakpointDirectory,
+  timeout: 15000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-breakpoints-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    stop: (current) => current.dispose(),
+  });
+  t.after(() => { debug.dispose(); session?.dispose(); session?.disposeWaveHistory(); });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+  const pulse = "vcs_wave_breakpoints_tb.pulse";
+  const bus = "vcs_wave_breakpoints_tb.bus";
+  const project = {
+    format: "wave-workbench-project", version: 1, waveform: "archived.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { kind: "absolute", timeFs: "17000000", enabled: true },
+      { kind: "relative", timeFs: "25000000", enabled: true },
+      { kind: "absolute", timeFs: "16000000", enabled: false },
+      { kind: "absolute", timeFs: "100000000", enabled: true },
+      { kind: "relative", timeFs: "31000000", enabled: true, repeat: true },
+      { kind: "relative", timeFs: "12000000", enabled: false, repeat: true },
+      { kind: "signal", signal: pulse, edge: "rising", enabled: true, condition: pulse + " == 1'b1" },
+      { kind: "signal", signal: bus, bitOffset: 3, edge: "falling", enabled: true },
+      { kind: "signal", signal: bus, edge: "change", enabled: true },
+    ] },
+  };
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify(project));
+  await request("initialize");
+  await request("launch", {
+    program: path.join(waveBreakpointDirectory, "simv"), backend: "vcs",
+    signals: [pulse], breakpointProject: "saved.waveproj", stopOnEntry: false,
+  });
+  assert.equal(session.status().snapshot.values[bus], "0000");
+  async function stopped(response, expected, earlierHit) {
+    const events = [...response.events];
+    for (let attempt = 0; attempt < 120; attempt++) {
+      const hit = events.find(({ event }) => event === "stopped");
+      if (hit) {
+        assert.equal(hit.body.reason, "breakpoint");
+        assert.equal(session.status().snapshot.tick, expected);
+        if (earlierHit !== undefined) {
+          assert.equal(hit.body.hitBreakpointIds.length, 2);
+          assert.equal(hit.body.hitBreakpointIds[1], earlierHit);
+        }
+        return hit.body.hitBreakpointIds[0];
+      }
+      events.push(...(await request("events")).events);
+      await delay(10);
+    }
+    throw Error("No project breakpoint at tick " + expected + ": " + JSON.stringify(events));
+  }
+  const absolute = await stopped(await request("configurationDone"), "17");
+  const relative = await stopped(await request("continue"), "25");
+  const periodic = await stopped(await request("continue"), "31");
+  const rising = await stopped(await request("continue"), "40");
+  assert.equal(session.status().breakEvent.value, "1");
+  assert.equal(session.status().snapshot.values[pulse], "0");
+  const change = await stopped(await request("continue"), "50");
+  const falling = await stopped(await request("continue"), "60", change);
+  assert.equal(await stopped(await request("continue"), "62"), periodic);
+  assert.equal(await stopped(await request("continue"), "93"), periodic);
+  assert.equal(new Set([absolute, relative, periodic, rising, change, falling]).size, 6);
+  let resume = await request("continue");
+  if (session.status().capabilities.timeSlotEntryBreakpoints) {
+    await stopped(resume, "100");
+    assert.equal(session.status().timeSlotPaused, true);
+    assert.equal(session.status().snapshot.done, false);
+    assert.equal(session.committedSnapshot().tick, "93");
+    resume = await request("continue");
+  }
+  const events = [...resume.events];
+  for (let attempt = 0; attempt < 120 && !events.some(({ event }) => event === "terminated"); attempt++) {
+    await delay(10);
+    events.push(...(await request("events")).events);
+  }
+  assert(events.some(({ event }) => event === "terminated"));
+  assert.equal(session.committedSnapshot().done, true);
+  assert.equal(session.committedSnapshot().tick, "100");
+});
+
+const orderedBreakpointDirectory = process.env.WAVE_TEST_VCS_ORDERED_BREAKPOINTS;
+test("VCS VPI exposes each matching signal change before committing the slot", {
+  skip: !orderedBreakpointDirectory,
+  timeout: 20000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const { readVerdiBreakpoints } = require("../dist/wave-verdi-breakpoints");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-ordered-breakpoints-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    stop: current => current.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const mark = "ordered_tb.mark";
+  const other = "ordered_tb.other";
+  const imported = await readVerdiBreakpoints("stop -change " + mark + "\nstop -change " + other + "\n", async () => undefined);
+  const project = {
+    format: "wave-workbench-project", version: 1, waveform: "archived.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      ...imported.items,
+      { kind: "absolute", enabled: true, timeFs: "5000000" },
+      { kind: "signal", enabled: true, signal: mark, edge: "falling",
+        condition: other + " == 1'b1" },
+      { kind: "absolute", enabled: true, timeFs: "0" },
+    ] },
+  };
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify(project));
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+  const nextEvent = async response => {
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const event = response.events.find(({ event }) => event === "stopped" || event === "terminated");
+      if (event) return event;
+      await delay(10);
+      response = await request("events");
+    }
+    throw Error("No DAP stop or termination event.");
+  };
+  await request("initialize");
+  await request("launch", {
+    program: path.join(orderedBreakpointDirectory, "simv"), backend: "vcs",
+    signals: [mark, other], breakpointProject: "saved.waveproj", stopOnEntry: false,
+    vcsSignalBreakpointPause: "value-change",
+  });
+  assert.equal(session.status().snapshot.values[mark], "0");
+  let response = await request("configurationDone");
+  for (const [tick, ordinal, values, ids] of [
+    ["0", 0, ["1", "0"], [1]],
+    ["5000", undefined, ["1", "0"], [3]],
+    ["5000", 1, ["0", "0"], [1]],
+    ["5000", 2, ["1", "0"], [1]],
+    ["5000", 3, ["1", "1"], [2]],
+    ["5000", 4, ["0", "1"], [1, 4]],
+  ]) {
+    const hit = await nextEvent(response);
+    const status = session.status();
+    assert.equal(hit.event, "stopped");
+    assert.equal(hit.body.reason, "breakpoint");
+    assert.deepEqual(hit.body.hitBreakpointIds, ids);
+    assert.equal(status.snapshot.tick, tick);
+    assert.deepEqual([status.snapshot.values[mark], status.snapshot.values[other]], values);
+    assert.equal(status.breakEvent?.ordinal, ordinal);
+    assert.equal(status.signalChangePaused, ordinal !== undefined);
+    assert.equal(status.timeSlotPaused, ordinal === undefined);
+    assert.equal(session.committedSnapshot()?.tick, tick === "0" ? undefined : "0");
+    if (ordinal === 4) {
+      const exported = await exportLiveCapture(session, path.join(root, "evidence.vcd"), AbortSignal.timeout(5000));
+      assert.equal(exported.end, "0");
+    }
+    response = await request("continue");
+  }
+  assert.equal((await nextEvent(response)).event, "terminated");
+  assert.equal(session.committedSnapshot().tick, "9000");
+  const page = await session.readWavePage(0n, 9000n, 8, AbortSignal.timeout(5000));
+  assert.deepEqual(page.samples.map(sample => [
+    sample.tick, sample.values[mark], sample.values[other],
+  ]), [["0", "1", "0"], ["5000", "0", "1"], ["9000", "0", "1"]]);
+});
+
+const simultaneousBreakpointDirectory = process.env.WAVE_TEST_VCS_SIMULTANEOUS_BREAKPOINTS;
+for (const mode of ["end-of-slot", "value-change", "switch to end-of-slot"]) {
+  test("VCS " + mode + " breakpoint attach uses callback samples for simultaneous writes", {
+    skip: !simultaneousBreakpointDirectory,
+    timeout: 15000,
+  }, async t => {
+    const { AutomationDebugger } = require("../dist/wave-debug-tools");
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-simultaneous-breakpoints-"));
+    let session;
+    const createDebug = () => new AutomationDebugger({
+      root, active: () => session,
+      start: async (...args) => session = await LiveTraceSession.start(...args),
+      stop: current => current.dispose(),
+    });
+    let debug = createDebug();
+    t.after(async () => {
+      debug.dispose();
+      session?.dispose();
+      session?.disposeWaveHistory();
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const a = "simultaneous_tb.a";
+    const b = "simultaneous_tb.b";
+    await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify({
+      format: "wave-workbench-project", version: 1, waveform: "archived.vcd",
+      view: { chosen: [], simulationBreakpoints: [
+        { kind: "signal", enabled: true, signal: a, edge: "rising", condition: b + " == 1'b1" },
+        { kind: "signal", enabled: true, signal: b, edge: "rising", condition: a + " == 1'b1" },
+      ] },
+    }));
+    const request = (command, args = {}) =>
+      debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+    const nextEvent = async response => {
+      for (let attempt = 0; attempt < 300; attempt++) {
+        const event = response.events.find(({ event }) => event === "stopped" || event === "terminated");
+        if (event) return event;
+        await delay(10);
+        response = await request("events");
+      }
+      throw Error("No DAP stop or termination event.");
+    };
+    await request("initialize");
+    const program = path.resolve(simultaneousBreakpointDirectory, "simv");
+    session = await LiveTraceSession.start(program, root, () => {}, { signals: [a] });
+    assert.equal((await session.stepSlot()).snapshot.tick, "2000");
+    await session.addSampleSignal(b);
+    assert.equal(session.hasOrderedValueChanges(b), false);
+    const attach = pauseMode => request("attach", {
+      breakpointProject: "saved.waveproj", stopOnEntry: false, vcsSignalBreakpointPause: pauseMode,
+    });
+    await attach(mode === "end-of-slot" ? mode : "value-change");
+    assert.equal(session.hasOrderedValueChanges(b), true);
+    let response = await request("configurationDone");
+    const expected = {
+      "end-of-slot": [["4000", [2, 1], false], ["6000", [1, 2], false]],
+      "value-change": [["4000", [2], true], ["4000", [1], true], ["6000", [1], true], ["6000", [2], true]],
+      "switch to end-of-slot": [["4000", [2], true], ["6000", [1, 2], false]],
+    }[mode];
+    for (const [tick, ids, atChange] of expected) {
+      const event = await nextEvent(response);
+      assert.equal(event.event, "stopped");
+      assert.equal(event.body.reason, "breakpoint");
+      assert.deepEqual(event.body.hitBreakpointIds, ids);
+      const status = session.status();
+      assert.equal(status.snapshot.tick, tick);
+      assert.equal(status.signalChangePaused, atChange);
+      assert.deepEqual(status.snapshot.values, { [a]: "1", [b]: "1" });
+      if (mode === "switch to end-of-slot" && atChange) {
+        await request("disconnect", { terminateDebuggee: false });
+        debug.dispose();
+        debug = createDebug();
+        await request("initialize");
+        await attach("end-of-slot");
+        response = await request("configurationDone");
+      } else {
+        response = await request("continue");
+      }
+    }
+    assert.equal((await nextEvent(response)).event, "terminated");
+    assert.equal(session.executionWindow("simultaneous_tb", "b", "2000", "9000").coverage.valueChangeEvents, undefined);
+    const changes = session.executionWindow("simultaneous_tb", "b", "2001", "9000");
+    assert.equal(changes.coverage.valueChangeEvents, true);
+    assert.deepEqual(changes.events.map(event => event.tick), ["3000", "4000", "5000", "6000"]);
+  });
+}
+
+const orderedReverseDirectory = process.env.WAVE_TEST_VCS_ORDERED_REVERSE;
+test("VCS UCLI restores individual project signal hits at the same tick across sessions", {
+  skip: !orderedReverseDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const { readVerdiBreakpoints } = require("../dist/wave-verdi-breakpoints");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-ordered-reverse-"));
+  const sessions = [];
+  t.after(async () => {
+    for (const session of sessions) session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const mark = "ordered_tb.mark";
+  const other = "ordered_tb.other";
+  const { items, skipped } = await readVerdiBreakpoints(
+    "stop -change " + mark + "\nstop -change " + other + "\n", async () => undefined,
+  );
+  assert.deepEqual(skipped, []);
+  await fs.writeFile(path.join(root, "ordered.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "archived.vcd",
+    view: { chosen: [], simulationBreakpoints: items },
+  }));
+  async function open(checkpointPath) {
+    const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+    sessions.push(debug);
+    const request = (command, args = {}) =>
+      debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program: path.resolve(orderedReverseDirectory, "simv"),
+      breakpointProject: "ordered.waveproj", vcsKeepFuture: true, vcsCheckpointDepth: 25,
+      ...(checkpointPath ? { checkpointPath } : {}),
+    });
+    await request("configurationDone");
+    return request;
+  }
+  async function hit(request, command, tick, markValue, otherValue) {
+    const response = await request(command);
+    const stopped = response.events.findLast(({ event }) => event === "stopped")?.body;
+    assert.equal(response.body.tick, tick);
+    assert.equal(stopped?.reason, "breakpoint");
+    assert.equal(stopped.hitBreakpointIds.length, 1);
+    for (const [expression, value] of [[mark, markValue], [other, otherValue]])
+      assert.equal((await request("evaluate", { expression })).body.result, "'b" + value);
+    return stopped.hitBreakpointIds[0];
+  }
+  let request = await open();
+  await hit(request, "continue", "0", "1", "0");
+  await hit(request, "continue", "5000", "0", "0");
+  await hit(request, "continue", "5000", "1", "0");
+  await hit(request, "continue", "5000", "1", "1");
+  await hit(request, "continue", "5000", "0", "1");
+  const checkpointPath = path.join(root, "saved");
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  const manifest = JSON.parse(await fs.readFile(path.join(checkpointPath, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.breakpointHistory.hits.map(([, tick, keys]) => [tick, JSON.parse(keys[0])[1].signal]),
+    [["0", mark], ["5000", mark], ["5000", mark], ["5000", other], ["5000", mark]]);
+  await request("terminate");
+  request = await open(checkpointPath);
+  const otherId = await hit(request, "reverseContinue", "5000", "1", "1");
+  const markId = await hit(request, "reverseContinue", "5000", "1", "0");
+  assert.notEqual(markId, otherId);
+  assert.equal(await hit(request, "reverseContinue", "5000", "0", "0"), markId);
+  assert.equal(await hit(request, "reverseContinue", "0", "1", "0"), markId);
+  assert.equal(await hit(request, "continue", "5000", "0", "0"), markId);
+  await request("terminate");
+});
+
+test("VCS UCLI restores absolute time breakpoint history and retains future deadlines", {
+  skip: !orderedReverseDirectory,
+  timeout: 45000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const { readVerdiBreakpoints } = require("../dist/wave-verdi-breakpoints");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-time-reverse-"));
+  const sessions = [];
+  t.after(async () => {
+    for (const session of sessions) session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const source = [0, 2, 5, 7].map(ns => "stop -absolute " + ns + "ns").join("\n");
+  const { items, skipped } = await readVerdiBreakpoints(source, async () => undefined);
+  assert.deepEqual(skipped, []);
+  await fs.writeFile(path.join(root, "absolute.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "archived.vcd",
+    view: { chosen: [], simulationBreakpoints: items },
+  }));
+  async function open(checkpointPath) {
+    const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+    sessions.push(debug);
+    const request = (command, args = {}) =>
+      debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program: path.resolve(orderedReverseDirectory, "simv"),
+      breakpointProject: "absolute.waveproj", vcsKeepFuture: true,
+      ...(checkpointPath ? { checkpointPath } : {}),
+    });
+    await request("configurationDone");
+    return request;
+  }
+  async function hit(request, command, tick) {
+    const result = await request(command);
+    const stopped = result.events.findLast(({ event }) => event === "stopped")?.body;
+    assert.equal(result.body.tick, tick);
+    assert.equal(stopped?.reason, "breakpoint");
+    assert.equal(stopped.hitBreakpointIds.length, 1);
+    return stopped.hitBreakpointIds[0];
+  }
+  let request = await open();
+  await hit(request, "continue", "2000");
+  await hit(request, "continue", "5000");
+  const checkpointPath = path.join(root, "saved");
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  const manifest = JSON.parse(await fs.readFile(path.join(checkpointPath, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.breakpointHistory.hits.map(([, tick, keys]) => [tick, JSON.parse(keys[0])[1].timeFs]),
+    [["2000", "2000000"], ["5000", "5000000"]]);
+  await request("terminate");
+  request = await open(checkpointPath);
+  const earlier = await hit(request, "reverseContinue", "2000");
+  const activePoint = await request("continue");
+  assert.equal(activePoint.body.tick, "5000");
+  assert.match(activePoint.body.output, /UCLI-REV-AP/);
+  assert.notEqual(await hit(request, "continue", "7000"), earlier);
+  await request("terminate");
+});
+
+test("VCS UCLI archives relative time breakpoint history and native policy state", {
+  skip: !orderedReverseDirectory,
+  timeout: 60000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const { readVerdiBreakpoints } = require("../dist/wave-verdi-breakpoints");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-relative-time-"));
+  const sessions = [];
+  t.after(async () => {
+    for (const session of sessions) session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const { items, skipped } = await readVerdiBreakpoints([
+    "stop -relative 2ns -repeat -skip 1 -condition {ordered_tb.mark === 1'b1}",
+    "stop -relative 3ns -once -condition {ordered_tb.mark === 1'b1}",
+    "stop -relative 3ns -skip 1",
+    "stop -relative 8ns -once",
+  ].join("\n"), async () => undefined);
+  assert.deepEqual(skipped, []);
+  await fs.writeFile(path.join(root, "relative.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "archived.vcd",
+    view: { chosen: [], simulationBreakpoints: items },
+  }));
+  async function open(checkpointPath, vcsReverseContinueMode) {
+    const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+    sessions.push(debug);
+    const request = (command, args = {}) =>
+      debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program: path.resolve(orderedReverseDirectory, "simv"),
+      breakpointProject: "relative.waveproj", vcsKeepFuture: true,
+      ...(checkpointPath ? { checkpointPath } : {}),
+      ...(vcsReverseContinueMode ? { vcsReverseContinueMode } : {}),
+    });
+    await request("configurationDone");
+    return request;
+  }
+  async function hit(request, command, tick) {
+    const result = await request(command);
+    const stopped = result.events.findLast(({ event }) => event === "stopped")?.body;
+    assert.equal(result.body.tick, tick);
+    assert.equal(stopped?.reason, "breakpoint");
+    assert.equal(stopped.hitBreakpointIds.length, 1);
+    return stopped.hitBreakpointIds[0];
+  }
+  const original = await open();
+  const first = await hit(original, "continue", "3000");
+  const periodic = await hit(original, "continue", "4000");
+  assert.notEqual(first, periodic);
+  assert.equal((await original("waveRunToTime", { timeFs: "5000000" })).body.tick, "5000");
+  const checkpointPath = path.join(root, "saved");
+  await original("waveSaveCheckpoint", { path: checkpointPath });
+  await original("terminate");
+  const reversed = await open(checkpointPath);
+  assert.equal(await hit(reversed, "reverseContinue", "4000"), periodic);
+  assert.notEqual(await hit(reversed, "reverseContinue", "3000"), periodic);
+  await reversed("terminate");
+  const resumed = await open(checkpointPath);
+  assert.equal(await hit(resumed, "continue", "7000"), periodic);
+  assert.notEqual(await hit(resumed, "continue", "8000"), periodic);
+  assert.equal(await hit(resumed, "continue", "9000"), periodic);
+  await resumed("terminate");
+  const direct = await open(undefined, "native");
+  await hit(direct, "continue", "3000");
+  await hit(direct, "continue", "4000");
+  assert.equal((await direct("waveRunToTime", { timeFs: "5000000" })).body.tick, "5000");
+  for (const tick of ["3000", "1000"]) {
+    const result = await direct("reverseContinue");
+    assert.equal(result.body.tick, tick);
+    const stopped = result.events.findLast(({ event }) => event === "stopped")?.body;
+    assert.equal(stopped?.reason, "pause");
+    assert.equal(stopped.hitBreakpointIds, undefined);
+  }
+  await direct("terminate");
+});
+
+test("VCS UCLI restores random state and a pending delayed NBA", {
+  skip: !checkpointDirectory,
+  timeout: 30000,
+}, async (t) => {
+  const { VcsUcliSession } = require("../dist/vcs-ucli");
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-checkpoint-"));
+  const session = new VcsUcliSession(scratch);
+  t.after(async () => {
+    session.dispose();
+    await fs.rm(scratch, { recursive: true, force: true });
+  });
+  const call = (action, args) =>
+    session.invoke({ action, ...args }, AbortSignal.timeout(15000));
+  const launched = await call("open", {
+    program: path.join(checkpointDirectory, "simv"),
+    reverse: true,
+    plusargs: ["+ntb_random_seed=113"],
+  });
+  assert.equal(launched.reverseStep, true);
+  const run = async (duration) => {
+    const { output: time } = await call("run", { duration });
+    const values = {};
+    for (const field of ["first_value", "second_value", "scheduled", "observed"]) {
+      values[field] = (await call("get", { path: "vcs_checkpoint_tb." + field })).output;
+    }
+    return { time, ...values };
+  };
+  await run("3ns");
+  const { output: checkpoint } = await call("checkpoint", { label: "Before delayed NBA" });
+  const before = await run("2ns");
+  const after = await run("1ns");
+  const completed = await run("1ns");
+  assert.equal(before.scheduled, "'b0000");
+  assert.notEqual(before.first_value, "'b" + "0".repeat(32));
+  assert.equal(after.scheduled, "'b1010");
+  assert.equal(after.observed, "'b1010");
+  assert.notEqual(completed.second_value, "'b" + "0".repeat(32));
+  await call("rewind", { checkpoint });
+  assert.deepEqual(await run("2ns"), before);
+  assert.deepEqual(await run("1ns"), after);
+  assert.deepEqual(await run("1ns"), completed);
+});
+
+const nativeUvmDebugDirectory = process.env.WAVE_TEST_VCS_NATIVE_UVM_DEBUG;
+test("VCS DAP stops once at the selected UVM common phase entry", {
+  skip: !nativeUvmDebugDirectory,
+  timeout: 30000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-phase-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeUvmDebugDirectory, "simv"),
+    plusargs: ["+UVM_VERDI_TRACE=UVM_AWARE"],
+  });
+  await request("configurationDone");
+  const initialPhases = (await request("waveVcsUvmPhaseStates")).body.phases;
+  assert.equal(initialPhases.find(row => row.phase === "run").state, "Dormant");
+  const build = await request("waveSetVcsRoutineBreakpoint", { path: "uvm_pkg.\\uvm_build_phase::exec_func " });
+  const run = await request("waveSetVcsRoutineBreakpoint", { path: "uvm_pkg.\\uvm_run_phase::exec_task " });
+  for (const [phase, breakpoint] of [["build", build], ["run", run]]) {
+    const resumed = await request("continue");
+    assert.ok(resumed.events.some(({ event, body }) => event === "stopped" &&
+      body.hitBreakpointIds?.includes(breakpoint.body.id)));
+    const stack = (await request("stackTrace", { threadId: 1 })).body.stackFrames;
+    assert.ok(stack.some(frame => frame.name.includes("uvm_" + phase + "_phase::")));
+  }
+  const runningPhases = (await request("waveVcsUvmPhaseStates")).body.phases;
+  assert.equal(runningPhases.find(row => row.phase === "build").state, "Done");
+  const running = runningPhases.find(row => row.phase === "run");
+  assert.equal(running.state, "Executing");
+  assert.equal(running.id, initialPhases.find(row => row.phase === "run").id);
+});
+
+const nativeUvmDomainsDirectory = process.env.WAVE_TEST_VCS_NATIVE_UVM_DOMAINS;
+test("VCS DAP distinguishes same-name UVM phases with domain-scoped breakpoints", {
+  skip: !nativeUvmDomainsDirectory,
+  timeout: 30000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-domains-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeUvmDomainsDirectory, "simv"),
+    plusargs: ["+UVM_VERDI_TRACE=UVM_AWARE"],
+  });
+  await request("configurationDone");
+  assert.equal((await request("waveVcsUvmPhaseStates")).body.current, undefined);
+  const breakpoints = new Map();
+  for (const domain of ["alpha", "beta"]) {
+    const { body } = await request("waveSetVcsRoutineBreakpoint", {
+      path: "uvm_pkg.\\uvm_main_phase::exec_task ",
+      condition: 'phase.m_parent.m_leaf_name == "uvm_sched" && phase.m_parent.m_parent.m_leaf_name == "' + domain + '"',
+    });
+    breakpoints.set(domain, body.id);
+  }
+  const current = [];
+  for (let index = 0; index < 2; index++) {
+    const resumed = await request("continue");
+    const { body } = await request("waveVcsUvmPhaseStates");
+    assert.equal(body.tick, "0");
+    assert.equal(body.current.phase, "main");
+    assert.equal(body.current.schedule, "uvm_sched");
+    assert.equal(body.current.state, "Executing");
+    assert.equal(body.current.objection.name, "main_objection");
+    assert.ok(resumed.events.some(({ event, body: stopped }) => event === "stopped" &&
+      stopped.hitBreakpointIds?.includes(breakpoints.get(body.current.domain))));
+    current.push(body.current);
+  }
+  assert.deepEqual(new Set(current.map(({ domain }) => domain)), new Set(["alpha", "beta"]));
+  assert.notEqual(current[0].id, current[1].id);
+  assert.notEqual(current[0].objection.id, current[1].objection.id);
+});
+
+const nativeUvmCatalogDirectory = process.env.WAVE_TEST_VCS_UVM_PHASE_CATALOG;
+test("VCS DAP enumerates the live UVM phase catalog and stops in the selected nested schedule", {
+  skip: !nativeUvmCatalogDirectory,
+  timeout: 45000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const { uvmPhaseBreakpoint } = require("../dist/verification-uvm-history");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-catalog-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected native VCS."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(18000));
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(nativeUvmCatalogDirectory, "simv") });
+  await request("configurationDone");
+  await request("waveSetVcsRoutineBreakpoint", uvmPhaseBreakpoint({domain: "common", phase: "run"}));
+  await request("continue");
+  const { body } = await request("waveVcsUvmPhaseStates");
+  assert.equal(body.catalog.truncated, false);
+  assert.deepEqual(new Set(body.phases.map(row => row.domain)), new Set(["alpha", "beta", "common", "uvm"]));
+  const final = body.phases.find(row => row.domain === "common" && row.phase === "final");
+  assert.equal(final.state, "Dormant");
+  const capture = body.phases.filter(row => row.phase === "capture");
+  assert.equal(capture.length, 2);
+  assert.notEqual(capture[0].id, capture[1].id);
+  const alpha = capture.find(row => row.domain === "alpha");
+  const breakpoint = await request("waveSetVcsRoutineBreakpoint", uvmPhaseBreakpoint(alpha, alpha.id));
+  const stopped = await request("continue");
+  assert.ok(stopped.events.some(row => row.event === "stopped" &&
+    row.body.hitBreakpointIds?.includes(breakpoint.body.id)));
+  const current = (await request("waveVcsUvmPhaseStates")).body.current;
+  assert.equal(current.domain, "alpha");
+  assert.equal(current.id, alpha.id);
+  assert.deepEqual(current.schedulePath, ["outer", "inner"]);
+  assert.equal(current.objection.name, "capture_objection");
+});
+
+const nativeDynamicFrameDirectory = process.env.WAVE_TEST_VCS_DYNAMIC_FRAME;
+test("VCS DAP steps into a selected automatic task and reads its same-tick locals", {
+  skip: !nativeDynamicFrameDirectory,
+  timeout: 30000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dynamic-frame-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const body = async (command, args) => (await request(command, args)).body;
+  const stack = async threadId => (await body("stackTrace", { threadId })).stackFrames;
+  const locals = async frameId => {
+    const { scopes } = await body("scopes", { frameId });
+    return (await body("variables", {
+      variablesReference: scopes.find(scope => scope.name === "Locals").variablesReference,
+    })).variables;
+  };
+  const evaluate = (frameId, expression, context = "watch") =>
+    body("evaluate", { frameId, expression, context });
+  const binary = value => "'b" + value.toString(2).padStart(32, "0");
+  const fixture = path.resolve(__dirname, "fixtures/trace/vcs_dynamic_frame_tb.sv");
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(nativeDynamicFrameDirectory, "simv") });
+  await request("configurationDone");
+  const { breakpoints } = await body("setBreakpoints", { source: { path: fixture }, breakpoints: [{ line: 18 }] });
+  assert.equal(breakpoints[0].verified, true);
+  const activeThreads = [];
+  const inactiveThreads = new Set();
+  let selectedThread;
+  for (const value of [4, 9]) {
+    const { events } = selectedThread === undefined ? await request("continue")
+      : await request("stepIn", { threadId: selectedThread });
+    assert.equal((await body("waveSimulationPosition")).tick, "2");
+    const stop = events.find(event => event.event === "stopped").body;
+    const activeThread = stop.threadId;
+    if (selectedThread !== undefined) {
+      assert.equal(activeThread, selectedThread);
+      assert.equal(stop.reason, "step");
+    }
+    activeThreads.push(activeThread);
+    const [active, caller] = await stack(activeThread);
+    assert.match(active.name, /\.concurrent$/);
+    assert.equal(caller.name, "vcs_dynamic_frame_tb");
+    assert.match((await locals(caller.id)).find(row => row.name === "second").value, /9/);
+    assert.equal((await evaluate(caller.id, "second.data")).result, binary(9));
+    const { threads } = await body("threads");
+    for (const thread of threads.filter(thread => thread.id !== activeThread)) {
+      const [inactive] = await stack(thread.id);
+      if (!inactive?.name.endsWith(".concurrent")) continue;
+      inactiveThreads.add(thread.id);
+      if (value === 4) selectedThread = thread.id;
+      const otherValue = value === 4 ? 9 : 4;
+      const inactiveAlias = (await locals(inactive.id)).find(row => row.name === "local_alias");
+      assert.match(inactiveAlias.value, new RegExp(String(otherValue)));
+      const watch = await evaluate(inactive.id, "local_alias.data");
+      assert.equal(watch.result, binary(otherValue));
+      assert.equal(watch.variablesReference, 0);
+      assert.equal((await evaluate(inactive.id, "local_alias.data", "hover")).result, binary(otherValue));
+      assert.equal((await evaluate(inactive.id, "vcs_dynamic_frame_tb.first.data")).result, binary(4));
+    }
+    const row = (await locals(active.id)).find(row => row.name === "local_alias");
+    assert.match(row.value, new RegExp(String(value)));
+    assert.ok(row.variablesReference > 0);
+    assert.equal((await evaluate(active.id, "local_alias.data", "hover")).result, binary(value));
+    assert.equal((await evaluate(active.id, "local_alias.data")).result, binary(value));
+    const references = await body("waveVcsObjectReferences", { variablesReference: row.variablesReference });
+    assert.ok(references.references.some(reference =>
+      reference.path === "vcs_dynamic_frame_tb.concurrent.local_alias" && reference.thread === activeThread));
+    await assert.rejects(request("stepIn", { threadId: Number.MAX_SAFE_INTEGER }), /thread is no longer available/);
+    assert.equal((await body("waveSimulationPosition")).tick, "2");
+  }
+  assert.notEqual(activeThreads[0], activeThreads[1]);
+  assert.ok(inactiveThreads.has(activeThreads[1]));
+  await request("setBreakpoints", { source: { path: fixture }, breakpoints: [] });
+  const parent = (await body("threads")).threads.find(thread => thread.name.includes("parent: #<root>"));
+  assert.ok(parent);
+  const back = await request("stepBack", { threadId: parent.id });
+  assert.equal(back.body.tick, "1");
+  const stop = back.events.find(event => event.event === "stopped").body;
+  assert.equal(stop.threadId, parent.id);
+  assert.equal(stop.reason, "step");
+  const { stackFrames } = await body("stackTrace", { threadId: parent.id });
+  assert.equal(stackFrames[0].line, 9);
+});
+
+test("VCS DAP distinguishes and revisits entry and exit breakpoints in one tick", {
+  skip: !nativeDynamicFrameDirectory,
+  timeout: 30000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-thread-breakpoints-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const body = async (command, args) => (await request(command, args)).body;
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_dynamic_frame_tb.sv") };
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(nativeDynamicFrameDirectory, "simv") });
+  await request("configurationDone");
+  await request("setBreakpoints", { source, breakpoints: [{ line: 18 }] });
+  const first = await request("continue");
+  const firstThread = first.events.find(event => event.event === "stopped").body.threadId;
+  await request("setBreakpoints", { source, breakpoints: [] });
+  const { threads } = await body("threads");
+  let threadId;
+  for (const { id } of threads.filter(thread => thread.id !== firstThread)) {
+    const { stackFrames } = await body("stackTrace", { threadId: id });
+    if (stackFrames[0]?.name.endsWith(".concurrent")) threadId = id;
+  }
+  assert.ok(threadId);
+  const enter = await body("waveSetVcsThreadBreakpoint", { threadId, event: "enter" });
+  const end = await body("waveSetVcsThreadBreakpoint", { threadId, event: "end" });
+  assert.notEqual(enter.id, end.id);
+  assert.deepEqual(await body("waveSetVcsThreadBreakpoint", { threadId, event: "enter" }), enter);
+  await assert.rejects(body("waveSetVcsThreadBreakpoint", { threadId: 700, event: "enter" }), /thread is no longer available/);
+
+  for (const [command, expected, word] of [
+    ["continue", enter, "entered"], ["continue", end, "ended"], ["reverseContinue", enter, "entered"],
+  ]) {
+    const { events, body: position } = await request(command);
+    const { body: stop } = events.find(event => event.event === "stopped");
+    assert.equal(position.tick, "2");
+    assert.equal(stop.threadId, threadId);
+    assert.deepEqual(stop.hitBreakpointIds, [expected.id]);
+    assert.equal(stop.text, "VCS thread " + threadId + " " + word);
+    if (expected === enter) {
+      const { stackFrames } = await body("stackTrace", { threadId });
+      const value = await body("evaluate", { context: "watch", frameId: stackFrames[0].id, expression: "local_alias.data" });
+      assert.equal(value.result, "'b00000000000000000000000000001001");
+    }
+  }
+  assert.deepEqual((await body("waveVcsThreadBreakpoints")).breakpoints, [enter, end]);
+  await request("waveRemoveVcsThreadBreakpoint", { id: end.id });
+  assert.deepEqual((await body("waveVcsThreadBreakpoints")).breakpoints, [enter]);
+  await assert.rejects(request("waveRemoveVcsThreadBreakpoint", { id: end.id }), /breakpoint is no longer available/);
+});
+
+test("VCS DAP archives Both thread events and restores a skipped one-shot breakpoint", {
+  skip: !nativeDynamicFrameDirectory,
+  timeout: 60000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-thread-options-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(25000));
+  const body = async (command, args) => (await request(command, args)).body;
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_dynamic_frame_tb.sv") };
+  const next = async (command, point, event) => {
+    const reply = await request(command);
+    const stop = reply.events.find(row => row.event === "stopped").body;
+    assert.equal(reply.body.tick, "2");
+    assert.equal(stop.threadId, point.threadId);
+    assert.deepEqual(stop.hitBreakpointIds, [point.id]);
+    assert.equal(stop.text, "VCS thread " + point.threadId + " " + event);
+  };
+  async function launch(checkpointPath) {
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program: path.join(nativeDynamicFrameDirectory, "simv"), checkpointPath,
+    });
+    const configured = await request("configurationDone");
+    const pending = await request("waveSimulationPosition");
+    return [...configured.events, ...pending.events];
+  }
+  await launch();
+  await request("setBreakpoints", { source, breakpoints: [{ line: 18 }] });
+  const initial = await request("continue");
+  const active = initial.events.find(event => event.event === "stopped").body.threadId;
+  await request("setBreakpoints", { source, breakpoints: [] });
+  const threads = (await body("threads")).threads;
+  let threadId;
+  for (const { id } of threads.filter(thread => thread.id !== active)) {
+    const { stackFrames } = await body("stackTrace", { threadId: id });
+    if (stackFrames[0]?.name.endsWith(".concurrent")) threadId = id;
+  }
+  assert.ok(threadId);
+  const { checkpoint } = await body("waveCheckpoint", { label: "Before thread events" });
+  const add = options => body("waveSetVcsThreadBreakpoint", { threadId, event: "both", ...options });
+  const condition = "vcs_dynamic_frame_tb.observation >= 4";
+  let point = await add({ condition });
+  await next("continue", point, "entered");
+  await next("continue", point, "ended");
+  const repeatArchive = path.join(root, "repeat.wwvcscheckpoint");
+  await request("waveSaveCheckpoint", { path: repeatArchive });
+  await request("terminate");
+  const restoredEnd = await launch(repeatArchive);
+  const [rebound] = (await body("waveVcsThreadBreakpoints")).breakpoints;
+  assert.notEqual(rebound.id, point.id);
+  assert.deepEqual({ ...rebound, id: point.id }, point);
+  point = rebound;
+  const savedStop = restoredEnd.find(row => row.event === "stopped").body;
+  assert.deepEqual(savedStop.hitBreakpointIds, [point.id]);
+  assert.equal(savedStop.text, "VCS thread " + threadId + " ended");
+  await next("reverseContinue", point, "entered");
+  await request("waveRestoreCheckpoint", { checkpoint });
+  await request("waveRemoveVcsThreadBreakpoint", { id: point.id });
+  let once = await add({ condition, once: true, skip: 1 });
+  assert.deepEqual(await add({ condition, once: true, skip: 1 }), once);
+  await next("continue", once, "ended");
+  const onceArchive = path.join(root, "once.wwvcscheckpoint");
+  await request("waveSaveCheckpoint", { path: onceArchive });
+  await request("terminate");
+  await launch(onceArchive);
+  const [reboundOnce] = (await body("waveVcsThreadBreakpoints")).breakpoints;
+  assert.deepEqual({ ...reboundOnce, id: once.id }, once);
+  once = reboundOnce;
+  assert.equal((await body("waveRunToTime", { timeFs: "3000000" })).tick, "3");
+  await request("waveRestoreCheckpoint", { checkpoint });
+  await next("continue", once, "ended");
+  await request("waveRemoveVcsThreadBreakpoint", { id: once.id });
+  await request("waveRestoreCheckpoint", { checkpoint });
+  const onlyEntry = await add({ condition, once: true });
+  await next("continue", onlyEntry, "entered");
+  assert.equal((await body("waveRunToTime", { timeFs: "3000000" })).tick, "3");
+  await request("waveRemoveVcsThreadBreakpoint", { id: onlyEntry.id });
+  await request("waveRestoreCheckpoint", { checkpoint });
+  const falseCondition = await add({ condition: "vcs_dynamic_frame_tb.observation == 99" });
+  assert.equal((await body("waveRunToTime", { timeFs: "3000000" })).tick, "3");
+  await request("waveRemoveVcsThreadBreakpoint", { id: falseCondition.id });
+  assert.deepEqual((await body("waveVcsThreadBreakpoints")).breakpoints, []);
+  await request("waveRestoreCheckpoint", { checkpoint });
+  const overlap = await add({});
+  const entry = await add({ event: "enter" });
+  const exit = await add({ event: "end" });
+  await next("continue", entry, "entered");
+  await next("continue", overlap, "entered");
+  await next("continue", exit, "ended");
+  await next("continue", overlap, "ended");
+  await next("reverseContinue", exit, "ended");
+  await next("reverseContinue", overlap, "entered");
+});
+
+const nativeObjectCreationDirectory = process.env.WAVE_TEST_VCS_OBJECT_CREATION;
+const invocationDirectory = process.env.WAVE_TEST_VCS_INVOCATION;
+test("VCS binds the same invocation across launches with different runtime thread IDs", {
+  skip: !invocationDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-invocation-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const file = path.resolve(__dirname, "fixtures/trace/vcs_invocation_tb.sv");
+  const threadIds = [];
+  for (const [plusargs, tick] of [[[], "1"], [["+extra_thread"], "2"]]) {
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program: path.join(invocationDirectory, "simv"), plusargs,
+      vcsInvocationBreakpoints: [{ routine: "vcs_invocation_tb.worker", file: path.relative(root, file), line: 37 }],
+    });
+    await request("configurationDone");
+    if (!plusargs.length) {
+      const { body: { breakpoints: [sourceStop] } } = await request("setBreakpoints", {
+        source: { path: file }, breakpoints: [{ line: 36 }],
+      });
+      const first = await request("continue");
+      assert.deepEqual(first.events.findLast(event => event.event === "stopped").body.hitBreakpointIds, [sourceStop.id]);
+    }
+    const { events, body } = plusargs.length ? await request("waveRunToTime", { timeFs: "3000000" }) : await request("continue");
+    assert.equal(body.tick, tick);
+    const stop = events.findLast(event => event.event === "stopped").body;
+    assert.equal(stop.reason, "breakpoint");
+    threadIds.push(stop.threadId);
+    const { body: { stackFrames } } = await request("stackTrace", { threadId: stop.threadId });
+    assert.deepEqual(stackFrames.map(frame => frame.line), [17, 37]);
+    const value = await request("evaluate", { context: "watch", frameId: stackFrames[0].id, expression: "arg.data" });
+    assert.equal(value.body.result, "'b00000000000000000000000000001001");
+    assert.equal((await request("waveRunToTime", { timeFs: "4000000" })).body.tick, "4");
+    const reversed = await request("reverseContinue");
+    assert.equal(reversed.body.tick, tick);
+    const previous = reversed.events.findLast(event => event.event === "stopped").body;
+    assert.deepEqual(previous.hitBreakpointIds, stop.hitBreakpointIds);
+    assert.equal(previous.threadId, stop.threadId);
+    await request("terminate");
+  }
+  assert.notEqual(threadIds[0], threadIds[1]);
+});
+
+const moduleInvocationDirectory = process.env.WAVE_TEST_VCS_MODULE_INVOCATION;
+test("VCS source-entry invocation breakpoints select the caller and active module task frame", {
+  skip: !moduleInvocationDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-module-invocation-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const file = path.resolve(__dirname, "fixtures/trace/vcs_module_invocation_tb.sv");
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(moduleInvocationDirectory, "simv"),
+    vcsInvocationBreakpoints: [{ routine: "vcs_module_invocation_tb.worker", file, line: 17, entry: { file, line: 9 } }],
+  });
+  await request("configurationDone");
+  const hit = await request("continue");
+  const stop = hit.events.findLast(event => event.event === "stopped").body;
+  assert.equal(hit.body.tick, "1");
+  assert.equal(stop.reason, "breakpoint");
+  assert.ok(stop.threadId > 1);
+  const scalar = value => "'b" + value.toString(2).padStart(32, "0");
+  const readFrame = async frameId => {
+    const { body: { scopes } } = await request("scopes", { frameId });
+    const locals = scopes.find(scope => scope.name === "Locals");
+    const { body: { variables } } = await request("variables", { variablesReference: locals.variablesReference });
+    const watch = await request("evaluate", { context: "watch", frameId, expression: "value" });
+    return { local: variables.find(variable => variable.name === "local_value").value, watch: watch.body.result };
+  };
+  const checkStack = async hitThread => {
+    const { body: { stackFrames } } = await request("stackTrace", { threadId: hitThread });
+    assert.deepEqual(stackFrames.map(frame => frame.line), [9, 17]);
+    const { body: { threads } } = await request("threads");
+    let alternate;
+    for (const thread of threads.filter(thread => thread.id !== hitThread)) {
+      const { body: { stackFrames: frames } } = await request("stackTrace", { threadId: thread.id });
+      if (frames[0]?.name === stackFrames[0].name) alternate = frames[0];
+    }
+    assert.ok(alternate);
+    assert.deepEqual(await readFrame(alternate.id), { local: "4", watch: scalar(4) });
+    const hover = await request("evaluate", { context: "hover", frameId: alternate.id, expression: "value" });
+    assert.equal(hover.body.result, scalar(4));
+    await assert.rejects(request("evaluate", { context: "hover", frameId: alternate.id, expression: "missing_local" }));
+    const direct = await request("evaluate", { expression: "value" });
+    assert.equal(direct.body.result, scalar(9));
+    assert.deepEqual(await readFrame(stackFrames[0].id), { local: "0", watch: scalar(9) });
+    assert.equal((await request("waveSimulationPosition")).body.tick, "1");
+  };
+  await checkStack(stop.threadId);
+  assert.equal((await request("waveRunToTime", { timeFs: "3000000" })).body.tick, "3");
+  const reverse = await request("reverseContinue");
+  assert.equal(reverse.body.tick, "1");
+  const previous = reverse.events.findLast(event => event.event === "stopped").body;
+  assert.deepEqual(previous.hitBreakpointIds, stop.hitBreakpointIds);
+  assert.equal(previous.threadId, stop.threadId);
+  await checkStack(previous.threadId);
+
+  const checkpointPath = path.join(root, "invocation.wwvcscheckpoint");
+  assert.equal((await request("waveRunToTime", { timeFs: "3000000" })).body.tick, "3");
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  await request("terminate");
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(moduleInvocationDirectory, "simv"), checkpointPath });
+  await request("configurationDone");
+  const restored = await request("reverseContinue");
+  const restoredStop = restored.events.findLast(event => event.event === "stopped").body;
+  assert.equal(restored.body.tick, "1");
+  assert.equal(restoredStop.reason, "breakpoint");
+  assert.equal(restoredStop.hitBreakpointIds.length, 1);
+  assert.equal(restoredStop.threadId, stop.threadId);
+  await checkStack(restoredStop.threadId);
+});
+
+const moduleFramesDirectory = process.env.WAVE_TEST_VCS_MODULE_FRAMES;
+test("VCS reads nested module frames on both threads at an ordinary source breakpoint", {
+  skip: !moduleFramesDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-module-frames-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const scalar = value => "'b" + value.toString(2).padStart(32, "0");
+  const file = path.resolve(__dirname, "fixtures/trace/vcs_module_frames_tb.sv");
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(moduleFramesDirectory, "simv") });
+  await request("configurationDone");
+  const { body: { breakpoints: [point] } } = await request("setBreakpoints", {
+    source: { path: file }, breakpoints: [{ line: 9 }],
+  });
+  assert.equal(point.verified, true);
+  const first = await request("continue");
+  const second = await request("continue");
+  assert.equal(first.body.tick, "1");
+  assert.equal(second.body.tick, "1");
+  const stopped = reply => reply.events.findLast(event => event.event === "stopped").body;
+  const threads = [stopped(first).threadId, stopped(second).threadId];
+  assert.ok(threads[0] > 1 && threads[1] > 1);
+  assert.notEqual(threads[0], threads[1]);
+  assert.deepEqual(stopped(second).hitBreakpointIds, [point.id]);
+  for (const [threadId, seed, local, argument] of [[threads[0], 4, 8, 9], [threads[1], 9, 18, 19]]) {
+    const { body: { stackFrames: [inner, outer] } } = await request("stackTrace", { threadId });
+    assert.match(inner.name, /[.]inner$/);
+    assert.match(outer.name, /[.]outer$/);
+    assert.equal(outer.line, 15);
+    const { body: { scopes } } = await request("scopes", { frameId: outer.id });
+    const locals = scopes.find(scope => scope.name === "Locals");
+    const { body: { variables } } = await request("variables", { variablesReference: locals.variablesReference });
+    assert.equal(variables.find(variable => variable.name === "outer_local").value, String(local));
+    const { body: watch } = await request("evaluate", { context: "watch", frameId: outer.id, expression: "seed" });
+    assert.equal(watch.result, scalar(seed));
+    const { body: hover } = await request("evaluate", { context: "hover", frameId: inner.id, expression: "value" });
+    assert.equal(hover.result, scalar(argument));
+  }
+  const { body: direct } = await request("evaluate", { expression: "value" });
+  assert.equal(direct.result, scalar(19));
+  assert.equal((await request("waveSimulationPosition")).body.tick, "1");
+});
+
+const svtbFramesDirectory = process.env.WAVE_TEST_VCS_SVTB_FRAMES;
+test("VCS reads the other SVTB thread and the active caller without changing the stop", {
+  skip: !svtbFramesDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-svtb-frames-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const body = async (command, args = {}) => (await request(command, args)).body;
+  const scalar = value => "'b" + value.toString(2).padStart(32, "0");
+  const file = path.resolve(__dirname, "fixtures/trace/vcs_svtb_frames_tb.sv");
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(svtbFramesDirectory, "simv") });
+  await request("configurationDone");
+  const { breakpoints: [point] } = await body("setBreakpoints", {
+    source: { path: file }, breakpoints: [{ line: 16 }],
+  });
+  assert.equal(point.verified, true);
+  const first = await request("continue");
+  const second = await request("continue");
+  const stopped = reply => reply.events.findLast(event => event.event === "stopped").body;
+  const firstThread = stopped(first).threadId;
+  const secondThread = stopped(second).threadId;
+  assert.notEqual(firstThread, secondThread);
+  assert.ok((await body("threads")).threads.some(thread => thread.id === firstThread));
+  assert.deepEqual((await body("stackTrace", { threadId: 9999 })).stackFrames, []);
+  const { stackFrames: [inactive, inactiveCaller] } = await body("stackTrace", { threadId: firstThread });
+  const { stackFrames: [active, activeCaller] } = await body("stackTrace", { threadId: secondThread });
+  assert.match(activeCaller.name, /[.]outer$/);
+  const watch = (frame, expression) => body("evaluate", { frameId: frame.id, expression, context: "watch" });
+  assert.equal((await watch(inactive, "obj.data")).result, scalar(9));
+  assert.equal((await watch(activeCaller, "seed")).result, scalar(9));
+  assert.equal((await watch(activeCaller, "local_alias.data")).result, scalar(19));
+  assert.equal((await watch(inactiveCaller, "seed")).type, "Unavailable");
+  assert.equal((await watch(inactive, "missing_member")).type, "Unavailable");
+  const children = async variable => {
+    assert.ok(variable?.variablesReference > 0, "Expected expandable VCS object");
+    return (await body("variables", { variablesReference: variable.variablesReference })).variables;
+  };
+  const local = async (frame, name) => {
+    const { scopes } = await body("scopes", { frameId: frame.id });
+    const variables = await children(scopes.find(scope => scope.name === "Locals"));
+    return variables.find(variable => variable.name === name);
+  };
+  const inactiveObject = await watch(inactive, "obj");
+  const otherLocals = await children(await local(inactive, "obj"));
+  assert.equal(otherLocals.find(variable => variable.name === "data").value, "9");
+  const otherWatch = await children(inactiveObject);
+  const otherChild = otherWatch.find(variable => variable.name === "child");
+  const otherNested = await children(otherChild);
+  assert.equal(otherNested.find(variable => variable.name === "data").value, "10");
+  const nullChild = otherNested.find(variable => variable.name === "child");
+  assert.equal(nullChild.value, "null");
+  assert.equal(nullChild.variablesReference, 0);
+  assert.deepEqual(await body("waveVcsDeclaration", {
+    memberPath: "obj.child.data", variablesReference: otherChild.variablesReference,
+  }), { file, line: 7 });
+  const activeParent = await children(await local(activeCaller, "local_alias"));
+  assert.equal(activeParent.find(variable => variable.name === "data").value, "19");
+  assert.equal((await children(activeParent.find(variable => variable.name === "child")))
+    .find(variable => variable.name === "data").value, "20");
+  await assert.rejects(request("waveReverseToObjectCreation", {
+    objectPath: "obj", variablesReference: inactiveObject.variablesReference,
+  }), /active frame/);
+  assert.equal((await body("evaluate", { expression: "obj.data" })).result, scalar(19));
+  assert.equal((await watch(active, "obj.data")).result, scalar(19));
+  assert.equal((await body("waveSimulationPosition")).tick, "1");
+});
+
+const svtbArraysDirectory = process.env.WAVE_TEST_VCS_SVTB_ARRAYS;
+test("VCS expands unpacked arrays and queues in the selected SVTB frame", {
+  skip: !svtbArraysDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-svtb-arrays-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_ = {}) =>
+    debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(12000));
+  const body = async (command, args) => (await request(command, args)).body;
+  const file = path.resolve(__dirname, "fixtures/trace/vcs_svtb_arrays_tb.sv");
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(svtbArraysDirectory, "simv") });
+  await request("configurationDone");
+  const { breakpoints: [point] } = await body("setBreakpoints", {
+    source: { path: file }, breakpoints: [{ line: 21 }],
+  });
+  assert.equal(point.verified, true);
+  const stopped = reply => reply.events.findLast(event => event.event === "stopped").body.threadId;
+  const first = stopped(await request("continue"));
+  const second = stopped(await request("continue"));
+  const topFrame = async threadId => (await body("stackTrace", { threadId })).stackFrames[0];
+  const inactive = await topFrame(first);
+  const active = await topFrame(second);
+  const watch = (frame, expression) => body("evaluate", { frameId: frame.id, expression, context: "watch" });
+  const children = async (variable, args = {}) => {
+    assert.ok(variable?.variablesReference > 0, "Expected expandable VCS variable");
+    return (await body("variables", { variablesReference: variable.variablesReference, ...args })).variables;
+  };
+  const pairs = variables => variables.map(({ name, value }) => [name, value]);
+  const { scopes } = await body("scopes", { frameId: inactive.id });
+  const locals = await children(scopes.find(scope => scope.name === "Locals"));
+  const array = locals.find(variable => variable.name === "arr");
+  assert.equal(array.indexedVariables, 2);
+  const [row3, row2] = await children(array);
+  assert.deepEqual([row3.name, row2.name], ["[3]", "[2]"]);
+  assert.deepEqual(pairs(await children(row3)), [["[1]", "10"], ["[0]", "20"]]);
+  assert.deepEqual(pairs(await children(row2, { filter: "indexed", start: 1, count: 1 })), [["[0]", "40"]]);
+  assert.deepEqual(await children(row2, { filter: "named" }), []);
+  const members = await children(await watch(inactive, "obj"));
+  const member = name => members.find(variable => variable.name === name);
+  assert.deepEqual(pairs(await children(member("data"))), [["[2]", "5"], ["[1]", "6"]]);
+  assert.deepEqual(pairs(await children(member("dynamicArray"))), [["[0]", "7"], ["[1]", "8"]]);
+  assert.deepEqual(pairs(await children(member("queue"))), [["[0]", "9"], ["[1]", "10"]]);
+  assert.equal(member("assoc").variablesReference, 0);
+  const activeArray = await watch(active, "obj.data");
+  assert.equal(activeArray.indexedVariables, 2);
+  assert.deepEqual(pairs(await children(activeArray)), [["[2]", "10"], ["[1]", "11"]]);
+  assert.deepEqual(pairs(await children(member("data"))), [["[2]", "5"], ["[1]", "6"]]);
+  const handles = locals.find(variable => variable.name === "handles");
+  const [liveObject, nullObject] = await children(handles);
+  assert.equal(liveObject.name, "[0]");
+  assert.deepEqual((await children(handles, { start: 1, count: 1 })).map(variable => variable.name), ["[1]"]);
+  assert.equal(nullObject.name, "[1]");
+  assert.equal(nullObject.value, "null");
+  assert.equal(nullObject.variablesReference, 0);
+  const data = async object => children((await children(object)).find(variable => variable.name === "data"));
+  assert.deepEqual(pairs(await data(liveObject)), [["[2]", "5"], ["[1]", "6"]]);
+  const [activeObject] = await children(await watch(active, "handles"));
+  assert.deepEqual(pairs(await data(activeObject)), [["[2]", "10"], ["[1]", "11"]]);
+  const activeIndexedWatch = await watch(active, "handles[0]");
+  assert.deepEqual(pairs(await data(activeIndexedWatch)), [["[2]", "10"], ["[1]", "11"]]);
+  const inactiveIndexedWatch = await watch(inactive, "handles[0]");
+  assert.deepEqual(pairs(await data(inactiveIndexedWatch)), [["[2]", "5"], ["[1]", "6"]]);
+  await assert.rejects(request("waveReverseToObjectCreation", {
+    objectPath: liveObject.evaluateName, variablesReference: liveObject.variablesReference,
+  }), /active frame/);
+  assert.equal((await body("waveSimulationPosition")).tick, "1");
+});
+
+const svtbAssocDirectory = process.env.WAVE_TEST_VCS_SVTB_ASSOC;
+test("VCS Watch reads associative entries with explicit keys in the selected SVTB thread", {
+  skip: !svtbAssocDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-svtb-assoc-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, arguments_ = {}) =>
+    debug.request({ command, arguments: arguments_ }, AbortSignal.timeout(12000));
+  const body = async (command, args) => (await request(command, args)).body;
+  const file = path.resolve(__dirname, "fixtures/trace/vcs_svtb_assoc_tb.sv");
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(svtbAssocDirectory, "simv") });
+  await request("configurationDone");
+  const { breakpoints: [point] } = await body("setBreakpoints", {
+    source: { path: file }, breakpoints: [{ line: 17 }],
+  });
+  assert.equal(point.verified, true);
+  const stopped = reply => reply.events.findLast(event => event.event === "stopped").body.threadId;
+  const first = stopped(await request("continue"));
+  const second = stopped(await request("continue"));
+  assert.notEqual(first, second);
+  const topFrame = async threadId => (await body("stackTrace", { threadId })).stackFrames[0];
+  const inactive = await topFrame(first);
+  const active = await topFrame(second);
+  const watch = (frame, expression) => body("evaluate", { frameId: frame.id, expression, context: "watch" });
+  const scalar = value => "'b" + value.toString(2).padStart(32, "0");
+  assert.equal((await watch(inactive, 'obj.slots["alpha key"]')).result, scalar(50));
+  assert.equal((await watch(active, 'obj.slots["alpha key"]')).result, scalar(99));
+  assert.equal((await watch(inactive, 'obj.slots["brack]et"]')).result, scalar(51));
+  assert.equal((await watch(inactive, 'obj.slots["tag.$ {r}; end"]')).result, scalar(52));
+  assert.equal((await watch(inactive, 'obj.slots["missing"]')).type, "Unavailable");
+  assert.equal((await watch(inactive, "vcs_svtb_assoc_tb.sparse[-19]")).result, scalar(101));
+  assert.equal((await watch(inactive, "vcs_svtb_assoc_tb.sparse[2000000000]")).result, scalar(102));
+  assert.equal((await watch(active, 'vcs_svtb_assoc_tb.labels["brack]et"]')).result, scalar(22));
+  assert.equal((await body("evaluate", { expression: 'obj.slots["alpha key"]' })).result, scalar(99));
+  assert.equal((await body("waveSimulationPosition")).tick, "1");
+});
+
+test("VCS DAP reverses to the selected object among instances of the same class", {
+  skip: !nativeObjectCreationDirectory,
+  timeout: 45000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-object-creation-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const constructorPath = "objects_tb.\\payload::new ";
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: nativeObjectCreationDirectory + "/simv" });
+  await request("configurationDone");
+  for (const [selector, tick, timeFs, constructor] of [
+    [{ objectPath: "objects_tb.first" }, "2", "7000000", "payload"],
+    [{ objectPath: "objects_tb.second", path: constructorPath }, "5", "10000000", "payload"],
+    [{ objectId: "\\objects_tb::payload @1" }, "2", "10000000", "payload"],
+    [{ objectPath: "objects_tb.polymorphic" }, "6", "10000000", "extended_payload"],
+  ]) {
+    await request("waveRunToTime", { timeFs });
+    const result = await request("waveReverseToObjectCreation", selector);
+    assert.equal(result.body.tick, tick);
+    const { body } = await request("stackTrace", { threadId: 1 });
+    assert.ok(body.stackFrames[0]?.name.includes("\\" + constructor + "::new"));
+  }
+  await request("waveRunToTime", { timeFs: "10000000" });
+  const { body: objectRoot } = await request("waveVcsBrowseObjects");
+  assert.deepEqual(objectRoot.scopes, [{ path: "objects_tb", type: "module" }]);
+  const { body: browser } = await request("waveVcsBrowseObjects", { scope: "objects_tb" });
+  const handle = name => browser.objects.find(row => row.path === "objects_tb." + name);
+  assert.equal(handle("first").state, "null");
+  assert.equal(handle("polymorphic").identity, "\\objects_tb::extended_payload @1");
+  assert.equal(handle("polymorphic").type, "payload");
+  const { body: scan } = await request("waveVcsObjectReferences", {
+    variablesReference: handle("second").reference,
+  });
+  assert.equal(scan.identity, handle("second").identity);
+  assert.deepEqual(scan.references.map(row => row.path), [
+    "objects_tb.holder.child", "objects_tb.independent_scope.another_reference", "objects_tb.second",
+  ]);
+  assert.equal(scan.truncated, false);
+  assert.equal((await request("waveSimulationPosition")).body.tick, "10");
+  const { body: objectView } = await request("waveVcsBrowseObjects", {
+    variablesReference: handle("holder").reference,
+  });
+  assert.equal(objectView.pause, browser.pause);
+  assert.deepEqual(objectView.objects.map(({ path, state, identity }) => [path, state, identity]), [
+    ["objects_tb.holder.child", "live", handle("second").identity],
+    ["objects_tb.holder.empty", "null", undefined],
+  ]);
+  const { body: { threads } } = await request("threads");
+  const { body: { stackFrames } } = await request("stackTrace", { threadId: threads[0].id });
+  const { body: { scopes } } = await request("scopes", { frameId: stackFrames[0].id });
+  const { body: { variables } } = await request("variables", {
+    variablesReference: scopes.find(scope => scope.name === "Locals").variablesReference,
+  });
+  const variable = name => variables.find(row => row.name === name);
+  assert.equal(variable("polymorphic").__vscodeVariableMenuContext, "waveVcsObject");
+  assert.equal(variable("polymorphic").evaluateName, "objects_tb.polymorphic");
+  assert.equal(variable("first").__vscodeVariableMenuContext, "waveVcsDeclaration");
+  assert.equal(variable("stamp").__vscodeVariableMenuContext, undefined);
+  const children = async variablesReference => (await request("variables", { variablesReference })).body.variables;
+  const members = await children(variable("holder").variablesReference);
+  const child = members.find(row => row.name === "child");
+  assert.equal(child.evaluateName, "objects_tb.holder.child");
+  assert.equal(child.__vscodeVariableMenuContext, "waveVcsObject");
+  assert.equal(members.find(row => row.name === "empty").variablesReference, 0);
+  assert.match(members.find(row => row.name === "label_text").value, /child with spaces/);
+  const field = (await children(child.variablesReference)).find(row => row.name === "data");
+  assert.equal(field.value, "23");
+  assert.equal(variable("extended").variablesReference, 0);
+  const dynamic = await children(variable("polymorphic").variablesReference);
+  assert.deepEqual(dynamic.map(row => [row.name, row.value]), [["data", "33"], ["detail", "33"]]);
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_object_creation_tb.sv") };
+  for (const [memberPath, variablesReference, line] of [
+    [field.evaluateName, child.variablesReference, 5],
+    ["objects_tb.holder.empty", variable("holder").variablesReference, 65],
+    [dynamic[1].evaluateName, variable("polymorphic").variablesReference, 19],
+  ]) {
+    assert.deepEqual((await request("waveVcsDeclaration", { memberPath, variablesReference })).body,
+      { file: source.path, line });
+  }
+  for (const [expression, type] of [
+    ["objects_tb.polymorphic", "VCS object"],
+    ["objects_tb.first", "Value"],
+    ["objects_tb.stamp", "Value"],
+    ["objects_tb.holder.empty", "Value"],
+    ["objects_tb.holder.child", "VCS object"],
+    ["objects_tb.missing", "Unavailable"],
+  ]) {
+    const reply = await request("evaluate", { expression, context: "watch", frameId: stackFrames[0].id });
+    assert.equal(reply.body.type, type);
+  }
+  await assert.rejects(request("waveReverseToObjectCreation", {
+    path: "objects_tb.\\other_payload::new ", objectPath: "objects_tb.second",
+  }));
+  assert.equal((await request("waveSimulationPosition")).body.tick, "10");
+
+  // A source stop selects the automatic task activation with the local handle.
+  const { body: { breakpoints } } = await request("setBreakpoints", { source, breakpoints: [{ line: 59 }] });
+  assert.ok(breakpoints[0].verified);
+  await request("continue", { threadId: 1 });
+  assert.equal((await request("waveSimulationPosition")).body.tick, "15");
+  await assert.rejects(request("waveVcsBrowseObjects", {
+    variablesReference: handle("holder").reference,
+  }), /no longer available at the current pause/);
+  await request("setBreakpoints", { source, breakpoints: [] });
+  const { body: activeHandles } = await request("waveVcsBrowseObjects", { scope: "objects_tb" });
+  const longToken = activeHandles.objects.find(row => row.path === "objects_tb.long_token");
+  const { body: activeScan } = await request("waveVcsObjectReferences", { variablesReference: longToken.reference });
+  const localReference = activeScan.references.find(row => row.path === "objects_tb.inspect.local_token");
+  assert.ok(localReference?.thread > 0);
+  assert.deepEqual((await request("waveVcsDeclaration", {
+    variablesReference: localReference.reference,
+  })).body, { file: source.path, line: 57 });
+  const { body: localStack } = await request("stackTrace", { threadId: 1 });
+  const { body: watched } = await request("evaluate", {
+    expression: "local_token", context: "watch", frameId: localStack.stackFrames[0].id,
+  });
+  assert.equal(watched.type, "VCS object");
+  assert.deepEqual((await request("waveVcsDeclaration", { watchExpression: "local_token" })).body,
+    { file: source.path, line: 57 });
+  assert.equal((await request("waveReverseToObjectCreation", { watchExpression: "local_token" })).body.tick, "12");
+  await assert.rejects(request("waveVcsDeclaration", { watchExpression: "local_token" }),
+    /unavailable at the current pause/);
+  await assert.rejects(request("waveReverseToObjectCreation", { watchExpression: "local_token" }),
+    /no class object at the current pause/);
+  await assert.rejects(request("waveReverseToObjectCreation", {
+    objectPath: child.evaluateName, variablesReference: child.variablesReference,
+  }), /no longer available at the current pause/);
+
+  // VCS assigns @1 independently to the first instance of each specialization.
+  for (const [selector, tick, width] of [
+    [{ objectId: "\\objects_tb::token#(7) @1" }, "11", 7],
+    [{ objectId: "\\objects_tb::token#(11) @1" }, "12", 11],
+  ]) {
+    await request("waveRunToTime", { timeFs: "14000000" });
+    const result = await request("waveReverseToObjectCreation", selector);
+    assert.equal(result.body.tick, tick);
+    const { body } = await request("stackTrace", { threadId: 1 });
+    assert.ok(body.stackFrames[0]?.name.includes("token#(" + width + ")::new"));
+  }
+});
+
+const nativeInheritedMembersDirectory = process.env.WAVE_TEST_VCS_INHERITED_MEMBERS;
+test("VCS groups inherited fields and preserves shadowed values", {
+  skip: !nativeInheritedMembersDirectory,
+  timeout: 60000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-object-inheritance-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeInheritedMembersDirectory, "simv"), vcsGroupInheritedMembers: true,
+  });
+  await request("configurationDone");
+  await request("waveRunToTime", { timeFs: "4000000" });
+  const { body: { stackFrames } } = await request("stackTrace", { threadId: 1 });
+  const { body: watched } = await request("evaluate", {
+    expression: "inventory_tb.polymorphic", frameId: stackFrames[0].id, context: "watch",
+  });
+  const children = async variablesReference => (await request("variables", { variablesReference })).body.variables;
+  const leaf = await children(watched.variablesReference);
+  const middle = await children(leaf[0].variablesReference);
+  const base = await children(middle[0].variablesReference);
+  assert.deepEqual([leaf, middle, base].map(level => level.map(({ name, value }) => [name, value])), [
+    [["super", ""], ["leaf_only", "30"], ["shadow", "31"]],
+    [["super", ""], ["middle_only", "20"], ["shadow", "21"]],
+    [["base_only", "10"], ["shadow", "11"]],
+  ]);
+  assert.equal(leaf[0].type, "VCS super · middle");
+  assert.equal(middle[0].type, "VCS super · base");
+  assert.equal(leaf[0].evaluateName, undefined);
+  const { body: location } = await request("waveVcsDeclaration", { variablesReference: leaf[0].variablesReference });
+  const source = path.resolve(__dirname, "fixtures/trace/vcs_inherited_members_tb.sv");
+  assert.deepEqual(location, { file: source, line: 10 });
+  const { body: cross } = await request("evaluate", {
+    expression: "inventory_tb.cross_handle", frameId: stackFrames[0].id, context: "watch",
+  });
+  const crossLeaf = await children(cross.variablesReference);
+  const crossBase = await children(crossLeaf[0].variablesReference);
+  assert.deepEqual(crossBase.map(({ name, value }) => [name, value]), [["root_value", "11"]]);
+  const actual = await request("waveVcsDeclaration", { variablesReference: crossLeaf[0].variablesReference });
+  assert.deepEqual(actual.body, { file: source, line: 32 });
+  for (const [handle, value] of [["imported", "34"], ["wildcard", "35"], ["aliased", "36"], ["macro", "37"]]) {
+    const { body: expression } = await request("evaluate", {
+      expression: "inventory_tb." + handle + "_handle", frameId: stackFrames[0].id, context: "watch",
+    });
+    const own = await children(expression.variablesReference);
+    assert.deepEqual(own.map(({ name, value }) => [name, value]), [["super", ""], ["leaf_value", value]]);
+    const ancestor = await children(own[0].variablesReference);
+    assert.deepEqual(ancestor.map(({ name, value }) => [name, value]), [["root_value", "11"]]);
+    const declaration = await request("waveVcsDeclaration", { variablesReference: own[0].variablesReference });
+    assert.deepEqual(declaration.body, { file: source, line: 32 });
+  }
+  assert.equal((await request("waveVcsToggleInheritedMembers")).body.grouped, false);
+  assert.deepEqual(await children(leaf[0].variablesReference), []);
+  assert.deepEqual((await children(watched.variablesReference)).map(row => row.name),
+    ["base_only", "shadow", "middle_only", "leaf_only"]);
+  assert.equal((await request("waveVcsToggleInheritedMembers")).body.grouped, true);
+  assert.equal((await children(watched.variablesReference))[0].name, "super");
+  assert.equal((await request("waveSimulationPosition")).body.tick, "4");
+});
+
+test("VCS DAP reverses to a waveform event, a source line, and a native checkpoint, and binds conditions", {
+  skip: !checkpointDirectory,
+  timeout: 30000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dap-reverse-"));
+  const debug = new AutomationDebugger({
+    root,
+    active: () => undefined,
+    start: () => { throw Error("The native session should launch through UCLI."); },
+    stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  const top = "vcs_checkpoint_tb.";
+  const scheduled = top + "scheduled";
+  const evaluate = async (expression) => (await request("evaluate", { expression })).body.result;
+  const runTo = (ns) => request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const source = path.resolve(__dirname, "fixtures/trace/vcs_checkpoint_tb.sv");
+  await request("initialize");
+  const launched = await request("launch", {
+    backend: "vcs-ucli",
+    program: path.join(checkpointDirectory, "simv"),
+    plusargs: ["+ntb_random_seed=113"],
+    signals: [scheduled],
+  });
+  assert(launched.events.some(({ event, body }) => event === "capabilities" && body.capabilities.supportsStepBack));
+  assert(launched.events.some(({ event, body }) => event === "capabilities" && body.capabilities.supportsConditionalBreakpoints));
+  assert(launched.events.some(({ event, body }) => event === "capabilities" && body.capabilities.supportsHitConditionalBreakpoints));
+  assert(launched.events.some(({ event, body }) => event === "capabilities" && body.capabilities.supportsLogPoints));
+  await request("configurationDone");
+  assert.equal((await runTo(3)).body.tick, "3");
+  const { body: { checkpoint } } = await request("waveCheckpoint", { label: "Pending NBA" });
+  const collect = async () => {
+    const values = [];
+    for (const time of [5, 6, 7]) {
+      assert.equal((await runTo(time)).body.tick, String(time));
+      values.push(await evaluate(scheduled), await evaluate(top + "observed"),
+        await evaluate(top + "first_value"), await evaluate(top + "second_value"));
+    }
+    return values;
+  };
+  const original = await collect();
+  assert.equal(original[0], "'b0000");
+  assert.equal(original[4], "'b1010");
+  const reversed = await request("waveReverseToSignal", { signal: scheduled, edge: "change" });
+  assert.equal(reversed.body.tick, "5");
+  assert.equal(await evaluate(scheduled), "'b1010");
+  assert(reversed.events.some(({ event, body }) => event === "stopped" && body.reason === "breakpoint"));
+  assert.equal((await request("waveReverseToTime", { timeFs: "3000000" })).body.tick, "3");
+  assert.deepEqual(await collect(), original);
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint })).body.tick, "3");
+  assert.deepEqual(await collect(), original);
+  assert.equal((await request("waveReverseToSource", { path: source, line: 11 })).body.tick, "4");
+  assert.equal((await request("stackTrace", { threadId: 1 })).body.stackFrames[0].line, 11);
+  assert.equal((await request("stepBack")).body.tick, "2");
+  const lines = { source: { path: source }, breakpoints: [
+    { line: 11, condition: scheduled + "[0+:4] == 4'ha" },
+    { line: 12, condition: "{" + scheduled + "[3:0]} == 4'ha", hitCondition: "1" },
+    { line: 11, logMessage: "Stop point #999 tick={$tick} value={" + scheduled + "} missing={unknown_name}" },
+  ] };
+  const { body: { breakpoints: [rejected, bound, logpoint] } } = await request("setBreakpoints", lines);
+  assert.equal(rejected.verified, false);
+  assert.match(rejected.message, /Failed to parse expression/);
+  assert.equal(bound.verified, true, bound.message);
+  assert.equal(logpoint.verified, true, logpoint.message);
+  const { body: { checkpoint: beforeOneShot } } = await request("waveCheckpoint", { label: "Before one-shot hit" });
+  const hit = await request("continue");
+  assert.equal(hit.body.tick, "6");
+  assert(hit.events.some(({ event, body }) => event === "output" &&
+    body.output === "Stop point #999 tick=4 value='b0000 missing={unknown_name}\n"));
+  assert.deepEqual(hit.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, [bound.id]);
+  const repeated = await request("setBreakpoints", lines);
+  assert.equal(repeated.body.breakpoints[1].id, bound.id);
+  assert.equal((await runTo(7)).body.tick, "7");
+  const priorHit = await request("reverseContinue");
+  assert.equal(priorHit.body.tick, "6");
+  assert.deepEqual(priorHit.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, [bound.id]);
+  assert.equal((await request("stackTrace", { threadId: 1 })).body.stackFrames[0].line, 12);
+  const afterOneShot = await runTo(7);
+  assert.equal(afterOneShot.body.tick, "7");
+  assert.equal(afterOneShot.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, undefined);
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint: beforeOneShot })).body.tick, "2");
+  const replayedHit = await request("continue");
+  assert.equal(replayedHit.body.tick, "6");
+  assert.deepEqual(replayedHit.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, [bound.id]);
+  assert.equal((await runTo(7)).body.tick, "7");
+  const moved = await request("waveReverseToTime", { timeFs: "6000000" });
+  assert.equal(moved.body.tick, "6");
+  assert.equal(moved.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, undefined);
+  const replayedFromTime = await request("continue");
+  assert.equal(replayedFromTime.body.tick, "6");
+  assert.deepEqual(replayedFromTime.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, [bound.id]);
+  assert.doesNotMatch((await request("waveCheckpoints")).body.output, /Wave Workbench breakpoint history/);
+  assert.deepEqual((await request("setBreakpoints", { ...lines, breakpoints: [] })).body.breakpoints, []);
+  await request("terminate");
+});
+
+const sameTickDirectory = process.env.WAVE_TEST_VCS_SAME_TICK;
+test("VCS archives ordinary editor and project line breakpoints in same-tick order", {
+  skip: !sameTickDirectory,
+  timeout: 60000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dap-source-archive-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(20000));
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_same_tick_tb.sv") };
+  const checkpointPath = path.join(root, "source.wwvcscheckpoint");
+  await fs.writeFile(path.join(root, "source.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "archived.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { kind: "source", file: source.path, line: 17, enabled: true },
+    ] },
+  }));
+  const stopped = reply => reply.events.findLast(event => event.event === "stopped")?.body;
+  async function open(restore) {
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program: path.resolve(sameTickDirectory, "simv"),
+      breakpointProject: "source.waveproj",
+      ...(restore ? { checkpointPath } : {}),
+    });
+    const { body: { breakpoints: [editor] } } = await request("setBreakpoints", {
+      source, breakpoints: [{ line: 7 }],
+    });
+    assert.equal(editor.verified, true, editor.message);
+    const configured = await request("configurationDone");
+    const position = await request("waveSimulationPosition");
+    return { id: editor.id, tick: position.body.tick, entry: stopped(configured) ?? stopped(position) };
+  }
+  async function hit(command, line, marker) {
+    const result = await request(command);
+    assert.equal(result.body.tick, "5");
+    const stop = stopped(result);
+    assert.equal(stop?.reason, "breakpoint");
+    assert.equal(stop.hitBreakpointIds?.length, 1);
+    assert.equal((await request("stackTrace", { threadId: stop.threadId })).body.stackFrames[0].line, line);
+    assert.equal((await request("evaluate", { expression: "same_tick_tb.marker" })).body.result,
+      "'b" + marker.toString(2).padStart(32, "0"));
+    return stop.hitBreakpointIds[0];
+  }
+  const original = await open(false);
+  assert.equal(await hit("continue", 7, 0), original.id);
+  assert.equal(await hit("continue", 7, 1), original.id);
+  assert.equal(await hit("continue", 7, 2), original.id);
+  const originalProjectId = await hit("continue", 17, 3);
+  assert.notEqual(originalProjectId, original.id);
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  const manifest = JSON.parse(await fs.readFile(path.join(checkpointPath, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.breakpointHistory.hits.map(([, tick]) => tick), ["5", "5", "5", "5"]);
+  await request("terminate");
+
+  const restored = await open(true);
+  assert.equal(restored.tick, "5");
+  assert.notEqual(restored.id, original.id);
+  assert.equal(restored.entry?.hitBreakpointIds?.length, 1);
+  assert.notEqual(restored.entry.hitBreakpointIds[0], originalProjectId);
+  assert.notEqual(restored.entry.hitBreakpointIds[0], restored.id);
+  assert.equal(await hit("reverseContinue", 7, 2), restored.id);
+  assert.equal(await hit("reverseContinue", 7, 1), restored.id);
+  assert.equal(await hit("reverseContinue", 7, 0), restored.id);
+  await request("terminate");
+});
+
+test("VCS reverse continue preserves the order of same-line hits within a tick", {
+  skip: !sameTickDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dap-same-tick-"));
+  const debug = new AutomationDebugger({
+    root,
+    active: () => undefined,
+    start: () => { throw Error("Expected a VCS UCLI launch."); },
+    stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(8000));
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_same_tick_tb.sv") };
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.resolve(sameTickDirectory, "simv") });
+  await request("configurationDone");
+  const entry = (await request("waveCheckpoint", { label: "Before binding breakpoints" })).body.checkpoint;
+  const bound = await request("setBreakpoints", {
+    source, breakpoints: [{ line: 7, hitCondition: ">= 1" }],
+  });
+  const [breakpoint] = bound.body.breakpoints;
+  assert.equal(breakpoint.verified, true, breakpoint.message);
+  const move = async (command, marker, line, hit, args = {}) => {
+    const result = await request(command, args);
+    assert.equal(result.body.tick, "5");
+    assert.deepEqual(result.events.find(({ event }) => event === "stopped").body.hitBreakpointIds,
+      hit ? [breakpoint.id] : undefined);
+    assert.equal((await request("stackTrace", { threadId: 1 })).body.stackFrames[0].line, line);
+    assert.equal((await request("evaluate", { expression: "same_tick_tb.marker" })).body.result,
+      "'b" + marker.toString(2).padStart(32, "0"));
+  };
+  await move("continue", 0, 7, true);
+  await move("continue", 1, 7, true);
+  const second = (await request("waveCheckpoint", { label: "Second hit" })).body.checkpoint;
+  await move("continue", 2, 7, true);
+  await move("next", 2, 15, false);
+  const after = (await request("waveCheckpoint", { label: "After third hit" })).body.checkpoint;
+  await move("waveRestoreCheckpoint", 2, 15, false, { checkpoint: after });
+  await move("reverseContinue", 2, 7, true);
+  await move("waveRestoreCheckpoint", 1, 7, false, { checkpoint: second });
+  await assert.rejects(request("waveRestoreCheckpoint", { checkpoint: after }), /checkpoint is no longer available/i);
+  await move("reverseContinue", 0, 7, true);
+  await move("continue", 1, 7, true);
+  const edited = await request("setBreakpoints", {
+    source, breakpoints: [{ line: 7, hitCondition: "1" }],
+  });
+  const [oneShot] = edited.body.breakpoints;
+  assert.equal(oneShot.verified, true, oneShot.message);
+  assert.notEqual(oneShot.id, breakpoint.id);
+  const hit = async marker => {
+    const stop = await request("continue");
+    assert.equal(stop.body.tick, "5");
+    assert.deepEqual(stop.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, [oneShot.id]);
+    assert.equal((await request("evaluate", { expression: "same_tick_tb.marker" })).body.result,
+      "'b" + marker.toString(2).padStart(32, "0"));
+  };
+  await hit(2);
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint: entry })).body.tick, "0");
+  await hit(0);
+  const checkpoints = (await request("waveCheckpoints")).body.output;
+  const startup = /^\s*(\d+):\s*Time\s*:\s*0\s+ns\s+Descr\s*:\s*automatic time checkpoint\s*$/m.exec(checkpoints);
+  assert(startup, checkpoints);
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint: startup[1] })).body.tick, "0");
+  await hit(0);
+  await request("terminate");
+});
+
+test("VCS keepfuture restores counted checkpoints ahead of the current time", {
+  skip: !sameTickDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dap-keepfuture-"));
+  const debug = new AutomationDebugger({
+    root,
+    active: () => undefined,
+    start: () => { throw Error("Expected a VCS UCLI launch."); },
+    stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(8000));
+  const runTo = ns => request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_same_tick_tb.sv") };
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.resolve(sameTickDirectory, "simv"), vcsKeepFuture: true,
+  });
+  await request("configurationDone");
+  const { body: { breakpoints: [point] } } = await request("setBreakpoints", {
+    source, breakpoints: [{ line: 7, hitCondition: ">= 2" }],
+  });
+  assert.equal(point.verified, true, point.message);
+  const assertHit = async marker => {
+    const stop = await request("continue");
+    assert.equal(stop.body.tick, "5");
+    assert.deepEqual(stop.events.find(({ event }) => event === "stopped").body.hitBreakpointIds, [point.id]);
+    assert.equal((await request("evaluate", { expression: "same_tick_tb.marker" })).body.result,
+      "'b" + marker.toString(2).padStart(32, "0"));
+  };
+  await assertHit(1);
+  const { body: { checkpoint } } = await request("waveCheckpoint", { label: "Second call" });
+  await assertHit(2);
+  assert.equal((await runTo(7)).body.tick, "7");
+  assert.equal((await request("waveReverseToTime", { timeFs: "4000000" })).body.tick, "4");
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint })).body.tick, "5");
+  await assertHit(2);
+  await request("terminate");
+});
+
+test("VCS simulation undo and redo restore distinct same-tick call positions", {
+  skip: !sameTickDirectory,
+  timeout: 60000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-undo-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request(
+      { command, arguments: args },
+      AbortSignal.timeout(command === "waveSaveCheckpoint" ? 30000 : 10000),
+    );
+  const checkpointPath = path.join(root, "history.wwvcscheckpoint");
+  let point;
+  async function launch(checkpoint) {
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program: path.resolve(sameTickDirectory, "simv"), vcsUndoHistory: true,
+      ...(checkpoint ? { checkpointPath } : {}),
+    });
+    const { body: { breakpoints } } = await request("setBreakpoints", {
+      source: { path: path.resolve(__dirname, "fixtures/trace/vcs_same_tick_tb.sv") },
+      breakpoints: [{ line: 7, hitCondition: ">= 2" }],
+    });
+    [point] = breakpoints;
+    assert.equal(point.verified, true, point.message);
+    await request("configurationDone");
+  }
+  await launch(false);
+  async function at(command, marker) {
+    const moved = await request(command);
+    assert.equal(moved.body.tick, "5");
+    const { body } = await request("evaluate", { expression: "same_tick_tb.marker" });
+    assert.deepEqual(moved.events.findLast(event => event.event === "stopped").body.hitBreakpointIds,
+      [point.id], JSON.stringify({ command, moved, actual: body.result }));
+    assert.equal(body.result, "'b" + marker.toString(2).padStart(32, "0"));
+  }
+  await assert.rejects(request("waveUndoSimulation"), /No simulation command to undo/);
+  await at("continue", 1);
+  await at("continue", 2);
+  await at("waveUndoSimulation", 1);
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  const manifest = JSON.parse(await fs.readFile(path.join(checkpointPath, "manifest.json"), "utf8"));
+  assert.equal(manifest.motionHistory.index, 1);
+  assert.equal(manifest.motionHistory.checkpoints.length, 3);
+  await request("terminate");
+  await launch(true);
+  assert.equal((await request("waveSimulationPosition")).body.tick, "5");
+  assert.equal((await request("waveUndoSimulation")).body.tick, "0");
+  await at("waveRedoSimulation", 1);
+  await at("waveRedoSimulation", 2);
+  await at("waveUndoSimulation", 1);
+  assert.equal((await request("stepIn")).body.tick, "5");
+  await assert.rejects(request("waveRedoSimulation"), /No simulation command to redo/);
+  await at("waveUndoSimulation", 1);
+  assert.equal((await request("waveUndoSimulation")).body.tick, "0");
+  await at("waveRedoSimulation", 1);
+  assert.doesNotMatch((await request("waveCheckpoints")).body.output, /Wave Workbench simulation history/);
+  await request("terminate");
+});
+
+test("VCS assertion failures at the same tick keep their recorded report through undo and restore", {
+  skip: !process.env.WAVE_TEST_VCS_ASSERTION_UNDO,
+  timeout: 60000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-assertion-undo-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const program = path.resolve(process.env.WAVE_TEST_VCS_ASSERTION_UNDO);
+  const checkpointPath = path.join(root, "assertions.wwvcscheckpoint");
+  const short = "verification_timeline_tb.short_check";
+  const long = "verification_timeline_tb.long_check";
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  async function launch(restore, paths = restore ? [long, short] : [short, long]) {
+    await request("initialize");
+    await request("launch", {
+      backend: "vcs-ucli", program, vcsUndoHistory: true,
+      ...(paths && { vcsAssertionBreakpoints: paths }),
+      ...(restore ? { checkpointPath } : {}),
+    });
+    return request("configurationDone");
+  }
+  async function assertStop(reply, assertion, restored) {
+    const body = reply.events.findLast(event => event.event === "stopped")?.body;
+    assert.equal(body?.text, assertion);
+    assert.match(body.description, /5 × 1ns/);
+    const report = reply.events.find(event => event.event === "output" &&
+      event.body.output.startsWith((restored ? "Recorded assertion failure" : "Assertion failure") +
+        " · " + assertion + "\n"));
+    assert.ok(report);
+    assert.ok(report.body.output.includes('"' + assertion + '", 3 attempts, 0 successes, 1 failures'));
+    const { body: { stackFrames } } = await request("stackTrace", { threadId: body.threadId });
+    const [frame] = stackFrames;
+    assert.equal(frame.name, assertion);
+    assert.equal(frame.line, assertion === short ? 26 : 22);
+    assert.equal(path.basename(frame.source.path), "vcs_verification_timeline_tb.sv");
+    const { body: { scopes } } = await request("scopes", { frameId: frame.id });
+    assert.ok(!scopes.some(scope => scope.name === "Locals"));
+    const { body: watch } = await request("evaluate", { frameId: frame.id, expression: "response", context: "watch" });
+    assert.equal(watch.result, "'b0");
+    return body.hitBreakpointIds[0];
+  }
+  await launch(false);
+  await request("waveRunToTime", { timeFs: "4000000" });
+  const first = await assertStop(await request("continue"), short, false);
+  const second = await assertStop(await request("continue"), long, false);
+  assert.notEqual(first, second);
+  assert.equal(await assertStop(await request("waveUndoSimulation"), short, true), first);
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  await request("terminate");
+  await launch(true);
+  const restoredLong = await assertStop(await request("waveRedoSimulation"), long, true);
+  const restoredShort = await assertStop(await request("waveUndoSimulation"), short, true);
+  assert.ok(restoredLong < restoredShort, "reordered paths must be associated with the new breakpoint IDs");
+  assert.equal((await request("waveUndoSimulation")).body.tick, "4");
+  await request("terminate");
+  await launch(true, null);
+  assert.ok(await assertStop(await request("waveRedoSimulation"), long, true) >
+    await assertStop(await request("waveUndoSimulation"), short, true));
+  await request("terminate");
+});
+
+test("VCS reads selected SVTB frames while keeping the original randomize call in the solver", {
+  skip: !process.env.WAVE_TEST_VCS_SOLVER_FRAMES,
+  timeout: 50000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-solver-frames-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  const body = async (command, args) => (await request(command, args)).body;
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.resolve(process.env.WAVE_TEST_VCS_SOLVER_FRAMES), vcsSolverBreakpoints: [1],
+  });
+  await request("configurationDone");
+  const pause = (await request("continue")).events.findLast(event => event.event === "stopped").body;
+  assert.equal(pause.text, "Constraint solver · randomize #1");
+  const activeThread = pause.threadId;
+  const { threads } = await body("threads");
+  const scalar = value => "'b" + value.toString(2).padStart(32, "0");
+  const stack = async threadId => (await body("stackTrace", { threadId })).stackFrames;
+  const candidates = await Promise.all(threads.filter(thread => thread.id !== activeThread).map(thread => stack(thread.id)));
+  const [inactive] = candidates.find(frames => frames[0]?.name.endsWith(".inner"));
+  const [active, activeParent] = await stack(activeThread);
+  const watch = (frame, expression) => body("evaluate", { frameId: frame.id, expression, context: "watch" });
+  assert.equal((await watch(inactive, "local_value")).result, scalar(8));
+  assert.equal((await watch(inactive, "obj.origin")).result, scalar(4));
+  assert.equal((await watch(activeParent, "seed")).result, scalar(9));
+  assert.equal((await watch(active, "local_value")).result, scalar(18));
+  assert.equal((await body("evaluate", { expression: "obj.origin" })).result, scalar(9));
+  const { distribution } = await body("waveSolverRerandomize", { samples: "3" });
+  assert.match(distribution, /data/);
+  assert.equal((await body("waveSimulationPosition")).tick, "1");
+
+  await request("terminate");
+  await request("initialize");
+  const program = path.resolve(process.env.WAVE_TEST_VCS_SOLVER_FRAMES);
+  await request("launch", { backend: "vcs-ucli", program, vcsUndoHistory: true });
+  await request("configurationDone");
+  const file = path.resolve(__dirname, "fixtures/trace/vcs_solver_frames_tb.sv");
+  const { breakpoints: [point] } = await body("setBreakpoints", {
+    source: { path: file }, breakpoints: [{ line: 15 }],
+  });
+  assert.equal(point.verified, true);
+  await request("continue");
+  await request("continue");
+  const fallback = (await request("waveVcsStepIntoSolver")).events.findLast(event => event.event === "stopped").body;
+  assert.equal(fallback.reason, "step");
+  assert.equal(fallback.text, undefined);
+  assert.equal((await stack(fallback.threadId))[0].line, 16);
+  const entered = await request("waveVcsStepIntoSolver");
+  const manual = entered.events.findLast(event => event.event === "stopped").body;
+  assert.equal(manual.reason, "step");
+  assert.equal(manual.threadId, fallback.threadId);
+  assert.equal(manual.text, "Constraint solver · randomize #1");
+  assert.equal(manual.hitBreakpointIds, undefined);
+  assert.ok(entered.events.some(event => event.event === "output" && /Constraint solver stop .*randomize #1/.test(event.body.output)));
+  const manualSample = await body("waveSolverRerandomize", { samples: "3" });
+  assert.match(manualSample.distribution, /data/);
+  const stop = reply => reply.events.findLast(event => event.event === "stopped").body;
+  const recordedReport = reply => reply.events.find(event => event.event === "output" &&
+    event.body.output.startsWith("Recorded constraint solver stop · randomize #1\n"))?.body.output;
+  const liveReport = entered.events.find(event => event.event === "output" &&
+    event.body.output.startsWith("Constraint solver stop · randomize #1\n")).body.output;
+  const expected = "Recorded " + liveReport[0].toLowerCase() + liveReport.slice(1);
+  const before = await request("waveUndoSimulation");
+  assert.equal(before.body.tick, "1");
+  assert.equal(stop(before).text, undefined);
+  assert.equal(recordedReport(before), undefined);
+  const redo = await request("waveRedoSimulation");
+  assert.equal(stop(redo).text, manual.text);
+  assert.equal(stop(redo).hitBreakpointIds, undefined);
+  assert.equal(recordedReport(redo), expected);
+  await assert.rejects(request("waveSolverRerandomize", { samples: "3" }), /live VCS constraint solver/);
+  const checkpointPath = path.join(root, "manual-solver.wwvcscheckpoint");
+  await body("waveSaveCheckpoint", { path: checkpointPath });
+  await request("terminate");
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program, checkpointPath, vcsUndoHistory: true });
+  const configured = await request("configurationDone");
+  const restoredPosition = await request("waveSimulationPosition");
+  const restored = { events: [...configured.events, ...restoredPosition.events] };
+  assert.equal(stop(restored).reason, "entry");
+  assert.equal(stop(restored).text, manual.text);
+  assert.equal(recordedReport(restored), expected);
+});
+
+test("VCS solver stops preserve captured diagnostics after undo and archive restore", {
+  skip: !process.env.WAVE_TEST_VCS_SOLVER_UNDO,
+  timeout: 45000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-solver-undo-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const program = path.resolve(process.env.WAVE_TEST_VCS_SOLVER_UNDO);
+  const checkpointPath = path.join(root, "solver.wwvcscheckpoint");
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  async function launch(archive) {
+    await request("initialize");
+    await request("launch", { backend: "vcs-ucli", program, vcsUndoHistory: true,
+      ...(archive ? { checkpointPath } : { vcsSolverBreakpoints: [1] }) });
+    await request("configurationDone");
+  }
+  function solverReport(reply, restored) {
+    assert.equal(reply.body.tick, "10");
+    const stop = reply.events.findLast(event => event.event === "stopped");
+    assert.equal(stop?.body.text, "Constraint solver · randomize #1");
+    assert.equal(stop.body.hitBreakpointIds.length, 1);
+    const header = (restored ? "Recorded constraint solver stop" : "Constraint solver stop") + " · randomize #1\n";
+    const report = reply.events.find(event => event.event === "output" && event.body.output.startsWith(header));
+    assert.ok(report);
+    return report.body.output.slice(header.length);
+  }
+  await launch(false);
+  await request("waveRunToTime", { timeFs: "9000000" });
+  const report = solverReport(await request("continue"), false);
+  assert.match(report, /serial:1/);
+  assert.match(report, /lower_limit/);
+  assert.match(report, /upper_limit/);
+  assert.match(report, /value/);
+  const constraint = { object: "vcs_solver_undo_tb.item", block: "upper_limit", id: "1" };
+  const sample = async () => (await request("waveSolverRerandomize", { samples: "8" })).body.distribution;
+  const once = () => request("waveSolverRerandomizeOnce", { object: constraint.object });
+  const failed = await once();
+  assert.deepEqual(failed.body, { object: constraint.object, failed: true, revision: 1,
+    fields: [{ name: "value", before: "0" }] });
+  assert.ok(failed.events.some(event => event.event === "output" && /CNST-CIF/.test(event.body.output)));
+  assert.equal(await sample(), "");
+  await request("waveSolverConstraint", { ...constraint, mode: "disable" });
+  const [name, type, ...values] = (await sample()).split(/,\s*/).filter(Boolean);
+  assert.equal(name, "value");
+  assert.equal(type, "bit[31:0]");
+  assert.equal(values.length, 8);
+  assert.ok(values.every(value => /^\d+$/.test(value) && BigInt(value) > 10n));
+  const expression = "value inside {[11:11]}";
+  const { body: added } = await request("waveSolverAddConstraint", { object: constraint.object, expression });
+  assert.deepEqual((await request("waveSolverTemporaryConstraints")).body.constraints, [added]);
+  const solved = await once();
+  assert.equal(solved.body.failed, false);
+  assert.equal(solved.body.fields[0].after, "11");
+  assert.deepEqual((await once()).body.fields, [{ name: "value", before: "11", after: "11" }]);
+  const forced = (await sample()).split(/,\s*/).filter(Boolean).slice(2);
+  assert.deepEqual(forced, Array(8).fill("11"));
+  await request("waveSolverRemoveConstraint", { block: added.block });
+  assert.deepEqual((await request("waveSolverTemporaryConstraints")).body.constraints, []);
+  assert.equal((await sample()).split(/,\s*/).filter(Boolean).slice(2).some(value => value !== "11"), true);
+  await assert.rejects(request("waveSolverRemoveConstraint", { block: "lower_limit" }), /temporary constraint is unavailable/i);
+  assert.equal((await request("waveSimulationPosition")).body.tick, "10");
+  await request("waveSolverConstraint", { ...constraint, mode: "enable" });
+  assert.equal(await sample(), "");
+  assert.equal((await request("waveUndoSimulation")).body.tick, "9");
+  assert.equal(solverReport(await request("waveRedoSimulation"), true), report);
+  await assert.rejects(request("waveSolverRerandomize", { samples: "8" }), /live VCS constraint solver/);
+  assert.equal((await request("waveUndoSimulation")).body.tick, "9");
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  await request("terminate");
+  await launch(true);
+  assert.equal(solverReport(await request("waveRedoSimulation"), true), report);
+  await request("terminate");
+});
+
+test("VCS preserves solver undo and redo across a save with all native checkpoint slots in use", {
+  skip: !process.env.WAVE_TEST_VCS_SOLVER_UNDO,
+  timeout: 45000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-solver-full-checkpoints-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  const program = path.resolve(process.env.WAVE_TEST_VCS_SOLVER_UNDO);
+  const checkpointPath = path.join(root, "full.wwvcscheckpoint");
+  async function launch(archive = false) {
+    await request("initialize");
+    await request("launch", { backend: "vcs-ucli", program, vcsUndoHistory: true, vcsSolverBreakpoints: [1],
+      ...(archive ? { checkpointPath } : {}) });
+    await request("configurationDone");
+  }
+  await launch();
+  await request("waveRunToTime", { timeFs: "9000000" });
+  const { body: { checkpoint: target } } = await request("waveCheckpoint", { label: "Before solver" });
+  assert.equal((await request("continue")).body.tick, "10");
+  for (let index = 0; index < 6; index++) {
+    await request("waveCheckpoint", { label: index === 0 ? "after constraints" : "Manual " + index });
+  }
+  const checkpoints = async () => (await request("waveCheckpoints")).body.output;
+  const before = await checkpoints();
+  assert.match(before, /Descr : after constraints/);
+  assert.equal((await request("waveSaveCheckpoint", { path: checkpointPath })).body.tick, "10");
+  assert.equal(await checkpoints(), before);
+  assert.equal((await request("waveUndoSimulation")).body.tick, "9");
+  const after = await checkpoints();
+  assert.match(after, /Descr : active point/);
+  assert.equal(after.split("\n").filter(row => !row.endsWith("Descr : active point")).join("\n"), before);
+  const redo = await request("waveRedoSimulation");
+  assert.equal(redo.body.tick, "10");
+  assert.ok(redo.events.some(event => event.event === "output" &&
+    /Recorded constraint solver stop · randomize #1/.test(event.body.output)));
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint: target })).body.tick, "9");
+  await request("terminate");
+  await launch(true);
+  assert.equal((await request("waveUndoSimulation")).body.tick, "9");
+  assert.equal((await request("waveRedoSimulation")).body.tick, "10");
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint: target })).body.tick, "9");
+  await request("terminate");
+});
+
+test("VCS applies the configured checkpoint capacity and restores it independently of the native save slot", {
+  skip: !process.env.WAVE_TEST_VCS_SOLVER_UNDO,
+  timeout: 45000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-checkpoint-depth-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  const program = path.resolve(process.env.WAVE_TEST_VCS_SOLVER_UNDO);
+  const checkpointPath = path.join(root, "capacity.wwvcscheckpoint");
+  async function launch(settings) {
+    await request("initialize");
+    await request("launch", { backend: "vcs-ucli", program, vcsKeepFuture: true, ...settings });
+    await request("configurationDone");
+  }
+  async function checkpointLabels(prefix) {
+    for (let index = 1; index <= 5; index++) await request("waveCheckpoint", { label: prefix + index });
+    const { output } = (await request("waveCheckpoints")).body;
+    return [...output.matchAll(/Descr : (\w+\d+)$/gm)].map(match => match[1]).filter(label => label.startsWith(prefix));
+  }
+  await launch({ vcsCheckpointDepth: 3 });
+  await request("waveRunToTime", { timeFs: "9000000" });
+  assert.deepEqual(await checkpointLabels("original"), ["original3", "original4", "original5"]);
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  const manifest = JSON.parse(await fs.readFile(path.join(checkpointPath, "manifest.json"), "utf8"));
+  assert.equal(manifest.checkpointDepth, 3);
+  await request("terminate");
+  await launch({ checkpointPath });
+  assert.deepEqual(await checkpointLabels("inherited"), ["inherited3", "inherited4", "inherited5"]);
+  await request("terminate");
+  await launch({ checkpointPath, vcsCheckpointDepth: 2 });
+  assert.deepEqual(await checkpointLabels("override"), ["override4", "override5"]);
+  await request("terminate");
+});
+
+test("VCS single re-randomization compares array shape and packed struct members", {
+  skip: !process.env.WAVE_TEST_VCS_SOLVER_COMPOUND,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-solver-compound-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", vcsSolverBreakpoints: [1],
+    program: path.resolve(process.env.WAVE_TEST_VCS_SOLVER_COMPOUND) });
+  await request("configurationDone");
+  assert.equal((await request("continue")).body.tick, "2");
+  const object = "compound_tb.item";
+  const { body: added } = await request("waveSolverAddConstraint", {
+    object, expression: "switch_shape == 1; packet.payload inside {[12'habc:12'habf]}",
+  });
+  const compare = () => request("waveSolverRerandomizeOnce", { object });
+  const result = (await compare()).body;
+  assert.equal(result.failed, false);
+  const values = Object.fromEntries(result.fields.map(({ name, before, after }) => [name, [before, after]]));
+  assert.deepEqual(values["dyn_values.size()"], ["2", "0"]);
+  assert.deepEqual(values["dyn_values[0]"], ["'b00010010", null]);
+  assert.deepEqual(values["dyn_values[1]"], ["'b00110100", null]);
+  assert.deepEqual(values["queued_values.size()"], ["1", "3"]);
+  assert.deepEqual(values["queued_values[0]"], ["'b01010110", "'b01010110"]);
+  assert.deepEqual(values["queued_values[2]"], [null, "'b10011010"]);
+  const originalFields = new Map(result.fields.map(field => [field.name, field.original]));
+  assert.equal(originalFields.get("queued_values.size()"), "31'h1");
+  assert.equal(originalFields.get("queued_values[0]"), "8'h56");
+  assert.equal(originalFields.get("queued_values[2]"), null);
+  assert.equal(originalFields.get("packet"), "20'h12abc");
+  const tag = result.fields.find(field => field.name === "packet.tag");
+  const payload = result.fields.find(field => field.name === "packet.payload");
+  assert.equal(tag.original, "8'b00010010");
+  assert.equal(tag.originalEqual, true);
+  assert.equal(payload.original, "12'b101010111100");
+  assert.equal(payload.originalEqual, false);
+  assert.deepEqual(values["fixed_values[1]"], ["'b00110100", "'b00110101"]);
+  assert.deepEqual(values["packet.tag"], ["'b00010010", "'b00010010"]);
+  assert.deepEqual(values["packet.payload"], ["'b101010111100", "'b101010111111"]);
+  const related = async variable => (await request("waveSolverRelations", { variable, revision: result.revision })).body;
+  const packet = await related("packet.payload");
+  assert.equal(packet.queryVariable, "packet");
+  const packetDeclaration = (await related("packet")).declaration;
+  assert.ok(packet.declaration && packetDeclaration);
+  assert.equal(packet.declaration.file, packetDeclaration.file);
+  assert.ok(packet.declaration.line < packetDeclaration.line);
+  const payloadExpression = "(packet.payload inside {[12'hABC:12'hABF]})";
+  assert.deepEqual(packet.temporaryConstraints, [{
+    name: added.block, expressions: [{ text: payloadExpression, enabled: true }],
+  }]);
+  assert.deepEqual((await related("packet.tag")).temporaryConstraints, []);
+  assert.ok(packet.variables.some(variable => variable.name === "switch_shape" && variable.solvedTogether));
+  assert.ok(packet.blocks.some(block => block.line > 0 &&
+    block.expressions.some(expression => expression.includes("switch_shape"))));
+  const shape = await related("switch_shape");
+  assert.deepEqual(shape.temporaryConstraints, [{
+    name: added.block, expressions: [{ text: "(switch_shape == 1)", enabled: true }],
+  }]);
+  assert.ok(shape.variables.some(variable => variable.name === "queued_values.size()"));
+  const length = await related("queued_values.size()");
+  assert.ok(length.variables.some(variable => variable.name === "queued_values[2]"));
+  const item = await related("queued_values[2]");
+  assert.ok(item.variables.some(variable => variable.name === "queued_values.size()"));
+  assert.ok(item.declaration);
+  assert.deepEqual(item.declaration, length.declaration);
+  await request("waveSolverConstraint", { object, block: added.block, id: "1", mode: "disable" });
+  await assert.rejects(related("packet.payload"), /earlier solver state/);
+  const disabled = (await compare()).body;
+  const repeatedLength = disabled.fields.find(field => field.name === "queued_values.size()");
+  assert.deepEqual(repeatedLength, { name: "queued_values.size()", before: "3", original: "31'h1", after: "3" });
+  const disabledRelation = (await request("waveSolverRelations", { variable: "packet.payload", revision: disabled.revision })).body;
+  assert.deepEqual(disabledRelation.temporaryConstraints, [{
+    name: added.block, expressions: [{ text: payloadExpression, enabled: false }],
+  }]);
+  await request("waveSolverRemoveConstraint", { block: added.block });
+  await assert.rejects(related("packet.payload"), /earlier solver state/);
+  const returned = (await compare()).body;
+  const clean = (await request("waveSolverRelations", { variable: "packet.payload", revision: returned.revision })).body;
+  assert.deepEqual(clean.temporaryConstraints, []);
+  const restored = Object.fromEntries(returned.fields.map(({ name, before, after }) => [name, [before, after]]));
+  assert.deepEqual(restored["dyn_values[1]"], [null, "'b00110100"]);
+  assert.deepEqual(restored["queued_values[2]"], ["'b10011010", null]);
+  const { revision } = (await request("waveSolverRerandomize", { samples: "2" })).body;
+  const sampled = (await request("waveSolverRelations", { variable: "queued_values[2]", revision })).body;
+  assert.deepEqual(sampled.declaration, item.declaration);
+  await request("terminate");
+});
+
+test("VCS checkpoint archives retain active temporary solver constraints", {
+  skip: !process.env.WAVE_TEST_VCS_SOLVER_UNDO,
+  timeout: 45000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-runtime-constraint-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const program = path.resolve(process.env.WAVE_TEST_VCS_SOLVER_UNDO);
+  const checkpointPath = path.join(root, "edited.wwvcscheckpoint");
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  async function launch(settings) {
+    await request("initialize");
+    await request("launch", { backend: "vcs-ucli", program, vcsSolverBreakpoints: [1], ...settings });
+    await request("configurationDone");
+  }
+  const list = async () => (await request("waveSolverTemporaryConstraints")).body.constraints;
+  const sample = async () => (await request("waveSolverRerandomize", { samples: "2" })).body.distribution;
+  await launch({ vcsKeepFuture: true });
+  await request("continue");
+  await request("waveSolverConstraint", { object: "vcs_solver_undo_tb.item", block: "upper_limit", id: "1", mode: "disable" });
+  const baseline = await sample();
+  const { body: added } = await request("waveSolverAddConstraint", {
+    object: "vcs_solver_undo_tb.item", expression: "value inside {[11:11]}",
+  });
+  const constrained = await sample();
+  assert.match(constrained, /\n11,\n11,$/);
+  assert.notEqual(constrained, baseline);
+  await request("waveSaveCheckpoint", { path: checkpointPath });
+  await request("terminate");
+  await launch({ checkpointPath, vcsKeepFuture: true });
+  assert.deepEqual(await list(), [added]);
+  await assert.rejects(sample(), /live VCS constraint solver/);
+  await request("terminate");
+  await launch({ checkpointPath });
+  assert.deepEqual(await list(), [added]);
+  assert.equal(await sample(), constrained);
+  await request("waveSolverRemoveConstraint", { block: added.block });
+  assert.deepEqual(await list(), []);
+  assert.equal(await sample(), baseline);
+  await request("terminate");
+});
+
+test("VCS checkpoint archives resume a counted breakpoint in a new process", {
+  skip: !sameTickDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dap-vcs-archive-"));
+  const sessions = [];
+  t.after(async () => {
+    for (const session of sessions) session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const program = path.resolve(sameTickDirectory, "simv");
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_same_tick_tb.sv") };
+  const dependency = path.join(root, "stimulus.txt");
+  await fs.writeFile(dependency, "reference");
+  async function open(launch = {}) {
+    const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+    sessions.push(debug);
+    const request = (command, args = {}) =>
+      debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+    await request("initialize");
+    const reply = await request("launch", {
+      backend: "vcs-ucli", program, stimulusFiles: ["stimulus.txt"], plusargs: ["+reference"], ...launch,
+    });
+    assert.equal(reply.events.find(({ event }) => event === "capabilities").body.capabilities.supportsStepBack, true);
+    const { body: { breakpoints: [point] } } = await request("setBreakpoints", {
+      source, breakpoints: [{ line: 7, hitCondition: ">= 2" }],
+    });
+    assert.equal(point.verified, true, point.message);
+    await request("configurationDone");
+    return { request, point };
+  }
+  async function hit({ request, point }, marker, command = "continue") {
+    const stopped = await request(command);
+    assert.equal(stopped.body.tick, "5");
+    assert.deepEqual(stopped.events.findLast(({ event }) => event === "stopped").body.hitBreakpointIds, [point.id]);
+    assert.equal((await request("evaluate", { expression: "same_tick_tb.marker" })).body.result,
+      "'b" + marker.toString(2).padStart(32, "0"));
+  }
+  const first = await open();
+  assert.equal((await first.request("waveRunToTime", { timeFs: "4000000" })).body.tick, "4");
+  const earlier = (await first.request("waveCheckpoint", { label: "Before calls" })).body.checkpoint;
+  await hit(first, 1);
+  await hit(first, 2);
+  const checkpointPath = path.join(root, "paused.wwvcscheckpoint");
+  assert.equal((await first.request("waveSaveCheckpoint", { path: checkpointPath })).body.tick, "5");
+  const manifestPath = path.join(checkpointPath, "manifest.json");
+  const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+  assert.deepEqual(manifest.hitTicks, [[manifest.counts[0][0], ["5", "5", "5"]]]);
+  assert.equal(manifest.breakpointHistory.hits.length, 2);
+  await first.request("terminate");
+  const resumed = await open({ checkpointPath });
+  assert.equal((await resumed.request("waveSimulationPosition")).body.tick, "5");
+  await hit(resumed, 1, "reverseContinue");
+  await hit(resumed, 2);
+  assert.equal((await resumed.request("waveRunToTime", { timeFs: "7000000" })).body.tick, "7");
+  const reversed = await resumed.request("waveReverseToTime", { timeFs: "6000000" });
+  assert.equal(reversed.body.tick, "6");
+  assert.ok(!reversed.events.some(({ event, body }) =>
+    event === "output" && /counts could not be restored/.test(body.output)));
+  assert.match((await resumed.request("waveCheckpoints")).body.output, /Before calls/);
+  assert.equal((await resumed.request("waveRestoreCheckpoint", { checkpoint: earlier })).body.tick, "4");
+  await hit(resumed, 1);
+  const nextPath = path.join(root, "next.wwvcscheckpoint");
+  assert.equal((await resumed.request("waveSaveCheckpoint", { path: nextPath })).body.tick, "5");
+  await resumed.request("terminate");
+
+  if (process.platform === "linux") {
+    assert.ok(manifest.startupLibraries.length);
+    const next = JSON.parse(await fs.readFile(path.join(nextPath, "manifest.json"), "utf8"));
+    assert.deepEqual(next.startupLibraries, manifest.startupLibraries);
+    const nextLibraries = new Map(next.mappedLibraries);
+    for (const [file, digest] of manifest.mappedLibraries)
+      assert.equal(nextLibraries.get(file), digest);
+    await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, startupLibraries: manifest.startupLibraries.slice(1) }));
+    await assert.rejects(open({ checkpointPath }), /different startup libraries/i);
+
+    const [library, digest] = manifest.mappedLibraries[0];
+    const changedDigest = digest.replace(/^./, first => first === "0" ? "1" : "0");
+    manifest.mappedLibraries[0][1] = changedDigest;
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
+    await assert.rejects(open({ checkpointPath }), /mapped by the saved VCS simulation changed or is missing/i);
+    manifest.mappedLibraries[0] = [library, digest];
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
+  }
+
+  const modified = path.join(root, "simv");
+  await fs.copyFile(program, modified);
+  await fs.cp(program + ".daidir", modified + ".daidir", { recursive: true });
+  assert.ok(manifest.buildLibraries.length);
+  await fs.appendFile(path.join(modified + ".daidir", manifest.buildLibraries[0][0]), "changed");
+  await assert.rejects(open({ checkpointPath, program: modified }),
+    /different simulation libraries in the \.daidir directory/i);
+  await assert.rejects(open({ checkpointPath, plusargs: ["+alternate"] }), /different simulation plusargs/i);
+  await fs.writeFile(dependency, "alternate");
+  await assert.rejects(open({ checkpointPath }), /different stimulusFiles dependencies/i);
+});
+
+test("VCS DAP finalizes and restores two FSDB files in a different working directory", {
+  skip: !process.env.WAVE_TEST_VCS_FSDB_STOP || !process.env.VERDI_HOME,
+  timeout: 30000,
+}, async t => {
+  const { execFileSync } = require("node:child_process");
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-fsdb-stop-"));
+  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const program = path.resolve(process.env.WAVE_TEST_VCS_FSDB_STOP);
+  const convert = path.join(process.env.VERDI_HOME, "bin", "fsdb2vcd");
+  const checkpointPath = path.join(root, "saved.wwvcscheckpoint");
+  const original = path.join(root, "original");
+  const restored = path.join(root, "restored");
+  await fs.mkdir(original);
+  await fs.mkdir(restored);
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  const launch = async checkpoint => {
+    await request("initialize");
+    const cwd = checkpoint ? restored : original;
+    await request("launch", { backend: "vcs-ucli", program, cwd, ...(checkpoint ? { checkpointPath } : {}) });
+    await request("configurationDone");
+  };
+  async function samples(cwd, name) {
+    const snapshot = path.basename(cwd) + "-" + name + ".fsdb";
+    const vcd = snapshot + ".vcd";
+    await fs.copyFile(path.join(cwd, name + ".fsdb"), path.join(root, snapshot));
+    execFileSync(convert, [snapshot, "-o", vcd], { cwd: root, timeout: 10000 });
+    const wave = await fs.readFile(path.join(root, vcd), "utf8");
+    return [...wave.matchAll(/^b([01]+) /gm)].map(([, bits]) => parseInt(bits, 2));
+  }
+  await launch(false);
+  await request("waveRunToTime", { timeFs: "4000000" });
+  assert.equal((await request("waveSaveCheckpoint", { path: checkpointPath })).body.tick, "4");
+  await request("terminate");
+  assert.deepEqual(await samples(original, "state"), [0, 1, 2, 3]);
+  assert.deepEqual(await samples(original, "tagged"), [100, 102, 104, 106]);
+  await fs.rename(path.join(original, "state.fsdb"), path.join(root, "moved.fsdb"));
+  await launch(true);
+  assert.equal((await request("waveSimulationPosition")).body.tick, "4");
+  await request("waveRunToTime", { timeFs: "8000000" });
+  await request("disconnect");
+  assert.deepEqual(await samples(restored, "state"), [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(await samples(restored, "tagged"), [100, 102, 104, 106, 108, 110, 112, 114]);
+  await assert.rejects(fs.stat(path.join(original, "state.fsdb")), { code: "ENOENT" });
+  assert.deepEqual(await fs.readFile(path.join(original, "tagged.fsdb")),
+    await fs.readFile(path.join(root, "original-tagged.fsdb")));
+});
+
+test("VCS DAP conditions use sampled X, hit counts, instance filters and continuing logpoints", {
+  skip: !conditionsDirectory,
+  timeout: 15000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-conditions-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    stop: (current) => current.dispose(),
+  });
+  t.after(() => { debug.dispose(); session?.dispose(); session?.disposeWaveHistory(); });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vpi_dap_conditions_tb.sv") };
+  const top = "dap_conditions_tb";
+  const left = top + ".left", right = top + ".right", data = top + ".d";
+  await request("initialize");
+  const launch = await request("launch", {
+    program: path.join(conditionsDirectory, "simv"), backend: "vcs",
+    signals: [top + ".clk", data, left + ".q", right + ".q"],
+    statementScopes: [left, right], stopOnEntry: true,
+  });
+  assert(launch.events.some((entry) => entry.event === "initialized"));
+  const setSource = (config) => request("setBreakpoints", { source, breakpoints: [{ line: 5, ...config }] });
+  const collect = async (response) => {
+    const events = [...response.events];
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (events.some((item) => item.event === "stopped")) return events;
+      events.push(...(await request("events")).events);
+      await delay(15);
+    }
+    throw Error("No VCS stop event: " + JSON.stringify(events));
+  };
+  const missing = await setSource({ condition: top + ".unknown == 1" });
+  assert.match(missing.body.breakpoints[0].message, /Signal is not sampled/);
+  await setSource({
+    condition: "$instance == " + left,
+    hitCondition: "2",
+    logMessage: "left at {$tick} d={" + data + "}",
+  });
+  await request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick >= 3" }] });
+  await collect(await request("configurationDone"));
+  const first = await collect(await request("continue"));
+  assert.equal(session.status().snapshot.tick, "3");
+  assert(first.some((entry) => entry.event === "output" && /left at 3 d=x/i.test(entry.body.output)));
+  assert.equal(first.filter((entry) => entry.event === "stopped").length, 1);
+  await request("setFunctionBreakpoints", { breakpoints: [] });
+  const bound = await setSource({
+    condition: "$instance == " + right + " && " + data + " === x",
+    hitCondition: "1",
+  });
+  const second = await collect(await request("continue"));
+  assert.equal(session.status().snapshot.tick, "5");
+  assert.equal(session.status().breakEvent.instance, right);
+  assert.deepEqual(second.find((entry) => entry.event === "stopped").body.hitBreakpointIds, [bound.body.breakpoints[0].id]);
+});
+test("VCS DAP SystemVerilog predicates retain X and distinguish logical from case equality", {
+  skip: !conditionsDirectory,
+  timeout: 15000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-sv-condition-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    stop: current => current.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request(
+    { command, arguments: args }, AbortSignal.timeout(6000),
+  );
+  const data = "dap_conditions_tb.d";
+  await request("launch", {
+    program: path.join(conditionsDirectory, "simv"), backend: "vcs",
+    signals: [data], stopOnEntry: true,
+  });
+  await request("configurationDone");
+  const set = name => request("setFunctionBreakpoints", { breakpoints: [{ name }] });
+  const invalid = await set("sv: " + data + "[0] == 1'b0");
+  assert.match(invalid.body.breakpoints[0].message, /declared HDL index ranges/);
+  const stop = async (name, tick, sample) => {
+    const { body } = await set(name);
+    assert.equal(body.breakpoints[0].verified, true, body.breakpoints[0].message);
+    await request("continue");
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused") {
+        assert.equal(status.snapshot.tick, tick);
+        assert.equal(status.snapshot.values[data], sample);
+        return;
+      }
+      await delay(10);
+    }
+    assert.fail("Expected a VCS breakpoint at tick " + tick);
+  };
+  await stop("sv: (" + data + " === 1'bx || " + data + " === 1'bz) && $tick >= 2", "2", "x");
+  await stop("sv: (" + data + " == 1'b1) && !(" + data + " === 1'bz)", "6", "1");
+});
+
+const sampledShapesFixture = process.env.WAVE_TEST_VCS_SAMPLED_SHAPES;
+test("VCS conditions use the declaration range of a dynamically sampled bus", {
+  skip: !sampledShapesFixture,
+  timeout: 15000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-sampled-shapes-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root,
+    active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    stop: current => current.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request(
+    { command, arguments: args }, AbortSignal.timeout(6000),
+  );
+  const signal = name => "sampled_tb." + name;
+  await request("launch", {
+    program: path.resolve(sampledShapesFixture, "simv"), backend: "vcs",
+    signals: ["clk", "ascending", "delta", "index", "packed_multi"].map(signal), stopOnEntry: true,
+  });
+  await request("configurationDone");
+  const set = name => request("setFunctionBreakpoints", { breakpoints: [{ name }] });
+  const name = "sv: sampled_tb.clk && sampled_tb.ascending[4:5] == 2'b10" +
+    " && sampled_tb.descending[13-:2] == 2'b01 && sampled_tb.delta[sampled_tb.index+:2] == 2'b10" +
+    " && sampled_tb.ascending[3:5] === 3'bx10 && sampled_tb.delta < 0" +
+    " && sampled_tb.packed_multi[1][3] && sampled_tb.matrix[2][sampled_tb.index+:2] == 2'b10" +
+    " && sampled_tb.matrix[3][sampled_tb.index-1+:2] === 2'bx0";
+  assert.equal((await set(name)).body.breakpoints[0].verified, false);
+  assert.equal((await set("sv: sampled_tb.packed_multi[0]")).body.breakpoints[0].verified, true);
+  assert.deepEqual(session.sampledDeclarationShapes().get(signal("packed_multi")),
+    { signed: false, dimensions: [[1, 0], [3, 0]] });
+  assert.match((await set("sv: sampled_tb.ascending[7:4]")).body.breakpoints[0].message, /direction/);
+  assert.equal((await set("sv: sampled_tb.delta[0+:sampled_tb.index]")).body.breakpoints[0].verified, false);
+  assert.deepEqual(session.sampledDeclarationShapes().get(signal("delta")), { signed: true, range: [-2, 1] });
+  assert.equal((await session.stepSlot()).snapshot.tick, "1");
+  const added = await session.addSampleSignal(signal("descending"));
+  assert.equal(added.sampleStarts[signal("descending")], "1");
+  assert.deepEqual(session.sampledDeclarationShapes().get(signal("descending")), { signed: false, range: [15, 12] });
+  assert.equal((await session.addSampleSignal(signal("matrix"))).sampleStarts[signal("matrix")], "1");
+  assert.deepEqual(session.sampledDeclarationShapes().get(signal("matrix")),
+    { signed: false, dimensions: [[2, 3], [-2, 1]] });
+  const reply = await set(name);
+  assert.equal(reply.body.breakpoints[0].verified, true, reply.body.breakpoints[0].message);
+  await request("continue");
+  for (let attempt = 0; attempt < 300; attempt++) {
+    const status = session.status();
+    if (status.state === "error") assert.fail(status.failure);
+    if (status.state === "paused") {
+      assert.equal(status.snapshot.tick, "5");
+      assert.equal(status.debugHit, reply.body.breakpoints[0].id);
+      return;
+    }
+    await delay(10);
+  }
+  assert.fail("Expected the sampled bit selection breakpoint at tick 5.");
+});
+
+test("VCS adds a packed watch at tick 3 without inventing earlier history", {
+  skip: !dynamicDirectory,
+  timeout: 15000,
+}, async (t) => {
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-dynamic-"));
+  t.after(() => fs.rm(scratch, { recursive: true, force: true }));
+  const clock = "clock_tb.clk", data = "clock_tb.d";
+  const session = await LiveTraceSession.start(path.join(dynamicDirectory, "simv"), scratch, () => {}, { signals: [clock] });
+  t.after(() => {
+    session.dispose();
+    session.disposeWaveHistory();
+  });
+  const paused = await session.stepClock(clock, 2);
+  assert.equal(paused.snapshot.tick, "3");
+  assert.equal(paused.snapshot.scale, "1ns");
+  if (paused.capabilities.sampleCatalogue)
+    assert.deepEqual(await session.availableSampleSignals("clock_tb"), ["clock_tb.d", "clock_tb.q"]);
+  await assert.rejects(session.addSampleSignal("clock_tb.absent"), /cannot sample/);
+  const added = await session.addSampleSignal(data);
+  assert.equal(added.sampleStarts[data], "3");
+  assert.equal(added.snapshot.values[data], "0101");
+  if (added.capabilities.sampleCatalogue)
+    assert.deepEqual(await session.availableSampleSignals("clock_tb"), ["clock_tb.q"]);
+  await session.stepClock(clock, 1);
+  const history = await session.readWavePage(0n, 5n, 32, AbortSignal.timeout(3000));
+  assert(history.samples.filter(({ tick }) => BigInt(tick) < 3n).every(({ values }) => values[data] === undefined));
+  assert.equal(history.samples.find(({ tick }) => tick === "4").values[data], "1010");
+  assert.equal(session.executionWindow("clock_tb", "d", "0", "4").coverage.valueChangeEvents, undefined);
+  const exported = path.join(scratch, "saved.vcd");
+  const evidence = await require("../dist/live-wave-editor").exportLiveCapture(session, exported, AbortSignal.timeout(3000));
+  assert.equal(evidence.sampleStarts[data], "3");
+  const { Backend } = require("../dist/backend");
+  const backend = new Backend(path.join(__dirname, "../bin/wave-backend-independent"));
+  t.after(() => backend.dispose());
+  const metadata = await backend.request("open", { path: exported });
+  assert.equal(metadata.supportsOrderedHistory, false);
+  assert.deepEqual((await backend.request("query", { signals: ["1"], start: "0", end: "5" }))["1"].events,
+    [["3", "0101"], ["4", "1010"], ["5", "1010"]]);
+});
 test("VCS records assignment entry when an NBA holds its previous value", {
   skip: !vcsStatementDirectory,
   timeout: 10000,

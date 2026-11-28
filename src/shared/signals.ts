@@ -4,6 +4,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { WAVE_ROW_HEIGHT, type Signal } from "./protocol";
+import { parseWaveTick, waveTick } from "./wave-tick";
 import {
   normalizeAnnotation,
   supportsProfile,
@@ -114,14 +115,12 @@ function analogScale(scale: Signal["analogScale"]): Signal["analogScale"] {
     scale.min < scale.max
   )
     return scale;
-  if (
-    scale?.mode === "window" &&
-    Number.isSafeInteger(scale.start) &&
-    Number.isSafeInteger(scale.end) &&
-    scale.start >= 0 &&
-    scale.start < scale.end
-  )
-    return scale;
+  if (scale?.mode === "window") {
+    const start = parseWaveTick(scale.start);
+    const end = parseWaveTick(scale.end);
+    if (start !== undefined && end !== undefined && start < end)
+      return { mode: "window", start: waveTick(start), end: waveTick(end) };
+  }
   if (scale?.mode === "cursors") return scale;
 }
 

@@ -3,6 +3,13 @@ native/**
 !native/README.md
 !native/verilator_execution.cc
 !native/verilator_execution.h
+!native/verilator_checkpoint.h
+!native/verilator_statement_pause.h
+!native/verilator_external_exchange.h
+!native/verilator_random_checkpoint.h
+!native/verilator_file_checkpoint.h
+!native/verilator_input_replay.h
+!native/verilator_output_checkpoint.h
 !native/vpi_execution.c
 !native/vcs_pli_execution.h
 !native/xcelium_hdl.c

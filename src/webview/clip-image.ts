@@ -77,10 +77,10 @@ export function paintClipImage(
   const { width, height } = clipImageSize(clip);
   const left = 360;
   const right = width - 28;
-  const from = Number(clip.start),
-    to = Number(clip.end);
-  const xAt = (tick: number) =>
-    left + ((tick - from) / (to - from)) * (right - left);
+  const firstTick = BigInt(clip.start);
+  const span = Number(BigInt(clip.end) - firstTick);
+  const offset = (tick: string | number) => Number(BigInt(tick) - firstTick);
+  const xAt = (tick: number) => left + tick / span * (right - left);
   const stroke = (color: string, points: [number, number][]) => {
     ctx.strokeStyle = color;
     ctx.beginPath();
@@ -108,10 +108,10 @@ export function paintClipImage(
     55,
   );
   for (let column = 0; column <= 8; column++) {
-    const tick = from + Math.round(((to - from) / 8) * column);
+    const tick = Math.round(span / 8 * column);
     if (
       column > 0 &&
-      tick <= from + Math.round(((to - from) / 8) * (column - 1))
+      tick <= Math.round(span / 8 * (column - 1))
     )
       continue;
     const x = xAt(tick);
@@ -120,7 +120,7 @@ export function paintClipImage(
       [x, height - 26],
     ]);
     ctx.textAlign = column === 8 ? "right" : column === 0 ? "left" : "center";
-    ctx.fillText(String(tick), x, header - 16);
+    ctx.fillText(String(firstTick + BigInt(tick)), x, header - 16);
   }
   ctx.textAlign = "left";
   const label = (value: string, x: number, y: number, available: number) => {
@@ -150,12 +150,12 @@ export function paintClipImage(
     if (trace.real) {
       ctx.strokeStyle = colors.bus;
       const end = trace.truncated
-        ? Number(trace.events.at(-1)?.[0] ?? from)
-        : to;
+        ? offset(trace.events.at(-1)?.[0] ?? clip.start)
+        : span;
       const range = drawAnalog(
         ctx,
-        trace.events,
-        from,
+        trace.events.map(([tick, value]) => [String(offset(tick)), value]),
+        0,
         end,
         xAt,
         high,
@@ -179,10 +179,10 @@ export function paintClipImage(
     const scalarY = (value: string) =>
       value === "1" ? high : value === "0" ? low : mid;
     for (const [index, [time, value]] of trace.events.entries()) {
-      const x = xAt(Number(time));
+      const x = xAt(offset(time));
       const next = trace.events[index + 1];
       // When events were clipped by the reader, do not draw the last value beyond its timestamp.
-      const after = next ? xAt(Number(next[0])) : trace.truncated ? x : right;
+      const after = next ? xAt(offset(next[0])) : trace.truncated ? x : right;
       const known = /^[01]+$/.test(value);
       const color = !known
         ? colors.unknown
@@ -240,7 +240,7 @@ export function paintClipImage(
   }
 
   for (const marker of clip.markers) {
-    const x = xAt(marker.time);
+    const x = xAt(offset(marker.time));
     const color = /^#[0-9a-f]{6}$/i.test(marker.color || "")
       ? marker.color
       : "#e8b86d";
@@ -256,8 +256,8 @@ export function paintClipImage(
     ctx.fillStyle = colors.foreground;
     label(decoder.id, 18, middle, left - 36);
     for (const item of decoder.result.transactions) {
-      const first = xAt(Math.max(from, Number(item.start)));
-      const last = xAt(Math.min(to, Number(item.end)));
+      const first = xAt(Math.max(0, offset(item.start)));
+      const last = xAt(Math.min(span, offset(item.end)));
       if (last <= first) continue;
       ctx.strokeStyle =
         item.severity && item.severity !== "info" ? colors.unknown : colors.bus;

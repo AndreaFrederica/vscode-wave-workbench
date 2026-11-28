@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type { AssignmentValue } from "./rtl-trace";
+import type { DesignPortLink, IndexedPartSelect } from "./shared/protocol";
+import { packedCoordinateRange, packedCoordinateSelectionWidth } from "./wave-compare-project";
 
 export interface TraceOperand {
   width: number;
@@ -8,9 +10,92 @@ export interface TraceOperand {
   bits?: string;
   range?: readonly [number, number];
   sampledRange?: readonly [number, number];
+  readSlice?(first: number, last: number): string | undefined;
 }
 
 const maxWidth = 4096;
+
+export function convertTracePortValue(
+  value: AssignmentValue,
+  conversion: DesignPortLink["conversion"],
+): AssignmentValue {
+  if (conversion?.signExtend !== undefined) {
+    // Preserve elaborated expression signedness before applying destination width.
+    const source: AssignmentValue = {
+      op: "cast",
+      args: [conversion.fromWidth, conversion.signExtend, false, value],
+    };
+    return {
+      op: "cast",
+      args: [conversion.toWidth, conversion.signExtend, conversion.twoState, source],
+    };
+  }
+  if (conversion?.twoState)
+    return { op: "cast", args: [conversion.toWidth, false, true, value] };
+  return value;
+}
+
+export function caseEntryOperandIds(expression: AssignmentValue, fourState = false): number[] | undefined {
+  switch (expression.op) {
+    case "signal":
+      return [expression.args];
+    case "select":
+      return [expression.args[0]];
+    case "literal":
+      return (fourState ? /^[01xz]+$/i : /^[01]+$/).test(expression.args[0]) ? [] : undefined;
+    case "unsignedBit":
+    case "fillBit":
+      return [];
+    case "fillUnknown":
+      return fourState ? [] : undefined;
+  }
+  let parts: AssignmentValue[];
+  let allowFourStateOperands = false;
+  const ids = new Set<number>();
+  switch (expression.op) {
+    case "bitSelect":
+    case "indexedPartSelect":
+      ids.add(expression.args[0]);
+      parts = [expression.args[1]];
+      break;
+    case "packedIndexedSelect":
+      if (!expression.args[2]) return;
+      ids.add(expression.args[0]);
+      parts = expression.args[1];
+      break;
+    case "packedPartSelect":
+      if (!expression.args[2]) return;
+      ids.add(expression.args[0]);
+      parts = [...expression.args[1], expression.args[3]];
+      break;
+    case "unary":
+      parts = [expression.args[1]];
+      break;
+    case "binary": {
+      const [operator, left, right] = expression.args;
+      allowFourStateOperands = operator === "caseEqual" || operator === "caseNotEqual";
+      if (!allowFourStateOperands &&
+          !["bitAnd", "bitOr", "bitXor", "and", "or", "equal", "notEqual"].includes(operator) &&
+          !Object.hasOwn(arithmetic, operator) &&
+          !shifts.has(operator) &&
+          !relationalOperators.has(operator)) return;
+      parts = [left, right];
+      break;
+    }
+    case "concat":
+    case "conditional":
+      parts = expression.args;
+      break;
+    default:
+      return;
+  }
+  for (const part of parts) {
+    const operands = caseEntryOperandIds(part, allowFourStateOperands);
+    if (!operands) return;
+    for (const id of operands) ids.add(id);
+  }
+  return [...ids];
+}
 
 export function normalizeBits(bits: string | undefined, width: number) {
   if (
@@ -56,6 +141,109 @@ export function traceInteger(bits: string, signed?: boolean) {
   return signed ? BigInt.asIntN(bits.length, magnitude) : magnitude;
 }
 
+export function resolvePackedSelection(
+  node: Extract<AssignmentValue, { op: "packedIndexedSelect" }>,
+  readIndex: (value: AssignmentValue) => { bits: string; signed?: boolean } | undefined,
+) {
+  const [, selectors, dimensions] = node.args;
+  if (!dimensions) return;
+  return resolvePackedCoordinates(selectors, dimensions, readIndex);
+}
+
+function resolvePackedCoordinates(
+  selectors: AssignmentValue[],
+  dimensions: [number, number][],
+  readIndex: (value: AssignmentValue) => { bits: string; signed?: boolean } | undefined,
+) {
+  const point: number[] = [];
+  let invalid = false;
+  let unavailable = false;
+  for (const selector of selectors) {
+    const value = readIndex(selector);
+    if (!value) {
+      unavailable = true;
+      continue;
+    }
+    const index = traceInteger(value.bits, value.signed);
+    if (index === undefined) {
+      if (/[xz]/.test(value.bits)) invalid = true;
+      else unavailable = true;
+    } else {
+      point.push(Number(index));
+    }
+  }
+  if (unavailable) return;
+  const range = invalid ? undefined : packedCoordinateRange(dimensions, point);
+  return { range, point, unknown: invalid };
+}
+
+export function partSelectWindow(
+  [left, right]: readonly [number, number],
+  base: { bits: string; signed?: boolean },
+  { width, ascendingIndices }: IndexedPartSelect,
+  preceding = 0,
+  following = 0,
+) {
+  if (/[xz]/.test(base.bits)) return { empty: true } as const;
+  const index = traceInteger(base.bits, base.signed);
+  if (index === undefined) return;
+  const ascending = left <= right;
+  const first = ascending === ascendingIndices
+    ? index
+    : index + BigInt(width - 1) * (ascendingIndices ? 1n : -1n);
+  const start = (first - BigInt(left)) * (ascending ? 1n : -1n);
+  const end = start + BigInt(width);
+  const minimum = -BigInt(preceding);
+  const length = BigInt(Math.abs(left - right) + 1 + following);
+  if (start >= length || end <= minimum) return { empty: true } as const;
+  return {
+    empty: false,
+    start: Number(start < minimum ? minimum : start),
+    end: Number(end > length ? length : end),
+    before: Number(start < minimum ? minimum - start : 0n),
+    after: Number(end > length ? end - length : 0n),
+  } as const;
+}
+
+export function resolvePackedPartSelection(
+  node: Extract<AssignmentValue, { op: "packedPartSelect" }>,
+  readIndex: (value: AssignmentValue) => { bits: string; signed?: boolean } | undefined,
+  flattened = false,
+) {
+  const [, prefix, dimensions, selector, part] = node.args;
+  if (!dimensions) return;
+  const dimension = dimensions[prefix.length];
+  if (!dimension) return;
+  const wordWidth = packedCoordinateSelectionWidth(dimensions, 0);
+  let left = wordWidth - 1;
+  let right = 0;
+  if (prefix.length) {
+    const selected = resolvePackedCoordinates(prefix, dimensions, readIndex);
+    if (!selected) return;
+    if (!selected.range) return { empty: true } as const;
+    [left, right] = selected.range;
+  }
+  const index = readIndex(selector);
+  if (!index) return;
+  const elementWidth = packedCoordinateSelectionWidth(dimensions, prefix.length + 1);
+  const window = partSelectWindow(
+    dimension, index, part,
+    flattened ? (wordWidth - left - 1) / elementWidth : 0,
+    flattened ? right / elementWidth : 0,
+  );
+  if (!window) return;
+  if (window.empty) return { empty: true } as const;
+  const range: [number, number] = [
+    left - window.start * elementWidth,
+    left - window.end * elementWidth + 1,
+  ];
+  return {
+    empty: false, range,
+    before: window.before * elementWidth,
+    after: window.after * elementWidth,
+  } as const;
+}
+
 function bitwise(op: string, left: string, right: string) {
   if (op === "and" && (left === "0" || right === "0")) return "0";
   if (op === "or" && (left === "1" || right === "1")) return "1";
@@ -80,6 +268,10 @@ const arithmetic = {
   divide: (left: bigint, right: bigint) => left / right,
   modulo: (left: bigint, right: bigint) => left % right,
 };
+
+export function isTraceArithmetic(operator: string): operator is keyof typeof arithmetic {
+  return Object.hasOwn(arithmetic, operator);
+}
 
 function common(left?: Shape, right?: Shape): Shape | undefined {
   if (!left || !right) return undefined;
@@ -174,6 +366,16 @@ export function traceValueShapes(
           width: Math.abs(node.args[1] - node.args[2]) + 1,
           signed: false,
         };
+      case "packedIndexedSelect": {
+        const [, selectors, dimensions] = node.args;
+        if (!dimensions || !selectors.length || selectors.length > dimensions.length) return;
+        return { width: packedCoordinateSelectionWidth(dimensions, selectors.length), signed: false };
+      }
+      case "packedPartSelect": {
+        const [, prefix, dimensions, , part] = node.args;
+        if (!dimensions || prefix.length >= dimensions.length) return;
+        return { width: part.width * packedCoordinateSelectionWidth(dimensions, prefix.length + 1), signed: false };
+      }
       case "slice": {
         const [input, left, right] = node.args;
         const child = shape(input);
@@ -255,6 +457,7 @@ export function evaluateTraceValue(
   expression: AssignmentValue,
   targetWidth: number | undefined,
   operand: (id: number) => TraceOperand | undefined,
+  observe?: (expression: AssignmentValue, bits: string | undefined) => void,
 ) {
   const operands = new Map<number, TraceOperand | undefined>();
   const inputs = new Set<number>();
@@ -278,7 +481,9 @@ export function evaluateTraceValue(
     const value = getOperand(id);
     if (!value?.sampledRange) {
       const bits = read(id);
-      return bits && sliceTraceBits(bits, value?.range, first, last);
+      return bits
+        ? sliceTraceBits(bits, value?.range, first, last)
+        : value?.readSlice?.(first, last);
     }
     inputs.add(id);
     return (
@@ -301,6 +506,16 @@ export function evaluateTraceValue(
     width: number,
     signed: boolean | undefined,
   ): string | undefined {
+    const bits = calculateBits(node, width, signed);
+    observe?.(node, bits);
+    return bits;
+  }
+
+  function calculateBits(
+    node: AssignmentValue,
+    width: number,
+    signed: boolean | undefined,
+  ): string | undefined {
     const type = shape(node);
     if (!type) return undefined;
     if (type.fill) return type.fill.repeat(width);
@@ -314,6 +529,27 @@ export function evaluateTraceValue(
       case "select": {
         const [id, first, last] = node.args;
         return fit(readSlice(id, first, last), width, signed);
+      }
+      case "packedIndexedSelect": {
+        const selected = resolvePackedSelection(node, selector => {
+          const bits = natural(selector);
+          return bits && { bits, signed: shape(selector)?.signed };
+        });
+        if (!selected) return;
+        const bits = selected.range
+          ? readSlice(node.args[0], ...selected.range)
+          : "x".repeat(type.width);
+        return fit(bits, width, signed);
+      }
+      case "packedPartSelect": {
+        const selected = resolvePackedPartSelection(node, selector => {
+          const bits = natural(selector);
+          return bits && { bits, signed: shape(selector)?.signed };
+        });
+        if (!selected) return;
+        if (selected.empty) return fit("x".repeat(type.width), width, signed);
+        const bits = readSlice(node.args[0], ...selected.range);
+        return bits && fit("x".repeat(selected.before) + bits + "x".repeat(selected.after), width, signed);
       }
       case "slice": {
         const [input, left, right] = node.args;
@@ -335,36 +571,20 @@ export function evaluateTraceValue(
           return undefined;
         const bits = natural(index);
         if (!bits) return undefined;
-        if (/[xz]/.test(bits))
-          return fit("x".repeat(type.width), width, signed);
-        const slot = traceInteger(bits, shape(index)?.signed);
-        if (slot === undefined) return undefined;
+        const part = node.op === "indexedPartSelect" ? node.args[2] : { width: 1, ascendingIndices: true };
+        const window = partSelectWindow(base.range, { bits, signed: shape(index)?.signed }, part);
+        if (!window) return undefined;
+        if (window.empty) return fit("x".repeat(type.width), width, signed);
         const [left, right] = base.range;
-        const ascendingVector = left <= right;
-        const ascendingIndices =
-          node.op === "bitSelect" || node.args[2].ascendingIndices;
-        const first =
-          ascendingVector === ascendingIndices
-            ? slot
-            : slot + BigInt(type.width - 1) * (ascendingIndices ? 1n : -1n);
-        const start = (first - BigInt(left)) * (ascendingVector ? 1n : -1n);
-        const end = start + BigInt(type.width);
-        const vectorWidth = BigInt(base.width);
-        if (start >= vectorWidth || end <= 0n)
-          return fit("x".repeat(type.width), width, signed);
-        const validStart = Number(start < 0n ? 0n : start);
-        const validEnd = Number(end > vectorWidth ? vectorWidth : end);
-        const stride = ascendingVector ? 1 : -1;
+        const stride = left <= right ? 1 : -1;
         const selected = readSlice(
           id,
-          left + validStart * stride,
-          left + (validEnd - 1) * stride,
+          left + window.start * stride,
+          left + (window.end - 1) * stride,
         );
         if (!selected) return undefined;
         return fit(
-          "x".repeat(start < 0n ? Number(-start) : 0) +
-            selected +
-            "x".repeat(end > vectorWidth ? Number(end - vectorWidth) : 0),
+          "x".repeat(window.before) + selected + "x".repeat(window.after),
           width,
           signed,
         );
@@ -546,7 +766,7 @@ export function evaluateTraceValue(
                   : a >= b;
           return fit(matched ? "1" : "0", width, signed);
         }
-        if (Object.hasOwn(arithmetic, op)) {
+        if (isTraceArithmetic(op)) {
           if (/[xz]/.test(left + right)) return "x".repeat(width);
           const requiresSign = op === "divide" || op === "modulo";
           const interpretation = requiresSign ? signed : false;
@@ -555,7 +775,7 @@ export function evaluateTraceValue(
           if (requiresSign && rhsValue === 0n) return "x".repeat(width);
           if (lhsValue === undefined || rhsValue === undefined)
             return undefined;
-          const value = arithmetic[op as keyof typeof arithmetic](
+          const value = arithmetic[op](
             lhsValue,
             rhsValue,
           );

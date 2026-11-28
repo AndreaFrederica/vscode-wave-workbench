@@ -249,6 +249,14 @@ test('VCS FSDB evaluates port expressions with four-state constants and two-stat
     for (const {name, id} of signals) actual[name].push(observations[id].events.at(-1)[1]);
   }
   assert.deepEqual(actual, expected);
+  for (const tick of ['8', '0', '5', '7', '6', '5']) {
+    const query = { signals: signals.map(({ id }) => id), start: tick, end: tick };
+    const sampled = await backend.request('query', { ...query, sampleOnly: true });
+    const history = await backend.request('query', query);
+    for (const {id, name} of signals) {
+      assert.equal(sampled[id].events.at(-1)?.[1], history[id].events.at(-1)?.[1], name + ' @ ' + tick);
+    }
+  }
 });
 
 test('VCS FSDB binds negative generate indices and samples distinct iteration outputs', {

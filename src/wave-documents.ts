@@ -26,6 +26,7 @@ export interface WaveDocumentActions {
     cancellation?: vscode.CancellationToken,
   ): Promise<string>;
   refreshSidebar(): void;
+  restoreVirtualStreams?(viewer: Viewer): Promise<void>;
   dropTraceProject(viewer: Viewer): void;
 }
 
@@ -36,6 +37,7 @@ export function createWaveDocuments(
     projectChanges,
     saveProject,
     refreshSidebar,
+    restoreVirtualStreams,
     dropTraceProject,
   }: WaveDocumentActions,
 ): DocumentMethods {
@@ -57,6 +59,10 @@ export function createWaveDocuments(
         savedTraceProject: backup?.savedTraceProject,
         rtlBinding: backup?.rtlBinding,
         savedRtlBinding: backup?.savedRtlBinding,
+        virtualStreams: backup?.virtualStreams,
+        savedVirtualStreams: backup?.savedVirtualStreams,
+        transactionTrackLayouts: backup?.transactionTrackLayouts,
+        savedTransactionTrackLayouts: backup?.savedTransactionTrackLayouts,
         dirty: !!backup,
         dispose() {},
       };
@@ -73,6 +79,8 @@ export function createWaveDocuments(
           viewer.kdb?.path === document.savedKdb &&
           document.traceProject === document.savedTraceProject &&
           document.rtlBinding === document.savedRtlBinding &&
+          document.virtualStreams === document.savedVirtualStreams &&
+          document.transactionTrackLayouts === document.savedTransactionTrackLayouts &&
           JSON.stringify(designSnapshot(viewer)) ===
             JSON.stringify(document.savedDesignView)
         )
@@ -126,11 +134,14 @@ export function createWaveDocuments(
       await viewer.restoreDesignView?.(document.savedDesignView);
       document.traceProject = document.savedTraceProject;
       document.rtlBinding = document.savedRtlBinding;
+      document.virtualStreams = document.savedVirtualStreams;
+      document.transactionTrackLayouts = document.savedTransactionTrackLayouts;
       viewer.sourceInstances.clear();
       viewer.syncedEditor = undefined;
       dropTraceProject(viewer);
       await viewer.ui("restoreView", { ...restored, projectBaseline: true });
       document.dirty = false;
+      await restoreVirtualStreams?.(viewer);
       refreshSidebar();
     },
     async backupCustomDocument(document, { destination }, cancellation) {
@@ -151,6 +162,10 @@ export function createWaveDocuments(
         savedTraceProject: document.savedTraceProject,
         rtlBinding: document.rtlBinding,
         savedRtlBinding: document.savedRtlBinding,
+        virtualStreams: document.virtualStreams,
+        savedVirtualStreams: document.savedVirtualStreams,
+        transactionTrackLayouts: document.transactionTrackLayouts,
+        savedTransactionTrackLayouts: document.savedTransactionTrackLayouts,
         projectPath: document.projectPath,
       };
       await fs.promises.writeFile(filename, JSON.stringify(backup), {

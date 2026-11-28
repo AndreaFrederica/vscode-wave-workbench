@@ -1,5 +1,200 @@
 # Verdi 调试流程对应操作（0.8.1）
 
+## 比较两次仿真
+
+用命令面板里的 **New Waveform Comparison** 选择基准和待测工程。两边各自的单运行 `.waveproj` 保存其波形、设计数据库及仿真 filelist。保存比较工程后可以编辑信号对应关系和对齐规则。
+
+```json
+{
+  "format": "wave-workbench-comparison",
+  "version": 1,
+  "reference": "baseline/run.waveproj",
+  "candidate": "modified/run.waveproj",
+  "pairs": [
+    {"reference": "tb.dut.ready_o", "candidate": "tb.dut.ready_o"}
+  ],
+  "alignment": {
+    "reference": {"clock": "tb.clk", "gate": {"signal": "tb.rst_n", "value": "1"}},
+    "candidate": {"clock": "tb.clk", "gate": {"signal": "tb.rst_n", "value": "1"}}
+  }
+}
+```
+
+双方有时钟时，比较从各自条件首次成立后开始，以稳定的时钟边沿为采样点。默认采用上升沿，可设 `"edge": "falling"`。没有时钟时，双方条件首次命中的时刻作为各自的时间原点。没有 `alignment` 时，以原始物理时间为准。时间比较中的 `candidateOffsetFs` 平移待测侧，`toleranceFs` 忽略持续时间不超过该阈值的差异。时间字段用十进制字符串保存飞秒。默认逐位比较 0、1、X、Z，可用 `ignoreX` 和 `ignoreZ` 启用相应的通配规则。
+
+数字信号的时间比较默认在两侧读者都提供有序历史时检查同刻变化。某侧只有槽末值时，报告标明稳定值采样。可设置 `"digitalSampling": "stable"` 固定按稳定值比较。`toleranceFs` 作用于稳定值差异区间。同刻差异单独记录时间和两侧有序值。方向性四态规则可用 `"stateMap": {"01": "equal", "zx": "ignore", "xz": "different"}`，键依次是基准位和待测位。显式规则优先于 X/Z 通配。
+
+在新建对话框可输入 `scope:top.old=top.new` 按相对路径配对整个实例。比较工程的 `pairRules` 可以包含 `{"referenceScope":"top.old","candidateScope":"top.new","nameMaps":[{"referenceSuffix":"_o"}]}`。这里先尝试去掉基准相对路径的 `_o`，再尝试同名匹配。映射支持两端固定的前缀和后缀。使用 `"recursive": false` 只比较直属信号。显式 `pairs` 优先，报告列出未配对的信号和有歧义的匹配。显式配对上限仍为 512，整次比较最多 10,000 对，每条规则最多扫描每侧 50,000 个目录结果。
+
+在比较工程的 JSON 中也可以给 `nameMaps` 添加带变量的规则。以下配置把基准实例的 `lane[1].done` 配到待测实例的 `bank[2].valid`，同时把 `tag007_done` 配到 `tag007_valid`。
+
+```json
+{
+  "referenceScope": "top.old",
+  "candidateScope": "top.new",
+  "typeVariables": {
+    "I": { "type": "integer", "length": 3 }
+  },
+  "nameMaps": [
+    { "referencePattern": "lane[%d].done", "candidatePattern": "bank[%(3-%1d)].valid" },
+    { "referencePattern": "tag%I_done", "candidatePattern": "tag%1I_valid" }
+  ]
+}
+```
+
+`%s` 匹配同一层级内的字符串，`%d` 匹配十进制数字，`%c` 匹配同一层级内的单个字符，`%h` 匹配由点分隔的层级路径。自定义变量支持 `length`、`exclude`、`excludeDigits` 和 `allowEmpty`。目标模式用 `%1d`、`%2d` 等读取该类型的第几个捕获。直接引用保留前导零。`%(…)` 支持整数的加、减、乘、除、取余和括号。匹配按 `nameMaps` 顺序尝试，最后尝试同名。
+
+在单条 `nameMaps` 规则中设置 `"noCase": true`，模式和生成的目标名称均可忽略大小写。在 `pairRules` 的实例规则上设置同一选项，可忽略实例路径及同名配对的大小写。结果保留波形中的名称拼写。目标拼写完全一致时优先采用该候选。仅忽略大小写后出现多个候选时，报告显示歧义。
+
+**Open Project** 可以直接打开 Verdi nCompare 的 `.ncr`，**Import Verdi nCompare Rule** 可以另存为 `.waveproj`。MCP 的 `wave_compare` 同样接受两种文件。规则里的相对波形路径以 `.ncr` 所在目录为基准。
+
+导入支持显式信号对、`-level 0/1` 范围、名称映射和类型变量、大小写规则、多个时间窗、逐对时移、四态规则和 `-glitch`。启用 `-glitch T` 时，两边的波形都需要提供有序事件。其他规则会返回具体的命令或选项错误。
+
+`-time (368ns,372ns) (374ns,377ns)` 分别比较两个区间，并保存为比较工程的 `timeWindows`。时间窗按起点排序，可以共享端点。报告列出每个比较窗口和归属的差异，点击差异后使用该窗口定位。
+
+每条 `cmpSetSignalPair` 使用当时生效的比较选项和该条命令的 `-shift`。一份规则含有多套设置时，比较工程保存为 `groups`。点击差异后，两个波形游标和视窗按该信号对的时移继续联动。
+
+`cmpSetCmpTrigger -clock tb.clk -setup 0ns -hold 0ns -trigger B -sample 2ns` 在双边沿之后 2 ns 采样。周期采样使用 `cmpSetCmpTrigger -cycle 10ns -delay 7ns -width 0ns`。两侧按采样顺序配对，报告保留各自的采样时刻和未配对次数。
+
+非零 `-setup`、`-hold` 和 `-width` 检查窗口内的信号变化。稳定性违例列出触发时刻、检查区间和观测到的变化时刻。点击该时刻可定位对应波形。
+
+波形提供有序事件时，稳定性检查也会检查同一 tick 内恢复原值的毛刺。这个行为适用于 `-glitch F` 和 `-glitch T`。
+
+独立使用 `cmpSetCmpTrigger -when {"tb.en" || "tb.ready"}` 时，比较在两侧条件同时为真的区间进行。`G:` 和 `S:` 可以指定条件信号所在的波形，表达式开头的 `#` 时间偏移适用于整个表达式。
+
+`cmpSetCmpOption -tolerance 1ns 2ns` 允许待测边沿相对基准提前 1 ns 或延后 2 ns。只给一个值时，两侧采用相同的容差。比较按顺序核对下一条边沿的时间和值，报告保留两侧各自的差异区间。
+
+比较页支持点击差异定位两侧 A 游标，分别跳源码或追踪，并导出 JSON 或文本。后台 MCP 用 `wave_compare` 和同一个比较工程批量重跑。
+
+两个运行都绑定 RTL 设计时，可以在比较页点 **追踪上游分叉**。它从选中的差异开始，默认选第一条，分别沿两边的时序依赖找到实际采样的扇入。列表按分叉时间排序，选中一项会把对应信号加入两侧波形并定位各自的 A 游标。MCP 使用 `wave_trace_divergence`，传入比较工程 `project`，可用 `difference` 选择从零开始的差异行，也可用 `startFs`、`maxDepth` 和 `maxSignals` 限制回溯。按拍比较只列符合原工程采样边沿的差异。结果会标出时序证据缺口，最早一项是当前覆盖范围内的候选。
+
+**Find Digital Event** 在整个波形的 A 游标之前或之后查找值、转换或多信号组合条件。**Show Changes at Cursor A** 列出数据源保留的同刻变化，可以选择其中一次变化进入追踪。
+
+选择 2–32 条数字信号后运行 **Trace Shared X Sources**，可汇总 A 游标之前首次进入 X 的事件。结果按共用的上游实例、信号和变化合并，显示受影响信号及证据缺口。后台使用 `wave_trace_x_summary`，可指定搜索起点和终点。
+
+## 时钟域与结构跨域候选
+
+打开绑定了仿真源码和 VCS KDB 或 Verilator JSON 的单运行波形工程，执行 **Inspect Clock Domains**。列表按时钟源和触发边沿归组，列出存储信号数量、锁存器数量和派生时钟的上一级时钟。进入某个组后可查看存储信号和跨域候选，并跳到目标信号的 RTL 赋值。报告标明证据缺口。分析使用 elaboration 和 RTL 信息，域成员与候选范围可以包含未转储的信号。
+
+MCP `wave_clock_domains` 默认读取所有设计根，可用 `instance` 限定实例树，并用 `clockSources` 声明已知时钟源的精确设计路径。结果保留实际时钟端、锁存器的透明电平和时钟来源链。单比特与门或或门有唯一已知时钟输入时，报告列出时钟和使能来源。还能识别使能由时钟非活跃电平控制的锁存器保持。多个时钟输入都符合时保留候选，不指定唯一的上一级时钟。
+
+`synchronizerStages` 指定直接单比特同步器候选所需的级数，默认为 2，可选 2–8。分析要求中间级只驱动同一目的时钟的下一级。结果会保留其余跨域候选和证据缺口。时钟约束、RST/CDC 时序与同步器签核需要额外证据。
+
+用 **Inspect Clock Domains with SDC** 为当前工程选择约束文件。时钟列表会显示 `create_clock` 的命名和 `create_generated_clock` 的父时钟，跨域条目会显示命中的 `set_clock_groups` 关系和 `set_false_path`，并保留路径用于追踪。**SDC import issues** 显示未绑定对象、外部 Tcl 变量或当前无法解释的约束。MCP 参数 `sdc` 指定文件，`sdcInstance` 指定解析相对层次路径的实例。
+
+当前导入支持精确的设计对象路径、时钟名通配、整数分频和倍频、反相与组合派生声明，以及带顺序 `-through` 的路径例外。命中例外的依据是报告中的结构路径。完整 STA 时序、边沿限定例外及动态 SDC 工程脚本仍有独立的验收范围。
+
+## 将 UVM 记录关联到协议波形
+
+用 **Link Verification Records to Protocol Transactions** 选择当前波形的 AXI 或 TileLink 解码器及该次运行的 JSONL 记录。字段映射如 `{"source_id":"source","address":"address"}`。每条记录的时间须与候选事务重叠，或落在指定的 tick 容差内。多个可能匹配的事务会显示为歧义。事务起始时间按钮定位波形，记录按钮打开原文件中的对应行。
+
+**Open Protocol Transaction Table** 按字段排序。**Channels** 展开一笔事务的接口握手，点击时间可回到原始波形。**Compare Protocol Transactions** 将当前波形作为待测侧，从另一个 `.waveproj` 选择基准。比较同标识的事务时结合对齐区间、字段值和通道事件。相同区间内若握手不同，并且另一个事务的字段和通道事件能唯一对应，比较器会让出该时间配对。握手时序相同的对齐区间仍可报告响应数据变化。缺少唯一证据且两侧数量不同或证据顺序冲突时，会显示配对歧义。两侧差异行分别定位各自的原始 tick 和信号。后台使用 `wave_decoder_compare`。
+
+**Verification Timeline** 打开结构化断言或 VCS/UVM 文本日志。失败项可打开源码、同步 A 游标和添加关联信号。结构化记录可以携带 attempt、开始及结束 tick、空真结果与信号列表。**Regression Triage** 使用带基准工程和候选运行的版本 1 JSON 清单。每个候选项包含 `name`、`project`、`seed`，可添加 `build`、`inputs`、`events`、`scale`、`comparison` 与 `sourceRoot`。失败按 Git 工作树内的相对源码位置归组，归档或异地运行可在各自清单项显式声明 `sourceRoot`。每条失败保留原始文件和行号，可从分组打开对应日志和源码。
+
+当编译器从构建目录记录 `../../rtl/tb.sv` 一类的相对路径时，在该运行项用 `sourceWorkingDirectory` 指定编译时的工作目录。清单中的相对目录以清单所在位置为基准。归类和源码跳转都使用解析后的路径，`sourceRoot` 继续指定归组时的源码根目录。省略 `sourceRoot` 时，归类会查找解析后的文件所在的 Git 工作树。
+
+源码归档迁移后，在候选运行填写 `sourcePathMappings`，例如 `{"/build/run42/checkout":"./archive/run42"}`，将构建时的绝对目录映射到本地目录。工具按目录边界使用最长的匹配前缀。日志记录相对路径时，`sourceWorkingDirectory` 填写原构建目录，`sourceRoot` 则填写迁移后的源码根目录。双运行追踪读取基准侧的 `referenceSourcePathMappings`，可在清单顶层或候选运行设置。映射用于归组、源码跳转和 RTL 差异定位。原生 VCS 源码停点使用编译路径，波形工程仍需配置可访问的编译列表或 KDB。
+
+导入 DVsim 的 VCS 运行时，工具可从与运行记录指向同一可执行文件的 `build.log` 提取 `sourceWorkingDirectory`。这也适用于只保留日志的历史运行。编译日志或现存可执行文件比运行日志更新时，请从该次构建的归档确认路径，再显式配置工作目录。重跑发布的清单会保留已记录的工作目录。
+
+重建按编译记录中的顺序使用顶层 `-f`、`-F` 和直接传入的 HDL 源文件。暂存时，顶层 `-f` 和命令行输入路径从原编译目录解析，`-F` 从对应列表所在目录解析，嵌套 `-f` 继承上一级基准。重建后可用 `sources.f` 追踪这些源文件和列表，保留命令行的 include、库和预处理设置。源码、include、库和嵌套列表中的 `$VAR` 与 `${VAR}` 使用重建环境展开，配方 `rerun.build.env` 优先于当前进程环境。VCS 从隔离目录里的 FuseSoC `src` 副本编译，外部源文件需要在重建时可访问。
+
+VCS 重建会解析 `-load` 的共享库路径和 `-cm_hier` 的覆盖率配置路径。重建与重跑显式指定的 `-cm_dir` 指向隔离构建的 `build/simv.vdb`，供 URG 等工具读取。VPI 回调遵循原编译参数的位置和 VCS 行为。
+
+DVsim 复用带覆盖率的 VCS 可执行文件时，重跑会把可用的编译模型复制到本次的 `simv.vdb`，排除历史测试记录，并将 VCS 运行时的 `-cm_dir` 指向这份数据库。重跑报告在 `coverage` 下给出数据库路径和模型复制状态。覆盖率采样项目仍取决于原运行参数。
+
+为候选运行配置 `comparison` 后，在失败记录的操作菜单选择 **Trace failure across both runs**。比较工程的两侧路径需分别指向清单中的 reference 和该候选运行。报告以候选运行原始时间为准，断言取 attempt 结束时间。原生记录使用自身时标，普通日志和结构化 tick 使用清单中的 `scale`。在失败时刻及之前，优先从记录列出的信号选择最早的差异，其次选择比较范围内最早的差异。报告展示两侧值、上游扇入证据、采样覆盖和截断信息。MCP 的 `wave_regression_triage` 省略 `failure` 时列出分组，传入 `failure.run` 和 `failure.record` 时返回该条失败的追踪报告。
+
+报告中的 `designChanges` 用 Git 比较两侧源码，并把变更区间与实际进入追踪的赋值、条件和未采样操作数的直接驱动关联起来。归档工程可在清单顶层填写 `referenceSourceRoot`，在候选运行填写 `sourceRoot`。工具按根目录相对路径配对文件，缺省使用工程所在的 Git 工作树或工程目录。**Open traced RTL changes** 可直接在 VS Code 打开配对文件的差异。报告保留源与仿真构建的匹配状态，以及仅有静态依赖的证据。
+
+失败组内的 **Summarize shared RTL changes** 对每个运行追踪最早可定位时间的失败。如果该运行的记录均无时间，报告保留对应的证据缺口。MCP 可以用 `group` 传入分组报告的键，默认处理前 8 个运行，可通过 `maxRuns` 处理最多 32 个，报告会列出其余运行。候选运行可用 `reference` 和 `referenceSourceRoot` 指定同种子的基准工程与源码根目录。来自相同文件与基准位置且补丁内容相同的变更按支持运行数和种子数排序。可在清单顶层或候选运行填写 `dutScope` 以标注证据中的赋值实例与 DUT 的位置关系。
+
+配置 `dutScope` 后，失败追踪报告中的 `dutBoundary` 会读取两个 elaboration 的端口方向，并从追踪窗口起点比较到选中的差异。若基准侧 DUT 实例不同，可设置 `referenceDutScope`。比较工程的信号配对可指定改名端口或 packed 切片，例如把基准侧 `data_i[3:2]` 和 `data_i[1:0]` 分别配到候选侧的 `upper_i` 和 `lower_i`。其余端口按相对名称和方向自动配对。报告列出端口首差异、匹配的时序扇入和未覆盖的位段。覆盖判断限定在报告窗口和比较规则内。`wave_trace_divergence` 也可直接传入两侧实例路径。
+
+比较端点也可写成 `bus{3,0,2,1}`。花括号里的 HDL 位号按从左到右排列，两侧在相同列表位置比较。重复或越界位号会在报告中标明。同一端口的多个配对可覆盖不同位，重叠和缺少位都会影响边界覆盖。对于以位列表为起点的双运行追踪，每侧最多展开 32 位。遇到同 tick 差异时，报告按原始波形换算到各位自己的变化序号。`projectedTransitions` 中的序号 0 表示该位沿用进入时槽前的值。缺少历史时，报告保留顺序覆盖缺口。
+
+多维 packed 端点可写成 `bus@[1:0][0:3]{(1,0),(0,3)}`。在 `@` 后按 HDL 声明填写维度，随后列出要比较的坐标。另一侧可填写相同长度的坐标列表或一维位列表，例如 `flat_bus{7,0}`。比较按位置展开为独立的单比特配对，因此波形既可来自展平向量，也可来自按维度拆开的 FSDB 记录。已记录的 unpacked 元素可以作为端点的前缀，例如 `words[1][2]@[1:0][0:3]{(1,0)}`。
+
+单次仿真工程绑定了 VCS KDB 或 Verilator JSON 设计树时，可写成 `bus@{(1,0),(0,3)}` 以自动读取两侧各自的 packed 声明。报告展示解析出的维度。设计库缺少相应声明时，保留该端点的维度缺口，可在比较工程中显式填写该端点的维度。
+
+DUT 边界报告的 `coordinateCoverage` 按端口和运行列出多维映射的 `coveredBits`、`totalBits` 与 `missingOffsets`。缺失偏移用闭区间表示，以所有 packed 维度的右端坐标为偏移 0。拆开的 FSDB 记录和展平的 VCD 向量都使用 HDL 坐标计算覆盖。重复配对列入 `mappingIssues`，缺少坐标列入 `unmatched`。
+
+双运行时序追踪可以将输出差异关联到多维 packed 扇入的常量坐标。路径中的坐标使用比较工程语法，例如 `data_i@[1:0][0:3]{(1,0)}`。单次追踪的 `waveformBindings` 保留实际波形信号名，`waveformCoordinates` 提供对应的 HDL 坐标。多个 FSDB 片段在同一 tick 变化时，各片段保留自己的事件序列，整向量的中间顺序标为未知。
+
+离线驱动、负载和时序追踪也可直接从一个坐标开始，例如 `tb.dut.data_i@{(1,0)}`。绑定的设计库提供维度，波形中的拆分位或展平位也可作为入口。两种转储使用同一个 HDL 坐标和逻辑位号筛选驱动与负载。
+
+部分转储时，单次时序追踪在 `packedWaveformCoverage` 中报告已捕获位数、总位数和缺失偏移区间。实际参与传播的缺失位会出现在时序图的缺口中。双运行的 `coordinateCoverage` 保留可用映射的覆盖数，并在 `unavailableCoordinates` 中列出比较工程请求但波形中缺失的坐标。
+
+参数化 packed 声明中的常量坐标按实例解析。绑定 VCS KDB 或 Verilator JSON 后，驱动和扇入追踪采用该实例 elaboration 后的维度。例如 `logic [1:0][0:COLS-1] lanes` 的 `lanes[1][0]` 在 `COLS=3` 时对应逻辑位 5，在 `COLS=5` 时对应逻辑位 9。
+
+对 `lanes[row][col]` 这样的动态读取，离线时序追踪使用采样点可判定的下标值，保留选中的 HDL 坐标及下标信号的依赖边。读取 `lanes[row]` 时，可从结果的某一位追到选中行内的对应位。四态仿真中，能确认的越界或 X/Z 下标按未知值处理。
+
+当下标在赋值求值的同一 tick 内变化时，匹配的 VCS 执行记录可以提供求值时的操作数。对支持的直接读取形式，使用 `wave_execution_map` 的 `captureOperands` 生成采集点，并将封存的记录作为 `executionLog` 传给追踪。只有波形且无法确定取样顺序时，报告记录下标顺序的证据缺口。
+
+对于 `lanes[row][col] <= data_i` 或 `lane_bank[row] <= payload`，写入候选报告中的 `targetIndex.targetRange` 给出采样下标对应的逻辑位范围。报告保留下标信号的依赖边，并区分写入其他位、已知下标越界和下标无法判定。
+
+对使用简单局部下标的多维 VCS 非阻塞写入，执行探针在求值时保存各下标，并把提交与当时选中的逻辑位范围关联。回放可从波形中选中对应位，查看求值时的下标和提交序号。
+
+配置候选运行的 `rerun` 后，可在可信工作区的失败记录菜单选择 **Rerun and collect evidence**，也可调用 MCP 的 `wave_regression_rerun` 并传入清单路径 `path` 和运行名 `run`。配方的 `run` 和可选的 `build` 均接受 `program`、`args` 和 `env`。命令在本次新建的产物目录运行。程序、参数和环境值支持 `${seed}`、`${output}` 和 `${manifestRoot}`，仿真器的种子选项由命令参数指定。配方用 `waveform` 指定本次产出的波形文件，`events` 可指向原生或结构化记录，默认使用 `run.log`。可选的 `project` 指向本次构建产出的波形工程，用于绑定新的 KDB 或 Verilator 设计库。省略时沿用候选工程的设计绑定。
+
+**Triage Regression Failures** 先扫描输入并显示各组计数，选中一组后按时间和原始记录号建立索引。组内每页读取 100 条失败明细。使用 **Next page**、**Previous page**、**Last page** 或 **Find failure by record number…**。多次运行中的重复记录号可用 `run:record` 指定。MCP 的 `wave_regression_triage` 可传 `page` 获取分组摘要，并用 `page.group` 读取该组的失败。继续读取时把返回的 `nextOffset` 传给 `page.offset`。文本日志记录号对应原始行号，FSDB 断言记录号在原生分页间连续。证据文件变化后需重新打开分组。
+
+常规文本日志的分组索引记录文件偏移，翻页和按记录号查找可直接读取相应行附近的 VCS 诊断。含断言采样记录的日志仍需完整读取，以保留同一时刻多个断言尝试的采样关联。VPI 断言录制按顺序读取，以校验头部和时标。
+
+每次执行在清单旁的 `reruns` 下建独立目录，保留退出状态、构建日志和仿真日志。完成收集时还会生成新的回归清单、波形工程和已配置的比较工程。仿真退出码与验证事件均保留，便于重现带断言失败的运行。
+
+在失败组内选择 **Rerun a representative of this group** 可按组重跑。MCP 的 `wave_regression_rerun` 也接受 `group` 指定一个分组键，或传入 `allGroups: true` 处理清单中的全部失败组。代表用例按清单顺序从已配置重跑的运行中选择，并优先复用前面已经选定的运行。一次执行的产物可用于多组核对。批次清单汇总成功收集的运行，批次报告逐组记录复现次数及缺少配方或证据的情况。MCP 批次可用 `checkpoints: true`，在配置了 VCS 提前量的用例中使用所选组最早的可定位失败生成检查点。
+
+使用现有的 RDA Debug Facilitator 脚本时，在候选项的 `events` 指定原仿真日志，并将重跑配方写为 `rerun.rda`。
+
+```json
+{
+  "rda": {
+    "buildScript": "./rebuild.sh",
+    "rerunScript": "./rerun.sh",
+    "compileOptions": "-kdb",
+    "runOptions": ""
+  }
+}
+```
+
+脚本路径相对于回归清单。Workbench 将 `compileOptions` 和 `runOptions` 分别传入 `SNPS_RCA_COMP_OPT` 和 `SNPS_RCA_RUN_OPT`。可用 `bucketList` 指定已有分组文件，否则每次执行生成一份，每行一个原日志路径。重建脚本收到分组文件，返回 `SUCCESS` 和新仿真可执行文件，或用 `NO_SIMV` 与 `EMPTY_PATH` 将编译交给重跑脚本。重跑脚本收到分组文件、候选原日志和重建结果，以标准输出的末三行报告工作目录、日志和 FSDB。Workbench 保留脚本的输出和诊断，并用返回的产物生成波形工程。
+
+回归清单的 `vcsDebug` 可指定与失败对应的 `program`、可选的 `cwd`、`plusargs` 与 `reverse`。在失败记录菜单选 **Open VCS constraint solver** 或 **Debug VCS null object access**。MCP 可调用 `wave_vcs_ucli` 的 `openFailure`，传入清单 `path`、运行名 `run` 和记录号 `record`。约束入口使用日志里的 `randomize` 调用序号，空对象入口使用源码行及可用的原仿真结束时刻。打开后可在 **VCS Native Debug** 继续检查。反向执行需要支持该模式的 VCS 构建和运行许可。
+
+SVA 失败也可用 **Debug VCS assertion failure** 在原生断言失败断点停住。**Rerun and analyze assertion attempt** 使用本次重跑产生的 FSDB 按断言路径和起止时刻匹配失败尝试。MCP 可使用 `wave_regression_rerun` 的 `assertionRecord`。对于可使用 FSDB 转储命令的直接 VCS 配方，设置 `rerun.vcsSvaScope` 可以自动转储指定层级的波形和断言。匹配结果和转储覆盖写入重跑报告。VS Code 使用唯一匹配的失败时刻定位波形游标。读取原生尝试需要支持该查询的 Verdi SDK 后端。
+
+VCS 的 `Offending` 诊断随对应尝试保留。唯一匹配后，重跑报告显示单个信号、位选和受支持的复合表达式在失败 tick 前与该 tick 稳定后的四态波形值。逻辑、比较和算术等操作可逐项查看，子表达式保留在父表达式中实际使用的位宽。桌面同时加入相关操作数。简单的信号下标按无符号解释，报告保留其原始位值和解释方式。超出支持范围的表达式保留原文。两组值来自 FSDB 波形。
+
+在断言的失败 action 中调用示例宏 `WW_SVA_SAMPLE`，可随仿真日志记录指定信号的 `$sampled` 值。宏参数包含断言与信号的完整路径、信号表达式、失败 tick 和每 tick 的飞秒数。若同一断言可能在同一时刻结束多个尝试，且 action 可取得各自的起始 tick，使用 `WW_SVA_SAMPLE_STARTED`。重跑报告在唯一匹配 FSDB 尝试后显示原生采样操作数及其四态求值，并保留 tick 前和稳定后的观测值。缺少采样操作数时，仅展示可由已记录操作数确定的结果。 [SystemVerilog 示例宏](examples/wave-workbench-sva.svh)
+
+VS Code 会把多周期失败尝试的开始时刻标为 **Assertion start**，并把 A 游标放在结束时刻。可在重跑配置中设置 `assertionClock`，其中 `signal` 为时钟的完整波形路径，`edge` 为 `rising` 或 `falling`。报告显示尝试范围内的波形时钟边沿，以及每个观察点的失败表达式值。它还会报告未知时钟跳变、未落在已确认边沿的边界和截断。同 tick 多个边沿共享一组波形观察值。
+
+失败 action 也可使用 `WW_SVA_SAMPLED_EXPRESSION` 记录 `$past`、`$rose`、`$fell`、`$stable`、`$changed` 和 `$sampled` 调用的模拟器返回值。提供完整调用文本、在同一采样上下文求得的结果和结果的符号属性。用带 `_STARTED` 的宏可附加尝试起始 tick。重跑报告按调用文本匹配采样结果，计算包含这些调用的失败表达式，并保留可取得的原始采样位值。依赖这些调用的波形求值仅在可由其他波形操作数确定结果时显示。 [SystemVerilog 示例宏](examples/wave-workbench-sva.svh)
+
+在命名 sequence 的 match item 中调用 `WW_SVA_STAGE`，可把经过的阶段写入重跑报告。先在属性的局部变量中保存尝试的起始 tick，并将它传给命名 sequence。宏参数依次为断言完整路径、sequence 名、阶段名、尝试起始 tick、阶段 tick、每 tick 的飞秒数。报告按 FSDB 的断言路径和起点绑定唯一尝试，保留阶段名称、物理时刻和日志行号。同起点有多条尝试、记录落在尝试区间外或日志读入不完整时，报告给出相应状态。阶段记录来自显式 match item，属性的通过或失败仍以 FSDB 为准。 [SystemVerilog 示例宏](examples/wave-workbench-sva.svh)
+
+在 VCS 重跑配方中设置 `verdiAssertionAnalyzer: true`，可在唯一匹配的失败尝试上批量运行原生 Verdi Assertion Analyzer。需要对应仿真可执行文件的 VCS KDB 和支持导出命令的 Verdi 安装。Workbench 从 `VERDI_HOME`、`NOVAS_HOME` 或 `PATH` 查找 Verdi。重跑报告中的 `verdiAssertionAnalysis.annotations` 指向展开过的属性及 sequence 注释文本，`scaleFs` 指明每 tick 的飞秒数。分析脚本、Verdi 日志及原始输出一同保留。若 Verdi 无法运行、多个结果共用同一区间或输出与尝试身份不符，报告保留原有失败证据及单独的 Analyzer 状态。
+
+在重跑的 `result.json` 顶部点击 **Inspect assertion operations**，或从命令面板执行 **Wave Workbench: Inspect Assertion Operations…**。选择一条注释即可按原生时间定位波形。绑定到唯一 FSDB 信号时，Workbench 会在波形中选中该信号，并在旁边打开 KDB 定位的 RTL 声明。单 tick 尝试的无时间戳条目使用该尝试时刻，多 tick 尝试的无时间戳条目保留当前游标。无法绑定到转储信号的条目打开原生注释文本的对应行。
+
+断言重跑按原生断言路径和物理起始时刻查询 FSDB，再比较候选的结束时刻。回放日志只保留同路径、同结束时刻的诊断候选，所以同一时刻结束的多个尝试仍可用于判断采样记录是否有歧义。报告中的 `assertionEvidence.coverage.assertionQuery` 记录后端实际执行的查询范围。
+
+启动断言重跑时，Workbench 直接从选中的运行读取原始记录。文本日志保留该行附带的 VCS `Offending` 诊断。FSDB 后端返回所读页的原始偏移，Workbench 校验偏移后再采用结果。未提供偏移确认的后端沿用分页定位。
+
+VCS 配方可以增加 `vcsCheckpointLeadFs`，用正整数的字符串指定在失败前多少飞秒保存状态。用 **Rerun and save a VCS checkpoint** 或 MCP 的 `checkpointRecord` 指定失败记录。重跑在可表示的实际时刻调用 VCS UCLI 保存状态，随后继续收集完整波形。恢复需要保留该尝试中的状态文件及其附属文件，并使用同一 VCS 可执行文件。启动参数均为 plusargs 且沿用进程环境时，结果提供可用于 VS Code `launch.json` 的 `debugConfiguration`。该配置启动独立进程并停在已保存时刻，恢复目录单独接收仿真输出。此恢复使用 VCS 正向调试，暂停前的反向历史及外部 DPI、文件与进程状态取决于仿真器能力。
+
+含断言的 FSDB 可在 **Verification Timeline** 或 `wave_events` 直接打开，需要配置包含 Verdi SDK 的后端。Verdi `assertEval` 生成的结果 FSDB 也支持读取。列表保留每个 attempt 的原始开始和结束时间、FSDB 状态，以及按当前波形精度换算的游标位置。遇到无法精确对齐的时刻时保留原始值。回归清单的 `events` 可引用同样的 FSDB。
+
+VCS 也可以通过 [VPI 断言记录器](native/vpi_assertions.c) 输出 `assertions.jsonl`。编译共享库时包含 `$VCS_HOME/include`，在 VCS 编译参数中加入 `+vpi -assert enable_diag -load /path/wave_sva.so:wave_workbench_register_assertions /path/wave_sva.so`。运行时传入 `+wave_sva=assertions.jsonl`，可用 `+wave_sva_scope=tb.dut` 限定作用域。使用新的记录文件名。记录携带全局时标、开始和结束 tick、原生回调结果、可用的源码位置及回调覆盖。VCS T-2022.06-SP2 支持这里使用的开始、成功及失败回调，本机版本拒绝空真和禁用求值的专用回调。
+
+后台查询可在 `wave_decoder_query` 传入 `verificationPath`、`verificationFields` 和可选的 `verificationToleranceTicks`。VCS 的复现例 `test/fixtures/trace/vcs_uvm_transactions_tb.sv` 生成 `transactions.vcd` 和 `verification.jsonl`，可用 `WAVE_TEST_VCS_UVM_TRANSACTIONS` 指向仿真工作目录运行验收。
+
+含事务流的 FSDB 也可用 **Verification Timeline** 打开。选择事务后可查看原始属性、跳到开始或结束时刻，也可沿父子或前后继关系转到另一条事务。**Link Verification Records to Protocol Transactions** 接受该 FSDB，通过指定属性和时间与 AXI 或 TileLink 波形匹配。MCP 用 `wave_events` 的 `kind: "transaction"` 只读事务。结果保留原生事务 ID、流名、属性格式和关系两端。超过查询上限时，已读事务的关系仍可指向未加载的端点。精确可转换的二进制属性可作为数字与解码字段匹配，宽位向量同时保留原始位串。
+
+**Browse FSDB Transactions in the Waveform Window** 可从当前波形窗口选择一个事务流或所有流。MCP 可在 `wave_events` 用 `streamsOnly: true` 获取流名，再传入完整的 `stream` 以及 `start`、`end`。两端是十进制 tick 字符串，提供 `scale` 时按该精度解释，否则使用 FSDB 精度。窗口包含起点，排除终点，返回与窗口相交的事务和发生在窗口内的零时长记录。未结束的事务保留开放结尾。跨窗或跨流的关系端点仍可出现在结果中。
+
 ## 波形测量
 
 选中信号行后，从顶部「测量」菜单或面板里的「＋ 添加测量」添加项目。多选通道时，同一项单通道测量会为每条匹配的通道添加一张卡片。每张卡片顶部显示已绑定通道。点击通道名，按信号名或完整路径搜索并更换。每张卡片可以单独移除。
@@ -183,6 +378,163 @@ AND/OR/XOR/NOT 是按位运算，较短输入按 unsigned 零扩展到最大输�
 ```
 
 `clock` 指定单步目标的 1 bit 时钟，单步推进至下一上升沿，省略时推进一个仿真时间槽。Verilator 需要带在线采样接口的 harness，源码断点还需要匹配构建的 `executionLog`。VCS 使用带 Wave Workbench VPI 的 `simv`，在启动配置中填 `"backend": "vcs"`、`signals` 和需要源码断点的 `statementScopes`。VCS 在首次观察到目标行时确认断点。需要保存 VCS 记录时，可在 `recording` 中指定输出路径。
+
+VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` 比较，其中 `?` 匹配一位。用 `&&` 连接条件，`$instance == tb.dut` 限定到某个实例。命中计数支持 `N`、`>= N` 和 `% N`。Logpoint 输出可引用 `{$tick}`、`{$instance}` 或 `{tb.dut.q}`。函数断点支持 `$tick >= 3000`，使用原始仿真 tick。
+
+### 从旧波形给下一次仿真设置断点
+
+在曲线或时间尺上右键，选择 **在此处设置仿真断点**。也可以先放置 A 游标，再执行 **Set Simulation Breakpoint at Cursor A**。支持绝对时间、从启动或附加起算的延时，以及指定数字信号或总线位的变化。单比特可选上升沿和下降沿。绝对时间用红色虚线显示，**管理仿真断点**可启用、禁用或移除条目。
+
+保存 `.waveproj`。在相应的 `launch.json` 配置中设置 `"breakpointProject": "${workspaceFolder}/failure.waveproj"`。启动时读取已保存的断点。使用 `"stopOnEntry": false` 可直接运行到第一个断点。仿真可用相同的 testbench、seed 和 plusargs 复现原波形。
+
+重编带当前 VPI 的 VCS `simv` 可在对齐到时间精度的目标 tick 停在槽末，即使该时刻原本没有活动。VCS 启动会自动加入断点所需信号，初始 watch 使用有序四态变化回调。旧 VPI 或 Verilator harness 的时间断点在达到目标的首个已观察槽末停住。只有槽末采样的信号用连续采样值判断边沿。断点存放在 Wave Workbench 工程内。
+
+如果 VCS 录制的源码位置使用相对路径，可在调试配置中用 `sourceDirectory` 指定编译时的源码路径基准。
+
+暂停 VCS 后用 **Add Live Sampled Signal** 加采。该命令使用设计数据库里选中的实例，或接受完整路径。新增信号从当前槽末开始有值。用 **Save Live Simulation Evidence** 保存样本并关联同一运行的模拟器波形与执行记录。重开工程后可通过 **Show Simulation Evidence** 查起采时间并打开相应文件。
+
+**VCS Native Debug** 启动独立 UCLI 会话，用于读取真实线程、调用栈、变量和执行语句步进。选择反向模式时，扩展用带 `-debug_access+reverse` 的构建启动 `-ucli2Proc`，然后检测模拟器是否接受 `config reversedebug on`。反向操作取决于构建选项和 VCS 运行许可。可以在 UVM phase 方法或 sequence body 设置 VCS 源码断点，使用 **Inspect a SystemVerilog object** 查看当前构建公开的对象字段。在 `randomize()` 调用处使用 **Step into constraint solver**，暂停后菜单可以读取 solver 的调用位置与统计。MCP 的 `wave_vcs_ucli` 也支持 VCS 原生检查点和状态文件，状态恢复试验覆盖同一种子、待执行 NBA 和已采样信号。DPI 进程状态及外部文件的重放需要由测试环境管理。
+
+**Show Live UVM Phase States** 在 VCS 暂停时显示可读取的 phase 状态、实例 ID 和当前回调的 objection。可以筛选 Executing 状态，从列表选择一个实例设置一次性入口断点，也可以从 **Browse Recorded UVM History** 为下一次运行设置入口断点。若需要枚举全部已注册域，将 [UVM phase 枚举辅助包](examples/wave_workbench_uvm_phases.sv) 编译到 UVM 包之后，在启动测试的 initial 块里于 `run_test()` 前调用 `wave_workbench_uvm_phases::install()`。辅助包通过 UVM 1.2 的 phase 回调登记实际调度节点，Workbench 暂停时读取这些节点。用常规 `vcs-ucli` 启动原有构建时，可读取 common phase 句柄和当前 phase 上下文。
+
+在标准 `launch.json` 中使用 `"type": "wave-workbench-live"`、`"request": "launch"` 和 `"backend": "vcs-ucli"`，将 `program` 指向带反向调试选项的 `simv`。启动后可用 VS Code 的反向单步和反向继续，用 **VCS Simulation Checkpoints** 创建、查看及恢复检查点，也可从 RTL 源码位置执行 **Reverse Simulation to Source Line**。
+
+在 VCS 启动配置中启用 `"vcsUndoHistory": true` 后，从命令面板调用 **Undo Last Simulation Command** 和 **Redo Last Simulation Command**。Workbench 用 VCS 原生检查点保留当前会话最近八次移动及对应断点状态，同一 tick 内也能回到已保存的不同位置。开启此功能会保留可前向恢复的 VCS 检查点。撤销后执行新的仿真移动，会从当前位置记录新分支。正向运行可能先停在 VCS 报告的旧 active point。 保存仿真检查点时会同时保存撤销和重做位置。恢复配置继续启用 `vcsUndoHistory`，即可从保存时的位置使用两侧仍可恢复的记录。
+
+从实时求解器继续、回退或恢复检查点时，VCS 会为退出求解器自动保存内部检查点。接近原生容量时，Workbench 临时留出一个位置，并在操作完成后释放本次退出求解器生成的内部检查点。VCS 的 active point 仍可在检查点列表中恢复。接近容量时存盘也会暂时留出一个位置，供原生归档生成恢复锚点。归档写入后会释放锚点占用的实时位置。
+
+在 `vcs-ucli` 的 `launch.json` 中用 `vcsCheckpointDepth` 设置 VCS 用户检查点容量，接受 2–50 的整数。新会话默认使用 VCS 的 10 个位置。新归档记录临时扩容前的容量，重开时沿用该容量，也可以在恢复配置里显式覆盖。恢复时 VCS 仍会列出归档中已保存的检查点。新容量控制恢复后新建的检查点，全部 50 个实时位置占满时仍可能触发原生淘汰。
+
+在 `vcs-ucli` 的 `launch.json` 中，用 `vcsAssertionBreakpoints` 列出需在失败时暂停的断言层次路径。Workbench 在调试控制台显示命中时的 VCS 断言报告。撤销、重做或从存档重开断言暂停点时，显示带标记的原始报告。恢复配置中同名断言会关联新会话的断点 ID，数组顺序可变。
+
+用 `vcsSolverBreakpoints` 指定 VCS 的 `randomize()` 调用序号，例如 `[1]`。命中后 Workbench 进入求解器，并在调试控制台输出调用位置、统计、冲突约束和相关变量。撤销、重做或重开存档时可查看命中时的记录。VCS 在保留后续检查点的历史位置可能拒绝实时约束查询。
+
+停在实时求解器时，从命令面板打开 **VCS Constraint Solver**。按类对象路径、约束块名称和 VCS 表达式 ID 启用或禁用约束表达式，随后用 **Re-randomize** 请求 2–1000 次样本。调试控制台显示 VCS 的重新求解输出和采样值。 **VCS Solver Distribution** 视图可切换采样变量、调整整数范围和箱宽，并重置到默认范围。范围外样本单独计数，64 位整数按原值显示。 分布视图还显示原求解值，并统计与原值相同和不同的样本数。VCS 以十六进制报告原值时，视图并列显示精确的十进制值。 点 **Show variable relations** 可检查该变量涉及的约束表达式和 VCS 报告的相关变量。点击同批已采样的变量可切换到它，点击约束块的文件和行号可跳到源码。仿真继续运行、修改约束或重新采样后，旧分布仍可浏览，查询当前关系需要用新采样。当前会话的历史断点继续显示首次命中时记录的诊断。
+
+在实时求解器的 **VCS Constraint Solver** 菜单中，用 **Add temporary constraint** 为指定类对象添加 SystemVerilog 约束表达式。用 **Remove temporary constraint** 选择并移除当前会话中通过该菜单添加的约束块。添加或移除后可重新采样。编辑过临时约束的会话保存时，会清理 VCS 自动生成的约束编辑和重求解内部检查点，以完成原生存档。 在可写求解器位置存盘时，Workbench 核对哪些临时约束仍生效，并保存对应的菜单记录。用 `checkpointPath` 重开后可以查看这些约束。若需在恢复位置重新采样和移除约束，恢复配置将 `vcsKeepFuture` 和 `vcsUndoHistory` 设为 `false`。保留后续检查点的历史位置仍受 VCS 的只读限制。
+
+在同一菜单选择 **Re-randomize once**，输入当前 `randomize()` 对象的完整层次路径，例如 `dist_tb.obj`。**VCS Single Re-randomization** 逐项比较同一对象的随机字段，包括可读取的固定数组元素、动态数组、队列和 packed struct 成员。数组或队列改变长度时，表中显示新增和移除的元素。第一次执行前读取当前对象值，连续执行则以上一次留在对象中的值为起点。VCS 报告求解冲突时，表中显示本次无解，详情可在调试控制台查看。单次和分布重求解都会释放本次求解新建的 VCS 内部检查点。
+
+单次重求解结果可切换原始解、重求解结果，以及相对于原始解或上一次结果的对照。原始值来自 VCS 对本次 `randomize()` 的原始报告。关系树中的变量值随视图切换。VCS 提供 packed struct 原始整体值和完整的原生二进制布局时，Workbench 显示成员原始位值，包括嵌套结构体的整体位值，并用实际位值判断变化。
+
+在单次重求解结果表中点击变量名，可以逐层展开相关变量，并从约束块打开源码。关系节点显示该次比较记录的前后值。VCS 将 packed struct 成员的约束记在结构体名下时，关系树会显示实际查询的变量名。仿真继续、修改约束或再次求解后，需要重新生成结果才能查询新的分支。
+
+单次重求解会读取 VCS 的约束变更报告。变量节点可查看当前对象上由 Workbench 添加、且在表达式中引用该变量的临时约束。被禁用的表达式有单独标记。关系树中的 **Solved together** 仍来自 VCS 的求解报告。
+
+单次重求解面板的 **Original solver partitions** 展开 VCS 报告的原始分区。变量关系树可以沿 **Variables in shared temporary constraints** 浏览共同出现在启用表达式中的变量。切换到原始解时，关系树显示原始求解关系。
+
+在单次重求解和分布视图的关系面板中，点击约束表达式可打开并选中源码里的对应语句。Workbench 在 VCS 报告的约束块内定位，支持 `foreach` 展开的直接数组下标，包括多维数组、负下标、嵌套循环和省略维度的写法，也支持带嵌套 `if/else` 条件的表达式。VCS 无法按元素查询时，Workbench 从完整约束报告中选出引用该元素的表达式。找不到唯一源码匹配时，编辑器打开约束块声明。
+
+单次重求解前后的 VCS packed struct 布局一致时，关系面板按成员位段筛选约束。若 VCS 将字段显示为位选，可以点击该表达式跳到使用具名字段的源语句。批量采样时，选择 **Re-randomize with packed members** 并输入类实例的完整层次路径。原生列的宽度、求解变量的声明位置和成员布局相符时，分布视图显示具名字段的直方图、原值对照和约束跳转。布局无法确认时保留 VCS 的整体样本。
+
+已确认编码的枚举成员在分布和原值对照中显示符号及完整位值，同一编码归入同一类别。未声明的编码按位值显示。本机 VCS T-2022.06-SP2 的类型查询会截断超过 32 位的枚举编码，视图对这些成员保留完整数值。
+
+对于 VCS 展平的成员单比特选择和常量范围，Workbench 根据成员的声明上下界还原源下标，支持升序、降序和多维 packed array。在确认唯一的源码语句时，约束链接选中整条语句。
+
+对于成员的 `+:`、`-:` 范围和动态下标，Workbench 对照成员位宽、方向和步长，核对 VCS 展平后的位移及选取位宽。若原生报告的位序与 HDL 声明冲突，链接回到约束块声明。
+
+关系面板将跨字段的固定范围列在所有与其相交的字段下。VCS 将动态位选改写成对整个对象的移位时，Workbench 根据唯一匹配的已保存源码筛选字段，并计入约束的分支条件。源码无法核对时，关系继续按原生报告中的整体对象或位段显示。
+
+安装支持宏展开查询的 Vide 后，两种视图都可从展开后的约束跳回宏调用。Workbench 优先使用 `breakpointProject` 指定的 `.waveproj` 中保存的仿真分析工程。未绑定时，Workbench 从当前 VCS 程序的重建记录还原编译输入。宏生成整条语句时选中调用。宏用于表达式一部分时选中包含调用的语句。展开无法确认或源码有未保存改动时，编辑器打开约束块声明。
+
+宏生成整个约束块时，跳转选中 VCS 报告行上的宏调用。条件编译的分支依据 Vide 在仿真编译配置中确认的未编译区间筛选。若多个编译上下文给出了不同区间，编辑器打开约束块声明。
+
+约束块通过 `include` 引入表达式时，Workbench 使用 Vide 在仿真编译配置中解析的头文件和源区间。点击后可直接打开实际参与编译的头文件，嵌套包含和同名头文件遵循该配置的搜索顺序。表达式跨越多个文件、匹配有歧义或目标文件有未保存改动时，编辑器打开 VCS 报告的约束块声明。
+
+关系面板中的 **Open variable declaration** 打开 VCS 报告的变量声明。单次重求解可按实际对象定位 packed struct 成员。数组元素、容器长度和分布变量可按求解报告定位到对应声明行。VCS 返回唯一源码位置时，面板会显示该入口。
+
+在 `vcs-ucli` 会话中，通过 VS Code 的 **Edit Breakpoint** 给源码行设置表达式条件，例如 `tb.dut.matrix[2][-2:0] == 3'b101`。表达式由 VCS 的 `stop -cond` 解析。VCS 拒绝的表达式会在相应断点上显示原始诊断。MCP 的 `wave_vcs_ucli` 也可在 `atSource` 和 `atTask` 中传入 `condition`。本机 T-2022.06-SP2 的源码条件接受上面的固定范围，拒绝 `+:` 和 `-:` 选择。
+
+源码断点的 **Hit Count** 支持 `N` 或 `== N`（仅第 N 次暂停）、`>= N`（从第 N 次起暂停）和 `% N`（每 N 次暂停）。有表达式条件时只计条件为真的命中。MCP 的 `atSource` 和 `atTask` 使用同样的 `hitCondition` 写法。
+
+在支持 VCS 反向检查点的 VS Code 会话中，启用带命中次数的源码断点后，Workbench 最多保留 16 次断点暂停的检查点。**Reverse Continue** 优先恢复仍启用断点的上一次已保存命中，包括已触发的一次性断点。 同一 tick 内，手动检查点会记录当前位置是在一次已保存的命中处，还是在该命中之后。恢复后，反向继续沿着这个顺序查找。没有可用记录时使用 VCS 原生反向继续。恢复 Workbench 保存的检查点后，已在该检查点记录过的源码断点从保存的计数继续。 保存后新增或编辑的断点以当前定义从零开始计数。 恢复 VCS 的启动检查点时也从零计数。 默认情况下，VCS 回退时会删除后续内存检查点。在 `launch.json` 中设置 `"vcsKeepFuture": true` 可保留它们，并从 **VCS Simulation Checkpoints** 前向恢复。Workbench 保存的检查点也会还原断点计数和命中顺序。 Workbench 还会为正向运行时能确认对应暂停位置的 VCS 原生停点检查点记录计数。前向恢复遇到缺少计数记录的检查点时，调试控制台会提示。VCS 可能会在原活动点额外暂停。如果列表打开后检查点已失效，恢复请求会显示提示并保留当前暂停位置。恢复其他原生检查点时，Workbench 使用目标时间槽之前的命中记录来恢复可确认的计数。一次性断点在恢复到目标命中之前时重新启用，在恢复到目标命中或之后时保持关闭。按时间反向运行到目标时间槽入口时，Workbench 使用已记录的条件命中重建计数。反向单步或按源码、信号定位时，如果目标与一次已记录命中落在同一 tick，调试控制台会提示计数无法精确恢复。随后可按时间回到该槽入口以重新建立计数。
+
+
+VCS 的 `vcs-ucli` 后端也可在暂停时用 **Wave Workbench: Save Simulation Checkpoint** 存盘。选择一个新目录，例如 `simulation.wwvcscheckpoint`，然后用相同的 VCS 构建启动新会话，并在启动配置中加入 `"checkpointPath": "${workspaceFolder}/simulation.wwvcscheckpoint"`。Workbench 核对 `simv`、相邻 `.daidir` 中生成的共享库摘要、`plusargs` 和恢复后的仿真位置，并将保存的计数应用到首次运行前重新绑定的相同源码断点。存档还保留可确认的命中时刻，包括同一 tick 内的多次命中。重新绑定后，Workbench 使用这些记录重建反向定位所需的计数。新会话会载入 VCS 原生会话存档中仍可用的较早检查点，并为此前已记录的检查点恢复已知断点计数。 为重新绑定的相同断点执行 **Reverse Continue** 时，会按存档中的命中顺序回退。同一 tick 内的多次暂停按各自的检查点区分。 Linux 上可读取 VCS 进程映射时，Workbench 记录启动及存盘时具有可执行映射的共享库原路径和摘要，包括外部 DPI/PLI 共享库。恢复前核对存档依赖的文件，并在导入前确认新进程实际加载了同一组库。重新存盘时保留来源存档的依赖。可在 `stimulusFiles` 中登记仿真输入、启动后才加载且存盘前已卸载的共享库，或映射不可读取时需要校验的库。相对路径从 `cwd` 解析，存盘和恢复时核对文件内容。使用 `vcsKeepFuture` 保留的分支检查点会保存各自可确认的条件命中时刻。重开存档后切换分支，再按时间回退时，计数会根据该分支的记录重建。
+
+从 VS Code 停止 VCS 原生调试会话时，Workbench 会等待 UCLI 正常退出，再确认停止。收到成功响应后即可读取或复制已收尾的 FSDB。VCS 退出超时时，Workbench 会终止进程，并报告仿真输出可能不完整。
+
+VCS T-2022.06-SP2 实测可在恢复配置的 `cwd` 下重建并接续存档中的多份相对路径 FSDB。VCS 按保存时记录的绝对路径重开绝对路径 FSDB。若恢复和原运行需要各自的波形文件，转储文件使用相对路径，两个启动配置分别设置各自的 `cwd`。
+
+在 `vcs-ucli` 会话添加 **Logpoint**，可用 `tick={$tick} scope={$instance} value={tb.dut.result}` 在 Debug Console 输出命中处的时间槽、当前 HDL 作用域和信号值。变量按 VCS 原生二进制格式输出，保留 X/Z。取值失败时保留原占位符。消息为单行，可与表达式条件和命中次数合用，输出后仿真继续。MCP 的 `atSource` 和 `atTask` 接受 `logMessage`，结果随运行命令返回。实测反向运行经过日志断点时没有输出，随后正向经过时再次输出。
+
+暂停在类实例创建后，可在该类的非静态方法内设置源码断点，并在 **Expression** 中填写 `$object == tb.worker`。也可加上方法参数条件，例如 `$object == tb.worker && value == 7`。Workbench 把类句柄路径交给 VCS 的 `-object`，把剩余表达式交给 `-cond`。绑定时句柄为 null 会在断点上显示 VCS 诊断。MCP 的 `atSource` 和 `atTask` 使用 `objectPath` 指定类句柄路径。
+
+Verilator 的 `harness` 后端可以保存暂停时的检查点，并在新的 VS Code 调试会话继续运行。用 `--no-timing --savable` 构建 C++ 驱动的模型，在 harness 中加入 [检查点接口](native/verilator_checkpoint.h)。暂停后执行 **Wave Workbench: Save Simulation Checkpoint**，选择要创建的目录。复制启动配置并加入 `"checkpointPath": "${workspaceFolder}/simulation.wwcheckpoint"`，用相同的可执行文件、工作目录和 plusargs 启动。若驱动读入文件，在两份配置的 `stimulusFiles` 中列出输入文件，恢复时核对内容。新会话的实时波形从检查点 tick 开始。
+
+驱动在首个 `eval()` 前调用 `restore_checkpoint`，保留恢复后的模型输出和驱动位置，并在首个 live snapshot 返回 `persistentCheckpoints: true` 及 `restoredCheckpoint: true`。在命令循环中用 `checkpoint_command` 保存槽末的模型、仿真上下文和显式传入的驱动字段。夹具 [verilator_checkpoint.cc](test/fixtures/trace/verilator_checkpoint.cc) 展示从输入文件重建驱动并恢复读取位置。本机 Verilator 5.054 的 `--timing` 构建无法与 `--savable` 同用。DPI、随机源和进程外资源的恢复取决于驱动是否保存这些状态。
+
+单线程 Verilator 5.054 模型可在同一个求值线程上使用 `VerilatorThreadRandomState{model}`。保存时把它传给 `checkpoint_command`，恢复时按同一顺序传给 `restore_checkpoint`。经过验证的场景包括线程级 `$urandom` 和 `$urandom_range`。C++ 驱动有自己的随机数生成器时，可把生成器状态编码成字符串并作为驱动字段保存。示例同时恢复 `std::mt19937` 和 RTL 线程随机状态。[随机状态接口](native/verilator_random_checkpoint.h) · [驱动示例](test/fixtures/trace/verilator_random_replay.cc)
+
+通过 DPI 读取只读二进制输入时，可将 `CheckpointInputFile` 作为驱动字段传给保存和恢复接口，并在 `stimulusFiles` 声明对应文件。恢复进程打开该文件并定位到已保存的字节偏移。Workbench 以文件内容摘要核对输入。若 DPI 调用把结果留到下一拍消费，驱动还需保存待消费值及其有效状态。示例覆盖待消费字节、跳过请求和 EOF。[文件游标接口](native/verilator_file_checkpoint.h) · [DPI 驱动示例](test/fixtures/trace/verilator_dpi_replay.cc)
+
+异步输入可在首次运行时按仿真实际接收的顺序记录。每行写入三个用空白分隔的十进制整数，依次为交付 tick、从零开始的连续序号和无符号 64 位值。记录完成后，把文件加入 `stimulusFiles`，并把 `RecordedInputReplay` 传给保存与恢复接口。驱动在每个相关槽反复调用 `take(tick)` 直到该槽的输入取完。相同 tick 的输入按记录顺序交付，漏过应交付的 tick 会报错。[异步输入回放接口](native/verilator_input_replay.h)
+
+对于由驱动控制的二进制输出，DPI 函数可把字节追加到 `CheckpointOutputBuffer`。驱动把该缓冲区传给保存和恢复接口，在命令循环调用 `exportCommand()`，并在 live snapshot 声明 `bufferedOutput: true`。每个仿真进程各自维护一份内存缓冲区，保存和恢复均包括当前输出前缀。驱动可将滚动输出签名作为采样值，以便回放时逐槽核对。暂停后执行 **Wave Workbench: Export Buffered Simulation Output**，选择现有目录中的新文件名。回放使用同一个命令导出已恢复位置的前缀。该接口适用于接入 harness 的单路追加流和支持硬链接的本地文件系统。[输出缓冲接口](native/verilator_output_checkpoint.h) · [DPI 驱动示例](test/fixtures/trace/verilator_output_replay.cc)
+
+大输出可使用同一头文件里的 `CheckpointOutputFile`。在 `main()` 中创建实例，把它作为驱动字段传给保存和恢复接口，在 live snapshot 同时声明 `chunkedOutput: true`、`bufferedOutput: true` 和 `persistentCheckpoints: true`。Workbench 启动时提供该仿真进程的私有临时目录。驱动每写满 1 MiB 就封存一块，检查点状态文件仅保存未写满的尾块和完整块的数量。自动检查点通过硬链接复用完整块。手动保存的检查点包含自有的 `output/*.bin` 数据，归档和迁移时需保留整个检查点目录。Workbench 在恢复时按块顺序校验 SHA-256。导出仍使用同一个暂停态命令，逐块写入新文件。[分块输出接口](native/verilator_output_checkpoint.h) · [DPI 驱动示例](test/fixtures/trace/verilator_output_replay.cc)
+
+使用本地 Unix 域套接字与 DPI 驱动交互时，可在标准 `launch.json` 设置 `"externalServiceSocket": "service.sock"` 和 `"reverseReplay": true`，相对路径以 `cwd` 为基准。驱动调用 `ExternalExchange::request(tick, bytes)`，将该对象作为检查点字段，并在槽末快照返回 `nextExternalOrdinal`。服务端每行接收一个 UTF-8 JSON 对象，字段为从零起算的 `ordinal`、十进制字符串 `tick` 和小写十六进制 `request`。用一行 JSON 返回相同的 `ordinal` 和小写十六进制 `response`，每条请求或回复上限均为 64 KiB 原始字节。
+
+Workbench 在调试进程外保留交换记录。验证候选进程和重复经过已执行时间槽时，按 tick、序号和请求内容复用回复。继续到第一条新请求时才向服务发送下一笔交换。空闲连接关闭后，新请求会建立连接。若服务在发送请求后断开，或 4 秒内没有返回完整回复，会以结果未知结束该运行。该接口覆盖经驱动接入的同步请求和回复。[交换接口](native/verilator_external_exchange.h) · [DPI 驱动示例](test/fixtures/trace/verilator_external_replay.cc)
+
+要跨 VS Code 会话恢复，请在首次启动时配置 `"externalExchangeJournal": "exchange-log"`，路径相对于 `cwd` 并指向一个新目录。用 **Wave Workbench: Save Simulation Checkpoint** 保存暂停点。恢复时在启动项中加入 `checkpointPath`，并使用原来的套接字和交换日志。即使原会话在保存后继续运行，恢复进程也能复用日志中后来写入的回复。Workbench 在发送前为序号创建独占占位记录，并在回复交给仿真前持久化请求和回复。服务端可从每笔新增请求读取稳定的 `journalId` 与 `ordinal`。若宿主重启时只找到占位记录，恢复进程仍可回放已完成的前缀，到该笔请求时以结果未知停止。未配置日志的会话使用内存记录和自动检查点。
+
+服务端支持按 `journalId` 和 `ordinal` 读取已完成交换时，可在启动项设置 `"externalExchangeLookup": true`。Workbench 遇到有占位记录的序号，会发送仅含 `lookup: true`、`journalId` 和 `ordinal` 的只读查询。服务端已持久保存原交易时，返回 `lookup: "completed"`，原始 `journalId`、`ordinal`、`tick`、`request` 和 `response`。若尚无已完成记录，返回 `lookup: "unknown"` 及原查询标识。Workbench 校验标识、tick 和请求字节，持久化回复后继续仿真。服务报告未知、回复不匹配或超时时，仿真保留交换记录并停在该请求处。已完成的本地记录可直接用于后续回放。
+
+服务端也可在已连接的 Unix 域套接字上发送独立的 JSON 行 `{"push":"ff00"}`。驱动在选定的仿真 tick 调用 `ExternalExchange::collect(tick)`，宿主发送带 `collect: true` 的交换帧，服务端用对应序号和空 `response` 确认。确认前收到的推送按连接顺序一起交给驱动，确认后收到的归入下一次收集。每批最多 64 KiB，包含每条消息的四字节大端长度前缀。空消息和空批次分别记录。已确认批次可从交换日志跨进程回放。服务端若要支持丢失确认后的查证，需返回 `collect: true` 及同样编码的原始批次。未确认的推送仍在宿主内存中，连接带着未收集数据断开时报告错误。[推送收集接口](native/verilator_external_exchange.h)
+
+兼容服务可用 `"externalPushResume": true` 启用断线恢复。首次启动需要新建交换日志，后续恢复使用同一选项和日志。服务给每个推送增加从 1 起连续递增的 `sequence`。Workbench 的每笔收集请求带上上次持久化的 `pushAfter`，初值为 0。服务重发游标之后属于该批次的完整消息，并在确认中返回最后一条的 `pushThrough`。空批次回传原游标。服务必须以 `journalId` 和 `ordinal` 识别同一收集，重试时保持原 tick、消息顺序和批次结束序号。Workbench 在一笔收集中遇到断线时自动重连一次，继续使用原收集标识。宿主重启也能从日志里的保留记录重新发起同一收集。序号跳变或确认游标不匹配会终止运行。
+
+Verilator harness 可在选定赋值之前调用 DPI 探针。探针先发出有序的 `assignment-entered` 事件，再调用 `statement_pause` 提供该位置的信号快照。harness 在初始快照声明 `statementEntryEvents: true` 和 `interactiveStatements: true`。使用匹配的 `executionLog` 可以绑定 VS Code 源码断点，条件读取赋值前的信号值。**Step Into** 推进到下一处带探针的赋值，**Step Over** 推进到当前槽结束或后续启用的断点。暂停期间 Variables 显示探针采样，实时波形保留到最近一次已提交槽。完成当前槽后可保存检查点。[暂停接口](native/verilator_statement_pause.h) · [驱动示例](test/fixtures/trace/verilator_statement_pause.cc)
+
+开启 `reverseReplay` 后，从源码执行 **Reverse Simulation to Source Line** 可回到较早的探针，也可在当前 tick 从后一个探针回到前一个。Workbench 从早于目标槽的已提交检查点启动候选进程，核对之前的槽末样本以及目标槽到赋值入口为止的执行序列和探针采样。校验成功后，候选进程停在赋值之前，可从该处继续单步。DAP 返回 `pauseTiming: "statement-entry"`。
+
+在具备槽内探针和匹配 `executionLog` 的会话中，**Step Back** 按执行顺序回到上一个已记录的赋值入口，可跨越没有探针的时间槽。到达最早的赋值入口后，下一次 **Step Back** 回到前一个已提交时间槽。配置 `clock` 时，**Step Back** 使用采样的时钟上升沿。
+
+可用 `node scripts/verilator-execution.mjs generate-verilator-live MAPS_JSON NEW_OUTPUT_DIRECTORY SCALE` 为执行映射选中的赋值生成探针。编译时先加入生成的 `wave_workbench_probe.sv`，再用生成目录中的源码替换相应输入文件，并链接 `native/verilator_execution.cc`。把生成的 `execution-source.jsonl` 配置为 `executionLog`。单线程 harness 在初始化求值完成后通过 `wave_workbench_set_statement_sampler` 提供槽内快照，并使用执行状态接口保存和恢复事件序号。槽末仍由 harness 提供提交采样。生成器把静态和带索引 generate 的执行位置传给探针，例如 `TOP.indexed_tb.lane[2]`。可以在执行映射内选择需要记录的实例。
+
+生成器也可在 task 或 function 内为选定赋值生成入口探针。若要在 VS Code 的 **Call Stack** 中查看同步调用链，在调用前用 `wave_workbench_call_enter(caller, callee, file, line, column)` 记录原始源码中调用的位置，并在返回后用 `wave_workbench_call_leave(callee)` 成对退出。嵌套调用中的 `caller` 与当前帧的 `callee` 对应。停在带探针的赋值时，栈顶显示当前语句，后续帧可跳转到各级调用位置。反向回放会核对探针值和调用链。Variables 继续显示探针选中的信号。该接口支持在同一时间槽内返回的同步调用。
+
+使用自动调用探针时，在 Verilator 的 `wave_execution_map` 请求中设置 `"captureCalls": true`，并把返回的映射传给 `generate-verilator-live`。生成器可在同一模块内为指向所选赋值的独立 task 调用和简单赋值右侧的直接 function 调用插桩。实参支持简单变量和字面量，调用位置来自原始源码。可继续用此前的显式标记方式记录其他同步调用点。跨时间槽、递归和无法确认调用点的调用留待其他调试能力覆盖。
+
+在同一个请求中设置 `"captureLocals": true`，可在选定的 task 或 function 赋值入口采样当前帧内可见的 packed 整数型参数和局部变量。暂停后在 VS Code 的 **Locals** 中查看等位宽二进制值，也可在 **Debug Console** 直接输入变量名。嵌套块中的同名声明优先。Step Back 校验和恢复入口处的局部值。单处探针最多采集 64 个局部量，每个最多 4096 位。当前范围为正在执行的帧。
+
+源码断点条件可以用 `state == 1011 && TOP.value == 0` 同时检查当前帧局部变量和采样信号。日志断点中的 `{state}` 使用该入口处采样的局部值。条件使用相同位宽的四态掩码，`?` 匹配任一位。断点所在行的各个已选入口都需要能解析表达式。局部变量条件需要由当前生成器写出位宽的 `executionLog`。开启 `reverseReplay` 后，**Reverse Continue** 可回到仍启用的源码断点上一次实际命中的赋值入口，包含同一个 tick 内较早的命中。
+
+使用 `sv:` 前缀可让断点条件按 SystemVerilog 整数表达式求值，例如 `sv: (state + 4'd1 == 4'h8) && ($tick == 1 || $tick == 5)`。支持括号、四态比较、逻辑、位运算、移位及基本整数算术。新生成的 Verilator 局部量映射保留声明中的符号和一维 packed 下标，可用 `sv: delta[index] && delta < 0`。断点表达式的越界位选求值为 X。缺少符号信息的操作数按无符号向量参与运算。原有掩码条件仍可直接输入。
+
+用当前 VPI 源码重建 VCS 运行程序后，启动时 Watch 的信号和暂停后通过 **Add Sampled Signal** 加采的信号都可在 `sv:` 条件中使用 VPI 提供的符号和 packed 声明范围。多维示例为 `sv: tb.dut.matrix[2][tb.dut.index+:2] == 2'b10`。VPI 提供各维范围且总位宽与采样匹配时，断点按 HDL 下标取值，最多支持八个 packed 维度。
+
+VCS 的静态 unpacked 数组按完整 HDL 坐标采样，例如 `tb.dut.rows[2][-1]`。常量下标可以直接取已采样元素。使用动态下标时，先采齐该条件可能选到的元素。例如 `tb.dut.rows[2][tb.dut.col]` 只需采齐第 2 行的列。条件按所选元素的 packed 声明取位，数组越界时使用该元素类型的默认无效读取值。
+
+Verilator harness 的启动或附加配置可通过 `verilatorTree` 指定同一次构建的 elaboration `.tree.json`。调试器读取配套的 `.tree.meta.json`，用完整信号路径和采样位宽绑定声明。源码断点和采样断点都可使用绑定信号的符号与一维下标。例如 `sv: TOP.lane[0].delta[TOP.index] && TOP.lane[0].delta < 0`。
+
+构建流程可在链接后运行 `node scripts/verilator-execution.mjs seal-live-build EXECUTABLE TREE_JSON NEW_MANIFEST_JSON`，记录同一构建的可执行文件、声明树和伴随元数据的 SHA-256。在 `launch.json` 同时设置 `verilatorTree` 和 `verilatorBuildManifest`，启动时校验三个文件，附加时用正在运行的 harness 启动时记录的摘要校验。文件路径可随构建产物迁移，摘要须匹配。生成清单时由构建流程负责传入配套文件。
+
+需要在同一配置中使用 `executionLog` 时，生成清单的命令追加 `--execution-log SOURCE_JSONL`。启动和附加都会在绑定源码断点前校验映射文件的完整内容。已有清单可继续用于声明校验，配置 `executionLog` 时须生成包含该映射摘要的新清单。
+
+对于 Verilator 的静态 unpacked 数组，harness 使用 HDL 元素名采样，例如 `TOP.rows[2][-1]`。配套的 `verilatorTree` 提供声明范围，动态下标要求采齐条件可能选到的元素。条件 `sv: TOP.rows[TOP.row][TOP.col][2][-2+:2] == 2'b10` 先选数组元素，再按其 packed 声明切片。越界时，Workbench 按声明将 `logic` 元素读为 X、`bit` 元素读为 0。VCS 和 Verilator 均支持最多八个静态 unpacked 维度，此条件需要指定全部 unpacked 下标。
+
+一维 packed 信号也可以在 `sv:` 中使用固定部分选择 `bus[7:4]` 和索引部分选择 `bus[index +: 4]`、`bus[index -: 4]`。固定范围的方向须与声明一致。固定上下界与索引选择的宽度须为常量整数。部分越界时，范围内的位保留原值，越界位填 X。
+
+Verilator 的多维 packed 信号和已采集的局部变量可按声明顺序取位，例如 `sv: TOP.matrix[TOP.row][TOP.col]`。只指定外层索引时，结果是该位置剩余维度的位向量，例如 `TOP.matrix[3]`。动态索引可使用负数，越界或含 X/Z 的索引返回等位宽的 X。此语法需要 `verilatorTree` 或局部探针映射中的维度信息，最多支持八个 packed 维度。
+
+多维 packed 条件也支持在最后一维选择中使用固定范围或 `+:`、`-:`，例如 `TOP.matrix[TOP.row][TOP.col+:3]`。外层范围 `TOP.matrix[2:3]` 保留所选元素的全部内层位。结果为无符号向量，按所选维度的声明顺序排列，越界元素按完整元素位宽填 X。部分选择后即结束下标链，结果最多 4096 位。
+
+同一行有多个已映射赋值时，可在目标赋值开头使用 VS Code 的 **Inline Breakpoint**。调试适配器向编辑器提供该行可绑定的列，各内联断点可使用独立的条件和命中次数。普通行断点覆盖该行所有已映射赋值。VCS 原生 UCLI 适配器使用行断点。[Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/specification#Requests_BreakpointLocations)
+
+在支持检查点的 Verilator 启动配置中设置 `"reverseReplay": true`，可使用 VS Code 的反向单步、反向继续和波形右键菜单 **从此处反向调试仿真**。反向单步默认回到上一采样时间槽。配置 `clock` 后回到上一次已采样的 0→1 边沿。反向继续查找当前仍启用的断点上一次实际命中的位置。再早时回到会话开始的检查点。波形菜单支持已采样的时刻、信号变化及位边沿。
+
+Workbench 选取目标槽或更早处最近的可用检查点，逐槽核对回放采样。默认每 1024 个采样槽保存一次临时检查点，可在 `launch.json` 用 `replayCheckpointInterval` 调整。会话保留启动检查点和最近八个中间检查点。有序事件模式选取目标槽之前且事件记录仍可核对的中间检查点，其余情况从启动检查点重跑。
+
+有序事件的 harness 需要保存和恢复 **下一条执行事件的序号**，并在槽末快照返回 `nextEventOrdinal`。恢复后的首个快照直接报告检查点的序号和采样，后续 `advance` 从该序号继续。使用原生探针时，可用 `wave_workbench_execution_checkpoint` 取得序号状态，保存其中的两个字段，并在恢复时调用 `wave_workbench_restore_execution`。Workbench 会保留检查点之前已记录的事件，并逐槽比较之后的事件序列和波形。
+
+Workbench 验证到目标位置后才切换仿真进程，并将实时波形保留到目标槽。继续运行时，波形从该槽追加。回放期间可用暂停按钮取消操作。此模式需要每个观测时间槽对应独立 tick，定位精度为槽末采样。
+
+Verilator harness 提供有序执行事件且启动配置包含匹配的 `executionLog` 时，可从 RTL 编辑器执行 **Reverse Simulation to Source Line**。Workbench 按事件顺序找到该行上一次执行的位置，核对源码摘要及目标槽的事件序列，再跳到对应赋值的列。连续执行可在同一个槽内查看更早的赋值。调试器的时间、变量和波形继续显示该槽末的状态。
+
+打开同一次运行或参数一致的归档波形，在目标时刻或信号行右键选择 **从此处反向调试仿真**。按时刻回退使用波形的物理时间。按信号回退从当前仿真时刻查找上一次变化，单比特行也可选上升或下降沿。命中后游标定位到 VCS 报告的时间。VCS 可在信号变化时暂停，而绝对时间回退可停在该时刻待提交的 NBA 之前。此后端使用 VCS 原生变量和线程，实时采样查看器仍使用 `vcs` 后端。
 
 在「断点」面板新增函数断点并填 `tb.dut.q == 0010` 可以按采样值暂停。源码断点的定位来自 RTL 执行事件，变量视图展示暂停时间槽结束时的采样。停止启动的调试会话会关闭仿真，结束附加调试会保留原仿真。原有 Trace Live Signal 和 MCP 可查询同一在线会话。
 

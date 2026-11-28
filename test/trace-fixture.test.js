@@ -15,8 +15,10 @@ const {
   traceAssignmentCandidates,
   traceCursorWriters,
 } = require("../dist/rtl-trace-candidates");
-const { evaluateTraceValue } = require("../dist/rtl-trace-values");
-const { packedDependencies } = require("../dist/rtl-trace-bits");
+const { evaluateTraceValue, traceInteger } = require("../dist/rtl-trace-values");
+const { parseAssertionExpression } = require("../dist/assertion-expression");
+const { packedDependencies, packedIndexAnalysis } = require("../dist/rtl-trace-bits");
+
 const { staticGraphSnapshot, temporalGraphSnapshot, traceGraphPage } = require("../dist/rtl-trace-graph-page");
 const { selectTracePathNodes, traceGraphPaths, tracePathReport } = require("../dist/rtl-trace-path");
 const { temporalFeedback } = require("../dist/rtl-trace-feedback");
@@ -46,6 +48,45 @@ const {
   traceMermaidPages,
   traceReport,
 } = require("../dist/rtl-trace");
+
+test("packed breakpoint part selects retain declaration order and pad whole elements with X", () => {
+  const operands = {
+    asc: { width: 12, range: [11, 0], signed: false, bits: "101000111100" },
+    desc: { width: 24, range: [23, 0], signed: false, bits: "101111000011100111100010" },
+    index: { width: 4, signed: true, bits: "1110" },
+  };
+  const dimensions = { asc: [[2, 4], [-2, 1]], desc: [[5, 3], [0, 3], [7, 6]] };
+  const breakpoint = {
+    constantInteger(value) {
+      const result = evaluateTraceValue(value, undefined, () => undefined);
+      const integer = result && traceInteger(result.bits, result.signed);
+      return integer === undefined ? undefined : Number(integer);
+    },
+    packedDimensions: name => dimensions[name],
+  };
+  for (const [expression, expected] of [
+    ["asc[2][-2:0]", "101"],
+    ["asc[2][index+:3]", "101"],
+    ["asc[2][index+3-:3]", "010"],
+    ["asc[3][-3+:3]", "x00"],
+    ["asc[2:3]", "10100011"],
+    ["asc[4+:2]", "1100xxxx"],
+    ["asc[4-:2]", "00111100"],
+    ["asc['x+:2]", "xxxxxxxx"],
+    ["asc[2]['z+:2]", "xx"],
+    ["desc[5][1+:2]", "1111"],
+    ["desc[5:4]", "1011110000111001"],
+    ["desc[5][1][7:6]", "11"],
+    ["desc[2][1][7:6]", "xx"],
+  ]) {
+    const parsed = parseAssertionExpression(expression, undefined, breakpoint);
+    assert.ok(parsed, expression);
+    const value = evaluateTraceValue(parsed.result, undefined, id => operands[parsed.operands[id]]);
+    assert.equal(value?.bits, expected, expression);
+    assert.equal(value?.signed, false, expression);
+  }
+  assert.equal(parseAssertionExpression("asc[2:3][-2]", undefined, breakpoint), undefined);
+});
 
 test("inside comparisons use the full case type and wildcard only label bits", () => {
   const literal = (bits, signed = false) => ({ op: "literal", args: [bits, signed] });
@@ -377,6 +418,94 @@ test("whole-bus static bit paths recover RTL expressions across merged segments"
   const conflicting = find([segment(3), segment(0)]);
   assert.ok(conflicting.paths.every(({ status }) => status === "unreachable"));
   assert.equal(conflicting.assignmentsWithoutBitMappings, 1);
+});
+
+test("structural packed selectors preserve widened, signed and wrapped ranges", () => {
+  const data = { op: "signal", args: 1 };
+  const selector = { op: "signal", args: 2 };
+  const binary = (op, left, right) => ({ op: "binary", args: [op, left, right] });
+  const literal = (bits, signed) => ({ op: "literal", args: [bits, signed] });
+  const cast = (width, signed, input) => ({ op: "cast", args: [width, signed, false, input] });
+  const bus = [66, -40];
+  for (const [signed, index] of [
+    [false, binary("add", selector, literal("000001", false))],
+    [false, binary("add", selector, literal("111100", false))],
+    [false, cast(6, true, binary("add", selector, literal("111100", false)))],
+    [true, binary("subtract", selector, literal("010001", true))],
+    [true, binary("add", cast(6, false, selector), literal("000001", false))],
+    [false, cast(5, false, binary("add", selector, literal("111100", false)))],
+  ]) {
+    const reads = packedDependencies(
+      id => [[0, 0], bus, [4, 0]][id],
+      id => id === 2 && signed,
+      true,
+    );
+    const starts = new Set(Array.from({ length: 32 }, (_, indexBits) => {
+      const result = evaluateTraceValue(index, undefined, () => ({
+        width: 5, signed, bits: indexBits.toString(2).padStart(5, "0"),
+      }));
+      return Number(traceInteger(result.bits, result.signed));
+    }));
+    const inputs = [1, 2].map(signal => ({ signal, kind: "data" }));
+    const packedRead = reads({
+      kind: "continuous", value: { op: "bitSelect", args: [1, index] },
+      targets: [0], inputs,
+    }, 0);
+    assert.deepEqual(packedRead.get(1), starts);
+    const writes = packedDependencies(
+      id => [bus, [0, 0], [4, 0]][id],
+      id => id === 2 && signed,
+      true,
+    );
+    const reachable = new Set();
+    for (let bit = bus[1]; bit <= bus[0]; bit++) {
+      const mapped = writes({ kind: "continuous", value: data,
+        targets: [0], inputs, targetIndex: index }, bit - bus[1]);
+      if (mapped?.has(1)) reachable.add(bit);
+    }
+    assert.deepEqual(reachable, starts);
+  }
+});
+
+test("exact packed selector ranges exclude unsupported and correlated expressions", () => {
+  const { selectorRanges } = packedIndexAnalysis(
+    id => id === 0 ? [7, 0] : undefined,
+    () => false,
+  );
+  const index = { op: "select", args: [0, 2, 0] };
+  const sum = { op: "binary", args: ["add", index, { op: "literal", args: ["1110", false] }] };
+  const difference = { op: "binary", args: ["subtract", index, index] };
+  assert.deepEqual(selectorRanges(index, true), [[0n, 7n]]);
+  assert.deepEqual(selectorRanges(sum, true), [[0n, 5n], [14n, 15n]]);
+  assert.equal(selectorRanges(difference, true), undefined);
+  assert.equal(selectorRanges({ op: "select", args: [0, 9, 7] }, true), undefined);
+  assert.deepEqual(selectorRanges({ op: "literal", args: ["x1", false] }, true), []);
+});
+
+test("packed coordinate ranges keep joint indexing and declaration orientation", () => {
+  const { coordinateRanges } = packedIndexAnalysis(
+    id => id === 0 ? [7, 0] : undefined,
+    () => false,
+  );
+  const select = (left, right = left) => ({ op: "select", args: [0, left, right] });
+  const row = select(0);
+  const column = select(2, 1);
+  const shape = [[0, 1], [5, 2]];
+  assert.deepEqual(coordinateRanges([row, column], [[1, 0], [3, 0]]), [[0, 8]]);
+  assert.deepEqual(coordinateRanges([row], shape), [[0, 8]]);
+  assert.deepEqual(coordinateRanges([row, column], shape), [[0, 2], [4, 6]]);
+  assert.deepEqual(coordinateRanges([row, row], [[1, 0], [1, 0]]), [[0, 1], [3, 4]]);
+  assert.deepEqual(coordinateRanges([row, row], [[0, 1], [1, 0]]), [[2, 3], [1, 2]]);
+  assert.deepEqual(
+    coordinateRanges([row, row], [[1, 0], [3, 0]], { width: 2, ascendingIndices: false }),
+    [[0, 1], [4, 6]],
+  );
+  assert.deepEqual(
+    coordinateRanges([row, column], [[1, 0], [3, 0]], { width: 2, ascendingIndices: true }),
+    [[0, 8]],
+  );
+  const wide = select(5, 0);
+  assert.equal(coordinateRanges([wide, wide], [[63, 0], [63, 0]]), undefined);
 });
 
 test("packed shifts use the assignment width and retain the arithmetic sign bit", () => {
@@ -3764,7 +3893,8 @@ test("Trace Explorer stops a temporal feedback path and shows unavailable eviden
     ({ kind }) => kind === "combinedTimeline",
   ))[0];
   const [assignment] = provider.getChildren(combinedRoot);
-  assert.deepEqual(provider.getTreeItem(assignment).command.arguments, [location]);
+  assert.equal(provider.getTreeItem(assignment).command.command, "waveWorkbench.traceJumpToTick");
+  assert.deepEqual(provider.getTreeItem(assignment).command.arguments, [assignment]);
   const [continued] = provider.getChildren(assignment);
   assert.match(provider.getTreeItem(continued).description, /Tick 3 · 1 · Continued data/);
   const [sourceAssignment] = provider.getChildren(continued);
@@ -3821,7 +3951,8 @@ test("Trace Explorer stops a temporal feedback path and shows unavailable eviden
   const [packedWriter] = provider.getChildren(packedTransition);
   const packedItem = provider.getTreeItem(packedWriter);
   assert.match(packedItem.tooltip, /Commit 12 .* Contributes \[7:4\]/);
-  assert.deepEqual(packedItem.command.arguments, [packedSource]);
+  assert.equal(packedItem.command.command, "waveWorkbench.traceJumpToTick");
+  assert.deepEqual(packedItem.command.arguments, [packedWriter]);
   explorer.updateCombined(combined);
   commands.get("waveWorkbench.traceJumpToTick")(continued);
   assert.deepEqual(jumps, ["3"]);
@@ -4211,6 +4342,58 @@ test("dynamic LHS indexes identify the affected bit and preserve the index depen
     status: "outOfRange",
     index: "-1",
   });
+});
+
+test("temporal candidates resolve multidimensional indexed part writes", () => {
+  const trace = {
+    root: 0,
+    assignments: [{
+      kind: "nonblocking",
+      targets: [0],
+      inputs: [1, 2].map(signal => ({ signal, kind: "data" })),
+      targetIndex: { op: "packedPartSelect", args: [
+        0, [{ op: "signal", args: 1 }], [[1, 0], [0, 3]],
+        { op: "signal", args: 2 }, { width: 2, ascendingIndices: true },
+      ] },
+      value: { op: "literal", args: ["10", false] },
+    }],
+  };
+  const root = {
+    signal: 0, width: 8, range: [7, 0], initial: { value: "00000000" },
+    history: [{ tick: "5", value: "01000000" }],
+  };
+  const row = { signal: 1, width: 1, signed: false, initial: { value: "1" }, history: [] };
+  const index = { signal: 2, width: 3, signed: false, initial: { value: "001" }, history: [] };
+  const evidence = { tick: "5", observations: [root, row, index] };
+  const candidate = () => traceAssignmentCandidates(trace, evidence).candidates[0];
+  assert.deepEqual(candidate().targetIndex, {
+    status: "selected", index: "5", inputs: [1, 2], targetRange: [6, 5],
+  });
+  assert.equal(candidate().value.match, true);
+  index.initial.value = "011";
+  assert.deepEqual(candidate().targetIndex, { status: "unresolved" });
+  index.initial.value = "100";
+  assert.deepEqual(candidate().targetIndex, { status: "unresolved" });
+
+  // The same input can either clip to one row or cross into the next row.
+  trace.assignments[0].targetIndex.args[2] = [[1, 0], [3, 0]];
+  row.initial.value = "0";
+  index.initial.value = "011";
+  root.history[0].value = "00010000";
+  assert.deepEqual(candidate().targetIndex, {
+    status: "selected", index: "3", inputs: [1, 2], targetRange: [4, 3],
+    layout: "flattenedObserved",
+  });
+  assert.equal(candidate().value.match, true);
+  trace.assignments[0].value.args[0] = "11";
+  root.history[0].value = "00001000";
+  assert.deepEqual(candidate().targetIndex, {
+    status: "selected", index: "3", inputs: [1, 2], targetRange: [3, 3],
+    rhsTrim: { before: 1, after: 0 },
+  });
+  assert.equal(candidate().value.match, true);
+  root.history[0].value = "00111000";
+  assert.deepEqual(candidate().targetIndex, { status: "unresolved" });
 });
 
 test("word writes compare the array index before comparing the written lane", () => {

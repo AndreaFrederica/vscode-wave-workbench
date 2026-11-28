@@ -3,6 +3,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import { parseWaveTick, waveTick, type WaveTick } from "./shared/wave-tick";
 import type { Backend } from "./backend";
 import type {
   WaveState,
@@ -19,31 +20,36 @@ async function restoreView(
 ) {
   if (!state || !Array.isArray(state.chosen) || state.chosen.length > 100000)
     throw Error("Invalid wave view state");
+  const minTick = BigInt(meta.start);
+  const maxTick = BigInt(meta.end);
+  const validCursor = (value: unknown) => {
+    const tick = parseWaveTick(value);
+    return tick !== undefined && tick >= minTick && tick <= maxTick;
+  };
   if (switchingShm) {
-    const start = Number(meta.start);
-    const end = Number(meta.end);
-    const clamp = (tick: number) => Math.min(end, Math.max(start, tick));
-    const visibleStart = clamp(state.start);
-    const visibleEnd = clamp(state.end);
+    const clampTick = (value: WaveTick) => {
+      const tick = parseWaveTick(value) ?? minTick;
+      return waveTick(tick < minTick ? minTick : tick > maxTick ? maxTick : tick);
+    };
+    const visibleStart = clampTick(state.start);
+    const visibleEnd = clampTick(state.end);
     state = {
       ...state,
-      start: visibleEnd > visibleStart ? visibleStart : start,
-      end: visibleEnd > visibleStart ? visibleEnd : end,
-      cursorA: clamp(state.cursorA),
-      cursorB: state.cursorB === null ? null : clamp(state.cursorB),
+      start: BigInt(visibleEnd) > BigInt(visibleStart) ? visibleStart : waveTick(minTick),
+      end: BigInt(visibleEnd) > BigInt(visibleStart) ? visibleEnd : waveTick(maxTick),
+      cursorA: clampTick(state.cursorA),
+      cursorB: state.cursorB === null ? null : clampTick(state.cursorB),
       markers: state.markers?.filter(
-        (marker) => marker.time >= start && marker.time <= end,
+        (marker) => validCursor(marker.time),
       ),
     };
   }
-  for (const name of ["start", "end", "cursorA"] as const)
-    if (
-      !Number.isSafeInteger(state[name]) ||
-      state[name] < Number(meta.start) ||
-      state[name] > Number(meta.end)
-    )
-      throw Error("Invalid saved time: " + name);
-  if (state.end <= state.start) throw Error("Invalid saved time window");
+  for (const name of ["start", "end"] as const)
+    if (!validCursor(state[name])) throw Error("Invalid saved time: " + name);
+  if (!validCursor(state.cursorA)) throw Error("Invalid saved time: cursorA");
+  if (state.cursorB != null && !validCursor(state.cursorB))
+    throw Error("Invalid saved time: cursorB");
+  if (BigInt(state.end) <= BigInt(state.start)) throw Error("Invalid saved time window");
   if (
     state.markers &&
     (!Array.isArray(state.markers) ||
@@ -53,9 +59,7 @@ async function restoreView(
           typeof m.name !== "string" ||
           !m.name.trim() ||
           m.name.length > 120 ||
-          !Number.isSafeInteger(m.time) ||
-          m.time < Number(meta.start) ||
-          m.time > Number(meta.end),
+          !validCursor(m.time),
       ))
   )
     throw Error("Invalid saved time markers");

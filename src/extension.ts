@@ -6,6 +6,10 @@
 import { configureLanguage } from "./shared/localization";
 import * as vscode from "vscode";
 import type { Viewer, WaveDocument } from "./viewer";
+import type { UnknownFanin, UnknownTraceSummary } from "./wave-analysis-tools";
+import type { XCausePage } from "./wave-x-causes";
+import { dirname } from "node:path";
+import type { applyClockSdc } from "./wave-clock-sdc";
 import type { VideAnalysisApi } from "./rtl-trace";
 import type { ReportError } from "./wave-extension-types";
 import { createLiveDebugSession } from "./live-debug-session";
@@ -15,9 +19,11 @@ import { registerWaveTclConsole } from "./wave-tcl-console";
 import { createWaveAnalysis } from "./wave-analysis";
 import { createWaveClipExport } from "./wave-clip-export";
 import { registerWaveCommands } from "./wave-commands";
+import { registerWaveAssertionOperations } from "./wave-assertion-operations";
 import { createWaveDecoders } from "./wave-decoders";
 import { registerWaveEditor } from "./wave-editor";
 import { createWaveFiles } from "./wave-files";
+import { registerWaveComparison } from "./wave-compare-editor";
 import { registerWaveForegroundTools } from "./wave-foreground-tools";
 import { createWaveSchematics } from "./wave-schematics";
 import { createWaveSidebar } from "./wave-sidebar";
@@ -46,6 +52,7 @@ export function activate(context: vscode.ExtensionContext) {
   let live: ReturnType<typeof createLiveDebugSession> | undefined;
   let automation: WaveToolHandler | undefined;
   let refreshRtlTarget: (() => void) | undefined;
+  let comparison: ReturnType<typeof registerWaveComparison>;
   const getCurrent = () => current;
   const getLive = () => live?.getLatest();
   const setCurrent = (viewer: Viewer) => {
@@ -104,10 +111,21 @@ export function activate(context: vscode.ExtensionContext) {
     traceProjectSelection,
     dropTraceProject: analyses.dropTraceProject,
     invalidateEditorSync: source.invalidateEditorSync,
+    showComparison: (filename, project) => comparison.show(filename, project),
+    async projectRestored(viewer) {
+      comparison.rebindViewer(viewer);
+      await waveCommands.restoreVirtualStreams(viewer);
+    },
   });
   const clips = createWaveClipExport(vscode, {
     trackTask,
     decodeWindow: decoders.decodeWindow,
+  });
+  registerWaveAssertionOperations(vscode, context, {
+    openProject: files.openProject,
+    projectViewer: (project) => [...viewers].find(viewer => !viewer.disposed && viewer.document.projectPath === project),
+    openKdbSource: source.openKdbSource,
+    report,
   });
   const tcl = createWaveTcl(vscode, {
     getCurrent,
@@ -141,7 +159,23 @@ export function activate(context: vscode.ExtensionContext) {
     traceProjectSelection,
     getLive,
     restoreWaveformViewer: files.restoreWaveformViewer,
+    revealScope: source.revealScope,
   });
+  comparison = registerWaveComparison(
+    vscode,
+    context,
+    files,
+    source,
+    trace,
+    (viewer, args, operation) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+        (view) => view.kdb ? Promise.resolve(view.kdb) : view.attachKdb(),
+      )("wave_trace_context", args, operation),
+    (message) => output.append(message),
+    report,
+  );
   const schematics = createWaveSchematics(vscode, {
     context,
     getCurrent,
@@ -166,6 +200,7 @@ export function activate(context: vscode.ExtensionContext) {
     trackTask,
     clearTraceContinuation: trace.clearTraceContinuation,
     showSignalTrace: trace.showSignalTrace,
+    openSimulationTrace: analyses.openSimulationTrace,
   });
 
   automation = registerWaveForegroundTools(vscode, {
@@ -178,6 +213,7 @@ export function activate(context: vscode.ExtensionContext) {
     openWaveform: files.openWaveform,
     openProject: files.openProject,
     saveProject: files.saveProject,
+    saveActiveProject: files.saveActiveProject,
     exportClipArtifact: clips.exportClipArtifact,
     includeClipDecoder: clips.includeClipDecoder,
     createAnalysisTools: analyses.tools,
@@ -200,6 +236,7 @@ export function activate(context: vscode.ExtensionContext) {
     tcl.executeInteractive,
   );
   registerWaveEditor(vscode, context, {
+    syncProtocolBindings: (viewer, view) => waveCommands.syncProtocolBindings(viewer, view),
     liveCaptureFor: (filename) => live?.captureFor(filename),
     trackTask,
     viewers,
@@ -213,12 +250,15 @@ export function activate(context: vscode.ExtensionContext) {
     removeCurrent(viewer) {
       dock.remove(viewer);
       trace.clearViewerTrace(viewer);
+      waveCommands.closeVirtualStreamTabs(viewer);
       analyses.dropTraceProject(viewer);
       if (current === viewer) current = [...viewers].at(-1);
     },
     dropTraceProject: analyses.dropTraceProject,
     scheduleEditorSync: source.scheduleEditorSync,
     refreshTraceCursor: trace.refreshTraceCursor,
+    syncComparisonCursor: comparison.syncCursor,
+    syncComparisonWindow: comparison.syncWindow,
     rememberFile: files.rememberFile,
     applyDebugLayout: source.applyDebugLayout,
     executeTcl: tcl.executeTcl,
@@ -234,6 +274,7 @@ export function activate(context: vscode.ExtensionContext) {
     updateSidebarTags: sidebar.updateSidebarTags,
     saveActiveProject: files.saveActiveProject,
     saveProject: files.saveProject,
+    restoreVirtualStreams: (viewer) => waveCommands.restoreVirtualStreams(viewer),
     openProject: files.openProject,
     chooseClipExport: clips.chooseClipExport,
     runScript: tcl.runScript,
@@ -244,8 +285,9 @@ export function activate(context: vscode.ExtensionContext) {
     showCurrentTraceSchematic: schematics.showCurrentTraceSchematic,
     sidebarTree: sidebar.sidebarTree,
   });
-  registerWaveCommands(vscode, {
+  const waveCommands = registerWaveCommands(vscode, {
     context,
+    projectChanges,
     getCurrent,
     report,
     showCache: createWaveCachePanel(vscode, context, getCurrent, viewers),
@@ -257,6 +299,43 @@ export function activate(context: vscode.ExtensionContext) {
     chooseClipExport: clips.chooseClipExport,
     executeTcl: tcl.executeTcl,
     runScript: tcl.runScript,
+    showSignalTrace: trace.showSignalTrace,
+    showContentionSchematic: schematics.showContentionSchematic,
+    traceUnknownSummary: (viewer, args, operation) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+      )("wave_trace_x_summary", args, operation) as Promise<UnknownTraceSummary>,
+    traceUnknownFanin: (viewer, args, operation) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+      )("wave_trace_x_fanin", args, operation) as Promise<UnknownFanin>,
+    traceXCauses: (viewer, args, operation) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+      )("wave_trace_x_causes", args, operation) as Promise<XCausePage>,
+    traceContentionRange: (viewer, args, operation) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+      )("wave_trace_contention_range", args, operation) as
+        ReturnType<typeof import("./wave-x-causes").contentionByTimeRange>,
+    traceContext: (viewer, args, operation) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+      )("wave_trace_context", args, operation),
+    clockDomains: (viewer, operation, sdc) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+        (view) => view.kdb ? Promise.resolve(view.kdb) : view.attachKdb(),
+      )("wave_clock_domains", { sdc }, operation) as Promise<ReturnType<typeof applyClockSdc>>,
+    decodeWindow: decoders.decodeWindow,
+    openVcsFailure: (path, run, record, operation) =>
+      live!.handleTool("wave_vcs_ucli", { action: "openFailure", path, run, record }, operation),
   });
   refreshRtlTarget = registerWaveVideProject(vscode, {
     context,

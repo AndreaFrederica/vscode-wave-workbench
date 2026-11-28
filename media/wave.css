@@ -709,3 +709,8 @@ main.hideProtocol-inspector{--protocol-right:0px}
 #rows .row{position:relative}
 .signalHeightGrip{position:absolute;inset:auto 0 -1px 0;height:5px;cursor:ns-resize;touch-action:none;z-index:1}
 .signalHeightGrip:hover{border-bottom:2px solid var(--accent)}
+
+#transactionBoundaryLayer{position:absolute;inset:0;z-index:4;pointer-events:none}
+.transactionBoundary{--transaction-boundary-color:var(--vscode-charts-purple,#bd8ee7);position:absolute;top:26px;bottom:0;border-left:2px dotted var(--transaction-boundary-color)}
+.transactionBoundary span{position:absolute;top:0;left:2px;padding:1px 4px;white-space:nowrap;font-size:10px;color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);border-bottom:1px solid var(--transaction-boundary-color)}
+.transactionBoundary span.alignLeft{left:auto;right:2px}
