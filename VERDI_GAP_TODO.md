@@ -5958,3 +5958,56 @@ VNC 从原清单和重建清单均打开 `source_tb.sv` 第 8 行。证据位于
 - [ ] **覆盖边界。** 校验针对导航解析过程中读取的文件。无匹配清单或缺少源码指纹时仍依赖现有路径定位。完整编译预处理及工具生成文件的来源还需对照。
 
 证据位于 `/tmp/ww-uvm-class-source-chain.vvCWw0`，见 `desktop/verified.json`、`desktop/relocated-verified.json` 和 `desktop/alpha-changed.png`。构建、类型检查和集中回归通过。回归包含 OpenTitan、Nova 和真实 VCS UVM，338 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 696
+
+- [x] **录制的 Sequence View。** 对照本机《Verdi UVM Debug User Guide》第 67–75 页，增加 VCS 自动记录的序列及 item 浏览、精确起止时间和属性筛选。可读取当前波形窗口，或在已读取的记录中按光标 A 筛选。执行层级使用 FSDB 的事务 ID 和 `parent-child` 边。手工协议事务和 `ce_link` 的辅助记录仍可在原生事务时间轴查看。
+- [x] **同一对象的两轮执行。** VCS T-2022.06-SP2 的原生 FSDB 中，父序列在 9–13 ns 和 13–17 ns 执行，子序列对应 10–12 ns 和 14–16 ns。原生 Verdi 的在线 Sequence View 显示两轮父子关系。Workbench 定向回归确认两个父记录共用对象 ID，各自关联对应的子序列事务。
+- [x] **VNC 工作流。** 筛选 item 后复原全表，在 14 ns 光标只显示第二轮。由子序列的事务 36 跳到父序列的事务 34，再从带编译宏的录波清单定位到父类第 47 行。在事务时间轴选中事务 36 后，波形显示 14 ns 和 16 ns 两条边界。
+- [ ] **在线能力和其余边界。** VCS UCLI 的 `stop -in` 加 `-object_id` 已实测在 13 ns 命中特定序列对象的第二次 `start`。Workbench 的在线序列对象映射、方法级断点、Thread 列和运行时引用路径仍待接入。离线命令依赖 VCS UVM 录制的序列属性和可读取的事务范围。
+
+证据位于 `/tmp/ww-uvm-sequence-alignment.avKWer`，见 `record/transactions.fsdb`、`native-live/sequence.png`、`desktop/verified.json` 和 `breakpoint/restart/probe.log`。构建和类型检查通过。集中回归包含真实 VCS、Verilator、OpenTitan 和 Nova 夹具，339 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 697
+
+- [x] **从录波导航到活序列对象。** 对照《Verdi UVM Debug User Guide》第 70–73 页。录波行可进入当前暂停的 VCS 会话，用完整句柄配对类和序列名，读取当前对象 ID、状态、父序列和 sequencer。当前暂停在序列方法内时，可从 `this` 读取 VCS 线程和运行时引用。引用扫描支持 VCS 将 `initial` 块列为 `named_block` 的情况。
+- [x] **对象级方法断点。** Workbench 在同一暂停中重新绑定句柄和对象 ID，然后交给 VCS 绑定方法并设置一次性断点。用真实 VCS UVM 父子序列验证继承的 `pre_do`、`start`、`pre_start` 及重写的 `body`，并验证暂停位置变更后旧选择过期。原生 UCLI 在父序列中命中另外五个方法，在请求序列中于 2 ns 命中 `start_item`，覆盖手册所列十个方法。
+- [x] **VNC 验收。** 从标准 `launch.json` 启动 VCS，在 10 ns 暂停，打开旧 FSDB 的第二次父序列执行，选中当前活对象后设置 `body` 断点。继续执行时在 13 ns 命中，DAP 返回线程 21。从 `this` 查到 testbench 的 `nested` 句柄及子序列的 `m_parent_sequence` 引用。
+- [ ] **能力边界。** 活序列当前通过完整句柄或当前序列方法的 `this` 读取。方法断点依赖 VCS 可解析的完整句柄。Sequence View 全局枚举、自动定位新一轮运行的同名对象、原生 Watch 集成、完整线程历史和其他 UVM 版本仍需实测。
+
+证据位于 `/tmp/ww-uvm-sequence-live.co1FiG`，见 `desktop/verified.json`、`desktop/references.json`、`hit/hit.log`、`start-item/probe.log` 和 `dap-final.log`。构建和类型检查通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归 340 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 698
+
+- [x] **当前暂停点的活序列列表。** 从当前接收者及 VCS 可遍历的设计作用域和对象引用读取序列。列表按当前会话的对象身份合并别名，保留独立同名对象，显示状态、sequencer、句柄及可确认的当前线程，并支持只看活动序列。
+- [x] **从旧 FSDB 查找新运行中的候选。** 按序列名和动态类筛选，根据 sequencer 名称排序。可直接选中候选设置方法断点，也可输入具体句柄。真实 Verdi 在 11 ns 的 Sequence View 中同时显示两个同名父序列。Workbench 在 VNC 从旧 FSDB 得到两个候选，选中 `other_sequencer` 上的对象 `@2` 后，越过 `@1` 在 13 ns 执行的 `body`，并于 14 ns 在 `@2` 的 `body` 停住。
+- [ ] **能力边界。** 本机 VCS 使用可达句柄枚举，单次扫描最多访问 128 个作用域或对象并报告可见的限制。数组或未暴露的句柄、完整运行历史、每个活动对象的执行线程以及原生 Watch 集成仍待对照。
+
+证据位于 `/tmp/ww-uvm-sequence-catalog.wWSMA5`，见 `native-live/sequence.png`、`desktop/verified.json`、`record/transactions.fsdb` 和 `dap.log`。构建和类型检查通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归 341 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 699
+
+- [x] **序列和 sequencer 加入 Watch。** 对照《Verdi UVM Debug User Guide》第 70–71 页。在当前会话重新核对所选句柄和对象 ID，将完整表达式加入 VS Code 原生 Watch。sequencer 通过序列的 `m_sequencer` 在每个暂停点重新读取。
+- [x] **对象展开。** VCS 可确认的完整对象路径在局部栈帧不可读时仍可展开。DAP 复测覆盖运行至时间点和停在序列方法两种情形，并验证推进后旧对象选择过期。
+- [x] **VNC 验收。** 从旧 FSDB 的同名候选选中 `other_sequencer` 的序列，分别加入序列和 sequencer。在 11 ns 和 14 ns 展开两个 Watch，均确认各自的 `m_leaf_name`。
+- [ ] **能力边界。** Watch 依赖可在当前暂停位置读取的完整句柄。序列数组句柄的枚举及完整线程历史仍待对照。
+
+证据位于 `/tmp/ww-uvm-sequence-watch.Las42E`，见 `desktop/verified.json`、`desktop/watch14-sequencer.png` 和 `dap.log`。构建和类型检查通过。集中回归 341 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 700
+
+- [x] **数组里的活序列。** 从 VCS 的类型数据读取定长、动态数组和队列的下标，复用对象身份合并别名。真实夹具枚举 `fixed_seq[-1]`、`dynamic_seq[1]` 和 `queued_seq[1]`。各序列都可在现有列表中查看，并沿句柄设置断点和读取 Watch。
+- [x] **显式关联键。** VCS UCLI 可从关联数组读取数量和对象值，集合读取结果中未观测到键。Workbench 显示需要显式键的数组数量。定向 DAP 回归读取 `named_seq["primary lane"]` 和 `sparse_seq[-17]`，还核对了字符串键 `alias` 与定长数组元素的对象身份一致。
+- [x] **原生 Verdi 和 VNC 验收。** Verdi 的 Sequence View 于 13 ns 显示定长数组、动态数组及队列触发的序列。Workbench 在 VNC 从 FSDB 选择动态数组所录制的序列，将其匹配到当前 `dynamic_seq[1]`，于 11 ns 命中该对象的 `body`。DAP 另在 13 ns 命中显式字符串键对象，并验证两个目标的 Watch 展开。
+- [ ] **覆盖边界。** 单次扫描最多读取 256 个数组元素及 128 个作用域或对象。关联键的自动枚举和完整线程历史仍需继续核查。
+
+证据位于 `/tmp/ww-uvm-sequence-arrays.WTIQwN`，见 `record/transactions.fsdb`、`probe/arrays.log`、`probe/alternatives.log`、`native-live/sequence.png` 和 `desktop/verified.json`。构建和类型检查通过。首次集中回归发现较长的 UCLI 查询影响旧用例，复用同一会话内的查询脚本后，三项真实 VCS UVM 定向测试及集中回归均通过。集中回归 342 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 701
+
+- [x] **VCS UVM 序列线程记录。** 对照《Verdi UVM Debug User Guide》第 68–69 页的 Thread 列，在 VCS UVM 1.2 的 `start` 入口、`body` 调度和 `start` 返回读取实际线程 ID 与当时的 `m_inst_id`。原生 UCLI 探针确认两个 9 ns 启动的同名对象各自有独立的线程。13 ns 同一个父对象的返回与再次启动依照回调顺序记录。
+- [x] **原生 Verdi 和 VNC 对照。** Verdi 在线 Sequence View 在 18 ns 显示 Thread 列，部分历史行有线程号。同一夹具的原生 FSDB 经公开 NPI 事务读接口可读取序列属性和调用栈，所查行未返回 Thread 属性。Workbench 在 VNC 从 13 ns 历史记录选择父序列的 `body` 调度，把波形光标移到 13 ns。仿真仍在 18 ns。
+- [x] **检查点和停点。** 回到 11 ns 检查点再正向运行时保留先前观测，新增事件显示第二个 Pass。记录探针主动继续，常规时间定位仍返回定位停点。用户设置的对象断点在 14 ns 返回实际断点 ID。
+- [ ] **覆盖边界。** 记录依赖 VCS 能解析当前 UVM 库的 `start` 实现和 `body` 调度行。观察范围是当前会话的正向执行，最多保留最近 4096 条。回退后再前进归入新的 Pass。旧 FSDB 的线程数据读取、独立会话间的对象关联及跳过基类 `start` 的自定义实现仍待对齐。
+
+证据位于 `/tmp/ww-uvm-sequence-thread.PIIBHZ`，见 `native-live/sequence-thread-column.png`、`native-recorded-thread.jsonl`、`dispatch/probe.log`、`desktop/verified.json` 和 `dap-final.log`。构建、类型检查和集中回归通过。集中回归含 VCS、Verilator、OpenTitan 和 Nova 夹具，343 项通过、0 项失败、406 项跳过，见 `node.log`。

@@ -25,7 +25,9 @@ import { resolveBoundSource } from "./rtl-project-binding";
 import { codeOnly } from "./rtl-selection";
 import { femtosecondsPerTick } from "./wave-compare";
 import { editWaveView } from "./wave-view-tools";
-import { uvmPhaseBreakpoint, type UvmLivePhase } from "./verification-uvm-history";
+import { uvmPhaseBreakpoint, uvmSequenceMethods, vcsSequenceClass,
+  type RecordedUvmSequence, type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog,
+  type UvmSequenceThreadEvent } from "./verification-uvm-history";
 import type { Signal, WaveState } from "./shared/protocol";
 import {
   executionRecordingSummary,
@@ -238,6 +240,152 @@ export function createLiveDebugSession(
           await session.customRequest("waveSetVcsRoutineBreakpoint", breakpoint);
           void vscode.window.showInformationMessage("Set a VCS breakpoint at phase entry.");
         }
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsUvmSequence", async (recorded?: {
+      sequence: RecordedUvmSequence; name?: string;
+    }) => {
+      try {
+        const session = reverseSession();
+        const active = () => vscode.debug.activeDebugSession === session;
+        const matches = (row: UvmLiveSequence) => !recorded ||
+          (vcsSequenceClass(row.identity) === recorded.sequence.className && (!recorded.name || recorded.name === row.name));
+        const catalog = await vscode.window.withProgress({
+          location: vscode.ProgressLocation.Window,
+          title: "Reading live UVM sequences",
+        }, async () => session.customRequest("waveVcsUvmSequenceCatalog")) as UvmLiveSequenceCatalog;
+        if (!active()) return;
+        const rows = catalog.sequences.filter(matches).sort((a, b) => {
+          const prefer = (row: UvmLiveSequence) => Number(!!recorded && row.sequencer === recorded.sequence.sequencer);
+          return prefer(b) - prefer(a) || a.name.localeCompare(b.name) || a.path.localeCompare(b.path);
+        });
+        const manual = { label: "Enter a sequence handle…", row: undefined };
+        const liveRows = rows.map(row => ({
+          label: row.name,
+          description: [row.sequencer, row.state, row.thread && "Thread " + row.thread].filter(Boolean).join(" · "),
+          detail: row.path + " · " + row.identity,
+          row,
+        }));
+        const filter = { label: "Show active sequences only", row: undefined };
+        const executing = liveRows.filter(item => !["Created", "Ended", "Stopped", "Finished"].includes(item.row.state));
+        const title = (recorded ? "Matching live UVM sequences" : "Live UVM sequences") +
+          " at " + catalog.tick + " × " + catalog.scale;
+        const coverage = [catalog.inspected + " scopes and objects inspected",
+          catalog.arrayElements > 0 && catalog.arrayElements + " array elements inspected",
+          catalog.associativeArrays > 0 && catalog.associativeArrays + " associative arrays need explicit keys",
+          catalog.truncated && "scan limit reached", catalog.unavailable && catalog.unavailable + " unavailable"]
+          .filter(Boolean).join(" · ");
+        const options = { title, matchOnDescription: true, matchOnDetail: true, placeHolder: coverage };
+        let selected = await vscode.window.showQuickPick([...liveRows,
+          ...(!recorded && executing.length > 0 && executing.length < liveRows.length ? [filter] : []), manual], options);
+        if (selected === filter && active()) selected = await vscode.window.showQuickPick([...executing, manual], options);
+        if (!selected || !active()) return;
+        let result = selected.row;
+        if (!result) {
+          const input = await vscode.window.showInputBox({
+            title: "Live UVM sequence handle",
+            prompt: recorded ? "Enter a live handle for " + (recorded.name ?? recorded.sequence.className)
+              : "Enter a qualified handle path or use this in a paused sequence method.",
+            value: recorded ? undefined : "this",
+          });
+          if (!input?.trim() || !active()) return;
+          result = await session.customRequest("waveVcsUvmSequence", { path: input.trim() }) as UvmLiveSequence;
+          if (!active()) return;
+          if (!matches(result)) throw Error("The live handle has a different sequence class or name.");
+        }
+        const detail = [result.identity, result.path, result.parent && "Parent " + result.parent,
+          result.sequencer && "Sequencer " + result.sequencer,
+          result.thread && "VCS thread " + result.thread].filter(Boolean).join(" · ");
+        const choice = await vscode.window.showQuickPick([
+          ...(result.path.includes(".") || result.path.includes("[") ? [
+            { label: "Set one-shot sequence method breakpoint", action: "stop" },
+            { label: "Add sequence to Watch", action: "watchSequence" },
+            ...(result.sequencer ? [{ label: "Add sequencer to Watch", action: "watchSequencer" }] : []),
+          ] : []),
+          { label: "Go to live class declaration", action: "class" },
+          { label: "Find live sequence references", action: "references" },
+          ...(result.runtimeId ? [{ label: "Browse sequence thread history", action: "threads" }] : []),
+        ], { title: result.name + " · " + result.state, placeHolder: detail });
+        if (!choice || !active()) return;
+        if (choice.action === "threads") {
+          await vscode.commands.executeCommand("waveWorkbench.vcsUvmSequenceThreadHistory", result.runtimeId);
+          return;
+        }
+        const object = { variablesReference: result.variablesReference, identity: result.identity, pause: result.pause };
+        if (choice.action === "watchSequence" || choice.action === "watchSequencer") {
+          const { expression } = await session.customRequest("waveVcsUvmSequenceWatch", {
+            ...object, sequencer: choice.action === "watchSequencer",
+          }) as { expression: string };
+          if (!active()) return;
+          // Use the same command as the VS Code Variables context menu.
+          await vscode.commands.executeCommand("debug.addToWatchExpressions", { variable: { evaluateName: expression } });
+          await vscode.commands.executeCommand("workbench.debug.action.focusWatchView");
+          return;
+        }
+        if (choice.action === "stop") {
+          const method = await vscode.window.showQuickPick([...uvmSequenceMethods], { title: "UVM sequence method" });
+          if (!method || !active()) return;
+          await session.customRequest("waveSetVcsUvmSequenceBreakpoint", {
+            ...object, method,
+          });
+          void vscode.window.showInformationMessage("Set a VCS breakpoint on " + result.name + "." + method + ".");
+          return;
+        }
+        let variable = { evaluateName: result.path, variablesReference: result.variablesReference };
+        if (choice.action === "references") {
+          const references = await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Window, title: "Finding UVM sequence references",
+          }, async () => session.customRequest("waveVcsObjectReferences", {
+            variablesReference: result.variablesReference,
+          })) as {
+            inspected: number; truncated: boolean; unavailable: number;
+            references: { path: string; reference: number; thread?: number }[];
+          };
+          if (!active()) return;
+          const selected = await vscode.window.showQuickPick(references.references.map(row => ({
+            label: row.path, description: row.thread === undefined ? undefined : "VCS thread " + row.thread, row,
+          })), {
+            title: "References to " + result.identity,
+            placeHolder: [references.inspected + " scopes and objects inspected", references.truncated && "limit reached",
+              references.unavailable && references.unavailable + " unavailable"].filter(Boolean).join(" · "),
+          });
+          if (!selected || !active()) return;
+          variable = { evaluateName: selected.row.path, variablesReference: selected.row.reference };
+        }
+        await vscode.commands.executeCommand("waveWorkbench.vcsGoToDeclaration", {
+          sessionId: session.id, container: {}, variable, classDeclaration: choice.action === "class",
+        });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsUvmSequenceThreadHistory", async (object?: string) => {
+      try {
+        const session = reverseSession();
+        const history = await session.customRequest("waveVcsUvmSequenceThreadHistory", { object }) as {
+          enabled: boolean; dropped: number; events: UvmSequenceThreadEvent[];
+        };
+        if (vscode.debug.activeDebugSession !== session) return;
+        if (!history.enabled || !history.events.length) {
+          void vscode.window.showInformationMessage(history.enabled ? "No sequence thread events recorded yet."
+            : "Enable vcsRecordUvmSequenceThreads in the VCS launch configuration.");
+          return;
+        }
+        const choice = await vscode.window.showQuickPick(history.events.map(row => ({
+          label: row.tick + " × " + row.scale + " · " + row.name + " · " + row.phase,
+          description: "Thread " + row.thread,
+          detail: "Object " + row.object + " · Pass " + row.pass,
+          row,
+        })), {
+          title: "Live UVM sequence thread history", matchOnDescription: true, matchOnDetail: true,
+          placeHolder: history.events.length + " events" + (history.dropped ? " · " + history.dropped + " earlier events discarded" : ""),
+        });
+        const viewer = getCurrent();
+        if (!choice || !viewer || viewer.disposed || vscode.debug.activeDebugSession !== session) return;
+        const stamp = BigInt(choice.row.tick) * femtosecondsPerTick(choice.row.scale);
+        const unit = femtosecondsPerTick(viewer.meta.scale);
+        if (viewer.meta.axis === "frequency" || viewer.meta.axis === "sweep" || stamp % unit !== 0n ||
+            stamp / unit < BigInt(viewer.meta.start) || stamp / unit > BigInt(viewer.meta.end))
+          throw Error("This event is outside the current waveform time axis.");
+        await editWaveView(viewer, { action: "cursor", tick: String(stamp / unit), reveal: true }, AbortSignal.timeout(30000));
       } catch (error) { report(error); }
     }),
     liveWave,

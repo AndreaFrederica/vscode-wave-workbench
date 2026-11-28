@@ -27,7 +27,7 @@ import {
 } from "./verification-events";
 import {
   activeUvmObjections, hasOrderedUvmObjectionLifecycle, uvmComponentCreationStream, uvmComponentObjectIdStream,
-  recordedUvmClassSourceLocations, uvmFactoryTypePair, uvmHistoryStream, type RecordedUvmCompilationUnit,
+  recordedUvmClassSourceLocations, recordedUvmSequenceRows, uvmFactoryTypePair, uvmHistoryStream, type RecordedUvmCompilationUnit,
   uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
 } from "./verification-uvm-history";
 import { liveDebugType } from "./live-debug";
@@ -307,10 +307,22 @@ export function registerWaveCommands(
     allowActiveObjections: boolean,
     recordingFile: string,
     streams?: readonly string[],
+    sequenceRows?: ReturnType<typeof recordedUvmSequenceRows>,
   ): Promise<VerificationEvent | undefined> {
     type Attribute = NonNullable<VerificationEvent["attributes"]>[string];
-    const rows = events.map(event => {
+    const entries = sequenceRows ?? events.map(event => ({ event, depth: 0, parentUnavailable: false }));
+    const rows = entries.map(({ event, depth, parentUnavailable }) => {
       const attributes = new Map(Object.entries(event.attributes ?? {}));
+      const sequence = event.uvmSequence;
+      if (sequence) {
+        if (event.message) attributes.set("Name", event.message);
+        attributes.set("Kind", sequence.kind);
+        attributes.set("Class", sequence.className);
+        attributes.set("Object ID", sequence.className + " @" + sequence.objectId);
+        attributes.set("Sequencer", sequence.sequencer);
+        attributes.set("Sequencer ID", sequence.sequencerId);
+        if (sequence.phase) attributes.set("Phase", sequence.phase);
+      }
       if (event.uvmHistory?.kind === "phase") {
         const state = /^([A-Z_]+):/.exec(event.message ?? "")?.[1];
         if (state) attributes.set("State", state === "STRT" ? "STARTED" : state);
@@ -324,14 +336,25 @@ export function registerWaveCommands(
         if (event.uvmHistory?.kind !== "phase")
           attributes.set("End Time", nativeTime.end === undefined ? "Open" : physicalTime(nativeTime.end));
       }
+      const nativeSpan = nativeTime && nativeTime.start + " → " +
+        (nativeTime.end ?? "Open") + " × " + nativeTime.scaleFs + " fs";
       return {
-        label: (event.tick ?? "Untimed") + " · " + (event.message || subject || event.kind),
-        description: typeof source === "string" ? source : subject,
-        detail: [
+        label: (depth ? "│ ".repeat(Math.min(depth - 1, 12)) + "↳ " : "") +
+          (event.tick ?? "Untimed") + " · " + (event.message || subject || event.kind),
+        description: sequence ? [
+          sequence.kind, sequence.className + " @" + sequence.objectId,
+          sequence.sequencer, "Transaction " + event.nativeTransaction?.id,
+          parentUnavailable && "Parent unavailable",
+        ].filter(Boolean).join(" · ") : typeof source === "string" ? source : subject,
+        detail: (sequence ? [
+          nativeSpan,
+          "Sequencer ID " + sequence.sequencerId,
+          sequence.phase,
+        ] : [
           [...attributes].map(([key, value]) => key + "=" + value).join(", "),
-          nativeTime && nativeTime.start + " → " + (nativeTime.end ?? "Open") + " × " + nativeTime.scaleFs + " fs",
+          nativeSpan,
           "Record " + event.record,
-        ].filter(Boolean).join(" · "),
+        ]).filter(Boolean).join(" · "),
         attributes,
         event,
       };
@@ -342,6 +365,8 @@ export function registerWaveCommands(
     const enableActive = { label: "Active objections at waveform cursor" };
     const enableVerdi = { label: "Verdi active objection rows at waveform cursor" };
     const disableActive = { label: "Show all objection records" };
+    const enableSequences = { label: "Recorded sequences and items at waveform cursor" };
+    const disableSequences = { label: "Show all sequence executions" };
     const canShowActive = allowActiveObjections && viewer.meta.axis !== "frequency" &&
       viewer.meta.axis !== "sweep" && rows.some(row => row.event.uvmHistory?.phaseId !== undefined);
     const orderedLifecycle = canShowActive && hasOrderedUvmObjectionLifecycle(events);
@@ -353,11 +378,21 @@ export function registerWaveCommands(
     let verdiRows: Set<VerificationEvent> | undefined;
     let phases: VerificationEvent[] | undefined;
     let activeAt: string | undefined;
+    let sequenceCursorFs: bigint | undefined;
     while (!viewer.disposed) {
       const conditions = [...filters];
       const visible = active ?? verdiRows;
-      const matching = rows.filter(row => (!visible || visible.has(row.event)) &&
-        conditions.every(([key, value]) => row.attributes.get(key) === value));
+      const matching = rows.filter(row => {
+        const time = row.event.nativeTime;
+        if (sequenceCursorFs !== undefined && time) {
+          const start = BigInt(time.start) * BigInt(time.scaleFs);
+          const end = time.end === undefined ? undefined : BigInt(time.end) * BigInt(time.scaleFs);
+          if (sequenceCursorFs < start || (end !== undefined &&
+              sequenceCursorFs >= end && sequenceCursorFs !== start)) return false;
+        }
+        return (!visible || visible.has(row.event)) &&
+          conditions.every(([key, value]) => row.attributes.get(key) === value);
+      });
       const attributes = new Map<string, Set<Attribute>>();
       for (const row of matching) {
         for (const [key, value] of row.attributes) {
@@ -371,6 +406,8 @@ export function registerWaveCommands(
         ...(canShowActive && !active ? [enableActive] : []),
         ...((ownerStream || orderedLifecycle) && !verdiRows ? [enableVerdi] : []),
         ...(visible ? [disableActive] : []),
+        ...(sequenceRows && viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep"
+          ? [sequenceCursorFs === undefined ? enableSequences : disableSequences] : []),
         ...(attributes.size ? [filter] : []),
         ...(filters.size ? [clear] : []),
         ...matching.map(row => active ? {
@@ -387,7 +424,7 @@ export function registerWaveCommands(
       });
       if (!choice || viewer.disposed) return;
       if (choice.event) return choice.event;
-      if (choice === enableActive || choice === enableVerdi) {
+      if (choice === enableActive || choice === enableVerdi || choice === enableSequences) {
         const view: WaveState = await viewer.ui("snapshot");
         const cursor = parseWaveTick(view.cursorA);
         if (cursor === undefined) {
@@ -395,7 +432,10 @@ export function registerWaveCommands(
           continue;
         }
         const cursorFs = cursor * femtosecondsPerTick(viewer.meta.scale);
-        if (choice === enableVerdi) {
+        if (choice === enableSequences) {
+          sequenceCursorFs = cursorFs;
+          activeAt = "At " + cursor + " × " + viewer.meta.scale;
+        } else if (choice === enableVerdi) {
           if (!phases && ownerStream) {
             const history = await readVerificationEvents(recordingFile, {
               backend: createVerificationBackend, kind: "transaction", transactionQuery: { stream: ownerStream },
@@ -414,6 +454,11 @@ export function registerWaveCommands(
           active = activeUvmObjections(events, cursorFs);
           activeAt = "Active at " + cursor + " × " + viewer.meta.scale;
         }
+        continue;
+      }
+      if (choice === disableSequences) {
+        sequenceCursorFs = undefined;
+        activeAt = undefined;
         continue;
       }
       if (choice === disableActive) {
@@ -483,8 +528,9 @@ export function registerWaveCommands(
         timeline?: true;
         frame?: { file: string; line: number };
         phaseBreakpoint?: true;
+        liveSequence?: true;
         liveSource?: "members" | "class";
-        recordedClass?: string;
+        recordedClass?: { component: string } | { className: string };
         uvmRelated?: { stream: string; matches?: (event: VerificationEvent) => boolean; title: string };
       })[] = [];
       for (const [boundary, tick] of [["start", current.tick], ["end", current.endTick]]) {
@@ -495,6 +541,14 @@ export function registerWaveCommands(
       items.push({ label: "Recorded attributes", description: String(attributes.length), details: true });
       items.push({ label: "Open transaction relations", navigator: true });
       items.push({ label: "Open FSDB transaction timeline", timeline: true });
+      if (current.uvmSequence) items.push({
+        label: "Go to recorded " + current.uvmSequence.kind + " class declaration",
+        description: current.uvmSequence.className,
+        recordedClass: { className: current.uvmSequence.className },
+      });
+      if (current.uvmSequence?.kind === "sequence" && active?.type === liveDebugType &&
+          active.configuration.backend === "vcs-ucli")
+        items.push({ label: "Inspect matching live sequence…", liveSequence: true });
       if (phaseRoutine) items.push({
         label: "Set one-shot breakpoint at phase entry",
         description: [current.attributes?.domain, current.attributes?.schedule, current.attributes?.phase]
@@ -564,20 +618,11 @@ export function registerWaveCommands(
         if (uvmStreams?.includes(uvmComponentObjectIdStream)) items.push({
           label: "Go to recorded source class declaration",
           description: source,
-          recordedClass: source,
+          recordedClass: { component: source },
         });
       }
       if (stream === uvmComponentObjectIdStream && current.message && current.attributes?.component_class)
-        items.push({ label: "Go to recorded class declaration", recordedClass: current.message });
-      for (const boundary of ["begin", "end"] as const) {
-        for (const frame of callStacks?.[boundary] ?? []) {
-          items.push({
-            label: (boundary === "begin" ? "Begin frame " : "End frame ") + frame.index,
-            description: frame.file + ":" + frame.line,
-            frame,
-          });
-        }
-      }
+        items.push({ label: "Go to recorded class declaration", recordedClass: { component: current.message } });
       for (const relation of "relations" in details ? details.relations ?? [] : []) {
         const master = relation.master === id;
         if (!master && relation.slave !== id) continue;
@@ -594,6 +639,15 @@ export function registerWaveCommands(
           transactionId: target,
         });
       }
+      for (const boundary of ["begin", "end"] as const) {
+        for (const frame of callStacks?.[boundary] ?? []) {
+          items.push({
+            label: (boundary === "begin" ? "Begin frame " : "End frame ") + frame.index,
+            description: frame.file + ":" + frame.line,
+            frame,
+          });
+        }
+      }
       const choice = await vscode.window.showQuickPick(items, {
         title: (title || stream) + " · " + id,
         matchOnDescription: true,
@@ -601,6 +655,12 @@ export function registerWaveCommands(
       if (!choice || viewer.disposed) return;
       if (choice.recordedClass) {
         await openRecordedUvmClass(viewer, recording.filename, current, choice.recordedClass, uvmStreams);
+        return;
+      }
+      if (choice.liveSequence && active === vscode.debug.activeDebugSession) {
+        await vscode.commands.executeCommand("waveWorkbench.vcsUvmSequence", {
+          sequence: current.uvmSequence, name: current.message,
+        });
         return;
       }
       if (choice.liveSource && active && source && vscode.debug.activeDebugSession === active) {
@@ -652,7 +712,10 @@ export function registerWaveCommands(
         await openTransactionRelations(viewer, recording.filename, id);
         return;
       } else if (choice.timeline) {
-        openNativeTimeline(viewer, recording, id, scope);
+        // A linked endpoint can live outside the stream or window that opened the browser.
+        if (selected.uvmSequence && !recording.events.some(event => event.nativeTransaction?.id === id)) {
+          openNativeTimeline(viewer, { ...details, events: [current] }, id, { stream }, undefined, true);
+        } else openNativeTimeline(viewer, recording, id, scope, undefined, current.uvmSequence !== undefined);
         return;
       } else if (choice.details) {
         const document = await vscode.workspace.openTextDocument({
@@ -683,7 +746,7 @@ export function registerWaveCommands(
     viewer: Viewer,
     filename: string,
     current: VerificationEvent,
-    component: string,
+    target: { component: string } | { className: string },
     streams?: readonly string[],
   ) {
     const operation = AbortSignal.timeout(30000);
@@ -694,13 +757,14 @@ export function registerWaveCommands(
       if (history.truncated) throw Error("The recorded UVM component history exceeds the read limit.");
       return history.events;
     };
-    const [objects, creations] = await Promise.all([
+    const component = "component" in target ? target.component : undefined;
+    const [objects, creations] = component === undefined ? [[], []] : await Promise.all([
       current.path === uvmComponentObjectIdStream ? [current] : load(uvmComponentObjectIdStream),
       streams?.includes(uvmComponentCreationStream) ? load(uvmComponentCreationStream) : [],
     ]);
     if (viewer.disposed) return;
     const matching = objects.filter(event => event.message === component);
-    const classes = [...new Set(matching.flatMap(event =>
+    const classes = "className" in target ? [target.className] : [...new Set(matching.flatMap(event =>
       typeof event.attributes?.component_class === "string" ? [event.attributes.component_class] : []))];
     if (classes.length !== 1)
       throw Error(classes.length ? "The recording has multiple dynamic classes for " + component + "." :
@@ -907,6 +971,7 @@ export function registerWaveCommands(
     id?: string,
     scope?: TransactionScope,
     column?: vscode.ViewColumn,
+    markInitialSelection = false,
   ) {
     const partial = recording.truncated || recording.invalid > 0 ||
       recording.coverage?.finalized === false || (recording.coverage?.unaligned ?? 0) > 0;
@@ -919,7 +984,8 @@ export function registerWaveCommands(
       existing.reveal();
       return;
     }
-    const tab = transactionTimeline(viewer, filename, scope, partial).show(recording.events, column, id);
+    const tab = transactionTimeline(viewer, filename, scope, partial)
+      .show(recording.events, column, id, undefined, markInitialSelection);
     if (saved && tab.restoreTracks) {
       void tab.restoreTracks(saved, new AbortController().signal).catch(error => {
         if (!viewer.disposed) report(error);
@@ -1200,6 +1266,7 @@ export function registerWaveCommands(
     }
     function show(events: VerificationEvent[], column?: vscode.ViewColumn, id?: string,
       virtual?: Awaited<ReturnType<typeof prepareVirtualStream>>,
+      markInitialSelection = false,
     ) {
       return showTransactionTimeline(vscode, filename, events, transactionSelections,
         id => openTransactionRelations(viewer, filename, id),
@@ -1218,6 +1285,7 @@ export function registerWaveCommands(
         stream: virtual ? undefined : scope?.stream,
         nativeScope: scope,
         column,
+        markInitialSelection,
         pickStreams,
         async pickTracks(selected, signal) {
           const streams = await listStreams(signal);
@@ -3217,23 +3285,39 @@ export function registerWaveCommands(
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "native-table"),
     browseUvmHistory: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-history"),
-    verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "uvm-history" | "native-table") => {
+    browseUvmSequences: (recordingUri?: vscode.Uri) =>
+      vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-sequences"),
+    verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "uvm-history" | "uvm-sequences" | "native-table") => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open the matching waveform first.");
       const windowed = mode === true;
       const uvm = mode === "uvm-history";
+      const sequences = mode === "uvm-sequences";
       const nativeTable = mode === "native-table";
       const file = recordingUri ?? (
         await vscode.window.showOpenDialog({
-          title: uvm ? "Open an FSDB UVM recording" :
+          title: uvm || sequences ? "Open an FSDB UVM recording" :
             windowed ? "Open an FSDB transaction recording" : "Open the verification timeline recording",
-          filters: windowed || uvm || nativeTable ? { "FSDB": ["fsdb"] } : { "Verification records": ["fsdb", "jsonl", "log", "txt"] },
+          filters: windowed || uvm || sequences || nativeTable ? { "FSDB": ["fsdb"] } : { "Verification records": ["fsdb", "jsonl", "log", "txt"] },
         })
       )?.[0];
       if (!file) return;
       if (nativeTable && !isFsdb(file.fsPath)) throw Error("Select an FSDB transaction recording.");
       let transactionQuery: TransactionScope | undefined;
       let uvmStreams: string[] | undefined;
+      if (sequences) {
+        if (!isFsdb(file.fsPath)) throw Error("Select an FSDB UVM recording.");
+        const view: WaveState = await viewer.ui("snapshot");
+        const start = parseWaveTick(view.start);
+        const end = parseWaveTick(view.end);
+        const temporal = viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep";
+        const choices = [{ label: "Entire recording", scope: {} as TransactionScope }];
+        if (temporal && start !== undefined && end !== undefined && start < end)
+          choices.push({ label: "Waveform window", scope: { start: String(start), end: String(end) } });
+        const selected = await vscode.window.showQuickPick(choices, { title: "Read recorded UVM sequences" });
+        if (!selected || viewer.disposed) return;
+        transactionQuery = selected.scope;
+      }
       if (uvm) {
         if (!isFsdb(file.fsPath)) throw Error("Select an FSDB UVM recording.");
         const catalog = await readVerificationEvents(file.fsPath, {
@@ -3325,6 +3409,20 @@ export function registerWaveCommands(
         truncated && "truncated", invalid && invalid + " invalid records",
         coverage && !coverage.complete && "partial recording coverage",
       ].filter(Boolean).join(" · ");
+      if (sequences) {
+        const rows = recordedUvmSequenceRows(events, "relations" in recording ? recording.relations ?? [] : []);
+        if (!rows.length) {
+          void vscode.window.showInformationMessage(coverageNotes
+            ? "No UVM sequence records in the loaded portion of the recording."
+            : "No UVM sequence records in the selected recording range.");
+          return;
+        }
+        const event = await pickUvmHistoryEvent(viewer, rows.map(row => row.event), "Recorded UVM sequences",
+          coverageNotes, false, recording.filename, undefined, rows);
+        if (event && !viewer.disposed)
+          await browseNativeTransaction(viewer, recording, event, undefined, transactionQuery);
+        return;
+      }
       const event = uvm ? await pickUvmHistoryEvent(viewer, events, "Recorded UVM history", coverageNotes,
         !truncated && !invalid, recording.filename, uvmStreams)
         : (await vscode.window.showQuickPick(

@@ -34,6 +34,30 @@ module vcs_uvm_transactions_tb;
     endtask
   endclass
 
+`ifdef WAVE_NESTED_UVM_SEQUENCES
+  class child_sequence extends uvm_sequence #(transfer);
+    function new();
+      super.new("child_sequence");
+    endfunction
+    virtual task body();
+      #2;
+    endtask
+  endclass
+
+  class parent_sequence extends uvm_sequence #(transfer);
+    child_sequence child;
+    function new(string name = "parent_sequence");
+      super.new(name);
+      child = new;
+    endfunction
+    virtual task body();
+      #1;
+      child.start(get_sequencer(), this);
+      #1;
+    endtask
+  endclass
+`endif
+
   class transfer_driver extends uvm_driver #(transfer);
     virtual verification_link_if bus;
     int records;
@@ -94,6 +118,20 @@ module vcs_uvm_transactions_tb;
     transfer_driver driver;
     uvm_sequencer #(transfer) sequencer;
     transfer_sequence seq;
+`ifdef WAVE_NESTED_UVM_SEQUENCES
+    parent_sequence nested;
+`ifdef WAVE_UVM_SEQUENCE_ARRAYS
+    parent_sequence fixed_seq[2:-1];
+    parent_sequence dynamic_seq[];
+    parent_sequence queued_seq[$];
+    parent_sequence named_seq[string];
+    parent_sequence sparse_seq[int];
+`endif
+`ifdef WAVE_UVM_SEQUENCE_CATALOG
+    parent_sequence other;
+    uvm_sequencer #(transfer) other_sequencer;
+`endif
+`endif
 `ifdef WAVE_NATIVE_TRANSACTIONS
     longint unsigned sequence_stream;
 `endif
@@ -127,6 +165,53 @@ module vcs_uvm_transactions_tb;
     $fsdbTrans_end(driver.sequence_record);
 `endif
     $fclose(driver.records);
+`ifdef WAVE_NESTED_UVM_SEQUENCES
+    nested = new;
+`ifdef WAVE_UVM_SEQUENCE_ARRAYS
+    fixed_seq[-1] = new("fixed_sequence");
+    dynamic_seq = new[2];
+    dynamic_seq[1] = new("dynamic_sequence");
+    queued_seq[0] = null;
+    queued_seq[1] = new("queued_sequence");
+    named_seq["primary lane"] = new("named_sequence");
+    named_seq["alias"] = fixed_seq[-1];
+    sparse_seq[-17] = new("sparse_sequence");
+    fork
+      begin
+        #2 fixed_seq[-1].start(sequencer);
+      end
+      begin
+        #3 dynamic_seq[1].start(sequencer);
+      end
+      begin
+        #4 queued_seq[1].start(sequencer);
+      end
+      begin
+        #5 named_seq["primary lane"].start(sequencer);
+      end
+      begin
+        #6 sparse_seq[-17].start(sequencer);
+      end
+    join
+`endif
+`ifdef WAVE_UVM_SEQUENCE_CATALOG
+    other = new;
+    other_sequencer = new("other_sequencer", null);
+    fork
+      begin
+        #1 nested.start(sequencer);
+        nested.start(sequencer);
+      end
+      begin
+        #1 other.start(other_sequencer);
+        #1 other.start(other_sequencer);
+      end
+    join
+`else
+    #1 nested.start(sequencer);
+    nested.start(sequencer);
+`endif
+`endif
     #2 $finish;
   end
 endmodule

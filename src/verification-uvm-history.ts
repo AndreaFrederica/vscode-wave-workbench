@@ -12,6 +12,134 @@ export interface UvmHistoryStream {
 export const uvmComponentCreationStream = "$trans_root.UVM.HIER_TRACE.SNPS_COMP_TRACE";
 export const uvmComponentObjectIdStream = "$trans_root.UVM.HIER_TRACE.COMP_OBJID";
 
+export const uvmSequenceMethods = [
+  "start", "pre_start", "pre_body", "body", "start_item",
+  "pre_do", "mid_do", "post_do", "post_body", "post_start",
+] as const;
+
+export interface UvmLiveSequence {
+  path: string;
+  identity: string;
+  name: string;
+  state: string;
+  parent?: string;
+  sequencer?: string;
+  variablesReference: number;
+  pause: number;
+  thread?: number;
+  runtimeId?: string;
+}
+
+export interface UvmSequenceThreadEvent {
+  phase: "start" | "body" | "end";
+  tick: string;
+  scale: string;
+  thread: number;
+  object: string;
+  name: string;
+  pass: number;
+}
+
+export interface UvmLiveSequenceCatalog {
+  sequences: UvmLiveSequence[];
+  inspected: number;
+  truncated: boolean;
+  unavailable: number;
+  arrayElements: number;
+  associativeArrays: number;
+  tick: string;
+  scale: string;
+}
+
+export function vcsSequenceClass(identity: string) {
+  return /^\\?(.+) @\d+$/.exec(identity)?.[1];
+}
+
+export const uvmSequenceStates = new Map([
+  [1, "Created"], [2, "Pre-start"], [4, "Pre-body"], [8, "Body"], [16, "Post-body"],
+  [32, "Post-start"], [64, "Ended"], [128, "Stopped"], [256, "Finished"],
+]);
+
+export interface RecordedUvmSequence {
+  kind: "sequence" | "item";
+  className: string;
+  objectId: string;
+  sequencer: string;
+  sequencerId: string;
+  phase?: string;
+}
+
+export function recordedUvmSequence(
+  stream: string,
+  attributes: NonNullable<VerificationEvent["attributes"]>,
+): RecordedUvmSequence | undefined {
+  const identity = (value: unknown) => typeof value === "string" ?
+    /^\\?(.+?) @(\d+) \(@(\d+)\)$/.exec(value) : undefined;
+  const object = identity(attributes.snps_object_id);
+  const sequencer = identity(attributes.sequencer_type);
+  if (!object || !sequencer || !stream.startsWith("$trans_root.")) return;
+  const phase = attributes.starting_phase;
+  if (typeof phase !== "string" && attributes.parent_sequence === undefined) return;
+  return {
+    kind: typeof phase === "string" ? "sequence" : "item",
+    className: object[1],
+    objectId: object[2],
+    sequencer: stream.slice("$trans_root.".length),
+    sequencerId: sequencer[2],
+    ...(typeof phase === "string" && phase !== "N/A" && { phase }),
+  };
+}
+
+export function recordedUvmSequenceRows(
+  events: readonly VerificationEvent[],
+  relations: readonly { master: string; slave: string; name: string }[],
+) {
+  const nodes = new Map(events.flatMap(event => event.uvmSequence && event.nativeTransaction && event.nativeTime
+    ? [[event.nativeTransaction.id, event] as const] : []));
+  const parents = new Map<string, Set<string>>();
+  for (const { master, slave, name } of relations) {
+    if (name !== "parent-child" || master === slave || !nodes.has(slave)) continue;
+    const candidates = parents.get(slave) ?? new Set<string>();
+    candidates.add(master);
+    parents.set(slave, candidates);
+  }
+  const children = new Map<string, string[]>();
+  const roots: string[] = [];
+  const ordered = [...nodes].sort(([, a], [, b]) => {
+    const delta = BigInt(a.nativeTime!.start) - BigInt(b.nativeTime!.start);
+    return delta < 0n ? -1 : delta > 0n ? 1 : a.record - b.record;
+  });
+  for (const [id] of ordered) {
+    const candidates = parents.get(id);
+    const parent = candidates?.size === 1 ? candidates.values().next().value : undefined;
+    if (parent === undefined || nodes.get(parent)?.uvmSequence?.kind !== "sequence") {
+      roots.push(id);
+      continue;
+    }
+    const siblings = children.get(parent) ?? [];
+    siblings.push(id);
+    children.set(parent, siblings);
+  }
+  const seen = new Set<string>();
+  const rows: { event: VerificationEvent; depth: number; parentUnavailable: boolean }[] = [];
+  // Visit disconnected components too, including malformed cycles.
+  for (const id of [...roots, ...nodes.keys()]) {
+    const pending = [{ id, depth: 0 }];
+    while (pending.length) {
+      const row = pending.pop()!;
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      const event = nodes.get(row.id)!;
+      rows.push({ event, depth: row.depth, parentUnavailable: row.depth === 0 &&
+        (parents.has(row.id) || event.attributes?.parent_sequence !== undefined) });
+      const nested = children.get(row.id) ?? [];
+      for (let index = nested.length - 1; index >= 0; index--)
+        pending.push({ id: nested[index], depth: row.depth + 1 });
+    }
+  }
+  return rows;
+}
+
 export function recordedUvmClassDeclarations(source: string, qualifiedClass: string, enclosing: readonly string[] = []) {
   const scope = enclosing.map(name => ({ kind: "", name }));
   const offsets: number[] = [];

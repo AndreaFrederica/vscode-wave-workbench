@@ -196,6 +196,7 @@ type TransactionTimelineTabs = {
   stream?: string;
   column?: vscode.ViewColumn;
   nativeScope?: TransactionScope;
+  markInitialSelection?: boolean;
   pickTracks(selected: TransactionTrackRef[], signal: AbortSignal): Promise<TransactionTrackRef[] | undefined>;
   countDisplayRows(ref: TransactionTrackRef, signal: AbortSignal, mode?: TransactionRowMode): Promise<number>;
   hierarchyLayout(ref: TransactionTrackRef, signal: AbortSignal, mode?: TransactionHierarchyMode):
@@ -960,7 +961,7 @@ export function showTransactionTimeline(
   let page =
     selected === undefined ? 0 : Math.floor(indices.get(selected)! / 200);
   let synchronize = true;
-  let markBoundaries = false;
+  let markBoundaries = tabs?.markInitialSelection ?? false;
   let outside: VerificationEvent | undefined;
   let outsideMessage = "";
   let request: AbortController | undefined;
@@ -3277,7 +3278,7 @@ export function showTransactionTimeline(
     mark();
   });
   render();
-  if (selected !== undefined) void refreshRelationHighlights();
+  if (selected !== undefined) updateMarks();
   if (time) loadTrack({ start: time.start, end: time.end });
   return tab;
 }

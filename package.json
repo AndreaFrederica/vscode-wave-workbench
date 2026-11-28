@@ -109,6 +109,11 @@
                 "default": false,
                 "description": "Keep native VCS checkpoints for undo and redo of recent simulation commands."
               },
+              "vcsRecordUvmSequenceThreads": {
+                "type": "boolean",
+                "default": false,
+                "description": "Record VCS thread IDs when UVM sequences enter start, dispatch body, and return."
+              },
               "vcsCheckpointDepth": {
                 "type": "integer",
                 "minimum": 2,
@@ -576,8 +581,20 @@
         "title": "Wave Workbench: Browse Recorded UVM History…"
       },
       {
+        "command": "waveWorkbench.browseUvmSequences",
+        "title": "Wave Workbench: Browse Recorded UVM Sequences…"
+      },
+      {
         "command": "waveWorkbench.vcsUvmPhaseStates",
         "title": "Wave Workbench: Show Live UVM Phase States…"
+      },
+      {
+        "command": "waveWorkbench.vcsUvmSequence",
+        "title": "Wave Workbench: Inspect Live UVM Sequence…"
+      },
+      {
+        "command": "waveWorkbench.vcsUvmSequenceThreadHistory",
+        "title": "Wave Workbench: Browse Live UVM Sequence Thread History…"
       },
       {
         "command": "waveWorkbench.importDvsimRegression",

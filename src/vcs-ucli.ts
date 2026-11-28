@@ -24,6 +24,7 @@ const signalPath = /^[\w$.[\]-]+$/;
 const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\0])*")\]|\.[\w$]+)+)$/;
 export const isVcsReadPath = (value: string) => readPath.test(value);
 const routinePath = /^(?=.*\w)[\w$.[\]:\\ -]+$/;
+const objectRoutinePath = new RegExp(routinePath.source + "|" + readPath.source);
 const qualifiedObjectId = /^[^\0\r\n{}]+ @\d+$/;
 const objectConstructorPath = /^(?=.*\w)[\w$.[\]:\\ #(),-]+$/;
 const constructorScope = /^([\w$.\[\]-]+)\.\\([\w$]+(?:#\(-?\d+\))?)::new $/;
@@ -253,11 +254,14 @@ export type VcsCheckpointCounts = ReadonlyMap<CountedBreakpoint, bigint | undefi
 export class VcsUcliSession {
   private readonly countedBreakpoints = new Map<string, CountedBreakpoint>();
   private readonly logPrefix = "WW_UCLI_LOG_" + randomUUID() + " ";
+  private readonly sequencePrefix = "WW_UCLI_SEQUENCE_" + randomUUID() + " ";
+  private readonly sequenceProbeIds = new Set<string>();
   private child?: ChildProcessWithoutNullStreams;
   private closing?: Promise<boolean>;
   private reverse = false;
   private processGroup = false;
   private solverActive = false;
+  private objectBrowseQueryReady = false;
   private commands = new Set<string>();
   private pending?: {
     marker: string;
@@ -271,6 +275,7 @@ export class VcsUcliSession {
   constructor(
     private readonly root: string,
     private readonly emitLog?: (message: string) => void,
+    private readonly emitSequence?: (message: string) => void,
   ) {}
 
   async invoke(args: Record<string, unknown>, operation: AbortSignal) {
@@ -345,6 +350,14 @@ export class VcsUcliSession {
       const append = (line: string) => {
         if (this.child !== child) return;
         const marker = line.replace(/^(?:(?:ucli|cstr)%\s*)+/, "");
+        if (this.emitSequence && marker.startsWith(this.sequencePrefix)) {
+          this.emitSequence(marker.slice(this.sequencePrefix.length));
+          return;
+        }
+        if (this.sequenceProbeIds.size) {
+          const probe = /^\s*Stop point #(\d+) @ [^;]+;\s*$/i.exec(marker)?.[1];
+          if (probe && this.sequenceProbeIds.has(probe)) return;
+        }
         const logpoint = marker.startsWith(this.logPrefix);
         if (logpoint && this.emitLog) {
           this.emitLog(marker.slice(this.logPrefix.length));
@@ -440,6 +453,8 @@ export class VcsUcliSession {
         command =
           args.duration === undefined ? "run" : "run " + arg("duration", time);
         break;
+      case "recordUvmSequenceThreads":
+        return { action, output: await this.installUvmSequenceThreadProbes(operation) };
       case "runToTime":
       case "reverseToTime":
         command =
@@ -626,10 +641,12 @@ export class VcsUcliSession {
           " -variables -value -limit 128";
         break;
       case "browseObjects": {
-        const scope = args.path === undefined ? "$root" : arg("path", signalPath);
+        const scope = args.path === undefined ? "$root" : arg("path", args.members === true ? readPath : signalPath);
         const object = args.members === true ? "1" : "0";
         const locals = args.locals === true ? "1" : "0";
-        command = `apply {{scope object locals} {
+        const sequences = args.sequences === true ? "1" : "0";
+        const arrayLimit = args.arrayLimit === undefined ? "-1" : arg("arrayLimit", /^\d{1,3}$/);
+        const definition = `set ww_browse_objects {{scope object locals sequences arrayLimit} {
           set rows {WW_VCS_OBJECTS};
           if {$locals} {
             thread -active;
@@ -644,7 +661,7 @@ export class VcsUcliSession {
             foreach row [split $children "\\n"] {
               if {[catch {lassign $row name type path}] || [lindex $type 0] ne "INSTANCE"} { continue };
               set kind [lindex $type end];
-              if {$kind ni {module interface program generate genblk package}} { continue };
+              if {$kind ni {module interface program generate genblk package named_block}} { continue };
               set fields {};
               foreach field [list scope $path $kind] { lappend fields [binary encode hex [encoding convertto utf-8 $field]] };
               lappend rows [join $fields ":"]
@@ -652,20 +669,70 @@ export class VcsUcliSession {
           };
           set raw {};
           if {$locals} {
-            set raw [show -variables -type -value -fullname -limit 128]
+            set raw [show -variables -type -fullname -limit 128]
           } else {
-            set raw [show $scope -variables -type -value -fullname -limit 128]
+            set raw [show $scope -variables -type -fullname -limit 128]
           };
           set entry {};
+          set handles {};
+          set inspected 0;
+          set associative 0;
+          set truncated 0;
           foreach line [split $raw "\\n"] {
             append entry $line "\\n";
             if {[catch {llength $entry} count]} { continue };
             set row $entry;
             set entry {};
-            if {$count != 4} { continue };
-            lassign $row name type value path;
-            if {[lindex $type 0] ne "CLASS"} { continue };
+            if {$count != 3} { continue };
+            lassign $row name type path;
             if {$locals && $path ne "$scope.$name"} { continue };
+            set typeKind [lindex $type 0];
+            if {$typeKind eq "CLASS"} {
+              lappend handles [list $type $path];
+              continue
+            };
+            if {$arrayLimit < 0 || [lindex $type 3] ne "CLASS"} { continue };
+            if {$typeKind eq "ARRAY_ASSOC"} {
+              if {[lindex $type 2] > 0} { incr associative };
+              continue
+            };
+            set ranges [lindex $type 2];
+            if {$typeKind in {ARRAY_DYNAMIC ARRAY_QUEUE}} {
+              if {![string is integer -strict $ranges] || $ranges <= 0} { continue };
+              set ranges [list [list 0 [expr {$ranges - 1}]]]
+            } elseif {$typeKind ne "ARRAY"} { continue };
+            set remaining [expr {$arrayLimit - $inspected}];
+            if {$remaining <= 0} { set truncated 1; continue };
+            set elements [list $path];
+            foreach range $ranges {
+              lassign $range first last;
+              if {![string is integer -strict $first] || ![string is integer -strict $last]} {
+                set elements {};
+                break
+              };
+              set direction [expr {$first <= $last ? 1 : -1}];
+              set expanded {};
+              foreach prefix $elements {
+                for {set index $first} {($index - $last) * $direction <= 0} {incr index $direction} {
+                  if {[llength $expanded] >= $remaining} { set truncated 1; break };
+                  lappend expanded [format {%s[%s]} $prefix $index]
+                }
+              };
+              set elements $expanded
+            };
+            foreach element $elements {
+              incr inspected;
+              if {![catch {show $element -type -fullname} detail] &&
+                  [lindex [lindex $detail 1] 0] eq "CLASS" && [lindex $detail 2] eq $element} {
+                lappend handles [list [lindex $detail 1] $element]
+              } else {
+                lappend handles [list CLASS $element]
+              }
+            }
+          };
+          lappend rows [format "WW_VCS_ARRAYS %d %d %d" $inspected $associative $truncated];
+          foreach handle $handles {
+            lassign $handle type path;
             set class [lindex $type 1];
             set identity {};
             set state unknown;
@@ -681,12 +748,26 @@ export class VcsUcliSession {
               }
             };
             set fields {};
-            foreach field [list object $path $class $state $identity] { lappend fields [binary encode hex [encoding convertto utf-8 $field]] };
+            set kind object;
+            if {$sequences && $identity ne "" &&
+                [lsearch -index 0 -exact [lindex $type end] m_sequence_state] >= 0 &&
+                [lsearch -index 0 -exact [lindex $type end] m_sequencer] >= 0} {
+              set kind sequence
+            };
+            foreach field [list $kind $path $class $state $identity] { lappend fields [binary encode hex [encoding convertto utf-8 $field]] };
             lappend rows [join $fields ":"]
           };
           join $rows "\\n"
-        }} ${quote(scope)} ${object} ${locals}`.replace(/\n\s*/g, " ");
-        break;
+        }}; list`.replace(/\n\s*/g, " ");
+        const query = "apply $ww_browse_objects " + [quote(scope), object, locals, sequences, arrayLimit].join(" ");
+        if (this.objectBrowseQueryReady) {
+          const output = await this.send("if {[info exists ww_browse_objects]} {" + query +
+            "} else {list WW_VCS_BROWSE_QUERY_MISSING}", operation);
+          if (output !== "WW_VCS_BROWSE_QUERY_MISSING") return { action, output };
+        }
+        await this.send(await this.stageTcl(definition, operation), operation);
+        this.objectBrowseQueryReady = true;
+        return { action, output: await this.send(query, operation) };
       }
       case "objectIdentity":
         return { action, output: await this.bindObjectId(arg("path", readPath), operation) ?? "" };
@@ -706,10 +787,14 @@ export class VcsUcliSession {
           " -variables -type -fullname -limit 128";
         break;
       case "watchObjectPath": {
-        const path = quote(arg("path", signalPath));
-        command = `set objectInfo [show ${path} -type -fullname -limit 1]; ` +
-          `if {![string match "CLASS *" [lindex $objectInfo 1]] || ` +
-          `[catch {show [lindex $objectInfo 2] -variables -value -limit 1}]} {set objectInfo {}}; set objectInfo`;
+        const path = quote(arg("path", readPath));
+        command = `apply {{path} {
+          set info [show $path -type -fullname -limit 1];
+          set name [lindex $info 2];
+          if {[lindex [lindex $info 1] 0] ne "CLASS" || $name eq "" ||
+              [catch {show $name -variables -value -limit 1}]} { return {} };
+          format "WW_WATCH_OBJECT %s" [binary encode hex [encoding convertto utf-8 $name]]
+        }} ${path}`.replace(/\n\s*/g, " ");
         break;
       }
       case "frameObjectMembers": {
@@ -901,15 +986,7 @@ export class VcsUcliSession {
           };
           join [linsert $rows 0 "WW_OBJECT_MEMBERS"] "\\n"
         }} ${quote(path)} ${quote(scope)} ${depth}`.replaceAll("\n", " ");
-        // Interactive UCLI can split a long input line inside a Tcl word.
-        // Transfer the script in short pieces to preserve it byte for byte.
-        const encodedQuery = Buffer.from(command).toString("base64");
-        await this.send("set ww_object_query {}", operation);
-        for (const chunk of encodedQuery.match(/.{1,2048}/g) ?? []) {
-          await this.send("append ww_object_query {" + chunk + "}; list", operation);
-        }
-        command = "try { eval [encoding convertfrom utf-8 [binary decode base64 $ww_object_query]] } " +
-          "finally { unset -nocomplain ww_object_query }";
+        command = await this.stageTcl(command, operation);
         break;
       }
       case "thread":
@@ -942,7 +1019,7 @@ export class VcsUcliSession {
       case "atTask":
         command =
           "stop -in " +
-          quote(arg("path", routinePath)) +
+          quote(arg("path", args.objectId === undefined ? routinePath : objectRoutinePath)) +
           breakpointObject() +
           breakpointCondition();
         break;
@@ -1688,6 +1765,65 @@ export class VcsUcliSession {
     }
   }
 
+  private async installUvmSequenceThreadProbes(operation: AbortSignal) {
+    const routine = "uvm_pkg.\\uvm_sequence_base::start ";
+    const declaration = await this.send(`set p [lindex [show ${quote(routine)} -where] 1]; \
+      list [binary encode hex [encoding convertto utf-8 [lindex $p 0]]] [lindex $p 1]`, operation);
+    const [, encoded, line] = /^([0-9a-f]+) ([1-9]\d*)$/.exec(declaration) ?? [];
+    if (!encoded || !line) throw Error("VCS could not locate UVM sequence_base::start.");
+    const file = Buffer.from(encoded, "hex").toString("utf8");
+    const source = (await readFile(file, "utf8")).split(/\r?\n/);
+    const bodyLines: number[] = [];
+    for (let index = Number(line) - 1; index < source.length && !/^\s*endtask\b/.test(source[index]); index++) {
+      if (/^\s*body\(\s*\)\s*;\s*$/.test(source[index])) bodyLines.push(index + 1);
+    }
+    if (bodyLines.length !== 1 || !sourcePath.test(file))
+      throw Error("The VCS UVM sequence body dispatch location is unavailable.");
+    const installed: string[] = [];
+    const probes = [
+      ["start", "stop -in " + quote(routine)],
+      ["body", "stop -line " + bodyLines[0] + " -file " + quote(file)],
+      ["end", "stop -in " + quote(routine) + " -end"],
+    ];
+    try {
+      for (const [phase, spec] of probes) {
+        const id = await this.send(spec, operation);
+        if (!/^\d+$/.test(id)) throw Error("VCS did not return a sequence tracepoint ID.");
+        installed.push(id);
+        const callback = String.raw`apply {{prefix phase} {
+          set env [senv];
+          if {![regexp -line {^activeThread:[ \t]+([1-9][0-9]*)} $env -> thread] ||
+              ![regexp -line {^time:[ \t]+([0-9]+)} $env -> tick] ||
+              ![regexp -line {^timePrecision:[ \t]+([0-9]+)[ \t]*([a-z]+)} $env -> multiplier unit] ||
+              [catch {get this.m_inst_id -radix decimal} object] || ![string is digit -strict $object]} { return };
+          set name {};
+          catch {set name [get this.m_leaf_name -radix decimal]};
+          set encoded [binary encode hex [encoding convertto utf-8 $name]];
+          puts "$prefix$phase $tick $multiplier$unit $thread $object $encoded";
+          flush stdout
+        }} ${quote(this.sequencePrefix)} ${phase}`.replace(/\n\s*/g, " ");
+        await this.send("stop -command " + quote(callback) + " " + id, operation);
+        await this.send("stop -continue " + id, operation);
+      }
+    } catch (error) {
+      if (this.child && !operation.aborted)
+        for (const id of installed) await this.send("stop -delete " + id, operation).catch(() => undefined);
+      throw error;
+    }
+    for (const id of installed) this.sequenceProbeIds.add(id);
+    return installed.join(" ");
+  }
+
+  private async stageTcl(command: string, operation: AbortSignal) {
+    // Interactive UCLI can split a long input line inside a Tcl word.
+    const encoded = Buffer.from(command).toString("base64");
+    await this.send("set ww_object_query {}", operation);
+    for (const chunk of encoded.match(/.{1,2048}/g) ?? [])
+      await this.send("append ww_object_query {" + chunk + "}; list", operation);
+    return "try { eval [encoding convertfrom utf-8 [binary decode base64 $ww_object_query]] } " +
+      "finally { unset -nocomplain ww_object_query }";
+  }
+
   private send(
     command: string,
     operation: AbortSignal,
@@ -1738,6 +1874,8 @@ export class VcsUcliSession {
     this.reverse = false;
     this.processGroup = false;
     this.solverActive = false;
+    this.objectBrowseQueryReady = false;
+    this.sequenceProbeIds.clear();
     this.commands.clear();
     this.countedBreakpoints.clear();
     this.pending?.finish(

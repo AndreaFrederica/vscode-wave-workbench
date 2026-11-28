@@ -13,7 +13,8 @@ import { waveformHash } from "./rtl-execution";
 import { parseLiveLaunch } from "./rtl-live-trace";
 import { readSolverDistribution, readSolverRelations, solverExpressionReferences, type readTemporarySolverConstraints, type SolverPackedMember } from "./vcs-solver-distribution";
 import { solverPackedFieldReferences } from "./vcs-solver-source";
-import { uvmCommonPhases, uvmPhaseStates, type UvmLivePhase } from "./verification-uvm-history";
+import { uvmCommonPhases, uvmPhaseStates, uvmSequenceMethods, uvmSequenceStates, vcsSequenceClass,
+  type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog, type UvmSequenceThreadEvent } from "./verification-uvm-history";
 
 type Body = Record<string, unknown>;
 type Frame = {
@@ -97,7 +98,7 @@ function vcsPackedBitPath(signal: string, offset: number, type: string, selectio
   return signal + indices.join("");
 }
 
-type VcsHandle = { path: string; type: string; state: string; identity?: string };
+type VcsHandle = { path: string; type: string; state: string; identity?: string; sequence?: true };
 const firstObjectReference = 0x40000000;
 const nativeId = /^\d+$/;
 const cleanTime = /^\d{1,30}$/;
@@ -512,6 +513,11 @@ export class VcsDebugSession {
   private nextObjectReference = firstObjectReference;
   private objectBrowsePause = 0;
   private groupInheritedMembers = false;
+  private sequenceRecording = false;
+  private recordingForwardSequences = false;
+  private sequencePass = 1;
+  private sequenceThreadEvents: UvmSequenceThreadEvent[] = [];
+  private droppedSequenceThreadEvents = 0;
 
   constructor(
     private readonly root: string,
@@ -519,13 +525,16 @@ export class VcsDebugSession {
     private readonly end: () => void,
   ) {
     this.ucli = new VcsUcliSession(root, message =>
-      this.event("output", { category: "console", output: message + "\n" }));
+      this.event("output", { category: "console", output: message + "\n" }),
+    message => this.recordSequenceThread(message));
     this.programDirectory = root;
   }
 
   async launch(args: Body) {
     if (typeof args.program !== "string" || !args.program.trim())
       throw Error("Choose the VCS simv executable.");
+    if (args.vcsRecordUvmSequenceThreads !== undefined && typeof args.vcsRecordUvmSequenceThreads !== "boolean")
+      throw Error("Set vcsRecordUvmSequenceThreads to a boolean.");
     if (args.vcsReverseContinueMode !== undefined) {
       const mode = args.vcsReverseContinueMode;
       if (mode !== "recorded" && mode !== "native")
@@ -693,6 +702,10 @@ export class VcsDebugSession {
       const checkpoints = await this.call("checkpoints");
       for (const entry of checkpoints.matchAll(/^\s*(\d+):\s*Time\s*:\s*0\s+\w+\s+Descr\s*:\s*automatic time checkpoint\s*$/gm))
         this.checkpointCounts.set(entry[1], new Map());
+    }
+    if (args.vcsRecordUvmSequenceThreads === true) {
+      await this.call("recordUvmSequenceThreads");
+      this.sequenceRecording = true;
     }
     if (projectItems.length) {
       for (const item of projectItems) {
@@ -1171,6 +1184,8 @@ export class VcsDebugSession {
       ? await this.pruneBreakpointHistory()
       : undefined;
     this.running = true;
+    this.recordingForwardSequences = this.sequenceRecording && forward;
+    if (this.sequenceRecording && !forward) this.sequencePass++;
     const previousTick = this.tick;
     const previousFrame = this.current;
     const previousThread = this.currentThread;
@@ -1326,6 +1341,7 @@ export class VcsDebugSession {
       }
       throw error;
     } finally {
+      this.recordingForwardSequences = false;
       this.running = false;
     }
   }
@@ -1639,45 +1655,53 @@ export class VcsDebugSession {
     return read();
   }
 
-  private async browseObjectScope(path: unknown, members = false, locals = false) {
-    const output = await this.call("browseObjects", { path, members, locals });
+  private async browseObjectScope(path: unknown, members = false, locals = false, sequences = false, arrayLimit?: number) {
+    const output = await this.call("browseObjects", {
+      path, members, locals, sequences, arrayLimit: arrayLimit === undefined ? undefined : String(arrayLimit),
+    });
     const scopes = new Map<string, string>();
     const objects: VcsHandle[] = [];
     for (const line of output.split("\n")) {
       if (!/^(?:[0-9a-f]{2})+(?::(?:[0-9a-f]{2})*){2,4}$/.test(line)) continue;
       const [kind, path, type, state, identity] = line.split(":").map(field => Buffer.from(field, "hex").toString("utf8"));
-      if (!assertionPath.test(path)) continue;
-      if (kind === "scope") scopes.set(path, type);
-      if (kind === "object") objects.push({ path, type, state, identity: identity || undefined });
+      if (kind === "scope" && assertionPath.test(path)) scopes.set(path, type);
+      if ((kind === "object" || kind === "sequence") && isVcsReadPath(path))
+        objects.push({ path, type, state, identity: identity || undefined, ...(kind === "sequence" && { sequence: true }) });
     }
+    const arrays = /^WW_VCS_ARRAYS (\d+) (\d+) ([01])$/m.exec(output);
     return {
       scopes: [...scopes].map(([path, type]) => ({ path, type })),
-      objects, truncated: /number of results has reached the maximum/i.test(output),
+      objects, truncated: arrays?.[3] === "1" || /number of results has reached the maximum/i.test(output),
+      arrayElements: Number(arrays?.[1] ?? 0),
+      associativeArrays: Number(arrays?.[2] ?? 0),
       localThread: Number(/^WW_VCS_LOCAL_THREAD (\d+)$/m.exec(output)?.[1]) || undefined,
     };
   }
 
-  private async scanObjectReferences(object: VcsObjectReference, extraScopes: string[]) {
-    const identity = await this.call("objectIdentity", { path: object.path });
-    if (!identity) throw Error("The selected handle has no VCS object ID.");
+  private async scanObjectHandles(
+    extraScopes: string[],
+    visit: (handle: VcsHandle, thread?: number) => void,
+    sequences = false,
+  ) {
     const scopes = new Set<string | undefined>([undefined, ...extraScopes]);
     const scannedObjects = new Set<string>();
-    const matches = new Map<string, number | undefined>([[object.path, undefined]]);
     const pending: { path?: string; members?: boolean; locals?: boolean; thread?: number }[] =
       [...scopes].map(path => ({ path }));
     pending.push({ locals: true });
     let truncated = false;
     let unavailable = 0;
     let inspected = 0;
+    let arrayElements = 0;
+    let associativeArrays = 0;
     for (const entry of pending) {
-      if (inspected >= 512) {
+      if (inspected >= (sequences ? 128 : 512)) {
         truncated = true;
         break;
       }
       inspected++;
       let listing: Awaited<ReturnType<VcsDebugSession["browseObjectScope"]>>;
       try {
-        listing = await this.browseObjectScope(entry.path, entry.members, entry.locals);
+        listing = await this.browseObjectScope(entry.path, entry.members, entry.locals, sequences, 256 - arrayElements);
       } catch (error) {
         this.lifetime.signal.throwIfAborted();
         if (!entry.path && !entry.locals) throw error;
@@ -1685,6 +1709,8 @@ export class VcsDebugSession {
         continue;
       }
       truncated ||= listing.truncated;
+      arrayElements += listing.arrayElements;
+      associativeArrays += listing.associativeArrays;
       const addScope = (path: string) => {
         if (scopes.has(path)) return;
         scopes.add(path);
@@ -1694,7 +1720,7 @@ export class VcsDebugSession {
       const localThread = listing.localThread ?? entry.thread;
       if (localThread) this.nativeThreads.add(localThread);
       for (const handle of listing.objects) {
-        if (handle.identity === identity) matches.set(handle.path, localThread);
+        visit(handle, localThread);
         if (!handle.identity) {
           if (handle.state !== "null") unavailable++;
           continue;
@@ -1709,12 +1735,58 @@ export class VcsDebugSession {
         }
       }
     }
+    return { inspected, truncated, unavailable, arrayElements, associativeArrays };
+  }
+
+  private async scanObjectReferences(object: VcsObjectReference, extraScopes: string[]) {
+    const identity = await this.call("objectIdentity", { path: object.path });
+    if (!identity) throw Error("The selected handle has no VCS object ID.");
+    const matches = new Map<string, number | undefined>([[object.path, undefined]]);
+    const coverage = await this.scanObjectHandles(extraScopes, (handle, thread) => {
+      if (handle.identity === identity) matches.set(handle.path, thread);
+    });
     return {
-      identity, inspected, truncated, unavailable,
+      identity, ...coverage,
       references: [...matches.keys()].sort().map(path => ({
         path, thread: matches.get(path), reference: this.objectReference(path, matches.get(path) ?? object.thread),
       })),
     };
+  }
+
+  private async liveUvmSequence(path: string, identity?: string, thread?: number): Promise<UvmLiveSequence> {
+    const read = (member: string) => this.call("get", { path: path + "." + member, radix: "decimal" }).catch(() => "");
+    identity ??= await this.call("objectIdentity", { path }).catch(() => "");
+    const state = uvmSequenceStates.get(Number((await read("m_sequence_state")).trim()));
+    const name = await read("m_leaf_name");
+    if (!identity || !state || !name)
+      throw Error("VCS could not resolve a live UVM sequence at " + path + ".");
+    const parent = await read("m_parent_sequence.m_leaf_name");
+    const sequencer = await read("m_sequencer.m_name");
+    const runtimeId = this.sequenceRecording ? await read("m_inst_id") : "";
+    return {
+      path, identity, state, name,
+      ...(parent && { parent }),
+      ...(sequencer && { sequencer }),
+      variablesReference: this.objectReference(path, thread ?? this.currentThread),
+      pause: this.objectBrowsePause,
+      ...(thread !== undefined && { thread }),
+      ...(nativeId.test(runtimeId) && { runtimeId }),
+    };
+  }
+
+  private recordSequenceThread(message: string) {
+    if (!this.recordingForwardSequences) return;
+    const match = /^(start|body|end) (\d{1,30}) (\d{1,6}(?:fs|ps|ns|us|ms|s)) ([1-9]\d*) (\d+) ((?:[0-9a-f]{2})*)$/.exec(message);
+    if (!match) return;
+    const [, phase, tick, scale, thread, object, encoded] = match;
+    this.sequenceThreadEvents.push({
+      phase: phase as UvmSequenceThreadEvent["phase"], tick, scale, thread: Number(thread), object,
+      name: Buffer.from(encoded, "hex").toString("utf8"), pass: this.sequencePass,
+    });
+    if (this.sequenceThreadEvents.length > 4096) {
+      this.sequenceThreadEvents.shift();
+      this.droppedSequenceThreadEvents++;
+    }
   }
 
   private objectVariable(name: string, value: string, path: string | undefined, thread: number, frame?: Frame) {
@@ -1776,23 +1848,44 @@ export class VcsDebugSession {
     return { variables };
   }
 
+  private async watchObjectPath(expression: string) {
+    const output = await this.call("watchObjectPath", { path: expression }).catch(() => "");
+    const encoded = /^WW_WATCH_OBJECT ((?:[0-9a-f]{2})+)$/m.exec(output)?.[1];
+    const path = encoded && Buffer.from(encoded, "hex").toString("utf8");
+    return path && isVcsReadPath(path) ? path : undefined;
+  }
+
   private async evaluateWatch(expression: string, frameId: unknown) {
     this.watchedObjects.delete(expression);
     const frame = this.frames[Number(frameId) - 1];
-    const thread = frame ? this.currentThread : undefined;
+    const thread = this.currentThread;
 
     // VS Code keeps the previous type on errors or when an evaluate response omits it.
-    let result: string;
+    let result: string | undefined;
     let resolvedPath: string | undefined;
+    let knownObjectPath: string | undefined;
     try {
       ({ result, path: resolvedPath } = await this.evaluateFrameValue(expression, frameId));
     } catch (error) {
-      return { result: String(error instanceof Error ? error.message : error), type: "Unavailable", variablesReference: 0 };
+      let message = error instanceof Error ? error.message : String(error);
+      // A named testbench block can expose an exact handle even when its frame is unavailable.
+      if (message === unavailableFrame && expression.includes(".") && !expression.startsWith("this.")) {
+        await this.selectActiveFrame();
+        knownObjectPath = await this.watchObjectPath(expression);
+        if (knownObjectPath === expression) {
+          try {
+            result = await this.call("get", { path: knownObjectPath });
+          } catch (error) {
+            message = error instanceof Error ? error.message : String(error);
+          }
+        }
+      }
+      if (result === undefined) return { result: message, type: "Unavailable", variablesReference: 0 };
     }
     const selectedThread = this.selectableFrameThread(frame);
     const valuePath = resolvedPath ?? expression;
     const readType = () => this.call("valueType", { path: valuePath });
-    const type = result.startsWith("(") && result !== "()"
+    const type = !knownObjectPath && result.startsWith("(") && result !== "()"
       ? vcsValueType.exec(await (frame && selectedThread !== undefined
           ? this.readSelectedFrame(frame, selectedThread, readType) : readType()).catch(() => ""))?.[1]
       : undefined;
@@ -1811,10 +1904,8 @@ export class VcsDebugSession {
         return { result, type: "VCS class", variablesReference };
       }
     }
-    if (resolvedPath !== undefined && thread !== undefined && result.startsWith("(") && result !== "()") {
-      const info = await this.call("watchObjectPath", { path: resolvedPath }).catch(() => "");
-      const path = /^(?:\{[^}\n]+\}|\S+)[\t ]+\{CLASS[\t ]+[^\n]*\}[\t ]+(\{[\w$.[\]-]+\}|[\w$.[\]-]+)[\t ]*$/m
-        .exec(info)?.[1].replace(/^\{|\}$/g, "");
+    if (result.startsWith("(") && result !== "()") {
+      const path = knownObjectPath ?? (resolvedPath !== undefined ? await this.watchObjectPath(resolvedPath) : undefined);
       if (path) {
         const variablesReference = this.objectReference(path, thread);
         this.watchedObjects.set(expression, { path, thread });
@@ -2026,6 +2117,74 @@ export class VcsDebugSession {
           throw Error("VCS could not resolve this UVM component at the current pause.");
         return { name, path, instanceId, ...object,
           variablesReference: this.objectReference(path, this.currentThread), tick: this.tick, scale: this.scale };
+      }
+      case "waveVcsUvmSequence": {
+        const path = args.path ?? "this";
+        if (typeof path !== "string" || !isVcsReadPath(path))
+          throw Error("Specify a VCS sequence handle path.");
+        await this.selectActiveFrame();
+        return { ...await this.liveUvmSequence(path, undefined, path === "this" ? this.currentThread : undefined) };
+      }
+      case "waveVcsUvmSequenceThreadHistory": {
+        const object = args.object;
+        if (object !== undefined && (typeof object !== "string" || !nativeId.test(object)))
+          throw Error("Specify a UVM runtime object ID.");
+        return { enabled: this.sequenceRecording, dropped: this.droppedSequenceThreadEvents,
+          events: this.sequenceThreadEvents.filter(event => object === undefined || event.object === object) };
+      }
+      case "waveVcsUvmSequenceCatalog": {
+        const scope = args.scope;
+        if (scope !== undefined && (typeof scope !== "string" || !assertionPath.test(scope)))
+          throw Error("Specify a VCS scope path.");
+        await this.selectActiveFrame();
+        const receiver = await this.liveUvmSequence("this", undefined, this.currentThread).catch(() => undefined);
+        const candidates = new Map<string, { handle: VcsHandle; thread?: number; concrete: boolean }>();
+        const coverage = await this.scanObjectHandles(typeof scope === "string" ? [scope] : [], (handle, thread) => {
+          if (!handle.sequence || !handle.identity) return;
+          const concrete = vcsSequenceClass(handle.identity)?.split("::").at(-1) === handle.type;
+          const previous = candidates.get(handle.identity);
+          if (!previous || (concrete && !previous.concrete) ||
+              (concrete === previous.concrete && handle.path.length < previous.handle.path.length))
+            candidates.set(handle.identity, { handle, thread, concrete });
+        }, true);
+        await this.selectActiveFrame();
+        const sequences: UvmLiveSequence[] = [];
+        for (const [identity, { handle, thread }] of candidates) {
+          const sequence = await this.liveUvmSequence(handle.path, identity, thread).catch(() => undefined);
+          if (sequence) sequences.push(sequence);
+          else coverage.unavailable++;
+        }
+        if (receiver) {
+          const alias = sequences.find(row => row.identity === receiver.identity);
+          if (alias) alias.thread = receiver.thread;
+          else sequences.push(receiver);
+        }
+        return { sequences, ...coverage, tick: this.tick, scale: this.scale } satisfies UvmLiveSequenceCatalog;
+      }
+      case "waveVcsUvmSequenceWatch":
+      case "waveSetVcsUvmSequenceBreakpoint": {
+        const object = this.objectReferences.get(Number(args.variablesReference));
+        if (!object || args.pause !== this.objectBrowsePause)
+          throw Error("The sequence selection expired. Select the current live object again.");
+        await this.selectActiveFrame();
+        const identity = await this.call("objectIdentity", { path: object.path });
+        if (!identity || identity !== args.identity) throw Error("The sequence handle no longer names the selected object.");
+        if (command === "waveVcsUvmSequenceWatch") {
+          const target = args.sequencer === true ? object.path + ".m_sequencer" : object.path;
+          if ((!object.path.includes(".") && !object.path.includes("[")) ||
+              await this.watchObjectPath(target) !== target)
+            throw Error("VCS could not resolve the selected object through a full Watch path.");
+          return { expression: target };
+        }
+        const method = uvmSequenceMethods.find(name => name === args.method);
+        if (!method) throw Error("Choose a supported UVM sequence method.");
+        if (!object.path.includes(".") && !object.path.includes("["))
+          throw Error("Select a fully qualified sequence handle to set a method breakpoint.");
+        const id = await this.call("atTask", {
+          path: object.path + "." + method, objectId: identity, hitCondition: "1",
+        });
+        if (!nativeId.test(id)) throw Error("VCS did not return a sequence breakpoint ID.");
+        return { id: Number(id), identity, method };
       }
       case "waveVcsBrowseObjects": {
         const scope = args.scope;

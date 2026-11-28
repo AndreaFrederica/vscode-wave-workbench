@@ -6216,6 +6216,37 @@ test("VCS UVM sequence records link to the decoded TL-UL request and response", 
 });
 
 const nativeUvmTransactions = process.env.WAVE_TEST_VCS_NATIVE_TRANSACTIONS;
+const nativeUvmSequences = process.env.WAVE_TEST_VCS_NATIVE_UVM_SEQUENCES;
+test("VCS nested UVM sequences retain separate executions of the same object", {
+  skip: !nativeUvmSequences,
+}, () => {
+  const { recordedUvmSequenceRows } = require("../dist/verification-uvm-history");
+  const workspace = path.resolve(nativeUvmSequences);
+  const [complete, clipped] = callTraceMcp(workspace, [
+    ["wave_events", { path: "transactions.fsdb", kind: "transaction" }],
+    ["wave_events", { path: "transactions.fsdb", kind: "transaction", start: "14", end: "15" }],
+  ]);
+  const rows = recordedUvmSequenceRows(complete.events, complete.relations);
+  assert.deepEqual(rows.map(({ event, depth }) =>
+    [event.message, event.uvmSequence.kind, event.tick, event.endTick, depth]), [
+    ["request_sequence", "sequence", "2", "8", 0],
+    ["transfer", "item", "2", "8", 1],
+    ["parent_sequence", "sequence", "9", "13", 0],
+    ["child_sequence", "sequence", "10", "12", 1],
+    ["parent_sequence", "sequence", "13", "17", 0],
+    ["child_sequence", "sequence", "14", "16", 1],
+  ]);
+  assert.equal(rows[2].event.uvmSequence.objectId, rows[4].event.uvmSequence.objectId);
+  assert.notEqual(rows[2].event.nativeTransaction.id, rows[4].event.nativeTransaction.id);
+  assert.equal(rows[3].event.uvmSequence.objectId, rows[5].event.uvmSequence.objectId);
+  assert.ok(rows.every(row => !row.parentUnavailable && row.event.uvmSequence.sequencer === "sequencer"));
+  assert.ok(complete.relations.some(row => row.name === "ce_link"));
+  assert.deepEqual(recordedUvmSequenceRows(clipped.events, clipped.relations).map(({ event, depth }) =>
+    [event.tick, depth]), [["13", 0], ["14", 1]]);
+  const [child] = recordedUvmSequenceRows([rows[5].event], complete.relations);
+  assert.equal(child.parentUnavailable, true);
+});
+
 test("native VCS UVM transaction streams preserve relations and link to decoded TL-UL", {
   skip: !nativeUvmTransactions,
 }, () => {

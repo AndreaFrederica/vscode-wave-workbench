@@ -423,6 +423,20 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 离线录波带匹配的 `.wave-build.json` 时，Workbench 优先打开源码链的 SHA-256 与录波构建一致的声明。校验覆盖定位到声明前读取的编译单元源文件及 include 文件。候选源码有变动、缺少指纹或 include 无法解析时，导航菜单显示对应状态。
 
+用 VCS `+UVM_TR_RECORD` 录制自动事务后，打开对应波形并执行 **Browse Recorded UVM Sequences**。可读取整个 FSDB 或当前波形窗口。列表按 FSDB 父子关系展开序列和 sequence item，显示类、对象 ID、sequencer 和起止时间。同一个对象反复执行时，每次执行保留独立的事务 ID。可叠加属性条件，或按波形光标 A 查看该 tick 覆盖的执行。窗口外父记录可从当前记录的关系菜单按 ID 读取。
+
+选择执行后可跳到起止时间、沿父子关系导航、打开类声明或调用栈源码。选择 **Open FSDB transaction timeline** 会选中该次事务，并在对应波形上标记起止时间。原始属性可在 **Recorded attributes** 查看。
+
+暂停 VCS `launch.json` 会话后，执行 **Inspect Live UVM Sequence**，或从录波的序列执行选择 **Inspect matching live sequence**。Workbench 枚举当前可达的活序列句柄。同一对象的不同引用合并显示，同名对象按各自的句柄、sequencer 和当前对象 ID 显示。录波入口按类名和序列名筛选，同名项中优先显示与录波的 sequencer 名称一致的候选，由用户选择当前对象。
+
+在线列表可通过 **Show active sequences only** 筛选，或通过 **Enter a sequence handle** 直接读取完整句柄。**Set one-shot sequence method breakpoint** 在当前对象的选定方法上设置一次性断点，支持继承和重写的方法。直接使用暂停帧里的 `this` 可以查看当前序列、线程和类声明，也可用 **Find live sequence references** 查找其完整引用路径。
+
+选择 **Add sequence to Watch** 或 **Add sequencer to Watch** 可把选中的活对象加入 VS Code 原生 Watch。Watch 在每个暂停点按完整句柄重新求值，并可展开查看成员。sequencer 表达式通过序列的 `m_sequencer` 读取当前绑定。
+
+在线列表也会扫描定长数组、动态数组和队列中的序列句柄，并保留原始下标。扫描最多读取 256 个数组元素。VCS T-2022.06-SP2 的关联数组查询返回元素数量和对象值，读取单个对象仍需要键。可在 **Enter a sequence handle** 输入完整路径，包括负整数下标或带引号的字符串键。
+
+在 VCS 启动配置中设置 `"vcsRecordUvmSequenceThreads": true`，可记录进入 `start`、调度 `body` 和从 `start` 返回时的线程 ID。**Browse Live UVM Sequence Thread History** 显示当前会话最近 4096 条事件。也可从活序列的操作菜单打开该对象的记录。选择事件后，已打开的时域波形会将光标移到对应时间。回退或恢复检查点后再次前进时，新事件显示新的 Pass。
+
 在标准 `launch.json` 中使用 `"type": "wave-workbench-live"`、`"request": "launch"` 和 `"backend": "vcs-ucli"`，将 `program` 指向带反向调试选项的 `simv`。启动后可用 VS Code 的反向单步和反向继续，用 **VCS Simulation Checkpoints** 创建、查看及恢复检查点，也可从 RTL 源码位置执行 **Reverse Simulation to Source Line**。
 
 在 VCS 启动配置中启用 `"vcsUndoHistory": true` 后，从命令面板调用 **Undo Last Simulation Command** 和 **Redo Last Simulation Command**。Workbench 用 VCS 原生检查点保留当前会话最近八次移动及对应断点状态，同一 tick 内也能回到已保存的不同位置。开启此功能会保留可前向恢复的 VCS 检查点。撤销后执行新的仿真移动，会从当前位置记录新分支。正向运行可能先停在 VCS 报告的旧 active point。 保存仿真检查点时会同时保存撤销和重做位置。恢复配置继续启用 `vcsUndoHistory`，即可从保存时的位置使用两侧仍可恢复的记录。

@@ -2088,6 +2088,244 @@ test("VCS UCLI restores random state and a pending delayed NBA", {
 });
 
 const nativeUvmDebugDirectory = process.env.WAVE_TEST_VCS_NATIVE_UVM_DEBUG;
+const nativeUvmSequenceDirectory = process.env.WAVE_TEST_VCS_NATIVE_UVM_SEQUENCES;
+const nativeUvmSequenceCatalogDirectory = process.env.WAVE_TEST_VCS_UVM_SEQUENCE_CATALOG;
+test("VCS records distinct UVM sequence caller and body threads in callback order", {
+  skip: !nativeUvmSequenceCatalogDirectory,
+  timeout: 45000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-sequence-threads-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(20000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeUvmSequenceCatalogDirectory, "simv"), cwd: root,
+    vcsRecordUvmSequenceThreads: true,
+    plusargs: ["+UVM_TR_RECORD", "+UVM_VERDI_TRACE=UVM_AWARE+COMPWAVE"],
+  });
+  await request("configurationDone");
+  await request("waveRunToTime", { timeFs: "11000000" });
+  const { body: saved } = await request("waveCheckpoint");
+  const base = "vcs_uvm_transactions_tb.unnamed$$_0.";
+  const { body: first } = await request("waveVcsUvmSequence", { path: base + "nested" });
+  const { body: second } = await request("waveVcsUvmSequence", { path: base + "other" });
+  assert.notEqual(first.runtimeId, second.runtimeId);
+  const run = await request("waveRunToTime", { timeFs: "18000000" });
+  const stop = run.events.findLast(event => event.event === "stopped")?.body;
+  assert.equal(stop?.reason, "goto");
+  assert.ok(!stop.hitBreakpointIds?.length);
+  const history = async object => (await request("waveVcsUvmSequenceThreadHistory", { object })).body;
+  const original = await history(first.runtimeId);
+  assert.equal(original.enabled, true);
+  assert.equal(original.dropped, 0);
+  assert.deepEqual(original.events.map(row => [row.phase, row.tick]), [
+    ["start", "9"], ["body", "9"], ["end", "13"],
+    ["start", "13"], ["body", "13"], ["end", "17"],
+  ]);
+  const [enter, body, end, , nextBody] = original.events;
+  assert.equal(enter.thread, end.thread);
+  assert.notEqual(enter.thread, body.thread);
+  assert.notEqual(body.thread, nextBody.thread);
+  assert.notEqual((await history(second.runtimeId)).events[1].thread, body.thread);
+  await request("waveRestoreCheckpoint", saved);
+  assert.deepEqual(await history(first.runtimeId), original);
+  const { body: replayTarget } = await request("waveVcsUvmSequence", { path: base + "other" });
+  const { body: breakpoint } = await request("waveSetVcsUvmSequenceBreakpoint", { ...replayTarget, method: "body" });
+  const resumed = await request("continue");
+  const hit = resumed.events.findLast(event => event.event === "stopped")?.body;
+  assert.deepEqual(hit?.hitBreakpointIds, [breakpoint.id]);
+  assert.match(hit.description, /14 × 1ns/);
+  await request("waveRunToTime", { timeFs: "18000000" });
+  const observed = (await history(first.runtimeId)).events;
+  assert.deepEqual(observed.filter(row => row.pass === 1), original.events);
+  assert.deepEqual(observed.filter(row => row.pass === 2).map(row => [row.phase, row.tick]), [
+    ["end", "13"], ["start", "13"], ["body", "13"], ["end", "17"],
+  ]);
+});
+
+const nativeUvmSequenceArrays = process.env.WAVE_TEST_VCS_UVM_SEQUENCE_ARRAYS;
+test("VCS DAP discovers sequence array elements and binds explicit associative entries", {
+  skip: !nativeUvmSequenceArrays,
+  timeout: 120000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-sequence-arrays-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(90000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeUvmSequenceArrays, "simv"), cwd: root,
+    plusargs: ["+UVM_TR_RECORD", "+UVM_VERDI_TRACE=UVM_AWARE+COMPWAVE"],
+  });
+  await request("configurationDone");
+  await request("waveRunToTime", { timeFs: "9000000" });
+  const { body: catalog } = await request("waveVcsUvmSequenceCatalog");
+  for (const [name, suffix] of [
+    ["fixed_sequence", ".fixed_seq[-1]"],
+    ["dynamic_sequence", ".dynamic_seq[1]"],
+    ["queued_sequence", ".queued_seq[1]"],
+  ]) assert.ok(catalog.sequences.some(row => row.name === name && row.path.endsWith(suffix)));
+  assert.ok(catalog.arrayElements >= 8);
+  assert.ok(catalog.associativeArrays >= 2);
+  const fixed = catalog.sequences.find(row => row.name === "fixed_sequence");
+  const alias = (await request("waveVcsUvmSequence", {
+    path: fixed.path.replace(/\.fixed_seq\[-1\]$/, '.named_seq["alias"]'),
+  })).body;
+  assert.equal(alias.identity, fixed.identity);
+  const named = (await request("waveVcsUvmSequence", {
+    path: fixed.path.replace(/\.fixed_seq\[-1\]$/, '.named_seq["primary lane"]'),
+  })).body;
+  const sparse = (await request("waveVcsUvmSequence", {
+    path: fixed.path.replace(/\.fixed_seq\[-1\]$/, ".sparse_seq[-17]"),
+  })).body;
+  assert.deepEqual([named.name, sparse.name], ["named_sequence", "sparse_sequence"]);
+  for (const [sequence, time] of [[catalog.sequences.find(row => row.name === "dynamic_sequence"), 11], [named, 13]]) {
+    const point = (await request("waveSetVcsUvmSequenceBreakpoint", { ...sequence, method: "body" })).body;
+    const resumed = await request("continue");
+    const stop = resumed.events.find(({ event, body }) => event === "stopped" && body.hitBreakpointIds?.includes(point.id));
+    assert.ok(stop?.body.description.includes(time + " × 1ns"), JSON.stringify(resumed.events));
+    const receiver = (await request("waveVcsUvmSequence")).body;
+    assert.equal(receiver.identity, sequence.identity);
+    if (time === 11) {
+      // The next breakpoint request must obtain a fresh reference after moving.
+      Object.assign(named, (await request("waveVcsUvmSequence", { path: named.path })).body);
+    }
+    const live = (await request("waveVcsUvmSequence", { path: sequence.path })).body;
+    const { body: watch } = await request("waveVcsUvmSequenceWatch", live);
+    const { body: watched } = await request("evaluate", { expression: watch.expression, context: "watch" });
+    const { body: members } = await request("variables", { variablesReference: watched.variablesReference });
+    assert.equal(members.variables.find(row => row.name === "m_leaf_name")?.value, sequence.name);
+  }
+});
+
+test("VCS DAP lists same-name UVM objects separately and binds only the selected one", {
+  skip: !nativeUvmSequenceCatalogDirectory,
+  timeout: 70000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-sequence-catalog-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(50000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeUvmSequenceCatalogDirectory, "simv"),
+    plusargs: ["+UVM_TR_RECORD", "+UVM_VERDI_TRACE=UVM_AWARE+COMPWAVE"],
+  });
+  await request("configurationDone");
+  await request("waveRunToTime", { timeFs: "11000000" });
+  const catalog = (await request("waveVcsUvmSequenceCatalog")).body;
+  assert.equal(catalog.tick, "11");
+  const parents = catalog.sequences.filter(row => row.name === "parent_sequence");
+  assert.equal(parents.length, 2, JSON.stringify(catalog));
+  assert.notEqual(parents[0].identity, parents[1].identity);
+  assert.deepEqual(parents.map(row => row.sequencer).sort(), ["other_sequencer", "sequencer"]);
+  assert.equal(new Set(catalog.sequences.map(row => row.identity)).size, catalog.sequences.length);
+  const selected = parents.find(row => row.sequencer === "other_sequencer");
+  const sequenceWatch = (await request("waveVcsUvmSequenceWatch", selected)).body.expression;
+  const sequencerWatch = (await request("waveVcsUvmSequenceWatch", { ...selected, sequencer: true })).body.expression;
+  assert.equal(sequenceWatch, selected.path);
+  assert.equal(sequencerWatch, selected.path + ".m_sequencer");
+  const verifyWatch = async (threadId) => {
+    const { body: stack } = await request("stackTrace", { threadId });
+    for (const [expression, field, value] of [
+      [sequenceWatch, "m_leaf_name", "parent_sequence"],
+      [sequencerWatch, "m_name", "other_sequencer"],
+    ]) {
+      const { body: watched } = await request("evaluate", {
+        expression, context: "watch", frameId: stack.stackFrames[0]?.id,
+      });
+      assert.equal(watched.type, "VCS object");
+      const { body: members } = await request("variables", { variablesReference: watched.variablesReference });
+      assert.equal(members.variables.find(row => row.name === field)?.value, value);
+    }
+  };
+  await verifyWatch(1);
+  const { body: breakpoint } = await request("waveSetVcsUvmSequenceBreakpoint", { ...selected, method: "body" });
+  const resumed = await request("continue");
+  const stop = resumed.events.find(({ event, body }) => event === "stopped" && body.hitBreakpointIds?.includes(breakpoint.id));
+  assert.match(stop?.body.description ?? "", /14 × 1ns/);
+  const receiver = (await request("waveVcsUvmSequence")).body;
+  assert.equal(receiver.identity, selected.identity);
+  assert.equal(receiver.sequencer, "other_sequencer");
+  await verifyWatch(stop.body.threadId);
+  await assert.rejects(request("waveVcsUvmSequenceWatch", selected), /selection expired/);
+});
+
+test("VCS DAP binds sequence method breakpoints to a live object across nested calls", {
+  skip: !nativeUvmSequenceDirectory,
+  timeout: 60000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-sequence-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(20000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeUvmSequenceDirectory, "simv"),
+    plusargs: ["+UVM_TR_RECORD", "+UVM_VERDI_TRACE=UVM_AWARE+COMPWAVE"],
+  });
+  await request("configurationDone");
+  await request("waveRunToTime", { timeFs: "10000000" });
+  const pathToParent = "vcs_uvm_transactions_tb.unnamed$$_0.nested";
+  const parent = (await request("waveVcsUvmSequence", { path: pathToParent })).body;
+  assert.equal(parent.name, "parent_sequence");
+  assert.equal(parent.state, "Body");
+  assert.equal(parent.sequencer, "sequencer");
+  const child = (await request("waveVcsUvmSequence", { path: pathToParent + ".child" })).body;
+  assert.equal(child.name, "child_sequence");
+  assert.notEqual(parent.identity, child.identity);
+  const stops = new Map();
+  for (const method of ["start", "pre_start", "body", "pre_do"]) {
+    const { body } = await request("waveSetVcsUvmSequenceBreakpoint", { ...parent, method });
+    stops.set(method, body.id);
+  }
+  for (const method of ["pre_do", "start", "pre_start", "body"]) {
+    const resumed = await request("continue");
+    assert.ok(resumed.events.some(({ event, body }) => event === "stopped" &&
+      body.hitBreakpointIds?.includes(stops.get(method))), JSON.stringify(resumed.events));
+    const receiver = (await request("waveVcsUvmSequence")).body;
+    assert.equal(receiver.identity, parent.identity);
+    assert.ok(receiver.thread > 0);
+    const stack = (await request("stackTrace", { threadId: receiver.thread })).body.stackFrames;
+    assert.ok(stack.some(frame => frame.name.includes("::" + method)));
+  }
+  const receiver = (await request("waveVcsUvmSequence")).body;
+  const references = (await request("waveVcsObjectReferences", {
+    variablesReference: receiver.variablesReference,
+  })).body;
+  assert.ok(references.references.some(reference => reference.path === pathToParent));
+  await assert.rejects(request("waveSetVcsUvmSequenceBreakpoint", { ...parent, method: "body" }), /selection expired/);
+});
+
 test("VCS DAP stops once at the selected UVM common phase entry", {
   skip: !nativeUvmDebugDirectory,
   timeout: 30000,

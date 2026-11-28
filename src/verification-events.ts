@@ -13,7 +13,8 @@ import { assertionSamplePrefix, associateAssertionSamples, readAssertionSample, 
 import { assertionStagePrefix, readAssertionStage, type AssertionStage } from "./verification-assertion-stages";
 import type { LogWindow } from "./verification-log-index";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
-import { parseUvmFactorySnapshot, uvmHistoryStream, type UvmFactorySnapshot, type UvmHistoryStream } from "./verification-uvm-history";
+import { parseUvmFactorySnapshot, recordedUvmSequence, uvmHistoryStream,
+  type RecordedUvmSequence, type UvmFactorySnapshot, type UvmHistoryStream } from "./verification-uvm-history";
 
 export type VerificationBackend = (filename: string) => Backend;
 type ReadOptions = {
@@ -68,6 +69,7 @@ export interface VerificationEvent {
     "start" | "end"
   >;
   uvmHistory?: UvmHistoryStream;
+  uvmSequence?: RecordedUvmSequence;
   uvmFactorySnapshot?: UvmFactorySnapshot;
 }
 
@@ -742,6 +744,7 @@ async function readFsdbVerification(
         },
       ),
     );
+    const uvmSequence = recordedUvmSequence(entry.stream, attributes);
     events.push({
       kind: "transaction",
       path: entry.stream,
@@ -750,6 +753,7 @@ async function readFsdbVerification(
       ...timing(start, end ?? undefined, sourceScale),
       nativeTransaction: entry,
       ...(uvmHistory && { uvmHistory }),
+      ...(uvmSequence && { uvmSequence }),
       record: events.length + 1,
     });
   }
