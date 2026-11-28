@@ -6164,4 +6164,125 @@ VNC 从原清单和重建清单均打开 `source_tb.sv` 第 8 行。证据位于
 - [x] **桌面运行与归档。** VNC 从标准 `launch.json` 运行 VCS，从集合浏览器选中嵌套 `gain`，在线和重开工程的变化列表都显示 3 ns 的正值、负值和缺口。
 - [ ] **覆盖边界。** 实数轨道在加入时通过可读样本确定类型。已有实时采集目标在恢复检查点时保留该类型。若加入时尚无该成员，已出现的实数数值可保存在文本轨道中。采集覆盖配置的源码观测行。特殊键的整体对象或结构体仍需结构化波形展示。
 
-证据位于 `/tmp/ww-vpi-assoc-real.Z5Sndo`，见 `focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。类型检查、构建和 2 项真实 VCS 定向回归通过。
+证据位于 `/tmp/ww-vpi-assoc-real.Z5Sndo`，见 `focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。类型检查、构建和 2 项真实 VCS 定向回归通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 355 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 720
+
+- [x] **特殊关联键的对象与结构体轨道。** 集合浏览器列出整个类对象、嵌套结构体及其字段。选中整体轨道时，VPI 逐字段读取并保持结构层次。实数以全精度十进制保存，四态向量保留 X/Z，字符串保留引号及反斜杠。真实 VCS 定向测试同时采集对象、结构体和独立实数轨道。3 ns 的三次字段更新和键删除按顺序记录，5 ns 复建同名键后继续采集。检查点重跑及两份离线 VCD 与采样记录一致。
+- [x] **桌面运行与归档。** VNC 从标准 `launch.json` 启动 VCS，在集合浏览器选中 `sample` 整体轨道。3 ns 的有序事件列表依次显示三份结构体快照和键删除产生的缺口。保存并重开 `.waveproj` 后，四项与在线列表逐条一致。见 `final-desktop/verified.json` 和 `final-desktop/offline-ordered.png`。
+- [x] **继承与引用状态。** VCS 夹具中的类快照包含继承字段。赋值为 `null` 的引用、指向已展开祖先的自引用，以及删除关联键产生的缺口各有独立表示。自引用记录指向快照中的对应祖先路径。3 ns 先记录自引用、随后记录空引用，5 ns 删除键时才显示不可用。见 `reference-identity/run.log` 和 `final-focused.log`。
+- [x] **原生接口边界。** Verdi《SVTB Interactive Simulation Debug User Guide》第 192 页列出交互转储的关联数组限制及类对象成员展开限制。VCS VPI 探针读取类句柄得到模拟器引用值，该值不描述字段。对非 packed 结构体请求原生值报错。逐成员读取可得到同一对象当时的结构与值，见 `/tmp/ww-vpi-assoc-real.Z5Sndo/compound-probe/run.log`。
+- [ ] **覆盖边界。** 整体轨道记录已配置的源码观测位置，并依赖 VCS 链接更新后的 Workbench VPI 库。单条记录最多遍历 128 个成员、8 层，编码上限 16 KiB，截断会标记。整个容器的持续写入和各类复合成员的展开仍待核对。动态数组探针在 3 ns 的语句入口能分别读取 1、7，随后打印 9。同一位置登记的零延迟、读写同步、只读同步、槽末四类 VPI 回调都只读到 9，见 `callbacks/source-stop.log`。
+- [ ] **自动语句观测。** VCS 的 `cbStmt` 探针在 3 ns 先后观察到动态数组元素的 1、7、9。两个 `fork` 分支的末条阻塞写入在下一条分支及 `join` 后读到。全局登记 `cbEndOfThread` 返回空句柄。同一元素的两条 NBA 各触发两次语句回调，第二轮依次读到 9 和中间值 11，槽末读到 14。第一次 `cbNBASynch` 仍读到 9。模块内类的构造器和方法可通过 `vpiClassDefn`、`vpiMethods` 取得可登记回调的语句。方法内两次阻塞写入也可逐条观测。自动采集需结合语句和采样阶段，继续验证包内类、不同实例与无后继语句的线程。见 `statements/run.log`、`statement-threads/run.log`、`statement-multi-nba/run.log` 和 `statement-methods/run.log`。
+
+证据位于 `/tmp/ww-vpi-aggregate.zWWL4B`。类型检查、插件构建、VCS 构建和三项真实 VCS 定向回归通过，见 `final-typecheck.log`、`final-ts-build.log`、`final-aggregate/build.log`、`final-references/build.log` 和 `final-focused.log`。
+
+含真实 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归首轮通过 350 项，跳过 413 项。六项失败在修正输入后分别复跑通过。其中 Verilator 的五项使用新生成的设计树及本机改版 Vide `target/release/vide`，VCS 的一项使用重新链接 Workbench VPI 库的仿真构建。合计验证 356 项通过。默认自动找到的 VS Code 扩展内较早的 Vide server 在提交基线和当前版本均无法恢复该用例的反相源边沿。见 `final-node.log`、`clock-vide-release.log`、`collection-retry.log` 和 `baseline/baseline-clock.log`。
+
+### 长期对齐批次 721
+
+- [x] **VCS 集合自动采样。** 在暂停的仿真中选择集合成员或快照轨道，由 Workbench 在所属模块内登记 VPI 语句回调并补采时间槽末值。真实 VCS 夹具保留同一 tick 的实数赋值、结构体更新和键删除。5 ns 键重新出现后继续记录。恢复检查点重新绑定采集，重跑产生同样顺序，VCD 归档保留对应观测模块。
+- [x] **模块内类方法与非阻塞写入。** 类中的动态数组在 3 ns 经两条阻塞写入从 1 更新为 7、9，随后两条 NBA 更新为 11、14。队列插入再删除队首，分别读取 `second`、`first`。定向测试核对同 tick 的完整观测顺序。
+- [x] **桌面与归档。** VNC 从标准 `launch.json` 启动 VCS，在集合浏览器选择 `sample` 和 **Automatic statement sampling**。保存并重开工程后，3 ns 的三次写入和删除缺口与在线波形一致。清单记录观测模块名。见 `/tmp/ww-collection-auto.F0Uq2N/desktop/verified.json` 和 `desktop/offline-ordered.png`。
+- [ ] **覆盖边界。** 原生监视范围是目标所属模块及其生成块、模块内例程和类方法。自动采样需要可登记的语句或槽末观测才能捕获变化。跨模块写入、包内方法、DPI 写入和更多调度顺序仍需验证。当前上限为 16 个模块，每模块 4096 个语句回调。手工源码观测可用于已知的写后位置。
+
+证据位于 `/tmp/ww-collection-auto.F0Uq2N`。类型检查、构建和五项真实 VCS 定向测试通过，见 `focused.log`。包内类能力探针通过 `vpiPackage` 和 `vpiMethods` 注册语句回调，在方法内读到了同 tick 的中间值 7。另一个探针从类变量的 `vpiTypespec` 取得类定义，从类定义的 `vpiScope` 取得所属包。接入时仍需处理同一类方法被多个实例调用及对象类型变化。见 `package-probe/run.log` 和 `package-identity/run.log`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 358 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 722
+
+- [x] **包内类方法及继承。** 自动集合采样通过被监视对象的声明类型和实际类型找到相关类定义，登记方法及基类方法的语句回调。用 VCS 验证两个实例执行同一方法时分别记录各自的动态数组更新。数组化子模块 `child[0]` 绑定到具体模块实例，归档中保留该范围。
+- [x] **子类替换及检查点。** 基类句柄换绑到派生对象后，波形在同一个 5 ns tick 记录 20、21、2、3、22，覆盖对象替换、虚方法及继承方法。恢复检查点再运行得到相同历史。VNC 从标准 `launch.json` 打开集合浏览器，自动采样、归档及重开工程后，五条记录顺序一致。
+- [x] **跨模块调用的观测边界。** 独立 VCS 夹具从外部模块调用已绑定的包内方法，自动记录 4 ns 的 2、3。另一条外部进程在 6 ns 直接通过层次路径写入 31、32，本次自动采样没有收到这两次写入。外部赋值可以从 VPI 的语句文本还原，`vpiLhs` 返回空句柄。见 `crossing/through-writes.log` 和 `crossing-lhs/probe.log`。
+- [ ] **覆盖边界。** 新运行时类型在采样范围内下一条可观测语句处绑定。对象赋给选定句柄之前的构造过程、多条变化之间缺少 VPI 观测点的写入、包级自由函数和 DPI 内部更新仍需核查。每个模块范围最多登记 64 个类定义，语句回调总上限沿用批次 721。
+
+证据位于 `/tmp/ww-package-collection.S1yVqs`，见 `probe.log`、`focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 359 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 723
+
+- [x] **跨模块层次写入。** 自动采样在 VCS 已展开的层次中定位指向选定集合的直接赋值，并在相关写入点登记观察。VCS 对动态索引的左值句柄重复了目标模块前缀，语句反编译则保留正确路径。VPI 未列出夹具中的自动 task，但从实际调用可取得它的语句体。见 `trace/detail.log` 和 `trace/task-rels.log`。
+- [x] **同 tick 顺序、实例隔离与回放。** 真实 VCS 中外部 task 在 6 ns 对顶层对象写入 31、32，对 `child[0]` 提交两次 NBA，依次为 41、42。`child[1]` 无额外变化。检查点重跑得到相同序列。VNC 从标准 `launch.json` 自动采样，归档重开后逐条对照 31 和 32。
+- [ ] **覆盖边界。** 跨模块识别覆盖可还原为完整层次路径的过程赋值、模块例程和可解析的 task 调用。真实 VCS 探针可沿赋值右侧表达式取得函数定义及其语句体，该入口及动态别名和 DPI 写入仍待接入。扫描以 100000 个层次和语句节点、16384 个候选写入点和 4096 个例程为上限，达到上限时会报告部分覆盖。见 `function-probe/probe.log`。
+
+证据位于 `/tmp/ww-external-collection.3kQ79S`，见 `focused.log`、`cc-check.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 359 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 724
+
+- [x] **沿表达式追踪外部函数写入。** 自动集合采样沿 VPI 操作数、调用参数和条件关系定位函数体。真实 VCS 在 7 ns 保留赋值右侧嵌套 `$signed` 调用产生的 71、72，在 8 ns 保留 task 实参中的函数对 `child[0]` 写入的 81、82，在 9 ns 保留 `if` 条件调用产生的 91、92。`child[1]` 未产生额外变化。
+- [x] **检查点与归档。** 还原检查点后，测试逐条核对三个 tick 的写入顺序。VNC 从标准 `launch.json` 采集，重开归档后逐条对照 7 ns 的 71 和 72。见 `focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。
+- [ ] **覆盖边界。** 当前覆盖赋值右侧、函数及 task 参数和 VPI 可解析的条件表达式。选择器夹具中，VCS 将 `lookup[write_selector()]` 表示为变量，在 `vpiIndex` 关系上提供函数调用。选择器关系和动态别名仍待接入。DPI 探针用 `vpi_put_value` 写入 111、112，仿真读回 112，集合和元素的 `cbValueChange` 注册均返回空句柄。这种 C 函数内部写入仍需要独立观测入口。例程、语句及表达式遍历受现有扫描上限约束。见 `selector-probe/index.log` 和 `dpi-probe/probe.log`。
+
+证据位于 `/tmp/ww-collection-expressions.Rpdsdm`。VPI 本地构建在 `-Wall -Wextra` 下无警告。见 `cc-check.log`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 359 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 725
+
+- [x] **多维选择器及位切片。** 自动集合采样遍历 VPI 提供的多维 `vpiIndex` 迭代器，检查赋值两侧，并沿位切片的父对象、边界或基址查找调用。真实 VCS 在 10 ns 保留两个维度各自的函数写入，在 11 ns 保留左侧索引函数的写入，在 12 ns 保留位切片基址函数的写入。检查点重跑逐条匹配，未选中的同型子模块保持其原有事件序列。
+- [x] **VCS 句柄与归档。** 两个数组下标函数由 `vpiIndex` 迭代器返回，单独查询 `vpiIndex` 得到空句柄。VCS 在此夹具用 `vpiPartSelect` 表示带 `+:` 的切片，并通过 `vpiLeftRange` 提供基址函数。VNC 以标准 `launch.json` 采集，重开归档逐条对照 12 ns 的 131、132。见 `probe/slice.log`、`focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。
+- [ ] **动态别名和 DPI。** 实参直接绑定集合元素的 `ref` 探针可写入同一 task 的两个调用点。VCS 未在 `vpiArgument` 中返回集合实参，但调用反编译文本保留了两个实际路径。写入语句运行时，`vpiLhs` 仍指向形参，`vpiActual` 返回空句柄。同 tick 中间值仍待接入。DPI 内部写入保留批次 724 记录的回调限制。见 `ref-probe/probe.log`。
+
+证据位于 `/tmp/ww-collection-selectors.VKV8ep`。VPI 本地构建在 `-Wall -Wextra` 下无警告，见 `cc-check.log`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 359 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 726
+
+- [x] **跨模块 `ref` 实参。** 自动集合采样从 VCS 的调用反编译文本读取层次路径，按 VPI 形参顺序识别可写入参数，并在例程的语句回调处采样。真实 VCS 对使用位置实参的 task 保留 13 ns 的 141、142，对同一 task 使用反序命名实参时在 `child[0]` 保留 14 ns 的 151、152。赋值表达式内的 `ref` 函数在 15 ns 保留 161、162。其他集合没有多余事件。
+- [x] **检查点与桌面归档。** 检查点重跑逐条匹配上述事件。VNC 通过标准 `launch.json` 采集，重开归档后逐条对照 13 ns 的 141、142。见 `focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。
+- [ ] **传递绑定和 DPI。** 直接绑定依赖 VCS 可读取的调用文本。真实 VCS 探针把 `ref` 形参再传给内层 task 后，当前只采到槽末的 142 和 152，中间值仍待接入。DPI 内部写入保留批次 724 的回调限制。见 `probe/probe.log` 和 `forwarding-probe/capture.log`。
+
+证据位于 `/tmp/ww-collection-ref.znc1Ts`。VPI 本地构建在 `-Wall -Wextra` 下无警告，见 `cc-check.log`。
+
+VCS 将本例中的 `ref` 和 `inout` 都通过 `vpiInout` 报告。采样时读取实际集合元素。把夹具的 task 改为 `inout` 后，轨道只记录返回时复制回集合的 142、152。见 `inout-probe/capture.log`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 359 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 727
+
+- [x] **跨例程转传 `ref`。** 自动集合采样按例程及形参追踪转传关系并在内层语句处采样，波形仍读取原集合路径。真实 VCS 覆盖两级 task 转传、形参改名、命名实参与位置实参混用，以及函数调用转传。13、14、15 ns 的每组两次写入都在检查点重跑后逐条一致。其他集合维持各自的事件序列。递归转传的独立 VCS 探针也保留了中间值。见 `focused.log` 和 `recursive-probe/capture.log`。
+- [x] **桌面归档。** VNC 通过标准 `launch.json` 采集，重开归档后逐条对照经内层 task 写入的 13 ns 的 141、142。见 `desktop/verified.json` 和 `desktop/offline-ordered.png`。
+- [ ] **覆盖边界。** 转传跟踪依赖 VCS 能定位被调用例程并给出以形参为根的实参路径。无法解析的动态别名仍待核查。DPI 内部通过 VPI 写集合元素时，回调限制见批次 724。
+
+证据位于 `/tmp/ww-collection-forwarding.tMng7X`。VPI 本地构建在 `-Wall -Wextra` 下无警告，见 `cc-check.log`。
+
+DPI 导出的 HDL task 探针写入 111、112，VCS 在 HDL 侧读回 112。自动采样未发现该例程，`vpiTask` 迭代没有列出它。按完整路径查找则可取得 task 和语句句柄并登记回调，第二次进入语句时能读到 111。例程发现和采样接入仍待实现。见 `dpi-export-probe/capture.log`、`dpi-export-probe/native.log` 和 `dpi-export-probe/introspection/probe.log`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 359 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 728
+
+- [x] **发现 DPI 导出的 HDL 例程。** VCS 的 `vpiTaskFunc` 迭代器同时提供普通和导出的 task、函数。本例的 `vpiTask` 与 `vpiFunction` 迭代器均为空。Workbench 使用组合关系发现所属模块例程，也把跨模块写入纳入现有扫描范围。见 `mixed/discover.log`。
+- [x] **同 tick 写入与检查点。** 真实 VCS 夹具在 2 ns 两次调用导出的 task，跨模块集合按序收到 111、112。3 ns 两次调用导出的函数，例程所在模块的集合按序收到 211、212。两个轨道在检查点重跑后逐条一致。VNC 从标准 `launch.json` 采集并重开归档，2 ns 的两个事件均可见。见 `focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。
+- [ ] **覆盖边界。** 单条跨模块赋值的导出 task 在本机 VCS 反向调试构建中只收到第一次语句回调，两次调用的最终值可在槽末观察。直接在 task 句柄上登记 `cbStmt` 返回空句柄。带独立检查语句的版本可收到两次赋值回调。C 代码直接写集合仍受批次 724 记录的限制。见 `cross-probe/task-callback.log`、`diagnostic/assignment-only.log` 和 `inspect.log`。
+
+证据位于 `/tmp/ww-collection-dpi.YZNS0a`。VPI 本地构建在 `-Wall -Wextra` 下无警告，见 `cc-check.log`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 360 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 729
+
+- [x] **C 侧立即写入采样。** VCS PLI 探针允许在 C 写入实际提交后采集当前启用的集合轨道。真实 VCS 夹具在同一 DPI 调用内对动态数组元素连续执行两次 `vpi_put_value(..., vpiNoDelay)`，4 ns 记录 121、122。检查点重跑逐条一致，导出的 HDL task 和函数仍保留各自的事件。见 `focused.log`。
+- [x] **桌面归档。** VNC 通过标准 `launch.json` 采集，重开归档后逐条核对 4 ns 的 121、122。见 `desktop/verified.json` 和 `desktop/offline-ordered.png`。
+- [ ] **覆盖边界。** 直接写入需要 C 侧在每次提交后调用探针。移除探针调用的对照夹具仍通过 HDL 末值校验，在线轨道在原始运行和检查点重跑均没有 4 ns 的事件。动态数组元素探针使用 `vpiInertialDelay`、`vpiTransportDelay` 和 `vpiPureTransportDelay` 时，本机 VCS 均返回错误，HDL 值未更新。其他延时提交入口及无法改动的 C 写入方仍待核查。见 `control.log` 和 `delayed-probe/modes.log`。
+
+证据位于 `/tmp/ww-collection-c-write.VXcXuI`。VPI 本地构建在 `-Wall -Wextra` 下无警告，见 `cc-check.log`。
+
+另一个 VCS 探针通过 `cbAfterDelay` 安排 C 回调，在回调内执行两次立即写入并逐次采样。原始运行和检查点重跑在 5 ns 都保留了 121、122，回调排入队列后的检查点也得到同样结果。见 `callback.log` 和 `callback-pending.log`。
+
+集中回归使用本机改版 Vide 和真实 Verdi、VCS、Verilator、OpenTitan、Nova 夹具，通过 360 项，失败 0 项，跳过 413 项。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 730
+
+- [x] **链接期捕获 C 侧立即写入。** 可选的 VCS 链接封装将 `vpi_put_value` 交给模拟器，并在成功的立即写入后采样当前启用的集合轨道。独立编译的静态归档只引用 VCS API。接入封装后，真实 VCS 检查点重跑逐条保留 4 ns 的 121、122。VNC 从标准 `launch.json` 采集，重开归档后也读到两个事件。见 `wrapped/archive-symbols.log` 和 `desktop/verified.json`。
+- [x] **原写入失败诊断。** 对照探针尝试写入只读参数，原生及封装调用方都收到相同严重级别和空返回句柄。见 `diagnostics/baseline/native.log` 和 `diagnostics/wrapped/native.log`。
+- [ ] **覆盖边界。** 该封装适用于由本次链接器重定向的调用。预先链接的 `.so` 对照夹具仍能写入，在线波形没有 4 ns 的事件。延时写入仍需可观测的实际提交点。见 `shared-control.log` 和 [GNU ld 的 `--wrap` 说明](https://sourceware.org/binutils/docs/ld/Options.html#index-_002d_002dwrap_003dsymbol)。
+
+证据位于 `/tmp/ww-collection-link-wrap.4Zaiwm`。
+
+集中回归通过 361 项，失败 0 项，跳过 413 项。原有 C 侧探针和链接封装的两条回放测试均通过。见 `node.log` 和 `node.exit`。

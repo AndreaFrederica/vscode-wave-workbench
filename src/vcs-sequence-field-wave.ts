@@ -16,12 +16,15 @@ export class VcsSequenceFieldWave {
   private bytes = 0;
   private kinds = new Map<string, WaveChannelKind>();
   private sourceSamples = new Map<string, { file: string; line: number }[]>();
+  private statementSamples = new Map<string, string>();
 
   kind(path: string) { return this.kinds.get(path) ?? "digital"; }
   registerSourceSamples(path: string, points: { file: string; line: number }[]) {
     this.sourceSamples.set(path, points);
   }
   sourceObservations() { return Object.fromEntries(this.sourceSamples); }
+  registerStatementSamples(path: string, scope: string) { this.statementSamples.set(path, scope); }
+  statementObservations() { return Object.fromEntries(this.statementSamples); }
 
   get closed() { return this.state === "exited" || this.state === "error"; }
 

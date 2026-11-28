@@ -2454,12 +2454,16 @@ test("VCS discovers nested real members of escaped associative keys and preserve
   });
   const gain = tracks.find(track => track.path.endsWith(".sample.gain"));
   const fraction = tracks.find(track => track.path.endsWith(".sample.fraction"));
+  const parent = tracks.find(track => track.kind === "CLASS");
+  const sample = tracks.find(track => track.path.endsWith(".sample"));
   assert.equal(gain?.kind, "REAL");
   assert.equal(fraction?.kind, "REAL");
+  assert.equal(sample?.kind, "STRUCT");
+  assert.equal(parent?.path, sample.path.slice(0, -".sample".length));
   const source = path.resolve(__dirname, "fixtures/trace/vcs_collection_escaped_real_tb.sv");
   const sampleAt = [19, 20, 21, 22, 25].map(line => ({ file: source, line }));
   const { signals } = await session.request("waveVcsCaptureCollectionElements", {
-    elements: [gain.path, fraction.path], sampleAt,
+    elements: [gain.path, fraction.path, parent.path, sample.path], sampleAt,
   });
   const { checkpoint } = await session.request("waveCheckpoint", {});
   await go(6);
@@ -2472,7 +2476,9 @@ test("VCS discovers nested real members of escaped associative keys and preserve
     await exportLiveCapture(capture, file, AbortSignal.timeout(5000));
     const metadata = await backend.request("open", { path: file });
     const rows = signals.map(name => metadata.signals.find(row => row.scope + "." + row.name === name));
-    assert(rows.every(row => row?.real));
+    assert.deepEqual(rows.map(row => row?.real ?? false), [true, true, false, false]);
+    assert.equal(rows[2].text, true);
+    assert.equal(rows[3].text, true);
     const ids = rows.map(row => row.id);
     const result = await backend.request("query", {
       signals: ids, start: "1", end: "6", preserveSameTick: true,
@@ -2481,7 +2487,234 @@ test("VCS discovers nested real members of escaped associative keys and preserve
     assert.deepEqual(values(ids[0]), [["1", -0.12345678901234566], ["3", 1.2345678901234567],
       ["3", -1.2345678901234567], ["3", "nan"], ["5", 0.375]]);
     assert.deepEqual(values(ids[1]), [["1", 0.125], ["3", 0.625], ["3", "nan"], ["5", 0.125]]);
+    const record = (gain, fraction) => ({
+      count: "'b00000000000000000000000000000010", gain, fraction,
+      state: "'b01xz", label: 'label with "quote" and \\slash',
+    });
+    const snapshots = [
+      ["1", record("-0.12345678901234566", "0.125")],
+      ["3", record("1.2345678901234567", "0.125")],
+      ["3", record("-1.2345678901234567", "0.125")],
+      ["3", record("-1.2345678901234567", "0.625")],
+      ["3", "<unavailable>"],
+      ["5", record("0.375", "0.125")],
+    ];
+    const decode = (id) => result[id].events.map(([tick, value]) =>
+      [tick, value === "<unavailable>" ? value : JSON.parse(value)]);
+    assert.deepEqual(decode(ids[3]), snapshots);
+    assert.deepEqual(decode(ids[2]), snapshots.map(([tick, sample]) =>
+      [tick, typeof sample === "string" ? sample : { sample }]));
   }
+});
+
+test("VCS automatically samples ordered collection changes and rebinds after a checkpoint", {
+  skip: !process.env.WAVE_TEST_VCS_AUTO_COLLECTION_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-auto-collection-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_AUTO_COLLECTION_PROGRAM });
+  await session.request("configurationDone", {});
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await go(1);
+  const scope = "vcs_collection_escaped_real_tb";
+  const { tracks } = await session.request("waveVcsDiscoverCollectionElements", { path: scope + ".slots" });
+  const gain = tracks.find(track => track.path.endsWith(".sample.gain"));
+  const sample = tracks.find(track => track.path.endsWith(".sample"));
+  const { signals: [real, aggregate] } = await session.request("waveVcsCaptureCollectionElements", {
+    elements: [gain.path, sample.path], observation: "statements",
+  });
+  const { checkpoint } = await session.request("waveCheckpoint", {});
+  await go(6);
+  const forward = session.sequenceFieldWave;
+  await session.request("waveRestoreCheckpoint", { checkpoint });
+  await go(6);
+  const replay = session.sequenceFieldWave;
+  assert.notEqual(replay.pass, forward.pass);
+  for (const capture of [forward, replay]) {
+    const changes = path => capture.readAfter(0, 100).flatMap(({ tick, values }) =>
+      values[path] === undefined ? [] : [[tick, values[path]]]);
+    assert.deepEqual(changes(real), [
+      ["1", "-0.12345678901234566"], ["3", "1.2345678901234567"], ["3", "-1.2345678901234567"],
+      ["3", "nan"], ["5", "0.375"],
+    ]);
+    assert.deepEqual(changes(aggregate).map(([tick, value]) =>
+      [tick, value === "<unavailable>" ? value : JSON.parse(value).fraction]),
+    [["1", "0.125"], ["3", "0.125"], ["3", "0.125"], ["3", "0.625"], ["3", "<unavailable>"], ["5", "0.125"]]);
+    const metadata = await exportLiveCapture(capture, path.join(root, "pass-" + capture.pass + ".vcd"),
+      AbortSignal.timeout(5000));
+    assert.deepEqual(metadata.statementObservations, { [real]: scope, [aggregate]: scope });
+    assert.equal(metadata.sourceObservations, undefined);
+  }
+});
+
+test("VCS statement sampling follows collection writes in class methods and NBA updates", {
+  skip: !process.env.WAVE_TEST_VCS_AUTO_COLLECTION_METHODS_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-collection-statements-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_AUTO_COLLECTION_METHODS_PROGRAM });
+  await session.request("configurationDone", {});
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await go(1);
+  const scope = "vcs_collection_statements_tb";
+  const { signals: [array, queue] } = await session.request("waveVcsCaptureCollectionElements", {
+    elements: [scope + ".item.values[0]", scope + ".item.queue[0]"], observation: "statements",
+  });
+  await go(4);
+  const changes = path => session.sequenceFieldWave.readAfter(0, 100).flatMap(({ tick, values }) =>
+    values[path] === undefined ? [] : [[tick, JSON.parse(values[path])]]);
+  assert.deepEqual(changes(array).map(([tick, value]) => [tick, Number.parseInt(value.slice(2), 2)]),
+    [["1", 1], ["3", 7], ["3", 9], ["3", 11], ["3", 14]]);
+  assert.deepEqual(changes(queue), [["1", "first"], ["3", "second"], ["3", "first"]]);
+});
+
+test("VCS collection sampling preserves forwarded ref writes through replay", {
+  skip: !process.env.WAVE_TEST_VCS_AUTO_COLLECTION_PACKAGE_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-collection-package-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_AUTO_COLLECTION_PACKAGE_PROGRAM });
+  await session.request("configurationDone", {});
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await go(1);
+  const scope = "vcs_collection_package_tb";
+  const childScope = scope + ".child[0]";
+  const otherChildScope = scope + ".child[1]";
+  const elements = [scope + ".item", scope + ".other", childScope + ".item", otherChildScope + ".item"]
+    .map(path => path + ".values[0]");
+  const { signals } = await session.request("waveVcsCaptureCollectionElements", {
+    elements, observation: "statements",
+  });
+  const { checkpoint } = await session.request("waveCheckpoint", {});
+  await go(16);
+  const forward = session.sequenceFieldWave;
+  await session.request("waveRestoreCheckpoint", { checkpoint });
+  await go(16);
+  const replay = session.sequenceFieldWave;
+  assert.notEqual(replay.pass, forward.pass);
+  for (const capture of [forward, replay]) {
+    const changes = path => capture.readAfter(0, 100).flatMap(({ tick, values }) =>
+      values[path] === undefined ? [] : [[tick, Number.parseInt(JSON.parse(values[path]).slice(2), 2)]]);
+    assert.deepEqual(changes(signals[0]), [
+      ["1", 1], ["3", 7], ["3", 9], ["4", 2], ["4", 3],
+      ["5", 20], ["5", 21], ["5", 2], ["5", 3], ["5", 22], ["6", 31], ["6", 32],
+      ["7", 71], ["7", 72], ["9", 91], ["9", 92],
+      ["10", 101], ["10", 102], ["12", 131], ["12", 132],
+      ["13", 141], ["13", 142], ["15", 161], ["15", 162],
+    ]);
+    assert.deepEqual(changes(signals[1]), [["1", 1], ["3", 7], ["3", 9]]);
+    assert.deepEqual(changes(signals[2]), [
+      ["1", 1], ["4", 2], ["4", 3], ["6", 41], ["6", 42], ["8", 81], ["8", 82],
+      ["10", 111], ["10", 112], ["11", 121], ["11", 122],
+      ["14", 151], ["14", 152],
+    ]);
+    assert.deepEqual(changes(signals[3]), [["1", 1], ["4", 2], ["4", 3]]);
+    const metadata = await exportLiveCapture(capture, path.join(root, "pass-" + capture.pass + ".vcd"),
+      AbortSignal.timeout(5000));
+    assert.deepEqual(metadata.statementObservations, {
+      [signals[0]]: scope, [signals[1]]: scope, [signals[2]]: childScope, [signals[3]]: otherChildScope,
+    });
+  }
+});
+
+for (const [description, program] of [
+  ["instrumented C writes", process.env.WAVE_TEST_VCS_AUTO_COLLECTION_DPI_PROGRAM],
+  ["link-wrapped C writes", process.env.WAVE_TEST_VCS_AUTO_COLLECTION_DPI_WRAP_PROGRAM],
+  ["shared-library C writes", process.env.WAVE_TEST_VCS_AUTO_COLLECTION_DPI_SHARED_PROGRAM],
+]) test("VCS collection sampling preserves DPI export and " + description + " through replay", {
+  skip: !program,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-collection-dpi-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program });
+  await session.request("configurationDone", {});
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const scope = "vcs_collection_dpi_exports_tb";
+  await go(1);
+  const { signals } = await session.request("waveVcsCaptureCollectionElements", {
+    elements: [scope + ".values[0]", scope + ".exporter.values[0]"], observation: "statements",
+  });
+  const { checkpoint } = await session.request("waveCheckpoint", {});
+  await go(5);
+  const forward = session.sequenceFieldWave;
+  await session.request("waveRestoreCheckpoint", { checkpoint });
+  await go(5);
+  const replay = session.sequenceFieldWave;
+  assert.notEqual(replay.pass, forward.pass);
+  for (const capture of [forward, replay]) {
+    const changes = signal => capture.readAfter(0, 100).flatMap(({ tick, values }) =>
+      values[signal] === undefined ? [] : [[tick, Number.parseInt(JSON.parse(values[signal]).slice(2), 2)]]);
+    assert.deepEqual(changes(signals[0]), [["1", 10], ["2", 111], ["2", 112], ["4", 121], ["4", 122]]);
+    assert.deepEqual(changes(signals[1]), [["1", 20], ["3", 211], ["3", 212]]);
+  }
+});
+
+test("VCS collection snapshots distinguish null, recursive, and deleted references", {
+  skip: !process.env.WAVE_TEST_VCS_ESCAPED_REFERENCES_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-escaped-references-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_ESCAPED_REFERENCES_PROGRAM });
+  await session.request("configurationDone", {});
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await go(1);
+  const { tracks } = await session.request("waveVcsDiscoverCollectionElements", {
+    path: "vcs_collection_escaped_references_tb.slots",
+  });
+  const parent = tracks.find(track => track.kind === "CLASS");
+  const source = path.resolve(__dirname, "fixtures/trace/vcs_collection_escaped_references_tb.sv");
+  const { signals: [signal] } = await session.request("waveVcsCaptureCollectionElements", {
+    elements: [parent.path], sampleAt: [19, 20, 23].map(line => ({ file: source, line })),
+  });
+  await go(6);
+  const bits = number => "'b" + number.toString(2).padStart(32, "0");
+  const record = { inherited: bits(37), value: bits(10) };
+  const samples = session.sequenceFieldWave.readAfter(0, 50)
+    .filter(({ values }) => values[signal] !== undefined)
+    .map(({ tick, values }) => [tick, values[signal] === "<unavailable>" ? values[signal] : JSON.parse(values[signal])]);
+  assert.deepEqual(samples, [
+    ["1", { ...record, pointer: null }],
+    ["3", { ...record, pointer: { $ref: "$" } }],
+    ["3", null],
+    ["5", "<unavailable>"],
+  ]);
 });
 
 test("VCS archives UVM string and object reference changes alongside RTL", {

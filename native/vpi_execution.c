@@ -4058,20 +4058,14 @@ static void watch_assignment(vpiHandle object, const char *scope) {
     ++statement_count;
 }
 
-static void visit_statement(vpiHandle statement, const char *scope, unsigned depth) {
-    if (!statement || failed) return;
+static void visit_statement(vpiHandle statement, void *context, unsigned depth,
+                            void (*visit)(vpiHandle, void *)) {
+    if (!statement) return;
     if (depth == MAX_STATEMENT_DEPTH) {
-        recording_failed("statement nesting exceeds the callback budget", scope);
+        visit(NULL, context);
         return;
     }
     switch (vpi_get(vpiType, statement)) {
-    case vpiForce:
-    case vpiRelease:
-        if (record_overrides && !live) watch_assignment(statement, scope);
-        break;
-    case vpiAssignment:
-        watch_assignment(statement, scope);
-        break;
     case vpiBegin:
     case vpiNamedBegin:
     case vpiFork:
@@ -4080,19 +4074,20 @@ static void visit_statement(vpiHandle statement, const char *scope, unsigned dep
         if (!iterator) break;
         vpiHandle child;
         while ((child = vpi_scan(iterator)))
-            visit_statement(child, scope, depth + 1);
+            visit_statement(child, context, depth + 1, visit);
         break;
     }
     case vpiCase: {
+        visit(statement, context);
         vpiHandle iterator = vpi_iterate(vpiCaseItem, statement);
         if (!iterator) break;
         vpiHandle item;
         while ((item = vpi_scan(iterator)))
-            visit_statement(vpi_handle(vpiStmt, item), scope, depth + 1);
+            visit_statement(vpi_handle(vpiStmt, item), context, depth + 1, visit);
         break;
     }
     case vpiIfElse:
-        visit_statement(vpi_handle(vpiElseStmt, statement), scope, depth + 1);
+        visit_statement(vpi_handle(vpiElseStmt, statement), context, depth + 1, visit);
         /* fall through */
     case vpiIf:
     case vpiDelayControl:
@@ -4102,9 +4097,25 @@ static void visit_statement(vpiHandle statement, const char *scope, unsigned dep
     case vpiRepeat:
     case vpiForever:
     case vpiWait:
-        visit_statement(vpi_handle(vpiStmt, statement), scope, depth + 1);
+        visit(statement, context);
+        visit_statement(vpi_handle(vpiStmt, statement), context, depth + 1, visit);
+        break;
+    default:
+        visit(statement, context);
         break;
     }
+}
+
+static void visit_assignment(vpiHandle statement, void *context) {
+    const char *scope = context;
+    if (failed) return;
+    if (!statement) {
+        recording_failed("statement nesting exceeds the callback budget", scope);
+        return;
+    }
+    const int type = vpi_get(vpiType, statement);
+    if (type == vpiAssignment || (record_overrides && !live && (type == vpiForce || type == vpiRelease)))
+        watch_assignment(statement, scope);
 }
 
 static void watch_statement_scope(const char *scope) {
@@ -4129,7 +4140,7 @@ static void watch_statement_scope(const char *scope) {
     if (iterator) {
         vpiHandle process;
         while ((process = vpi_scan(iterator)))
-            visit_statement(vpi_handle(vpiStmt, process), scope, 0);
+            visit_statement(vpi_handle(vpiStmt, process), (void *)scope, 0, visit_assignment);
     }
     if (statement_count == previous)
         recording_failed("no supported procedural assignments in", scope);
@@ -4362,13 +4373,18 @@ static int is_live_real(int type) {
     return type == vpiRealVar;
 }
 
-static void emit_live_real(vpiHandle target, const char *tag) {
+static int read_live_real_bits(vpiHandle target, uint64_t *bits) {
     s_vpi_value value = { .format = vpiRealVal };
     s_vpi_error_info error;
     vpi_get_value(target, &value);
-    if (!vpi_chk_error(&error) && value.format == vpiRealVal) {
-        uint64_t bits;
-        memcpy(&bits, &value.value.real, sizeof(bits));
+    if (vpi_chk_error(&error) || value.format != vpiRealVal) return 0;
+    memcpy(bits, &value.value.real, sizeof(*bits));
+    return 1;
+}
+
+static void emit_live_real(vpiHandle target, const char *tag) {
+    uint64_t bits;
+    if (read_live_real_bits(target, &bits)) {
         vpi_printf("%s r%016" PRIx64 "\n", tag, bits);
     } else {
         vpi_printf("%s ?\n", tag);
@@ -4457,86 +4473,836 @@ static vpiHandle find_live_collection_item(const char *path, const char **member
     return NULL;
 }
 
-static void show_live_collection_members(const char *path, vpiHandle object, unsigned depth,
-                                         unsigned *count, int *truncated) {
+static const char *live_collection_kind(int type) {
+    if (is_live_real(type)) return "REAL";
+    if (type == vpiClassVar) return "CLASS";
+    if (type == vpiStructVar) return "STRUCT";
+    if (type == vpiUnionVar) return "UNION";
+    return "BASE";
+}
+
+static void read_live_collection_scalar(vpiHandle target, int type, char token[16390]) {
+    strcpy(token, "?");
+    if (is_live_real(type)) {
+        uint64_t bits;
+        if (read_live_real_bits(target, &bits)) snprintf(token, 18, "r%016" PRIx64, bits);
+        return;
+    }
+    const int string = type == vpiStringVar;
+    s_vpi_value value = { .format = string ? vpiStringVal : vpiBinStrVal };
+    s_vpi_error_info error;
+    vpi_get_value(target, &value);
+    if (vpi_chk_error(&error) || value.format != (string ? vpiStringVal : vpiBinStrVal) ||
+        !value.value.str || strnlen(value.value.str, 8193) > 8192) return;
+    token[0] = 's';
+    if (!string) encode_live_hex(token + 1, (const unsigned char *)"'b");
+    encode_live_hex(token + (string ? 1 : 5), (const unsigned char *)value.value.str);
+}
+
+struct LiveCollectionMembers {
+    unsigned count;
+    int truncated;
+    // The directory uses full paths. A snapshot stores paths relative to the selected object.
+    char *snapshot;
+    size_t root_length;
+    size_t length;
+    vpiHandle ancestors[9];
+};
+
+static void append_live_collection_field(struct LiveCollectionMembers *members, const char *path,
+                                         vpiHandle field, int type, const char *reference) {
+    char encoded[1025];
+    if (!members->snapshot) {
+        encode_live_hex(encoded, (const unsigned char *)path);
+        vpi_printf("member %s %s\n", encoded, live_collection_kind(type));
+        return;
+    }
+    encode_live_hex(encoded, (const unsigned char *)path + members->root_length + 1);
+    char token[16390];
+    if (reference) strcpy(token, reference);
+    else read_live_collection_scalar(field, type, token);
+    const size_t remaining = 16384 - members->length;
+    const int written = snprintf(members->snapshot + members->length, remaining,
+                                 "%s=%s;", encoded, token);
+    if (written < 0 || (size_t)written >= remaining) {
+        members->snapshot[members->length] = '\0';
+        members->truncated = 1;
+    } else {
+        members->length += (size_t)written;
+    }
+}
+
+static void show_live_collection_members(const char *path, vpiHandle object, vpiHandle instance,
+                                         unsigned depth, struct LiveCollectionMembers *members) {
     const int type = vpi_get(vpiType, object);
-    vpiHandle instance = type == vpiClassVar ? vpi_handle(vpiClassObj, object) : NULL;
+    members->ancestors[depth] = instance;
     vpiHandle fields = instance ? vpi_iterate(vpiVariables, instance) :
         type == vpiStructVar || type == vpiUnionVar ? vpi_iterate(vpiMember, object) : NULL;
     vpiHandle field;
     while (fields && (field = vpi_scan(fields))) {
-        if (*count == 128 || depth == 8) {
-            *truncated = 1;
+        if (members->count == 128 || depth == 8 || (members->snapshot && members->truncated)) {
+            members->truncated = 1;
             vpi_free_object(field);
             vpi_free_object(fields);
             break;
         }
-        ++*count;
+        ++members->count;
         const char *name = vpi_get_str(vpiName, field);
         if (name) {
-            char qualified[513], encoded[1025];
+            char qualified[513];
             const int length = snprintf(qualified, sizeof(qualified), "%s.%s", path, name);
             if (length > 0 && (size_t)length < sizeof(qualified)) {
-                encode_live_hex(encoded, (const unsigned char *)qualified);
-                const int type = vpi_get(vpiType, field);
-                const char *kind = is_live_real(type) ? "REAL" : type == vpiClassVar ? "CLASS" :
-                    type == vpiStructVar ? "STRUCT" : type == vpiUnionVar ? "UNION" : "BASE";
-                vpi_printf("member %s %s\n", encoded, kind);
-                if (type == vpiClassVar || type == vpiStructVar || type == vpiUnionVar)
-                    show_live_collection_members(qualified, field, depth + 1, count, truncated);
+                const int field_type = vpi_get(vpiType, field);
+                const int compound = field_type == vpiClassVar || field_type == vpiStructVar ||
+                    field_type == vpiUnionVar;
+                const char *token = compound ? "c" : NULL;
+                vpiHandle child = NULL;
+                int recursive = compound;
+                char ancestor[] = "p0";
+                if (field_type == vpiClassVar) {
+                    child = vpi_handle(vpiClassObj, field);
+                    if (!child) {
+                        s_vpi_error_info error;
+                        token = vpi_chk_error(&error) ? "?" : "n";
+                        recursive = 0;
+                    } else {
+                        for (unsigned i = 0; i <= depth; ++i) {
+                            if (members->ancestors[i] && vpi_compare_objects(members->ancestors[i], child)) {
+                                ancestor[1] = (char)('0' + i);
+                                token = ancestor;
+                                recursive = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
+                append_live_collection_field(members, qualified, field, field_type, token);
+                if (recursive) show_live_collection_members(qualified, field, child, depth + 1, members);
+                if (child) vpi_free_object(child);
+            } else {
+                members->truncated = 1;
             }
         }
         vpi_free_object(field);
     }
-    if (instance) vpi_free_object(instance);
 }
 #endif
 
-static PLI_INT32 read_live_collection_member(PLI_BYTE8 *user) {
+#if defined(vpiArrayType) && defined(vpiAssocArray) && defined(vpiClassVar)
+static vpiHandle live_collection_handle(char *path, int direct, vpiHandle *element) {
+    const char *member;
+    *element = find_live_collection_item(path, &member);
+    if (*element) return *member ? vpi_handle_by_name((char *)member + 1, *element) : *element;
+    return direct ? vpi_handle_by_name(path, NULL) : NULL;
+}
+
+static void get_live_collection_value(char *path, char token[16390], int listing, int direct) {
+    vpiHandle element;
+    vpiHandle target = live_collection_handle(path, direct, &element);
+    strcpy(token, "?");
+    if (target) {
+        const int type = vpi_get(vpiType, target);
+        vpiHandle instance = type == vpiClassVar ? vpi_handle(vpiClassObj, target) : NULL;
+        s_vpi_error_info error;
+        const int null_reference = type == vpiClassVar && !instance && !vpi_chk_error(&error);
+        if (listing) {
+            char encoded[1025];
+            encode_live_hex(encoded, (const unsigned char *)path);
+            vpi_printf("member %s %s\n", encoded, live_collection_kind(type));
+            struct LiveCollectionMembers members = { 0 };
+            show_live_collection_members(path, target, instance, 0, &members);
+            vpi_printf("member_limit %d\n", members.truncated);
+        } else {
+            if (type == vpiClassVar && !instance) {
+                if (null_reference) strcpy(token, "null");
+            } else if (type == vpiClassVar || type == vpiStructVar || type == vpiUnionVar) {
+                strcpy(token, "a");
+                struct LiveCollectionMembers members = {
+                    .snapshot = token, .root_length = strlen(path), .length = 1,
+                };
+                show_live_collection_members(path, target, instance, 0, &members);
+                if (members.truncated) strcat(token, "!");
+            } else {
+                read_live_collection_scalar(target, type, token);
+            }
+        }
+        if (instance) vpi_free_object(instance);
+        if (target != element) vpi_free_object(target);
+    }
+    if (element) vpi_free_object(element);
+}
+
+#define LIVE_COLLECTION_STATEMENTS 4096
+#define LIVE_COLLECTION_CLASSES 64
+#define LIVE_COLLECTION_WRITE_SITES 16384
+#define LIVE_COLLECTION_SCAN_LIMIT 100000
+struct LiveCollectionScope {
+    char path[513];
+    char classes[LIVE_COLLECTION_CLASSES][513];
+    size_t class_count;
+    size_t count;
+    unsigned unavailable;
+    unsigned active;
+    int reported_scan_limit;
+    vpiHandle end_slot;
+};
+struct LiveCollectionWatch {
+    struct LiveCollectionScope *scope;
+    char path[513];
+    char tag[160];
+    char previous[16390];
+};
+static struct LiveCollectionScope collection_scopes[16];
+static struct LiveCollectionWatch collection_watches[128];
+struct LiveCollectionWriteSite {
+    vpiHandle statement;
+    struct LiveCollectionRoutine *routine;
+    char *target;
+    char *formal;
+    uint32_t registered;
+};
+static struct LiveCollectionWriteSite collection_write_sites[LIVE_COLLECTION_WRITE_SITES];
+static size_t collection_write_count;
+static size_t collection_nodes_scanned;
+static int collection_scan_limited;
+struct LiveCollectionRoutine {
+    char *name;
+    vpiHandle body;
+    uint32_t registered;
+    struct LiveCollectionForwarding *forwarding;
+};
+static struct LiveCollectionRoutine collection_indexed_routines[4096];
+static size_t collection_routine_count;
+static unsigned collection_routine_depth;
+static struct LiveCollectionRoutine *collection_scanning_routine;
+struct LiveCollectionForwarding {
+    struct LiveCollectionForwarding *next;
+    struct LiveCollectionRoutine *routine;
+    char *actual;
+    char *formal;
+    uint32_t registered;
+};
+static struct LiveCollectionForwarding collection_forwarding_sites[LIVE_COLLECTION_WRITE_SITES];
+static size_t collection_forwarding_count;
+
+static void watch_live_collection_classes(struct LiveCollectionWatch *watch);
+
+static void sample_live_collections(struct LiveCollectionScope *scope) {
+    static const char *units[] = { "fs", "ps", "ns", "us", "ms", "s" };
+    static const int multipliers[] = { 1, 10, 100 };
+    const int offset = vpi_get(vpiTimePrecision, NULL) + 15;
+    if (offset < 0 || offset > 15) return;
+    const uint64_t now = tick();
+    for (size_t i = 0; i < sizeof(collection_watches) / sizeof(*collection_watches); ++i) {
+        struct LiveCollectionWatch *watch = &collection_watches[i];
+        if (watch->scope != scope) continue;
+        char token[16390];
+        get_live_collection_value(watch->path, token, 0, 1);
+        if (strcmp(watch->previous, token)) {
+            strcpy(watch->previous, token);
+            vpi_printf("%s %" PRIu64 " %d%s %s\n", watch->tag, now,
+                       multipliers[offset % 3], units[offset / 3], token);
+        }
+    }
+}
+
+static PLI_INT32 on_live_collection_end_slot(p_cb_data event) {
+    struct LiveCollectionScope *scope = (struct LiveCollectionScope *)event->user_data;
+    scope->end_slot = NULL;
+    sample_live_collections(scope);
+    return 0;
+}
+
+static PLI_INT32 on_live_collection_statement(p_cb_data event) {
+    struct LiveCollectionScope *scope = (struct LiveCollectionScope *)event->user_data;
+    if (!scope->active) return 0;
+    for (size_t i = 0; i < sizeof(collection_watches) / sizeof(*collection_watches); ++i)
+        if (collection_watches[i].scope == scope) watch_live_collection_classes(&collection_watches[i]);
+    sample_live_collections(scope);
+    if (!scope->end_slot) {
+        s_cb_data end_slot = {
+            .reason = cbReadOnlySynch, .cb_rtn = on_live_collection_end_slot, .time = &zero_delay,
+            .user_data = event->user_data,
+        };
+        scope->end_slot = vpi_register_cb(&end_slot);
+    }
+    return 0;
+}
+
+static void watch_live_collection_statement(vpiHandle statement, void *context) {
+    struct LiveCollectionScope *scope = context;
+    if (!statement || scope->count == LIVE_COLLECTION_STATEMENTS) {
+        ++scope->unavailable;
+        return;
+    }
+    s_cb_data data = {
+        .reason = cbStmt, .cb_rtn = on_live_collection_statement, .obj = statement,
+        .time = &zero_delay, .user_data = (PLI_BYTE8 *)scope,
+    };
+    vpiHandle callback = vpi_register_cb(&data);
+    if (callback) ++scope->count;
+    else ++scope->unavailable;
+}
+
+static void watch_live_collection_class(vpiHandle definition, struct LiveCollectionScope *scope) {
+    const char *name = vpi_get_str(vpiFullName, definition);
+    if (!name || strnlen(name, 513) >= 513) return;
+    for (size_t i = 0; i < scope->class_count; ++i)
+        if (!strcmp(name, scope->classes[i])) return;
+    if (scope->class_count == LIVE_COLLECTION_CLASSES) return;
+    strcpy(scope->classes[scope->class_count++], name);
+    vpiHandle methods = vpi_iterate(vpiMethods, definition), method;
+    while (methods && (method = vpi_scan(methods)))
+        visit_statement(vpi_handle(vpiStmt, method), scope, 0, watch_live_collection_statement);
+    vpiHandle base = vpi_handle(vpiExtends, definition);
+    if (base) {
+        watch_live_collection_class(base, scope);
+        vpi_free_object(base);
+    }
+}
+
+// Find hierarchy boundaries while treating each indexed or quoted selector as one component.
+static char *live_collection_path_boundary(char *path) {
+    unsigned brackets = 0;
+    int quoted = 0;
+    for (; *path; ++path) {
+        if (quoted && *path == '\\' && path[1]) { ++path; continue; }
+        if (*path == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (*path == '[') ++brackets;
+        if (*path == ']' && brackets) --brackets;
+        if (*path == '.' && !brackets) break;
+    }
+    return path;
+}
+
+static void watch_live_collection_classes(struct LiveCollectionWatch *watch) {
+    struct LiveCollectionScope *scope = watch->scope;
+    char prefix[513];
+    strcpy(prefix, watch->path);
+    for (char *part = prefix + strlen(scope->path); *part;) {
+        char *end = live_collection_path_boundary(part + 1);
+        const char saved = *end;
+        *end = '\0';
+        vpiHandle element;
+        vpiHandle object = live_collection_handle(prefix, 1, &element);
+        if (object && vpi_get(vpiType, object) == vpiClassVar) {
+            vpiHandle instance = vpi_handle(vpiClassObj, object);
+            vpiHandle spec = vpi_handle(vpiTypespec, object);
+            vpiHandle declared = spec ? vpi_handle(vpiClassDefn, spec) : NULL;
+            vpiHandle actual = instance ? vpi_handle(vpiClassDefn, instance) : NULL;
+            if (declared) {
+                watch_live_collection_class(declared, scope);
+                vpi_free_object(declared);
+            }
+            if (actual) {
+                watch_live_collection_class(actual, scope);
+                vpi_free_object(actual);
+            }
+            if (spec) vpi_free_object(spec);
+            if (instance) vpi_free_object(instance);
+        }
+        if (object && object != element) vpi_free_object(object);
+        if (element) vpi_free_object(element);
+        *end = saved;
+        part = end;
+    }
+}
+
+static void visit_live_collection_routines(vpiHandle module, void *context,
+                                          void (*visit)(vpiHandle, void *)) {
+    // VCS exposes routines, including DPI exports, through the combined
+    // relation even where the separate task and function iterators are empty.
+    vpiHandle routines = vpi_iterate(vpiTaskFunc, module);
+    if (routines) {
+        vpiHandle entry;
+        while ((entry = vpi_scan(routines))) visit(entry, context);
+        return;
+    }
+    const int kinds[] = { vpiTask, vpiFunction };
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(*kinds); ++i) {
+        vpiHandle entries = vpi_iterate(kinds[i], module), entry;
+        while (entries && (entry = vpi_scan(entries)))
+            visit(entry, context);
+    }
+}
+
+static void watch_live_collection_routine(vpiHandle routine, void *context) {
+    visit_statement(vpi_handle(vpiStmt, routine), context, 0, watch_live_collection_statement);
+}
+
+static void watch_live_collection_scope(vpiHandle module, struct LiveCollectionScope *scope) {
+    vpiHandle processes = vpi_iterate(vpiProcess, module), process;
+    while (processes && (process = vpi_scan(processes)))
+        visit_statement(vpi_handle(vpiStmt, process), scope, 0, watch_live_collection_statement);
+    visit_live_collection_routines(module, scope, watch_live_collection_routine);
+    vpiHandle classes = vpi_iterate(vpiClassDefn, module), definition;
+    while (classes && (definition = vpi_scan(classes))) watch_live_collection_class(definition, scope);
+    vpiHandle generated = vpi_iterate(vpiGenScope, module), block;
+    while (generated && (block = vpi_scan(generated))) watch_live_collection_scope(block, scope);
+}
+
+// Copy only the writable path. Keep selectors, including quoted keys and index
+// expressions, so that a later lookup can retain exact module array indices.
+static const char *collection_write_path(const char *input, char path[513]) {
+    const char *start = skip_override_space(input);
+    if (!strncmp(start, "$root.", 6)) start += 6;
+    size_t used = 0;
+    do {
+        if (used) path[used++] = '.';
+        if (!isalpha((unsigned char)*start) && *start != '_' && *start != '$') return NULL;
+        do {
+            if (used == 512) return NULL;
+            path[used++] = *start++;
+        } while (isalnum((unsigned char)*start) || *start == '_' || *start == '$');
+        start = skip_override_space(start);
+        while (*start == '[') {
+            unsigned depth = 0;
+            int quoted = 0;
+            do {
+                if (!*start || used == 512) return NULL;
+                const char current = *start++;
+                path[used++] = current;
+                if (quoted && current == '\\') {
+                    if (!*start || used == 512) return NULL;
+                    path[used++] = *start++;
+                } else if (current == '"') quoted = !quoted;
+                else if (!quoted && current == '[') ++depth;
+                else if (!quoted && current == ']') --depth;
+            } while (depth);
+            start = skip_override_space(start);
+        }
+        if (*start != '.') break;
+        start = skip_override_space(start + 1);
+        if (used >= 511) return NULL;
+    } while (*start);
+    path[used] = '\0';
+    return start;
+}
+
+static void index_live_collection_write(vpiHandle statement, void *context);
+
+static int count_live_collection_node(void) {
+    if (collection_scan_limited) return 0;
+    if (collection_nodes_scanned == LIVE_COLLECTION_SCAN_LIMIT) {
+        collection_scan_limited = 1;
+        return 0;
+    }
+    ++collection_nodes_scanned;
+    return 1;
+}
+
+static struct LiveCollectionRoutine *index_live_collection_routine(vpiHandle routine, const char *owner) {
+    const char *name = vpi_get_str(vpiFullName, routine);
+    if (!name || strnlen(name, 513) >= 513) return NULL;
+    for (size_t i = 0; i < collection_routine_count; ++i)
+        if (!strcmp(collection_indexed_routines[i].name, name)) return &collection_indexed_routines[i];
+    if (collection_routine_depth == MAX_STATEMENT_DEPTH ||
+        collection_routine_count == sizeof(collection_indexed_routines) / sizeof(*collection_indexed_routines)) {
+        collection_scan_limited = 1;
+        return NULL;
+    }
+    char *saved = strdup(name);
+    if (!saved) {
+        collection_scan_limited = 1;
+        return NULL;
+    }
+    struct LiveCollectionRoutine *entry = &collection_indexed_routines[collection_routine_count++];
+    entry->name = saved;
+    entry->body = vpi_handle(vpiStmt, routine);
+    vpiHandle scope = vpi_handle(vpiScope, routine);
+    const char *scope_name = scope ? vpi_get_str(vpiFullName, scope) : NULL;
+    char scope_path[513];
+    if (scope_name && strnlen(scope_name, sizeof(scope_path)) < sizeof(scope_path)) {
+        strcpy(scope_path, scope_name);
+        owner = scope_path;
+    }
+    if (scope) vpi_free_object(scope);
+    struct LiveCollectionRoutine *caller = collection_scanning_routine;
+    collection_scanning_routine = entry;
+    ++collection_routine_depth;
+    visit_statement(entry->body, (void *)owner, 0, index_live_collection_write);
+    --collection_routine_depth;
+    collection_scanning_routine = caller;
+    return entry;
+}
+
+static void remember_live_collection_write(vpiHandle statement, struct LiveCollectionRoutine *routine,
+                                           const char *target, const char *formal) {
+    if (routine) {
+        for (size_t i = 0; i < collection_write_count; ++i)
+            if (collection_write_sites[i].routine == routine &&
+                !strcmp(collection_write_sites[i].target, target) &&
+                !strcmp(collection_write_sites[i].formal, formal)) return;
+    }
+    char *saved = strdup(target);
+    char *saved_formal = formal ? strdup(formal) : NULL;
+    if (!saved || (formal && !saved_formal) || collection_write_count == LIVE_COLLECTION_WRITE_SITES) {
+        free(saved);
+        free(saved_formal);
+        collection_scan_limited = 1;
+        return;
+    }
+    collection_write_sites[collection_write_count++] = (struct LiveCollectionWriteSite) {
+        .statement = statement, .routine = routine, .target = saved, .formal = saved_formal,
+    };
+}
+
+static void remember_live_collection_forwarding(struct LiveCollectionRoutine *caller,
+                                                struct LiveCollectionRoutine *callee,
+                                                const char *actual, const char *formal) {
+    for (struct LiveCollectionForwarding *edge = caller->forwarding; edge; edge = edge->next)
+        if (edge->routine == callee && !strcmp(edge->actual, actual) &&
+            !strcmp(edge->formal, formal)) return;
+    char *saved_actual = strdup(actual);
+    char *saved_formal = strdup(formal);
+    if (!saved_actual || !saved_formal || collection_forwarding_count == LIVE_COLLECTION_WRITE_SITES) {
+        free(saved_actual);
+        free(saved_formal);
+        collection_scan_limited = 1;
+        return;
+    }
+    struct LiveCollectionForwarding *edge = &collection_forwarding_sites[collection_forwarding_count++];
+    *edge = (struct LiveCollectionForwarding) {
+        .next = caller->forwarding, .routine = callee, .actual = saved_actual, .formal = saved_formal,
+    };
+    caller->forwarding = edge;
+}
+
+static const char *collection_call_arg_end(const char *text) {
+    unsigned depth = 0;
+    int quoted = 0;
+    for (; *text; ++text) {
+        if (quoted && *text == '\\' && text[1]) { ++text; continue; }
+        if (*text == '"') { quoted = !quoted; continue; }
+        if (quoted) continue;
+        if (!depth && (*text == ',' || *text == ')')) return text;
+        if (*text == '(' || *text == '[' || *text == '{') ++depth;
+        else if (depth && (*text == ')' || *text == ']' || *text == '}')) --depth;
+    }
+    return NULL;
+}
+
+static void index_live_collection_call_bindings(vpiHandle call, vpiHandle routine,
+                                                 struct LiveCollectionRoutine *entry) {
+    if (!entry || !entry->body || collection_scan_limited) return;
+    vpiHandle formals = vpi_iterate(vpiIODecl, routine);
+    if (!formals) return;
+    // VCS can omit an XMR ref actual from vpiArgument. It decompiles both
+    // positional and named calls in formal order on this build.
+    const char *text = vpi_get_str(vpiDecompile, call);
+    char *saved = text && strnlen(text, 32769) <= 32768 ? strdup(text) : NULL;
+    const char *actual = saved ? strchr(saved, '(') : NULL;
+    vpiHandle formal = NULL;
+    while (actual && !collection_scan_limited && (formal = vpi_scan(formals))) {
+        ++actual;
+        const char *end = collection_call_arg_end(actual);
+        const int direction = vpi_get(vpiDirection, formal);
+        if (end && (direction == vpiInout || direction == vpiRef)) {
+            char target[513];
+            const char *path_end = collection_write_path(actual, target);
+            const char *formal_name = vpi_get_str(vpiName, formal);
+            if (formal_name && *formal_name && path_end == end) {
+                if (strchr(target, '.'))
+                    remember_live_collection_write(NULL, entry, target, formal_name);
+                struct LiveCollectionRoutine *caller = collection_scanning_routine;
+                if (caller) remember_live_collection_forwarding(caller, entry, target, formal_name);
+            }
+        }
+        vpi_free_object(formal);
+        if (!end || *end == ')' || collection_scan_limited) break;
+        actual = end;
+    }
+    // vpi_scan releases an exhausted iterator. Otherwise close it explicitly.
+    if (!actual || formal) vpi_free_object(formals);
+    free(saved);
+}
+
+static void index_live_collection_expression(vpiHandle expression, const char *owner, unsigned depth);
+
+static void index_live_collection_expression_list(vpiHandle entries, const char *owner, unsigned depth) {
+    vpiHandle entry;
+    while (!collection_scan_limited && entries && (entry = vpi_scan(entries)))
+        index_live_collection_expression(entry, owner, depth);
+    if (entries && collection_scan_limited) vpi_free_object(entries);
+}
+
+static int collection_indexed_expression_type(int type) {
+    // VCS preserves the element's variable type on many unpacked selects.
+    return is_statement_storage(type) || is_statement_bit_select(type) ||
+        type == vpiMemoryWord || type == vpiVarSelect || type == vpiIntVar ||
+        type == vpiByteVar || type == vpiShortIntVar || type == vpiLongIntVar ||
+        type == vpiEnumVar || type == vpiStringVar || type == vpiRealVar ||
+        type == vpiShortRealVar || type == vpiStructVar || type == vpiUnionVar || type == vpiClassVar;
+}
+
+static void index_live_collection_expression(vpiHandle expression, const char *owner, unsigned depth) {
+    if (!expression) return;
+    if (depth == MAX_STATEMENT_DEPTH) collection_scan_limited = 1;
+    if (!count_live_collection_node()) {
+        vpi_free_object(expression);
+        return;
+    }
+    const int type = vpi_get(vpiType, expression);
+    if (type == vpiFuncCall || type == vpiTaskCall) {
+        vpiHandle routine = vpi_handle(type == vpiFuncCall ? vpiFunction : vpiTask, expression);
+        if (routine) {
+            struct LiveCollectionRoutine *entry = index_live_collection_routine(routine, owner);
+            index_live_collection_call_bindings(expression, routine, entry);
+            vpi_free_object(routine);
+        }
+    }
+    if (type == vpiOperation || type == vpiFuncCall || type == vpiSysFuncCall ||
+        type == vpiTaskCall || type == vpiSysTaskCall) {
+        index_live_collection_expression_list(vpi_iterate(
+            type == vpiOperation ? vpiOperand : vpiArgument, expression), owner, depth + 1);
+    } else if (type == vpiPartSelect || type == vpiIndexedPartSelect) {
+        // VCS can flatten an indexed part select into vpiPartSelect and put
+        // its base and width in the left and right range relationships.
+        index_live_collection_expression(vpi_handle(vpiParent, expression), owner, depth + 1);
+        index_live_collection_expression(vpi_handle(
+            type == vpiPartSelect ? vpiLeftRange : vpiBaseExpr, expression), owner, depth + 1);
+        index_live_collection_expression(vpi_handle(
+            type == vpiPartSelect ? vpiRightRange : vpiWidthExpr, expression), owner, depth + 1);
+    } else if (collection_indexed_expression_type(type)) {
+        vpiHandle indices = vpi_iterate(vpiIndex, expression);
+        if (indices) index_live_collection_expression_list(indices, owner, depth + 1);
+        else index_live_collection_expression(vpi_handle(vpiIndex, expression), owner, depth + 1);
+    }
+    vpi_free_object(expression);
+}
+
+static void index_live_collection_write(vpiHandle statement, void *context) {
+    if (!statement) {
+        collection_scan_limited = 1;
+        return;
+    }
+    if (!count_live_collection_node()) return;
+    const int type = vpi_get(vpiType, statement);
+    const char *owner = context;
+    switch (type) {
+    case vpiTaskCall:
+    case vpiSysTaskCall:
+    case vpiFuncCall:
+    case vpiSysFuncCall:
+        index_live_collection_expression(statement, owner, 0);
+        return;
+    case vpiIf:
+    case vpiIfElse:
+    case vpiFor:
+    case vpiWhile:
+    case vpiWait:
+        index_live_collection_expression(vpi_handle(vpiCondition, statement), owner, 0);
+        return;
+    case vpiAssignment:
+        index_live_collection_expression(vpi_handle(vpiRhs, statement), owner, 0);
+        if (collection_scan_limited) return;
+        break;
+    default:
+        return;
+    }
+    const size_t owner_length = strlen(owner);
+    char target[513];
+    vpiHandle lhs = vpi_handle(vpiLhs, statement);
+    const char *full = lhs ? vpi_get_str(vpiFullName, lhs) : NULL;
+    const int local = full && !strncmp(full, owner, owner_length) && full[owner_length] == '.';
+    index_live_collection_expression(lhs, owner, 0);
+    if (local || collection_scan_limited) return;
+    // VCS can repeat the destination module prefix in the full name of an
+    // XMR select. The decompiled left-hand side carries the original path.
+    const char *text = vpi_get_str(vpiDecompile, statement);
+    if (!text) return;
+    const char *end = collection_write_path(text, target);
+    if (!end || !(*end == '=' || !strncmp(end, "<=", 2))) return;
+    if (!strchr(target, '.') ||
+        (!strncmp(target, owner, owner_length) && target[owner_length] == '.')) return;
+    remember_live_collection_write(statement, NULL, target, NULL);
+}
+
+static void index_live_collection_scope_routine(vpiHandle routine, void *context) {
+    if (!collection_scan_limited) index_live_collection_routine(routine, context);
+}
+
+static void index_live_collection_writes(vpiHandle parent) {
+    const int kinds[] = { vpiModule, vpiGenScope };
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(*kinds); ++i) {
+        if (!parent && kinds[i] == vpiGenScope) continue;
+        vpiHandle scopes = vpi_iterate(kinds[i], parent), scope;
+        while (!collection_scan_limited && scopes && (scope = vpi_scan(scopes))) {
+            if (!count_live_collection_node()) break;
+            const char *name = vpi_get_str(vpiFullName, scope);
+            if (name && strnlen(name, 513) < 513) {
+                char owner[513];
+                strcpy(owner, name);
+                vpiHandle processes = vpi_iterate(vpiProcess, scope), process;
+                while (!collection_scan_limited && processes && (process = vpi_scan(processes)))
+                    visit_statement(vpi_handle(vpiStmt, process), owner, 0, index_live_collection_write);
+                if (processes && collection_scan_limited) vpi_free_object(processes);
+                if (!collection_scan_limited)
+                    visit_live_collection_routines(scope, owner, index_live_collection_scope_routine);
+            }
+            index_live_collection_writes(scope);
+        }
+        if (scopes && collection_scan_limited) vpi_free_object(scopes);
+    }
+}
+
+static int collection_write_overlaps(const char *target, const char *selected) {
+    char write_path[513], watch_path[513];
+    strcpy(write_path, target);
+    strcpy(watch_path, selected);
+    char *write = write_path, *watch = watch_path;
+    for (;;) {
+        char *next_write = live_collection_path_boundary(write);
+        char *next_watch = live_collection_path_boundary(watch);
+        const int write_leaf = *next_write == '\0', watch_leaf = *next_watch == '\0';
+        *next_write = *next_watch = '\0';
+        write[strcspn(write, "[")] = '\0';
+        watch[strcspn(watch, "[")] = '\0';
+        if (strcmp(write, watch)) return 0;
+        if (write_leaf || watch_leaf) return 1;
+        write = next_write + 1;
+        watch = next_watch + 1;
+    }
+}
+
+static void watch_live_collection_binding(struct LiveCollectionRoutine *routine, const char *formal,
+                                           struct LiveCollectionScope *scope, uint32_t bit, unsigned depth) {
+    if (!(routine->registered & bit)) {
+        visit_statement(routine->body, scope, 0, watch_live_collection_statement);
+        routine->registered |= bit;
+    }
+    const size_t length = strlen(formal);
+    for (struct LiveCollectionForwarding *edge = routine->forwarding; edge; edge = edge->next) {
+        if ((edge->registered & bit) || strncmp(edge->actual, formal, length)) continue;
+        const char suffix = edge->actual[length];
+        if (suffix && suffix != '.' && suffix != '[') continue;
+        if (depth == MAX_STATEMENT_DEPTH) {
+            ++scope->unavailable;
+            continue;
+        }
+        edge->registered |= bit;
+        watch_live_collection_binding(edge->routine, edge->formal, scope, bit, depth + 1);
+    }
+}
+
+static void watch_external_collection_writes(struct LiveCollectionWatch *watch) {
+    struct LiveCollectionScope *scope = watch->scope;
+    if (!collection_nodes_scanned) index_live_collection_writes(NULL);
+    if (collection_scan_limited && !scope->reported_scan_limit) {
+        ++scope->unavailable;
+        scope->reported_scan_limit = 1;
+    }
+    const uint32_t bit = UINT32_C(1) << (scope - collection_scopes);
+    const size_t length = strlen(scope->path);
+    for (size_t i = 0; i < collection_write_count; ++i) {
+        struct LiveCollectionWriteSite *site = &collection_write_sites[i];
+        if (!(site->registered & bit) && !strncmp(site->target, scope->path, length) &&
+            site->target[length] == '.' &&
+            collection_write_overlaps(site->target + length + 1, watch->path + length + 1)) {
+            if (site->routine)
+                watch_live_collection_binding(site->routine, site->formal, scope, bit, 0);
+            else
+                watch_live_collection_statement(site->statement, scope);
+            site->registered |= bit;
+        }
+    }
+}
+
+static PLI_INT32 add_live_collection_watch(PLI_BYTE8 *user) {
     (void)user;
     char path[513], tag[160];
     if (!read_live_probe_args(path, tag)) return 0;
+    struct LiveCollectionWatch *watch = NULL;
+    for (size_t i = 0; i < sizeof(collection_watches) / sizeof(*collection_watches); ++i) {
+        if (!collection_watches[i].scope && !watch) watch = &collection_watches[i];
+        if (collection_watches[i].scope && !strcmp(collection_watches[i].tag, tag)) return 0;
+    }
+    char module_path[513];
+    strcpy(module_path, path);
+    vpiHandle module = NULL;
+    char *boundaries[sizeof(module_path)];
+    size_t boundary_count = 0;
+    for (char *dot = live_collection_path_boundary(module_path); *dot;
+         dot = live_collection_path_boundary(dot + 1)) boundaries[boundary_count++] = dot;
+    while (boundary_count) {
+        char *dot = boundaries[--boundary_count];
+        *dot = '\0';
+        module = vpi_handle_by_name(module_path, NULL);
+        if (module && vpi_get(vpiType, module) == vpiModule) break;
+        if (module) vpi_free_object(module);
+        module = NULL;
+    }
+    if (!module) return 0;
+    struct LiveCollectionScope *scope = NULL;
+    for (size_t i = 0; i < sizeof(collection_scopes) / sizeof(*collection_scopes); ++i) {
+        struct LiveCollectionScope *entry = &collection_scopes[i];
+        if (!strcmp(entry->path, module_path)) {
+            scope = entry;
+            break;
+        }
+        if (!scope && !*entry->path) scope = entry;
+    }
+    if (watch && scope) {
+        if (!*scope->path) {
+            scope->unavailable = 0;
+            strcpy(scope->path, module_path);
+            watch_live_collection_scope(module, scope);
+        }
+        watch->scope = scope;
+        strcpy(watch->path, path);
+        strcpy(watch->tag, tag);
+        watch_live_collection_classes(watch);
+        watch_external_collection_writes(watch);
+        if (scope->count) {
+            ++scope->active;
+            get_live_collection_value(path, watch->previous, 0, 1);
+            vpi_printf("WW_COLLECTION_WATCH %s %zu %u %s\n",
+                       scope->path, scope->count, scope->unavailable, watch->previous);
+        } else {
+            watch->scope = NULL;
+        }
+    }
+    vpi_free_object(module);
+    return 0;
+}
+
+static PLI_INT32 remove_live_collection_watch(PLI_BYTE8 *user) {
+    (void)user;
+    char path[513], tag[160];
+    if (!read_live_probe_args(path, tag)) return 0;
+    for (size_t i = 0; i < sizeof(collection_watches) / sizeof(*collection_watches); ++i) {
+        struct LiveCollectionWatch *watch = &collection_watches[i];
+        if (watch->scope && !strcmp(watch->tag, tag)) {
+            struct LiveCollectionScope *scope = watch->scope;
+            watch->scope = NULL;
+            if (!--scope->active && scope->end_slot) {
+                vpi_remove_cb(scope->end_slot);
+                scope->end_slot = NULL;
+            }
+            break;
+        }
+    }
+    return 0;
+}
+#endif
+
+void wave_workbench_pli_sample_collections(void) {
+#if defined(vpiArrayType) && defined(vpiAssocArray) && defined(vpiClassVar)
+    for (size_t i = 0; i < sizeof(collection_scopes) / sizeof(*collection_scopes); ++i)
+        if (collection_scopes[i].active) sample_live_collections(&collection_scopes[i]);
+#endif
+}
+
+static PLI_INT32 read_live_collection_member(PLI_BYTE8 *user) {
+    (void)user;
+    char path[513], tag[160], token[16390] = "?";
+    if (!read_live_probe_args(path, tag)) return 0;
     const int listing = !strcmp(tag, "WW_VCS_ASSOC_MEMBERS");
 #if defined(vpiArrayType) && defined(vpiAssocArray) && defined(vpiClassVar)
-    const char *member;
-    vpiHandle element = find_live_collection_item(path, &member);
-    if (element) {
-        vpiHandle target = *member ? vpi_handle_by_name((char *)member + 1, element) : element;
-        const int type = target ? vpi_get(vpiType, target) : 0;
-        if (target && listing) {
-            unsigned count = 0;
-            int truncated = 0;
-            show_live_collection_members(path, target, 0, &count, &truncated);
-            vpi_printf("member_limit %d\n", truncated);
-        } else if (target && is_live_real(type)) {
-            emit_live_real(target, tag);
-        } else if (target) {
-            const int string = type == vpiStringVar;
-            s_vpi_value value = { .format = string ? vpiStringVal : vpiBinStrVal };
-            s_vpi_error_info error;
-            int readable = string || (type != vpiClassVar && type != vpiStructVar &&
-                type != vpiUnionVar);
-            if (readable) {
-                vpi_get_value(target, &value);
-                readable = !vpi_chk_error(&error) && value.value.str &&
-                    value.format == (string ? vpiStringVal : vpiBinStrVal) &&
-                    strnlen(value.value.str, 8193) <= 8192;
-            }
-            if (readable) {
-                char encoded[16389];
-                if (!string) encode_live_hex(encoded, (const unsigned char *)"'b");
-                encode_live_hex(encoded + (string ? 0 : 4), (const unsigned char *)value.value.str);
-                vpi_printf("%s s%s\n", tag, encoded);
-            } else {
-                vpi_printf("%s ?\n", tag);
-            }
-        }
-        if (target && target != element) vpi_free_object(target);
-        vpi_free_object(element);
-        if (target) return 0;
-    }
+    get_live_collection_value(path, token, listing, 0);
 #endif
-    if (!listing) vpi_printf("%s ?\n", tag);
+    if (!listing) vpi_printf("%s %s\n", tag, token);
     return 0;
 }
 
@@ -4553,6 +5319,15 @@ void wave_workbench_register_vpi(void) {
         .type = vpiSysTask, .tfname = "$wave_workbench_collection_member", .calltf = read_live_collection_member,
     };
     vpi_register_systf(&member);
+#if defined(vpiArrayType) && defined(vpiAssocArray) && defined(vpiClassVar)
+    s_vpi_systf_data watch = {
+        .type = vpiSysTask, .tfname = "$wave_workbench_collection_watch", .calltf = add_live_collection_watch,
+    };
+    vpi_register_systf(&watch);
+    watch.tfname = "$wave_workbench_collection_unwatch";
+    watch.calltf = remove_live_collection_watch;
+    vpi_register_systf(&watch);
+#endif
     s_cb_data start = { .reason = cbStartOfSimulation, .cb_rtn = on_start };
     vpi_register_cb(&start);
 }

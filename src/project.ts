@@ -42,6 +42,7 @@ export interface LiveEvidenceBinding {
   pass?: number;
   partial?: boolean;
   sourceObservations?: Record<string, { file: string; line: number }[]>;
+  statementObservations?: Record<string, string>;
 }
 
 export type TraceProjectSelection =
@@ -240,6 +241,13 @@ function mapEvidencePaths(
     return map(file);
   }
   const observations = evidence.sourceObservations;
+  const statementObservations = evidence.statementObservations;
+  if (statementObservations !== undefined && (!statementObservations ||
+      typeof statementObservations !== "object" || Array.isArray(statementObservations) ||
+      Object.keys(statementObservations).length > 128 ||
+      Object.values(statementObservations).some(scope =>
+        typeof scope !== "string" || scope.length > 512 || !/^[\w$.[\]-]+$/.test(scope))))
+    throw Error("Invalid VCS statement observation metadata.");
   if (observations !== undefined && (!observations || typeof observations !== "object" ||
       Array.isArray(observations) || Object.keys(observations).length > 128 ||
       Object.values(observations).some(points => !Array.isArray(points) || !points.length || points.length > 16 ||
@@ -256,6 +264,7 @@ function mapEvidencePaths(
     partial: evidence.partial,
     sourceObservations: observations && Object.fromEntries(Object.entries(observations)
       .map(([path, points]) => [path, points.map(({ file, line }) => ({ file: optionalPath(file)!, line }))])),
+    statementObservations,
     simulatorWaveform: optionalPath(evidence.simulatorWaveform),
     executionRecording: optionalPath(evidence.executionRecording),
   };

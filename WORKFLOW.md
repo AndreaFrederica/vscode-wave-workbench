@@ -453,9 +453,23 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 对于动态数组、队列和关联数组，打开编译时的 SystemVerilog 源文件，暂停仿真并使用 **Sample VCS Collection Elements at Source Lines**。输入元素或成员路径，或路径的 JSON 数组，随后填写写入之后会执行的源码行。选择整个复合元素可查看 VCS 返回的值记录，选择具体成员可建立独立轨道。关联键中的点号和空格会在波形路径中编码以保留准确的层级。VCS 在执行观测行之前读取显式索引或键，元素缺失时显示为 `<unavailable>`。多个源码行在同一 tick 触发时，变化列表按实际观测顺序显示。保存的 `.waveproj` 在 **Show Simulation Evidence** 中保留每条轨道使用的源码位置。轨道的覆盖取决于已配置源码行，跳过这些位置的写入不会进入记录。
 
-使用 **Browse VCS Collection Elements for Waveform** 可从集合路径列出当前暂停位置的元素和复合成员。选中轨道后填写源码观测行。动态数组和队列按当前索引枚举，关联键枚举使用编译时链接的 Workbench VPI 库。已有键可以直接输入完整元素路径以浏览其成员。集合成员增删后，再次打开浏览命令可查看当前列表。
+使用 **Browse VCS Collection Elements for Waveform** 可从集合路径列出当前暂停位置的元素和复合成员。选中轨道后可选择 **Automatic statement sampling** 或填写源码观测行。自动模式需要链接当前 Workbench VPI 库，使用目标所属模块中可登记回调的语句和槽末观测采集。普通动态数组和队列按当前索引枚举，关联键枚举同样使用 Workbench VPI 库。已有键可以直接输入完整元素路径以浏览其成员。集合成员增删后，再次打开浏览命令可查看当前列表。**Show Simulation Evidence** 会显示自动观测的模块范围。
+
+自动采样也会绑定被监视对象所属类及其基类的方法，包括包内的类。仿真执行下一条可观测语句时，Workbench 可以识别替换到同一路径的子类对象。不同对象即使执行同一方法，波形仍分别读取选定路径的值。
+
+Workbench 还会在 VCS 已展开的层次中查找向选定集合写入的跨模块赋值，包括外部模块的 task 和函数。调用出现在调用参数、条件表达式、数组索引或位切片时，Workbench 会沿 VPI 提供的关系查找函数体。它会检查赋值两侧的表达式。直接的阻塞和非阻塞赋值可以记录到同一条轨道。自动识别依赖 VCS 提供带层次路径的赋值文本和可注册的回调。
+
+集合元素以层次路径绑定到 task 或函数的 `ref` 参数时，Workbench 根据调用文本定位实参，在例程语句处采样对应波形。形参转传给内层 task 或函数时，采样也会跟踪可解析的绑定链。VCS 可以把命名实参按形参顺序提供给采样器。同一例程绑定不同集合时，各轨道仍按自己的路径读值。
+
+外部 C 代码通过 DPI 调用导出的 HDL task 或函数时，Workbench 也会发现例程并采样 VCS 报告的语句事件。可见的同 tick 写入取决于当前 VCS 构建交付的回调。
+
+C 代码通过 VPI 立即修改集合时，可在每次写入成功后调用 `wave_workbench_pli_sample_collections()`。包含 [VCS PLI 头文件](native/vcs_pli_execution.h)，并在 VCS 构建中将注册 `wave_workbench_register_vpi` 的同一共享库加入链接输入。探针读取当前启用的集合轨道，结果沿用在线波形和离线归档的事件顺序。延时写入应在实际提交后采样。
+
+写入代码以 `.o` 或 `.a` 参与 `simv` 链接时，可加入 `native/vcs_vpi_write_wrap.c` 和 `-LDFLAGS '-Wl,--wrap=vpi_put_value'`，并链接当前 Workbench VPI 共享库。链接器会转接可重定向的 `vpi_put_value` 调用。封装在成功的立即写入后采样，调用方可以沿用原有源码。预先链接的共享库需要自己的观测入口。参见 [GNU ld 的 `--wrap` 说明](https://sourceware.org/binutils/docs/ld/Options.html#index-_002d_002dwrap_003dsymbol)。
 
 对于 VCS UCLI 无法读取的关联键拼写，例如键中含引号或反斜杠，使用浏览器选择 VPI 枚举到的成员。Workbench 通过实际元素句柄读取其中的数字、字符串和嵌套实数成员。删除的键在文本轨道显示为 `<unavailable>`，在实数轨道留下采样缺口。同名键重新插入后，轨道继续按该键采样。首次采集时实数成员需可读，Workbench 由此确定实数轨道类型。
+
+使用更新后的 Workbench VPI 回调库时，也可为这类关联键选择整个类对象或结构体。波形文本轨道显示按成员组织的快照，可用 **Show Changes at Cursor A** 查看同一 tick 内的各次观测。结构内的实数保留完整精度，四态字段保留二进制字面量，可同时将成员单独加入轨道。空对象引用显示为 `null`。循环引用显示 `$ref`，其中 `$` 指快照根对象。结构遍历最多 8 层、128 个成员，达到采样上限时会标记截断。
 
 选择 **Add sequence to Watch** 或 **Add sequencer to Watch** 可把选中的活对象加入 VS Code 原生 Watch。Watch 在每个暂停点按完整句柄重新求值，并可展开查看成员。sequencer 表达式通过序列的 `m_sequencer` 读取当前绑定。
 

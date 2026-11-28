@@ -1088,10 +1088,22 @@ export function createLiveDebugSession(
             tracks.map(track => ({ label: track.path, description: track.kind })),
             { canPickMany: true, ignoreFocusOut: true, title: "VCS collection elements and members",
               placeHolder: truncated ? "Partial list. Enter an element path to browse additional members." :
-                "Select tracks to sample at source lines." },
+                "Select collection elements or members." },
           );
           if (!picked?.length) return;
           selected = picked.map(track => track.label);
+          const mode = await vscode.window.showQuickPick(
+            ["Automatic statement sampling", "Sample at specified source lines"],
+            { title: "VCS collection sampling", ignoreFocusOut: true },
+          );
+          if (!mode || vscode.debug.activeDebugSession !== session) return;
+          if (mode === "Automatic statement sampling") {
+            await session.customRequest("waveVcsCaptureCollectionElements", {
+              elements: selected, observation: "statements",
+            });
+            if (vscode.debug.activeDebugSession === session) await openVcsCaptureEditor();
+            return;
+          }
         } else {
           selected = paths.startsWith("[") ? JSON.parse(paths) : [paths];
         }
@@ -1310,6 +1322,11 @@ export function createLiveDebugSession(
             label: path,
             description: "Sampled at source lines",
             detail: points.map(({ file, line }) => file + ":" + line).join(", "),
+          })),
+          ...Object.entries(evidence.statementObservations ?? {}).map(([path, scope]) => ({
+            label: path,
+            description: "Sampled at VCS statements and time-slot ends",
+            detail: scope,
           })),
           ...(evidence.simulatorWaveform
             ? [

@@ -76,6 +76,35 @@ function decodeWaveValue(value: string, kind: WaveValueKind) {
     return String(real).toLowerCase();
   }
   if (value === "?") return unavailableTextSample;
+  if (kind === "collection-vpi" && value === "null") return value;
+  if (kind === "collection-vpi" && value.startsWith("a") && value.length <= 16384) {
+    const fields: Record<string, unknown> = Object.create(null);
+    const truncated = value.endsWith("!");
+    const encoded = value.slice(1, truncated ? -1 : undefined);
+    if (encoded && !encoded.endsWith(";")) return undefined;
+    for (const entry of encoded.split(";").slice(0, -1)) {
+      const match = /^((?:[0-9a-f]{2})+)=(c|n|p[0-7]|\?|r[0-9a-f]{16}|s(?:[0-9a-f]{2})*)$/.exec(entry);
+      if (!match) return undefined;
+      const [, name, raw] = match;
+      const path = Buffer.from(name, "hex").toString("utf8").split(".");
+      if (path.some(part => !/^[A-Za-z_$][\w$]*$/.test(part))) continue;
+      const field = path.pop()!;
+      let parent = fields;
+      for (const part of path) {
+        const child = parent[part];
+        if (!child || typeof child !== "object") return undefined;
+        parent = child as Record<string, unknown>;
+      }
+      if (raw === "c") parent[field] = Object.create(null);
+      else if (raw === "n") parent[field] = null;
+      else if (raw.startsWith("p")) parent[field] = { $ref: ["$", ...path.slice(0, Number(raw.slice(1)))].join(".") };
+      else if (raw === "?") parent[field] = unavailableTextSample;
+      else if (raw.startsWith("r")) parent[field] = decodeWaveValue(raw, "collection-vpi-real");
+      else parent[field] = Buffer.from(raw.slice(1), "hex").toString("utf8");
+    }
+    if (truncated) fields["<truncated>"] = true;
+    return JSON.stringify(fields);
+  }
   if (kind === "collection-vpi" && value.startsWith("r")) {
     const real = decodeWaveValue(value, "collection-vpi-real");
     return real === undefined ? undefined : JSON.stringify(real);
@@ -92,6 +121,7 @@ type WaveValueTarget = {
   runtimeId?: string;
   identity?: string;
   sampleAt?: SourceLocation[];
+  collectionStatements?: boolean;
   collectionReal?: boolean;
 };
 type VcsArrayRange = { first: number; last: number };
@@ -1923,7 +1953,7 @@ export class VcsDebugSession {
   private async installWaveValue(target: WaveValueTarget) {
     const path = target.target;
     let kind: WaveValueKind = "collection";
-    if (target.sampleAt) {
+    if (target.sampleAt || target.collectionStatements) {
       const containers = [...path.matchAll(collectionIndices)].map(index => path.slice(0, index.index));
       let supported = false;
       for (const container of containers) {
@@ -1936,7 +1966,7 @@ export class VcsDebugSession {
       this.lifetime.signal.throwIfAborted();
       if (!supported)
         throw Error("Choose an element or member of a VCS dynamic array, queue, or associative array.");
-      if (needsCollectionVpi(path)) {
+      if (target.collectionStatements || needsCollectionVpi(path)) {
         kind = target.collectionReal ? "collection-vpi-real" : "collection-vpi";
       } else {
         const type = (await this.call("waveValueKind", { path }).catch(() => "")).split(/\r?\n/).at(-1);
@@ -1947,31 +1977,46 @@ export class VcsDebugSession {
       const type = (await this.call("waveValueKind", { path }).catch(() => "bits")).split(/\r?\n/).at(-1);
       kind = type === "string" || type === "reference" || type === "real" ? type : "bits";
     }
-    const raw = await this.call("readWaveValue", { path, kind });
-    if (kind === "collection-vpi" && raw.startsWith("r")) kind = "collection-vpi-real";
-    const value = raw === "?" && !(kind === "collection" || kind.startsWith("collection-vpi"))
-      ? undefined : decodeWaveValue(raw, kind);
-    if (value === undefined) {
-      if (kind === "real")
-        throw Error("Full-precision sampling of " + path + " requires the Wave Workbench VPI real reader and a readable VPI handle. You can also open a native FSDB recording.");
-      throw Error("VCS could not sample " + path + " as a digital field, string, or UVM object reference.");
-    }
-    const width = kind === "bits" ? value.length : 1;
     const key = String(++this.nextFieldProbe);
     const ids: string[] = [];
+    let statementScope: string | undefined;
     try {
-      for (const point of target.sampleAt ?? [undefined]) {
-        ids.push(await this.call("recordWaveValue", {
-          path, objectPath: target.objectPath, runtimeId: target.runtimeId, key, kind, width: String(width),
-          ...(point && { file: point.file, line: String(point.line) }),
-        }));
+      let raw: string;
+      if (target.collectionStatements) {
+        const [scope, count, unavailable, initial] =
+          (await this.call("watchCollectionStatements", { path, key })).split(" ");
+        ids.push("auto:" + key);
+        statementScope = scope;
+        raw = initial;
+        if (Number(unavailable)) this.event("output", { category: "console",
+          output: "VCS statement sampling for " + path + " in " + scope + " registered " + count +
+            " callbacks and skipped " + unavailable + " source locations.\n" });
+      } else {
+        raw = await this.call("readWaveValue", { path, kind });
       }
+      if (kind === "collection-vpi" && raw.startsWith("r")) kind = "collection-vpi-real";
+      const value = raw === "?" && !(kind === "collection" || kind.startsWith("collection-vpi"))
+        ? undefined : decodeWaveValue(raw, kind);
+      if (value === undefined) {
+        if (kind === "real")
+          throw Error("Full-precision sampling of " + path + " requires the Wave Workbench VPI real reader and a readable VPI handle. You can also open a native FSDB recording.");
+        throw Error("VCS could not sample " + path + ".");
+      }
+      const width = kind === "bits" ? value.length : 1;
+      if (!target.collectionStatements) {
+        for (const point of target.sampleAt ?? [undefined]) {
+          ids.push(await this.call("recordWaveValue", {
+            path, objectPath: target.objectPath, runtimeId: target.runtimeId, key, kind, width: String(width),
+            ...(point && { file: point.file, line: String(point.line) }),
+          }));
+        }
+      }
+      if (kind === "collection-vpi-real") target.collectionReal = true;
+      return { key, ids, path: target.path, value, width, kind, sampleAt: target.sampleAt, statementScope };
     } catch (error) {
       for (const id of ids) await this.call("removeWaveValue", { id }).catch(() => undefined);
       throw error;
     }
-    if (kind === "collection-vpi-real") target.collectionReal = true;
-    return { key, ids, path: target.path, value, width, kind, sampleAt: target.sampleAt };
   }
 
   private appendWaveCapture(probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[]) {
@@ -1979,9 +2024,10 @@ export class VcsDebugSession {
     const newPass = !this.sequenceFieldWave || this.sequenceFieldWave.closed;
     if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass);
     const wave = this.sequenceFieldWave!;
-    for (const { key, ids, path, value, width, kind, sampleAt } of probes) {
+    for (const { key, ids, path, value, width, kind, sampleAt, statementScope } of probes) {
       this.fieldProbes.set(key, { path, ids, width, kind });
       if (sampleAt) wave.registerSourceSamples(path, sampleAt);
+      if (statementScope) wave.registerStatementSamples(path, statementScope);
       const channel = kind === "real" || kind === "collection-vpi-real" ? "real" : kind === "bits" ? "digital" : "text";
       wave.record(this.tick, this.scale, path, value, channel);
     }
@@ -2469,16 +2515,17 @@ export class VcsDebugSession {
         return { tracks: tracks.slice(0, 128), keysUnavailable, truncated };
       }
       case "waveVcsCaptureCollectionElements": {
-        const { elements, sampleAt } = args;
+        const { elements, sampleAt, observation } = args;
         if (!Array.isArray(elements) || !elements.length || elements.length > 16 ||
             elements.some(path => typeof path !== "string" || path.length > 512 ||
               !collectionPath.test(path) || !path.includes("[") || !path.includes(".")))
           throw Error("Choose 1–16 qualified collection elements or members with explicit indices or keys.");
-        if (!Array.isArray(sampleAt) || !sampleAt.length || sampleAt.length > 16 ||
-            elements.length * sampleAt.length > 128)
+        const collectionStatements = observation === "statements";
+        if (collectionStatements ? sampleAt !== undefined : !Array.isArray(sampleAt) || !sampleAt.length ||
+            sampleAt.length > 16 || elements.length * sampleAt.length > 128)
           throw Error("Choose source observation lines within the 128-probe limit.");
         const points = new Map<string, SourceLocation>();
-        for (const point of sampleAt) {
+        for (const point of Array.isArray(sampleAt) ? sampleAt : []) {
           const { file, line } = (point ?? {}) as Partial<SourceLocation>;
           if (typeof file !== "string" || !file.trim() || /[\0\r\n{}]/.test(file) ||
               typeof line !== "number" || !Number.isSafeInteger(line) || line < 1)
@@ -2492,7 +2539,7 @@ export class VcsDebugSession {
             ? '["' + encodeURIComponent(index.slice(1, -1)).replaceAll(".", "%2E") + '"]'
             : selector);
           return { path: "vcs_collections." + name, target,
-            sampleAt: [...points.values()] };
+            ...(collectionStatements ? { collectionStatements } : { sampleAt: [...points.values()] }) };
         }));
       }
       case "waveVcsCaptureWaveSignals": {

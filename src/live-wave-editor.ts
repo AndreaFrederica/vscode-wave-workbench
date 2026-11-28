@@ -168,9 +168,11 @@ async function exportVcsCapture(session: VcsSequenceFieldWave, filename: string,
     if (!complete) await rm(filename, { force: true });
   }
   const sourceObservations = session.sourceObservations();
+  const statementObservations = session.statementObservations();
   return { scale, start: first.tick, end: snapshot.tick, sampleStarts,
     timing: "ordered-vcs-changes" as const, pass: session.pass,
     ...(Object.keys(sourceObservations).length && { sourceObservations }),
+    ...(Object.keys(statementObservations).length && { statementObservations }),
     ...(state === "error" && { partial: true }) };
 }
 

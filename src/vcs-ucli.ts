@@ -25,6 +25,9 @@ const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\
 const waveKinds = /^(bits|string|reference|real|collection|collection-vpi|collection-vpi-real)$/;
 const readRealVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_read_real} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
 const readCollectionVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_collection_member} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
+const collectionValue = "(?:s(?:[0-9a-f]{2})*|r[0-9a-f]{16}|a[0-9a-fnprs=;?!]*|null|\\?)";
+const collectionMonitor = (task: "watch" | "unwatch", path: string, tag: string) =>
+  "call " + quote('$wave_workbench_collection_' + task + '("' + Buffer.from(path).toString("hex") + '","' + tag + '")');
 // Return a single wire-protocol token even for empty strings and whitespace.
 const waveValueTcl = String.raw`apply {{path kind width} {
   if {$kind in {string collection}} {
@@ -552,7 +555,7 @@ export class VcsUcliSession {
           const output = await this.send("apply {{path tag} {" + readCollectionVpi + "}} " +
             [path, "WW_VCS_ASSOC_VALUE"].map(quote).join(" "), operation).catch(() => "");
           operation.throwIfAborted();
-          const raw = /^WW_VCS_ASSOC_VALUE (s(?:[0-9a-f]{2})*|r[0-9a-f]{16}|\?)$/m.exec(output)?.[1];
+          const raw = new RegExp("^WW_VCS_ASSOC_VALUE (" + collectionValue + ")$", "m").exec(output)?.[1];
           if (raw === undefined)
             throw Error("This associative key requires the Workbench VPI collection reader.");
           return { action, output: raw };
@@ -569,6 +572,16 @@ export class VcsUcliSession {
           arg("path", readPath), arg("kind", waveKinds), "",
         ].map(quote).join(" ");
         break;
+      case "watchCollectionStatements": {
+        const path = arg("path", readPath);
+        const key = arg("key", /^\d+$/);
+        const output = await this.send(collectionMonitor("watch", path, this.fieldWavePrefix + key), operation).catch(() => "");
+        operation.throwIfAborted();
+        const result = new RegExp("^WW_COLLECTION_WATCH ([\\w$.[\\]-]+) (\\d+) (\\d+) (" + collectionValue + ")$", "m").exec(output);
+        if (!result)
+          throw Error("VCS could not register statement sampling for " + path + ". Use a VCS build linked with the current Workbench VPI library or choose source lines.");
+        return { action, output: result.slice(1).join(" ") };
+      }
       case "recordWaveValue": {
         const identity = args.objectPath === undefined ? undefined : {
           path: arg("objectPath", readPath) + ".m_inst_id",
@@ -583,8 +596,12 @@ export class VcsUcliSession {
           arg("kind", waveKinds), identity, sampleAt, operation,
         ) };
       }
-      case "removeWaveValue":
-        return { action, output: await this.removeWaveValueProbe(arg("id", /^\d+$/), operation) };
+      case "removeWaveValue": {
+        const id = arg("id", /^(?:auto:)?\d+$/);
+        return { action, output: id.startsWith("auto:")
+          ? await this.send(collectionMonitor("unwatch", "remove", this.fieldWavePrefix + id.slice(5)), operation)
+          : await this.removeWaveValueProbe(id, operation) };
+      }
       case "recordUvmSequenceFsdb": {
         const file = quote(arg("path", sourcePath));
         const scope = quote(arg("scope", signalPath));

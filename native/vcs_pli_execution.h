@@ -21,6 +21,9 @@ uint64_t wave_workbench_pli_evaluate(const char *site, const char *value,
                                      size_t count);
 void wave_workbench_pli_complete(const char *site, uint64_t token, int succeeded);
 
+/* Sample active VCS collection watches after a synchronous C-side write commits. */
+void wave_workbench_pli_sample_collections(void);
+
 #ifdef __cplusplus
 }
 #endif
