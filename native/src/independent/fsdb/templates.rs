@@ -34,6 +34,7 @@ enum Template {
     Aggregate(Vec<Variable>, usize),
     Enum(ValueType),
     Scope(Scope),
+    Class(Vec<Variable>),
 }
 
 pub(super) struct Atom {
@@ -104,7 +105,7 @@ impl Templates {
                 let dimensions = input.byte()?;
                 let ranges = parse_ranges(input, dimensions)?;
                 let template = match (tag, value) {
-                    (0x0f, ValueType::Primitive(0 | 4)) => Template::Packed(ranges),
+                    (0x0f, ValueType::Primitive(0 | 1 | 4 | 5)) => Template::Packed(ranges),
                     (0x0f, ValueType::Primitive(_)) => {
                         return Err(invalid("Unrecognized FSDB packed vector type"))
                     }
@@ -112,7 +113,7 @@ impl Templates {
                 };
                 (key, template)
             }
-            0x11..=0x13 => {
+            0x11..=0x13 | 0x19 => {
                 let descriptor = input.byte()?;
                 if descriptor > 1 {
                     return Err(invalid("Unrecognized FSDB structure descriptor"));
@@ -140,17 +141,20 @@ impl Templates {
                 let mut total_width = 0usize;
                 for value in values {
                     total_width = total_width
-                        .checked_add(self.width(value, 0)?)
+                        .checked_add(match (tag, value) {
+                            (0x19, ValueType::Primitive(19 | 0x4a)) => 4,
+                            _ => self.width(value, 0)?,
+                        })
                         .ok_or_else(|| invalid("FSDB structure width overflow"))?;
                     members.push(Variable {
                         name: input.string()?,
                         value,
                     });
                 }
-                if count == 0 || width != total_width {
+                if count == 0 || width != total_width && tag != 0x19 {
                     return Err(invalid("FSDB structure width disagrees with member widths"));
                 }
-                (key, Template::Aggregate(members, width))
+                (key, if tag == 0x19 { Template::Class(members) } else { Template::Aggregate(members, width) })
             }
             1 => {
                 let flags = input.byte()?;
@@ -269,6 +273,24 @@ impl Templates {
         Ok(atoms)
     }
 
+    pub(super) fn class_atoms(&self, key: u32) -> io::Result<Vec<Atom>> {
+        let Template::Class(fields) = self.get(key)? else {
+            return Err(invalid("Expected an FSDB class template"));
+        };
+        let mut atoms = Vec::with_capacity(fields.len());
+        for field in fields {
+            if matches!(field.value, ValueType::Primitive(0x4a)) {
+                atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: false });
+            } else {
+                self.expand(&field.name, field.value, &mut Vec::new(), &mut atoms)?;
+            }
+        }
+        if atoms.len() != fields.len() {
+            return Err(invalid("FSDB class members do not match the recorded slots"));
+        }
+        Ok(atoms)
+    }
+
     pub(super) fn selected_atom(&self, name: String, key: u32) -> io::Result<Atom> {
         if key == 0 {
             return Ok(Atom {
@@ -365,7 +387,7 @@ impl Templates {
                     self.expand(&name, *value, active, atoms)?;
                 }
             }
-            Template::Scope(_) => return Err(invalid("FSDB scope template used as value")),
+            Template::Scope(_) | Template::Class(_) => return Err(invalid("FSDB scope or class template used as value")),
         }
         active.pop();
         Ok(())
@@ -414,9 +436,9 @@ fn range_width(ranges: &Ranges, initial: usize) -> io::Result<usize> {
 
 fn primitive_width(dtype: u8) -> io::Result<usize> {
     match dtype {
-        0 | 4 | 20 => Ok(1),
+        0 | 1 | 4 | 5 | 20 => Ok(1),
         6 | 18 => Ok(64),
-        8 | 10 => Ok(32),
+        8 | 9 | 10 => Ok(32),
         12 => Ok(16),
         14 => Ok(8),
         _ => Err(invalid(format!("Unrecognized FSDB primitive type {dtype}"))),

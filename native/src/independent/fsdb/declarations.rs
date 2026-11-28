@@ -37,6 +37,7 @@ struct Scope {
 enum Variable {
     Typed { id: u32, index: usize },
     Literal { id: u32, atom: Atom, hidden: bool },
+    ClassMember { id: u32, atom: Atom, instance: std::sync::Arc<str> },
 }
 
 pub(super) fn declarations(
@@ -86,8 +87,9 @@ pub(super) fn declarations(
                 }
             }
             for variable in group {
-                let (id, atom, hidden) = match variable {
-                    Variable::Literal { id, atom, hidden } => (*id, atom, *hidden),
+                let (id, atom, hidden, instance) = match variable {
+                    Variable::Literal { id, atom, hidden } => (*id, atom, *hidden, None),
+                    Variable::ClassMember { id, atom, instance } => (*id, atom, false, Some(instance.as_ref())),
                     Variable::Typed { id, index } => {
                         let atom = scope
                             .template
@@ -99,13 +101,24 @@ pub(super) fn declarations(
                                     scope.fullname
                                 ))
                             })?;
-                        (*id, atom, false)
+                        (*id, atom, false, None)
                     }
                 };
+                let mut fullname = scope.fullname.clone();
+                let mut name = atom.name.as_str();
+                if let Some(instance) = instance {
+                    fullname.push('.');
+                    fullname.push_str(instance);
+                    if let Some((super_scope, leaf)) = name.rsplit_once('.') {
+                        fullname.push('.');
+                        fullname.push_str(super_scope);
+                        name = leaf;
+                    }
+                }
                 let declaration = Declaration {
                     native_id: id,
-                    scope: scope.fullname.clone(),
-                    name: atom.name.clone(),
+                    scope: fullname,
+                    name: name.to_owned(),
                     width: u32::try_from(atom.width)
                         .map_err(|_| invalid("FSDB declared width exceeds u32"))?,
                     supported: atom.supported && (1..=65536).contains(&atom.width),
@@ -397,9 +410,37 @@ fn variable_groups(
             let mut records = Vec::new();
             let mut next_index = 0;
             loop {
-                let tag = input.byte()?;
+                let mut tag = input.byte()?;
+                if tag == 0xd3 {
+                    input.expect(0x3f)?;
+                    tag = 0x3f;
+                }
                 let (id, variable) = match tag {
                     0xff => break,
+                    0xda => {
+                        let instance: std::sync::Arc<str> = input.string()?.into();
+                        input.expect(0x14)?;
+                        previous = input.uint(2)? as u32;
+                        let template = input.uint(2)? as u32;
+                        if previous == 0 || previous > file.container.header_max_id || input.uint(2)? != 0 {
+                            return Err(invalid("Invalid FSDB class instance header"));
+                        }
+                        for atom in templates.class_atoms(template)? {
+                            input.expect(0xd9)?;
+                            let descriptor = input.byte()?;
+                            if !matches!(descriptor, 0xd0 | 0xf0) {
+                                return Err(invalid("Unrecognized FSDB class member ID descriptor"));
+                            }
+                            previous = read_id(&mut input, descriptor, previous)?;
+                            if previous == 0 || previous > file.container.header_max_id ||
+                                records.len() >= 1_000_000 || input.address > end {
+                                return Err(invalid("FSDB class member exceeds ID, count or snapshot bounds"));
+                            }
+                            records.push(Variable::ClassMember { id: previous, atom, instance: instance.clone() });
+                        }
+                        input.expect(0xdb)?;
+                        continue;
+                    }
                     0xd8 => {
                         let name = input.string()?;
                         input.expect(0x10)?;
@@ -446,6 +487,10 @@ fn variable_groups(
                                 return Err(invalid("Unrecognized FSDB assertion declaration"));
                             }
                             (id, 2, false)
+                        } else if tag == 0x3f && shape == 0x50 {
+                            let id = input.uint(2)? as u32;
+                            input.expect(2)?;
+                            (id, 1, true)
                         } else if shape & 0x50 == 0x10 {
                             let descriptor = if shape & 0x20 != 0 {
                                 input.byte()?
