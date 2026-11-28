@@ -175,6 +175,9 @@ impl Groups<'_> {
             width: u32::try_from(width).map_err(|_| invalid("Plain FSDB wire width overflow"))?,
             supported: width <= 65536,
             real: false,
+            text: false,
+            object_reference: false,
+            class_member: false,
         });
         Ok(())
     }

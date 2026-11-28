@@ -44,6 +44,13 @@ pub(super) struct Atom {
     pub(super) real: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClassMemberKind {
+    Numeric,
+    String,
+    Reference,
+}
+
 pub(super) struct Templates(HashMap<u32, Template>);
 
 impl Templates {
@@ -140,21 +147,24 @@ impl Templates {
                 let mut members = Vec::with_capacity(count);
                 let mut total_width = 0usize;
                 for value in values {
-                    total_width = total_width
-                        .checked_add(match (tag, value) {
-                            (0x19, ValueType::Primitive(19 | 0x4a)) => 4,
-                            _ => self.width(value, 0)?,
-                        })
-                        .ok_or_else(|| invalid("FSDB structure width overflow"))?;
+                    if tag != 0x19 {
+                        total_width = total_width
+                            .checked_add(self.width(value, 0)?)
+                            .ok_or_else(|| invalid("FSDB structure width overflow"))?;
+                    }
                     members.push(Variable {
                         name: input.string()?,
                         value,
                     });
                 }
-                if count == 0 || width != total_width && tag != 0x19 {
-                    return Err(invalid("FSDB structure width disagrees with member widths"));
+                if tag == 0x19 {
+                    (key, Template::Class(members))
+                } else {
+                    if count == 0 || width != total_width {
+                        return Err(invalid("FSDB structure width disagrees with member widths"));
+                    }
+                    (key, Template::Aggregate(members, width))
                 }
-                (key, if tag == 0x19 { Template::Class(members) } else { Template::Aggregate(members, width) })
             }
             1 => {
                 let flags = input.byte()?;
@@ -267,28 +277,35 @@ impl Templates {
     pub(super) fn atoms(&self, key: u32) -> io::Result<Vec<Atom>> {
         let mut atoms = Vec::new();
         for variable in &self.scope(key)?.variables {
-            self.expand(&variable.name, variable.value, &mut Vec::new(), &mut atoms)
+            self.expand(&variable.name, variable.value, false, &mut Vec::new(), &mut atoms)
                 .map_err(|error| invalid(format!("FSDB scope template {key} variable {}: {error}", variable.name)))?;
         }
         Ok(atoms)
     }
 
-    pub(super) fn class_atoms(&self, key: u32) -> io::Result<Vec<Atom>> {
+    pub(super) fn class_atoms(&self, key: u32) -> io::Result<Vec<(Atom, ClassMemberKind)>> {
         let Template::Class(fields) = self.get(key)? else {
             return Err(invalid("Expected an FSDB class template"));
         };
-        let mut atoms = Vec::with_capacity(fields.len());
+        let mut members = Vec::new();
+        let mut atoms = Vec::new();
         for field in fields {
-            if matches!(field.value, ValueType::Primitive(0x4a)) {
-                atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: false });
+            let kind = match field.value {
+                ValueType::Primitive(19) => ClassMemberKind::String,
+                ValueType::Primitive(0x4a) => ClassMemberKind::Reference,
+                _ => ClassMemberKind::Numeric,
+            };
+            if kind == ClassMemberKind::Numeric {
+                self.expand(&field.name, field.value, true, &mut Vec::new(), &mut atoms)?;
             } else {
-                self.expand(&field.name, field.value, &mut Vec::new(), &mut atoms)?;
+                atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: true });
             }
+            if members.len() + atoms.len() > MAX_ENTRIES {
+                return Err(invalid("FSDB class member expansion exceeds budget"));
+            }
+            members.extend(atoms.drain(..).map(|atom| (atom, kind)));
         }
-        if atoms.len() != fields.len() {
-            return Err(invalid("FSDB class members do not match the recorded slots"));
-        }
-        Ok(atoms)
+        Ok(members)
     }
 
     pub(super) fn selected_atom(&self, name: String, key: u32) -> io::Result<Atom> {
@@ -304,7 +321,7 @@ impl Templates {
             return Err(invalid("Unsupported type in FSDB selected variable"));
         }
         let mut atoms = Vec::new();
-        self.expand(&name, ValueType::Template(key), &mut Vec::new(), &mut atoms)?;
+        self.expand(&name, ValueType::Template(key), false, &mut Vec::new(), &mut atoms)?;
         atoms
             .pop()
             .ok_or_else(|| invalid("Missing FSDB selected variable type"))
@@ -314,6 +331,7 @@ impl Templates {
         &self,
         name: &str,
         value: ValueType,
+        class_member: bool,
         active: &mut Vec<u32>,
         atoms: &mut Vec<Atom>,
     ) -> io::Result<()> {
@@ -329,7 +347,7 @@ impl Templates {
                 } else {
                     1
                 };
-                let name = if width > 1 {
+                let name = if width > 1 && !class_member {
                     format!("{name}[{}:0]", width - 1)
                 } else {
                     name.to_owned()
@@ -350,8 +368,10 @@ impl Templates {
         match self.get(key)? {
             Template::Packed(ranges) => {
                 let mut name = name.to_owned();
-                for (left, right) in ranges {
-                    name.push_str(&format!("[{left}:{right}]"));
+                if !class_member {
+                    for (left, right) in ranges {
+                        name.push_str(&format!("[{left}:{right}]"));
+                    }
                 }
                 atoms.push(Atom {
                     name,
@@ -360,10 +380,15 @@ impl Templates {
                 real: false,
                 });
             }
-            Template::Enum(value) => self.expand(name, *value, active, atoms)?,
+            Template::Enum(value) => self.expand(name, *value, class_member, active, atoms)?,
             Template::Aggregate(members, _) => {
                 for member in members {
-                    self.expand(&member.name, member.value, active, atoms)?;
+                    let path = if class_member {
+                        format!("{name}.{}", member.name)
+                    } else {
+                        member.name.clone()
+                    };
+                    self.expand(&path, member.value, class_member, active, atoms)?;
                 }
             }
             Template::Array(value, ranges, _) => {
@@ -384,7 +409,7 @@ impl Templates {
                     names = expanded;
                 }
                 for name in names {
-                    self.expand(&name, *value, active, atoms)?;
+                    self.expand(&name, *value, class_member, active, atoms)?;
                 }
             }
             Template::Scope(_) | Template::Class(_) => return Err(invalid("FSDB scope or class template used as value")),

@@ -161,7 +161,7 @@ export async function orderedWaveEvents(
     ([time]) => BigInt(time) === BigInt(tick),
   );
   const observedValue = (raw: string | undefined) =>
-    descriptor.text ? raw : digitalValue(raw, descriptor);
+    descriptor.text || descriptor.real ? raw : digitalValue(raw, descriptor);
   return {
     tick,
     ordered,

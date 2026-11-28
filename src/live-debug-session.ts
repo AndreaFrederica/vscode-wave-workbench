@@ -1044,12 +1044,12 @@ export function createLiveDebugSession(
         const session = reverseSession();
         const viewer = getCurrent();
         const view = viewer && await viewer.ui("clipContext") as { selected: Signal[] } | undefined;
-        const suggested = view?.selected.filter(signal => signal.supported && !signal.real && signal.scope &&
+        const suggested = view?.selected.filter(signal => signal.supported && signal.scope &&
           !signal.scope.startsWith("uvm_sequences.") && !signal.definition)
           .slice(0, 16).map(signal => signal.scope + "." + signal.name.replace(/\s*\[-?\d+\s*:\s*-?\d+\]$/, ""));
         const input = await vscode.window.showInputBox({
           title: "VCS design signals to capture",
-          prompt: "Enter comma-separated, fully qualified digital signal paths.",
+          prompt: "Enter comma-separated, fully qualified VCS signal or member paths.",
           value: suggested?.join(", "),
         });
         if (!input?.trim() || vscode.debug.activeDebugSession !== session) return;
@@ -1059,6 +1059,63 @@ export function createLiveDebugSession(
         report(error);
       }
     }),
+    ...(["captureVcsCollectionElements", "browseVcsCollectionElements"] as const).map(command =>
+      vscode.commands.registerCommand("waveWorkbench." + command, async () => {
+      try {
+        const session = reverseSession();
+        const editor = vscode.window.activeTextEditor;
+        const browse = command === "browseVcsCollectionElements";
+        const elements = await vscode.window.showInputBox({
+          title: browse ? "VCS collection to browse" : "VCS collection element paths",
+          prompt: browse ? "Enter a qualified collection or element path." :
+            "Enter a qualified element or member path, or a JSON array of paths.",
+          ignoreFocusOut: true,
+        });
+        if (!elements?.trim()) return;
+        const paths = elements.trim();
+        let selected: string[];
+        if (browse) {
+          const { tracks, keysUnavailable, truncated } = await session.customRequest(
+            "waveVcsDiscoverCollectionElements", { path: paths },
+          ) as { tracks: { path: string; kind: string }[]; keysUnavailable: boolean; truncated: boolean };
+          if (!tracks.length) {
+            void vscode.window.showInformationMessage(keysUnavailable
+              ? "This VCS build requires the Workbench VPI library to list associative keys. You can enter a known key in the source-line sampling command."
+              : "This collection has no visible elements at the current pause.");
+            return;
+          }
+          const picked = await vscode.window.showQuickPick(
+            tracks.map(track => ({ label: track.path, description: track.kind })),
+            { canPickMany: true, ignoreFocusOut: true, title: "VCS collection elements and members",
+              placeHolder: truncated ? "Partial list. Enter an element path to browse additional members." :
+                "Select tracks to sample at source lines." },
+          );
+          if (!picked?.length) return;
+          selected = picked.map(track => track.label);
+        } else {
+          selected = paths.startsWith("[") ? JSON.parse(paths) : [paths];
+        }
+        const file = editor?.document.uri.scheme === "file" ? editor.document.uri :
+          (await vscode.window.showOpenDialog({ title: "Select the compiled SystemVerilog source" }))?.[0];
+        if (!file) return;
+        const lines = await vscode.window.showInputBox({
+          title: "VCS collection observation lines",
+          prompt: "Enter comma-separated executable lines reached after the writes to observe.",
+          ignoreFocusOut: true,
+          value: editor ? String(editor.selection.active.line + 1) : "",
+          validateInput: value => /^\s*[1-9]\d*(?:\s*,\s*[1-9]\d*)*\s*$/.test(value)
+            ? undefined : "Enter positive line numbers.",
+        });
+        if (!lines || vscode.debug.activeDebugSession !== session) return;
+        await session.customRequest("waveVcsCaptureCollectionElements", {
+          elements: selected,
+          sampleAt: lines.split(",").map(line => ({ file: file.fsPath, line: Number(line) })),
+        });
+        if (vscode.debug.activeDebugSession === session) await openVcsCaptureEditor();
+      } catch (error) {
+        report(error);
+      }
+    })),
     vscode.commands.registerCommand(
       "waveWorkbench.showVcsWavePasses",
       async () => {
@@ -1249,6 +1306,11 @@ export function createLiveDebugSession(
               evidence.start + "–" + evidence.end + " × " + evidence.scale +
               (evidence.partial ? " · Partial capture" : ""),
           },
+          ...Object.entries(evidence.sourceObservations ?? {}).map(([path, points]) => ({
+            label: path,
+            description: "Sampled at source lines",
+            detail: points.map(({ file, line }) => file + ":" + line).join(", "),
+          })),
           ...(evidence.simulatorWaveform
             ? [
                 {

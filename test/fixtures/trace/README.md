@@ -372,6 +372,22 @@ Query `wave_execution_trace` for either physical member or for `result`.
 Statement entries list the member and access direction. Value-change events
 record physical transitions separately.
 
+## VCS full-precision live real members
+
+Build the reference fixture with the Wave Workbench VPI library and reverse debugging.
+
+```sh
+cc -std=c11 -shared -fPIC -I"$VCS_HOME/include" \
+  "$repo/native/vpi_execution.c" -o wave_vpi.so
+vcs -full64 -sverilog -debug_access+all+reverse \
+  -load "$PWD/wave_vpi.so:wave_workbench_register_vpi" \
+  "$repo/test/fixtures/trace/vcs_fsdb_class_real_tb.sv" -o simv
+WAVE_TEST_VCS_LIVE_REAL_PROGRAM="$PWD/simv" node --test \
+  --test-name-pattern='full-precision real members' "$repo/test/rtl-live-trace.test.js"
+```
+
+Launch `simv` with the VS Code `wave-workbench-live` debugger and the `vcs-ucli` backend. Advance to 1 ns and capture `vcs_fsdb_class_real_tb.heartbeat`, `vcs_fsdb_class_real_tb.obj.gain`, and `vcs_fsdb_class_real_tb.obj.level`. At 3 ns the gain track has two ordered changes. The regression captures the same intervals after restoring a VCS checkpoint and reopens the two exported VCD files.
+
 ## VCS hierarchical reads
 
 Build `xmr_leaf.sv` and `xmr_tb.sv` in a scratch directory with VCS and

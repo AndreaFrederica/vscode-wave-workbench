@@ -5,13 +5,14 @@ use super::{
         bytes::{invalid, Cursor, Input},
         codec::{Compression, MAX_BLOCK},
     },
-    templates::{Atom, Templates},
+    templates::{Atom, ClassMemberKind, Templates},
     FileReader,
 };
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     io,
+    sync::Arc,
 };
 
 const PAGE: usize = 65536;
@@ -26,6 +27,12 @@ pub struct Declaration {
     pub supported: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub real: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub object_reference: bool,
+    #[serde(skip)]
+    pub class_member: bool,
 }
 
 struct Scope {
@@ -37,7 +44,7 @@ struct Scope {
 enum Variable {
     Typed { id: u32, index: usize },
     Literal { id: u32, atom: Atom, hidden: bool },
-    ClassMember { id: u32, atom: Atom, instance: std::sync::Arc<str> },
+    ClassMember { id: u32, atom: Atom, instance: Arc<str>, kind: ClassMemberKind },
 }
 
 pub(super) fn declarations(
@@ -89,7 +96,9 @@ pub(super) fn declarations(
             for variable in group {
                 let (id, atom, hidden, instance) = match variable {
                     Variable::Literal { id, atom, hidden } => (*id, atom, *hidden, None),
-                    Variable::ClassMember { id, atom, instance } => (*id, atom, false, Some(instance.as_ref())),
+                    Variable::ClassMember { id, atom, instance, kind } => {
+                        (*id, atom, false, Some((instance.as_ref(), *kind)))
+                    }
                     Variable::Typed { id, index } => {
                         let atom = scope
                             .template
@@ -106,12 +115,12 @@ pub(super) fn declarations(
                 };
                 let mut fullname = scope.fullname.clone();
                 let mut name = atom.name.as_str();
-                if let Some(instance) = instance {
+                if let Some((instance, _)) = instance {
                     fullname.push('.');
                     fullname.push_str(instance);
-                    if let Some((super_scope, leaf)) = name.rsplit_once('.') {
+                    if let Some((member_scope, leaf)) = name.rsplit_once('.') {
                         fullname.push('.');
-                        fullname.push_str(super_scope);
+                        fullname.push_str(member_scope);
                         name = leaf;
                     }
                 }
@@ -123,6 +132,9 @@ pub(super) fn declarations(
                         .map_err(|_| invalid("FSDB declared width exceeds u32"))?,
                     supported: atom.supported && (1..=65536).contains(&atom.width),
                     real: atom.real,
+                    text: instance.is_some_and(|(_, kind)| kind != ClassMemberKind::Numeric),
+                    object_reference: instance.is_some_and(|(_, kind)| kind == ClassMemberKind::Reference),
+                    class_member: instance.is_some(),
                 };
                 if hidden {
                     hidden_declarations.push(declaration);
@@ -135,6 +147,15 @@ pub(super) fn declarations(
     if variables.len() != referenced.len() {
         return Err(invalid("Unreferenced FSDB variable lists"));
     }
+    let class_ids: HashSet<_> = declarations.iter()
+        .filter(|row| row.class_member)
+        .map(|row| row.native_id)
+        .collect();
+    let is_placeholder = |row: &Declaration| {
+        row.scope == "$object_root.$hidden_class" && class_ids.contains(&row.native_id)
+    };
+    declarations.retain(|row| !is_placeholder(row));
+    hidden_declarations.retain(|row| !is_placeholder(row));
     Ok((declarations, hidden_declarations))
 }
 
@@ -268,10 +289,19 @@ fn scope_snapshot(
             }
             0xff if stack.is_empty() => {
                 let descriptor = cursor.uint(2)?;
-                if !matches!(descriptor, 0 | 4 | 8 | 0x0a) {
+                if !matches!(descriptor, 0 | 4 | 8 | 0x0a | 0x42) {
                     return Err(invalid("Unrecognized FSDB scope footer descriptor"));
                 }
                 let base = cursor.uint((1 << (descriptor & 3)) - 1)? << 8;
+                // A later snapshot can contain only the backlink and terminator.
+                if descriptor == 0x42 {
+                    if predecessor.is_none() || !rows.is_empty() || base != virtual_base
+                        || !cursor.remaining().is_empty()
+                    {
+                        return Err(invalid("Invalid empty FSDB scope snapshot footer"));
+                    }
+                    return Ok((rows, virtual_base + start));
+                }
                 let footer = cursor.uint(1 << ((descriptor >> 2) & 3))?;
                 if base != virtual_base
                     || !(virtual_base..virtual_base + start).contains(&footer)
@@ -418,14 +448,14 @@ fn variable_groups(
                 let (id, variable) = match tag {
                     0xff => break,
                     0xda => {
-                        let instance: std::sync::Arc<str> = input.string()?.into();
+                        let instance: Arc<str> = input.string()?.into();
                         input.expect(0x14)?;
                         previous = input.uint(2)? as u32;
                         let template = input.uint(2)? as u32;
                         if previous == 0 || previous > file.container.header_max_id || input.uint(2)? != 0 {
                             return Err(invalid("Invalid FSDB class instance header"));
                         }
-                        for atom in templates.class_atoms(template)? {
+                        for (atom, kind) in templates.class_atoms(template)? {
                             input.expect(0xd9)?;
                             let descriptor = input.byte()?;
                             if !matches!(descriptor, 0xd0 | 0xf0) {
@@ -436,7 +466,12 @@ fn variable_groups(
                                 records.len() >= 1_000_000 || input.address > end {
                                 return Err(invalid("FSDB class member exceeds ID, count or snapshot bounds"));
                             }
-                            records.push(Variable::ClassMember { id: previous, atom, instance: instance.clone() });
+                            records.push(Variable::ClassMember {
+                                id: previous,
+                                atom,
+                                instance: instance.clone(),
+                                kind,
+                            });
                         }
                         input.expect(0xdb)?;
                         continue;

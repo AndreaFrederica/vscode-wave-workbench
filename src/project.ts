@@ -41,6 +41,7 @@ export interface LiveEvidenceBinding {
   timing?: "ordered-vcs-changes";
   pass?: number;
   partial?: boolean;
+  sourceObservations?: Record<string, { file: string; line: number }[]>;
 }
 
 export type TraceProjectSelection =
@@ -238,6 +239,13 @@ function mapEvidencePaths(
       throw Error("Invalid live evidence path.");
     return map(file);
   }
+  const observations = evidence.sourceObservations;
+  if (observations !== undefined && (!observations || typeof observations !== "object" ||
+      Array.isArray(observations) || Object.keys(observations).length > 128 ||
+      Object.values(observations).some(points => !Array.isArray(points) || !points.length || points.length > 16 ||
+        points.some(point => typeof point?.file !== "string" ||
+          !Number.isSafeInteger(point.line) || point.line <= 0))))
+    throw Error("Invalid VCS collection observation metadata.");
   return {
     scale: evidence.scale,
     start: evidence.start,
@@ -246,6 +254,8 @@ function mapEvidencePaths(
     timing: evidence.timing,
     pass: evidence.pass,
     partial: evidence.partial,
+    sourceObservations: observations && Object.fromEntries(Object.entries(observations)
+      .map(([path, points]) => [path, points.map(({ file, line }) => ({ file: optionalPath(file)!, line }))])),
     simulatorWaveform: optionalPath(evidence.simulatorWaveform),
     executionRecording: optionalPath(evidence.executionRecording),
   };

@@ -184,12 +184,13 @@ pub fn window(events: &[(u64, String)], start: u64, end: u64, limit: usize) -> (
 }
 
 impl Vcd {
-    pub fn add_live_signal(&mut self, path: &str, width: u32, text: bool) -> Result<usize, String> {
+    pub fn add_live_signal(&mut self, path: &str, width: u32, text: bool, real: bool) -> Result<usize, String> {
         let (scope, name) = path.rsplit_once('.').ok_or("Invalid live signal path")?;
         if scope.is_empty()
             || name.is_empty()
             || !(1..=65536).contains(&width)
-            || (text && width != 1)
+            || (text || real) && width != 1
+            || text && real
             || self.signals.len() >= 512
         {
             return Err("Invalid live signal width, path or channel count".into());
@@ -209,7 +210,7 @@ impl Vcd {
             name: name.into(),
             width,
             supported: true,
-            real: false,
+            real,
             text,
             object_reference: false,
             unit: None,
@@ -244,6 +245,8 @@ impl Vcd {
                 };
                 let valid = if signal.text {
                     value.len() <= MAX_TEXT_BYTES
+                } else if signal.real {
+                    value.len() <= 32 && value.parse::<f64>().is_ok()
                 } else {
                     value.len() == signal.width as usize
                         && value.bytes().all(|c| matches!(c, b'0' | b'1' | b'x' | b'z'))
@@ -265,6 +268,8 @@ impl Vcd {
                             write!(text, "{byte:02x}").unwrap();
                         }
                         writeln!(text, " {}", signal.id).unwrap();
+                    } else if signal.real {
+                        writeln!(text, "r{value} {}", signal.id).unwrap();
                     } else {
                         writeln!(text, "b{value} {}", signal.id).unwrap();
                     }

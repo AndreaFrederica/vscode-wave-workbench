@@ -22,9 +22,12 @@ const quote = (text: string) => '"' + text.replace(/[\\$"[\]{}]/g, "\\$&") + '"'
 const time = /^\d{1,30}(?:\.\d{1,15})?(?:fs|ps|ns|us|ms|s)$/;
 const signalPath = /^[\w$.[\]-]+$/;
 const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\0])*")\]|\.[\w$]+)+)$/;
+const waveKinds = /^(bits|string|reference|real|collection|collection-vpi|collection-vpi-real)$/;
+const readRealVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_read_real} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
+const readCollectionVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_collection_member} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
 // Return a single wire-protocol token even for empty strings and whitespace.
 const waveValueTcl = String.raw`apply {{path kind width} {
-  if {$kind eq "string"} {
+  if {$kind in {string collection}} {
     if {![catch {get $path -radix binary} value] && [string length $value] <= 8192} {
       return "s[binary encode hex [encoding convertto utf-8 $value]]"
     };
@@ -495,14 +498,75 @@ export class VcsUcliSession {
         command = ["apply {{path} {",
           "set declaration [lindex [show $path -type -limit 1] end];",
           "if {$declaration eq {BASE {} string}} {return string};",
+          "if {$declaration in {{BASE {} real} {BASE {} shortreal} {BASE {} realtime}}} {return real};",
           "if {[lindex $declaration 0] eq {CLASS} && [regexp {\\mm_inst_id\\M} $declaration]} {return reference};",
           "return bits",
           "}}", path].join(" ");
         break;
       }
+      case "waveCollectionType": {
+        const path = quote(arg("path", readPath));
+        command = "lindex [show " + path + " -type -limit 1] end";
+        break;
+      }
+      case "waveCollectionMembers": {
+        const path = quote(arg("path", readPath));
+        command = String.raw`apply {{path} {
+          set root [lindex [show $path -type -limit 1] end];
+          set queue [list [list $path $root 0]];
+          set rows {};
+          set truncated 0;
+          for {set index 0} {$index < [llength $queue]} {incr index} {
+            lassign [lindex $queue $index] current type depth;
+            set kind [lindex $type 0];
+            lappend rows [format {member %s %s} [binary encode hex [encoding convertto utf-8 $current]] $kind];
+            if {$kind ni {CLASS STRUCT PACKED_STRUCT UNION PACKED_UNION}} { continue };
+            foreach field [lindex $type 2] {
+              if {$depth >= 8 || [llength $queue] >= 128} {set truncated 1; break};
+              set name [lindex $field 0];
+              if {![regexp {^[A-Za-z_$][A-Za-z0-9_$]*$} $name]} {continue};
+              lappend queue [list "$current.$name" [lrange $field 1 end] [expr {$depth + 1}]]
+            }
+          };
+          lappend rows "member_limit $truncated";
+          return [join $rows "\n"]
+        }}`.replace(/\n\s*/g, " ") + " " + path;
+        break;
+      }
+      case "waveCollectionVpiMembers": {
+        const path = arg("path", readPath);
+        command = "apply {{path tag} {" + readCollectionVpi + "}} " +
+          [path, "WW_VCS_ASSOC_MEMBERS"].map(quote).join(" ");
+        break;
+      }
+      case "waveCollectionKeys": {
+        const path = arg("path", readPath);
+        const request = '$wave_workbench_collection_keys("' + Buffer.from(path).toString("hex") + '","WW_VCS_KEYS")';
+        const output = await this.send("call " + quote(request), operation).catch(() => "");
+        operation.throwIfAborted();
+        return { action, output };
+      }
       case "readWaveValue":
+        if (args.kind === "collection-vpi" || args.kind === "collection-vpi-real") {
+          const path = arg("path", readPath);
+          const output = await this.send("apply {{path tag} {" + readCollectionVpi + "}} " +
+            [path, "WW_VCS_ASSOC_VALUE"].map(quote).join(" "), operation).catch(() => "");
+          operation.throwIfAborted();
+          const raw = /^WW_VCS_ASSOC_VALUE (s(?:[0-9a-f]{2})*|r[0-9a-f]{16}|\?)$/m.exec(output)?.[1];
+          if (raw === undefined)
+            throw Error("This associative key requires the Workbench VPI collection reader.");
+          return { action, output: raw };
+        }
+        if (args.kind === "real") {
+          const path = arg("path", readPath);
+          const output = await this.send("apply {{path tag} {" + readRealVpi + "}} " +
+            [path, "WW_VCS_REAL"].map(quote).join(" "), operation).catch(() => "");
+          operation.throwIfAborted();
+          const raw = /^WW_VCS_REAL (r[0-9a-f]{16})$/m.exec(output)?.[1];
+          return { action, output: raw ?? "?" };
+        }
         command = waveValueTcl + " " + [
-          arg("path", readPath), arg("kind", /^(bits|string|reference)$/), "",
+          arg("path", readPath), arg("kind", waveKinds), "",
         ].map(quote).join(" ");
         break;
       case "recordWaveValue": {
@@ -510,9 +574,13 @@ export class VcsUcliSession {
           path: arg("objectPath", readPath) + ".m_inst_id",
           id: arg("runtimeId", /^\d+$/),
         };
+        const sampleAt = args.file === undefined ? undefined : {
+          file: arg("file", sourcePath),
+          line: arg("line", /^[1-9]\d*$/),
+        };
         return { action, output: await this.installWaveValueProbe(
           arg("path", readPath), arg("key", /^\d+$/), arg("width", /^[1-9]\d{0,3}$/),
-          arg("kind", /^(bits|string|reference)$/), identity, operation,
+          arg("kind", waveKinds), identity, sampleAt, operation,
         ) };
       }
       case "removeWaveValue":
@@ -1834,22 +1902,42 @@ export class VcsUcliSession {
   }
 
   private async installWaveValueProbe(path: string, key: string, width: string, kind: string,
-    object: { path: string; id: string } | undefined, operation: AbortSignal) {
+    object: { path: string; id: string } | undefined,
+    sampleAt: { file: string; line: string } | undefined, operation: AbortSignal) {
     const callback = String.raw`apply {{prefix path identity runtimeId key width kind} {
       set env [senv];
       if {![regexp -line {^time:[ \t]+([0-9]+)} $env -> tick] ||
           ![regexp -line {^timePrecision:[ \t]+([0-9]+)[ \t]*([a-z]+)} $env -> multiplier unit]} {return};
       if {$kind eq "bits"} {set value [string repeat x $width]} else {set value "?"};
       if {$identity eq {} || (![catch {get $identity -radix decimal} actual] && $actual eq $runtimeId)} {
-        set value [${waveValueTcl} $path $kind $width]
+        if {$kind in {real collection-vpi collection-vpi-real}} {
+          set tag [format {%s%s %s %s%s} $prefix $key $tick $multiplier $unit];
+          if {$kind eq "real"} {
+            if {![catch {${readRealVpi}}]} {return}
+          } else {
+            if {![catch {${readCollectionVpi}}]} {return}
+          };
+        } else {
+          set value [${waveValueTcl} $path $kind $width]
+        }
       };
       puts "$prefix$key $tick $multiplier$unit $value";
       flush stdout
     }} `.replace(/\n\s*/g, " ") +
       [this.fieldWavePrefix, path, object?.path ?? "", object?.id ?? "", key, width, kind].map(quote).join(" ");
-    const id = await this.send("stop -change " + quote(path) + " -continue -command " + quote(callback), operation);
+    const point = sampleAt
+      ? "stop -line " + sampleAt.line + " -file " + quote(sampleAt.file)
+      : "stop -change " + quote(path);
+    const id = await this.send(point + " -continue -command " + quote(callback), operation);
     if (!/^\d+$/.test(id)) throw Error("VCS could not watch " + path + ".");
     this.fieldProbeIds.add(id);
+    if (sampleAt) {
+      const binding = await this.send("stop -show " + id, operation).catch(() => "");
+      if (!new RegExp(`(?:^|\\s)-line ${sampleAt.line}(?:\\s|$)`).test(binding)) {
+        await this.removeWaveValueProbe(id, operation).catch(() => {});
+        throw Error("VCS did not bind " + sampleAt.file + ":" + sampleAt.line + ".");
+      }
+    }
     return id;
   }
   private async removeWaveValueProbe(id: string, operation: AbortSignal) {

@@ -106,7 +106,7 @@ mod native {
         limit: usize,
         text: bool,
     }
-    extern "C" fn object_signal(user: *mut c_void, path: *const c_char, width: u32, text: i32) {
+    extern "C" fn object_signal(user: *mut c_void, path: *const c_char, width: u32, encoding: i32) {
         let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
         let Some((scope, name)) = path.rsplit_once('.') else { return };
         let signals = unsafe { &mut *user.cast::<Vec<Signal>>() };
@@ -116,8 +116,8 @@ mod native {
             name: name.into(),
             width,
             supported: true,
-            real: false,
-            text: text != 0,
+            real: encoding == 2,
+            text: encoding == 1,
             object_reference: false,
             unit: None,
         });
@@ -288,6 +288,7 @@ mod native {
 struct IndependentFsdb {
     session: std::cell::RefCell<wavebench_reader::independent::fsdb::Session>,
     signals: Vec<Signal>,
+    object_ids: HashMap<String, u32>,
     start: u64,
     end: u64,
     scale: String,
@@ -299,23 +300,33 @@ impl IndependentFsdb {
     fn open(path: &str) -> Result<Self, String> {
         let session = wavebench_reader::independent::fsdb::Session::open(path)
             .map_err(|err| err.to_string())?;
-        let signals = session
-            .declarations
-            .iter()
-            .map(|row| Signal {
-                id: row.native_id.to_string(),
+        let mut object_ids = HashMap::new();
+        let mut signals = Vec::with_capacity(session.declarations.len());
+        for row in &session.declarations {
+            let id = if row.class_member {
+                let id = format!("object:{}.{}", row.scope, row.name);
+                if object_ids.insert(id.clone(), row.native_id).is_some_and(|old| old != row.native_id) {
+                    return Err(format!("Conflicting FSDB class member identity {id}"));
+                }
+                id
+            } else {
+                row.native_id.to_string()
+            };
+            signals.push(Signal {
+                id,
                 scope: row.scope.clone(),
                 name: row.name.clone(),
                 width: row.width,
                 supported: row.supported,
-                text: false,
-                object_reference: false,
+                text: row.text,
+                object_reference: row.object_reference,
                 real: row.real,
                 unit: None,
-            })
-            .collect();
+            });
+        }
         Ok(Self {
             signals,
+            object_ids,
             start: session.container().start,
             end: session.container().end,
             scale: session.container().timescale.clone(),
@@ -323,6 +334,13 @@ impl IndependentFsdb {
             event_sequence: session.container().has_event_sequence,
             session: std::cell::RefCell::new(session),
         })
+    }
+
+    fn native_id(&self, id: &str) -> Result<u32, String> {
+        if let Some(&native_id) = self.object_ids.get(id) {
+            return Ok(native_id);
+        }
+        id.parse().map_err(|_| "Invalid FSDB signal ID".into())
     }
 
     fn ordered_query(
@@ -334,7 +352,7 @@ impl IndependentFsdb {
     ) -> Result<(Events, bool, Option<Vec<u32>>), String> {
         self.session
             .borrow_mut()
-            .query_ordered(id.parse().map_err(|_| "Invalid FSDB signal ID")?, start, end, limit)
+            .query_ordered(self.native_id(id)?, start, end, limit)
             .map_err(|error| error.to_string())
     }
 }
@@ -567,7 +585,7 @@ impl Database {
                 .session
                 .borrow_mut()
                 .query(
-                    id.parse().map_err(|_| "Invalid FSDB signal ID")?,
+                    v.native_id(id)?,
                     start,
                     end,
                     limit,
@@ -641,7 +659,7 @@ impl Store {
                 if !ids.iter().any(|id| self.virtuals.contains_key(id)) {
                     let mut session = reader.session.borrow_mut();
                     for id in ids {
-                        let native_id = id.parse().map_err(|_| "Invalid FSDB signal ID")?;
+                        let native_id = reader.native_id(id)?;
                         let value = session.sample(native_id, start).map_err(|error| error.to_string())?;
                         let events: Vec<_> = value.into_iter().map(|value| (start.to_string(), value)).collect();
                         output.insert(id.clone(), json!({"events": events, "truncated": false}));
@@ -809,7 +827,7 @@ impl Store {
         if let Database::IndependentFsdb(reader) = &self.database {
             if !self.virtuals.contains_key(id) {
                 reader.session.borrow_mut().scan_stable(
-                    id.parse().map_err(|_| "Invalid FSDB signal ID")?,
+                    reader.native_id(id)?,
                     start,
                     end,
                     |tick, value| overview.value(tick, value.to_owned()),
@@ -1151,6 +1169,7 @@ struct Request {
     samples: Option<Vec<wavebench_reader::vcd::LiveSample>>,
     live_width: Option<u32>,
     live_text: Option<bool>,
+    live_real: Option<bool>,
     signals: Option<Vec<String>>,
     start: Option<String>,
     end: Option<String>,
@@ -1306,6 +1325,7 @@ fn run(
                 &path,
                 r.live_width.ok_or("Missing live signal width")?,
                 r.live_text.unwrap_or_default(),
+                r.live_real.unwrap_or_default(),
             )?;
             let signal = &wave.signals[index];
             store.ids.entry(signal.id.clone()).or_default().push(index);

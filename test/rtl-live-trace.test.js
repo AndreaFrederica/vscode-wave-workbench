@@ -2184,6 +2184,306 @@ test("VCS sequence field waves preserve same-tick changes and pin object identit
 });
 
 const nativeUvmFieldValues = process.env.WAVE_TEST_VCS_UVM_FIELD_VALUES;
+test("VCS live capture routes real members to full-precision FSDB recordings", {
+  skip: !process.env.WAVE_TEST_VCS_CLASS_REAL_PROGRAM,
+  timeout: 30000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-class-real-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_CLASS_REAL_PROGRAM });
+  await session.request("configurationDone", {});
+  await session.request("waveRunToTime", { timeFs: "1000000" });
+  const base = "vcs_fsdb_class_real_tb.";
+  const capture = signal => session.request("waveVcsCaptureWaveSignals", { signals: [base + signal] });
+  await assert.rejects(capture("obj.gain"), /requires the Wave Workbench VPI real reader.*native FSDB/);
+  await assert.rejects(capture("obj.level"), /requires the Wave Workbench VPI real reader.*native FSDB/);
+  await capture("heartbeat");
+  await session.request("waveRunToTime", { timeFs: "4000000" });
+  assert.equal(session.sequenceFieldWave.status().snapshot.values[base + "heartbeat"], "1");
+});
+
+test("VCS captures full-precision real members alongside RTL after rewinding", {
+  skip: !process.env.WAVE_TEST_VCS_LIVE_REAL_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { Backend } = require("../dist/backend");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-live-real-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  const backend = new Backend(process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND ||
+    path.resolve(__dirname, "../bin/wave-backend-independent"));
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    backend.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_LIVE_REAL_PROGRAM });
+  await session.request("configurationDone", {});
+  await go(1);
+  const base = "vcs_fsdb_class_real_tb.";
+  const signals = ["heartbeat", "obj.gain", "obj.level"].map(name => base + name);
+  await session.request("waveVcsCaptureWaveSignals", { signals: signals.slice(0, 1) });
+  await session.request("waveVcsCaptureWaveSignals", { signals: signals.slice(1) });
+  assert.equal(session.sequenceFieldWave.status().snapshot.values[signals[1]], "-0.12345678901234566");
+  const { checkpoint } = await session.request("waveCheckpoint", {});
+  await go(6);
+  const forward = session.sequenceFieldWave;
+  await session.request("waveRestoreCheckpoint", { checkpoint });
+  await go(6);
+  assert.notEqual(session.sequenceFieldWave.pass, forward.pass);
+  for (const capture of [forward, session.sequenceFieldWave]) {
+    const file = path.join(root, "real-" + capture.pass + ".vcd");
+    await exportLiveCapture(capture, file, AbortSignal.timeout(10000));
+    const metadata = await backend.request("open", { path: file });
+    const rows = signals.map(full => metadata.signals.find(row => row.scope + "." + row.name === full));
+    assert(rows.every(Boolean));
+    assert.deepEqual(rows.map(row => Boolean(row.real)), [false, true, true]);
+    const ids = rows.map(row => row.id);
+    const result = await backend.request("query", {
+      signals: ids, start: "0", end: metadata.end, preserveSameTick: true,
+    });
+    const [clock, gain, level] = ids.map(id => result[id].events);
+    assert.deepEqual(clock.map(([, value]) => value), ["0", "1"]);
+    assert.deepEqual(gain.map(([, value]) => Number(value)),
+      [-0.12345678901234566, 1.2345678901234567, -1.2345678901234567, 0.375]);
+    assert.equal(gain[1][0], gain[2][0]);
+    assert.deepEqual(level.map(([, value]) => Number(value)), [0.125, 0.5, 0.625]);
+  }
+});
+
+test("VCS source observations retain ordered collection element changes across a checkpoint", {
+  skip: !process.env.WAVE_TEST_VCS_COLLECTION_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { Backend } = require("../dist/backend");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const { readWaveProject, saveWaveProject } = require("../dist/project");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-collections-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  const backend = new Backend(process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND ||
+    path.resolve(__dirname, "../bin/wave-backend-independent"));
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    backend.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const source = path.resolve(__dirname, "fixtures/trace/vcs_fsdb_class_aggregates_tb.sv");
+  const sampleAt = [30, 31, 32, 33, 34].map(line => ({ file: source, line }));
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_COLLECTION_PROGRAM });
+  await session.request("configurationDone", {});
+  await go(1);
+  const elements = ['dynamic_words[2]', 'string_queue[0]', 'sparse_words["first"]', 'sparse_words["second"]']
+    .map(value => "arrays_tb.obj." + value);
+  const { signals } = await session.request("waveVcsCaptureCollectionElements", { elements, sampleAt });
+  const { checkpoint } = await session.request("waveCheckpoint", {});
+  assert.equal((await go(5)).tick, "5");
+  const original = session.sequenceFieldWave;
+  await session.request("waveRestoreCheckpoint", { checkpoint });
+  assert.equal((await go(5)).tick, "5");
+  assert.notEqual(original.pass, session.sequenceFieldWave.pass);
+  const binary = value => JSON.stringify("'b" + value.toString(2).padStart(32, "0"));
+  const expected = [
+    [["1", "<unavailable>"], ["3", binary(0)], ["3", binary(7)]],
+    [["1", '"first"'], ["3", '"second"']],
+    [["1", binary(5)], ["3", "<unavailable>"]],
+    [["1", "<unavailable>"], ["3", binary(8)]],
+  ];
+  for (const wave of [original, session.sequenceFieldWave]) {
+    const file = path.join(root, "collection-" + wave.pass + ".vcd");
+    const evidence = await exportLiveCapture(wave, file, AbortSignal.timeout(5000));
+    assert.deepEqual(evidence.sourceObservations, Object.fromEntries(signals.map(signal => [signal, sampleAt])));
+    const metadata = await backend.request("open", { path: file });
+    const channels = signals.map(signal => metadata.signals.find(row => row.scope + "." + row.name === signal));
+    assert(channels.every(row => row?.text));
+    const ids = channels.map(row => row.id);
+    const result = await backend.request("query", { signals: ids, start: "1", end: "5", preserveSameTick: true });
+    assert.deepEqual(ids.map(id => result[id].events), expected);
+    const project = file.replace(/\.vcd$/, ".waveproj");
+    await saveWaveProject(project, file, { chosen: channels, start: 1, end: 5 }, undefined,
+      undefined, undefined, undefined, undefined, evidence);
+    assert.deepEqual((await readWaveProject(project)).liveEvidence.sourceObservations, evidence.sourceObservations);
+  }
+});
+
+test("VCS samples composite collection elements and fields with dotted associative keys", {
+  skip: !process.env.WAVE_TEST_VCS_COLLECTION_STRUCT_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { Backend } = require("../dist/backend");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-collection-struct-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  const backend = new Backend(process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND ||
+    path.resolve(__dirname, "../bin/wave-backend-independent"));
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    backend.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const source = path.resolve(__dirname, "fixtures/trace/vcs_collection_struct_tb.sv");
+  const sampleAt = [26, 27, 28, 29, 30, 33].map(line => ({ file: source, line }));
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_COLLECTION_STRUCT_PROGRAM });
+  await session.request("configurationDone", {});
+  await go(1);
+  const base = "collection_struct_tb.";
+  const elements = ["words[0]", "words[0].code", "queue[0].title", 'slots["Lane.A"].count'].map(path => base + path);
+  const discover = path => session.request("waveVcsDiscoverCollectionElements", { path: base + path });
+  assert.deepEqual((await discover("words")).tracks, [
+    { path: base + "words[0]", kind: "PACKED_STRUCT" },
+    { path: base + "words[0].code", kind: "VECTOR" },
+    { path: base + "words[0].valid", kind: "BASE" },
+  ]);
+  assert((await discover("queue")).tracks.some(track => track.path === base + "queue[0].title"));
+  const slots = await discover("slots");
+  assert.equal(slots.keysUnavailable, false);
+  assert.equal(slots.truncated, false);
+  assert(slots.tracks.some(track => track.path === base + 'slots["Lane.A"].count'));
+  const { signals } = await session.request("waveVcsCaptureCollectionElements", { elements, sampleAt });
+  assert.equal(signals[3], 'vcs_collections.collection_struct_tb.slots["Lane%2EA"].count');
+  assert.equal((await go(4)).tick, "4");
+  assert.deepEqual((await discover("slots")).tracks, []);
+  assert((await discover("queue")).tracks.some(track => track.path === base + "queue[1].title"));
+  assert.equal((await go(6)).tick, "6");
+  assert.deepEqual(await discover("slots"), slots);
+  const file = path.join(root, "collection-struct.vcd");
+  const evidence = await exportLiveCapture(session.sequenceFieldWave, file, AbortSignal.timeout(5000));
+  assert.deepEqual(evidence.sourceObservations[signals[3]], sampleAt);
+  const metadata = await backend.request("open", { path: file });
+  const channels = signals.map(signal => metadata.signals.find(row => row.scope + "." + row.name === signal));
+  assert(channels.every(row => row?.text));
+  const ids = channels.map(row => row.id);
+  const result = await backend.request("query", { signals: ids, start: "1", end: "6", preserveSameTick: true });
+  const values = id => result[id].events.map(([tick, value]) =>
+    [tick, value === "<unavailable>" ? value : JSON.parse(value)]);
+  assert.deepEqual(values(ids[0]), [
+    ["1", "(code => 'b01000010,valid => 'bz)"],
+    ["3", "(code => 'bxxxxxxxx,valid => 'bz)"],
+    ["3", "(code => 'b01010011,valid => 'bz)"],
+  ]);
+  assert.deepEqual(values(ids[1]), [["1", "'b01000010"], ["3", "'bxxxxxxxx"], ["3", "'b01010011"]]);
+  assert.deepEqual(values(ids[2]), [["1", "first"], ["3", "second"]]);
+  const bits = value => "'b" + value.toString(2).padStart(32, "0");
+  assert.deepEqual(values(ids[3]), [
+    ["1", bits(17)], ["3", bits(18)], ["3", "<unavailable>"], ["5", bits(40)],
+  ]);
+});
+
+test("VCS samples associative members whose keys contain quotes or backslashes", {
+  skip: !process.env.WAVE_TEST_VCS_ESCAPED_KEYS_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { Backend } = require("../dist/backend");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-escaped-key-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  const backend = new Backend(process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND ||
+    path.resolve(__dirname, "../bin/wave-backend-independent"));
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    backend.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_ESCAPED_KEYS_PROGRAM });
+  await session.request("configurationDone", {});
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await go(1);
+  const base = "vcs_collection_escaped_keys_tb.slots";
+  const catalog = await session.request("waveVcsDiscoverCollectionElements", { path: base });
+  const quote = catalog.tracks.find(track => track.path.includes('a\\"b') && track.path.endsWith(".count"));
+  const slash = catalog.tracks.find(track => track.path.includes("c\\d") && track.path.endsWith(".title"));
+  assert(quote && slash, JSON.stringify(catalog));
+  const source = path.resolve(__dirname, "fixtures/trace/vcs_collection_escaped_keys_tb.sv");
+  const elements = [quote.path, slash.path];
+  const sampleAt = [21, 22, 23, 24, 27].map(line => ({ file: source, line }));
+  const { signals } = await session.request("waveVcsCaptureCollectionElements", { elements, sampleAt });
+  await go(6);
+  const filename = path.join(root, "escaped-keys.vcd");
+  await exportLiveCapture(session.sequenceFieldWave, filename, AbortSignal.timeout(5000));
+  const meta = await backend.request("open", { path: filename });
+  const ids = signals.map(name => meta.signals.find(row => row.scope + "." + row.name === name)?.id);
+  assert(ids.every(Boolean));
+  const result = await backend.request("query", { signals: ids, start: "1", end: "6", preserveSameTick: true });
+  const changes = id => result[id].events.map(([time, value]) =>
+    [time, value === "<unavailable>" ? value : JSON.parse(value)]);
+  const binary = value => "'b" + value.toString(2).padStart(32, "0");
+  assert.deepEqual(changes(ids[0]), [["1", binary(2)], ["3", binary(8)], ["3", binary(9)],
+    ["3", "<unavailable>"], ["5", binary(25)]]);
+  assert.deepEqual(changes(ids[1]), [["1", "slash"], ["3", "updated"]]);
+});
+
+test("VCS discovers nested real members of escaped associative keys and preserves full precision", {
+  skip: !process.env.WAVE_TEST_VCS_ESCAPED_REAL_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { Backend } = require("../dist/backend");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-escaped-real-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  const backend = new Backend(process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND ||
+    path.resolve(__dirname, "../bin/wave-backend-independent"));
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    backend.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_ESCAPED_REAL_PROGRAM });
+  await session.request("configurationDone", {});
+  const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  await go(1);
+  const { tracks } = await session.request("waveVcsDiscoverCollectionElements", {
+    path: "vcs_collection_escaped_real_tb.slots",
+  });
+  const gain = tracks.find(track => track.path.endsWith(".sample.gain"));
+  const fraction = tracks.find(track => track.path.endsWith(".sample.fraction"));
+  assert.equal(gain?.kind, "REAL");
+  assert.equal(fraction?.kind, "REAL");
+  const source = path.resolve(__dirname, "fixtures/trace/vcs_collection_escaped_real_tb.sv");
+  const sampleAt = [19, 20, 21, 22, 25].map(line => ({ file: source, line }));
+  const { signals } = await session.request("waveVcsCaptureCollectionElements", {
+    elements: [gain.path, fraction.path], sampleAt,
+  });
+  const { checkpoint } = await session.request("waveCheckpoint", {});
+  await go(6);
+  const forward = session.sequenceFieldWave;
+  await session.request("waveRestoreCheckpoint", { checkpoint });
+  await go(6);
+  assert.notEqual(session.sequenceFieldWave.pass, forward.pass);
+  for (const capture of [forward, session.sequenceFieldWave]) {
+    const file = path.join(root, "escaped-real-" + capture.pass + ".vcd");
+    await exportLiveCapture(capture, file, AbortSignal.timeout(5000));
+    const metadata = await backend.request("open", { path: file });
+    const rows = signals.map(name => metadata.signals.find(row => row.scope + "." + row.name === name));
+    assert(rows.every(row => row?.real));
+    const ids = rows.map(row => row.id);
+    const result = await backend.request("query", {
+      signals: ids, start: "1", end: "6", preserveSameTick: true,
+    });
+    const values = id => result[id].events.map(([tick, value]) => [tick, value === "nan" ? value : Number(value)]);
+    assert.deepEqual(values(ids[0]), [["1", -0.12345678901234566], ["3", 1.2345678901234567],
+      ["3", -1.2345678901234567], ["3", "nan"], ["5", 0.375]]);
+    assert.deepEqual(values(ids[1]), [["1", 0.125], ["3", 0.625], ["3", "nan"], ["5", 0.125]]);
+  }
+});
+
 test("VCS archives UVM string and object reference changes alongside RTL", {
   skip: !nativeUvmFieldValues,
   timeout: 45000,

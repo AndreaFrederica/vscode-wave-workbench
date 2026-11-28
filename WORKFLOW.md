@@ -447,7 +447,15 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 回退或恢复检查点后，Workbench 从恢复位置开始新的采集段，并重新绑定当时可读的通道。序列字段须通过对象身份校验。用 **Show VCS Waveform Passes** 选择采集段，可在各段查看器中分别保存工程。采集段编号一并写入 `.waveproj`。配套 VCD 使用带标记的 UTF-8 十六进制文本记录保存字符串和引用，Workbench 读者在离线重开时解码。
 
-使用 Verdi SDK 后端打开含 `fsdbDumpClassObject` 录制的 FSDB 时，可在波形信号列表中按实例名（例如 `parent_sequence@1`）搜索，加入数字、字符串和对象引用成员。引用显示 FSDB 中的类名与实例编号，或 `null`。继承字段保留各层 `super` 的路径。原生录波启用了 `+fsdb+delta` 时，可用 **Show Changes at Cursor A** 检查同一 tick 内的有序变化。保存工程会保留实例路径。
+使用 Verdi SDK 或独立 FSDB 后端打开含 `fsdbDumpClassObject` 录制的 FSDB，可在波形信号列表中按实例名（例如 `parent_sequence@1`）搜索，加入数字、实数、字符串和对象引用成员。引用显示 FSDB 中的类名与实例编号，或 `null`。继承字段保留各层 `super` 的路径。原生录波启用了 `+fsdb+delta` 时，可用 **Show Changes at Cursor A** 检查同一 tick 内的有序变化。在两种后端中打开同一录波时，保存的类成员轨道使用相同的实例路径。
+
+使用链接了 Wave Workbench VPI 回调库的 VCS `simv`，可从 **Capture VCS design signals** 或 UVM 序列的字段采集菜单将 `real` 和 `shortreal` 加入在线波形。该库在每次 UCLI 变化停点读取完整精度。数字、实数和文本可共用同一个波形工程。保存工程时，实数写入配套 VCD 的实数通道。普通 `simv` 的 UCLI 实数读值仅显示六位小数，可通过原生 FSDB 查看完整精度。
+
+对于动态数组、队列和关联数组，打开编译时的 SystemVerilog 源文件，暂停仿真并使用 **Sample VCS Collection Elements at Source Lines**。输入元素或成员路径，或路径的 JSON 数组，随后填写写入之后会执行的源码行。选择整个复合元素可查看 VCS 返回的值记录，选择具体成员可建立独立轨道。关联键中的点号和空格会在波形路径中编码以保留准确的层级。VCS 在执行观测行之前读取显式索引或键，元素缺失时显示为 `<unavailable>`。多个源码行在同一 tick 触发时，变化列表按实际观测顺序显示。保存的 `.waveproj` 在 **Show Simulation Evidence** 中保留每条轨道使用的源码位置。轨道的覆盖取决于已配置源码行，跳过这些位置的写入不会进入记录。
+
+使用 **Browse VCS Collection Elements for Waveform** 可从集合路径列出当前暂停位置的元素和复合成员。选中轨道后填写源码观测行。动态数组和队列按当前索引枚举，关联键枚举使用编译时链接的 Workbench VPI 库。已有键可以直接输入完整元素路径以浏览其成员。集合成员增删后，再次打开浏览命令可查看当前列表。
+
+对于 VCS UCLI 无法读取的关联键拼写，例如键中含引号或反斜杠，使用浏览器选择 VPI 枚举到的成员。Workbench 通过实际元素句柄读取其中的数字、字符串和嵌套实数成员。删除的键在文本轨道显示为 `<unavailable>`，在实数轨道留下采样缺口。同名键重新插入后，轨道继续按该键采样。首次采集时实数成员需可读，Workbench 由此确定实数轨道类型。
 
 选择 **Add sequence to Watch** 或 **Add sequencer to Watch** 可把选中的活对象加入 VS Code 原生 Watch。Watch 在每个暂停点按完整句柄重新求值，并可展开查看成员。sequencer 表达式通过序列的 `m_sequencer` 读取当前绑定。
 

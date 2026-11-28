@@ -59,11 +59,28 @@ function readInvocationBreakpoints(value: unknown, root?: string): InvocationBre
 const nativeStopPattern = /\b(?:halted at breakpoint\s+|stop point\s*#)(\d+)\b/gi;
 type VcsBaseClass = { constructor: string; name: string; depth: number };
 type VcsObjectReference = { path: string; thread: number; baseClass?: VcsBaseClass; frame?: Frame };
-type WaveValueKind = "bits" | "string" | "reference";
+type WaveValueKind = "bits" | "string" | "reference" | "real" | "collection" | "collection-vpi" | "collection-vpi-real";
+const collectionIndex = String.raw`\[(-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\0])*")\]`;
+const collectionPath = new RegExp(String.raw`^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|${collectionIndex})+$`);
+const collectionIndices = new RegExp(collectionIndex, "g");
+function needsCollectionVpi(path: string) {
+  return [...path.matchAll(collectionIndices)].some(([, index]) => index.startsWith('"') && index.includes("\\"));
+}
 function decodeWaveValue(value: string, kind: WaveValueKind) {
   if (kind === "bits") return /^[01xz]{1,4096}$/.test(value) ? value : undefined;
+  if (kind === "real" || kind === "collection-vpi-real") {
+    if (value === "?") return "nan";
+    if (!/^r[0-9a-f]{16}$/.test(value)) return undefined;
+    const real = Buffer.from(value.slice(1), "hex").readDoubleBE();
+    if (Object.is(real, -0)) return "-0";
+    return String(real).toLowerCase();
+  }
   if (value === "?") return unavailableTextSample;
-  if (kind === "string" && /^s(?:[0-9a-f]{2})*$/.test(value))
+  if (kind === "collection-vpi" && value.startsWith("r")) {
+    const real = decodeWaveValue(value, "collection-vpi-real");
+    return real === undefined ? undefined : JSON.stringify(real);
+  }
+  if ((kind === "string" || kind === "collection" || kind === "collection-vpi") && /^s(?:[0-9a-f]{2})*$/.test(value))
     return JSON.stringify(Buffer.from(value.slice(1), "hex").toString("utf8"));
   if (kind === "reference" && /^o\d+$/.test(value)) return "UVM object #" + value.slice(1);
   if (kind === "reference" && value === "null") return value;
@@ -74,6 +91,8 @@ type WaveValueTarget = {
   objectPath?: string;
   runtimeId?: string;
   identity?: string;
+  sampleAt?: SourceLocation[];
+  collectionReal?: boolean;
 };
 type VcsArrayRange = { first: number; last: number };
 type VcsArrayReference = { path: string; dimensions: VcsArrayRange[]; frame?: Frame; thread: number };
@@ -542,7 +561,7 @@ export class VcsDebugSession {
   sequenceFieldWave?: VcsSequenceFieldWave;
   private fieldWavePass = 0;
   private waveTargets = new Map<string, WaveValueTarget>();
-  private fieldProbes = new Map<string, { path: string; id: string; width: number; kind: WaveValueKind }>();
+  private fieldProbes = new Map<string, { path: string; ids: string[]; width: number; kind: WaveValueKind }>();
   private nextFieldProbe = 0;
   private recordForwardFields = false;
 
@@ -1895,25 +1914,64 @@ export class VcsDebugSession {
 
   private async removeWaveValueProbes() {
     for (const probe of this.fieldProbes.values())
-      await this.call("removeWaveValue", { id: probe.id }).catch(() => undefined);
+      for (const id of probe.ids)
+        await this.call("removeWaveValue", { id }).catch(() => undefined);
     this.fieldProbes.clear();
     this.lifetime.signal.throwIfAborted();
   }
 
   private async installWaveValue(target: WaveValueTarget) {
     const path = target.target;
-    const type = target.objectPath ? (await this.call("waveValueKind", { path }).catch(() => "bits")).split(/\r?\n/).at(-1) : "bits";
-    const kind: WaveValueKind = type === "string" || type === "reference" ? type : "bits";
+    let kind: WaveValueKind = "collection";
+    if (target.sampleAt) {
+      const containers = [...path.matchAll(collectionIndices)].map(index => path.slice(0, index.index));
+      let supported = false;
+      for (const container of containers) {
+        const output = await this.call("waveCollectionType", { path: container }).catch(() => "");
+        if (/^ARRAY_(?:DYNAMIC|QUEUE|ASSOC)\b/m.test(output)) {
+          supported = true;
+          break;
+        }
+      }
+      this.lifetime.signal.throwIfAborted();
+      if (!supported)
+        throw Error("Choose an element or member of a VCS dynamic array, queue, or associative array.");
+      if (needsCollectionVpi(path)) {
+        kind = target.collectionReal ? "collection-vpi-real" : "collection-vpi";
+      } else {
+        const type = (await this.call("waveValueKind", { path }).catch(() => "")).split(/\r?\n/).at(-1);
+        this.lifetime.signal.throwIfAborted();
+        if (type === "real") kind = "real";
+      }
+    } else {
+      const type = (await this.call("waveValueKind", { path }).catch(() => "bits")).split(/\r?\n/).at(-1);
+      kind = type === "string" || type === "reference" || type === "real" ? type : "bits";
+    }
     const raw = await this.call("readWaveValue", { path, kind });
-    const value = raw === "?" ? undefined : decodeWaveValue(raw, kind);
-    if (value === undefined)
+    if (kind === "collection-vpi" && raw.startsWith("r")) kind = "collection-vpi-real";
+    const value = raw === "?" && !(kind === "collection" || kind.startsWith("collection-vpi"))
+      ? undefined : decodeWaveValue(raw, kind);
+    if (value === undefined) {
+      if (kind === "real")
+        throw Error("Full-precision sampling of " + path + " requires the Wave Workbench VPI real reader and a readable VPI handle. You can also open a native FSDB recording.");
       throw Error("VCS could not sample " + path + " as a digital field, string, or UVM object reference.");
+    }
     const width = kind === "bits" ? value.length : 1;
     const key = String(++this.nextFieldProbe);
-    const id = await this.call("recordWaveValue", {
-      path, objectPath: target.objectPath, runtimeId: target.runtimeId, key, kind, width: String(width),
-    });
-    return { key, id, path: target.path, value, width, kind };
+    const ids: string[] = [];
+    try {
+      for (const point of target.sampleAt ?? [undefined]) {
+        ids.push(await this.call("recordWaveValue", {
+          path, objectPath: target.objectPath, runtimeId: target.runtimeId, key, kind, width: String(width),
+          ...(point && { file: point.file, line: String(point.line) }),
+        }));
+      }
+    } catch (error) {
+      for (const id of ids) await this.call("removeWaveValue", { id }).catch(() => undefined);
+      throw error;
+    }
+    if (kind === "collection-vpi-real") target.collectionReal = true;
+    return { key, ids, path: target.path, value, width, kind, sampleAt: target.sampleAt };
   }
 
   private appendWaveCapture(probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[]) {
@@ -1921,9 +1979,11 @@ export class VcsDebugSession {
     const newPass = !this.sequenceFieldWave || this.sequenceFieldWave.closed;
     if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass);
     const wave = this.sequenceFieldWave!;
-    for (const { key, id, path, value, width, kind } of probes) {
-      this.fieldProbes.set(key, { path, id, width, kind });
-      wave.record(this.tick, this.scale, path, value, kind !== "bits");
+    for (const { key, ids, path, value, width, kind, sampleAt } of probes) {
+      this.fieldProbes.set(key, { path, ids, width, kind });
+      if (sampleAt) wave.registerSourceSamples(path, sampleAt);
+      const channel = kind === "real" || kind === "collection-vpi-real" ? "real" : kind === "bits" ? "digital" : "text";
+      wave.record(this.tick, this.scale, path, value, channel);
     }
     if (newPass) this.captureChanged?.(wave);
   }
@@ -1971,6 +2031,10 @@ export class VcsDebugSession {
     const fresh = selected.filter(item => !existing.has(item.path));
     if (new Set([...this.waveTargets.keys(), ...fresh.map(item => item.path)]).size > 128)
       throw Error("The live VCS waveform holds up to 128 signals and fields.");
+    const installed = [...this.fieldProbes.values()].reduce((count, probe) => count + probe.ids.length, 0);
+    const requested = fresh.reduce((count, target) => count + (target.sampleAt?.length ?? 1), 0);
+    if (installed + requested > 128)
+      throw Error("The live VCS waveform holds up to 128 active probes.");
     if (BigInt(this.tick) > BigInt(Number.MAX_SAFE_INTEGER))
       throw Error("The live waveform time exceeds the viewer's supported integer range.");
     const pending = [];
@@ -1978,7 +2042,8 @@ export class VcsDebugSession {
       for (const target of fresh) pending.push(await this.installWaveValue(target));
     } catch (error) {
       for (const probe of pending)
-        await this.call("removeWaveValue", { id: probe.id }).catch(() => undefined);
+        for (const id of probe.ids)
+          await this.call("removeWaveValue", { id }).catch(() => undefined);
       throw error;
     }
     for (const target of fresh) this.waveTargets.set(target.path, target);
@@ -2357,6 +2422,78 @@ export class VcsDebugSession {
           else sequences.push(receiver);
         }
         return { sequences, ...coverage, tick: this.tick, scale: this.scale } satisfies UvmLiveSequenceCatalog;
+      }
+      case "waveVcsDiscoverCollectionElements": {
+        const { path } = args;
+        if (typeof path !== "string" || path.length > 512 || !collectionPath.test(path))
+          throw Error("Enter a qualified collection or element path.");
+        await this.selectActiveFrame();
+        const type = needsCollectionVpi(path) ? "" :
+          (await this.call("waveCollectionType", { path })).split(/\r?\n/).at(-1) ?? "";
+        const collection = /^(ARRAY_DYNAMIC|ARRAY_QUEUE|ARRAY_ASSOC)\s+\S+\s+\{(\d+)\}/.exec(type);
+        let keysUnavailable = false;
+        let truncated = false;
+        let elements = [path];
+        if (collection) {
+          const count = Number(collection[2]);
+          if (collection[1] === "ARRAY_ASSOC") {
+            const output = count ? await this.call("waveCollectionKeys", { path }) : "";
+            elements = [...new Set([...output.matchAll(/^WW_VCS_KEYS ((?:[0-9a-f]{2})+)$/gm)]
+              .map(([, hex]) => Buffer.from(hex, "hex").toString("utf8"))
+              .filter(element => element.startsWith(path + "[") && element.endsWith("]") &&
+                collectionPath.test(element)))];
+            keysUnavailable = count > 0 && !/^WW_VCS_KEYS done$/m.test(output);
+            truncated = !keysUnavailable && elements.length < count;
+          } else {
+            elements = Array.from({ length: Math.min(count, 32) }, (_, index) => path + "[" + index + "]");
+          }
+          truncated ||= elements.length > 32 || !keysUnavailable && elements.length < count;
+        } else if (!path.includes("[")) {
+          throw Error("Choose a VCS dynamic array, queue, associative array, or one of its elements.");
+        }
+        const tracks: { path: string; kind: string }[] = [];
+        for (const element of elements.slice(0, 32)) {
+          const action = needsCollectionVpi(element) ? "waveCollectionVpiMembers" : "waveCollectionMembers";
+          const output = await this.call(action, { path: element }).catch(() => "");
+          this.lifetime.signal.throwIfAborted();
+          const rows = [...output.matchAll(/^member ((?:[0-9a-f]{2})+) (\w+)$/gm)]
+            .map(([, hex, kind]) => ({ path: Buffer.from(hex, "hex").toString("utf8"), kind }))
+            .filter(row => collectionPath.test(row.path) && (row.path === element || row.path.startsWith(element + ".")));
+          tracks.push(...(rows.length ? rows : [{ path: element, kind: "unavailable" }]));
+          truncated ||= output.includes("member_limit 1");
+          if (tracks.length >= 128) {
+            truncated ||= element !== elements.at(-1) || tracks.length > 128;
+            break;
+          }
+        }
+        return { tracks: tracks.slice(0, 128), keysUnavailable, truncated };
+      }
+      case "waveVcsCaptureCollectionElements": {
+        const { elements, sampleAt } = args;
+        if (!Array.isArray(elements) || !elements.length || elements.length > 16 ||
+            elements.some(path => typeof path !== "string" || path.length > 512 ||
+              !collectionPath.test(path) || !path.includes("[") || !path.includes(".")))
+          throw Error("Choose 1–16 qualified collection elements or members with explicit indices or keys.");
+        if (!Array.isArray(sampleAt) || !sampleAt.length || sampleAt.length > 16 ||
+            elements.length * sampleAt.length > 128)
+          throw Error("Choose source observation lines within the 128-probe limit.");
+        const points = new Map<string, SourceLocation>();
+        for (const point of sampleAt) {
+          const { file, line } = (point ?? {}) as Partial<SourceLocation>;
+          if (typeof file !== "string" || !file.trim() || /[\0\r\n{}]/.test(file) ||
+              typeof line !== "number" || !Number.isSafeInteger(line) || line < 1)
+            throw Error("Specify a source file and positive line for each collection observation.");
+          const resolved = resolve(this.root, file);
+          points.set(JSON.stringify([resolved, line]), { file: resolved, line });
+        }
+        await this.selectActiveFrame();
+        return this.captureWaveValues([...new Set<string>(elements)].map(target => {
+          const name = target.replace(collectionIndices, (selector, index: string) => index.startsWith('"')
+            ? '["' + encodeURIComponent(index.slice(1, -1)).replaceAll(".", "%2E") + '"]'
+            : selector);
+          return { path: "vcs_collections." + name, target,
+            sampleAt: [...points.values()] };
+        }));
       }
       case "waveVcsCaptureWaveSignals": {
         const signals = args.signals;

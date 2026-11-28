@@ -13,7 +13,7 @@ use super::{
 use crate::fsdb_container::Container;
 pub use declarations::Declaration;
 pub use events::Events;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -68,7 +68,7 @@ pub struct Session {
     file: FileReader,
     pub declarations: Vec<Declaration>,
     widths: HashMap<u32, (usize, bool)>,
-    real_signals: HashSet<u32>,
+    encodings: HashMap<u32, events::Encoding>,
     events: events::EventReader,
     connections: Option<connections::Connections>,
 }
@@ -88,34 +88,38 @@ impl Session {
         } else {
             declarations::declarations(&mut file)?
         };
-        let real_signals: HashSet<_> = declarations.iter().chain(&hidden)
-            .filter(|row| row.real)
-            .map(|row| row.native_id)
-            .collect();
         let mut widths = HashMap::new();
+        let mut encodings = HashMap::new();
         for row in declarations.iter().chain(&hidden) {
+            let width = row.width as usize;
+            let encoding = match (row.class_member, row.text, row.real) {
+                (true, true, _) => events::Encoding::ClassText { reference: row.object_reference },
+                (true, false, real) => events::Encoding::ClassNumeric { width, real },
+                (false, _, true) => events::Encoding::Real,
+                (false, _, false) => events::Encoding::Digital(width),
+            };
             let entry = widths
                 .entry(row.native_id)
-                .or_insert((row.width as usize, row.supported && !row.real));
-            if entry.0 != row.width as usize {
+                .or_insert((width, row.supported && !row.real && !row.class_member));
+            if entry.0 != width {
                 return Err(invalid("FSDB aliases of the same ID have different widths"));
             }
-            if row.real != real_signals.contains(&row.native_id) {
+            if *encodings.entry(row.native_id).or_insert(encoding) != encoding {
                 return Err(invalid("FSDB aliases of the same ID have different encodings"));
             }
-            entry.1 &= row.supported && !row.real;
+            entry.1 &= row.supported && !row.real && !row.class_member;
         }
         for row in &mut declarations {
-            if !row.real {
+            if !row.real && !row.class_member {
                 row.supported = widths[&row.native_id].1;
             }
         }
-        let events = events::EventReader::open(&mut file)?;
+        let events = events::EventReader::open(&mut file, declarations.iter().any(|row| row.text))?;
         Ok(Self {
             file,
             declarations,
             widths,
-            real_signals,
+            encodings,
             events,
             connections: None,
         })
@@ -170,18 +174,12 @@ impl Session {
         end: u64,
         sample_tick: Option<u64>,
     ) -> io::Result<Arc<Events>> {
-        let &(width, supported) = self
-            .widths
-            .get(&id)
-            .ok_or_else(|| invalid("Unknown FSDB signal ID"))?;
-        let real = self.real_signals.contains(&id);
-        if !supported && !real {
-            return Err(invalid("Unsupported FSDB signal encoding"));
-        }
+        let encoding = self.encoding(id)?;
         if self.events.indexed(id) {
-            let encoding = if real { events::Encoding::Real } else { events::Encoding::Digital(width) };
             Ok(Arc::new(self.events.events(&mut self.file, id, encoding, start, end)?))
-        } else if real {
+        } else if encoding.is_class_member() {
+            Ok(Arc::new(Vec::new()))
+        } else if encoding == events::Encoding::Real {
             Err(invalid("FSDB real signal has no indexed samples"))
         } else {
             if self.connections.is_none() {
@@ -212,18 +210,11 @@ impl Session {
         if start > end || !(1..=100_000).contains(&limit) {
             return Err(invalid("Invalid FSDB query bounds"));
         }
-        let &(width, supported) = self
-            .widths
-            .get(&id)
-            .ok_or_else(|| invalid("Unknown FSDB signal ID"))?;
-        let encoding = if self.real_signals.contains(&id) {
-            events::Encoding::Real
-        } else if supported {
-            events::Encoding::Digital(width)
-        } else {
-            return Err(invalid("Unsupported FSDB signal encoding"));
-        };
+        let encoding = self.encoding(id)?;
         if !self.events.indexed(id) {
+            if encoding.is_class_member() {
+                return Ok((Vec::new(), false, self.file.container.has_event_sequence.then(Vec::new)));
+            }
             return Err(invalid("FSDB signal has no indexed ordered history"));
         }
         let block = self.events.read_chain(&mut self.file, id, encoding, start, end, true)?;
@@ -236,5 +227,18 @@ impl Session {
             count > limit,
             self.file.container.has_event_sequence.then(|| block.sequence[range].to_vec()),
         ))
+    }
+
+    fn encoding(&self, id: u32) -> io::Result<events::Encoding> {
+        let &encoding = self.encodings.get(&id).ok_or_else(|| invalid("Unknown FSDB signal ID"))?;
+        let supported = match encoding {
+            events::Encoding::Digital(_) => self.widths[&id].1,
+            events::Encoding::ClassNumeric { width, real: false } => (1..=65536).contains(&width),
+            _ => true,
+        };
+        if !supported {
+            return Err(invalid("Unsupported FSDB signal encoding"));
+        }
+        Ok(encoding)
     }
 }

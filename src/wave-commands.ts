@@ -3743,20 +3743,22 @@ export function registerWaveCommands(
         cursorA: number;
         selected: Signal[];
       };
-      const names = selected
-        .filter((signal) => signal.supported && !signal.real)
-        .map((signal) =>
-          [signal.scope, label({ ...signal, displayName: undefined })]
+      const signals = selected
+        .filter((signal) => signal.supported)
+        .map((signal) => ({
+          label: [signal.scope, label({ ...signal, displayName: undefined })]
             .filter(Boolean)
             .join("."),
-        );
-      const signal =
-        names.length === 1
-          ? names[0]
-          : await vscode.window.showQuickPick(names, {
+          real: signal.real,
+        }));
+      const selectedSignal =
+        signals.length === 1
+          ? signals[0]
+          : await vscode.window.showQuickPick(signals, {
               title: "Select a signal at cursor A",
             });
-      if (!signal) return;
+      if (!selectedSignal) return;
+      const signal = selectedSignal.label;
       const events = await orderedWaveEvents(
         viewer,
         signal,
@@ -3783,12 +3785,13 @@ export function registerWaveCommands(
           placeHolder: events.truncated
             ? "Same-tick history exceeds the query limit."
             : events.ordered
-              ? "Select a change to trace its observed order."
+              ? selectedSignal.real ? undefined : "Select a change to trace its observed order."
               : "Only the final sample is available for this reader.",
         },
       );
       if (
         choice &&
+        !selectedSignal.real &&
         !viewer.disposed &&
         (viewer.kdb || (await viewer.attachKdb()))
       )

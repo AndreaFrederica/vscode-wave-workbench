@@ -4318,7 +4318,241 @@ static PLI_INT32 on_start(p_cb_data callback) {
     return 0;
 }
 
+static int read_live_probe_args(char path[513], char tag[160]) {
+    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
+    vpiHandle args = call ? vpi_iterate(vpiArgument, call) : NULL;
+    if (!args) return 0;
+    vpiHandle path_arg = vpi_scan(args);
+    vpiHandle tag_arg = path_arg ? vpi_scan(args) : NULL;
+    if (!tag_arg) return 0;
+    s_vpi_value value = { .format = vpiStringVal };
+    vpi_get_value(path_arg, &value);
+    const char *hex = value.value.str;
+    size_t length = hex ? strnlen(hex, 1026) : 0;
+    if (!length || length % 2 || length / 2 > 512 ||
+        hex[strspn(hex, "0123456789abcdef")]) {
+        vpi_free_object(args);
+        return 0;
+    }
+    for (size_t index = 0; index < length; index += 2) {
+        unsigned byte;
+        if (sscanf(hex + index, "%2x", &byte) != 1 || byte == 0) {
+            vpi_free_object(args);
+            return 0;
+        }
+        path[index / 2] = (char)byte;
+    }
+    path[length / 2] = '\0';
+    vpi_get_value(tag_arg, &value);
+    const char *prefix = value.value.str;
+    if (!prefix || strnlen(prefix, 160) == 160 ||
+        prefix[strspn(prefix, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_- ")]) {
+        vpi_free_object(args);
+        return 0;
+    }
+    strcpy(tag, prefix);
+    vpi_free_object(args);
+    return 1;
+}
+
+static int is_live_real(int type) {
+#ifdef vpiShortRealVar
+    if (type == vpiShortRealVar) return 1;
+#endif
+    return type == vpiRealVar;
+}
+
+static void emit_live_real(vpiHandle target, const char *tag) {
+    s_vpi_value value = { .format = vpiRealVal };
+    s_vpi_error_info error;
+    vpi_get_value(target, &value);
+    if (!vpi_chk_error(&error) && value.format == vpiRealVal) {
+        uint64_t bits;
+        memcpy(&bits, &value.value.real, sizeof(bits));
+        vpi_printf("%s r%016" PRIx64 "\n", tag, bits);
+    } else {
+        vpi_printf("%s ?\n", tag);
+    }
+}
+
+static PLI_INT32 read_live_real(PLI_BYTE8 *user) {
+    (void)user;
+    char path[513], tag[160];
+    if (!read_live_probe_args(path, tag)) return 0;
+    vpiHandle target = vpi_handle_by_name(path, NULL);
+    if (target && is_live_real(vpi_get(vpiType, target))) emit_live_real(target, tag);
+    else vpi_printf("%s ?\n", tag);
+    if (target) vpi_free_object(target);
+    return 0;
+}
+
+static void encode_live_hex(char *output, const unsigned char *input) {
+    static const char digits[] = "0123456789abcdef";
+    while (*input) {
+        *output++ = digits[*input >> 4];
+        *output++ = digits[*input++ & 15];
+    }
+    *output = '\0';
+}
+
+static PLI_INT32 list_live_collection_keys(PLI_BYTE8 *user) {
+    (void)user;
+    char path[513], tag[160];
+    if (!read_live_probe_args(path, tag)) return 0;
+    vpiHandle array = vpi_handle_by_name(path, NULL);
+    if (!array) return 0;
+#if defined(vpiArrayType) && defined(vpiAssocArray)
+    if (vpi_get(vpiArrayType, array) == vpiAssocArray) {
+        vpiHandle elements = vpi_iterate(vpiMemoryWord, array);
+        if (elements) {
+            vpiHandle element;
+            unsigned count = 0;
+            while (count < 257 && (element = vpi_scan(elements))) {
+                ++count;
+                const unsigned char *name = (const unsigned char *)vpi_get_str(vpiFullName, element);
+                if (name && strnlen((const char *)name, 513) < 513) {
+                    char encoded[1025];
+                    encode_live_hex(encoded, name);
+                    vpi_printf("%s %s\n", tag, encoded);
+                }
+                vpi_free_object(element);
+            }
+            if (count == 257) vpi_free_object(elements);
+        }
+        vpi_printf("%s done\n", tag);
+    }
+#endif
+    vpi_free_object(array);
+    return 0;
+}
+
+#if defined(vpiArrayType) && defined(vpiAssocArray) && defined(vpiClassVar)
+static vpiHandle find_live_collection_item(const char *path, const char **member) {
+    char parent[513];
+    for (const char *bracket = strchr(path, '['); bracket; bracket = strchr(bracket + 1, '[')) {
+        const size_t length = (size_t)(bracket - path);
+        memcpy(parent, path, length);
+        parent[length] = '\0';
+        vpiHandle array = vpi_handle_by_name(parent, NULL);
+        if (!array) continue;
+        vpiHandle elements = vpi_get(vpiArrayType, array) == vpiAssocArray
+            ? vpi_iterate(vpiMemoryWord, array) : NULL;
+        vpiHandle element = NULL;
+        if (elements) {
+            while ((element = vpi_scan(elements))) {
+                const char *name = vpi_get_str(vpiFullName, element);
+                const size_t size = name ? strlen(name) : 0;
+                if (size > length && !strncmp(name, path, size) &&
+                    (path[size] == '\0' || path[size] == '.')) {
+                    *member = path + size;
+                    vpi_free_object(elements);
+                    break;
+                }
+                vpi_free_object(element);
+            }
+        }
+        vpi_free_object(array);
+        if (element) return element;
+    }
+    return NULL;
+}
+
+static void show_live_collection_members(const char *path, vpiHandle object, unsigned depth,
+                                         unsigned *count, int *truncated) {
+    const int type = vpi_get(vpiType, object);
+    vpiHandle instance = type == vpiClassVar ? vpi_handle(vpiClassObj, object) : NULL;
+    vpiHandle fields = instance ? vpi_iterate(vpiVariables, instance) :
+        type == vpiStructVar || type == vpiUnionVar ? vpi_iterate(vpiMember, object) : NULL;
+    vpiHandle field;
+    while (fields && (field = vpi_scan(fields))) {
+        if (*count == 128 || depth == 8) {
+            *truncated = 1;
+            vpi_free_object(field);
+            vpi_free_object(fields);
+            break;
+        }
+        ++*count;
+        const char *name = vpi_get_str(vpiName, field);
+        if (name) {
+            char qualified[513], encoded[1025];
+            const int length = snprintf(qualified, sizeof(qualified), "%s.%s", path, name);
+            if (length > 0 && (size_t)length < sizeof(qualified)) {
+                encode_live_hex(encoded, (const unsigned char *)qualified);
+                const int type = vpi_get(vpiType, field);
+                const char *kind = is_live_real(type) ? "REAL" : type == vpiClassVar ? "CLASS" :
+                    type == vpiStructVar ? "STRUCT" : type == vpiUnionVar ? "UNION" : "BASE";
+                vpi_printf("member %s %s\n", encoded, kind);
+                if (type == vpiClassVar || type == vpiStructVar || type == vpiUnionVar)
+                    show_live_collection_members(qualified, field, depth + 1, count, truncated);
+            }
+        }
+        vpi_free_object(field);
+    }
+    if (instance) vpi_free_object(instance);
+}
+#endif
+
+static PLI_INT32 read_live_collection_member(PLI_BYTE8 *user) {
+    (void)user;
+    char path[513], tag[160];
+    if (!read_live_probe_args(path, tag)) return 0;
+    const int listing = !strcmp(tag, "WW_VCS_ASSOC_MEMBERS");
+#if defined(vpiArrayType) && defined(vpiAssocArray) && defined(vpiClassVar)
+    const char *member;
+    vpiHandle element = find_live_collection_item(path, &member);
+    if (element) {
+        vpiHandle target = *member ? vpi_handle_by_name((char *)member + 1, element) : element;
+        const int type = target ? vpi_get(vpiType, target) : 0;
+        if (target && listing) {
+            unsigned count = 0;
+            int truncated = 0;
+            show_live_collection_members(path, target, 0, &count, &truncated);
+            vpi_printf("member_limit %d\n", truncated);
+        } else if (target && is_live_real(type)) {
+            emit_live_real(target, tag);
+        } else if (target) {
+            const int string = type == vpiStringVar;
+            s_vpi_value value = { .format = string ? vpiStringVal : vpiBinStrVal };
+            s_vpi_error_info error;
+            int readable = string || (type != vpiClassVar && type != vpiStructVar &&
+                type != vpiUnionVar);
+            if (readable) {
+                vpi_get_value(target, &value);
+                readable = !vpi_chk_error(&error) && value.value.str &&
+                    value.format == (string ? vpiStringVal : vpiBinStrVal) &&
+                    strnlen(value.value.str, 8193) <= 8192;
+            }
+            if (readable) {
+                char encoded[16389];
+                if (!string) encode_live_hex(encoded, (const unsigned char *)"'b");
+                encode_live_hex(encoded + (string ? 0 : 4), (const unsigned char *)value.value.str);
+                vpi_printf("%s s%s\n", tag, encoded);
+            } else {
+                vpi_printf("%s ?\n", tag);
+            }
+        }
+        if (target && target != element) vpi_free_object(target);
+        vpi_free_object(element);
+        if (target) return 0;
+    }
+#endif
+    if (!listing) vpi_printf("%s ?\n", tag);
+    return 0;
+}
+
 void wave_workbench_register_vpi(void) {
+    s_vpi_systf_data real = {
+        .type = vpiSysTask, .tfname = "$wave_workbench_read_real", .calltf = read_live_real,
+    };
+    vpi_register_systf(&real);
+    s_vpi_systf_data keys = {
+        .type = vpiSysTask, .tfname = "$wave_workbench_collection_keys", .calltf = list_live_collection_keys,
+    };
+    vpi_register_systf(&keys);
+    s_vpi_systf_data member = {
+        .type = vpiSysTask, .tfname = "$wave_workbench_collection_member", .calltf = read_live_collection_member,
+    };
+    vpi_register_systf(&member);
     s_cb_data start = { .reason = cbStartOfSimulation, .cb_rtn = on_start };
     vpi_register_cb(&start);
 }

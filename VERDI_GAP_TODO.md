@@ -6096,3 +6096,72 @@ VNC 从原清单和重建清单均打开 `source_tb.sv` 第 8 行。证据位于
 - [ ] **覆盖边界。** 自动匹配需要工程指定对应的、已记录的稳定引用路径，使用录波提供的变化证据。无路径配置的身份发现与独立 FSDB 后端仍待核查。
 
 证据位于 `/tmp/ww-fsdb-auto-match.k8bEtF`，见 `reports.json`、`verdi-anchors.log`、`desktop/verified.json` 和 `desktop/real-difference.png`。类型检查及构建通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 343 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 712
+
+- [x] **独立 FSDB 后端读取类实例历史。** 对照《Verdi UVM Debug User Guide》第 74–75 页的 Add Sequence to Waveform。独立后端读取 `fsdbDumpClassObject` 保存的实例、继承、数字、字符串和对象引用。同一份 VCS 录波中，Verdi SDK 两个父序列在 13 ns 的七次和四次同刻变化与独立后端逐项一致。另核对同一 tick 的 300 次写入、跨时间窗口取值、无 `+fsdb+delta` 的稳定值和字符串转义。
+- [x] **类成员轨道和引用比较。** VNC 用独立后端重开 Verdi SDK 保存的 FSDB 波形工程，显示两个实例的数字和字符串成员以及 RTL 信号，并在 3 ns 显示有序的两次写入。MCP 使用独立后端复现跨运行对象编号配对，支持时间和时钟对齐。VNC 比较工程对单纯编号偏移显示 0 处差异，对另一次运行定位到 12 ns 缺失的引用变化。
+- [x] **录制的聚合成员。** 本机 VCS 夹具中的 packed struct 字段和定长 unpacked 数组元素有独立的值记录。两个后端的五个类成员路径、位宽、时间、值和事件序号一致。
+- [ ] **覆盖边界。** 同一夹具的动态数组、队列和关联数组未出现在本机 VCS 的类对象录波目录中。当前独立后端已验证所录的定长聚合成员。另一个夹具中独立后端可读取 real 成员，当前 Verdi SDK 后端的类成员目录未列出该通道。
+
+证据位于 `/tmp/ww-fsdb-independent-objects.iNjAb4`，见 `sdk-compare.log`、`desktop/ordered.png`、`compare-vnc/desktop/verified.json`、`comparisons/reports.json` 和 `collections/arrays.fsdb`。类型检查、独立后端构建、7 项 Rust 测试及 7 项真实录波定向测试通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 346 项，失败 0 项，跳过 413 项。随后用含定长聚合成员读取的最终构建复跑后端与比较测试，通过 70 项，失败 0 项，跳过 25 项。见 `rust-tests.log`、`focused-final.log`、`node.log` 和 `backend-compare.log`。
+
+### 长期对齐批次 713
+
+- [x] **原生类成员实数历史。** 补齐 SDK 后端的 `real` 和 `shortreal` 枚举和读取。真实 VCS 类录波在 3 ns 将 `gain` 写为 `1.2345678901234567` 和 `-1.2345678901234567`。SDK 与独立后端逐点得到相同的实数值和事件序号，稳定查询取同一 tick 的最后值。VNC 波形工程显示两个实数成员，并从 **Show Changes at Cursor A** 读到 3 ns 的两次原始写入。
+- [x] **识别 UCLI 实数采样限制。** 本机 VCS UCLI 的默认值和十进制、symbolic 及 `-tool`、`-cbug` 路径只显示六位小数。直播采集识别实数类型并提示从原生 FSDB 读取完整精度。定向 DAP 测试覆盖两个实数类型及随后正常采集的数字通道。
+- [x] **确认 VCS 的动态集合录制边界。** 《Verdi SVTB Interactive Simulation Debug User Guide》附录 D 将动态数组、关联数组和队列列为交互转储限制。对真实夹具组合 `fsdbDumpvars +all +mda` 与 `fsdbDumpClassObject`，两种后端都只列出已录制的 packed struct 和定长数组等成员。VCS 允许暂停时读取动态数组下标、队列下标和关联数组字符串键。对这三类元素安装 `stop -change` 返回 `UCLI-STOP-UNSUPP-DCBT`，同夹具的定长数组元素回调正常命中。
+- [ ] **待对齐。** 在加载了试验 VPI 库的 VCS 构建中，直接为实数类成员注册 VPI `cbValueChange` 返回空句柄。UCLI 的 `stop -change` 可以在每次命中时用 `call` 调用 VPI 系统任务，读取原始实数。探针完整读出 3 ns 的两次写入。将这个路径接入 Workbench 在线采集和波形归档仍待实施。动态集合的连续波形仍需可用的变化事件来源。
+
+证据位于 `/tmp/ww-fsdb-class-real.1008`，见 `values.log`、`desktop/ordered.png`、`collection-probes/collection.log`、`collection-probes/directory.log`、`ucli/precision.log` 和 `vpi/mixed.log`。类型检查、构建与 3 项定向测试通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 350 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 714
+
+- [x] **VCS 在线实数采集。** 已链接 Workbench VPI 回调库的 VCS 通过 UCLI 变化停点精确采集 `real` 和 `shortreal`，并与 RTL 数字信号共用波形。DAP 定向测试从 1 ns 启动采集，3 ns 的两次实数写入保持原精度和顺序。恢复 1 ns 检查点后，新的采集记录保留相同变化。两个 VCD 归档分别读回一致。另用 UVM 1.2 的实际父序列同时采集文本与实数，12 ns 的两次实数写入完整保留。
+- [x] **标准启动配置与桌面验收。** VNC 从标准 `launch.json` 启动 VCS，先加入 RTL 信号，再向已打开的查看器加入两个实数成员。保存并重开 `.waveproj` 后，**Show Changes at Cursor A** 仍能列出 3 ns 的两次变化。
+- [ ] **覆盖边界。** 实时完整精度依赖仿真构建注册 VPI 读取任务及成员拥有可读的 VPI 句柄。普通构建仍可使用原生 FSDB。对动态数组、队列和关联数组的试验可取得 VPI 句柄，给容器或显式元素注册 `cbValueChange` 都返回空句柄。继续核查其他变化事件来源，见 `collection-vpi/run.log`。
+
+证据位于 `/tmp/ww-live-real.mpBpV9`，见 `focused.log`、`uvm/run/resolved.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。独立后端、SDK 后端、VPI 回调库及 VCS 夹具均已构建。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 351 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 715
+
+- [x] **按写后源码位置采集标量集合元素。** VCS 真实夹具中，3 ns 的动态数组元素依次由不可用变为 0、7。队首由 `first` 变为 `second`。关联键 `first` 删除后变为不可用，`second` 插入后读到 8。扩容和随后赋值在同一 tick 通过两个源码位置独立观测。回到 1 ns 检查点后，新采集记录复现同一顺序。
+- [x] **桌面操作与证据归档。** VNC 从标准 `launch.json` 启动，在命令面板输入四个显式元素和五个源码行。保存并重开工程后，变化列表仍显示动态数组元素的两次赋值。工程保留各通道的源码观测位置，可在 Simulation Evidence 中核对。
+- [x] **修订 VCS 断点能力记录。** 分两步执行 `stop -change ... -continue` 和 `stop -command ... <id>` 可注册集合断点。集合断点运行于写入前，回调能够读取当时的旧状态。试验中的回调内嵌套 `step` 会额外推进设计，因此本批使用独立的写后源码观测。参见 `variants.log`、`samples.log` 和 `step.log`。
+- [ ] **覆盖边界。** 支持显式标量索引或键，波形记录来自指定源码位置。没有经过这些位置的写入以及容器里的复合元素仍需补齐。
+
+证据位于 `/tmp/ww-collection-wave.fDXT7J`，见 `dap/proof.log`、`focused.log`、`desktop/verified.json`、`desktop/offline-ordered.png` 和 `desktop/workspace/collection-values.waveproj`。类型检查、构建和真实 VCS 定向回归通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 352 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 716
+
+- [x] **按源码位置采集复合元素及其指定成员。** VCS 夹具同时显示动态数组的 packed struct 元素、`code` 字段、队列中的 unpacked struct 的 `title`，以及关联数组对象的 `count`。完整元素保存 VCS 的值记录，位字段保留四态字面量。3 ns 的两次 packed struct 观测保存了全 X 再写为 `0x53` 的顺序，同时保留另一位的 Z。
+- [x] **对象成员路径及失效处理。** 用含点号的关联键 `Lane.A` 采集 `count`，依次读取到 17、18、不可用以及 5 ns 重新插入后的 40。波形工程保存编码后的键路径和源码观测行。VNC 从标准 `launch.json` 采集四条轨道，重开归档并复核 3 ns 的两条 packed struct 值记录。
+- [ ] **覆盖边界。** 同一源码观测之间的写入仍需其他可用的事件来源。复合元素整体保留后端原始值记录，成员可以显式加入独立轨道。UCLI 类型探针可枚举已存在的结构体和类实例成员。删除关联键后，类实例的成员列表为空。自动发现和整个集合的结构化波形展示仍待实现，见 `enumerate.log`。
+
+同一夹具用本机 VCS `fsdbDumpvars +all +mda` 转储，Verdi SDK 在 FSDB 中只枚举到 RTL `marker`。显式 `fsdbDumpMDA collection_struct_tb.words` 返回参数无效。源位置采集的复合元素与 VCS 暂停时的 UCLI 读值逐项核对。
+
+证据位于 `/tmp/ww-collection-member.RYvx0V`，见 `probe.log`、`focused.log`、`native-fsdb/verdi-read.log`、`desktop/verified.json`、`desktop/offline-ordered.png` 和 `desktop/workspace/collection-values.waveproj`。类型检查、构建和 2 项真实 VCS 定向回归通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 353 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 717
+
+- [x] **从集合路径发现索引、键和成员。** 动态数组及队列使用 VCS 的当前元素数。关联数组通过 Workbench VPI 库迭代实际元素句柄。从 VCS 类型信息展开 struct、packed struct 和类成员。真实夹具在 4 ns 显示已删除的关联键从目录消失，队列列出新增索引。6 ns 再次发现重新插入的同名键。
+- [x] **从浏览器选择轨道并重开归档。** VNC 从标准 `launch.json` 启动 VCS，从 `slots` 发现 `Lane.A`，选择 `count` 并填写写后观测行。3 ns 的两条记录依次为 18、不可用。保存并重开工程后，顺序及观测位置一致。
+- [ ] **覆盖边界。** 普通 VCS 构建支持动态数组、队列及已知关联键的成员发现。列举未知关联键需要编译时链接 VPI 库。发现范围是当前暂停位置，最多读 32 个元素和 128 条轨道。实测含点号或空格的字符串键可读。VPI 可列出含引号或反斜杠的键，本机 UCLI 对探针中的这两类键未返回成员值，见 `escaped/read.log`。轨道的历史仍取决于指定的源码观测位置。
+
+证据位于 `/tmp/ww-collection-discovery.huTE53`，见 `keys.log`、`plain/fallback.log`、`focused.log`、`desktop/verified.json` 及 `desktop/offline-ordered.png`。类型检查、构建和 2 项真实 VCS 定向回归通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 353 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 718
+
+- [x] **用元素句柄发现和读取含引号或反斜杠的关联键成员。** VCS UCLI 的路径读取失败时，本批通过 VPI 枚举得到的完整元素路径定位元素句柄，再用相对路径读取成员。真实 VCS 定向回归从目录选择两个键。3 ns 的数字成员记录为 8、9、不可用，5 ns 重新插入后读到 25。带反斜杠的另一键读出字符串更新。
+- [x] **桌面选取、保存和重开。** VNC 从标准 `launch.json` 进入集合浏览，选择含引号的键的 `count`。3 ns 的 8、9、不可用保持顺序，重新打开归档后同样可见。
+- [ ] **覆盖边界。** 该路径需要重新链接含集合读取任务的 Workbench VPI 库，并按仿真器目录给出的拼写定位键。已验收数字和字符串成员。试验中的 VPI 可以枚举嵌套结构体字段并以完整精度读到嵌套实数，接入其波形采集待实施，见 `nested/run.log`。连续历史仍取决于配置的源码观测行。
+
+证据位于 `/tmp/ww-vpi-assoc-read.pMY8En`，见 `detail.log`、`read-member.log`、`focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。类型检查、构建和真实 VCS 定向回归通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 354 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 719
+
+- [x] **特殊关联键的嵌套实数轨道。** VPI 递归枚举类和结构体成员，保留成员路径和实数类型。真实 VCS 夹具从含引号的关联键选择 `sample.gain` 和 `sample.fraction`。3 ns 的两次 `gain` 写入保留全部精度，`shortreal` 字段采到 0.625，删除键后两个实数轨道均记录缺口。5 ns 重插同名键后继续采集。回退到检查点后，新一段历史和重开的 VCD 均复现实测顺序。
+- [x] **桌面运行与归档。** VNC 从标准 `launch.json` 运行 VCS，从集合浏览器选中嵌套 `gain`，在线和重开工程的变化列表都显示 3 ns 的正值、负值和缺口。
+- [ ] **覆盖边界。** 实数轨道在加入时通过可读样本确定类型。已有实时采集目标在恢复检查点时保留该类型。若加入时尚无该成员，已出现的实数数值可保存在文本轨道中。采集覆盖配置的源码观测行。特殊键的整体对象或结构体仍需结构化波形展示。
+
+证据位于 `/tmp/ww-vpi-assoc-real.Z5Sndo`，见 `focused.log`、`desktop/verified.json` 和 `desktop/offline-ordered.png`。类型检查、构建和 2 项真实 VCS 定向回归通过。

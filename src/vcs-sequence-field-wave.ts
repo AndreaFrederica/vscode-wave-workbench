@@ -2,6 +2,8 @@
 
 import type { LiveWaveSample, LiveWaveUpdate } from "./shared/live-wave";
 
+export type WaveChannelKind = "digital" | "text" | "real";
+
 export class VcsSequenceFieldWave {
   constructor(readonly pass = 1) {}
 
@@ -12,9 +14,14 @@ export class VcsSequenceFieldWave {
   private tick = "0";
   private scale = "1fs";
   private bytes = 0;
-  private textPaths = new Set<string>();
+  private kinds = new Map<string, WaveChannelKind>();
+  private sourceSamples = new Map<string, { file: string; line: number }[]>();
 
-  isText(path: string) { return this.textPaths.has(path); }
+  kind(path: string) { return this.kinds.get(path) ?? "digital"; }
+  registerSourceSamples(path: string, points: { file: string; line: number }[]) {
+    this.sourceSamples.set(path, points);
+  }
+  sourceObservations() { return Object.fromEntries(this.sourceSamples); }
 
   get closed() { return this.state === "exited" || this.state === "error"; }
 
@@ -45,7 +52,7 @@ export class VcsSequenceFieldWave {
     for (const listener of this.listeners) listener();
   }
 
-  record(tick: string, scale: string, path: string, value: string, text = false) {
+  record(tick: string, scale: string, path: string, value: string, kind?: WaveChannelKind) {
     if (this.closed || (this.samples.length && (scale !== this.scale || BigInt(tick) < BigInt(this.tick)))) return;
     if (this.values[path] === value) return;
     const size = 32 + path.length + Buffer.byteLength(value);
@@ -55,7 +62,7 @@ export class VcsSequenceFieldWave {
       return;
     }
     this.bytes += size;
-    if (text) this.textPaths.add(path);
+    if (kind) this.kinds.set(path, kind);
     this.values = { ...this.values, [path]: value };
     this.samples.push({ tick, values: { [path]: value } });
     this.position(tick, scale, this.state);

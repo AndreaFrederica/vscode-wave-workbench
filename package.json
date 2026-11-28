@@ -400,6 +400,14 @@
         "title": "Wave Workbench: Add VCS Design Signals to Live Waveform…"
       },
       {
+        "command": "waveWorkbench.captureVcsCollectionElements",
+        "title": "Wave Workbench: Sample VCS Collection Elements at Source Lines…"
+      },
+      {
+        "command": "waveWorkbench.browseVcsCollectionElements",
+        "title": "Wave Workbench: Browse VCS Collection Elements for Waveform…"
+      },
+      {
         "command": "waveWorkbench.showVcsWavePasses",
         "title": "Wave Workbench: Show VCS Waveform Passes…"
       },

@@ -12,7 +12,10 @@
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -825,11 +828,12 @@ struct FsdbObjectReader {
                 continue;
             if (prop(npiFsdbSigHasMember, signal)) {
                 signals(members(signal), emit, user, remaining, depth + 1);
-            } else if (depth && !prop(npiFsdbSigIsReal, signal)) {
+            } else if (depth) {
                 const auto name = signal_string(npiFsdbSigFullName, signal);
-                const auto width = prop(npiFsdbSigRangeSize, signal);
+                const bool real = prop(npiFsdbSigIsReal, signal) != 0;
+                const auto width = real ? 1 : prop(npiFsdbSigRangeSize, signal);
                 if (name && width > 0 && width <= 65536) {
-                    emit(user, name, width, prop(npiFsdbSigIsString, signal));
+                    emit(user, name, width, real ? 2 : (prop(npiFsdbSigIsString, signal) != 0));
                     --remaining;
                 }
             }
@@ -885,6 +889,7 @@ struct FsdbObjectReader {
             }
         }
         if (!signal) return -1;
+        const bool real = prop(npiFsdbSigIsReal, signal) != 0;
         const auto cursor = create_cursor(signal);
         if (!cursor) return -1;
         struct Cursor {
@@ -902,17 +907,26 @@ struct FsdbObjectReader {
             if (!time(cursor, &tick)) return -1;
             if (tick > end) break;
             npiFsdbValue sample = {};
-            sample.format = text ? npiFsdbStringVal : npiFsdbBinStrVal;
-            if (!value(cursor, &sample) || !sample.value.str) return -1;
+            sample.format = real ? npiFsdbRealVal : (text ? npiFsdbStringVal : npiFsdbBinStrVal);
+            if (!value(cursor, &sample)) return -1;
+            std::string display;
+            if (real) {
+                std::ostringstream number;
+                number.imbue(std::locale::classic());
+                number << std::setprecision(std::numeric_limits<double>::max_digits10) << sample.value.real;
+                display = number.str();
+            }
+            else if (!sample.value.str) return -1;
+            const char* sample_text = real ? display.c_str() : sample.value.str;
             if (ordered) {
                 npiFsdbSeqNum order;
                 const int64_t ordinal = include_sequence && sequence(cursor, &order)
                     ? static_cast<int64_t>(order) : -1;
-                if (!emit(user, tick, sample.value.str, ordinal)) return 1;
+                if (!emit(user, tick, sample_text, ordinal)) return 1;
             } else {
                 if (pending && previous_time != tick && !emit(user, previous_time, previous.c_str(), -1))
                     return 1;
-                previous = sample.value.str;
+                previous = sample_text;
                 previous_time = tick;
                 pending = true;
             }

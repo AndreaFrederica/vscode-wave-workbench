@@ -3926,40 +3926,47 @@ test("text comparison keeps same-tick order, exact values and unavailable sample
   assert.deepEqual(incompatible.issues, [{ pair: 0, reason: "incompatibleSignal" }]);
 });
 
-test("FSDB reference anchors remap shifted IDs and preserve same-tick omissions", {
-  skip: !process.env.WAVE_TEST_VCS_REFERENCE_ANCHORS || !process.env.WAVE_WORKBENCH_VERDI_BACKEND,
-}, async (t) => {
-  const directory = process.env.WAVE_TEST_VCS_REFERENCE_ANCHORS;
-  async function open(run) {
-    const backend = new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND);
-    t.after(() => backend.dispose());
-    const meta = await backend.request("open", { path: path.join(directory, run, "uvm-native.fsdb") });
-    return { backend, meta };
-  }
-  const [reference, shifted, changed] = await Promise.all(["reference", "shifted", "changed"].map(open));
-  const root = "$object_root.vcs_uvm_transactions_tb.parent_sequence.parent_sequence@";
-  const peer = root + "1.wave_peer";
-  const anchors = [1, 2].map(instance => {
-    const name = root + instance + ".child";
-    return { reference: name, candidate: name };
+for (const { name, binary, options } of [
+  { name: "Verdi", binary: process.env.WAVE_WORKBENCH_VERDI_BACKEND, options: {} },
+  { name: "Independent", binary: process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+    options: { args: ["--independent"], useVerdiLibraries: false } },
+]) {
+  test(`${name} FSDB reference anchors remap shifted IDs and preserve same-tick omissions`, {
+    skip: !process.env.WAVE_TEST_VCS_REFERENCE_ANCHORS || !binary ||
+      name === "Independent" && !process.env.WAVE_TEST_INDEPENDENT_UVM_OBJECT_FSDB,
+  }, async (t) => {
+    const directory = process.env.WAVE_TEST_VCS_REFERENCE_ANCHORS;
+    async function open(run) {
+      const backend = new Backend(binary, options);
+      t.after(() => backend.dispose());
+      const meta = await backend.request("open", { path: path.join(directory, run, "uvm-native.fsdb") });
+      return { backend, meta };
+    }
+    const [reference, shifted, changed] = await Promise.all(["reference", "shifted", "changed"].map(open));
+    const root = "$object_root.vcs_uvm_transactions_tb.parent_sequence.parent_sequence@";
+    const peer = root + "1.wave_peer";
+    const anchors = [1, 2].map(instance => {
+      const name = root + instance + ".child";
+      return { reference: name, candidate: name };
+    });
+    const compare = (candidate, objectReferenceAnchors) => compareWaveforms(reference, candidate,
+      parseComparisonOptions({ startFs: "11000000", endFs: "16000000",
+        pairs: [{ reference: peer, candidate: peer, objectReferenceAnchors }],
+      }), operation());
+    const equivalent = await compare(shifted, anchors);
+    assert.equal(equivalent.complete, true);
+    assert.deepEqual(equivalent.differences, []);
+    assert.equal(equivalent.pairs[0].textValuePairs.length, 2);
+    const omission = await compare(changed, anchors);
+    assert.equal(omission.complete, true);
+    assert.equal(omission.differences.length, 1);
+    assert.equal(omission.firstDifference.startFs, "12000000");
+    assert.deepEqual(Object.values(omission.firstDifference.orderedChanges).map(values => values.length), [2, 1]);
+    const incomplete = await compare(shifted, anchors.slice(0, 1));
+    assert.equal(incomplete.complete, false);
+    assert(incomplete.issues.some(issue => issue.reason === "unmappedObjectReference"));
   });
-  const compare = (candidate, objectReferenceAnchors) => compareWaveforms(reference, candidate,
-    parseComparisonOptions({ startFs: "11000000", endFs: "16000000",
-      pairs: [{ reference: peer, candidate: peer, objectReferenceAnchors }],
-    }), operation());
-  const equivalent = await compare(shifted, anchors);
-  assert.equal(equivalent.complete, true);
-  assert.deepEqual(equivalent.differences, []);
-  assert.equal(equivalent.pairs[0].textValuePairs.length, 2);
-  const omission = await compare(changed, anchors);
-  assert.equal(omission.complete, true);
-  assert.equal(omission.differences.length, 1);
-  assert.equal(omission.firstDifference.startFs, "12000000");
-  assert.deepEqual(Object.values(omission.firstDifference.orderedChanges).map(values => values.length), [2, 1]);
-  const incomplete = await compare(shifted, anchors.slice(0, 1));
-  assert.equal(incomplete.complete, false);
-  assert(incomplete.issues.some(issue => issue.reason === "unmappedObjectReference"));
-});
+}
 
 test("analog comparison uses an explicit grid and keeps gaps without a linear endpoint", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-analog-compare-"));

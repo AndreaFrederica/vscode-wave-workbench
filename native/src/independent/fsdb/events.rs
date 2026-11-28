@@ -155,6 +155,19 @@ fn read_sequence(input: &mut impl Input, packet: &mut Packet, width: Option<usiz
 struct EventFormat {
     sequence: bool,
     glitches: bool,
+    class_member: bool,
+}
+
+impl EventFormat {
+    fn read_value_metadata(
+        self, input: &mut impl Input, packet: &mut Packet, sequence_width: Option<usize>,
+    ) -> io::Result<()> {
+        read_sequence(input, packet, sequence_width)?;
+        if self.class_member {
+            input.expect(0)?;
+        }
+        Ok(())
+    }
 }
 
 fn scalar_packet(
@@ -272,7 +285,7 @@ fn vector_packet(
                 )))
             }
         };
-        read_sequence(input, &mut packet, sequence_width)?;
+        format.read_value_metadata(input, &mut packet, sequence_width)?;
         if encoding == 4 {
             let literal = input.take(width)?;
             let mut bits = String::with_capacity(width);
@@ -332,10 +345,99 @@ fn vector_packet(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Encoding {
     Digital(usize),
     Real,
+    ClassNumeric { width: usize, real: bool },
+    ClassText { reference: bool },
+}
+
+impl Encoding {
+    pub(super) fn is_class_member(self) -> bool {
+        matches!(self, Self::ClassNumeric { .. } | Self::ClassText { .. })
+    }
+}
+
+struct Symbols {
+    bytes: Vec<u8>,
+    starts: Vec<usize>,
+}
+
+impl Symbols {
+    fn open(file: &mut FileReader) -> io::Result<Self> {
+        let address = Cursor::new(&file.read(0x420, 8)?).uint(8)?;
+        let range = file.container.window_extensions.clone();
+        if !range.contains(&address) || range.end - address < 12 {
+            return Err(invalid("FSDB class symbol pointer lies outside the window extension"));
+        }
+        let stored_bytes = Cursor::new(&file.read(address + 8, 4)?).uint(4)? as u32;
+        if u64::from(stored_bytes) > range.end - address - 12 {
+            return Err(invalid("FSDB class symbol block exceeds the window extension"));
+        }
+        let bytes = file.block_at(address + 12, stored_bytes, Compression::Lzo1c)?;
+        let mut starts = vec![0];
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == 0 {
+                if starts.len() >= 1_000_001 {
+                    return Err(invalid("FSDB class symbol count exceeds budget"));
+                }
+                starts.push(index + 1);
+            }
+        }
+        if starts.last() != Some(&bytes.len()) {
+            return Err(invalid("Unterminated FSDB class symbol table"));
+        }
+        Ok(Self { bytes, starts })
+    }
+
+    fn value(&self, id: u32) -> io::Result<&str> {
+        let id = id as usize;
+        if id >= self.starts.len() - 1 {
+            return Err(invalid("FSDB class symbol ID is out of bounds"));
+        }
+        let (start, end) = (self.starts[id], self.starts[id + 1]);
+        std::str::from_utf8(&self.bytes[start..end - 1])
+            .map_err(|_| invalid("Invalid UTF-8 in FSDB class symbol"))
+    }
+}
+
+fn text_packet(
+    input: &mut impl Input,
+    deltas: &[u64],
+    count: usize,
+    states: u8,
+    format: EventFormat,
+    symbols: &Symbols,
+    reference: bool,
+) -> io::Result<(EventBlock, u64)> {
+    if input.uint(2)? != 0x0222 || input.uint(4)? != 4 || states != 0 {
+        return Err(invalid("Unrecognized FSDB class text packet header"));
+    }
+    let mut packet = Packet::new(count, format.sequence);
+    let mut decoded_bytes = 0;
+    loop {
+        let (opcode, sequence_width) = event_opcode(input.byte()?, format.sequence);
+        let delay = match opcode {
+            0xc1 => return packet.finish(states),
+            0x30 if format.glitches || packet.block.events.is_empty() => 0,
+            0 | 0x10 | 0x20 => delta(input, deltas, 1 << (opcode >> 4))?,
+            _ => return Err(invalid(format!("Unrecognized FSDB class text operation {opcode:#x}"))),
+        };
+        format.read_value_metadata(input, &mut packet, sequence_width)?;
+        let index = input.uint(4)? as u32;
+        let text = symbols.value(index)?;
+        let value = if reference {
+            text.to_owned()
+        } else {
+            serde_json::to_string(text).map_err(|error| invalid(error.to_string()))?
+        };
+        decoded_bytes += value.len();
+        if decoded_bytes > MAX_BLOCK {
+            return Err(invalid("FSDB class packet exceeds decoded text budget"));
+        }
+        packet.push(value, delay, 0)?;
+    }
 }
 
 fn real_packet(
@@ -361,7 +463,7 @@ fn real_packet(
                 )))
             }
         };
-        read_sequence(input, &mut packet, sequence_width)?;
+        format.read_value_metadata(input, &mut packet, sequence_width)?;
         let bits = input.uint(8)?;
         let sample = f64::from_bits(bits);
         packet.push(format!("{sample:e}"), delay, 0)?;
@@ -375,14 +477,26 @@ fn packet(
     states: u8,
     encoding: Encoding,
     format: EventFormat,
+    symbols: Option<&Symbols>,
 ) -> io::Result<(EventBlock, u64)> {
-    let Encoding::Digital(width) = encoding else {
-        return real_packet(input, deltas, count, states, format);
+    if encoding.is_class_member() {
+        // Dynamic instance slots carry this tag before the value format.
+        input.expect(0x28)?;
+    }
+    let width = match encoding {
+        Encoding::Real | Encoding::ClassNumeric { real: true, .. } => {
+            return real_packet(input, deltas, count, states, format);
+        }
+        Encoding::ClassText { reference } => {
+            let symbols = symbols.ok_or_else(|| invalid("Missing FSDB class symbol table"))?;
+            return text_packet(input, deltas, count, states, format, symbols, reference);
+        }
+        Encoding::Digital(width) | Encoding::ClassNumeric { width, real: false } => width,
     };
     if count.checked_mul(width).is_none_or(|size| size > MAX_BLOCK) {
         return Err(invalid("FSDB packet exceeds decoded bit budget"));
     }
-    if width == 1 {
+    if encoding == Encoding::Digital(1) {
         input.expect(0)?;
         scalar_packet(input, deltas, count, states, format)
     } else {
@@ -583,10 +697,11 @@ pub(super) struct EventReader {
     dictionaries: Vec<Dictionary>,
     index_bases: Vec<usize>,
     cache: PageCache,
+    symbols: Option<Symbols>,
 }
 
 impl EventReader {
-    pub(super) fn open(file: &mut FileReader) -> io::Result<Self> {
+    pub(super) fn open(file: &mut FileReader, has_class_text: bool) -> io::Result<Self> {
         let mut remaining = file.container.dictionary_decoded_bytes as usize;
         let mut dictionary = Vec::with_capacity(remaining);
         for index in 0..file.container.dictionary_blocks.len() {
@@ -612,6 +727,7 @@ impl EventReader {
             table: locations(file)?,
             dictionaries,
             index_bases,
+            symbols: has_class_text.then(|| Symbols::open(file)).transpose()?,
             cache: PageCache {
                 pages: VecDeque::new(),
                 used: 0,
@@ -642,6 +758,7 @@ impl EventReader {
         let format = EventFormat {
             sequence: input.file.container.has_event_sequence,
             glitches: input.file.container.has_glitches,
+            class_member: encoding.is_class_member(),
         };
         let flags = input.uint(2)?;
         let backwards = input.uint(1 << (flags & 3))?;
@@ -672,7 +789,8 @@ impl EventReader {
             {
                 return Err(invalid("Unrecognized FSDB inline event record"));
             }
-            let (events, _) = packet(&mut input, &dictionary.deltas, count, states, encoding, format)?;
+            let (events, _) = packet(&mut input, &dictionary.deltas, count, states, encoding, format,
+                self.symbols.as_ref())?;
             return Ok((events, previous, states));
         }
         let known_flags = if format.glitches { 0x7fff } else { 0x3fff };
@@ -713,6 +831,7 @@ impl EventReader {
             states,
             encoding,
             format,
+            self.symbols.as_ref(),
         )?;
         if actual_delta != max_delta
             || events.events[0].0 != first_time
@@ -807,8 +926,8 @@ fn index_window(bases: &[usize], page: usize) -> io::Result<usize> {
 mod tests {
     use super::*;
 
-    const STABLE: EventFormat = EventFormat { sequence: false, glitches: false };
-    const DELTA: EventFormat = EventFormat { sequence: true, glitches: true };
+    const STABLE: EventFormat = EventFormat { sequence: false, glitches: false, class_member: false };
+    const DELTA: EventFormat = EventFormat { sequence: true, glitches: true, class_member: false };
 
     #[test]
     fn real_value_packet_preserves_samples_and_checks_boundaries() {
