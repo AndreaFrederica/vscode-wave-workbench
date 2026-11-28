@@ -3,6 +3,7 @@
 export interface UvmHistoryStream {
   kind: "phase" | "objection" | "factory" | "component";
   subject: string;
+  phaseId?: string;
 }
 
 export const uvmCommonPhases = [
@@ -29,10 +30,12 @@ export interface UvmLivePhase {
   domain?: string;
   schedule?: string;
   schedulePath?: string[];
-  objection?: { name: string; id: string };
+  objection?: { name: string; id: string; total?: number };
 }
 
 export function uvmHistoryStream(path: string): UvmHistoryStream | undefined {
+  const phaseId = /^\$trans_root\.WaveWorkbench\.UVM\.OBJECTION\[(\d+)\]$/.exec(path)?.[1];
+  if (phaseId) return { kind: "objection", subject: "Phase instance " + phaseId, phaseId };
   const match = /^\$trans_root\.UVM\.(PHASE_TRACE\.PH_TRC_|OBJ_TRACE\.OBJ_TRC_|FAC_TRACE\.Factory_)\[(.*)\]$/.exec(path);
   if (match) {
     const kind = match[1] === "PHASE_TRACE.PH_TRC_" ? "phase"
@@ -45,11 +48,24 @@ export function uvmHistoryStream(path: string): UvmHistoryStream | undefined {
     return { kind: "component", subject: "Object IDs" };
 }
 
-export function uvmPhaseBreakpoint(attributes: Record<string, unknown> | undefined, liveId?: string) {
+function uvmPhaseTarget(attributes: Record<string, unknown> | undefined) {
   const { domain, schedule, schedulePath, inst_id } = attributes ?? {};
   const recordedPath = inst_id !== undefined && typeof attributes?.phase === "string"
     ? attributes.phase.split(".") : undefined;
   const phase = recordedPath?.at(-1) ?? attributes?.phase;
+  const ancestors: unknown[] = Array.isArray(schedulePath) ? schedulePath : [
+    ...(typeof schedule === "string" && schedule ? schedule.split(".") : []),
+    ...(recordedPath?.slice(0, -1) ?? []),
+  ];
+  if (typeof domain !== "string" || typeof phase !== "string" ||
+      !ancestors.every(part => typeof part === "string")) return;
+  return { domain, phase, ancestors };
+}
+
+export function uvmPhaseBreakpoint(attributes: Record<string, unknown> | undefined, liveId?: string) {
+  const target = uvmPhaseTarget(attributes);
+  if (!target) return;
+  const { domain, phase, ancestors } = target;
   if (liveId !== undefined && !/^\d+$/.test(liveId)) return;
   const instanceCondition = liveId === undefined ? undefined : "phase.m_inst_id == " + liveId;
   if (domain === "common" && uvmCommonPhases.some(name => name === phase)) {
@@ -57,7 +73,7 @@ export function uvmPhaseBreakpoint(attributes: Record<string, unknown> | undefin
     return { path: "uvm_pkg.\\uvm_" + phase + "_phase::" + entry + " ", condition: instanceCondition };
   }
   if (typeof domain === "string" && /^[\w$.-]{1,128}$/.test(domain) &&
-      schedule === "uvm_sched" && uvmRuntimePhases.some(name => name === phase)) {
+      ancestors.length === 1 && ancestors[0] === "uvm_sched" && uvmRuntimePhases.some(name => name === phase)) {
     return {
       path: "uvm_pkg.\\uvm_" + phase + "_phase::exec_task ",
       condition: ['phase.m_parent.m_leaf_name == "uvm_sched"',
@@ -65,10 +81,6 @@ export function uvmPhaseBreakpoint(attributes: Record<string, unknown> | undefin
     };
   }
   const name = /^[\w$.-]{1,128}$/;
-  const ancestors = Array.isArray(schedulePath) ? schedulePath : [
-    ...(typeof schedule === "string" && schedule ? schedule.split(".") : []),
-    ...(recordedPath?.slice(0, -1) ?? []),
-  ];
   if (typeof domain !== "string" || !name.test(domain) ||
       typeof phase !== "string" || !name.test(phase) || ancestors.length > 7 ||
       !ancestors.every(part => typeof part === "string" && name.test(part))) return;
@@ -84,18 +96,24 @@ export function uvmPhaseBreakpoint(attributes: Record<string, unknown> | undefin
 }
 
 export function uvmPhaseIdentity(attributes: Record<string, unknown> | undefined) {
-  const { domain, schedule, phase, inst_id: instance } = attributes ?? {};
-  if (typeof domain === "string" && typeof schedule === "string" && typeof phase === "string" &&
-      (typeof instance === "string" || typeof instance === "number"))
-    return JSON.stringify([domain, schedule, phase, String(instance)]);
+  const target = uvmPhaseTarget(attributes);
+  const instance = attributes?.inst_id ?? attributes?.phase_id;
+  if (target && (typeof instance === "string" || typeof instance === "number") && /^\d+$/.test(String(instance)))
+    return JSON.stringify([target.domain, target.ancestors, target.phase, String(instance)]);
 }
 
-export function uvmObjectionStreams(streams: readonly string[], phase: unknown) {
-  if (typeof phase !== "string" || !phase) return [];
-  return streams.filter((stream) => {
+export function uvmObjectionStreams(streams: readonly string[], attributes: Record<string, unknown> | undefined) {
+  const target = uvmPhaseTarget(attributes);
+  if (!target) return [];
+  const instance = attributes?.inst_id;
+  return streams.flatMap(stream => {
     const history = uvmHistoryStream(stream);
-    return history?.kind === "objection" &&
-      (history.subject === phase || history.subject === phase + "_objection");
+    if (history?.kind !== "objection") return [];
+    if (history.phaseId !== undefined) {
+      return history.phaseId === String(instance) ? [{ stream, exact: true }] : [];
+    }
+    return history.subject === target.phase || history.subject === target.phase + "_objection"
+      ? [{ stream, exact: false }] : [];
   });
 }
 

@@ -5837,3 +5837,11 @@ VNC 从原清单和重建清单均打开 `source_tb.sv` 第 8 行。证据位于
 - [ ] **剩余核查。** 无辅助包的构建继续从 common phase 句柄和当前上下文获取信息。自定义域在这种构建里的完整枚举、运行中动态修改图以后尚未触发回调的快照，以及其他 UVM 版本仍需实测。
 
 证据位于 `/tmp/ww-uvm-phase-alignment.Lqeolu`，包括 `explore.log`、`desktop/verified.json`、`recorded/verified.json` 和 `node.log`。本批完成在线功能后集中回归一次，含 OpenTitan、Nova 及三项 VCS UVM DAP 验收，327 项通过、0 项失败、406 项按夹具配置跳过。发现 FSDB 嵌套名称格式后调整历史入口，用真实录波到新运行及定向回归复验。
+
+### 长期对齐批次 681
+
+- [x] **按 phase 实例记录 objection。** 对照《Verdi UVM Debug User Guide》第 61–65 页的 Phase History 和 Objection History，通过 UVM 1.2 回调记录 raise、drop、all_dropped 及 phase 实例、源对象和目标对象。真实 VCS FSDB 中，`alpha.outer.inner.capture` 与 `beta.outer.inner.capture` 各有 9 条记录。两边均在 0 ns raise、1 ns drop，按录制的 phase ID 614 和 628 正确归属。历史菜单提供双向跳转。
+- [x] **暂停时观察 objection 总数。** VCS T-2022.06-SP2 在 2 ns 报告 alpha 和 beta 的 `main` 总数均为 1。到 5 ns，alpha 为 Done、总数 0，beta 仍为 Executing、总数 1。
+- [ ] **录波和界面的验收边界。** 老版本 Verdi-aware FSDB 可把两个域的同名 objection 写入同一流，记录缺少 owner ID。Workbench 将该流标为共享。UVM 中多个 phase 共享同一个 objection 对象时，辅助包也保留未知归属。VNC 历史跳转验收仍待完成，当前自动化在等待 phase 选项时超时。
+
+证据位于 `/tmp/ww-uvm-objection-attribution.liRZlD`，见 `recorded-verified.json`、`live-verified.json` 和 `node.log`。构建、类型检查通过。集中回归覆盖 OpenTitan、Nova 及真实 VCS UVM 录波和 DAP，328 项通过、0 项失败、406 项按夹具配置跳过。

@@ -321,7 +321,15 @@ export function registerWaveCommands(
         ? uvmFactoryTypePair(current.attributes)
         : undefined;
       const objectionStreams = phaseIdentity && uvmStreams
-        ? uvmObjectionStreams(uvmStreams, current.attributes?.phase) : [];
+        ? uvmObjectionStreams(uvmStreams, current.attributes) : [];
+      const recordedObjection = current.uvmHistory?.phaseId;
+      const ownerIdentity = recordedObjection === String(current.attributes?.phase_id)
+        ? uvmPhaseIdentity(current.attributes) : undefined;
+      const ownerStream = ownerIdentity
+        ? uvmStreams?.find(candidate => {
+          const history = uvmHistoryStream(candidate);
+          return history?.kind === "phase" && history.subject === current.attributes?.domain;
+        }) : undefined;
       const items: (vscode.QuickPickItem & {
         tick?: string;
         related?: VerificationEvent;
@@ -331,7 +339,7 @@ export function registerWaveCommands(
         timeline?: true;
         frame?: { file: string; line: number };
         phaseBreakpoint?: true;
-        objectionStream?: string;
+        uvmRelated?: { stream: string; identity?: string; title: string };
       })[] = [];
       for (const [boundary, tick] of [["start", current.tick], ["end", current.endTick]]) {
         if (tick !== undefined &&
@@ -348,7 +356,7 @@ export function registerWaveCommands(
         phaseBreakpoint: true,
       });
       if (phaseIdentity) {
-        for (const event of recording.events) {
+        for (const event of details.events) {
           if (event === current || event.path !== stream || uvmPhaseIdentity(event.attributes) !== phaseIdentity)
             continue;
           items.push({
@@ -359,7 +367,7 @@ export function registerWaveCommands(
         }
       }
       if (factoryTypes) {
-        for (const event of recording.events) {
+        for (const event of details.events) {
           if (event === current || event.path !== stream || uvmFactoryTypePair(event.attributes) !== factoryTypes)
             continue;
           const label = event.message?.startsWith("CREATE ") ? "Creation with these types"
@@ -373,12 +381,17 @@ export function registerWaveCommands(
           });
         }
       }
-      for (const stream of objectionStreams)
+      for (const { stream: objectionStream, exact } of objectionStreams.sort((a, b) => Number(b.exact) - Number(a.exact)))
         items.push({
-          label: "Browse objections recorded for phase name",
-          description: uvmHistoryStream(stream)?.subject,
-          objectionStream: stream,
+          label: exact ? "Browse objections for this phase instance" : "Browse shared objection stream by phase name",
+          description: uvmHistoryStream(objectionStream)?.subject,
+          uvmRelated: { stream: objectionStream, identity: exact ? phaseIdentity : undefined,
+            title: exact ? "Phase instance objections" : "Shared objection stream" },
         });
+      if (ownerStream && ownerIdentity) items.push({
+        label: "Browse the owning phase instance",
+        uvmRelated: { stream: ownerStream, identity: ownerIdentity, title: "Owning phase transitions" },
+      });
       for (const boundary of ["begin", "end"] as const) {
         for (const frame of callStacks?.[boundary] ?? []) {
           items.push({
@@ -411,7 +424,7 @@ export function registerWaveCommands(
       if (!choice || viewer.disposed) return;
       if (choice.related) {
         current = choice.related;
-        details = recording;
+        if (!details.events.includes(current)) details = recording;
       } else if (choice.transactionId !== undefined) {
         details = await readVerificationEvents(recording.filename, {
           backend: createVerificationBackend,
@@ -424,27 +437,40 @@ export function registerWaveCommands(
         await active.customRequest("waveSetVcsRoutineBreakpoint", phaseRoutine);
         void vscode.window.showInformationMessage("Set a VCS breakpoint at phase entry.");
         return;
-      } else if (choice.objectionStream) {
+      } else if (choice.uvmRelated) {
+        const { stream: relatedStream, identity, title: relatedTitle } = choice.uvmRelated;
         const history = await readVerificationEvents(recording.filename, {
           backend: createVerificationBackend,
           kind: "transaction",
           scale: viewer.meta.scale,
-          transactionQuery: { stream: choice.objectionStream },
+          transactionQuery: { stream: relatedStream },
         }, AbortSignal.timeout(30000));
         if (viewer.disposed) return;
-        const event = await vscode.window.showQuickPick(history.events.map(event => ({
+        const related = identity
+          ? history.events.filter(event => uvmPhaseIdentity(event.attributes) === identity)
+          : history.events;
+        if (!related.length) {
+          void vscode.window.showInformationMessage(history.truncated
+            ? "The requested phase records are outside the loaded portion of this stream."
+            : "This recording has no matching records for that phase instance.");
+          continue;
+        }
+        const event = await vscode.window.showQuickPick(related.map(event => ({
           label: (event.tick ?? "Untimed") + " · " + event.message,
           description: String(event.attributes?.source ?? ""),
           event,
         })), {
-          title: "Recorded objections · " + String(current.attributes?.phase),
+          title: relatedTitle + " · " + String(current.attributes?.phase),
           matchOnDescription: true,
           placeHolder: history.truncated ? "Recording truncated" : undefined,
         });
         if (viewer.disposed) return;
         if (event) {
-          await browseNativeTransaction(viewer, history, event.event, undefined, { stream: choice.objectionStream });
-          return;
+          current = event.event;
+          details = history;
+          scope = { stream: relatedStream };
+          for (const row of history.events)
+            if (row.nativeTransaction) byId.set(row.nativeTransaction.id, row);
         }
       } else if (choice.navigator) {
         await openTransactionRelations(viewer, recording.filename, id);

@@ -6538,6 +6538,38 @@ test("recorded UVM history keeps phase IDs, objection counts and factory source 
   }
 });
 
+const uvmObjectionFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTIONS;
+test("recorded objections resolve concurrent same-name phases by recorded instance ID", {
+  skip: !uvmObjectionFixture,
+}, () => {
+  const { uvmObjectionStreams, uvmPhaseIdentity } = require("../dist/verification-uvm-history");
+  const root = path.resolve(uvmObjectionFixture);
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const domains = ["alpha", "beta"];
+  const [catalog, ...histories] = callTraceMcp(root, [
+    ["wave_events", { ...file, streamsOnly: true }],
+    ...domains.map(domain => ["wave_events", { ...file, stream: "$trans_root.UVM.PHASE_TRACE.PH_TRC_[" + domain + "]" }]),
+  ]);
+  const selected = histories.map(history => history.events.find(event => event.attributes.phase === "inner.capture"));
+  assert.ok(selected.every(Boolean));
+  const exactScopes = selected.map(({ attributes }) => {
+    const matches = uvmObjectionStreams(catalog.transactionStreams, attributes);
+    assert.ok(matches.some(link => !link.exact && link.stream.endsWith("[capture_objection]")));
+    return matches.find(link => link.exact).stream;
+  });
+  assert.notEqual(exactScopes[0], exactScopes[1]);
+  const objections = callTraceMcp(root, exactScopes.map(stream => ["wave_events", { ...file, stream }]));
+  for (let i = 0; i < domains.length; i++) {
+    const phase = selected[i].attributes;
+    const { events } = objections[i];
+    assert.ok(events.every(event => uvmPhaseIdentity(event.attributes) === uvmPhaseIdentity(phase) &&
+      event.attributes.source === "uvm_test_top." + domains[i] + "_worker"));
+    assert.ok(events.some(event => event.message === "raised" && event.tick === "0" && event.attributes.total === 1));
+    assert.ok(events.some(event => event.message === "dropped" && event.tick === "1" && event.attributes.total === 0));
+  }
+  assert.notEqual(objections[0].events[0].attributes.objection_id, objections[1].events[0].attributes.objection_id);
+});
+
 const uvmFactoryFixture = process.env.WAVE_TEST_VCS_UVM_FACTORY;
 test("a complete UVM factory report preserves printed names and both override routes", {
   skip: !uvmFactoryFixture,

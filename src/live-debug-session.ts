@@ -210,7 +210,8 @@ export function createLiveDebugSession(
             label: [domain, schedule, phase].filter(Boolean).join("."),
             description: state,
             detail: [current && "Current phase", id && "Phase instance " + id,
-              objection && objection.name + " #" + objection.id].filter(Boolean).join(" · "),
+              objection && objection.name + " #" + objection.id,
+              objection?.total !== undefined && "Objection total " + objection.total].filter(Boolean).join(" · "),
             row,
           };
         };

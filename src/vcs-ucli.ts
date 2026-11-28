@@ -563,6 +563,14 @@ export class VcsUcliSession {
               foreach value [list $name $domain $schedule] {
                 lappend fields [binary encode hex [encoding convertto utf-8 $value]];
               };
+              if {![catch {
+                set objid [get $path.phase_done.m_inst_id -radix decimal];
+                set objname [get $path.phase_done.m_leaf_name -radix decimal];
+              }] && [string is integer -strict $objid] && $objname ne ""} {
+                set total -1;
+                catch {set total [get [format {wave_workbench_uvm_phases.objection_totals[%d]} $i] -radix decimal]};
+                lappend fields $objid [binary encode hex [encoding convertto utf-8 $objname]] $total;
+              };
               lappend rows "WW_UVM_PHASE [join $fields :]";
             }]} {set truncated 1};
           };

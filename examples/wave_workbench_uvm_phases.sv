@@ -8,6 +8,77 @@ package wave_workbench_uvm_phases;
   string schedules[max_nodes];
   int node_count;
   bit truncated;
+  int objection_totals[max_nodes];
+  int objection_owner[uvm_objection];
+
+  class objection_observer extends uvm_objection_callback;
+    `ifdef WAVE_WORKBENCH_UVM_OBJECTION_FSDB
+    local longint unsigned streams[int];
+    `endif
+
+    function new();
+      super.new("wave_workbench_objection_observer");
+    endfunction
+
+    local function void observe(uvm_objection objection, uvm_object obj,
+                                uvm_object source_obj, string description,
+                                int delta, string action);
+      int index;
+      if (!objection_owner.exists(objection)) return;
+      index = objection_owner[objection];
+      if (index < 0) return;
+      objection_totals[index] = objection.get_objection_total();
+      `ifdef WAVE_WORKBENCH_UVM_OBJECTION_FSDB
+      begin
+        int phase_id = nodes[index].get_inst_id();
+        int objection_id = objection.get_inst_id();
+        int count = objection.get_objection_count(obj);
+        int total = objection.get_objection_total(obj);
+        string domain = domains[index];
+        string schedule = schedules[index];
+        string phase = nodes[index].get_name();
+        string source = source_obj == null ? "" : source_obj.get_full_name();
+        string target = obj == null ? "" : obj.get_full_name();
+        longint unsigned record_handle;
+        if (!streams.exists(phase_id)) begin
+          streams[phase_id] = $fsdbTrans_create_stream_begin(
+            $sformatf("WaveWorkbench.UVM.OBJECTION[%0d]", phase_id));
+          $fsdbTrans_create_stream_end(streams[phase_id]);
+        end
+        record_handle = $fsdbTrans_begin(streams[phase_id], "+type+transaction");
+        $fsdbTrans_set_label(record_handle, action);
+        $fsdbTrans_add_attribute(record_handle, phase_id);
+        $fsdbTrans_add_attribute(record_handle, objection_id);
+        $fsdbTrans_add_attribute(record_handle, domain);
+        $fsdbTrans_add_attribute(record_handle, schedule);
+        $fsdbTrans_add_attribute(record_handle, phase);
+        $fsdbTrans_add_attribute(record_handle, source);
+        $fsdbTrans_add_attribute(record_handle, target);
+        $fsdbTrans_add_attribute(record_handle, action);
+        $fsdbTrans_add_attribute(record_handle, description);
+        $fsdbTrans_add_attribute(record_handle, delta);
+        $fsdbTrans_add_attribute(record_handle, count);
+        $fsdbTrans_add_attribute(record_handle, total);
+        $fsdbTrans_end(record_handle);
+      end
+      `endif
+    endfunction
+
+    virtual function void raised(uvm_objection objection, uvm_object obj,
+                                 uvm_object source_obj, string description, int count);
+      observe(objection, obj, source_obj, description, count, "raised");
+    endfunction
+
+    virtual function void dropped(uvm_objection objection, uvm_object obj,
+                                  uvm_object source_obj, string description, int count);
+      observe(objection, obj, source_obj, description, count, "dropped");
+    endfunction
+
+    virtual task all_dropped(uvm_objection objection, uvm_object obj,
+                             uvm_object source_obj, string description, int count);
+      observe(objection, obj, source_obj, description, count, "all_dropped");
+    endtask
+  endclass
 
   class phase_observer extends uvm_phase_cb;
     local bit indexed[uvm_phase];
@@ -20,6 +91,7 @@ package wave_workbench_uvm_phases;
       uvm_domain registered_domains[string];
       uvm_phase pending[$];
       uvm_phase phase;
+      uvm_objection objection;
       uvm_phase successors[];
       bit enqueued[uvm_phase];
 
@@ -34,12 +106,23 @@ package wave_workbench_uvm_phases;
       end
 
       indexed.delete();
+      objection_owner.delete();
       node_count = 0;
       while (pending.size() > 0 && node_count < max_nodes) begin
         phase = pending.pop_front();
         nodes[node_count] = phase;
         domains[node_count] = phase.get_domain_name();
         schedules[node_count] = phase.get_schedule_name();
+        objection = phase.get_objection();
+        objection_totals[node_count] = objection == null ? 0 : objection.get_objection_total();
+        if (objection != null) begin
+          if (objection_owner.exists(objection)) begin
+            if (objection_owner[objection] >= 0) objection_totals[objection_owner[objection]] = -1;
+            objection_totals[node_count] = -1;
+            objection_owner[objection] = -1;
+          end
+          else objection_owner[objection] = node_count;
+        end
         indexed[phase] = 1;
         node_count++;
         phase.get_adjacent_successor_nodes(successors);
@@ -61,9 +144,12 @@ package wave_workbench_uvm_phases;
   endclass
 
   phase_observer observer;
+  objection_observer objections;
   function automatic void install();
     if (observer != null) return;
     observer = new();
+    objections = new();
     uvm_phase_cb_pool::add(null, observer);
+    uvm_objection_cbs_t::add(null, objections);
   endfunction
 endpackage

@@ -2116,7 +2116,7 @@ export class VcsDebugSession {
           try {
             return (await this.call(action, { path, ...options })).trim();
           } catch (error) {
-            if (!/UCLI-CMD-UNKNOWN-OBJ|UCLI-CMD-NULL-OBJ|Invalid object|Null object/i.test(String(error)))
+            if (!/UCLI-CMD-UNKNOWN-OBJ|UCLI-CMD-NULL-OBJ|Invalid object|Null object|UCLI-GET-ERR-MSG[\s\S]*vpi_get_value\(\) for object/i.test(String(error)))
               throw error;
             return "";
           }
@@ -2129,14 +2129,16 @@ export class VcsDebugSession {
         let catalogTruncated = catalogStatus?.[1] === "1";
         if (catalogStatus) {
           for (const line of catalog.slice(1)) {
-            const row = /^WW_UVM_PHASE (\d+):(\d+):([0-9a-f]+):([0-9a-f]+):([0-9a-f]*)$/.exec(line);
+            const row = /^WW_UVM_PHASE (\d+):(\d+):([0-9a-f]+):([0-9a-f]+):([0-9a-f]*)(?::(\d+):([0-9a-f]+):(-?\d+))?$/.exec(line);
             if (!row) {
               catalogTruncated = true;
               continue;
             }
-            const [, id, raw, phase, domain, schedule] = row;
+            const [, id, raw, phase, domain, schedule, objectionId, objectionName, total] = row;
             phases.push({ id, state: state(raw), phase: decode(phase), domain: decode(domain),
-              ...(schedule && { schedule: decode(schedule) }) });
+              ...(schedule && { schedule: decode(schedule) }),
+              ...(objectionId && { objection: { id: objectionId, name: decode(objectionName),
+                ...(/^\d+$/.test(total) && { total: Number(total) }) } }) });
           }
         }
         if (!phases.length) {
@@ -2173,7 +2175,8 @@ export class VcsDebugSession {
             current = {
               phase, domain, id, state: state(raw),
               ...(schedulePath.length > 0 && { schedule: schedulePath.join("."), schedulePath }),
-              ...(objectionName && { objection: { name: objectionName, id: objectionId } }),
+              ...(objectionName && { objection: phases.find(row => row.id === id &&
+                row.objection?.id === objectionId)?.objection ?? { name: objectionName, id: objectionId } }),
             };
             break;
           }

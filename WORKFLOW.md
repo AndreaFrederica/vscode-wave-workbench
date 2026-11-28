@@ -397,6 +397,8 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 **Show Live UVM Phase States** 在 VCS 暂停时显示可读取的 phase 状态、实例 ID 和当前回调的 objection。可以筛选 Executing 状态，从列表选择一个实例设置一次性入口断点，也可以从 **Browse Recorded UVM History** 为下一次运行设置入口断点。若需要枚举全部已注册域，将 [UVM phase 枚举辅助包](examples/wave_workbench_uvm_phases.sv) 编译到 UVM 包之后，在启动测试的 initial 块里于 `run_test()` 前调用 `wave_workbench_uvm_phases::install()`。辅助包通过 UVM 1.2 的 phase 回调登记实际调度节点，Workbench 暂停时读取这些节点。用常规 `vcs-ucli` 启动原有构建时，可读取 common phase 句柄和当前 phase 上下文。
 
+安装辅助包后，在线 phase 列表还显示可读取的 objection 总数。若使用 VCS 和 Verdi-aware FSDB 录制，在编译时加入 `+define+WAVE_WORKBENCH_UVM_OBJECTION_FSDB`，运行时启用 `+UVM_VERDI_TRACE=UVM_AWARE +UVM_PHASE_TRACE`。**Browse Recorded UVM History** 可从 phase 实例进入该实例的 objection 历史，也可从 objection 返回所属 phase。同名 phase 的历史依据录波中的实例 ID 关联。旧录波若只有按 phase 名称记录的 objection stream，历史菜单会标为共享流。
+
 在标准 `launch.json` 中使用 `"type": "wave-workbench-live"`、`"request": "launch"` 和 `"backend": "vcs-ucli"`，将 `program` 指向带反向调试选项的 `simv`。启动后可用 VS Code 的反向单步和反向继续，用 **VCS Simulation Checkpoints** 创建、查看及恢复检查点，也可从 RTL 源码位置执行 **Reverse Simulation to Source Line**。
 
 在 VCS 启动配置中启用 `"vcsUndoHistory": true` 后，从命令面板调用 **Undo Last Simulation Command** 和 **Redo Last Simulation Command**。Workbench 用 VCS 原生检查点保留当前会话最近八次移动及对应断点状态，同一 tick 内也能回到已保存的不同位置。开启此功能会保留可前向恢复的 VCS 检查点。撤销后执行新的仿真移动，会从当前位置记录新分支。正向运行可能先停在 VCS 报告的旧 active point。 保存仿真检查点时会同时保存撤销和重做位置。恢复配置继续启用 `vcsUndoHistory`，即可从保存时的位置使用两侧仍可恢复的记录。

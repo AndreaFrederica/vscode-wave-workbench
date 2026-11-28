@@ -2216,6 +2216,14 @@ test("VCS DAP enumerates the live UVM phase catalog and stops in the selected ne
   assert.equal(current.id, alpha.id);
   assert.deepEqual(current.schedulePath, ["outer", "inner"]);
   assert.equal(current.objection.name, "capture_objection");
+  const mainObjections = async timeFs => {
+    await request("waveRunToTime", { timeFs });
+    const { body } = await request("waveVcsUvmPhaseStates");
+    const phases = body.phases.filter(row => row.phase === "main" && ["alpha", "beta"].includes(row.domain));
+    return Object.fromEntries(phases.map(row => [row.domain, row.objection?.total]));
+  };
+  assert.deepEqual(await mainObjections("2000000"), { alpha: 1, beta: 1 });
+  assert.deepEqual(await mainObjections("5000000"), { alpha: 0, beta: 1 });
 });
 
 const nativeDynamicFrameDirectory = process.env.WAVE_TEST_VCS_DYNAMIC_FRAME;
