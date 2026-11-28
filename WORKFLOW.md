@@ -425,17 +425,31 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 用 VCS `+UVM_TR_RECORD` 录制自动事务后，打开对应波形并执行 **Browse Recorded UVM Sequences**。可读取整个 FSDB 或当前波形窗口。列表按 FSDB 父子关系展开序列和 sequence item，显示类、对象 ID、sequencer 和起止时间。同一个对象反复执行时，每次执行保留独立的事务 ID。可叠加属性条件，或按波形光标 A 查看该 tick 覆盖的执行。窗口外父记录可从当前记录的关系菜单按 ID 读取。
 
+用 **Sort sequence executions by attribute** 在同一层级按名称、对象 ID、起止时间、phase、线程或 sequencer 排序。对于时间属性，排序使用原始物理时间。
+
+用 **Add sequence execution to waveform** 将选中的执行加入时域波形。**Add listed executions to waveform** 加入符合当前属性和光标条件的执行。轨道按 FSDB 流展示区间，重复添加同一事务只保留一条。单击条目定位光标并标记边界，双击打开原事务。波形工程保存轨道，重开时可继续查看。事务录波的时间精度高于当前波形时，轨道保留原始区间位置，游标跳转要求起点可用当前 tick 表示。
+
 选择执行后可跳到起止时间、沿父子关系导航、打开类声明或调用栈源码。选择 **Open FSDB transaction timeline** 会选中该次事务，并在对应波形上标记起止时间。原始属性可在 **Recorded attributes** 查看。
 
 暂停 VCS `launch.json` 会话后，执行 **Inspect Live UVM Sequence**，或从录波的序列执行选择 **Inspect matching live sequence**。Workbench 枚举当前可达的活序列句柄。同一对象的不同引用合并显示，同名对象按各自的句柄、sequencer 和当前对象 ID 显示。录波入口按类名和序列名筛选，同名项中优先显示与录波的 sequencer 名称一致的候选，由用户选择当前对象。
 
 在线列表可通过 **Show active sequences only** 筛选，或通过 **Enter a sequence handle** 直接读取完整句柄。**Set one-shot sequence method breakpoint** 在当前对象的选定方法上设置一次性断点，支持继承和重写的方法。直接使用暂停帧里的 `this` 可以查看当前序列、线程和类声明，也可用 **Find live sequence references** 查找其完整引用路径。
 
+选中具有完整句柄路径的活序列后，使用 **Add sequence fields to live waveform**。可以保留默认的 `m_sequence_state` 和 `m_inst_id`，或输入其他可读取为数字位向量的成员。实时查看器按 UVM 运行时对象 ID 命名通道，可将多个同名对象加入同一窗口。每个字段从添加时开始采集，并保留 VCS 回调在同一 tick 内报告的顺序。
+
+在同一 VCS 会话暂停时，使用 **Add VCS Design Signals to Live Waveform** 加入数字设计信号，可和序列字段在同一个查看器中观察。两者共用 VCS 时间和变化回调。切到该查看器并执行 **Save Live Simulation Evidence** 后，`.waveproj` 及其 `.samples.vcd` 可一起归档。离线打开工程时可继续读取同 tick 的变化顺序，**Show Simulation Evidence** 列出每条通道首次采集的 tick。
+
+回退或恢复检查点后，Workbench 从恢复位置开始新的采集段，并重新绑定当时可用的数字通道。序列字段须通过对象身份校验。用 **Show VCS Waveform Passes** 选择采集段，可在各段查看器中分别保存工程。采集段编号一并写入 `.waveproj`。
+
 选择 **Add sequence to Watch** 或 **Add sequencer to Watch** 可把选中的活对象加入 VS Code 原生 Watch。Watch 在每个暂停点按完整句柄重新求值，并可展开查看成员。sequencer 表达式通过序列的 `m_sequencer` 读取当前绑定。
 
 在线列表也会扫描定长数组、动态数组和队列中的序列句柄，并保留原始下标。扫描最多读取 256 个数组元素。VCS T-2022.06-SP2 的关联数组查询返回元素数量和对象值，读取单个对象仍需要键。可在 **Enter a sequence handle** 输入完整路径，包括负整数下标或带引号的字符串键。
 
 在 VCS 启动配置中设置 `"vcsRecordUvmSequenceThreads": true`，可记录进入 `start`、调度 `body` 和从 `start` 返回时的线程 ID。**Browse Live UVM Sequence Thread History** 显示当前会话最近 4096 条事件。也可从活序列的操作菜单打开该对象的记录。选择事件后，已打开的时域波形会将光标移到对应时间。回退或恢复检查点后再次前进时，新事件显示新的 Pass。
+
+为离线序列浏览保留线程时，在同一 VCS 启动配置增加 `"vcsUvmSequenceThreadRecording": {"directory": "sequence-capture", "scope": "tb_top"}`，并通过 `plusargs` 启用 `+UVM_TR_RECORD`。`directory` 相对于仿真的工作目录解析，使用新的目录名。`scope` 取设计中用于录波的顶层作用域。正常结束的正向运行输出 `sequences.fsdb` 和相邻的 `sequences.fsdb.uvm-threads.json`。两者可一起归档或移动。
+
+打开该录波并执行 **Browse Recorded UVM Sequences**，用 **Thread** 属性按 body 线程筛选。选中一次执行后，可查看三阶段的线程 ID，也可将光标跳到波形上可表示的时间点。Workbench 核对 FSDB 的 SHA-256，并用运行时对象 ID、序列名和精确起止时间匹配唯一执行。缺少匹配记录或只有部分生命周期时，该行仍可浏览。经过回退或在会话内恢复检查点的运行只提供在线线程历史。
 
 在标准 `launch.json` 中使用 `"type": "wave-workbench-live"`、`"request": "launch"` 和 `"backend": "vcs-ucli"`，将 `program` 指向带反向调试选项的 `simv`。启动后可用 VS Code 的反向单步和反向继续，用 **VCS Simulation Checkpoints** 创建、查看及恢复检查点，也可从 RTL 源码位置执行 **Reverse Simulation to Source Line**。
 

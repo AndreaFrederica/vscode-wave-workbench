@@ -95,6 +95,7 @@ export function recordedUvmSequence(
 export function recordedUvmSequenceRows(
   events: readonly VerificationEvent[],
   relations: readonly { master: string; slave: string; name: string }[],
+  compare?: (left: VerificationEvent, right: VerificationEvent) => number,
 ) {
   const nodes = new Map(events.flatMap(event => event.uvmSequence && event.nativeTransaction && event.nativeTime
     ? [[event.nativeTransaction.id, event] as const] : []));
@@ -108,7 +109,9 @@ export function recordedUvmSequenceRows(
   const children = new Map<string, string[]>();
   const roots: string[] = [];
   const ordered = [...nodes].sort(([, a], [, b]) => {
-    const delta = BigInt(a.nativeTime!.start) - BigInt(b.nativeTime!.start);
+    const byAttribute = compare?.(a, b);
+    if (byAttribute) return byAttribute;
+    const delta = sequenceTime(a, "start")! - sequenceTime(b, "start")!;
     return delta < 0n ? -1 : delta > 0n ? 1 : a.record - b.record;
   });
   for (const [id] of ordered) {
@@ -125,7 +128,7 @@ export function recordedUvmSequenceRows(
   const seen = new Set<string>();
   const rows: { event: VerificationEvent; depth: number; parentUnavailable: boolean }[] = [];
   // Visit disconnected components too, including malformed cycles.
-  for (const id of [...roots, ...nodes.keys()]) {
+  for (const id of [...roots, ...ordered.map(([id]) => id)]) {
     const pending = [{ id, depth: 0 }];
     while (pending.length) {
       const row = pending.pop()!;
@@ -140,6 +143,48 @@ export function recordedUvmSequenceRows(
     }
   }
   return rows;
+}
+
+function sequenceTime(event: VerificationEvent, boundary: "start" | "end") {
+  const time = event.nativeTime;
+  const tick = time?.[boundary];
+  if (time && tick !== undefined) return BigInt(tick) * BigInt(time.scaleFs);
+}
+
+export const uvmSequenceSortColumns = [
+  "Name", "Object ID", "Begin Time", "End Time", "Phase", "Thread", "Sequencer", "Sequencer ID",
+] as const;
+
+export function compareUvmSequences(
+  column: typeof uvmSequenceSortColumns[number],
+  descending: boolean,
+  bodyThreads?: ReadonlyMap<VerificationEvent, number>,
+) {
+  function value(event: VerificationEvent): string | bigint | undefined {
+    const sequence = event.uvmSequence!;
+    switch (column) {
+      case "Name": return event.message;
+      case "Object ID": return BigInt(sequence.objectId);
+      case "Begin Time": return sequenceTime(event, "start");
+      case "End Time": return sequenceTime(event, "end");
+      case "Phase": return sequence.phase;
+      case "Thread": {
+        const thread = bodyThreads?.get(event);
+        return thread === undefined ? undefined : BigInt(thread);
+      }
+      case "Sequencer": return sequence.sequencer;
+      case "Sequencer ID": return BigInt(sequence.sequencerId);
+    }
+  }
+  return (left: VerificationEvent, right: VerificationEvent) => {
+    const a = value(left), b = value(right);
+    if (a === undefined) return b === undefined ? 0 : 1;
+    if (b === undefined) return -1;
+    const comparison = typeof a === "bigint" && typeof b === "bigint"
+      ? (a < b ? -1 : a > b ? 1 : 0)
+      : String(a).localeCompare(String(b));
+    return descending ? -comparison : comparison;
+  };
 }
 
 export function recordedUvmClassDeclarations(source: string, qualifiedClass: string, enclosing: readonly string[] = []) {

@@ -367,6 +367,7 @@ button.signalAnnotation:hover, button.signalAnnotation:focus-visible {
 .decoderTransaction{position:absolute;height:100%;min-width:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:var(--vscode-editor-inactiveSelectionBackground);border:1px solid var(--vscode-focusBorder)}
 .decoderTransaction.warning{border-color:var(--vscode-editorWarning-foreground)}
 .decoderTransaction.error{border-color:var(--vscode-editorError-foreground)}
+.uvmSequenceTrack .openExecution{border-right-style:dashed}
 .decoderTrackStatus{position:absolute;pointer-events:none;inset-inline:8px;top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 
 #measurementPanel {
@@ -599,6 +600,7 @@ body.wave-docked > :not(#dockedNotice) { visibility: hidden; }
 
 .decoderTrack{flex-wrap:wrap}
 #decoderTracks{overflow:auto;max-height:45%}
+#uvmSequenceTracks{overflow:auto;max-height:30%}
 .decoderTransaction.selected{outline:2px solid var(--vscode-focusBorder);outline-offset:-2px;z-index:1}
 .transactionBrowser,.transactionDetails{min-width:0}
 .transactionBrowser select{display:block;width:100%}

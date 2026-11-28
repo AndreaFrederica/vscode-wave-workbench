@@ -51,7 +51,7 @@ export async function readUvmSequenceThreads(fsdb: string) {
 export function matchUvmSequenceThreads(
   records: readonly VerificationEvent[], events: readonly UvmSequenceThreadEvent[],
 ) {
-  const pending = new Map<string, UvmSequenceThreadEvent[]>();
+  const pending = new Map<string, { start: UvmSequenceThreadEvent; body?: UvmSequenceThreadEvent } | undefined>();
   const completed = new Map<string, UvmSequenceThreadEvent[] | undefined>();
   const physicalTick = (event: UvmSequenceThreadEvent) =>
     BigInt(event.tick) * femtosecondsPerTick(event.scale);
@@ -59,23 +59,25 @@ export function matchUvmSequenceThreads(
     JSON.stringify([object, name, String(start), String(end)]);
   for (const event of events) {
     if (event.phase === "start") {
-      pending.set(event.object, [event]);
+      pending.set(event.object, pending.has(event.object) ? undefined : { start: event });
       continue;
     }
     const current = pending.get(event.object);
-    if (!current) continue;
     if (event.phase === "body") {
-      current.push(event);
+      if (current?.body) pending.set(event.object, undefined);
+      else if (current) current.body = event;
       continue;
     }
     pending.delete(event.object);
-    const [start, body] = current;
+    if (!current?.body) continue;
+    const { start, body } = current;
     const endTime = physicalTick(event);
     const startTime = physicalTick(start);
-    if (current.length !== 2 || start.name !== body.name || start.name !== event.name ||
+    if (start.pass !== event.pass || body.pass !== event.pass || start.thread !== event.thread ||
+        start.name !== body.name || start.name !== event.name ||
         startTime > physicalTick(body) || physicalTick(body) > endTime) continue;
     const id = key(event.object, start.name, startTime, endTime);
-    completed.set(id, completed.has(id) ? undefined : [...current, event]);
+    completed.set(id, completed.has(id) ? undefined : [start, body, event]);
   }
   const matches = new Map<string, VerificationEvent[]>();
   for (const record of records) {

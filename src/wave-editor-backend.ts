@@ -36,6 +36,7 @@ interface BackendActions {
   rememberFile(filename: string): Thenable<void>;
   applyDebugLayout(viewer: Viewer): Promise<void>;
   live?: boolean;
+  orderedLive?: boolean;
 }
 
 export function configureWaveEditorBackend(
@@ -90,7 +91,7 @@ export function configureWaveEditorBackend(
         vscode.workspace.getConfiguration("waveWorkbench", document.uri),
       ),
     );
-    return meta;
+    return actions.orderedLive ? { ...meta, supportsOrderedHistory: true } : meta;
   };
   const readWithFallback = async (
     preferred: ReturnType<typeof choosePlan>,

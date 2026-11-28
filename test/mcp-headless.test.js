@@ -6220,7 +6220,7 @@ const nativeUvmSequences = process.env.WAVE_TEST_VCS_NATIVE_UVM_SEQUENCES;
 test("VCS nested UVM sequences retain separate executions of the same object", {
   skip: !nativeUvmSequences,
 }, () => {
-  const { recordedUvmSequenceRows } = require("../dist/verification-uvm-history");
+  const { compareUvmSequences, recordedUvmSequenceRows } = require("../dist/verification-uvm-history");
   const workspace = path.resolve(nativeUvmSequences);
   const [complete, clipped] = callTraceMcp(workspace, [
     ["wave_events", { path: "transactions.fsdb", kind: "transaction" }],
@@ -6245,6 +6245,10 @@ test("VCS nested UVM sequences retain separate executions of the same object", {
     [event.tick, depth]), [["13", 0], ["14", 1]]);
   const [child] = recordedUvmSequenceRows([rows[5].event], complete.relations);
   assert.equal(child.parentUnavailable, true);
+  const sorted = recordedUvmSequenceRows(complete.events, complete.relations, compareUvmSequences("End Time", true));
+  assert.deepEqual(sorted.map(({ event, depth }) => [event.tick, depth]), [
+    ["13", 0], ["14", 1], ["9", 0], ["10", 1], ["2", 0], ["2", 1],
+  ]);
 });
 
 test("native VCS UVM transaction streams preserve relations and link to decoded TL-UL", {

@@ -28,6 +28,9 @@ import {
 import { drawBusLabel } from "./bus-label";
 import { frequencyLabel, scaleHertz, scaleSeconds } from "../shared/time";
 import { cursorRange, displayToWaveTick, displayWaveTick, parseWaveTick, waveTick, type WaveTick } from "../shared/wave-tick";
+import { mergeUvmSequenceTracks, readUvmSequenceTracks, uvmSequenceTrackKey, type UvmSequenceTrack } from "../shared/uvm-sequence-track";
+import { femtosecondsPerTick } from "../wave-time";
+import { showUvmSequenceTracks } from "./uvm-sequence-tracks";
 import { renderTags } from "./tags";
 import {
   isTagColor,
@@ -131,6 +134,10 @@ let toolbarRows: 1 | 2 = saved.toolbarRows === 2 ? 2 : 1;
 let decoderInstances = validDecoderInstances(saved.decoderInstances)
   ? saved.decoderInstances
   : [];
+let uvmSequenceTracks = readUvmSequenceTracks(saved.uvmSequenceTracks);
+let renderedUvmTracks: UvmSequenceTrack[] | undefined;
+let renderedUvmWindow = "";
+let selectedUvmExecution: { track: string; id: string } | undefined;
 let decoderRequest = 0;
 const measurements = measurementPanel(
   () => ({ meta, start: waveTick(windowStart), end: waveTick(windowEnd), cursorA, cursorB }),
@@ -629,6 +636,7 @@ function applyTrackLayout() {
     namesFraction === undefined ? "280px" : namesFraction * 100 + "%";
   tracks.style.setProperty("--wave-names-width", namesWidth);
   $("decoderTracks").style.setProperty("--wave-names-width", namesWidth);
+  $("uvmSequenceTracks").style.setProperty("--wave-names-width", namesWidth);
   rowHeightSlider.value = String(rowHeight);
   $("waveSplit").setAttribute(
     "aria-valuenow",
@@ -690,6 +698,7 @@ function persist() {
     () =>
       vscode.setState({
         decoderInstances,
+        uvmSequenceTracks,
         simulationBreakpoints,
         chosen: chosen.map((s) => ({
           id: s.id,
@@ -2142,6 +2151,7 @@ function updateNameScroll(rows: HTMLElement) {
 function render() {
   updateHeightInput();
   scheduleDecoder();
+  renderUvmSequenceTracks();
   timelineHeight =
     markersVisible && markers.some((m) => m.name !== "B")
       ? 56
@@ -2455,6 +2465,64 @@ function render() {
   refreshNeeded();
   window.waveHover?.refresh();
   measurements.refresh();
+}
+
+function highlightUvmExecution() {
+  for (const lane of $("uvmSequenceTracks").querySelectorAll<HTMLElement>(".uvmSequenceTrack")) {
+    for (const button of lane.querySelectorAll<HTMLButtonElement>(".decoderTransaction")) {
+      const selected = selectedUvmExecution?.track === lane.dataset.track &&
+        selectedUvmExecution?.id === button.dataset.executionId;
+      button.classList.toggle("selected", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    }
+  }
+}
+
+function renderUvmSequenceTracks() {
+  if (!meta) return;
+  const container = $("uvmSequenceTracks");
+  if (!uvmSequenceTracks.length || meta.axis === "frequency" || meta.axis === "sweep") {
+    if (container.childElementCount) container.replaceChildren();
+    renderedUvmTracks = undefined;
+    return;
+  }
+  const window = [windowStart, windowEnd, meta.end, meta.scale, displayScale, displayFactor].join("/");
+  if (renderedUvmTracks === uvmSequenceTracks && renderedUvmWindow === window) return;
+  renderedUvmTracks = uvmSequenceTracks;
+  renderedUvmWindow = window;
+  const scale = femtosecondsPerTick(meta.scale);
+  const alignedTick = (fs: string | undefined) => {
+    if (fs === undefined) return;
+    const physical = BigInt(fs);
+    const tick = physical / scale;
+    if (physical % scale === 0n && tick >= BigInt(meta.start) && tick <= BigInt(meta.end)) return tick;
+  };
+  showUvmSequenceTracks(container, uvmSequenceTracks, windowStart * scale, windowEnd * scale,
+    BigInt(meta.end) * scale,
+    fs => BigInt(fs) % scale === 0n ? timeLabel(BigInt(fs) / scale) : fs + " fs",
+    track => {
+      const key = uvmSequenceTrackKey(track);
+      uvmSequenceTracks = uvmSequenceTracks.filter(item => uvmSequenceTrackKey(item) !== key);
+      if (selectedUvmExecution?.track === key) {
+        selectedUvmExecution = undefined;
+        transactionBoundaries = [];
+        draw();
+      }
+      publishProjectState();
+      request();
+    },
+    (track, execution, open) => {
+      selectedUvmExecution = { track: uvmSequenceTrackKey(track), id: execution.id };
+      highlightUvmExecution();
+      if (!open) {
+        const start = alignedTick(execution.startFs);
+        const end = alignedTick(execution.endFs);
+        void uiAction("markTransactionBoundaries", { start: start?.toString(), end: end?.toString() });
+        if (start !== undefined) void uiAction("cursor", { time: String(start), reveal: true });
+      }
+      vscode.postMessage({ type: "uvmSequenceTrackSelection", track: selectedUvmExecution.track, id: execution.id, open });
+    });
+  highlightUvmExecution();
 }
 function draw() {
   const canvas = $("canvas"),
@@ -3700,6 +3768,7 @@ function snapshot(): WaveState & { chosen: Signal[] } {
     tagColors,
     showDecodedValues: showDecodedValues.checked,
     ...(decoderInstances.length ? { decoderInstances } : {}),
+    ...(uvmSequenceTracks.length ? { uvmSequenceTracks } : {}),
     busLabelMode,
     rowHeight,
     namesFraction,
@@ -3711,6 +3780,12 @@ function snapshot(): WaveState & { chosen: Signal[] } {
 }
 async function uiAction(name, p) {
   if (name === "snapshot") return snapshot();
+  if (name === "addUvmSequenceTracks") {
+    uvmSequenceTracks = mergeUvmSequenceTracks(uvmSequenceTracks, readUvmSequenceTracks(p.tracks));
+    publishProjectState();
+    request();
+    return snapshot();
+  }
   if (name === "markTransactionBoundaries") {
     const startTick = parseWaveTick(p.start);
     const endTick = parseWaveTick(p.end);
@@ -3826,6 +3901,8 @@ async function uiAction(name, p) {
     decoderInstances = validDecoderInstances(p.decoderInstances)
       ? p.decoderInstances
       : [];
+    uvmSequenceTracks = readUvmSequenceTracks(p.uvmSequenceTracks);
+    selectedUvmExecution = undefined;
     virtualDefinitions = p.virtualDefinitions || [];
     chosen = p.chosen;
     data = {};

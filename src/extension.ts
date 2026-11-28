@@ -275,6 +275,7 @@ export function activate(context: vscode.ExtensionContext) {
     saveActiveProject: files.saveActiveProject,
     saveProject: files.saveProject,
     restoreVirtualStreams: (viewer) => waveCommands.restoreVirtualStreams(viewer),
+    selectUvmSequenceTrack: (viewer, track, id, open) => waveCommands.selectUvmSequenceTrack(viewer, track, id, open),
     openProject: files.openProject,
     chooseClipExport: clips.chooseClipExport,
     runScript: tcl.runScript,

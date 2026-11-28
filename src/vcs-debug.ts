@@ -14,6 +14,7 @@ import { parseLiveLaunch } from "./rtl-live-trace";
 import { readSolverDistribution, readSolverRelations, solverExpressionReferences, type readTemporarySolverConstraints, type SolverPackedMember } from "./vcs-solver-distribution";
 import { solverPackedFieldReferences } from "./vcs-solver-source";
 import { saveUvmSequenceThreads } from "./uvm-sequence-thread-recording";
+import { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 import { uvmCommonPhases, uvmPhaseStates, uvmSequenceMethods, uvmSequenceStates, vcsSequenceClass,
   type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog, type UvmSequenceThreadEvent } from "./verification-uvm-history";
 
@@ -57,6 +58,13 @@ function readInvocationBreakpoints(value: unknown, root?: string): InvocationBre
 const nativeStopPattern = /\b(?:halted at breakpoint\s+|stop point\s*#)(\d+)\b/gi;
 type VcsBaseClass = { constructor: string; name: string; depth: number };
 type VcsObjectReference = { path: string; thread: number; baseClass?: VcsBaseClass; frame?: Frame };
+type WaveValueTarget = {
+  path: string;
+  target: string;
+  objectPath?: string;
+  runtimeId?: string;
+  identity?: string;
+};
 type VcsArrayRange = { first: number; last: number };
 type VcsArrayReference = { path: string; dimensions: VcsArrayRange[]; frame?: Frame; thread: number };
 const vcsArrayKind = "ARRAY(?:_DYNAMIC|_QUEUE)?";
@@ -521,15 +529,23 @@ export class VcsDebugSession {
   private droppedSequenceThreadEvents = 0;
   private sequenceFsdb?: string;
   private finishSequenceFsdb?: Promise<void>;
+  sequenceFieldWave?: VcsSequenceFieldWave;
+  private fieldWavePass = 0;
+  private waveTargets = new Map<string, WaveValueTarget>();
+  private fieldProbes = new Map<string, { path: string; id: string; width: number }>();
+  private nextFieldProbe = 0;
+  private recordForwardFields = false;
 
   constructor(
     private readonly root: string,
     private readonly event: (name: string, body?: Body) => void,
     private readonly end: () => void,
+    private readonly captureChanged?: (wave: VcsSequenceFieldWave) => void,
   ) {
     this.ucli = new VcsUcliSession(root, message =>
       this.event("output", { category: "console", output: message + "\n" }),
-    message => this.recordSequenceThread(message));
+    message => this.recordSequenceThread(message),
+    message => this.recordSequenceField(message));
     this.programDirectory = root;
   }
 
@@ -1203,6 +1219,9 @@ export class VcsDebugSession {
       : undefined;
     this.running = true;
     this.recordingForwardSequences = this.sequenceRecording && forward;
+    this.recordForwardFields = forward;
+    const rebindCapture = !forward && this.waveTargets.size > 0;
+    this.sequenceFieldWave?.position(this.tick, this.scale, "running");
     if (this.sequenceRecording && !forward) this.sequencePass++;
     const previousTick = this.tick;
     const previousFrame = this.current;
@@ -1215,6 +1234,10 @@ export class VcsDebugSession {
       allThreadsContinued: true,
     });
     try {
+      if (rebindCapture) {
+        this.sequenceFieldWave?.finish();
+        await this.removeWaveValueProbes();
+      }
       const { output, ids: stops, solverLocation } = await this.runToBreakpoint(action, args);
       if (output)
         this.event("output", { category: "console", output: output + "\n" });
@@ -1310,6 +1333,8 @@ export class VcsDebugSession {
       if (missedThread && !interrupted && !reachedStart && !ids.length)
         this.event("output", { category: "console", output:
           "VCS stopped in thread " + this.currentThread + " while stepping thread " + args.thread + ".\n" });
+      if (rebindCapture) await this.restoreWaveCapture();
+      this.sequenceFieldWave?.position(this.tick, this.scale, "paused");
       this.stopped(
         interrupted
           ? "pause"
@@ -1336,10 +1361,11 @@ export class VcsDebugSession {
       if (forward && error instanceof VcsUcliExited && error.code === 0 && error.signal === null) {
         // VS Code may tear down the adapter on termination. Reply to the
         // outstanding run request before delivering the terminal events.
-        if (this.sequenceFsdb) {
+        if (this.sequenceFsdb || this.sequenceFieldWave) {
           await this.ucli.waitForProcessClose();
           await this.finishSequenceThreadRecording();
         }
+        this.sequenceFieldWave?.finish();
         setImmediate(() => {
           this.event("exited", { exitCode: 0 });
           this.end();
@@ -1355,6 +1381,8 @@ export class VcsDebugSession {
       else {
         try {
           await this.refresh();
+          if (rebindCapture && this.sequenceFieldWave?.closed) await this.restoreWaveCapture();
+          this.sequenceFieldWave?.position(this.tick, this.scale, "paused");
           this.stopped("pause");
         } catch {
           this.dispose();
@@ -1364,6 +1392,7 @@ export class VcsDebugSession {
       throw error;
     } finally {
       this.recordingForwardSequences = false;
+      this.recordForwardFields = false;
       this.running = false;
     }
   }
@@ -1825,6 +1854,121 @@ export class VcsDebugSession {
     })();
   }
 
+  private recordSequenceField(message: string) {
+    if (!this.recordForwardFields || this.sequenceFieldWave?.closed) return;
+    const match = /^(\d+) (\d{1,16}) (\d{1,6}(?:fs|ps|ns|us|ms|s)) ([01xz]+)$/.exec(message);
+    if (!match) return;
+    const [, key, tick, scale, bits] = match;
+    const field = this.fieldProbes.get(key);
+    if (field?.width === bits.length)
+      this.sequenceFieldWave?.record(tick, scale, field.path, bits);
+  }
+
+  private async captureSequenceFields(object: VcsObjectReference, identity: string, fields: unknown) {
+    if (!Array.isArray(fields) || fields.length < 1 || fields.length > 16 ||
+        fields.some(field => typeof field !== "string" || field.length > 128 ||
+          !/^[A-Za-z_$][\w$]*(?:\[-?\d+\]|\.[A-Za-z_$][\w$]*)*$/.test(field)))
+      throw Error("Choose 1–16 sequence fields using member names or integer indices.");
+    const runtimeId = await this.call("get", { path: object.path + ".m_inst_id", radix: "decimal" });
+    if (!nativeId.test(runtimeId)) throw Error("The sequence runtime identity is unavailable.");
+    const sequence = await this.liveUvmSequence(object.path);
+    const name = sequence.name.replace(/[^\w$]/g, "_");
+    const root = "uvm_sequences." + name + "_" + runtimeId;
+    const selected = [...new Set<string>(fields)].map(field => ({
+      path: root + "." + field, target: object.path + "." + field, objectPath: object.path, runtimeId, identity,
+    }));
+    const added = await this.captureWaveValues(selected);
+    return { fields: added.signals, tick: added.tick, scale: added.scale };
+  }
+
+  private async removeWaveValueProbes() {
+    for (const probe of this.fieldProbes.values())
+      await this.call("removeWaveValue", { id: probe.id }).catch(() => undefined);
+    this.fieldProbes.clear();
+    this.lifetime.signal.throwIfAborted();
+  }
+
+  private async installWaveValue(target: WaveValueTarget) {
+    const value = await this.call("get", { path: target.target });
+    const bits = /^'b([01xz]{1,4096})$/i.exec(value)?.[1].toLowerCase();
+    if (!bits) throw Error("VCS could not read " + target.target + " as a digital field.");
+    const key = String(++this.nextFieldProbe);
+    const id = await this.call("recordWaveValue", {
+      path: target.target, objectPath: target.objectPath, runtimeId: target.runtimeId, key, width: String(bits.length),
+    });
+    return { key, id, path: target.path, bits };
+  }
+
+  private appendWaveCapture(probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[]) {
+    if (!probes.length) return;
+    const newPass = !this.sequenceFieldWave || this.sequenceFieldWave.closed;
+    if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass);
+    const wave = this.sequenceFieldWave!;
+    for (const { key, id, path, bits } of probes) {
+      this.fieldProbes.set(key, { path, id, width: bits.length });
+      wave.record(this.tick, this.scale, path, bits);
+    }
+    if (newPass) this.captureChanged?.(wave);
+  }
+
+  private async restoreWaveCapture() {
+    const unavailable: string[] = [];
+    const probes = [];
+    const identities = new Map<string, { identity: string; runtimeId: string } | undefined>();
+    if (BigInt(this.tick) <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      await this.selectActiveFrame();
+      for (const target of this.waveTargets.values()) {
+        try {
+          const { objectPath } = target;
+          if (objectPath) {
+            if (!identities.has(objectPath)) {
+              const actual = await this.call("objectIdentity", { path: objectPath }).catch(() => "");
+              const runtimeId = actual && await this.call("get", { path: objectPath + ".m_inst_id", radix: "decimal" })
+                .catch(() => "");
+              identities.set(objectPath, actual && runtimeId ? { identity: actual, runtimeId } : undefined);
+            }
+            const actual = identities.get(objectPath);
+            if (actual?.identity !== target.identity || actual?.runtimeId !== target.runtimeId || !actual) {
+              unavailable.push(target.path);
+              continue;
+            }
+          }
+          probes.push(await this.installWaveValue(target));
+        } catch {
+          this.lifetime.signal.throwIfAborted();
+          unavailable.push(target.path);
+        }
+      }
+    } else unavailable.push(...this.waveTargets.keys());
+    this.appendWaveCapture(probes);
+    if (unavailable.length)
+      this.event("output", { category: "console",
+        output: "VCS waveform channels unavailable at the restored position: " + unavailable.join(", ") + "\n" });
+  }
+
+  private async captureWaveValues(selected: WaveValueTarget[]) {
+    if (this.sequenceFieldWave?.closed) {
+      await this.removeWaveValueProbes();
+    }
+    const existing = new Set([...this.fieldProbes.values()].map(probe => probe.path));
+    const fresh = selected.filter(item => !existing.has(item.path));
+    if (new Set([...this.waveTargets.keys(), ...fresh.map(item => item.path)]).size > 128)
+      throw Error("The live VCS waveform holds up to 128 signals and fields.");
+    if (BigInt(this.tick) > BigInt(Number.MAX_SAFE_INTEGER))
+      throw Error("The live waveform time exceeds the viewer's supported integer range.");
+    const pending = [];
+    try {
+      for (const target of fresh) pending.push(await this.installWaveValue(target));
+    } catch (error) {
+      for (const probe of pending)
+        await this.call("removeWaveValue", { id: probe.id }).catch(() => undefined);
+      throw error;
+    }
+    for (const target of fresh) this.waveTargets.set(target.path, target);
+    this.appendWaveCapture(pending);
+    return { signals: selected.map(item => item.path), tick: this.tick, scale: this.scale };
+  }
+
   private objectVariable(name: string, value: string, path: string | undefined, thread: number, frame?: Frame) {
     if (!path) return { name, value, variablesReference: 0 };
     if (value === "()") return {
@@ -2197,7 +2341,18 @@ export class VcsDebugSession {
         }
         return { sequences, ...coverage, tick: this.tick, scale: this.scale } satisfies UvmLiveSequenceCatalog;
       }
+      case "waveVcsCaptureWaveSignals": {
+        const signals = args.signals;
+        if (!Array.isArray(signals) || signals.length < 1 || signals.length > 16 ||
+          signals.some(name => typeof name !== "string" || name.length > 512 ||
+            !/^[A-Za-z_$][\w$]*(?:\[-?\d+\]|\.[A-Za-z_$][\w$]*)+$/u.test(name) ||
+            name.startsWith("uvm_sequences.") || name.split(".").includes("$end")))
+          throw Error("Choose 1–16 fully qualified VCS design signals or integer-indexed elements.");
+        await this.selectActiveFrame();
+        return this.captureWaveValues([...new Set<string>(signals)].map(path => ({ path, target: path })));
+      }
       case "waveVcsUvmSequenceWatch":
+      case "waveVcsCaptureSequenceFields":
       case "waveSetVcsUvmSequenceBreakpoint": {
         const object = this.objectReferences.get(Number(args.variablesReference));
         if (!object || args.pause !== this.objectBrowsePause)
@@ -2205,6 +2360,11 @@ export class VcsDebugSession {
         await this.selectActiveFrame();
         const identity = await this.call("objectIdentity", { path: object.path });
         if (!identity || identity !== args.identity) throw Error("The sequence handle no longer names the selected object.");
+        if (command === "waveVcsCaptureSequenceFields") {
+          if (!object.path.includes(".") && !object.path.includes("["))
+            throw Error("Select a fully qualified sequence handle to capture its fields.");
+          return this.captureSequenceFields(object, identity, args.fields);
+        }
         if (command === "waveVcsUvmSequenceWatch") {
           const target = args.sequencer === true ? object.path + ".m_sequencer" : object.path;
           if ((!object.path.includes(".") && !object.path.includes("[")) ||
@@ -2794,11 +2954,13 @@ export class VcsDebugSession {
   }
 
   dispose() {
+    this.sequenceFieldWave?.finish();
     this.lifetime.abort();
     this.ucli.dispose();
   }
 
   async close() {
+    this.sequenceFieldWave?.finish();
     const closing = this.ucli.close();
     this.lifetime.abort();
     await closing;

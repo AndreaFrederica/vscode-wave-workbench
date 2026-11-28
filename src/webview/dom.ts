@@ -134,6 +134,7 @@ interface Elements {
   plot: HTMLElement;
   markerLayer: HTMLElement;
   transactionBoundaryLayer: HTMLElement;
+  uvmSequenceTracks: HTMLDivElement;
   canvas: HTMLCanvasElement;
   console: HTMLDetailsElement;
   commandLog: HTMLElement;

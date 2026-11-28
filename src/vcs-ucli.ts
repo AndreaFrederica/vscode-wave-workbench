@@ -258,6 +258,8 @@ export class VcsUcliSession {
   private readonly sequenceProbeIds = new Set<string>();
   private child?: ChildProcessWithoutNullStreams;
   private processClosed?: Promise<void>;
+  private readonly fieldWavePrefix = "WW_VCS_FIELD_" + randomUUID() + " ";
+  private readonly fieldProbeIds = new Set<string>();
   private closing?: Promise<boolean>;
   private reverse = false;
   private processGroup = false;
@@ -277,6 +279,7 @@ export class VcsUcliSession {
     private readonly root: string,
     private readonly emitLog?: (message: string) => void,
     private readonly emitSequence?: (message: string) => void,
+    private readonly emitField?: (message: string) => void,
   ) {}
 
   async invoke(args: Record<string, unknown>, operation: AbortSignal) {
@@ -355,6 +358,14 @@ export class VcsUcliSession {
         if (this.emitSequence && marker.startsWith(this.sequencePrefix)) {
           this.emitSequence(marker.slice(this.sequencePrefix.length));
           return;
+        }
+        if (this.emitField && marker.startsWith(this.fieldWavePrefix)) {
+          this.emitField(marker.slice(this.fieldWavePrefix.length));
+          return;
+        }
+        if (this.fieldProbeIds.size) {
+          const probe = /^\s*Stop point #(\d+) @ [^;]+;/.exec(marker)?.[1];
+          if (probe && this.fieldProbeIds.has(probe)) return;
         }
         if (this.sequenceProbeIds.size) {
           const probe = /^\s*Stop point #(\d+) @ [^;]+;\s*$/i.exec(marker)?.[1];
@@ -457,6 +468,18 @@ export class VcsUcliSession {
         break;
       case "recordUvmSequenceThreads":
         return { action, output: await this.installUvmSequenceThreadProbes(operation) };
+      case "recordWaveValue": {
+        const identity = args.objectPath === undefined ? undefined : {
+          path: arg("objectPath", readPath) + ".m_inst_id",
+          id: arg("runtimeId", /^\d+$/),
+        };
+        return { action, output: await this.installWaveValueProbe(
+          arg("path", readPath), arg("key", /^\d+$/), arg("width", /^[1-9]\d{0,3}$/),
+          identity, operation,
+        ) };
+      }
+      case "removeWaveValue":
+        return { action, output: await this.removeWaveValueProbe(arg("id", /^\d+$/), operation) };
       case "recordUvmSequenceFsdb": {
         const file = quote(arg("path", sourcePath));
         const scope = quote(arg("scope", signalPath));
@@ -1773,6 +1796,35 @@ export class VcsUcliSession {
     }
   }
 
+  private async installWaveValueProbe(path: string, key: string, width: string,
+    object: { path: string; id: string } | undefined, operation: AbortSignal) {
+    const callback = String.raw`apply {{prefix path identity runtimeId key width} {
+      set env [senv];
+      if {![regexp -line {^time:[ \t]+([0-9]+)} $env -> tick] ||
+          ![regexp -line {^timePrecision:[ \t]+([0-9]+)[ \t]*([a-z]+)} $env -> multiplier unit]} {return};
+      set value [string repeat x $width];
+      if {$identity ne {} && ([catch {get $identity -radix decimal} actual] || $actual ne $runtimeId)} {
+        puts "$prefix$key $tick $multiplier$unit $value";
+        flush stdout;
+        return
+      };
+      if {![catch {get $path -radix binary} bits] && [regexp {^'b([01xXzZ]+)$} $bits -> digits] &&
+          [string length $digits] == $width} {set value [string tolower $digits]};
+      puts "$prefix$key $tick $multiplier$unit $value";
+      flush stdout
+    }} `.replace(/\n\s*/g, " ") +
+      [this.fieldWavePrefix, path, object?.path ?? "", object?.id ?? "", key, width].map(quote).join(" ");
+    const id = await this.send("stop -change " + quote(path) + " -continue -command " + quote(callback), operation);
+    if (!/^\d+$/.test(id)) throw Error("VCS could not watch " + path + ".");
+    this.fieldProbeIds.add(id);
+    return id;
+  }
+  private async removeWaveValueProbe(id: string, operation: AbortSignal) {
+    const output = await this.send("stop -delete " + id, operation);
+    this.fieldProbeIds.delete(id);
+    return output;
+  }
+
   private async installUvmSequenceThreadProbes(operation: AbortSignal) {
     const routine = "uvm_pkg.\\uvm_sequence_base::start ";
     const declaration = await this.send(`set p [lindex [show ${quote(routine)} -where] 1]; \
@@ -1884,6 +1936,7 @@ export class VcsUcliSession {
     this.solverActive = false;
     this.objectBrowseQueryReady = false;
     this.sequenceProbeIds.clear();
+    this.fieldProbeIds.clear();
     this.commands.clear();
     this.countedBreakpoints.clear();
     this.pending?.finish(

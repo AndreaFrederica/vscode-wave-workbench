@@ -396,6 +396,14 @@
         "title": "Wave Workbench: Save Live Simulation Evidence…"
       },
       {
+        "command": "waveWorkbench.captureVcsWaveSignals",
+        "title": "Wave Workbench: Add VCS Design Signals to Live Waveform…"
+      },
+      {
+        "command": "waveWorkbench.showVcsWavePasses",
+        "title": "Wave Workbench: Show VCS Waveform Passes…"
+      },
+      {
         "command": "waveWorkbench.showLiveEvidence",
         "title": "Wave Workbench: Show Simulation Evidence…"
       },

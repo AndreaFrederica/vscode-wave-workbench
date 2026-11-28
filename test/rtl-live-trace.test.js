@@ -2090,6 +2090,99 @@ test("VCS UCLI restores random state and a pending delayed NBA", {
 const nativeUvmDebugDirectory = process.env.WAVE_TEST_VCS_NATIVE_UVM_DEBUG;
 const nativeUvmSequenceDirectory = process.env.WAVE_TEST_VCS_NATIVE_UVM_SEQUENCES;
 const nativeUvmSequenceCatalogDirectory = process.env.WAVE_TEST_VCS_UVM_SEQUENCE_CATALOG;
+test("VCS sequence field waves preserve same-tick changes and pin object identity", {
+  skip: !nativeUvmSequenceCatalogDirectory,
+  timeout: 45000,
+}, async (t) => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { Backend } = require("../dist/backend");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-sequence-fields-"));
+  const stops = [];
+  const session = new VcsDebugSession(root, (name, body) => {
+    if (name === "stopped") stops.push(body);
+  }, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: path.join(nativeUvmSequenceCatalogDirectory, "simv"), plusargs: ["+UVM_TR_RECORD"] });
+  const request = (command, args = {}) => session.request(command, args);
+  const to = tick => request("waveRunToTime", { timeFs: String(tick * 1000000) });
+  const object = field => request("waveVcsUvmSequence", { path: "vcs_uvm_transactions_tb.unnamed$$_0." + field });
+  const add = (selection, fields) => request("waveVcsCaptureSequenceFields", { ...selection, fields });
+  await request("configurationDone");
+  const { checkpoint: beforeObjects } = await request("waveCheckpoint", { label: "Before sequence objects" });
+  await to(10);
+  const first = await object("nested");
+  await assert.rejects(add(first, ["m_sequence_state", "m_leaf_name"]), /digital field/);
+  const a = await add(first, ["m_sequence_state", "m_inst_id"]);
+  await to(11);
+  const b = await add(await object("other"), ["m_sequence_state", "m_inst_id"]);
+  const clock = "vcs_uvm_transactions_tb.link.clk";
+  await request("waveVcsCaptureWaveSignals", { signals: [clock] });
+  const { checkpoint: beforeRestart } = await request("waveCheckpoint", { label: "Before sequence restart" });
+  assert.notEqual(a.fields[0], b.fields[0]);
+  await to(19);
+  const wave = session.sequenceFieldWave;
+  const history = wave.readAfter(0, 1000);
+  const states = (field, tick) => history.filter(row => row.tick === tick && field in row.values)
+    .map(row => parseInt(row.values[field], 2));
+  assert.deepEqual(states(a.fields[0], "10"), [8]);
+  assert.deepEqual(states(b.fields[0], "10"), []);
+  assert.deepEqual(states(b.fields[0], "11"), [8]);
+  assert.deepEqual(states(a.fields[0], "13"), [64, 16, 32, 256, 2, 4, 8]);
+  assert.deepEqual(states(b.fields[0], "13"), [64, 16, 32, 256]);
+  assert.deepEqual(states(b.fields[0], "14"), [2, 4, 8]);
+  assert.deepEqual(states(clock, "10"), []);
+  assert.equal(states(clock, "13").length, 1);
+  const filename = path.join(root, "mixed.vcd");
+  const capture = await exportLiveCapture(wave, filename, AbortSignal.timeout(10000));
+  assert.equal(capture.timing, "ordered-vcs-changes");
+  assert.equal(capture.sampleStarts[a.fields[0]], "10");
+  assert.equal(capture.sampleStarts[clock], "11");
+  const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend"));
+  t.after(() => backend.dispose());
+  const meta = await backend.request("open", { path: filename });
+  assert.equal(meta.supportsOrderedHistory, true);
+  const names = new Map(meta.signals.map(signal => [signal.scope + "." + signal.name, signal.id]));
+  const [fieldId, clockId] = [a.fields[0], clock].map(name => names.get(name));
+  const query = await backend.request("query", {
+    signals: [fieldId, clockId], start: "13", end: "13", preserveSameTick: true,
+  });
+  assert.deepEqual(query[fieldId].events.filter(([tick]) => tick === "13").map(([, value]) => parseInt(value, 2)),
+    [64, 16, 32, 256, 2, 4, 8]);
+  assert.deepEqual(query[clockId].events.filter(([tick]) => tick === "13").map(([, value]) => Number(value)), states(clock, "13"));
+  assert.ok(stops.every(stop => !stop.hitBreakpointIds?.length));
+  assert.equal((await request("waveReverseToTime", { timeFs: "12000000" })).tick, "12");
+  assert.equal(wave.status().state, "exited");
+  assert.deepEqual(wave.readAfter(0, 1000), history);
+  const replay = session.sequenceFieldWave;
+  assert.equal(replay.pass, 2);
+  assert.equal(replay.status().snapshot.tick, "12");
+  assert.deepEqual(Object.keys(replay.status().snapshot.values).sort(), [...a.fields, ...b.fields, clock].sort());
+  await to(18);
+  const replayFilename = path.join(root, "replay.vcd");
+  const archivedReplay = await exportLiveCapture(replay, replayFilename, AbortSignal.timeout(10000));
+  assert.equal(archivedReplay.pass, 2);
+  assert.equal(archivedReplay.start, "12");
+  const replayMeta = await backend.request("open", { path: replayFilename });
+  const replayField = replayMeta.signals.find(signal => signal.scope + "." + signal.name === a.fields[0]);
+  const replayQuery = await backend.request("query", {
+    signals: [replayField.id], start: "13", end: "13", preserveSameTick: true,
+  });
+  assert.deepEqual(replayQuery[replayField.id].events.filter(([tick]) => tick === "13")
+    .map(([, value]) => parseInt(value, 2)), states(a.fields[0], "13"));
+  assert.deepEqual(wave.readAfter(0, 1000), history);
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint: beforeRestart })).tick, "11");
+  assert.equal(session.sequenceFieldWave.pass, 3);
+  assert.equal(session.sequenceFieldWave.status().snapshot.tick, "11");
+  assert.equal((await request("waveRestoreCheckpoint", { checkpoint: beforeObjects })).tick, "0");
+  assert.equal(session.sequenceFieldWave.pass, 4);
+  assert.deepEqual(Object.keys(session.sequenceFieldWave.status().snapshot.values), [clock]);
+});
+
 test("VCS records distinct UVM sequence caller and body threads in callback order", {
   skip: !nativeUvmSequenceCatalogDirectory,
   timeout: 45000,
@@ -2149,6 +2242,63 @@ test("VCS records distinct UVM sequence caller and body threads in callback orde
   assert.deepEqual(observed.filter(row => row.pass === 2).map(row => [row.phase, row.tick]), [
     ["end", "13"], ["start", "13"], ["body", "13"], ["end", "17"],
   ]);
+});
+
+test("VCS binds recorded UVM threads to distinct same-object FSDB executions", {
+  skip: !nativeUvmSequenceCatalogDirectory || !process.env.WAVE_WORKBENCH_VERDI_BACKEND,
+  timeout: 45000,
+}, async (t) => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const { backendPlan } = require("../dist/backend-selection");
+  const { readVerificationEvents } = require("../dist/verification-events");
+  const { matchUvmSequenceThreads, readUvmSequenceThreads } = require("../dist/uvm-sequence-thread-recording");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-recorded-threads-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(20000));
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.join(nativeUvmSequenceCatalogDirectory, "simv"), cwd: root,
+    vcsRecordUvmSequenceThreads: true,
+    vcsUvmSequenceThreadRecording: { directory: "recording", scope: "vcs_uvm_transactions_tb" },
+    plusargs: ["+UVM_TR_RECORD", "+UVM_VERDI_TRACE=UVM_AWARE+COMPWAVE"],
+  });
+  await request("configurationDone");
+  const ended = await request("continue");
+  assert.ok(ended.events.some(row => row.event === "output" && row.body.output.includes("Saved UVM sequence thread recording")));
+  const filename = path.join(root, "recording", "sequences.fsdb");
+  const history = await readUvmSequenceThreads(filename);
+  const recording = await readVerificationEvents(filename, {
+    kind: "transaction",
+    backend: file => backendPlan(
+      { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+      { get: key => key === "backendPath" ? process.env.WAVE_WORKBENCH_VERDI_BACKEND : undefined },
+      file, () => {}, "verdi",
+    ).createWave(),
+  }, AbortSignal.timeout(20000));
+  assert.equal(recording.coverage.finalized, true);
+  const executions = recording.events.filter(row =>
+    row.message === "parent_sequence" && row.uvmSequence?.sequencer === "sequencer");
+  const bound = matchUvmSequenceThreads(executions, history.events);
+  assert.equal(executions.length, 2);
+  assert.equal(executions[0].uvmSequence.runtimeId, executions[1].uvmSequence.runtimeId);
+  assert.deepEqual(executions.map(row => bound.get(row).map(event => [event.phase, event.tick])), [
+    [["start", "9"], ["body", "9"], ["end", "13"]],
+    [["start", "13"], ["body", "13"], ["end", "17"]],
+  ]);
+  assert.notEqual(bound.get(executions[0])[1].thread, bound.get(executions[1])[1].thread);
+  assert.equal(matchUvmSequenceThreads([executions[0], { ...executions[0] }], history.events).size, 0);
+  assert.equal(matchUvmSequenceThreads([executions[0]], [...history.events, ...bound.get(executions[0])]).size, 0);
+  const other = path.join(nativeUvmSequenceCatalogDirectory, "transactions.fsdb");
+  const swapped = path.join(root, "other.fsdb");
+  await fs.copyFile(other, swapped);
+  await fs.copyFile(filename + ".uvm-threads.json", swapped + ".uvm-threads.json");
+  await assert.rejects(readUvmSequenceThreads(swapped), /different FSDB fingerprint/);
 });
 
 const nativeUvmSequenceArrays = process.env.WAVE_TEST_VCS_UVM_SEQUENCE_ARRAYS;

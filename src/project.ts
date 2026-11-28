@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { WaveState } from "./shared/protocol";
 import type { Viewer } from "./viewer";
 import { readSimulationBreakpoints } from "./shared/simulation-breakpoints";
+import { readUvmSequenceTracks } from "./shared/uvm-sequence-track";
 import { validProtocolVerificationLink } from "./decoder-runtime/types";
 import {
   mapBindingPaths,
@@ -37,6 +38,9 @@ export interface LiveEvidenceBinding {
   sampleStarts: Record<string, string>;
   simulatorWaveform?: string;
   executionRecording?: string;
+  timing?: "ordered-vcs-changes";
+  pass?: number;
+  partial?: boolean;
 }
 
 export type TraceProjectSelection =
@@ -189,10 +193,11 @@ export async function readWaveProject(filename: string) {
 }
 
 function mapVerificationLinks(view: WaveState, map: (file: string) => string): WaveState {
-  if (!Array.isArray(view.decoderInstances)) return view;
+  const tracks = readUvmSequenceTracks(view.uvmSequenceTracks);
   return {
     ...view,
-    decoderInstances: view.decoderInstances.map(instance => {
+    ...(tracks.length && { uvmSequenceTracks: tracks.map(track => ({ ...track, recording: map(track.recording) })) }),
+    ...(Array.isArray(view.decoderInstances) && { decoderInstances: view.decoderInstances.map(instance => {
       if (!instance || instance.verificationLink === undefined) return instance;
       const link = instance.verificationLink;
       if (!validProtocolVerificationLink(link)) {
@@ -200,7 +205,7 @@ function mapVerificationLinks(view: WaveState, map: (file: string) => string): W
         return decoder;
       }
       return { ...instance, verificationLink: { ...link, path: map(link.path) } };
-    }),
+    }) }),
   };
 }
 
@@ -218,6 +223,9 @@ function mapEvidencePaths(
     BigInt(evidence.start) > BigInt(evidence.end) ||
     typeof evidence.scale !== "string" ||
     !/^\d+(s|ms|us|ns|ps|fs)$/.test(evidence.scale) ||
+    (evidence.timing !== undefined && evidence.timing !== "ordered-vcs-changes") ||
+    (evidence.pass !== undefined && (!Number.isSafeInteger(evidence.pass) || evidence.pass < 1)) ||
+    (evidence.partial !== undefined && typeof evidence.partial !== "boolean") ||
     !evidence.sampleStarts ||
     typeof evidence.sampleStarts !== "object" ||
     Array.isArray(evidence.sampleStarts) ||
@@ -235,6 +243,9 @@ function mapEvidencePaths(
     start: evidence.start,
     end: evidence.end,
     sampleStarts: evidence.sampleStarts,
+    timing: evidence.timing,
+    pass: evidence.pass,
+    partial: evidence.partial,
     simulatorWaveform: optionalPath(evidence.simulatorWaveform),
     executionRecording: optionalPath(evidence.executionRecording),
   };

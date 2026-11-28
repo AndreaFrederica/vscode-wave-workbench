@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LiveTraceSession } from "./rtl-live-trace";
 import type { Viewer } from "./viewer";
+import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 
 function vcdHeader(
-  snapshot: NonNullable<ReturnType<LiveTraceSession["status"]>["snapshot"]>,
+  snapshot: { scale: string; values: Record<string, string> },
+  ordered = false,
 ) {
   const channels = Object.entries(snapshot.values).map(([path, bits]) => ({
     path,
@@ -32,7 +34,7 @@ function vcdHeader(
     );
   const header = [
     `$timescale ${scale} $end`,
-    "$comment wave-workbench-live-slot-samples $end",
+    ordered ? "$comment wave-workbench-vcs-ordered-changes $end" : "$comment wave-workbench-live-slot-samples $end",
   ];
   for (const [index, { path, width }] of channels.entries()) {
     const parts = path.split(".");
@@ -46,25 +48,35 @@ function vcdHeader(
 }
 
 export function createLiveCapture(
-  session: LiveTraceSession,
+  session: LiveTraceSession | VcsSequenceFieldWave,
   dockOnOpen = false,
+  title = "Live Simulation.vcd",
 ) {
   const snapshot = session.status().snapshot;
   if (!snapshot) throw Error("The simulation has no waveform samples.");
-  const { channels, header } = vcdHeader(snapshot);
+  const { channels, header } = vcdHeader(snapshot, "readAfter" in session);
   const filename = join(
     mkdtempSync(join(tmpdir(), "wave-live-editor-")),
-    "Live Simulation.vcd",
+    title,
   );
   writeFileSync(filename, header + "#0\n", { flag: "wx", mode: 0o600 });
   return { filename, channels, session, dockOnOpen };
 }
 
+export function prepareSequenceFieldCapture(capture: LiveCapture) {
+  if (!("readAfter" in capture.session)) return false;
+  const { channels, header } = vcdHeader(capture.session.status().snapshot, true);
+  writeFileSync(capture.filename, header + "#0\n", { mode: 0o600 });
+  capture.channels = channels;
+  return true;
+}
+
 export async function exportLiveCapture(
-  session: LiveTraceSession,
+  session: LiveTraceSession | VcsSequenceFieldWave,
   filename: string,
   operation: AbortSignal,
 ) {
+  if ("readAfter" in session) return exportVcsCapture(session, filename, operation);
   const status = session.status();
   const { sampleStarts } = status;
   const snapshot = status.timeSlotPaused || status.signalChangePaused
@@ -108,7 +120,51 @@ export async function exportLiveCapture(
   }
   const capturedStarts = Object.fromEntries(channels.flatMap(({ path }) =>
     sampleStarts[path] === undefined ? [] : [[path, sampleStarts[path]]]));
-  return { scale, start: firstTick, end: snapshot.tick, sampleStarts: capturedStarts };
+  return { scale, start: firstTick, end: snapshot.tick, sampleStarts: capturedStarts, timing: undefined };
+}
+
+async function exportVcsCapture(session: VcsSequenceFieldWave, filename: string, operation: AbortSignal) {
+  operation.throwIfAborted();
+  const { state, snapshot } = session.status();
+  const [first] = session.readAfter(0, 1);
+  const sampleCount = session.sampleCount;
+  if (!first || state === "running" || state === "stepping")
+    throw Error("Pause VCS or finish the run before saving its captured changes.");
+  if (snapshot.tick === "0")
+    throw Error("Advance VCS beyond tick zero before saving a waveform project.");
+  const { channels, scale, header } = vcdHeader(snapshot, true);
+  const signalIds = new Map(channels.map((channel, id) => [channel.path, id]));
+  const sampleStarts: Record<string, string> = Object.create(null);
+  const file = await open(filename, "wx", 0o600);
+  let complete = false;
+  try {
+    await file.writeFile(header + "#0\n");
+    let tick = "0";
+    for (let cursor = 0; cursor < sampleCount; cursor += 128) {
+      operation.throwIfAborted();
+      let text = "";
+      for (const sample of session.readAfter(cursor, Math.min(128, sampleCount - cursor))) {
+        if (sample.tick !== tick) {
+          tick = sample.tick;
+          text += "#" + tick + "\n";
+        }
+        for (const [path, bits] of Object.entries(sample.values)) {
+          const id = signalIds.get(path);
+          if (id === undefined) throw Error("A captured VCS signal has no waveform declaration.");
+          sampleStarts[path] ??= tick;
+          text += "b" + bits + " " + id + "\n";
+        }
+      }
+      await file.writeFile(text);
+    }
+    operation.throwIfAborted();
+    complete = true;
+  } finally {
+    await file.close();
+    if (!complete) await rm(filename, { force: true });
+  }
+  return { scale, start: first.tick, end: snapshot.tick, sampleStarts,
+    timing: "ordered-vcs-changes" as const, pass: session.pass, ...(state === "error" && { partial: true }) };
 }
 
 export type LiveCapture = ReturnType<typeof createLiveCapture>;
@@ -123,6 +179,7 @@ export function bindLiveCapture(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let reading = false;
   let pending = false;
+  let sampleIndex = 0;
 
   function schedule() {
     if (abort.signal.aborted) return;
@@ -138,6 +195,7 @@ export function bindLiveCapture(
     reading = true;
     try {
       const status = session.status();
+      const sequenceEnd = "readAfter" in session ? session.sampleCount : undefined;
       const tick = status.snapshot?.tick;
       if (!tick || viewer.disposed) return;
       const names = new Set(channels.map(({ path }) => path));
@@ -156,12 +214,9 @@ export function bindLiveCapture(
       let changed = false;
       let next: string | undefined;
       do {
-        const page = await session.readWavePage(
-          start,
-          BigInt(tick),
-          128,
-          abort.signal,
-        );
+        const page = "readAfter" in session
+          ? { samples: session.readAfter(sampleIndex, Math.min(128, sequenceEnd! - sampleIndex)), nextStart: undefined }
+          : await session.readWavePage(start, BigInt(tick), 128, abort.signal);
         abort.signal.throwIfAborted();
         if (!page.samples.length) break;
         const result = await viewer.backend.request("appendLiveSamples", {
@@ -177,6 +232,8 @@ export function bindLiveCapture(
         if (viewer.meta.end !== result.end)
           viewer.meta = { ...viewer.meta, end: result.end };
         next = page.nextStart;
+        sampleIndex += page.samples.length;
+        if (sequenceEnd !== undefined && sampleIndex < sequenceEnd) next = result.end;
         if (next !== undefined) start = BigInt(next);
       } while (next !== undefined);
       if (!viewer.disposed)
@@ -184,8 +241,8 @@ export function bindLiveCapture(
           type: "liveSamples",
           end: viewer.meta.end,
           state: status.state,
-          ...(status.timeSlotPaused ? { timeSlotEntry: tick } : {}),
-          ...(status.signalChangePaused ? { signalChangeTick: tick } : {}),
+          ...("timeSlotPaused" in status && status.timeSlotPaused ? { timeSlotEntry: tick } : {}),
+          ...("signalChangePaused" in status && status.signalChangePaused ? { signalChangeTick: tick } : {}),
           changed,
           ...(added.length ? { added, total: viewer.meta.total } : {}),
         });

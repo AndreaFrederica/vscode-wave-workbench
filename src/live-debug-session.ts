@@ -17,6 +17,7 @@ import { discoverVcsRebuild } from "./vide-project-config";
 import type { VideTraceProject } from "./rtl-trace";
 import { VcsUcliSession } from "./vcs-ucli";
 import type { ThreadBreakpoint } from "./vcs-debug";
+import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 import { showSolverDistribution, showSolverObjectComparison } from "./vcs-solver-distribution-view";
 import type { VcsSolverObjectComparison } from "./vcs-ucli";
 import type { SolverPackedLayout } from "./vcs-solver-distribution";
@@ -106,6 +107,7 @@ export function createLiveDebugSession(
   context.subscriptions.push(vcsUcli);
   let liveTrace: LiveTraceSession | undefined;
   let liveCapture: LiveCapture | undefined;
+  const vcsWavePasses = new Map<VcsSequenceFieldWave, { session: string; capture?: LiveCapture }>();
   let liveDebugger: LiveDebugAdapter | undefined;
   const liveWave = new LiveWaveView(vscode, context);
   const updateVcsSessionContext = (session: vscode.DebugSession | undefined) =>
@@ -300,6 +302,7 @@ export function createLiveDebugSession(
           ...(result.path.includes(".") || result.path.includes("[") ? [
             { label: "Set one-shot sequence method breakpoint", action: "stop" },
             { label: "Add sequence to Watch", action: "watchSequence" },
+            { label: "Add sequence fields to live waveform", action: "waveform" },
             ...(result.sequencer ? [{ label: "Add sequencer to Watch", action: "watchSequencer" }] : []),
           ] : []),
           { label: "Go to live class declaration", action: "class" },
@@ -312,6 +315,20 @@ export function createLiveDebugSession(
           return;
         }
         const object = { variablesReference: result.variablesReference, identity: result.identity, pause: result.pause };
+        if (choice.action === "waveform") {
+          const fields = await vscode.window.showInputBox({
+            title: "Sequence fields to capture",
+            value: "m_sequence_state, m_inst_id",
+            prompt: "Enter comma-separated digital field paths.",
+          });
+          if (!fields?.trim() || !active()) return;
+          await session.customRequest("waveVcsCaptureSequenceFields", {
+            ...object, fields: fields.split(",").map(field => field.trim()),
+          });
+          if (!active()) return;
+          await openVcsCaptureEditor();
+          return;
+        }
         if (choice.action === "watchSequence" || choice.action === "watchSequencer") {
           const { expression } = await session.customRequest("waveVcsUvmSequenceWatch", {
             ...object, sequencer: choice.action === "watchSequencer",
@@ -460,7 +477,17 @@ export function createLiveDebugSession(
   }
 
   const captureFor = (filename: string) =>
-    liveCapture?.filename === filename ? liveCapture : undefined;
+    liveCapture?.filename === filename ? liveCapture :
+      [...vcsWavePasses.values()].find(pass => pass.capture?.filename === filename)?.capture;
+
+  async function openVcsCaptureEditor(source = liveDebugger?.sequenceFieldWave) {
+    if (!source) throw Error("The live VCS waveform is unavailable.");
+    const entry = vcsWavePasses.get(source);
+    if (!entry) throw Error("The VCS waveform pass is unavailable.");
+    entry.capture ??= createLiveCapture(source, false, "Live VCS Signals and Fields - Pass " + source.pass + ".vcd");
+    await vscode.commands.executeCommand("vscode.openWith", vscode.Uri.file(entry.capture.filename),
+      "waveWorkbench.viewer");
+  }
 
   function stopLiveTrace(session: LiveTraceSession) {
     session.dispose();
@@ -1012,6 +1039,47 @@ export function createLiveDebugSession(
         }
       },
     ),
+    vscode.commands.registerCommand("waveWorkbench.captureVcsWaveSignals", async () => {
+      try {
+        const session = reverseSession();
+        const viewer = getCurrent();
+        const view = viewer && await viewer.ui("clipContext") as { selected: Signal[] } | undefined;
+        const suggested = view?.selected.filter(signal => signal.supported && !signal.real && signal.scope &&
+          !signal.scope.startsWith("uvm_sequences.") && !signal.definition)
+          .slice(0, 16).map(signal => signal.scope + "." + signal.name.replace(/\s*\[-?\d+\s*:\s*-?\d+\]$/, ""));
+        const input = await vscode.window.showInputBox({
+          title: "VCS design signals to capture",
+          prompt: "Enter comma-separated, fully qualified digital signal paths.",
+          value: suggested?.join(", "),
+        });
+        if (!input?.trim() || vscode.debug.activeDebugSession !== session) return;
+        await session.customRequest("waveVcsCaptureWaveSignals", { signals: input.split(",").map(name => name.trim()) });
+        if (vscode.debug.activeDebugSession === session) await openVcsCaptureEditor();
+      } catch (error) {
+        report(error);
+      }
+    }),
+    vscode.commands.registerCommand(
+      "waveWorkbench.showVcsWavePasses",
+      async () => {
+        try {
+          const passes = [...vcsWavePasses].reverse().map(([wave, entry]) => {
+            const { state, snapshot } = wave.status();
+            return {
+              label: entry.session + " · Pass " + wave.pass,
+              description: state,
+              detail: wave.readAfter(0, 1)[0]?.tick + "–" + snapshot.tick + " × " + snapshot.scale,
+              wave,
+            };
+          });
+          if (!passes.length) throw Error("Start a VCS waveform capture first.");
+          const item = await vscode.window.showQuickPick(passes, { title: "VCS waveform passes" });
+          if (item) await openVcsCaptureEditor(item.wave);
+        } catch (error) {
+          report(error);
+        }
+      },
+    ),
     vscode.commands.registerCommand(
       "waveWorkbench.saveLiveEvidence",
       async (specified?: {
@@ -1020,7 +1088,10 @@ export function createLiveDebugSession(
         execution?: vscode.Uri;
       }) => {
         try {
-          const session = latestSimulation;
+          const filenameInView = getCurrent()?.uri.fsPath;
+          const currentCapture = filenameInView && captureFor(filenameInView);
+          const session = (currentCapture ? currentCapture.session : undefined) ?? latestSimulation ??
+            liveDebugger?.sequenceFieldWave ?? [...vcsWavePasses.keys()].at(-1);
           if (!session) throw Error("Start a simulation first.");
           const filename =
             specified?.project?.fsPath ??
@@ -1077,7 +1148,7 @@ export function createLiveDebugSession(
               samples,
               {
                 chosen,
-                start,
+                start: start === end && evidence.timing === "ordered-vcs-changes" ? 0 : start,
                 end,
                 cursorA: end,
                 cursorB: null,
@@ -1172,9 +1243,11 @@ export function createLiveDebugSession(
           );
         const entries = [
           {
-            label: "Live samples at end of time slot",
+            label: evidence.timing === "ordered-vcs-changes"
+              ? "Ordered VCS value changes" : "Live samples at end of time slot",
             detail:
-              evidence.start + "–" + evidence.end + " × " + evidence.scale,
+              evidence.start + "–" + evidence.end + " × " + evidence.scale +
+              (evidence.partial ? " · Partial capture" : ""),
           },
           ...(evidence.simulatorWaveform
             ? [
@@ -1239,6 +1312,7 @@ export function createLiveDebugSession(
           active: () => liveTrace,
           canLaunchNative: () => vscode.workspace.isTrusted &&
             !launchingSimulation && !simulationIsActive(liveTrace),
+          vcsWaveCaptureChanged: wave => vcsWavePasses.set(wave, { session: debugSession.name }),
           start: async (...args) => {
             if (
               liveTrace &&

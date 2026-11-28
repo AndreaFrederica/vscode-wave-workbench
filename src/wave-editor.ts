@@ -22,7 +22,7 @@ import {
 import type { TrackTask } from "./wave-extension-types";
 import { handleWaveOperation } from "./wave-editor-operations";
 import { createWaveEditorQueries } from "./wave-editor-queries";
-import { bindLiveCapture, type LiveCapture } from "./live-wave-editor";
+import { bindLiveCapture, prepareSequenceFieldCapture, type LiveCapture } from "./live-wave-editor";
 import type { createWaveSchematics } from "./wave-schematics";
 import { addWaveBreakpoint, manageWaveBreakpoints } from "./wave-breakpoints";
 
@@ -53,6 +53,7 @@ interface EditorActions
   syncComparisonCursor?(viewer: Viewer, tick: WaveTick): void;
   syncComparisonWindow?(viewer: Viewer, start: WaveTick, end: WaveTick): void;
   syncProtocolBindings?(viewer: Viewer, view: WaveState): void;
+  selectUvmSequenceTrack?(viewer: Viewer, track: unknown, id: unknown, open: boolean): Promise<void>;
   rememberFile(filename: string): Thenable<void>;
   applyDebugLayout(viewer: Viewer): Promise<void>;
   executeTcl(viewer: Viewer, script: string): Promise<unknown>;
@@ -149,6 +150,7 @@ function createWaveEditor(
     );
     const log = (message: string) => output.append(message);
     const liveCapture = actions.liveCaptureFor?.(document.uri.fsPath);
+    const orderedLive = liveCapture && prepareSequenceFieldCapture(liveCapture);
     let unbindLive: (() => void) | undefined;
     const choosePlan = (choice?: WaveBackend) =>
       backendPlan(
@@ -268,6 +270,7 @@ function createWaveEditor(
         rememberFile,
         applyDebugLayout,
         live: !!liveCapture,
+        orderedLive,
       });
     const receiveQuery = createWaveEditorQueries(viewer, cfg, refreshSidebar);
     async function receive(surface: vscode.Webview, msg) {
@@ -291,6 +294,8 @@ function createWaveEditor(
         if (msg.type === "dockWave") {
           document.view = await viewer.ui("snapshot");
           await dockWave(viewer);
+        } else if (msg.type === "uvmSequenceTrackSelection") {
+          await actions.selectUvmSequenceTrack?.(viewer, msg.track, msg.id, msg.open === true);
         } else if (msg.type === "showTclConsole") {
           await showTclConsole(viewer);
         } else if (msg.type === "ready") {

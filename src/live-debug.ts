@@ -24,6 +24,7 @@ import { parseAssertionExpression } from "./assertion-expression";
 import { evaluateTraceValue, traceInteger, type TraceOperand } from "./rtl-trace-values";
 import { readWaveProject } from "./project";
 import { VcsDebugSession } from "./vcs-debug";
+import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 import { VerilatorDesign, verilatorTreeFile } from "./verilator";
 import { readVerilatorLiveBuildManifest, verilatorArtifactMismatches } from "./rtl-build-verification";
 import {
@@ -293,6 +294,7 @@ export interface DebugHost {
   stop(session: LiveTraceSession): void;
   showWave?(): void;
   canLaunchNative?(): boolean;
+  vcsWaveCaptureChanged?(wave: VcsSequenceFieldWave): void;
   release(): void;
 }
 
@@ -301,6 +303,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
   private readonly messages: vscode.EventEmitter<vscode.DebugProtocolMessage>;
   private session?: LiveTraceSession;
   private native?: VcsDebugSession;
+  get sequenceFieldWave() { return this.native?.sequenceFieldWave; }
   private detachStop?: () => void;
   private ownsSession = false;
   private disposed = false;
@@ -437,6 +440,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         this.host.root,
         (event, body) => this.event(event, body),
         () => this.terminate(),
+        this.host.vcsWaveCaptureChanged,
       );
       this.native = native;
       await native.launch(args);

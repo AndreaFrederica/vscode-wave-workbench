@@ -6011,3 +6011,48 @@ VNC 从原清单和重建清单均打开 `source_tb.sv` 第 8 行。证据位于
 - [ ] **覆盖边界。** 记录依赖 VCS 能解析当前 UVM 库的 `start` 实现和 `body` 调度行。观察范围是当前会话的正向执行，最多保留最近 4096 条。回退后再前进归入新的 Pass。旧 FSDB 的线程数据读取、独立会话间的对象关联及跳过基类 `start` 的自定义实现仍待对齐。
 
 证据位于 `/tmp/ww-uvm-sequence-thread.PIIBHZ`，见 `native-live/sequence-thread-column.png`、`native-recorded-thread.jsonl`、`dispatch/probe.log`、`desktop/verified.json` 和 `dap-final.log`。构建、类型检查和集中回归通过。集中回归含 VCS、Verilator、OpenTitan 和 Nova 夹具，343 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 702
+
+- [x] **录波与序列线程一起归档。** VCS 从标准 `launch.json` 写出同次运行的 FSDB 和带录波 SHA-256 的线程文件。按运行时对象 ID、序列名和精确起止时间绑定唯一执行。实际录波中，对象 630 在 9–13 ns 和 13–17 ns 分别用线程 21 和 25 调度 body。两笔执行各有独立事务 ID。重复边界有歧义时保留原事务行。
+- [x] **离线筛选和跳转。** VNC 从标准启动配置录波，仿真结束后按 Thread 筛选，依次可查看 start、body、end 的线程。第二次 body 将光标跳到 13 ns。线程文件误放到另一份 FSDB 旁时，界面提示指纹不匹配，仍可浏览原序列事务。
+- [x] **仿真器对照。** 同一 FSDB 和 KDB 可在 Verdi T-2022.06-SP2 的 nWave 打开。此离线会话的 Sequence View 菜单项不可用，实时 Sequence View 的 Thread 列见批次 701。DAP 实测在 11 ns 正常断开后归档此前已观测的回调。仿真中恢复检查点再运行至结束，保留在线 Pass，跳过线程文件的发布。
+- [ ] **剩余边界。** 附加文件依赖同次正向运行和当前可插探针的 UVM 1.2 实现。线程尚未扩展到跳过基类 start 的自定义序列及 item。原生 Sequence View 的属性排序与序列直接加入波形轨道继续核对。
+
+证据位于 `/tmp/ww-uvm-sequence-offline.5nPljX`，见 `raw.jsonl`、`desktop/verified.json`、`desktop/sequences.png`、`desktop/cursor.png`、`edge.log`、`native-offline/dropdown.png` 和 `focused.log`。桌面机器设置指向本次验证的 Verdi SDK 后端。类型检查和构建通过。包含真实 VCS、OpenTitan 和 Nova 录波及回归样本的集中测试通过 344 项，失败 0 项，跳过 406 项，见 `node.log`。
+
+另用 Verilator 5.054 的时钟域录波运行反相时钟和 SDC 两项回归。默认的已安装 Vide 1.3.0 将反相时钟识别为独立上升沿域，见 `verilator.log`。显式使用本机修改版 Vide 后，两项均通过，反相分支归到源时钟下降沿，见 `verilator-local-vide.log`。
+
+### 长期对齐批次 703
+
+- [x] **序列排序。** 对照《Verdi UVM Debug User Guide》第 68–69 页。在 VCS 运行至 18 ns 后，原生 Sequence View 以 Begin Time 降序将 14 ns、13 ns、9 ns 的父序列排在前面，并保留子序列关系。Workbench 对相同 VCS 夹具复现顺序，可对八项序列属性升序或降序排序。
+- [x] **录制执行加入波形。** 可添加单次执行或筛选结果，按 FSDB 流绘制当前窗口内的区间。同一对象的两次执行保留独立事务 ID。VNC 先加入 13–17 ns 的事务 53，再按 sequencer 添加六条，去重后总数仍为六。单击标记 13 和 17 ns，双击打开事务 53。保存和重开 `.waveproj` 后可再次打开同一事务，也可移除轨道并保存。
+- [ ] **在线类对象波形。** 对照手册第 74–75 页，在原生 Sequence View 选择 13–17 ns 的执行，Add to Wave 触发 `fsdbDumpClassObject` 并在 nWave 添加 `parent_sequence@1` 类对象。当前 SDK 波形读者可列出对应类的字段，包括 `m_inst_id` 和 `m_sequence_state`，本次查询两字段均返回空事件列表。仍需核实如何区分同类实例及读取每个对象的历史。Workbench 本批的轨道覆盖录制执行区间。
+
+证据位于 `/tmp/ww-uvm-sequence-tracks.VvoWHs`，见 `native/descending.png`、`native/object-track.png`、`native/ucli.key`、`native/search.jsonl`、`native/field-history.jsonl`、`desktop/verified.json`、`desktop/tracks.png` 和 `focused.log`。类型检查、构建及集中回归通过。回归使用本机修改版 Vide 和真实 VCS、Verilator、OpenTitan 与 Nova 样本，349 项通过、0 项失败、401 项跳过，见 `node.log`。
+
+### 长期对齐批次 704
+
+- [x] **VCS 在线序列字段波形。** 暂停后从选定活序列按运行时对象身份开始采集数字字段。两个同类、同名的父序列分别于 10 ns 和 11 ns 加入。13 ns，第一个对象产生七次状态变化，第二个对象产生四次。探针持续运行，DAP 时间定位仍返回正常停点。恢复到 12 ns 后，原采集结束并保留已观察的正向历史。
+- [x] **原生录波核对。** VCS T-2022.06-SP2 用两次 `fsdbDumpClassObject` 按对象序号录制。在 SDK 目录里两套 `m_inst_id` 与 `m_sequence_state` 对应不同 ID code，但查询这些 ID code 均得到空事件。Workbench 对已验证可读的数字字段使用 VCS 变化回调，逐条传给完整波形查看器。
+- [x] **桌面验收。** VNC 从标准 `launch.json` 启动 VCS，通过录波中的序列执行找到两个活对象。分别加入两个字段，推进至 19 ns 后查看器显示四条波形。将光标移到 13 ns 并查看第一条状态通道，显示 `64 → 16 → 32 → 256 → 2 → 4 → 8` 的七次有序变化。
+- [ ] **覆盖边界。** 在线采集需要完整对象句柄，范围是添加之后的正向运行。类引用、字符串、动态聚合值、与设计信号混合保存及原生 FSDB 对象历史仍待对齐。
+
+证据位于 `/tmp/ww-uvm-class-wave.xrt0fm`，见 `verified.json`、`pass/fields.jsonl`、`callback/probe.log`、`desktop/verified.json` 和 `desktop/ordered.png`。类型检查及构建通过。使用本机修改版 Vide 的集中回归通过 350 项，失败 0 项，跳过 401 项。包含真实 VCS、Verilator、OpenTitan 和 Nova 样本，见 `node.log`。
+
+### 长期对齐批次 705
+
+- [x] **RTL 信号和序列字段共用时间轴。** VCS 在同一运行中为数字设计信号和序列字段安装变化回调。VNC 录制两个父序列的状态、对象 ID 及接口时钟，共五条通道。各通道从添加时开始采样，记录保留回调顺序和每条通道的起采时间。
+- [x] **保存与离线重开。** 从标准 `launch.json` 启动后保存 `.waveproj` 和配套 VCD。关闭调试会话再重开，13 ns 的状态变化仍为 `64 → 16 → 32 → 256 → 2 → 4 → 8`，时钟也在同一时间轴。归档标识其采集方式为有序 VCS 变化。
+- [x] **Verdi 工具对照。** 归档 VCD 的时钟与原生 VCS FSDB 在 13–18 ns 逐点一致。Verdi T-2022.06-SP2 的 `vcd2fsdb -seq_num` 可转换该归档，SDK 读取转换结果时在 13 ns 返回沿用的旧值，原始 VCD 保留全部七条回调。
+- [ ] **覆盖边界。** 归档覆盖当前正向采集的数字信号和字段。原生 FSDB 类对象历史、字符串和对象引用的录制，以及跨回退的混合历史仍待核查。
+
+证据位于 `/tmp/ww-vcs-mixed-wave.ivEGnD`，见 `desktop/verified.json`、`desktop/offline-ordered.png`、`desktop/workspace/mixed.waveproj`、`desktop/workspace/mixed.samples.vcd`、`verdi/verified.json` 和 `focused.log`。类型检查及构建通过。含真实 VCS、Verilator、OpenTitan 和 Nova 样本的集中回归通过 350 项，失败 0 项，跳过 401 项，见 `node.log`。
+
+### 长期对齐批次 706
+
+- [x] **回退后接续混合采集。** 时间回退或恢复检查点后，VCS 在恢复的位置重新绑定 RTL 信号与身份一致的 UVM 对象字段，开启独立的波形 Pass。真实 VCS 回到 12 ns 后恢复五条通道，重新运行仍记录到 13 ns 的七次有序状态变化。恢复到对象尚未创建的 0 ns 检查点时，新一段只采集可读的时钟，并报告缺少的通道。另验证了保留未来记录的配置。
+- [x] **桌面切换和分别保存。** VNC 从标准 `launch.json` 启动，恢复 11 ns 检查点后可切换两段历史，分别导出 10–19 ns 和 11–18 ns 的 `.waveproj` 及配套 VCD。使用 Workbench 波形后端重开两份归档，两段的 Pass 编号独立，13 ns 都保留两个序列的七次和四次变化以及同一时钟边沿。
+- [ ] **覆盖边界。** 自动重新绑定基于恢复点可以读取的对象身份。随后正向运行才创建的对象需重新选择。原生 FSDB 类实例历史和非数字字段的采集仍待对照。
+
+证据位于 `/tmp/ww-vcs-wave-passes.4vvMUj`，见 `desktop/passes.png`、`archives-verified.json`、`keepfuture.json` 和 `focused.log`。类型检查及构建通过。使用本机修改版 Vide 和真实 VCS、Verilator、OpenTitan、Nova 样本的集中回归通过 350 项，失败 0 项，跳过 401 项，见 `node.log`。

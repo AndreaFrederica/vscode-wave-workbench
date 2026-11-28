@@ -291,6 +291,7 @@ export interface WaveState {
   tagStyle?: TagStyle;
   showDecodedValues?: boolean;
   decoderInstances?: import("../decoder-runtime/types").DecoderInstance[];
+  uvmSequenceTracks?: import("./uvm-sequence-track").UvmSequenceTrack[];
   busLabelMode?: BusLabelMode;
   rowHeight?: number;
   namesFraction?: number;
