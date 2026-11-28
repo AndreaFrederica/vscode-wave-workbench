@@ -5,14 +5,38 @@ module domains_tb;
   `include "uvm_macros.svh"
   class worker extends uvm_component;
     time hold;
+    bit repeated_main;
     function new(string name, uvm_component parent, time hold);
       super.new(name,parent);
       this.hold=hold;
     endfunction
+    virtual task run_phase(uvm_phase phase);
+      if ($test$plusargs("WW_OBJECTION_OVERLAP") && get_name() == "alpha_worker") begin
+        phase.raise_objection(this, "anchor");
+        #20;
+        phase.drop_objection(this, "anchor");
+      end
+    endtask
     virtual task main_phase(uvm_phase phase);
-      phase.raise_objection(this, "worker");
+      phase.raise_objection(this, repeated_main ? "reentered main" : "worker");
+      if ($test$plusargs("WW_OBJECTION_PHASE_JUMP") && get_name() == "alpha_worker") begin
+        #1;
+        phase.jump(uvm_shutdown_phase::get());
+        return;
+      end
+      if ($test$plusargs("WW_OBJECTION_PHASE_JUMP") && get_name() == "beta_worker") begin
+        #1;
+        phase.get_objection().clear(this);
+        return;
+      end
       #(hold);
       phase.drop_objection(this, "worker");
+    endtask
+    virtual task post_main_phase(uvm_phase phase);
+      if ($test$plusargs("WW_OBJECTION_REPEAT") && get_name() == "alpha_worker" && !repeated_main) begin
+        repeated_main = 1;
+        phase.jump(uvm_main_phase::get());
+      end
     endtask
   endclass
   class capture_step extends uvm_task_phase;
@@ -57,8 +81,30 @@ module domains_tb;
     endfunction
     virtual task run_phase(uvm_phase phase);
       phase.raise_objection(this, "keep runtime domains active");
-      #7;
-      phase.drop_objection(this);
+      if ($test$plusargs("WW_OBJECTION_OVERLAP")) begin
+        #3;
+        phase.raise_objection(this, "second hold", 2);
+        #2;
+        phase.raise_objection(this, "third hold");
+        #2;
+        phase.drop_objection(this, "partial drop");
+        #2;
+        phase.drop_objection(this, "last drop", 3);
+      end else if ($test$plusargs("WW_OBJECTION_DRAIN")) begin
+        phase.get_objection().set_drain_time(this, 4ns);
+        #3;
+        phase.raise_objection(this, "second hold", 2);
+        #4;
+        phase.drop_objection(this, "partial drop", 2);
+        #2;
+        phase.drop_objection(this, "last drop");
+      end else if ($test$plusargs("WW_OBJECTION_REPEAT")) begin
+        #15;
+        phase.drop_objection(this);
+      end else begin
+        #7;
+        phase.drop_objection(this);
+      end
     endtask
   endclass
   initial begin

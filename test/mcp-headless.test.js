@@ -6539,6 +6539,112 @@ test("recorded UVM history keeps phase IDs, objection counts and factory source 
 });
 
 const uvmObjectionFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTIONS;
+test("recorded class lookup requires the enclosing SystemVerilog scope", () => {
+  const { recordedUvmClassDeclarations } = require("../dist/verification-uvm-history");
+  const source = [
+    "package other; class worker; endclass endpackage",
+    "module domains_tb;",
+    "  typedef class worker;",
+    '  string misleading = "class worker;";',
+    "  class parent; virtual interface bus link; endclass",
+    "  class worker extends parent; endclass",
+    "endmodule",
+  ].join("\n");
+  const offset = source.indexOf("class worker extends parent");
+  assert.deepEqual(recordedUvmClassDeclarations(source, "domains_tb.worker"), [offset]);
+  assert.deepEqual(recordedUvmClassDeclarations(source, "domains_tb::worker#(1)"), [offset]);
+  assert.deepEqual(recordedUvmClassDeclarations(source, "other.parent"), []);
+});
+
+test("recorded class lookup follows literal includes in the owning scope", async () => {
+  const { recordedUvmClassSourceLocations } = require("../dist/verification-uvm-history");
+  const files = new Map([
+    ["unit.sv", 'package alpha;\n`include "alpha.svh"\nendpackage\npackage beta;\n`include "beta.svh"\nendpackage'],
+    ["alpha.svh", '`include "shared.svh"'],
+    ["beta.svh", "class worker; endclass"],
+    ["shared.svh", '`include "alpha.svh"\nclass worker; endclass'],
+  ]);
+  const resolveClass = name => recordedUvmClassSourceLocations(["unit.sv"], name,
+    async file => files.get(file), async include => files.has(include) ? include : undefined,
+    AbortSignal.timeout(1000));
+  assert.deepEqual(await resolveClass("alpha.worker"), [{
+    file: "shared.svh", offset: files.get("shared.svh").indexOf("class"),
+    sourceFiles: ["unit.sv", "alpha.svh", "shared.svh"],
+  }]);
+  assert.deepEqual(await resolveClass("beta.worker"), [{
+    file: "beta.svh", offset: 0, sourceFiles: ["unit.sv", "alpha.svh", "shared.svh", "beta.svh"],
+  }]);
+});
+
+test("recorded class lookup uses compile defines and preserves macro source offsets", async () => {
+  const { recordedUvmClassSourceLocations } = require("../dist/verification-uvm-history");
+  const files = new Map([
+    ["unit.sv", [
+      "package alpha;",
+      "`ifdef DISABLED",
+      "`include \"wrong.svh\"",
+      "`elsif USE_RECORDED",
+      "`define WORKER_FILE \"active.svh\"",
+      "`include `WORKER_FILE",
+      "`else",
+      "`include \"wrong.svh\"",
+      "`endif",
+      "endpackage",
+    ].join("\n")],
+    ["active.svh", "`ifndef HEADER\n`define HEADER\n`define NAME worker\nclass `NAME;\nendclass\n`endif"],
+    ["wrong.svh", "class worker; endclass"],
+  ]);
+  const locate = defines => recordedUvmClassSourceLocations(["unit.sv"], "alpha.worker",
+    async file => files.get(file), async file => files.has(file) ? file : undefined,
+    AbortSignal.timeout(1000), defines);
+  assert.deepEqual(await locate(["USE_RECORDED"]), [{
+    file: "active.svh", offset: files.get("active.svh").indexOf("class"), sourceFiles: ["unit.sv", "active.svh"],
+  }]);
+  assert.deepEqual(await locate([]), [{ file: "wrong.svh", offset: 0, sourceFiles: ["unit.sv", "wrong.svh"] }]);
+});
+
+test("recorded class lookup uses per-unit include directories and macro state", async () => {
+  const { recordedUvmClassSourceLocations } = require("../dist/verification-uvm-history");
+  const files = new Map([
+    ["alpha-options.sv", "`define LOCAL_ALPHA"],
+    ["alpha.sv", 'package alpha;\n`ifdef BUILD\n`ifdef LOCAL_ALPHA\n`include "worker.svh"\n`endif\n`endif\nendpackage'],
+    ["beta.sv", 'package beta;\n`ifdef BUILD\n`ifndef LOCAL_ALPHA\n`include "worker.svh"\n`endif\n`endif\nendpackage'],
+    ["alpha-inc/worker.svh", "`define CLASS_NAME(a,b) a``b\nclass `CLASS_NAME(work,er); endclass"],
+    ["beta-inc/worker.svh", "class worker; endclass"],
+  ]);
+  const units = [
+    { files: ["alpha-options.sv", "alpha.sv"], defines: ["BUILD"], includeDirectories: ["alpha-inc"] },
+    { files: ["beta.sv"], defines: ["BUILD"], includeDirectories: ["beta-inc"] },
+  ];
+  const locate = name => recordedUvmClassSourceLocations(["alpha.sv", "beta.sv"], name,
+    async file => files.get(file), async (file, _, directories) => directories
+      .map(directory => directory + "/" + file).find(candidate => files.has(candidate)),
+    AbortSignal.timeout(1000), [], units);
+  assert.deepEqual(await locate("alpha.worker"), [{
+    file: "alpha-inc/worker.svh", offset: files.get("alpha-inc/worker.svh").indexOf("class"),
+    sourceFiles: ["alpha-options.sv", "alpha.sv", "alpha-inc/worker.svh"],
+  }]);
+  assert.deepEqual(await locate("beta.worker"), [{
+    file: "beta-inc/worker.svh", offset: 0, sourceFiles: ["beta.sv", "beta-inc/worker.svh"],
+  }]);
+});
+
+test("recorded class lookup maps generated classes to the original macro invocation", () => {
+  const { recordedUvmClassDeclarations } = require("../dist/verification-uvm-history");
+  const source = [
+    "`define GLUE(first,last) first``last",
+    "`define SELECT(value,ignored) value",
+    "`define CLASS(name=worker) class name; \\",
+    "  endclass",
+    "package p;",
+    "`CLASS()",
+    "class `SELECT(`GLUE(second,_worker), {1,2}); endclass",
+    "endpackage",
+  ].join("\n");
+  assert.deepEqual(recordedUvmClassDeclarations(source, "p.worker"), [source.indexOf("`CLASS()")]);
+  assert.deepEqual(recordedUvmClassDeclarations(source, "p.second_worker"), [source.indexOf("class `SELECT")]);
+});
+
 test("recorded objections resolve concurrent same-name phases by recorded instance ID", {
   skip: !uvmObjectionFixture,
 }, () => {
@@ -6568,6 +6674,151 @@ test("recorded objections resolve concurrent same-name phases by recorded instan
     assert.ok(events.some(event => event.message === "dropped" && event.tick === "1" && event.attributes.total === 0));
   }
   assert.notEqual(objections[0].events[0].attributes.objection_id, objections[1].events[0].attributes.objection_id);
+});
+
+const uvmObjectionDrainFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTION_DRAIN;
+test("active UVM objections replay direct counts through partial drops and drain time", {
+  skip: !uvmObjectionDrainFixture,
+}, () => {
+  const { activeUvmObjections, uvmObjectionStreams } = require("../dist/verification-uvm-history");
+  const root = path.resolve(uvmObjectionDrainFixture);
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [catalog, phases] = callTraceMcp(root, [
+    ["wave_events", { ...file, streamsOnly: true }],
+    ["wave_events", { ...file, stream: "$trans_root.UVM.PHASE_TRACE.PH_TRC_[common]" }],
+  ]);
+  const { attributes } = phases.events.find(event => event.attributes.phase === "run");
+  const streams = uvmObjectionStreams(catalog.transactionStreams, attributes);
+  const [exact, legacy] = [true, false].map(wantExact => streams.find(link => link.exact === wantExact).stream);
+  const [{ events }, shared] = callTraceMcp(root, [exact, legacy].map(stream =>
+    ["wave_events", { ...file, stream, scale: "10ns" }]));
+  const active = timeNs => [...activeUvmObjections(events, BigInt(timeNs) * 1000000n)]
+    .map(([row, remaining]) => [row.nativeTime.start, remaining]);
+  assert.deepEqual(active(6), [["0", 1], ["3", 2]]);
+  assert.deepEqual(active(7), [["0", 1]]);
+  assert.deepEqual(active(9), []);
+  assert.deepEqual(active(10), []);
+  assert.ok(events.some(row => row.nativeTime.start === "13" && row.attributes.action === "all_dropped"));
+  assert.ok(events.some(row => row.attributes.source_id === row.attributes.target_id));
+  assert.deepEqual([...activeUvmObjections(shared.events, 6000000n)], []);
+});
+
+const uvmObjectionOverlapFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTION_OVERLAP;
+test("Verdi objection rows keep earlier raises after repeated drops from one source", {
+  skip: !uvmObjectionOverlapFixture,
+}, () => {
+  const { activeUvmObjections, uvmObjectionStreams, verdiActiveUvmObjectionRows } = require("../dist/verification-uvm-history");
+  const root = path.resolve(uvmObjectionOverlapFixture);
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [catalog, phases] = callTraceMcp(root, [
+    ["wave_events", { ...file, streamsOnly: true }],
+    ["wave_events", { ...file, stream: "$trans_root.UVM.PHASE_TRACE.PH_TRC_[common]" }],
+  ]);
+  const { attributes } = phases.events.find(event => event.attributes.phase === "run");
+  const stream = uvmObjectionStreams(catalog.transactionStreams, attributes).find(link => link.exact).stream;
+  const [{ events }] = callTraceMcp(root, [["wave_events", { ...file, stream }]]);
+  const at = ns => BigInt(ns) * 1000000n;
+  const topRaises = rows => [...rows].filter(row => row.attributes.source === "uvm_test_top")
+    .map(row => row.nativeTime.start);
+  const verdi = ns => topRaises(verdiActiveUvmObjectionRows(events, at(ns), phases.events));
+  assert.deepEqual(verdi(6), ["0", "3", "5"]);
+  assert.deepEqual(verdi(8), ["0", "3"]);
+  assert.deepEqual(verdi(14), ["0", "3"]);
+  assert.deepEqual(verdi(20), []);
+  assert.deepEqual(topRaises(activeUvmObjections(events, at(14)).keys()), []);
+});
+
+const uvmObjectionRepeatFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTION_REPEAT;
+const uvmObjectionLegacyRepeatFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTION_LEGACY_REPEAT;
+test("legacy FSDB objection history uses ordered same-tick IDs at a recorded phase restart", {
+  skip: !uvmObjectionLegacyRepeatFixture,
+}, () => {
+  const { hasOrderedUvmObjectionLifecycle, uvmObjectionStreams, verdiActiveUvmObjectionRows } = require("../dist/verification-uvm-history");
+  const root = path.resolve(uvmObjectionLegacyRepeatFixture);
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [catalog, phases] = callTraceMcp(root, [
+    ["wave_events", { ...file, streamsOnly: true }],
+    ["wave_events", { ...file, stream: "$trans_root.UVM.PHASE_TRACE.PH_TRC_[alpha]" }],
+  ]);
+  const { attributes } = phases.events.find(event => event.attributes.phase === "main");
+  const stream = uvmObjectionStreams(catalog.transactionStreams, attributes).find(link => link.exact).stream;
+  const [{ events }] = callTraceMcp(root, [["wave_events", { ...file, stream }]]);
+  assert.equal(hasOrderedUvmObjectionLifecycle(events), false);
+  const at = ns => BigInt(ns) * 1000000n;
+  const labels = rows => [...rows].map(row => row.attributes.description);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(3), phases.events)), ["worker"]);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(4), phases.events)), ["reentered main"]);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(5), phases.events)), ["reentered main"]);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(7), phases.events)), []);
+  const corrupt = events.map(event => event.tick === "4" && event.message === "raised" ? {
+    ...event, nativeTransaction: { ...event.nativeTransaction, id: "unknown" },
+  } : event);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(corrupt, at(4), phases.events)), []);
+});
+
+test("a same-tick objection phase restart retains the new execution's raise", {
+  skip: !uvmObjectionRepeatFixture,
+}, () => {
+  const { activeUvmObjections, uvmObjectionStreams, verdiActiveUvmObjectionRows } = require("../dist/verification-uvm-history");
+  const root = path.resolve(uvmObjectionRepeatFixture);
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [catalog, phases] = callTraceMcp(root, [
+    ["wave_events", { ...file, streamsOnly: true }],
+    ["wave_events", { ...file, stream: "$trans_root.UVM.PHASE_TRACE.PH_TRC_[alpha]" }],
+  ]);
+  const { attributes } = phases.events.find(event => event.attributes.phase === "main");
+  const stream = uvmObjectionStreams(catalog.transactionStreams, attributes).find(link => link.exact).stream;
+  const [{ events }] = callTraceMcp(root, [["wave_events", { ...file, stream }]]);
+  const sameTick = events.filter(event => event.tick === "4");
+  const end = sameTick.findIndex(event => event.attributes.action === "phase_ended");
+  const restart = sameTick.findIndex(event => event.attributes.description === "reentered main");
+  assert.ok(end >= 0 && restart > end);
+  assert.ok(phases.events.some(event => event.tick === "4" && event.attributes.inst_id === attributes.inst_id &&
+    event.message === "DONE: main"));
+  const at = ns => BigInt(ns) * 1000000n;
+  const labels = rows => [...rows].map(row => row.attributes.description);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(3), phases.events)), ["worker"]);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(4), phases.events)), ["reentered main"]);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(5), [])), ["reentered main"]);
+  assert.deepEqual(labels(activeUvmObjections(events, at(4)).keys()), ["reentered main"]);
+  assert.deepEqual(labels(verdiActiveUvmObjectionRows(events, at(7), phases.events)), []);
+});
+
+const uvmObjectionClearFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTION_CLEAR;
+test("active UVM objections distinguish a phase jump from an explicit clear in the same tick", {
+  skip: !uvmObjectionClearFixture,
+}, () => {
+  const { activeUvmObjections, uvmObjectionStreams } = require("../dist/verification-uvm-history");
+  const root = path.resolve(uvmObjectionClearFixture);
+  const file = { path: "novas.fsdb", kind: "transaction" };
+  const [catalog, ...histories] = callTraceMcp(root, [
+    ["wave_events", { ...file, streamsOnly: true }],
+    ...["alpha", "beta"].map(domain => ["wave_events", {
+      ...file, stream: "$trans_root.UVM.PHASE_TRACE.PH_TRC_[" + domain + "]",
+    }]),
+  ]);
+  const scopes = histories.map(history => {
+    const { attributes } = history.events.find(event =>
+      event.attributes.phase === "main" && event.message.startsWith("STRT:"));
+    return uvmObjectionStreams(catalog.transactionStreams, attributes).find(link => link.exact).stream;
+  });
+  const [alpha, beta] = callTraceMcp(root, scopes.map(stream => ["wave_events", { ...file, stream }]));
+  for (const [recording, reason] of [
+    [alpha, "Phase ended prematurely"],
+    [beta, "Object 'uvm_test_top.beta_worker' cleared objection counts for main_objection"],
+  ]) {
+    const clears = recording.events.filter(event => event.attributes.action === "cleared");
+    assert.equal(clears.length, 1);
+    assert.equal(clears[0].tick, "2");
+    assert.equal(clears[0].attributes.description, reason);
+    assert.equal(clears[0].attributes.total, 0);
+    assert.deepEqual([...activeUvmObjections(recording.events, 1999999n).values()], [1]);
+    assert.equal(activeUvmObjections(recording.events, 2000000n).size, 0);
+  }
+  const anotherPhaseStillActive = [...alpha.events, ...beta.events.filter(event =>
+    event.attributes.action !== "cleared")];
+  const remaining = [...activeUvmObjections(anotherPhaseStillActive, 2000000n)];
+  assert.deepEqual(remaining.map(([event, count]) => [event.attributes.domain, count]), [["beta", 1]]);
 });
 
 const uvmFactoryFixture = process.env.WAVE_TEST_VCS_UVM_FACTORY;

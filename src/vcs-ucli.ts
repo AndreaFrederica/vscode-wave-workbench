@@ -22,6 +22,7 @@ const quote = (text: string) => '"' + text.replace(/[\\$"[\]{}]/g, "\\$&") + '"'
 const time = /^\d{1,30}(?:\.\d{1,15})?(?:fs|ps|ns|us|ms|s)$/;
 const signalPath = /^[\w$.[\]-]+$/;
 const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\0])*")\]|\.[\w$]+)+)$/;
+export const isVcsReadPath = (value: string) => readPath.test(value);
 const routinePath = /^(?=.*\w)[\w$.[\]:\\ -]+$/;
 const qualifiedObjectId = /^[^\0\r\n{}]+ @\d+$/;
 const objectConstructorPath = /^(?=.*\w)[\w$.[\]:\\ #(),-]+$/;
@@ -688,7 +689,12 @@ export class VcsUcliSession {
         break;
       }
       case "objectIdentity":
-        return { action, output: await this.bindObjectId(arg("path", signalPath), operation) ?? "" };
+        return { action, output: await this.bindObjectId(arg("path", readPath), operation) ?? "" };
+      case "objectClass": {
+        const identity = await this.bindObjectId(arg("path", readPath), operation);
+        const constructor = identity && objectConstructor(identity);
+        return { action, output: JSON.stringify({ identity, constructor: constructor && constructor.stackName + " " }) };
+      }
       case "variables":
         command =
           "show" + (args.path === undefined ? "" : " " + quote(arg("path", signalPath))) +
@@ -736,7 +742,7 @@ export class VcsUcliSession {
         break;
       }
       case "declaration": {
-        const path = quote(arg("path", signalPath));
+        const path = quote(arg("path", readPath));
         command = `set location [lindex [show ${path} -where] 1]; ` +
           `list [binary encode hex [encoding convertto utf-8 [lindex $location 0]]] [lindex $location 1]`;
         break;
@@ -754,7 +760,7 @@ export class VcsUcliSession {
         break;
       }
       case "objectMembers": {
-        const path = arg("path", signalPath);
+        const path = arg("path", readPath);
         const objectId = await this.bindObjectId(path, operation).catch(() => undefined);
         const constructor = objectId && objectConstructor(objectId);
         const scope = constructor ? constructor.stackName + " " : "";
@@ -768,6 +774,18 @@ export class VcsUcliSession {
             if {[catch {llength $row} count]} { continue };
             if {$count == 4} { dict set members [lindex $row 0] $row };
             set row {};
+          };
+          if {$constructor ne "" && [string first {.m_children[} $path] >= 0} {
+            foreach row [split [show $constructor -variables -type -limit 128] "\\n"] {
+              if {[catch {lassign $row name type}] || $name ne "this"} { continue };
+              foreach field [lrange [lindex $type end] 0 127] {
+                set name [lindex $field 0];
+                if {![regexp {^[a-zA-Z_$][a-zA-Z0-9_$]*$} $name] || [dict exists $members $name]} { continue };
+                set member "$path.$name";
+                if {[catch {get $member -radix decimal} value]} { continue };
+                dict set members $name [list $name $value [lrange $field 1 end] $member];
+              }
+            }
           };
           if {$depth >= 0 && $constructor ne ""} {
             set readClass {{constructor} {

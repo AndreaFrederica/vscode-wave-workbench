@@ -399,6 +399,30 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 安装辅助包后，在线 phase 列表还显示可读取的 objection 总数。若使用 VCS 和 Verdi-aware FSDB 录制，在编译时加入 `+define+WAVE_WORKBENCH_UVM_OBJECTION_FSDB`，运行时启用 `+UVM_VERDI_TRACE=UVM_AWARE +UVM_PHASE_TRACE`。**Browse Recorded UVM History** 可从 phase 实例进入该实例的 objection 历史，也可从 objection 返回所属 phase。同名 phase 的历史依据录波中的实例 ID 关联。旧录波若只有按 phase 名称记录的 objection stream，历史菜单会标为共享流。
 
+在历史列表选择 **Filter history by attribute**，再选已有字段和值。连续添加的条件同时生效。例如在 phase 历史筛选 `State=DONE`，或在 objection 历史同时筛选 `action=raised` 和 `target`。**Clear history filters** 恢复当前列表的全部已读取记录。选择 objection 后可从录制的调用栈打开源码。用 `+UVM_VERDI_TRACE=UVM_AWARE+COMPWAVE` 录制组件时，还可打开同一 FSDB 记录的源组件、类名和对象 ID。
+
+历史筛选中的 `Time`、`Begin Time` 和 `End Time` 使用 FSDB 的精确物理时间。在可读取完整记录的实例 objection 流中，先将波形光标 A 放到关心的 tick，再选择 **Active objections at waveform cursor**。列表显示各源对象尚未释放的 raise 及剩余次数。传播记录保留在完整历史中。**Show all objection records** 可恢复完整历史。
+
+辅助包会记录有未释放 objection 时的 phase 清理，也会记录能收到 `OBJTN_CLEAR` 报告的显式清零。历史中选择 `cleared` 可查看原因及调用栈。波形光标移到该 tick 后，活动列表清零，其他 phase 实例继续独立显示。
+
+若 FSDB 同时记录了所属 phase 的历史，可用 **Verdi active objection rows at waveform cursor** 核对 Verdi 的活动行。一条源对象的 drop 在该视图中隐藏该对象最近的 raise。更早的 raise 可能在源对象计数已归零后继续显示，随后在 phase 完成或清零时消失。查看实际剩余次数时使用 **Active objections at waveform cursor**。
+
+新版辅助包在同一 objection 流记录 phase 结束和清零的发生顺序。一个 phase 实例在同一 tick 结束并重新进入时，活动视图保留新一轮的 raise。旧 FSDB 使用独立录制的 phase 历史作为结束边界。对于明确记录了同一实例重新进入的 tick，Workbench 可根据严格递增且互异的 VCS 事务 ID 推断跨流顺序。
+
+在暂停的 VCS `launch.json` 会话中，从 objection 记录选择 **Inspect live source component** 可按组件全名查看当前 UVM 实例、动态类和成员值。选择标量成员可打开它的声明。**Go to live source class declaration** 打开当前动态类的声明。录波和当前运行之间以组件全名对应，成员值来自当前暂停位置。
+
+离线查看带 COMPWAVE 的 FSDB 时，从 objection 选择 **Go to recorded source class declaration**，也可从对象 ID 记录选择 **Go to recorded class declaration**。Workbench 使用录制的动态类全名和调用栈中的源码路径，并应用工程的源码路径映射。若调用栈中的文件无法定位声明，可选择包含完整类作用域的源码文件。
+
+类定义经字面路径的 `include` 引入时，Workbench 沿引用保留外层包或模块的作用域，跳到声明所在的头文件。工程配置了仿真 filelist 或 Vide 构建清单时，也可从其中的源文件和 include 目录查找。
+
+离线类导航使用工程的编译宏及源码中的对象式宏，处理 `ifdef`、`ifndef`、`elsif`、`else` 和 `endif`。include 路径或类名由对象式宏给出时，仍可跳到原文件中的声明。
+
+工程指定编译单元时，类导航按单元读取编译宏和 include 目录。源文件中的宏定义在同一编译单元内按文件顺序传递。类名可以使用带简单参数和 token 拼接的宏。
+
+类声明使用带默认值或嵌套实参的宏时，导航保留原文件位置。整个类由宏生成时，跳到宏的调用行。
+
+离线录波带匹配的 `.wave-build.json` 时，Workbench 优先打开源码链的 SHA-256 与录波构建一致的声明。校验覆盖定位到声明前读取的编译单元源文件及 include 文件。候选源码有变动、缺少指纹或 include 无法解析时，导航菜单显示对应状态。
+
 在标准 `launch.json` 中使用 `"type": "wave-workbench-live"`、`"request": "launch"` 和 `"backend": "vcs-ucli"`，将 `program` 指向带反向调试选项的 `simv`。启动后可用 VS Code 的反向单步和反向继续，用 **VCS Simulation Checkpoints** 创建、查看及恢复检查点，也可从 RTL 源码位置执行 **Reverse Simulation to Source Line**。
 
 在 VCS 启动配置中启用 `"vcsUndoHistory": true` 后，从命令面板调用 **Undo Last Simulation Command** 和 **Redo Last Simulation Command**。Workbench 用 VCS 原生检查点保留当前会话最近八次移动及对应断点状态，同一 tick 内也能回到已保存的不同位置。开启此功能会保留可前向恢复的 VCS 检查点。撤销后执行新的仿真移动，会从当前位置记录新分支。正向运行可能先停在 VCS 报告的旧 active point。 保存仿真检查点时会同时保存撤销和重做位置。恢复配置继续启用 `vcsUndoHistory`，即可从保存时的位置使用两侧仍可恢复的记录。

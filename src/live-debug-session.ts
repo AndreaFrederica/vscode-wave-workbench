@@ -528,6 +528,7 @@ export function createLiveDebugSession(
     }),
     vscode.commands.registerCommand("waveWorkbench.vcsGoToDeclaration", async (selection?: {
       sessionId?: string;
+      classDeclaration?: boolean;
       container?: { variablesReference?: number; expression?: string };
       variable?: { evaluateName?: string; variablesReference?: number };
     }) => {
@@ -538,6 +539,7 @@ export function createLiveDebugSession(
         if ((!memberPath && !reference) || selection?.sessionId !== session.id) return;
         const result = await session.customRequest("waveVcsDeclaration", selection.container ? {
           memberPath,
+          classDeclaration: selection.classDeclaration,
           variablesReference: reference || selection.container.variablesReference,
           watchExpression: selection.container.expression,
         } : { watchExpression: memberPath?.trim() }) as { file: string; line: number; className?: string };

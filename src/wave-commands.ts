@@ -25,7 +25,11 @@ import {
   readVerificationEvents,
   type VerificationEvent,
 } from "./verification-events";
-import { uvmFactoryTypePair, uvmHistoryStream, uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity } from "./verification-uvm-history";
+import {
+  activeUvmObjections, hasOrderedUvmObjectionLifecycle, uvmComponentCreationStream, uvmComponentObjectIdStream,
+  recordedUvmClassSourceLocations, uvmFactoryTypePair, uvmHistoryStream, type RecordedUvmCompilationUnit,
+  uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
+} from "./verification-uvm-history";
 import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
 import { rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
@@ -72,6 +76,8 @@ import { cursorRange, parseWaveTick, type WaveTick } from "./shared/wave-tick";
 import type { createWaveDecoders } from "./wave-decoders";
 import { basename, dirname, resolve } from "node:path";
 import { resolveBoundSource } from "./rtl-project-binding";
+import { readSimulationFilelist } from "./vide-project-config";
+import { readAdjacentTraceBuildManifest, readTraceBuildManifest } from "./rtl-build-verification";
 
 import type { GetViewer, ReportError } from "./wave-extension-types";
 import type { Viewer } from "./viewer";
@@ -293,6 +299,143 @@ export function registerWaveCommands(
     );
   }
 
+  async function pickUvmHistoryEvent(
+    viewer: Viewer,
+    events: readonly VerificationEvent[],
+    title: string,
+    coverage: string,
+    allowActiveObjections: boolean,
+    recordingFile: string,
+    streams?: readonly string[],
+  ): Promise<VerificationEvent | undefined> {
+    type Attribute = NonNullable<VerificationEvent["attributes"]>[string];
+    const rows = events.map(event => {
+      const attributes = new Map(Object.entries(event.attributes ?? {}));
+      if (event.uvmHistory?.kind === "phase") {
+        const state = /^([A-Z_]+):/.exec(event.message ?? "")?.[1];
+        if (state) attributes.set("State", state === "STRT" ? "STARTED" : state);
+      }
+      const subject = event.uvmHistory?.subject;
+      const source = event.attributes?.source;
+      const nativeTime = event.nativeTime;
+      if (nativeTime) {
+        const physicalTime = (tick: string) => String(BigInt(tick) * BigInt(nativeTime.scaleFs)) + " fs";
+        attributes.set(event.uvmHistory?.kind === "phase" ? "Time" : "Begin Time", physicalTime(nativeTime.start));
+        if (event.uvmHistory?.kind !== "phase")
+          attributes.set("End Time", nativeTime.end === undefined ? "Open" : physicalTime(nativeTime.end));
+      }
+      return {
+        label: (event.tick ?? "Untimed") + " · " + (event.message || subject || event.kind),
+        description: typeof source === "string" ? source : subject,
+        detail: [
+          [...attributes].map(([key, value]) => key + "=" + value).join(", "),
+          nativeTime && nativeTime.start + " → " + (nativeTime.end ?? "Open") + " × " + nativeTime.scaleFs + " fs",
+          "Record " + event.record,
+        ].filter(Boolean).join(" · "),
+        attributes,
+        event,
+      };
+    });
+    const filters = new Map<string, Attribute>();
+    const filter = { label: "Filter history by attribute" };
+    const clear = { label: "Clear history filters" };
+    const enableActive = { label: "Active objections at waveform cursor" };
+    const enableVerdi = { label: "Verdi active objection rows at waveform cursor" };
+    const disableActive = { label: "Show all objection records" };
+    const canShowActive = allowActiveObjections && viewer.meta.axis !== "frequency" &&
+      viewer.meta.axis !== "sweep" && rows.some(row => row.event.uvmHistory?.phaseId !== undefined);
+    const orderedLifecycle = canShowActive && hasOrderedUvmObjectionLifecycle(events);
+    const ownerStream = canShowActive && !orderedLifecycle ? streams?.find(stream => {
+      const info = uvmHistoryStream(stream);
+      return info?.kind === "phase" && info.subject === events[0]?.attributes?.domain;
+    }) : undefined;
+    let active: ReturnType<typeof activeUvmObjections> | undefined;
+    let verdiRows: Set<VerificationEvent> | undefined;
+    let phases: VerificationEvent[] | undefined;
+    let activeAt: string | undefined;
+    while (!viewer.disposed) {
+      const conditions = [...filters];
+      const visible = active ?? verdiRows;
+      const matching = rows.filter(row => (!visible || visible.has(row.event)) &&
+        conditions.every(([key, value]) => row.attributes.get(key) === value));
+      const attributes = new Map<string, Set<Attribute>>();
+      for (const row of matching) {
+        for (const [key, value] of row.attributes) {
+          if (filters.has(key)) continue;
+          const values = attributes.get(key) ?? new Set<Attribute>();
+          values.add(value);
+          attributes.set(key, values);
+        }
+      }
+      const choice = await vscode.window.showQuickPick<vscode.QuickPickItem & { event?: VerificationEvent }>([
+        ...(canShowActive && !active ? [enableActive] : []),
+        ...((ownerStream || orderedLifecycle) && !verdiRows ? [enableVerdi] : []),
+        ...(visible ? [disableActive] : []),
+        ...(attributes.size ? [filter] : []),
+        ...(filters.size ? [clear] : []),
+        ...matching.map(row => active ? {
+          ...row,
+          description: [row.description, "Remaining " + active.get(row.event)].filter(Boolean).join(" · "),
+        } : row),
+      ], {
+        title,
+        matchOnDescription: true,
+        matchOnDetail: true,
+        placeHolder: [activeAt, matching.length + " of " + events.length + " events",
+          ...conditions.map(([key, value]) => key + "=" + JSON.stringify(value)), coverage]
+          .filter(Boolean).join(" · "),
+      });
+      if (!choice || viewer.disposed) return;
+      if (choice.event) return choice.event;
+      if (choice === enableActive || choice === enableVerdi) {
+        const view: WaveState = await viewer.ui("snapshot");
+        const cursor = parseWaveTick(view.cursorA);
+        if (cursor === undefined) {
+          void vscode.window.showInformationMessage("Place waveform cursor A at a time tick first.");
+          continue;
+        }
+        const cursorFs = cursor * femtosecondsPerTick(viewer.meta.scale);
+        if (choice === enableVerdi) {
+          if (!phases && ownerStream) {
+            const history = await readVerificationEvents(recordingFile, {
+              backend: createVerificationBackend, kind: "transaction", transactionQuery: { stream: ownerStream },
+            }, AbortSignal.timeout(30000));
+            if (history.truncated || history.invalid) {
+              void vscode.window.showInformationMessage("The recorded phase history is incomplete.");
+              continue;
+            }
+            phases = history.events;
+          }
+          active = undefined;
+          verdiRows = verdiActiveUvmObjectionRows(events, cursorFs, phases ?? []);
+          activeAt = "Verdi rows at " + cursor + " × " + viewer.meta.scale;
+        } else {
+          verdiRows = undefined;
+          active = activeUvmObjections(events, cursorFs);
+          activeAt = "Active at " + cursor + " × " + viewer.meta.scale;
+        }
+        continue;
+      }
+      if (choice === disableActive) {
+        active = undefined;
+        verdiRows = undefined;
+        activeAt = undefined;
+        continue;
+      }
+      if (choice === clear) {
+        filters.clear();
+        continue;
+      }
+      const key = await vscode.window.showQuickPick([...attributes.keys()].sort(), {
+        title: "Recorded history attribute",
+      });
+      if (key === undefined || viewer.disposed) continue;
+      const values = [...(attributes.get(key) ?? [])].map(value => ({ label: JSON.stringify(value), value }));
+      const selected = await vscode.window.showQuickPick(values, { title: "Filter by " + key });
+      if (selected) filters.set(key, selected.value);
+    }
+  }
+
   async function browseNativeTransaction(
     viewer: Viewer,
     recording: Awaited<ReturnType<typeof readVerificationEvents>>,
@@ -322,6 +465,7 @@ export function registerWaveCommands(
         : undefined;
       const objectionStreams = phaseIdentity && uvmStreams
         ? uvmObjectionStreams(uvmStreams, current.attributes) : [];
+      const phaseName = String(current.attributes?.phase ?? "");
       const recordedObjection = current.uvmHistory?.phaseId;
       const ownerIdentity = recordedObjection === String(current.attributes?.phase_id)
         ? uvmPhaseIdentity(current.attributes) : undefined;
@@ -339,7 +483,9 @@ export function registerWaveCommands(
         timeline?: true;
         frame?: { file: string; line: number };
         phaseBreakpoint?: true;
-        uvmRelated?: { stream: string; identity?: string; title: string };
+        liveSource?: "members" | "class";
+        recordedClass?: string;
+        uvmRelated?: { stream: string; matches?: (event: VerificationEvent) => boolean; title: string };
       })[] = [];
       for (const [boundary, tick] of [["start", current.tick], ["end", current.endTick]]) {
         if (tick !== undefined &&
@@ -385,13 +531,44 @@ export function registerWaveCommands(
         items.push({
           label: exact ? "Browse objections for this phase instance" : "Browse shared objection stream by phase name",
           description: uvmHistoryStream(objectionStream)?.subject,
-          uvmRelated: { stream: objectionStream, identity: exact ? phaseIdentity : undefined,
-            title: exact ? "Phase instance objections" : "Shared objection stream" },
+          uvmRelated: { stream: objectionStream,
+            matches: exact ? event => uvmPhaseIdentity(event.attributes) === phaseIdentity : undefined,
+            title: (exact ? "Phase instance objections" : "Shared objection stream") + " · " + phaseName },
         });
       if (ownerStream && ownerIdentity) items.push({
         label: "Browse the owning phase instance",
-        uvmRelated: { stream: ownerStream, identity: ownerIdentity, title: "Owning phase transitions" },
+        uvmRelated: { stream: ownerStream,
+          matches: event => uvmPhaseIdentity(event.attributes) === ownerIdentity,
+          title: "Owning phase transitions · " + phaseName },
       });
+      const source = current.attributes?.source;
+      if (current.uvmHistory?.kind === "objection" && typeof source === "string" && source) {
+        if (active?.type === liveDebugType && active.configuration.backend === "vcs-ucli") {
+          items.push(
+            { label: "Inspect live source component", description: source, liveSource: "members" },
+            { label: "Go to live source class declaration", description: source, liveSource: "class" },
+          );
+        }
+        if (uvmStreams?.includes(uvmComponentCreationStream)) items.push({
+          label: "Browse recorded source component",
+          description: source,
+          uvmRelated: { stream: uvmComponentCreationStream, matches: event => event.attributes?.full_name === source,
+            title: "Recorded component · " + source },
+        });
+        if (uvmStreams?.includes(uvmComponentObjectIdStream)) items.push({
+          label: "Browse recorded source class and object ID",
+          description: source,
+          uvmRelated: { stream: uvmComponentObjectIdStream, matches: event => event.message === source,
+            title: "Recorded class and object ID · " + source },
+        });
+        if (uvmStreams?.includes(uvmComponentObjectIdStream)) items.push({
+          label: "Go to recorded source class declaration",
+          description: source,
+          recordedClass: source,
+        });
+      }
+      if (stream === uvmComponentObjectIdStream && current.message && current.attributes?.component_class)
+        items.push({ label: "Go to recorded class declaration", recordedClass: current.message });
       for (const boundary of ["begin", "end"] as const) {
         for (const frame of callStacks?.[boundary] ?? []) {
           items.push({
@@ -422,7 +599,14 @@ export function registerWaveCommands(
         matchOnDescription: true,
       });
       if (!choice || viewer.disposed) return;
-      if (choice.related) {
+      if (choice.recordedClass) {
+        await openRecordedUvmClass(viewer, recording.filename, current, choice.recordedClass, uvmStreams);
+        return;
+      }
+      if (choice.liveSource && active && source && vscode.debug.activeDebugSession === active) {
+        await inspectUvmSourceComponent(active, String(source), choice.liveSource === "class");
+        return;
+      } else if (choice.related) {
         current = choice.related;
         if (!details.events.includes(current)) details = recording;
       } else if (choice.transactionId !== undefined) {
@@ -438,7 +622,7 @@ export function registerWaveCommands(
         void vscode.window.showInformationMessage("Set a VCS breakpoint at phase entry.");
         return;
       } else if (choice.uvmRelated) {
-        const { stream: relatedStream, identity, title: relatedTitle } = choice.uvmRelated;
+        const { stream: relatedStream, matches, title: relatedTitle } = choice.uvmRelated;
         const history = await readVerificationEvents(recording.filename, {
           backend: createVerificationBackend,
           kind: "transaction",
@@ -446,27 +630,19 @@ export function registerWaveCommands(
           transactionQuery: { stream: relatedStream },
         }, AbortSignal.timeout(30000));
         if (viewer.disposed) return;
-        const related = identity
-          ? history.events.filter(event => uvmPhaseIdentity(event.attributes) === identity)
-          : history.events;
+        const related = matches ? history.events.filter(matches) : history.events;
         if (!related.length) {
           void vscode.window.showInformationMessage(history.truncated
-            ? "The requested phase records are outside the loaded portion of this stream."
-            : "This recording has no matching records for that phase instance.");
+            ? "No linked records in the loaded portion of this stream."
+            : "No linked records in this recording.");
           continue;
         }
-        const event = await vscode.window.showQuickPick(related.map(event => ({
-          label: (event.tick ?? "Untimed") + " · " + event.message,
-          description: String(event.attributes?.source ?? ""),
-          event,
-        })), {
-          title: relatedTitle + " · " + String(current.attributes?.phase),
-          matchOnDescription: true,
-          placeHolder: history.truncated ? "Recording truncated" : undefined,
-        });
+        const event = await pickUvmHistoryEvent(viewer, related, relatedTitle,
+          history.truncated ? "Recording truncated" : "", !history.truncated && !history.invalid,
+          recording.filename, uvmStreams);
         if (viewer.disposed) return;
         if (event) {
-          current = event.event;
+          current = event;
           details = history;
           scope = { stream: relatedStream };
           for (const row of history.events)
@@ -498,6 +674,212 @@ export function registerWaveCommands(
       } else if (choice.tick !== undefined) {
         viewer.panel.reveal(viewer.panel.viewColumn, true);
         await editWaveView(viewer, { action: "cursor", tick: choice.tick, reveal: true }, AbortSignal.timeout(30000));
+        return;
+      }
+    }
+  }
+
+  async function openRecordedUvmClass(
+    viewer: Viewer,
+    filename: string,
+    current: VerificationEvent,
+    component: string,
+    streams?: readonly string[],
+  ) {
+    const operation = AbortSignal.timeout(30000);
+    const load = async (stream: string) => {
+      const history = await readVerificationEvents(filename, {
+        backend: createVerificationBackend, kind: "transaction", transactionQuery: { stream },
+      }, operation);
+      if (history.truncated) throw Error("The recorded UVM component history exceeds the read limit.");
+      return history.events;
+    };
+    const [objects, creations] = await Promise.all([
+      current.path === uvmComponentObjectIdStream ? [current] : load(uvmComponentObjectIdStream),
+      streams?.includes(uvmComponentCreationStream) ? load(uvmComponentCreationStream) : [],
+    ]);
+    if (viewer.disposed) return;
+    const matching = objects.filter(event => event.message === component);
+    const classes = [...new Set(matching.flatMap(event =>
+      typeof event.attributes?.component_class === "string" ? [event.attributes.component_class] : []))];
+    if (classes.length !== 1)
+      throw Error(classes.length ? "The recording has multiple dynamic classes for " + component + "." :
+        "No dynamic class was recorded for " + component + ".");
+    const [className] = classes;
+    const files = new Set<string>();
+    for (const event of [current, ...matching, ...creations.filter(row => row.attributes?.full_name === component)]) {
+      const stacks = event.nativeTransaction?.callStacks;
+      for (const frame of [...(stacks?.begin ?? []), ...(stacks?.end ?? [])]) {
+        if (/\.(?:svh?|vh?)$/i.test(frame.file)) files.add(verificationSource(viewer, filename, frame.file));
+      }
+    }
+    const documents = new Map<string, Promise<vscode.TextDocument | undefined>>();
+    const documentFor = (file: string) => {
+      let document = documents.get(file);
+      if (!document) {
+        document = Promise.resolve(vscode.workspace.openTextDocument(vscode.Uri.file(file)))
+          .catch(() => undefined);
+        documents.set(file, document);
+      }
+      return document;
+    };
+    const project = viewer.document.traceProject;
+    const selectedManifest = project && "videManifest" in project
+      ? await readTraceBuildManifest(project.videManifest).catch(() => undefined) : undefined;
+    const matchingSelected = selectedManifest &&
+      selectedManifest.waveformSha256 === await waveformHash(filename);
+    const recordingManifest = matchingSelected ? selectedManifest :
+      await readAdjacentTraceBuildManifest(filename).catch(() => undefined);
+    const sourceHashes = new Map<string, Set<string>>();
+    for (const { path, sha256 } of recordingManifest?.files ?? []) {
+      for (const candidate of [path, verificationSource(viewer, filename, path)]) {
+        const hashes = sourceHashes.get(candidate) ?? new Set<string>();
+        hashes.add(sha256);
+        sourceHashes.set(candidate, hashes);
+      }
+    }
+    const includeDirectories: string[] = [];
+    const projectSources: string[] = [];
+    const defines: string[] = [];
+    let units: RecordedUvmCompilationUnit[] = [];
+    const bindUnits = (groups?: string[][], options?: { defines?: string[]; include_dirs?: string[] }[]) =>
+      (groups ?? []).map((files, index) => ({
+        files, defines: options?.[index]?.defines, includeDirectories: options?.[index]?.include_dirs,
+      }));
+    if (project && "filelist" in project) {
+      const manifest = await readSimulationFilelist(project.filelist, project.workingDirectory).catch(() => undefined);
+      includeDirectories.push(...(manifest?.includeDirectories ?? []), project.workingDirectory);
+      if (manifest) {
+        projectSources.push(...manifest.sources.map(source => source.path));
+        defines.push(...manifest.defines);
+        units = bindUnits(manifest.compilationUnits, manifest.compilationUnitOptions);
+      }
+    } else {
+      const manifest = recordingManifest ?? selectedManifest;
+      if (manifest) {
+        includeDirectories.push(...manifest.include_dirs);
+        projectSources.push(...manifest.roots);
+        defines.push(...manifest.defines);
+        units = bindUnits(manifest.compilation_units, manifest.compilation_unit_options);
+      }
+    }
+    const locate = async (roots: readonly string[]) => {
+      const positions = await recordedUvmClassSourceLocations(
+        roots, className, async file => (await documentFor(file))?.getText(),
+        async (include, parent, unitDirectories) => {
+          const binding = viewer.document.rtlBinding;
+          const paths = [resolve(dirname(parent), include),
+            ...unitDirectories.map(directory => resolve(directory, include)),
+            ...includeDirectories.map(directory => resolve(directory, include)),
+            ...(binding ? [resolve(binding.testbenchRoot, include)] : [])];
+          for (const candidate of new Set(paths))
+            if (await documentFor(candidate)) return candidate;
+        }, operation, defines, units,
+      );
+      return (await Promise.all(positions.map(async ({ file, offset, sourceFiles, unresolvedIncludes }) => {
+        const document = await documentFor(file);
+        return document && { document, position: document.positionAt(offset), sourceFiles, unresolvedIncludes };
+      }))).filter(location => location !== undefined);
+    };
+    const archivedRoots = recordingManifest?.roots ?? [];
+    let locations = await locate([...new Set([...files, ...archivedRoots])]);
+    if (!locations.length && projectSources.length) locations = await locate(projectSources);
+    if (viewer.disposed) return;
+    if (!locations.length) {
+      const selected = await vscode.window.showOpenDialog({
+        title: "Choose source for " + className, canSelectMany: false, filters: { SystemVerilog: ["sv", "svh", "v", "vh"] },
+      });
+      if (!selected?.length || viewer.disposed) return;
+      locations = await locate([selected[0].fsPath]);
+      if (!locations.length) throw Error("No declaration matching " + className + " in the selected source.");
+    }
+    const checks = new Map<string, Promise<"matches" | "differs" | "unknown">>();
+    const checkFile = (file: string) => {
+      let check = checks.get(file);
+      if (!check) {
+        check = (async () => {
+          const expected = sourceHashes.get(file);
+          if (!expected) return "unknown";
+          const document = await documentFor(file);
+          if (!document) return "unknown";
+          if (document.isDirty) return "differs";
+          const hash = await waveformHash(file).catch(() => undefined);
+          return hash === undefined ? "unknown" : expected.has(hash) ? "matches" : "differs";
+        })();
+        checks.set(file, check);
+      }
+      return check;
+    };
+    const candidates = await Promise.all(locations.map(async location => {
+      const path = location.document.uri.fsPath;
+      const results = await Promise.all(location.sourceFiles.map(file => checkFile(file)));
+      const differences = location.sourceFiles.filter((_, index) => results[index] === "differs");
+      const matchesRecording = !location.unresolvedIncludes?.length && results.every(result => result === "matches");
+      const detail = matchesRecording ? "Source chain matches the recording build" : differences.length
+        ? "Source differs from the recording build · " + differences.map(file => basename(file)).join(", ")
+        : recordingManifest && location.unresolvedIncludes?.length
+          ? "Unresolved includes · " + location.unresolvedIncludes.join(", ")
+          : recordingManifest ? "Source chain hashes unavailable" : undefined;
+      const rank = matchesRecording ? 2 : differences.length ? 0 : 1;
+      return { label: className, description: path + ":" + (location.position.line + 1), detail, location, matchesRecording, rank };
+    }));
+    const unique = new Map<string, (typeof candidates)[number]>();
+    for (const candidate of candidates) {
+      const key = JSON.stringify([candidate.location.document.uri.fsPath, candidate.location.position]);
+      if ((unique.get(key)?.rank ?? -1) < candidate.rank) unique.set(key, candidate);
+    }
+    const verified = [...unique.values()].filter(candidate => candidate.matchesRecording);
+    const preferred = verified.length ? verified : [...unique.values()];
+    const chosen = preferred.length === 1 && (verified.length || !recordingManifest)
+      ? preferred[0].location
+      : (await vscode.window.showQuickPick(preferred, {
+          title: "Recorded class declaration", matchOnDetail: true,
+        }))?.location;
+    if (!chosen || viewer.disposed) return;
+    await vscode.window.showTextDocument(chosen.document, { selection: new vscode.Range(chosen.position, chosen.position) });
+  }
+
+  async function inspectUvmSourceComponent(session: vscode.DebugSession, name: string, classOnly: boolean) {
+    const component: { instanceId: string; identity?: string; variablesReference: number; tick: string; scale: string } =
+      await session.customRequest("waveVcsUvmComponent", { name });
+    const goToDeclaration = (variable: { evaluateName?: string; variablesReference: number }, classDeclaration = false) =>
+      vscode.commands.executeCommand("waveWorkbench.vcsGoToDeclaration", {
+        sessionId: session.id, container: {}, variable, classDeclaration,
+      });
+    if (classOnly) {
+      await goToDeclaration(component, true);
+      return;
+    }
+    type Member = { name: string; value: string; evaluateName?: string; variablesReference: number };
+    const stack = [{ label: name, variablesReference: component.variablesReference }];
+    const classItem = { label: "Go to Class Declaration" };
+    const back = { label: "$(arrow-left) Back" };
+    while (stack.length && vscode.debug.activeDebugSession === session) {
+      const { label, variablesReference } = stack[stack.length - 1];
+      const { variables } = await session.customRequest("variables", { variablesReference }) as { variables: Member[] };
+      const choice = await vscode.window.showQuickPick<vscode.QuickPickItem & { member?: Member }>([
+        ...(stack.length === 1 && component.identity ? [classItem] : []),
+        ...variables.map(member => ({ label: member.name, description: member.value, member })),
+        ...(stack.length > 1 ? [back] : []),
+      ], {
+        title: "VCS UVM Object · " + label,
+        placeHolder: [component.identity, "UVM instance " + component.instanceId,
+          component.tick + " × " + component.scale].filter(Boolean).join(" · "),
+        matchOnDescription: true,
+      });
+      if (!choice || vscode.debug.activeDebugSession !== session) return;
+      if (choice === classItem) {
+        await goToDeclaration(component, true);
+        return;
+      }
+      if (choice === back) {
+        stack.pop();
+        continue;
+      }
+      const member = choice.member;
+      if (member?.variablesReference) stack.push({ label: label + "." + member.name, variablesReference: member.variablesReference });
+      else if (member?.evaluateName) {
+        await goToDeclaration(member);
         return;
       }
     }
@@ -2939,14 +3321,20 @@ export function registerWaveCommands(
         );
         return;
       }
-      const chosen = await vscode.window.showQuickPick(
+      const coverageNotes = [
+        truncated && "truncated", invalid && invalid + " invalid records",
+        coverage && !coverage.complete && "partial recording coverage",
+      ].filter(Boolean).join(" · ");
+      const event = uvm ? await pickUvmHistoryEvent(viewer, events, "Recorded UVM history", coverageNotes,
+        !truncated && !invalid, recording.filename, uvmStreams)
+        : (await vscode.window.showQuickPick(
         events.map((event) => ({
           label:
             ((event.nativeTransaction ? event.tick : event.endTick ?? event.tick) ?? "Untimed") +
             " · " +
             [
-              event.result ?? event.severity ?? (uvm ? event.uvmHistory?.kind : event.kind),
-              uvm ? event.uvmHistory?.subject : event.path,
+              event.result ?? event.severity ?? event.kind,
+              event.path,
               event.attempt,
             ]
               .filter(Boolean)
@@ -2966,19 +3354,13 @@ export function registerWaveCommands(
           event,
         })),
         {
-          title: uvm ? "Recorded UVM history" : "Verification timeline",
+          title: "Verification timeline",
           matchOnDescription: true,
           matchOnDetail: true,
-          placeHolder:
-            events.length +
-            " events" +
-            (truncated ? " · truncated" : "") +
-            (invalid ? " · " + invalid + " invalid records" : "") +
-            (coverage && !coverage.complete ? " · partial recording coverage" : ""),
+          placeHolder: events.length + " events" + (coverageNotes ? " · " + coverageNotes : ""),
         },
-      );
-      if (!chosen || viewer.disposed) return;
-      const event = chosen.event;
+      ))?.event;
+      if (!event || viewer.disposed) return;
       if (event.nativeTransaction) {
         await browseNativeTransaction(viewer, recording, event, uvmStreams, transactionQuery);
         return;

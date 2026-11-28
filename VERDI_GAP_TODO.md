@@ -5842,6 +5842,119 @@ VNC 从原清单和重建清单均打开 `source_tb.sv` 第 8 行。证据位于
 
 - [x] **按 phase 实例记录 objection。** 对照《Verdi UVM Debug User Guide》第 61–65 页的 Phase History 和 Objection History，通过 UVM 1.2 回调记录 raise、drop、all_dropped 及 phase 实例、源对象和目标对象。真实 VCS FSDB 中，`alpha.outer.inner.capture` 与 `beta.outer.inner.capture` 各有 9 条记录。两边均在 0 ns raise、1 ns drop，按录制的 phase ID 614 和 628 正确归属。历史菜单提供双向跳转。
 - [x] **暂停时观察 objection 总数。** VCS T-2022.06-SP2 在 2 ns 报告 alpha 和 beta 的 `main` 总数均为 1。到 5 ns，alpha 为 Done、总数 0，beta 仍为 Executing、总数 1。
-- [ ] **录波和界面的验收边界。** 老版本 Verdi-aware FSDB 可把两个域的同名 objection 写入同一流，记录缺少 owner ID。Workbench 将该流标为共享。UVM 中多个 phase 共享同一个 objection 对象时，辅助包也保留未知归属。VNC 历史跳转验收仍待完成，当前自动化在等待 phase 选项时超时。
+- [ ] **录波边界。** 老版本 Verdi-aware FSDB 可把两个域的同名 objection 写入同一流，记录缺少 owner ID。Workbench 将该流标为共享。UVM 中多个 phase 共享同一个 objection 对象时，辅助包也保留未知归属。VNC 历史跳转验收见批次 682。
 
 证据位于 `/tmp/ww-uvm-objection-attribution.liRZlD`，见 `recorded-verified.json`、`live-verified.json` 和 `node.log`。构建、类型检查通过。集中回归覆盖 OpenTitan、Nova 及真实 VCS UVM 录波和 DAP，328 项通过、0 项失败、406 项按夹具配置跳过。
+
+### 长期对齐批次 682
+
+- [x] **历史属性筛选。** 对照《Verdi UVM Debug User Guide》第 63–66 页及本机 Verdi T-2022.06-SP2 的 Phase View。在同一 VCS 测试台原生启用 `State=DONE`，Phase History 仅显示 DONE。Workbench 的 phase 和 objection 历史均支持按录制字段取值筛选，多个条件同时生效。VNC 分别在 alpha 和 beta 核实了 `State=DONE`、清除筛选，以及用 `action=raised` 和本域的 `target` 缩小到唯一记录。
+- [x] **实例往返和源码。** 真实 VCS COMPWAVE 录波中，`alpha.outer.inner.capture` 和 `beta.outer.inner.capture` 的 phase ID 为 620 和 634。VNC 中两个域均可从 phase 跳到各自的 9 条 objection 记录并返回所属 phase。共享流中的 8 条记录混有两个域，菜单只在包含 owner 的录波记录上提供返回所属 phase。VNC 从 alpha 的 raise 打开测试台第 26 行。
+- [x] **录制的源组件和对象。** VNC 从 objection 分别打开 `domains_tb.worker@1` 和 `domains_tb.worker@2` 的类和对象 ID 确认身份，并从 beta 打开 `uvm_test_top.beta_worker` 的创建记录。关联依据同一 FSDB 中的源组件全名。
+- [ ] **余项。** 通用在线对象成员及类声明导航、跨录波属性筛选仍待核查。对象 ID 和组件创建入口取决于 COMPWAVE 录制覆盖。活动 objection 和录制时间筛选见批次 683。
+
+证据位于 `/tmp/ww-uvm-objection-attribution.liRZlD`，见 `desktop/filter-verified.json`、`desktop/objection-call-site.png`、`desktop/recorded-component-beta.png` 和 `verdi-final/native-state-done.png`。构建和类型检查通过。集中回归中 327 项通过、406 项跳过。唯一未启动的 common phase DAP 用例配置了错误的夹具目录，改用本批带反向调试的 VCS 夹具后定向通过。见 `node-682.log` 和 `node-682-common-final.log`。
+
+### 长期对齐批次 683
+
+- [x] **按光标回放活动 objection。** 使用 VCS UVM 1.2 录制源对象和传播目标的实例 ID。Workbench 在读取完整的实例流时，依序回放光标前的直接 raise 和 drop。对同一源对象，部分 drop 先扣除最近的 raise。同步传播和 drain 完成事件仍可在完整历史中打开。VNC 从 `common.run` 实测 6 ns 有两条 raise，剩余次数分别为 1 和 2。到 8 ns 只剩最早一条，剩余次数为 1。到 10 ns 源对象计数归零。
+- [x] **录制时间筛选。** Phase 历史增加 `Time`，objection 历史增加 `Begin Time` 和 `End Time`。按原始 FSDB 的时间换算为整数飞秒。VNC 以 `Begin Time=3000000 fs` 找到 3 ns 的直接 raise 和传播记录。在 10 ns 的粗粒度显示时基下，定向回归仍保留原始 FSDB 的 7 ns 和 9 ns 边界。
+- [ ] **原生活动列表的边界。** 本机 Verdi T-2022.06-SP2 的 `Active Objection Only` 在 6 ns 和 8 ns 与 Workbench 一致。单次 raise 在 7 ns drop 后，原生 8 ns 列表为空。在双 raise 样本中，原生于 10 和 12 ns 仍保留最早一条，直到 13 ns phase 结束。Workbench 显示原始 FSDB 记录的源对象计数，双 raise 样本在 9 ns 最终 drop 已归零。无实例归属的共享流保留完整历史。需要进一步核对原生配对、提前结束和跨 run 过滤。
+
+原生和 VNC 证据见 `/tmp/ww-uvm-active-2tEVxM` 的 `native-gui/at8-active.png`、`multi/native-gui/at6.png`、`multi/native-gui/at8.png`、`multi/native-gui/at10-refresh.png`、`desktop/verified.json` 和 `desktop/time-filter.png`。VCS 实录见 `final/record/novas.fsdb`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 329 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 684
+
+- [x] **跳转与显式清零。** VCS UVM 1.2 在 phase 清理时可清空 objection 而没有普通 drop 回调。辅助包通过 phase 状态回调记录清理，并从 `OBJTN_CLEAR` 报告的实际 objection 对象识别显式 clear。实录中 `alpha.main` 跳到 shutdown，`beta.main` 显式 clear。两者都在 2 ns 各生成一条携带不同原因的 `cleared` 记录。回放按 phase 实例清零。
+- [x] **在线、桌面和原生复核。** VCS DAP 在 2 ns 的时槽前沿读取两个实例总数均为 1，处理完该槽后在 3 ns 均为 Done、总数 0。VNC 在波形光标 1 ns 分别读到两边各一条活动 raise，在 2 ns 的槽末两边均归零，可打开各自的清零原因。Verdi-aware 原生 FSDB 在共享 `main_objection` 流中确实写了两条 2 ns 的 CLR，字段仅有报告来源、计数和动作。Workbench 辅助记录携带各自的 phase 实例 ID。
+- [ ] **覆盖边界。** 独立显式 clear 的识别依赖仿真器发出并路由 `OBJTN_CLEAR`。旧 FSDB 的共享 CLR 缺少 phase 实例归属。Verdi 原生 Phase View 在本次多域样本为 alpha 显示空的活动列表，即便停在 2 ns 槽前，两条 raise 和后续 CLR 均可从原生 FSDB 读出。批次 683 的双 raise drain 界面差异仍需进一步对照。
+
+证据位于 `/tmp/ww-uvm-clear.uSB91p`，包括 `jump/verified.json`、`jump/novas.fsdb`、`desktop/verified.json`、`desktop/clear-alpha.png`、`desktop/clear-beta.png`、`live/live-verified.json` 及 `native-gui/alpha-before-clear.png`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 330 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 685
+
+- [x] **对照重复 raise 的活动行。** 同一个 VCS 测试台对照了 drain 为零、不同 drop 数量、描述匹配和额外对象保持 phase 活动等用例。在 Verdi T-2022.06-SP2，后续 drop 仍隐藏该源对象最近一次 raise，即使那一行此前已经隐藏。三次 raise 用例在 8、10 和 14 ns 继续保留测试顶层在 0 和 3 ns 的两条较早记录，另外显示一个仍有 objection 的子组件。零 drain 样本也重现该行为。
+- [x] **按光标显示 Verdi 行。** Workbench 从已归属的 objection 历史重放该选择，可在同一光标位置切换到按实际剩余次数的视图。VNC 在 14 ns 的 Verdi 视图保留三行，计数视图只保留子组件的一行。在录波记录的 20 ns phase 完成处，两边均清空。两种视图同时保留行的时间和源码导航。
+- [ ] **边界。** Verdi 行视图依赖可读取的实例 objection 流及所属 phase 的历史。同 tick 内 phase 完成并重新进入同一实例的边界顺序仍待原生对照。没有实例归属的原生共享流继续提供历史和属性筛选。
+
+原生和 VNC 证据位于 `/tmp/ww-uvm-verdi-active.gmXoU7`，见 `steady-zero/at14-refreshed.png`、`steady-partial/at8.png`、`third/final/at10.png`、`third/final/at14-refreshed.png`、`desktop/verified.json` 和 `final/record/novas.fsdb`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 331 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 686
+
+- [x] **同 tick 结束并重新进入。** VCS UVM 1.2 的 `alpha.post_main` 在 4 ns 跳回 `alpha.main`。原生 FSDB 在该 tick 用同一个 phase 实例 ID 记录了 DONE 和 STRT。复现确认旧回放把独立 phase 流的 DONE 放在 4 ns 的所有 objection 后处理，导致新一轮 raise 在 4 和 5 ns 都消失。
+- [x] **同流记录结束边界。** 辅助包对已录制 objection 的 phase 在清理时写入 `phase_ended` 或 `cleared`，让回放按同一流的原始顺序处理边界。VNC 验证 3 ns 显示第一轮的 raise，4 和 5 ns 显示第二轮的 raise，7 ns 清空。两种活动视图均通过。缺少同流生命周期的旧录波继续读取独立的 phase 流。
+- [ ] **原生多域活动表。** Verdi T-2022.06-SP2 在 5 ns 能显示 `alpha.main` 的两轮状态及同 tick 的回跳，原生活动 objection 表仍为空。该样本的 VCS objection 实录可区分两轮，FINISH 前的原生列表归属仍需核查。
+
+证据位于 `/tmp/ww-uvm-phase-repeat.bs8jF4`，见 `baseline/record/verified.json`、`final/record/verified.json`、`desktop/verified.json`、`desktop/verdi-4.png` 和 `native/alpha-active.png`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归复跑 332 项通过、0 项失败、406 项跳过，见 `node.log`。首次运行被信号终止，保留 `node-interrupted.log`。
+
+### 长期对齐批次 687
+
+- [x] **旧 VCS FSDB 的同 tick 回跳。** 在批次 686 的旧录波中，4 ns 的 objection drop、phase DONE、phase STRT 和新 raise 的事务 ID 分别是 245、258、262 和 264。所有对应的 `#_begin_step_count` 均为 0。Workbench 仅在同一 phase 实例有明确的 DONE 后重启、两条流在该 tick 的 ID 各自递增且全局互异时，以 ID 推断结束相对于 objection 的顺序。
+- [x] **兼容性验收。** 读取原有 FSDB 即可修复，不需要重录。VNC 在旧录波的 4 和 5 ns 显示第二轮 raise，7 ns 清空。新录波继续按同流生命周期记录回放。定向测试覆盖两种录波，以及事务 ID 不可用时的旧槽末处理。
+- [ ] **证据边界。** 已验证 VCS T-2022.06-SP2 这一录制组合的事务 ID 顺序。Verdi SDK 接口提供 ID，通用跨流顺序仍未确认。无法验证 ID 顺序的旧录波使用 phase 的槽末结束边界。
+
+证据见 `/tmp/ww-uvm-legacy-order.UR0cdw` 的 `desktop/verified.json` 和 `focused.log`，以及原录波 `/tmp/ww-uvm-phase-repeat.bs8jF4/baseline/record/novas.fsdb`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 333 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 688
+
+- [x] **从 objection 打开在线组件和动态类。** 对照本机《Verdi UVM Debug User Guide》第 63 页的对象与类浏览入口。Workbench 在暂停的 VCS 会话中按录制的组件全名逐级查询 UVM 层级。使用 VCS 报告的动态类打开声明，即使存储句柄的声明类型是 `uvm_component`。
+- [x] **在线值与 VNC 验收。** 在 2 ns 的 VCS 停点，`alpha_worker` 和 `beta_worker` 是两个独立对象，派生成员 `hold` 分别为 3 和 5。VNC 从 FSDB 记录打开 alpha 的成员和值并跳到第 7 行，从 beta 跳到第 6 行的 `worker` 声明。启动使用标准 `launch.json`。
+- [ ] **余项。** 当前关联覆盖 VCS UVM 1.2 可解析的组件全名。非组件 objection 来源、跨两次运行发生的组件重命名仍待核查。离线类声明见批次 689。
+
+证据位于 `/tmp/ww-uvm-object-source.la9v60`，见 `dap-verified.json`、`desktop/verified.json` 和 `desktop/alpha-members.png`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 333 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 689
+
+- [x] **离线定位已录制的动态类。** 对照本机《Verdi UVM Debug User Guide》第 63 页。Workbench 用同一 FSDB 中的组件全名查 COMPWAVE 动态类，从关联的创建和 objection 调用栈定位已有源文件，并核对类的完整作用域。解析器覆盖模块和包内类、嵌套类、同名类及常见 VCS 参数化类名。
+- [x] **真实 FSDB 与桌面验收。** VNC 没有启动调试会话。从 alpha 的 objection 和 beta 的对象 ID 记录均跳到 `domains_tb.worker` 第 6 行。原生 COMPWAVE 的组件创建记录只给出 `uvm_component`，对象 ID 流分别提供 `domains_tb.worker@1`、`domains_tb.worker@2` 与动态类全名。
+- [ ] **覆盖边界。** 源码由录制栈与工程路径映射定位。缺少可用栈帧时可选源码文件。需要预处理才能确定类作用域的 include 和宏，以及缺少 COMPWAVE 动态类型的旧录波，仍待核查。
+
+证据位于 `/tmp/ww-uvm-class-offline.KepMye`，见 `raw.jsonl`、`desktop/verified.json`、`desktop/alpha-declaration.png` 和 `desktop/beta-declaration.png`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 334 项通过、0 项失败、406 项跳过，见 `node.log`。其后只调整离线导航对源流读取诊断的处理，并以真实 FSDB 在 VNC 复验。
+
+### 长期对齐批次 690
+
+- [x] **保留 include 的所属作用域。** 离线类声明查找沿字面路径 include 传递外层包、模块或类作用域，定位到实际头文件的声明。工程指定仿真 filelist 或 Vide 构建清单时，可利用配置中的源文件和 include 目录。定向测试覆盖嵌套 include、循环引用和不同包的同名类。
+- [x] **真实录波与 VNC。** VCS T-2022.06-SP2 的 COMPWAVE 分别记录 `alpha_pkg.worker@1` 和 `beta_pkg.worker@1`。离线从 alpha objection 跳到 `workers/alpha_worker.svh` 第 1 行，从 beta 对象 ID 跳到 `workers/beta_worker.svh` 第 2 行。
+- [ ] **剩余边界。** 宏构造的 include 路径、条件编译分支和编译单元专用 include 选项仍需预处理对照。头文件跨边界打开或关闭作用域的写法也待核查。
+
+证据位于 `/tmp/ww-uvm-class-include.lHGITx`，见 `domains.sv`、`recorded-classes.jsonl`、`record/novas.fsdb` 和 `desktop/verified.json`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 335 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 691
+
+- [x] **按编译宏选择类声明。** 从仿真 filelist 或 Vide 构建清单读取编译宏，处理条件编译和源码中的 `define`、`undef`。沿 include 同步传递宏和作用域。对象式宏可用于 include 路径和类名，定位保留原文件偏移。
+- [x] **真实 VCS 与 VNC 对照。** 使用同一个带 `+define+USE_RECORDED_ALPHA` 的 filelist 编译 VCS 并绑定 `.waveproj`。Alpha 包的 `elsif` 选中宏指定的头文件，记录中的 `alpha_pkg.worker` 跳到该头文件第 2 行的 `class \`WORKER_NAME`。Beta 仍跳到独立头文件的同名类。定向回归同时检查无编译宏时选中另一分支。
+- [ ] **剩余边界。** 带参数宏、完整宏生成的类体、编译单元专用选项和不同编译单元之间的宏继承仍需对照。
+
+证据位于 `/tmp/ww-uvm-class-conditional.gCNqtt`，见 `testbench.f`、`src/domains.sv`、`record/novas.fsdb` 和 `desktop/verified.json`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 336 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 692
+
+- [x] **编译单元选项。** 从 filelist 或 Vide 清单加载每个编译单元的文件顺序、宏和 include 目录。同一单元保留此前源文件定义的宏，切换单元时采用各自的选项。定向回归使用两个同名头文件核对目录和宏的隔离。
+- [x] **带参数的类名宏。** 支持简单的参数替换和 token 拼接，源码导航仍定位到原始宏调用行。真实 VCS UVM FSDB 中的两个 `worker` 经 VNC 分别跳到 `alpha-inc/worker.svh` 第 1 行和 `beta-inc/worker.svh` 第 2 行。
+- [ ] **验收边界。** 两个包的独立 VCS 分析成功。FSDB 使用等效头文件路径的一步式编译生成，Workbench 桌面用各单元的 include 配置读取。带默认参数、嵌套实参和生成完整类体的宏仍需对照。
+
+证据位于 `/tmp/ww-uvm-class-units.LRmyYC`，见 `alpha.log`、`beta.log`、`testbench.f`、`record/novas.fsdb` 和 `desktop/verified.json`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 337 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 693
+
+- [x] **默认参数、嵌套实参和宏生成的类。** 类导航读取宏的默认参数，按配对括号和字符串分隔实参，并跟踪跨行宏展开。宏生成完整类时，源码位置指向原调用点。定向回归覆盖嵌套拼接、带逗号的聚合实参及调用位置。
+- [x] **VCS、Verilator 和 VNC 对照。** 真实 VCS UVM FSDB 离线导航将 alpha 类定位到第 37 行的 `MAKE_WORKER()`，将 beta 类定位到第 2 行的嵌套类名宏。两边源码来自不同头文件。Verilator `-E` 将两个包的声明均展开为 `class worker extends uvm_component`。
+- [ ] **剩余边界。** 通用预处理器的复杂语法、宏产生多层条件声明，以及目标源码版本与录波不一致时的定位策略仍待进一步对照。
+
+证据位于 `/tmp/ww-uvm-class-macros.QHvlLk`，见 `record/novas.fsdb`、`verilator-preprocessed.sv` 和 `desktop/verified.json`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 338 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 694
+
+- [x] **录波构建的源码指纹。** 从波形项目显式选择或 FSDB 相邻位置读取构建清单，核对录波的 SHA-256 后才使用源文件指纹。类声明查找也遍历匹配清单中的归档源码根。候选文件可通过工程路径映射定位。
+- [x] **归档和修改版的桌面验收。** 使用真实 VCS UVM FSDB，在 VNC 同时放入归档和加了一行注释的映射副本。两条类导航均打开 SHA-256 匹配的归档头文件。只提供修改版时，候选项标明源码与录波构建不同，选中后按当前源文件行号定位。
+- [ ] **覆盖边界。** 指纹校验针对声明所在文件。宏定义和 include 路径中各源文件的完整版本链仍需覆盖。没有匹配构建清单的旧录波继续按类作用域和可用源码定位。
+
+证据位于 `/tmp/ww-uvm-class-provenance.psaCm6`，见 `record/novas.fsdb.wave-build.json`、`desktop/verified.json`、`desktop/relocated-verified.json` 和 `desktop/alpha-changed.png`。构建和类型检查通过。含 OpenTitan、Nova 和真实 VCS UVM 的集中回归 338 项通过、0 项失败、406 项跳过，见 `node.log`。
+
+### 长期对齐批次 695
+
+- [x] **校验类声明的源码链。** 保留读到声明时已经访问的编译单元文件和 include 链，包含可提供宏定义的前置源文件。对匹配录波的构建清单逐文件核对 SHA-256。路径和偏移相同的多个候选优先采用校验结果更完整的读取路径。
+- [x] **父文件修改的 VNC 验收。** 使用真实 VCS FSDB，保持 alpha、beta 的声明头文件字节一致，只修改两条父级 `.sv`。归档齐全时导航选择匹配的源链。只有映射副本时，候选项分别标出 `alpha.sv` 和 `beta.sv` 与录波构建不同，选中仍可跳转到正确声明。
+- [ ] **覆盖边界。** 校验针对导航解析过程中读取的文件。无匹配清单或缺少源码指纹时仍依赖现有路径定位。完整编译预处理及工具生成文件的来源还需对照。
+
+证据位于 `/tmp/ww-uvm-class-source-chain.vvCWw0`，见 `desktop/verified.json`、`desktop/relocated-verified.json` 和 `desktop/alpha-changed.png`。构建、类型检查和集中回归通过。回归包含 OpenTitan、Nova 和真实 VCS UVM，338 项通过、0 项失败、406 项跳过，见 `node.log`。

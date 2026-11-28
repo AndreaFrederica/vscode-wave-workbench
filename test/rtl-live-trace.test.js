@@ -2223,6 +2223,28 @@ test("VCS DAP enumerates the live UVM phase catalog and stops in the selected ne
     return Object.fromEntries(phases.map(row => [row.domain, row.objection?.total]));
   };
   assert.deepEqual(await mainObjections("2000000"), { alpha: 1, beta: 1 });
+  const componentIds = [];
+  for (const [domain, hold] of [["alpha", "3"], ["beta", "5"]]) {
+    const { body: component } = await request("waveVcsUvmComponent", {
+      name: "uvm_test_top." + domain + "_worker",
+    });
+    componentIds.push(component.instanceId);
+    assert.match(component.identity, /::worker @\d+$/);
+    const { body: { variables } } = await request("variables", {
+      variablesReference: component.variablesReference,
+    });
+    const member = variables.find(row => row.name === "hold");
+    assert.equal(member.value, hold);
+    for (const [args, declaration] of [
+      [{ variablesReference: component.variablesReference, classDeclaration: true }, /class worker/],
+      [{ memberPath: member.evaluateName }, /time hold/],
+    ]) {
+      const { body: location } = await request("waveVcsDeclaration", args);
+      const content = await fs.readFile(location.file, "utf8");
+      assert.match(content.split("\n")[location.line - 1], declaration);
+    }
+  }
+  assert.notEqual(componentIds[0], componentIds[1]);
   assert.deepEqual(await mainObjections("5000000"), { alpha: 0, beta: 1 });
 });
 

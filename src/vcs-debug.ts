@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { isVcsCheckpointDepth, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
+import { isVcsCheckpointDepth, isVcsReadPath, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
 import { readWaveProject } from "./project";
 import { readSimulationBreakpoints, breakpointHitCondition } from "./shared/simulation-breakpoints";
 import { femtosecondsPerTick } from "./wave-compare";
@@ -1757,7 +1757,7 @@ export class VcsDebugSession {
         }),
         __vscodeVariableMenuContext: "waveVcsDeclaration",
       }];
-      const memberPath = assertionPath.test(path) ? path : undefined;
+      const memberPath = isVcsReadPath(path) ? path : undefined;
       const dimensions = vcsArrayDimensions(type);
       if (memberPath && dimensions.length) return [{
         name, value, evaluateName: memberPath,
@@ -2007,6 +2007,26 @@ export class VcsDebugSession {
         }
         this.event("invalidated", { areas: ["variables"] });
         return { grouped: this.groupInheritedMembers };
+      case "waveVcsUvmComponent": {
+        const name = args.name;
+        if (typeof name !== "string" || name.length > 512 ||
+            !/^[\w$-]+(?:\.[\w$-]+)*$/.test(name))
+          throw Error("Choose a recorded UVM component name.");
+        const path = "uvm_pkg.uvm_top" + name.split(".").map(part =>
+          ".m_children[" + JSON.stringify(part) + "]").join("");
+        let object: { identity?: string; constructor?: string };
+        let instanceId: string;
+        try {
+          instanceId = (await this.call("get", { path: path + ".m_inst_id", radix: "decimal" })).trim();
+          object = JSON.parse(await this.call("objectClass", { path }));
+        } catch {
+          throw Error("VCS could not resolve this UVM component at the current pause.");
+        }
+        if (!/^\d+$/.test(instanceId))
+          throw Error("VCS could not resolve this UVM component at the current pause.");
+        return { name, path, instanceId, ...object,
+          variablesReference: this.objectReference(path, this.currentThread), tick: this.tick, scale: this.scale };
+      }
       case "waveVcsBrowseObjects": {
         const scope = args.scope;
         const reference = args.variablesReference;
@@ -2054,11 +2074,18 @@ export class VcsDebugSession {
         if (frameThread === undefined && thread !== undefined && this.nativeThreads.has(thread))
           await this.call("thread", { thread: String(thread) });
         const baseClass = args.memberPath === undefined ? object?.baseClass : undefined;
+        const dynamicClass = args.classDeclaration && object ? JSON.parse(
+          await this.call("objectClass", { path: object.path }),
+        ).constructor as string | undefined : undefined;
+        if (args.classDeclaration && !dynamicClass)
+          throw Error("VCS did not report the dynamic class for this object.");
         const location = /(?:^|\n)([0-9a-f]+) ([1-9]\d*)$/;
         const definition = baseClass
           ? location.exec(await this.call("classDeclaration", { path: baseClass.constructor }).catch(() => ""))
           : null;
-        const match = definition ?? location.exec(baseClass
+        const match = definition ?? location.exec(dynamicClass
+          ? await this.call("classDeclaration", { path: dynamicClass })
+          : baseClass
           ? await this.call("classConstructorDeclaration", { path: baseClass.constructor })
           : frame && frameThread !== undefined
             ? await this.readSelectedFrame(frame, frameThread,

@@ -1,9 +1,220 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import type { VerificationEvent } from "./verification-events";
+import { codeOnly } from "./rtl-selection";
+
 export interface UvmHistoryStream {
   kind: "phase" | "objection" | "factory" | "component";
   subject: string;
   phaseId?: string;
+}
+
+export const uvmComponentCreationStream = "$trans_root.UVM.HIER_TRACE.SNPS_COMP_TRACE";
+export const uvmComponentObjectIdStream = "$trans_root.UVM.HIER_TRACE.COMP_OBJID";
+
+export function recordedUvmClassDeclarations(source: string, qualifiedClass: string, enclosing: readonly string[] = []) {
+  const scope = enclosing.map(name => ({ kind: "", name }));
+  const offsets: number[] = [];
+  for (const token of scanUvmClassSource(source, qualifiedClass, scope, new Map()))
+    if ("offset" in token) offsets.push(token.offset);
+  return offsets;
+}
+
+type ClassScope = { kind: string; name: string };
+type MacroParameter = { name: string; defaultValue?: string };
+type ClassMacro = Map<string, { body: string; parameters?: MacroParameter[] }>;
+const classToken = /(?:^|\n)[ \t]*(`(?:ifdef|ifndef|elsif|else|endif|define|undef|include)\b)(?:[^\\\r\n]|\\[^\r\n]|\\\r?\n)*|\b(?:typedef\s+class|virtual\s+interface)\b|\b(endclass|endpackage|endmodule|endinterface|endprogram)\b|\b(module|program|package|interface\s+class|interface|class)\s+(?:(?:automatic|static)\s+)?(`?[A-Za-z_$][\w$]*)|(`[A-Za-z_$][\w$]*)/g;
+
+function macroArguments(source: string, start: number) {
+  const open = /^[ \t]*\(/.exec(source.slice(start));
+  if (!open) return;
+  let offset = start + open[0].length;
+  const arguments_: string[] = [];
+  const closing = [")"];
+  const tokens = /"(?:\\.|[^"\\])*"|[()[\]{},]/g;
+  tokens.lastIndex = offset;
+  for (let match = tokens.exec(source); match; match = tokens.exec(source)) {
+    const token = match[0];
+    if (token === "(" || token === "[" || token === "{") {
+      closing.push(token === "(" ? ")" : token === "[" ? "]" : "}");
+    } else if (token === closing.at(-1)) {
+      closing.pop();
+      if (!closing.length) {
+        const value = source.slice(offset, match.index).trim();
+        if (value || arguments_.length) arguments_.push(value);
+        return { arguments: arguments_, end: match.index + 1 };
+      }
+    } else if (token === "," && closing.length === 1) {
+      arguments_.push(source.slice(offset, match.index).trim());
+      offset = match.index + 1;
+    }
+  }
+}
+
+function expandClassMacro(value: string, macros: ClassMacro, expanded: ReadonlySet<string> = new Set()): string {
+  value = value.trim();
+  const name = /^`([A-Za-z_$][\w$]*)/.exec(value)?.[1];
+  if (!name) return value;
+  const macro = macros.get(name);
+  if (expanded.has(name) || expanded.size >= 32 || !macro) return "";
+  const chain = new Set(expanded).add(name);
+  const start = name.length + 1;
+  if (!macro.parameters) return value.length === start ? expandClassMacro(macro.body, macros, chain) : "";
+  const invocation = macroArguments(value, start);
+  if (!invocation || invocation.end !== value.length || invocation.arguments.length > macro.parameters.length) return "";
+  const replacements = new Map<string, string>();
+  for (const [index, parameter] of macro.parameters.entries()) {
+    const argument = invocation.arguments[index] || parameter.defaultValue;
+    if (argument === undefined) return "";
+    replacements.set(parameter.name, expandClassMacro(argument, macros, chain));
+  }
+  const body = macro.body.replace(/[A-Za-z_$][\w$]*/g, word => replacements.get(word) ?? word)
+    .replaceAll("``", "").replaceAll('`"', '"');
+  return expandClassMacro(body, macros, chain);
+}
+
+function* scanUvmClassSource(
+  source: string, qualifiedClass: string, scopes: ClassScope[], macros: ClassMacro, depth = 0,
+): Generator<{ file: string } | { offset: number }> {
+  const scope = qualifiedClass.replace(/#\(-?\d+\)$/, "").split(/::|\./);
+  if (!scope.every(name => /^[A-Za-z_$][\w$]*$/.test(name))) return;
+  const frames: { parent: boolean; taken: boolean }[] = [];
+  let active = true;
+  let consumed = 0;
+  // Keep line boundaries when masking a block comment.
+  const lexical = codeOnly(source).replace(/[^\S\r\n]/g, (space, index) =>
+    source[index] === "\n" || source[index] === "\r" ? source[index] : space);
+  for (const token of lexical.matchAll(classToken)) {
+    if (token.index < consumed) continue;
+    const [, directive, end, kind, rawName, standalone] = token;
+    if (directive) {
+      const raw = source.slice(token.index, token.index + token[0].length);
+      const argument = raw.slice(raw.indexOf(directive) + directive.length).replace(/\\\r?\n/g, "\n").trim();
+      const name = /^[A-Za-z_$][\w$]*/.exec(argument)?.[0] ?? "";
+      const condition = macros.has(name);
+      const frame = frames.at(-1);
+      if (directive === "`ifdef" || directive === "`ifndef") {
+        const chosen = directive === "`ifdef" ? condition : !condition;
+        frames.push({ parent: active, taken: chosen });
+        active = active && chosen;
+      } else if (directive === "`elsif" || directive === "`else") {
+        if (!frame) continue;
+        const chosen = !frame.taken && (directive === "`else" || condition);
+        active = frame.parent && chosen;
+        frame.taken ||= chosen;
+      } else if (directive === "`endif") {
+        if (frame) active = frames.pop()!.parent;
+      } else if (active && directive === "`define" && name) {
+        const definition = argument.slice(name.length);
+        if (!definition.startsWith("(")) macros.set(name, { body: definition.trim() });
+        else {
+          const formals = macroArguments(definition, 0);
+          if (formals) {
+            const parameters = formals.arguments.flatMap(argument => {
+              const match = /^([A-Za-z_$][\w$]*)(?:\s*=\s*([\s\S]*))?$/.exec(argument);
+              return match ? [{ name: match[1], defaultValue: match[2] }] : [];
+            });
+            if (parameters.length === formals.arguments.length)
+              macros.set(name, { body: definition.slice(formals.end).trim(), parameters });
+          }
+        }
+      } else if (active && directive === "`undef") {
+        macros.delete(name);
+      } else if (active && directive === "`include") {
+        const file = /^"([^"\r\n\0]+)"/.exec(expandClassMacro(argument, macros))?.[1];
+        if (file) yield { file };
+      }
+      continue;
+    }
+    if (!active) continue;
+    const macroName = standalone ?? (rawName?.startsWith("`") ? rawName : undefined);
+    const tokenEnd = token.index + token[0].length;
+    const invocation = macroName && macros.get(macroName.slice(1))?.parameters
+      ? macroArguments(source, tokenEnd) : undefined;
+    const expanded = macroName ? expandClassMacro(macroName +
+      (invocation ? source.slice(tokenEnd, invocation.end) : ""), macros) : undefined;
+    if (invocation) consumed = invocation.end;
+    if (standalone) {
+      if (expanded && depth < 32) {
+        for (const generated of scanUvmClassSource(expanded, qualifiedClass, scopes, macros, depth + 1))
+          yield "file" in generated ? generated : { offset: token.index };
+      }
+      continue;
+    }
+    if (end) {
+      if (scopes.at(-1)?.kind === end.slice(3)) scopes.pop();
+      continue;
+    }
+    if (!kind || !rawName) continue;
+    const name = expanded ?? rawName;
+    const normalized = kind.endsWith("class") ? "class" : kind;
+    if (normalized === "class" && [...scopes.map(scope => scope.name), name].join(".") === scope.join("."))
+      yield { offset: token.index };
+    scopes.push({ kind: normalized, name });
+  }
+}
+
+export type RecordedUvmCompilationUnit = {
+  files: readonly string[];
+  defines?: readonly string[];
+  includeDirectories?: readonly string[];
+};
+
+export async function recordedUvmClassSourceLocations(
+  files: readonly string[],
+  qualifiedClass: string,
+  read: (file: string) => Promise<string | undefined>,
+  readInclude: (file: string, parent: string, includeDirectories: readonly string[]) => Promise<string | undefined>,
+  operation: AbortSignal,
+  defines: readonly string[] = [],
+  units: readonly RecordedUvmCompilationUnit[] = [],
+) {
+  const locations = new Map<string, {
+    file: string; offset: number; sourceFiles: string[]; unresolvedIncludes?: string[];
+  }>();
+  type SourceChain = { files: Set<string>; unresolved: Set<string> };
+  const visit = async (
+    file: string, scopes: ClassScope[], macros: ClassMacro, ancestors: Set<string>,
+    includeDirectories: readonly string[], sourceChain: SourceChain,
+  ) => {
+    operation.throwIfAborted();
+    if (ancestors.has(file)) return;
+    const source = await read(file);
+    if (source === undefined) return;
+    ancestors.add(file);
+    sourceChain.files.add(file);
+    for (const token of scanUvmClassSource(source, qualifiedClass, scopes, macros)) {
+      if ("offset" in token) {
+        const sourceFiles = [...sourceChain.files];
+        const unresolvedIncludes = [...sourceChain.unresolved];
+        locations.set(JSON.stringify([file, token.offset, sourceFiles, unresolvedIncludes]), {
+          file, offset: token.offset, sourceFiles,
+          ...(unresolvedIncludes.length ? { unresolvedIncludes } : {}),
+        });
+      }
+      else {
+        const child = await readInclude(token.file, file, includeDirectories);
+        if (child) await visit(child, scopes, macros, ancestors, includeDirectories, sourceChain);
+        else sourceChain.unresolved.add(token.file);
+      }
+    }
+    ancestors.delete(file);
+  };
+  const roots = new Set(files);
+  const selectedUnits = units.filter(unit => unit.files.some(file => roots.has(file)));
+  for (const unit of selectedUnits) for (const file of unit.files) roots.delete(file);
+  const work: RecordedUvmCompilationUnit[] = [...selectedUnits, ...[...roots].map(file => ({ files: [file] }))];
+  for (const unit of work) {
+    const macros: ClassMacro = new Map();
+    const sourceChain: SourceChain = { files: new Set(), unresolved: new Set() };
+    for (const define of [...defines, ...(unit.defines ?? [])]) {
+      const equal = define.indexOf("=");
+      macros.set(equal < 0 ? define : define.slice(0, equal), { body: equal < 0 ? "" : define.slice(equal + 1) });
+    }
+    for (const file of unit.files)
+      await visit(file, [], macros, new Set(), unit.includeDirectories ?? [], sourceChain);
+  };
+  return [...locations.values()];
 }
 
 export const uvmCommonPhases = [
@@ -42,9 +253,9 @@ export function uvmHistoryStream(path: string): UvmHistoryStream | undefined {
       : match[1] === "OBJ_TRACE.OBJ_TRC_" ? "objection" : "factory";
     return { kind, subject: match[2] };
   }
-  if (path === "$trans_root.UVM.HIER_TRACE.SNPS_COMP_TRACE")
+  if (path === uvmComponentCreationStream)
     return { kind: "component", subject: "Creation" };
-  if (path === "$trans_root.UVM.HIER_TRACE.COMP_OBJID")
+  if (path === uvmComponentObjectIdStream)
     return { kind: "component", subject: "Object IDs" };
 }
 
@@ -115,6 +326,160 @@ export function uvmObjectionStreams(streams: readonly string[], attributes: Reco
     return history.subject === target.phase || history.subject === target.phase + "_objection"
       ? [{ stream, exact: false }] : [];
   });
+}
+
+type ObjectionChange = { event: VerificationEvent; start: bigint; phaseId: string } & (
+  { action: "cleared" } |
+  { action: "raised" | "dropped"; object: string; delta: number; count: number }
+);
+
+function objectionChanges(events: readonly VerificationEvent[], cursorFs: bigint) {
+  return events.flatMap<ObjectionChange>(event => {
+    const attributes = event.attributes;
+    const time = event.nativeTime;
+    const phaseId = event.uvmHistory?.phaseId;
+    if (!time || phaseId === undefined || phaseId !== String(attributes?.phase_id)) return [];
+    const { source, target, source_id: sourceId, target_id: targetId, action, delta, count } = attributes ?? {};
+    const start = BigInt(time.start) * BigInt(time.scaleFs);
+    if (start > cursorFs) return [];
+    if (action === "cleared" || action === "phase_ended") return [{ event, start, phaseId, action: "cleared" }];
+    // Legacy exact records have names only. An empty name can identify the root
+    // or an unnamed object, so use it only when the recording includes IDs.
+    const object = typeof sourceId === "number" && sourceId >= 0 && sourceId === targetId
+      ? String(sourceId)
+      : sourceId === undefined && typeof source === "string" && source && source === target ? source : undefined;
+    if (object === undefined || (action !== "raised" && action !== "dropped") ||
+        typeof delta !== "number" || !Number.isSafeInteger(delta) || delta <= 0 ||
+        typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return [];
+    return [{ event, start, phaseId, object, action, delta, count }];
+  }).sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.event.record - b.event.record);
+}
+
+export function activeUvmObjections(events: readonly VerificationEvent[], cursorFs: bigint) {
+  type Raise = { event: VerificationEvent; remaining: number };
+  const active = new Map<string, Map<string, Raise[]>>();
+  for (const change of objectionChanges(events, cursorFs)) {
+    const { event, phaseId, action } = change;
+    if (action === "cleared") {
+      active.delete(phaseId);
+      continue;
+    }
+    const { object, delta, count } = change;
+    const objects = active.get(phaseId) ?? new Map<string, Raise[]>();
+    const entries = objects.get(object) ?? [];
+    if (action === "raised") {
+      entries.push({ event, remaining: delta });
+      objects.set(object, entries);
+      active.set(phaseId, objects);
+      continue;
+    }
+    if (count === 0) {
+      objects.delete(object);
+      continue;
+    }
+    let remaining = delta;
+    // A drop consumes the latest outstanding raises in this source object.
+    while (remaining > 0 && entries.length) {
+      const last = entries[entries.length - 1];
+      const consumed = Math.min(last.remaining, remaining);
+      last.remaining -= consumed;
+      remaining -= consumed;
+      if (last.remaining === 0) entries.pop();
+    }
+  }
+  const remaining = new Map<VerificationEvent, number>();
+  for (const objects of active.values())
+    for (const entries of objects.values())
+      for (const { event, remaining: count } of entries)
+        remaining.set(event, count);
+  return remaining;
+}
+
+export function hasOrderedUvmObjectionLifecycle(events: readonly VerificationEvent[]) {
+  return events.length > 0 && events.every(event =>
+    event.uvmHistory?.phaseId !== undefined && event.attributes?.lifecycle_ordered === 1);
+}
+
+function legacyUvmObjectionEnds(
+  events: readonly VerificationEvent[], phases: readonly VerificationEvent[], cursorFs: bigint,
+) {
+  const identity = uvmPhaseIdentity(events[0]?.attributes);
+  if (!identity) return [];
+  const buckets = new Map<bigint, { phases: VerificationEvent[]; objections: VerificationEvent[] }>();
+  const add = (event: VerificationEvent, kind: "phases" | "objections") => {
+    const time = event.nativeTime;
+    if (!time) return;
+    const start = BigInt(time.start) * BigInt(time.scaleFs);
+    if (start > cursorFs) return;
+    const bucket = buckets.get(start) ?? { phases: [], objections: [] };
+    bucket[kind].push(event);
+    buckets.set(start, bucket);
+  };
+  for (const phase of phases)
+    if (uvmPhaseIdentity(phase.attributes) === identity) add(phase, "phases");
+  for (const event of events) add(event, "objections");
+
+  const transactionId = (event: VerificationEvent) => {
+    const id = event.nativeTransaction?.id;
+    if (id && /^\d+$/.test(id)) return BigInt(id);
+  };
+  const increasing = (rows: readonly VerificationEvent[]) => {
+    let previous = -1n;
+    for (const row of rows) {
+      const id = transactionId(row);
+      if (id === undefined || id <= previous) return false;
+      previous = id;
+    }
+    return true;
+  };
+  const ends: { time: bigint; id?: bigint }[] = [];
+  for (const [time, bucket] of buckets) {
+    const phaseRows = bucket.phases;
+    const ids = new Set([...phaseRows, ...bucket.objections].map(transactionId));
+    const ordered = ids.size === phaseRows.length + bucket.objections.length &&
+      increasing(phaseRows) && increasing(bucket.objections);
+    for (const [index, phase] of phaseRows.entries()) {
+      if (!phase.message?.startsWith("DONE:")) continue;
+      // VCS allocates IDs in begin order in the recorded streams verified here.
+      // Use that evidence only when the phase stream also records re-entry.
+      const restarted = phaseRows.slice(index + 1).some(row => row.message?.startsWith("STRT:"));
+      ends.push({ time, id: ordered && restarted ? transactionId(phase) : undefined });
+    }
+  }
+  return ends.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
+}
+
+export function verdiActiveUvmObjectionRows(
+  events: readonly VerificationEvent[], cursorFs: bigint, phases: readonly VerificationEvent[],
+) {
+  const rows = new Set<VerificationEvent>();
+  const latest = new Map<string, VerificationEvent>();
+  const ends = hasOrderedUvmObjectionLifecycle(events) ? [] : legacyUvmObjectionEnds(events, phases, cursorFs);
+  let boundary = 0;
+  for (const change of objectionChanges(events, cursorFs)) {
+    const transactionId = change.event.nativeTransaction?.id;
+    while (boundary < ends.length) {
+      const end = ends[boundary];
+      if (end.time > change.start ||
+          (end.time === change.start && (end.id === undefined || !transactionId || end.id >= BigInt(transactionId)))) break;
+      rows.clear();
+      latest.clear();
+      boundary++;
+    }
+    if (change.action === "cleared") {
+      rows.clear();
+      latest.clear();
+    } else if (change.action === "raised") {
+      latest.set(change.object, change.event);
+      rows.add(change.event);
+    } else {
+      const recent = latest.get(change.object);
+      if (recent) rows.delete(recent);
+      // Verdi keeps addressing the most recent raise, even after it is hidden.
+    }
+  }
+  if (boundary < ends.length) rows.clear();
+  return rows;
 }
 
 export function uvmFactoryTypePair(attributes: Record<string, unknown> | undefined) {
