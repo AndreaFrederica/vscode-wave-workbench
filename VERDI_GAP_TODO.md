@@ -6349,3 +6349,66 @@ DPI 导出的 HDL task 探针写入 111、112，VCS 在 HDL 侧读回 112。自�
 证据位于 `/tmp/ww-rda-sample-cutoff.cmA3Ya`，见 `fresh-vcs/reports.jsonl`、`fresh-verilator/reports.jsonl`、两侧的 `comparison.jsonl`、`native/cross-side.nce`、`desktop/row.txt` 和 `desktop/comparison.png`。
 
 集中回归使用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，通过 367 项，失败 0 项，跳过 409 项。波形比较专项通过 60 项，失败 0 项，跳过 14 项。构建、类型检查和空白检查通过。见 `node.log`、`node.exit` 和 `compare-final.log`。
+
+### 长期对齐批次 737
+
+- [x] **混合周期规则的原生差异追踪。** Verdi T-2022.06-SP2 nCompare 对零周期条件与带宽度的周期触发组合可产生依赖信号对顺序的 `510` 记录。独立重放某一声明无法复现原始记录时，Workbench 保留前序信号对重放。上游对已在同一原生报告中以相同设置比较过时，复用原始结果，避免重复注册该对引入额外记录。追踪保留原生两侧的锚点、原生区间端和各信号对的 `533` 条件耗尽时段。
+- [x] **真实 VCS 波形的原生重放。** 使用 VCS T-2022.06-SP2 的录波和 KDB 对照二对及三对规则、单比特及四比特信号。`sampled` 的参考侧锚点为 6 ns，候选侧为 3 ns。Workbench 追到候选侧 1 ns 写入、在 3 ns 保持的 `drive`，并保留参考侧 6–8 ns 的 `533`。原生行的覆盖结论仍受两侧时序证据的完整性约束。
+- [x] **桌面追踪。** 在 VNC 用绑定两个 VCS 工程的比较文件打开同一原生规则。从 `sampled` 的差异行启动追踪，候选列表显示 `drive → sampled`、两侧原生时刻以及时序覆盖有限的状态。
+- [ ] **独立执行对齐。** 将时间窗口、正周期长度、宽度和信号对顺序组成 48 条原生规则。以两侧物理起止位置和 `533` 记录作联合判据，独立比较引擎在该矩阵中匹配 0 条。另检查双方各自持有零周期和门控的八条组合。对本夹具，门控在正周期侧时 nCompare 报告零周期侧从选区开始耗尽。交换参考侧和候选侧会改变原生差异条数。跨侧保持、先后信号对及耗尽处理仍需补齐。
+
+证据位于 `/tmp/ww-rda-aperture.nwaHYZ`，见 `matrix-before.log`、`matrix-summary.txt`、`side-sweep/summary.txt`、`native-trace-before.jsonl`、`native-source-final.jsonl`、`packed/rule.nce`、`triple/gate-sampled-drive/rule.nce` 和 `desktop/trace.png`。
+
+集中回归启用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，通过 368 项，失败 0 项，跳过 409 项。新增的五条原生追踪对照均通过。构建、类型检查和空白检查通过。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 738
+
+- [x] **正周期一侧独自声明门控。** `.ncr` 导入和工程回存保留门控的声明侧及表达式波形来源。零周期侧保持选区起点的值。正周期侧在首个周期窗口与有效门控的交集处取样，报告以门控开启为锚点，宽度取交集持续时间。两侧各自检查稳定性；后续有效窗口会为判定存在差异或稳定性违例的信号对记录零周期侧 `533`。
+- [x] **录波和原生报告对照。** 52 条门控与信号变化矩阵、20 条更宽的周期窗口规则、48 条真实 VCS 与 Verilator 录波规则均匹配 Verdi T-2022.06-SP2 nCompare 的两侧差异区间和值、稳定性记录和 `533`。真实录波规则覆盖两侧互换、两种选区起点和 −1、0、+1 ns 时移。VNC 直接打开 `.ncr`，对 `sampled` 同时显示候选侧 3 ns 门控锚点及 4 ns 实际取样。
+- [ ] **零周期一侧持有门控。** 批次 737 的 48 条规则仍需对齐跨侧锚点和前后信号对的耗尽行为。该组使用零周期一侧声明门控，其中的实际取样机制与本批不同。
+
+- [x] **有序模式基础对照。** 28 条启用 `-glitch T` 的规则在同源 VCD 和转录 FSDB 上匹配。该矩阵每个信号在同一 tick 至多变化一次。正周期侧门控的同 tick 多次变化需用保留事件顺序的原生 FSDB 补验。
+
+证据位于 `/tmp/ww-periodic-side-738`，见 `compare-preview.log`、`extra/compare-preview.log`、`real/compare-preview.log`、`ordered/ordered-vcd.log`、`desktop/row.txt` 和 `desktop/comparison.png`。
+
+集中回归覆盖首个周期窗口的取样和耗尽修正，启用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，369 项通过，0 项失败，409 项跳过。补齐正周期侧窗口内稳定性检查后，重跑波形比较专项和全部新规则矩阵。构建、类型检查和空白检查通过。见 `node.log`、`node.exit` 和 `unit-final.log`。
+
+### 长期对齐批次 739
+
+- [x] **门控在零周期一侧的跨侧取样。** 零周期侧的门控开启与正周期侧的周期窗口按各自出现次序配对，即使它们在物理时间上没有重叠。差异行保留每侧自己的取样时刻及区间。首个信号对保留实际门控关闭时刻，后续对沿用原生带符号区间。周期窗口内的变化会生成 `532` 并跳过该样本。末个已配对窗口有差异或稳定性违例，且还存在未配对窗口时，生成 `533`。
+- [x] **真实录波和桌面。** 批次 737 的 48 条 VCS 规则及同样 48 条 Verilator 波形规则匹配 Verdi T-2022.06-SP2 nCompare 的值差异、`532` 和 `533` 记录内容。VCS 的全部值差异行顺序也一致。Workbench 对同一时刻的 `533` 按信号对声明顺序显示，原生报告在 28 条规则中使用反序。VNC 打开 VCS VCD 的 `.ncr` 后显示参考侧 6 ns、候选侧 4 ns 的差异、参考侧的负宽度和两条 6 ns 耗尽记录。
+- [x] **选区内持续开启。** 对照 16 条规则，覆盖选区起点变化、开启早于选区和选区终点变化。首对信号会检查完整的零周期门控区间，有效记录均匹配原生结果。
+- [ ] **跨波形门控和原生有序数据。** 52 条扩展规则匹配 50 条。两条以对侧波形驱动门控且把门控信号本身纳入比较的规则仍缺零周期侧 `532`，其中一条还多报首个值差异。VCS `+fsdb+delta` 和 `+fsdb+sequential` 的 32 条原生对照匹配 20 条。剩余差异包括周期开启处短脉冲误报、零周期侧稳定性及后续窗口的持续值报告边界。
+
+证据位于 `/tmp/ww-zero-side-739`，见 `base/compare-final.log`、`base/order.log`、`verilator/compare-final.log`、`held-edge/compare-final.log`、`compare-final.log`、`ordered-positions/compare.log` 和 `desktop/comparison.png`。
+
+集中回归启用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，369 项通过，0 项失败，409 项跳过。波形比较专项 61 项通过。正周期侧门控的 48 条真实录波规则复跑全部匹配。构建、类型检查和空白检查通过。见 `node.log`、`node.exit`、`unit-final.log` 和 `periodic-side-recheck.log`。
+
+### 长期对齐批次 740
+
+- [x] **原生有序混合周期比较。** 窗口起点的配对取样使用同刻最后记录的值，并在有序报告中保留对应变化序号。正周期窗口内部的有序脉冲仍生成稳定性违例。零周期一侧声明门控时，首个信号对在门控开启时回到原值的同刻脉冲按照 `532` 报告。前序窗口没有差异证据时，后续信号对可以沿用仍由同一变化保持的原差异。
+- [x] **真实录波和两种读取路径。** 两种门控归属各 32 条规则，以及最小短脉冲的两条规则，均匹配 Verdi T-2022.06-SP2 的值差异、稳定性和耗尽记录内容。夹具由 VCS 以 `+fsdb+delta` 与 `+fsdb+sequential` 录制。Verdi SDK 和独立 FSDB 读者分别复跑通过。批次 739 的 48 条 VCS、48 条 Verilator 和 16 条连续开启规则均复跑匹配。
+- [x] **桌面。** VNC 上的独立比较用原始 VCS FSDB 显示持续值差异和发生在 6 ns 的零周期门控脉冲稳定性违例。
+- [x] **跨波形门控及报告顺序。** 首个信号对在零周期门控窗口内的变化按对应门控窗口检查，`532` 保留原生选区范围。补齐后，52 条扩展规则和重新组合信号顺序的 24 条规则全部匹配。单个比较组内同一时刻的 `533` 按原生反序显示。原先 48 条 VCS 规则按记录排列逐条对照也全部匹配。
+
+证据位于 `/tmp/ww-order740`，见 `zero-done.log`、`periodic-done.log`、`pulse-done.log`、`cross-done.log`、`extended-done.log`、`order-final.log`、`independent-ordered-positions-done.log`、`independent-periodic-owner-done.log`、`independent-pulses-done.log` 和 `desktop/comparison.png`。
+
+有序取样修正之后的集中回归包含 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，369 项通过，0 项失败，409 项跳过。进一步修复跨侧稳定性和 `533` 顺序后，复跑规则矩阵及波形比较专项，专项 61 项通过，0 项失败。构建、类型检查和空白检查通过。见 `node.log`、`node.exit` 和 `unit-final.log`。
+
+### 长期对齐批次 741
+
+- [x] **回归诊断接入 Verdi 规则和报告。** 清单中的 `comparison` 接受 `.ncr` 和 `.nce`。原生文件中的两份波形必须与对应运行一致。组合触发的实际取样从原生重放及 Workbench 重放共同验证，匹配要求覆盖信号对、两侧时间和值以及原生设置。有重复记录、原规则缺失或核验结果不一致时，报告保留取样覆盖缺口。
+- [x] **按取样时刻选择差异。** 同一份 VCS FSDB 上，`.ncr` 与 `.nce` 均保留 3 ns 候选锚点，以核验过的 4 ns 取样选择失败证据，并追到 1 ns 写入的 `drive`。VNC 的分组诊断复现两个入口。Verilator 录波上的原规则在 3 ns 失败前没有差异，在 4 ns 失败处找到同一证据并计入一笔有效采样。普通 VCS 双侧 `.nce` 从 6 ns 的 `q` 追至 `data_i`，保留可测的物理时间排名。
+- [ ] **原生组合触发的排名。** 原生报告组合触发的排名仍缺少已核验的完整采样分母，报告显示 `nativeSamplingPlanUnavailable`。本机 Verdi DUTRCA 排名的许可证边界沿用批次 732。
+
+证据位于 `/tmp/ww-rda-native-741`，见 `before.jsonl`、`focus.log`、`additional/results.jsonl`、`additional/plain-result.jsonl`、`changed-result.jsonl`、`desktop/report.json` 和 `desktop/report.png`。
+
+集中回归启用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，370 项通过，0 项失败，409 项跳过。新增回归覆盖两种原生入口、缺失原始规则及波形绑定错误。构建、类型检查和空白检查通过。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 742
+
+- [x] **核验组合触发的上游排名。** 单组选区内，独立比较保留原生重放所用规则和信号对顺序。只有目标信号对的值差异、稳定性和条件耗尽记录均与原生重放一致，才使用测得的分母。统计按参考侧起点和候选侧失败时间截取，触发配对仍使用完整选区。
+- [x] **真实 VCS 和桌面。** 三种信号对顺序分别从 `.ncr` 和 `.nce` 进入失败分组诊断。6 ns 截止时六组结果都报告 `drive` 的两笔配对样本中有一笔差异。VNC 上两个入口在 4 ns 截止时均报告一笔配对样本和一笔差异。
+- [ ] **排名覆盖边界。** 多窗口规则的上游信号保留 `nativeSamplingPlanUnavailable`。原生 Verdi DUTRCA 排名对照仍受 `VERDI-APEX-RT` 许可限制。
+
+证据位于 `/tmp/ww-rank-742`，见 `paired.jsonl`、`unsupported.jsonl`、`desktop/report.json`、`desktop/report.png`、`focus.log`、`build-final.log` 和 `typecheck-final.log`。

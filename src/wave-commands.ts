@@ -2644,7 +2644,7 @@ export function registerWaveCommands(
               if (!group) throw Error("The selected failure group is no longer present.");
               if ("groupRerun" in failure)
                 return await rerunRegressionGroups(triage, [group], controller.signal, createVerificationBackend);
-              return await diagnoseRegressionGroup(triage, group, comparison.run, traceComparison, controller.signal);
+              return await diagnoseRegressionGroup(triage, group, comparison, traceComparison, controller.signal);
             } catch (error) {
               if (!controller.signal.aborted) throw error;
             } finally {
@@ -2779,7 +2779,7 @@ export function registerWaveCommands(
         const report = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: choice.label },
           () => diagnoseRegressionFailure(
-            result, failure.failure, comparison.run, traceComparison, AbortSignal.timeout(60000),
+            result, failure.failure, comparison, traceComparison, AbortSignal.timeout(60000),
           ),
         );
         if (choice.diff && "designChanges" in report && report.designChanges.matches.length) {

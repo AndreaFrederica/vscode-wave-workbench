@@ -552,7 +552,7 @@ async function main(workspace: string) {
     if (name === "wave_regression_triage")
       return regressionTriageTool(
         workspace, args, signal, createVerificationBackend,
-        createComparisonRunner(extension, () => config, log).run,
+        createComparisonRunner(extension, () => config, log),
         traceComparison,
       );
     if (name === "wave_regression_import_dvsim")

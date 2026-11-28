@@ -723,6 +723,97 @@ test("VCD projects replay shared and independent zero-period conditions", async 
   ]), [["tb.aperture_signal", "candidate", "4500000", "6500000", "6000000"]]);
 });
 
+test("Mixed-period gate declarations retain their source and separate sample times", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-ncompare-periodic-gate-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = "$timescale 1ns $end\n$scope module tb $end\n" +
+    "$var wire 1 ! gate $end\n$var wire 1 # stable $end\n$var wire 1 % unstable $end\n" +
+    "$var wire 1 & quiet $end\n$var wire 1 ) aperture $end\n" +
+    "$var wire 1 * periodic_pulse $end\n$var wire 1 + gate_pulse $end\n$var wire 1 ? gate_change $end\n" +
+    "$upscope $end\n$enddefinitions $end\n#0\n0!\n0#\n0%\n0&\n0)\n0*\n0+\n0?\n";
+  await Promise.all([
+    writeFile(path.join(directory, "reference.vcd"), header + "#3\n1!\n#4\n1?\n#5\n0!\n1%\n#6\n1!\n1+\n0+\n#8\n0!\n"),
+    writeFile(path.join(directory, "candidate.vcd"), header + "#1\n1#\n1%\n#3\n1*\n0*\n#4\n1)\n#8\n"),
+  ]);
+  const rule = path.join(directory, "compare.ncr");
+  const project = path.join(directory, "saved.waveproj");
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }),
+    () => {},
+  );
+  const compare = async (zero, periodic, source, delay = 1, width = 1,
+    pairs = ["stable", "unstable", "quiet"], gateOwner = periodic, ordered = false) => {
+    await writeFile(rule, [
+      "cmpOpenFsdb reference.vcd candidate.vcd",
+      `cmpSetCmpOption -time (0ns,8ns) -glitch ${ordered ? "T" : "F"}`,
+      `cmpSetCmpTrigger ${zero} -cycle 0ns -delay 0ns -width 0ns`,
+      `cmpSetCmpTrigger ${gateOwner} -when ${source}: {"tb.gate"}`,
+      `cmpSetCmpTrigger ${periodic} -cycle 3ns -delay ${delay}ns -width ${width}ns`,
+      ...pairs.map(name => "cmpSetSignalPair tb." + name),
+      "cmpCompare",
+    ].join("\n"));
+    await saveComparisonProject(project, await readNCompareRule(rule));
+    return runner.fromTool(directory, { project }, operation());
+  };
+  const remote = await compare("GOLDEN", "SECONDARY", "G");
+  const { condition } = await readComparisonProject(project);
+  assert.equal(condition.declaredOn, "candidate");
+  assert.equal(condition.candidate.source, "reference");
+  const names = (result, rows) => rows.map(row => [result.pairs[row.pair].reference, row.side]);
+  assert.equal(remote.complete, true);
+  assert.deepEqual(remote.differences.map(row => [remote.pairs[row.pair].reference,
+    row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    row.referenceSampleFs, row.candidateSampleFs, row.referenceValue, row.candidateValue]), [
+    ["tb.stable", "0", "8000000", "3000000", "4000000", "0", "4000000", "0", "1"],
+  ]);
+  assert.deepEqual(names(remote, remote.stabilityViolations), [["tb.unstable", "reference"]]);
+  assert.deepEqual(names(remote, remote.conditionExhaustions), [["tb.stable", "reference"], ["tb.unstable", "reference"]]);
+  const local = await compare("SECONDARY", "GOLDEN", "G");
+  assert.deepEqual(local.differences, []);
+  assert.deepEqual(names(local, local.stabilityViolations), [["tb.stable", "candidate"], ["tb.unstable", "candidate"]]);
+  assert.deepEqual(names(local, local.conditionExhaustions), [["tb.stable", "candidate"], ["tb.unstable", "candidate"]]);
+  const closed = await compare("GOLDEN", "SECONDARY", "S");
+  assert.deepEqual(closed.differences, []);
+  assert.deepEqual(closed.stabilityViolations, []);
+  assert.deepEqual(names(closed, closed.conditionExhaustions),
+    [["tb.stable", "candidate"], ["tb.unstable", "candidate"], ["tb.quiet", "candidate"]]);
+  const changesDuringAperture = await compare("GOLDEN", "SECONDARY", "G", 0, 2, ["aperture"]);
+  assert.deepEqual(changesDuringAperture.differences, []);
+  assert.deepEqual(changesDuringAperture.stabilityViolations.map(row =>
+    [row.side, row.startFs, row.endFs, row.changeFs]), [["candidate", "3000000", "5000000", "4000000"]]);
+
+  for (const pairs of [["stable", "quiet"], ["quiet", "stable"]]) {
+    const gated = await compare("GOLDEN", "SECONDARY", "G", 0, 1, pairs, "GOLDEN");
+    const [difference] = gated.differences;
+    const [exhaustion] = gated.conditionExhaustions;
+    assert.equal(gated.complete, true);
+    assert.equal(gated.differences.length, 1);
+    assert.equal(gated.pairs[difference.pair].reference, "tb.stable");
+    assert.deepEqual([difference.startFs, difference.endFsExclusive, difference.candidateStartFs,
+      difference.candidateEndFsExclusive, difference.referenceSampleFs, difference.candidateSampleFs],
+      ["6000000", pairs[0] === "stable" ? "8000000" : "0", "3000000", "4000000", "6000000", "3000000"]);
+    assert.equal(gated.conditionExhaustions.length, 1);
+    assert.deepEqual([exhaustion.pair, exhaustion.side, exhaustion.startFs, exhaustion.endFs],
+      [difference.pair, "reference", "6000000", "8000000"]);
+  }
+  const openingPulse = await compare("GOLDEN", "SECONDARY", "G", 0, 1, ["periodic_pulse"], "GOLDEN", true);
+  assert.deepEqual(openingPulse.differences, []);
+  assert.deepEqual(openingPulse.stabilityViolations, []);
+  assert.deepEqual(openingPulse.conditionExhaustions, []);
+  const gatePulse = await compare("GOLDEN", "SECONDARY", "G", 0, 1, ["gate_pulse"], "GOLDEN", true);
+  assert.deepEqual(gatePulse.differences, []);
+  assert.deepEqual(gatePulse.stabilityViolations.map(row =>
+    [row.side, row.startFs, row.endFs, row.changeFs]), [["reference", "0", "8000000", "6000000"]]);
+  assert.deepEqual(gatePulse.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]),
+    [["reference", "6000000", "8000000"]]);
+  const gateChange = await compare("GOLDEN", "SECONDARY", "G", 0, 1, ["gate_change", "stable"], "GOLDEN");
+  assert.deepEqual(gateChange.stabilityViolations.map(row =>
+    [row.side, row.startFs, row.endFs, row.changeFs]), [["reference", "0", "8000000", "4000000"]]);
+  assert.deepEqual(names(gateChange, gateChange.conditionExhaustions),
+    [["tb.stable", "reference"], ["tb.gate_change", "reference"]]);
+});
+
 test("ordered nCompare reports recover only uniquely recorded changes", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-nce-ordered-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

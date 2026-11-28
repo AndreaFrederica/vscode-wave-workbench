@@ -240,7 +240,7 @@ export function registerWaveForegroundTools(
             if (name === "wave_regression_triage")
               return regressionTriageTool(
                 workspace, args, operation, createVerificationBackend,
-                comparison.run, traceComparison,
+                comparison, traceComparison,
               );
             if (name === "wave_regression_import_dvsim")
               return importDvsimRegressionTool(workspace, args, operation, createVerificationBackend);

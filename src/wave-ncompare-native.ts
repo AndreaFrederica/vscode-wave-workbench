@@ -21,19 +21,33 @@ function ruleWord(value: string) {
   return "{" + value + "}";
 }
 
-export async function withNativeNCompareReport<T>(
-  commands: { command: string; args: string[] }[],
-  verdiHome: string | undefined,
+type NativeCommands = { command: string; args: string[] }[];
+
+export async function withNCompareRuleFile<T>(
+  commands: NativeCommands,
   operation: AbortSignal,
-  read: (filename: string) => Promise<T>,
+  use: (rule: string, directory: string) => Promise<T>,
 ) {
   operation.throwIfAborted();
   const directory = await mkdtemp(join(tmpdir(), "wave-ncompare-"));
   const rule = join(directory, "comparison.ncr");
-  const report = join(directory, "comparison.nce");
   try {
     await writeFile(rule, commands.map(({ command, args }) =>
       [command, ...args.map(ruleWord)].join(" ")).join("\n") + "\n", { mode: 0o600 });
+    return await use(rule, directory);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+export async function withNativeNCompareReport<T>(
+  commands: NativeCommands,
+  verdiHome: string | undefined,
+  operation: AbortSignal,
+  read: (filename: string) => Promise<T>,
+) {
+  return withNCompareRuleFile(commands, operation, async (rule, directory) => {
+    const report = join(directory, "comparison.nce");
     const binary = verdiHome ? join(verdiHome, "bin", "nCompare") : "nCompare";
     try {
       await promisify(execFile)(binary, ["-rule", rule, "-report", report], {
@@ -69,7 +83,5 @@ export async function withNativeNCompareReport<T>(
       throw Error("Verdi nCompare failed. " + (diagnostics || failure.stderr?.trim() || failure.message));
     }
     return await read(report);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  });
 }

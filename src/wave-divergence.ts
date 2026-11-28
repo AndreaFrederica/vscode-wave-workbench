@@ -185,6 +185,26 @@ function compareTicks(a: bigint, b: bigint) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+async function rankNativeFanIn(measure: NonNullable<ComparisonResult["measureNativeFanIn"]>, pairs: Pair[],
+  indices: number[], sources: Record<Side, CompareSource>, referenceStart: bigint, candidateCutoff: bigint,
+  coverage: { reference: ComparisonResult["range"]; candidate: ComparisonResult["candidateRange"]; sampling: string },
+  operation: AbortSignal) {
+  const measurements = await measure(indices, sources, referenceStart, candidateCutoff, operation);
+  const rows = measurements.flatMap(row => "reason" in row ? [] : [row]);
+  rows.sort((left, right) => compareTicks(right.mismatch * left.total, left.mismatch * right.total));
+  const first = rows[0];
+  return {
+    coverage: { ...coverage, referenceStartFs: String(referenceStart), candidateCutoffFs: String(candidateCutoff) },
+    ...(first && { verifiedBy: "nativeComparisonReplay" }),
+    ...(first && rows.every(row => row.measure === first.measure) && { measure: first.measure }),
+    ...(first && rows.every(row => row.total === first.total && row.measure === first.measure) && { total: String(first.total) }),
+    candidates: rows.map(({ pair, total, mismatch, ...row }) => ({ ...row, pair: pairs[pair],
+      total: String(total), mismatch: String(mismatch), mismatchPpm: Number(mismatch * 1000000n / total) })),
+    unranked: measurements.flatMap(row => "reason" in row
+      ? [{ pair: pairs[row.pair], issues: [{ reason: row.reason }] }] : []),
+  };
+}
+
 export async function rankUpstreamWaveforms(
   sources: Record<Side, CompareSource>,
   pairs: Pair[],
@@ -660,7 +680,9 @@ export async function traceComparisonDivergence(
     evidence: Evidence[];
     priority: number;
     sampleSource?: "nativeDifferenceStart";
+    conditionExhaustions?: ComparisonResult["conditionExhaustions"];
   }[] = [];
+  let nativeMeasure: ComparisonResult["measureNativeFanIn"];
   if (selected.length) {
     const { pairRules: _rules, ...settings } = pairOptions;
     const symptom = BigInt(seed.referenceSampleFs ?? seed.startFs);
@@ -678,7 +700,9 @@ export async function traceComparisonDivergence(
     const native = result.compareNativeFanIn;
     const measuredStrobes: ComparisonMeasurements | undefined = zeroStrobe && !native
       ? { samples: new Map() } : undefined;
-    const compared = native ? await native(pairs, operation) : await compareWaveforms(
+    const nativeResult = native && await native(pairs, operation);
+    nativeMeasure = nativeResult?.measureNativeFanIn;
+    const compared = nativeResult ?? await compareWaveforms(
       sources.reference,
       sources.candidate,
       {
@@ -816,11 +840,13 @@ export async function traceComparisonDivergence(
         }
       }
       if (evidence.length) {
+        const conditionExhaustions = native && compared.conditionExhaustions.filter(row => row.pair === index);
         upstream.push({
           pair: item.pair,
           difference,
           evidence: evidence.slice(0, 16),
           priority: Math.min(...evidence.map(priority)),
+          ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),
         });
         observedPairs.add(index);
       }
@@ -885,13 +911,25 @@ export async function traceComparisonDivergence(
         BigInt(b.difference.startFs),
       ) || a.priority - b.priority,
   );
-  let waveformRanking: Awaited<ReturnType<typeof rankUpstreamWaveforms>> | { error: string } | undefined;
+  let waveformRanking: Awaited<ReturnType<typeof rankUpstreamWaveforms>> |
+    Awaited<ReturnType<typeof rankNativeFanIn>> |
+    { error: string } | { reason: "nativeSamplingPlanUnavailable" } | undefined;
   if (options.rankThroughCandidateFs !== undefined) {
     const end = cycles ? BigInt(seed.startFs) : BigInt(options.rankThroughCandidateFs) + offset;
     const windowEnd = BigInt(referenceRange.endFs);
     const candidates = upstream.map(({ pair }) => pair);
     try {
-      waveformRanking = await rankUpstreamWaveforms(sources,
+      if (result.nativeReport?.combinedTriggers) {
+        if (!candidates.length) waveformRanking = { reason: "noObservedUpstreamDifferences" };
+        else if (!nativeMeasure) waveformRanking = { reason: "nativeSamplingPlanUnavailable" };
+        else {
+          const indices = candidates.map(pair => selected.findIndex(row => row.pair === pair));
+          waveformRanking = await rankNativeFanIn(nativeMeasure, selected.map(row => row.pair), indices, sources,
+            historyStart, BigInt(options.rankThroughCandidateFs),
+            { reference: referenceRange, candidate: result.candidateRange,
+              sampling: comparisonSettingsFor(result, seed.pair).digitalSampling }, operation);
+        }
+      } else waveformRanking = await rankUpstreamWaveforms(sources,
         zeroStrobe ? selected.map(({ pair }) => pair) : candidates,
         pairOptions, historyStart, zeroStrobe || end > windowEnd ? windowEnd : end, operation,
         zeroStrobe ? new Set(candidates) : undefined,
@@ -908,9 +946,11 @@ export async function traceComparisonDivergence(
     temporal: context?.temporalTrace?.coverage,
     historyStart: context?.historyStart,
   }));
+  const conditionExhaustions = result.nativeReport && result.conditionExhaustions.filter(row => row.pair === seed.pair);
   return {
     seed: { pair: names, difference: seed },
     ...(result.nativeReport?.resolvedRule && { nativeRule: result.nativeReport.resolvedRule }),
+    ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),
     ...(mismatch && sides.some(side => comparisonSelection(names[side]).bits) && {
       projectedTransitions: projectedTransitions.sort((a, b) => sides.indexOf(a.side) - sides.indexOf(b.side)),
     }),

@@ -7689,6 +7689,79 @@ const cycleCutoffFixture = process.env.WAVE_TEST_VCS_CYCLE_CUTOFF;
 const cycleInitialGapFixture = process.env.WAVE_TEST_VCS_CYCLE_INITIAL_GAP;
 const cycleFirstGapFixture = process.env.WAVE_TEST_VCS_CYCLE_FIRST_GAP;
 const cycleEarlierGapFixture = process.env.WAVE_TEST_VCS_CYCLE_EARLIER_GAP;
+const nativeApertureFixture = process.env.WAVE_TEST_VCS_NATIVE_APERTURE_TRACE;
+const nativeRegressionFixture = process.env.WAVE_TEST_VCS_NATIVE_REGRESSION;
+
+test("Regression diagnosis binds native comparison inputs and selects by verified sample time", {
+  skip: !nativeRegressionFixture,
+}, () => {
+  const fixture = path.resolve(nativeRegressionFixture);
+  const failure = (run, record, file = "regression.json") => ["wave_regression_triage", {
+    path: file, failure: { run, record },
+  }];
+  const [earlyRule, rule, earlyReport, report, missing, wrong] = callTraceMcp(fixture, [
+    failure("rule", 1), failure("rule", 2), failure("report", 1), failure("report", 2),
+    failure("missing", 2, "missing.json"), failure("wrong", 2, "wrong.json"),
+  ], 150000);
+  for (const early of [earlyRule, earlyReport]) {
+    assert.equal(early.candidateFailureFs, "3000000");
+    assert.equal(early.reason, "noDifferenceAtOrBeforeFailure");
+    assert.equal(early.coverage.unresolvedNativeSamples, undefined);
+  }
+  for (const traced of [rule, report]) {
+    assert.equal(traced.selected.candidateEvidenceFs, "4000000");
+    assert.equal(traced.selected.candidateEvidenceSource, "verifiedSample");
+    assert.equal(traced.selected.difference.candidateStartFs, "3000000");
+    assert.equal(traced.divergence.earliestUpstream.pair.candidate, "zero_rank_tb.drive");
+    assert.ok(traced.divergence.earliestUpstream.evidence.some(row => row.side === "candidate" && row.tick === "1"));
+    const ranking = traced.divergence.waveformRanking;
+    assert.equal(ranking.verifiedBy, "nativeComparisonReplay");
+    assert.equal(ranking.measure, "pairedSamples");
+    assert.equal(ranking.coverage.candidateCutoffFs, "4000000");
+    assert.deepEqual(ranking.candidates.map(row => [row.pair.candidate, row.total, row.mismatch]),
+      [["zero_rank_tb.drive", "1", "1"]]);
+    assert.deepEqual(ranking.unranked, []);
+  }
+  assert.equal(missing.reason, "unresolvedComparisonSamples");
+  assert.equal(missing.coverage.unresolvedNativeSamples, 1);
+  assert.equal(wrong.reason, "comparisonRunMismatch");
+});
+
+test("Traces mixed-period nCompare rows with their original signal pair order", {
+  skip: !nativeApertureFixture,
+}, () => {
+  const fixture = path.resolve(nativeApertureFixture);
+  const cases = [
+    { rule: "0-8-3-1-sampled", difference: 1, referenceEnd: "8000000" },
+    { rule: "0-8-3-1-drive", difference: 0, referenceEnd: "0" },
+    { rule: "0-8-3-1-gate", difference: 1, referenceEnd: "0" },
+    { rule: "triple/gate-sampled-drive", difference: 2, referenceEnd: "0" },
+    { rule: "packed", difference: 1, referenceEnd: "0", packed: true },
+  ];
+  const reports = callTraceMcp(fixture, cases.map(({ rule, difference, packed }) => ["wave_trace_divergence", {
+    project: `${rule}/rule.nce`, difference,
+    referenceProject: path.join(fixture, packed ? "packed/reference/run.waveproj" : "reference.waveproj"),
+    candidateProject: path.join(fixture, packed ? "packed/candidate/run.waveproj" : "candidate.waveproj"),
+  }]), 120000);
+  for (const [index, { rule, referenceEnd, packed }] of cases.entries()) {
+    const trace = reports[index];
+    const range = packed ? "[3:0]" : "";
+    assert.equal(trace.nativeRule, path.join(fixture, `${rule}/rule.ncr`));
+    assert.equal(trace.seed.pair.reference, "zero_rank_tb.sampled" + range);
+    const row = trace.seed.difference;
+    assert.deepEqual([row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive],
+      ["6000000", referenceEnd, "3000000", "4000000"]);
+    const exhaustion = ({ side, startFs, endFs }) => [side, startFs, endFs];
+    assert.deepEqual(trace.conditionExhaustions.map(exhaustion), [["reference", "6000000", "8000000"]]);
+    const upstream = trace.earliestUpstream;
+    assert.equal(upstream.pair.reference, "zero_rank_tb.drive" + range);
+    assert.deepEqual(upstream.conditionExhaustions.map(exhaustion), [["reference", "6000000", "8000000"]]);
+    assert.ok(upstream.evidence.some(({ side, tick, heldAtTick, value }) =>
+      side === "candidate" && tick === "1" && heldAtTick === "3" && value === (packed ? "0001" : "1")));
+    assert.deepEqual(trace.issues, []);
+  }
+});
+
 for (const [gateCount, fixture, rules] of [
   [2, cycleFirstGapFixture, [
     "sim/vcs/19-28-38-53-i1-r",

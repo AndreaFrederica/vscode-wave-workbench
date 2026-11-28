@@ -408,8 +408,10 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
           // the expression bound to the waveform from its declaration.
           const declared = referenceCondition ? "reference" : "candidate";
           const shared = { ...loneCondition, source: loneCondition.source ?? declared, noCase };
-          const inherited: NonNullable<ComparisonGroup["condition"]> = { reference: shared, candidate: shared,
-            ...(loneCondition.source && cycleTriggers.every(cycle => cycle?.periodFs === "0") && { declaredOn: declared }) };
+          const inherited: NonNullable<ComparisonGroup["condition"]> = {
+            reference: shared, candidate: shared,
+            ...(loneCondition.source || !cycleTriggers.every(cycle => cycle?.periodFs === "0") ? { declaredOn: declared } : {}),
+          };
           if (zeroPeriodCondition({ ...settings, trigger, condition: inherited }))
             condition = inherited;
         }

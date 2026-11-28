@@ -12,8 +12,8 @@ import {
   type VerificationBackend,
 } from "./verification-events";
 import { femtosecondsPerTick } from "./wave-compare";
-import { parseComparisonOptions, readComparisonProject, type ComparisonOptions } from "./wave-compare-project";
-import { comparisonSettingsFor, type createComparisonRunner } from "./wave-compare-run";
+import { parseComparisonOptions, type ComparisonOptions } from "./wave-compare-project";
+import { comparisonSettingsFor, nativeReportNeedsSample, type createComparisonRunner } from "./wave-compare-run";
 import type { createComparisonTracer } from "./wave-divergence";
 import { correlateRegressionChanges, mapRegressionSource, sourceWithinResolved } from "./regression-source-changes";
 
@@ -55,7 +55,7 @@ export type Group = {
 };
 export type Triage = Awaited<ReturnType<typeof triageVerificationRegression>>;
 type Failure = Group["failures"][number];
-type Compare = ReturnType<typeof createComparisonRunner>["run"];
+type Compare = Pick<ReturnType<typeof createComparisonRunner>, "regressionInput" | "prepareNativeTrace">;
 type Trace = ReturnType<typeof createComparisonTracer>;
 export const regressionGroupRunLimit = 8;
 
@@ -96,13 +96,17 @@ export async function diagnoseRegressionFailure(
   if (cutoff === undefined)
     return { evidence, reason: "unresolvedFailureTime" };
   const timing = { candidateFailureFs: String(cutoff) };
-  const project = await readComparisonProject(run.comparison);
-  if (!project || project.reference !== referenceProject || project.candidate !== run.project)
-    return { evidence, ...timing, reason: "comparisonRunMismatch" };
-  const result = await compare(project, operation);
+  const input = await compare.regressionInput(run.comparison, referenceProject, run.project, operation);
+  if (!input) return { evidence, ...timing, reason: "comparisonRunMismatch" };
+  const { result } = input;
   const candidateScale = femtosecondsPerTick(result.candidate.scale);
   const signals = new Set(event.signals);
+  let unresolvedNativeSamples = 0;
   const eligible = result.differences.flatMap((row, index) => {
+    if (nativeReportNeedsSample(result, row.pair) && row.candidateSampleFs === undefined) {
+      unresolvedNativeSamples++;
+      return [];
+    }
     const { alignment } = comparisonSettingsFor(result, row.pair);
     const time = row.candidateSampleFs !== undefined ? BigInt(row.candidateSampleFs)
       : alignment.mode === "cycle"
@@ -132,6 +136,7 @@ export async function diagnoseRegressionFailure(
     candidateRange,
     ...(result.windows && { windows: result.windows }),
     ...(result.groups && { groups: result.groups }),
+    ...(unresolvedNativeSamples > 0 && { unresolvedNativeSamples }),
     coversFailure,
   };
   if (!selection)
@@ -139,6 +144,7 @@ export async function diagnoseRegressionFailure(
       evidence, ...timing, coverage,
       reason: !result.complete ? "incompleteComparison"
         : !coversFailure ? "failureOutsideComparison"
+        : unresolvedNativeSamples ? "unresolvedComparisonSamples"
         : "noDifferenceAtOrBeforeFailure",
     };
   const { row, index, time } = selection;
@@ -146,10 +152,14 @@ export async function diagnoseRegressionFailure(
     reason: matched ? "recordedSignal" : "earliestComparedDifference",
     pair: result.pairs[row.pair],
     candidateEvidenceFs: String(time),
+    ...(result.nativeReport && { candidateEvidenceSource: row.candidateSampleFs === undefined ? "reportAnchor" : "verifiedSample" }),
     difference: row,
   };
   try {
-    const traced = await trace(project, result, operation, {
+    const prepared = result.nativeReport ? await compare.prepareNativeTrace(result, index, operation, {
+      reference: referenceProject, candidate: run.project,
+    }) : input;
+    const traced = await trace(prepared.project, prepared.result, operation, {
       difference: index, sourceEvidence: true,
       rankThroughCandidateFs: String(cutoff),
       dutScope: run.dutScope ?? triage.dutScope,
@@ -242,6 +252,7 @@ export async function diagnoseRegressionGroup(
       runs.push({
         ...row, candidateFailureFs: report.candidateFailureFs,
         selected: report.selected, comparisonCoverage: report.coverage,
+        ...("nativeRule" in report.divergence && { nativeRule: report.divergence.nativeRule }),
         earliestUpstream: report.divergence.earliestUpstream,
         ...("waveformRanking" in report.divergence && { waveformRanking: report.divergence.waveformRanking }),
         ...("dutBoundary" in report.divergence && { dutBoundary: report.divergence.dutBoundary }),
@@ -282,7 +293,7 @@ export async function regressionTriageTool(
   args: Record<string, unknown>,
   operation: AbortSignal,
   backend: VerificationBackend,
-  compare: ReturnType<typeof createComparisonRunner>["run"],
+  compare: Compare,
   trace: ReturnType<typeof createComparisonTracer>,
 ) {
   const filename = resolve(workspace, String(args.path));
