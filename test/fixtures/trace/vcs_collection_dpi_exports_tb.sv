@@ -23,8 +23,6 @@ module collection_dpi_exporter;
 
   task automatic update_remote_collection(input int value);
     $root.vcs_collection_dpi_exports_tb.values[0] = value;
-    if ($root.vcs_collection_dpi_exports_tb.values[0] !== value)
-      $fatal(1, "DPI task failed to update the remote collection");
   endtask
 
   function automatic int update_local_collection(input int value);

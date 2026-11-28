@@ -4729,19 +4729,23 @@ static PLI_INT32 on_live_collection_statement(p_cb_data event) {
     return 0;
 }
 
-static void watch_live_collection_statement(vpiHandle statement, void *context) {
-    struct LiveCollectionScope *scope = context;
-    if (!statement || scope->count == LIVE_COLLECTION_STATEMENTS) {
+static void watch_live_collection_callback(vpiHandle object, int reason,
+                                           struct LiveCollectionScope *scope) {
+    if (!object || scope->count == LIVE_COLLECTION_STATEMENTS) {
         ++scope->unavailable;
         return;
     }
     s_cb_data data = {
-        .reason = cbStmt, .cb_rtn = on_live_collection_statement, .obj = statement,
+        .reason = reason, .cb_rtn = on_live_collection_statement, .obj = object,
         .time = &zero_delay, .user_data = (PLI_BYTE8 *)scope,
     };
     vpiHandle callback = vpi_register_cb(&data);
     if (callback) ++scope->count;
     else ++scope->unavailable;
+}
+
+static void watch_live_collection_statement(vpiHandle statement, void *context) {
+    watch_live_collection_callback(statement, cbStmt, context);
 }
 
 static void watch_live_collection_class(vpiHandle definition, struct LiveCollectionScope *scope) {
@@ -4828,7 +4832,14 @@ static void visit_live_collection_routines(vpiHandle module, void *context,
 }
 
 static void watch_live_collection_routine(vpiHandle routine, void *context) {
-    visit_statement(vpi_handle(vpiStmt, routine), context, 0, watch_live_collection_statement);
+    vpiHandle body = vpi_handle(vpiStmt, routine);
+    visit_statement(body, context, 0, watch_live_collection_statement);
+#ifdef cbStartOfFrame
+    // VCS can skip repeated cbStmt events for a routine with one assignment.
+    // The next frame entry observes the preceding call's write in that slot.
+    if (body && vpi_get(vpiType, body) == vpiAssignment)
+        watch_live_collection_callback(routine, cbStartOfFrame, context);
+#endif
 }
 
 static void watch_live_collection_scope(vpiHandle module, struct LiveCollectionScope *scope) {
@@ -4929,9 +4940,10 @@ static struct LiveCollectionRoutine *index_live_collection_routine(vpiHandle rou
 
 static void remember_live_collection_write(vpiHandle statement, struct LiveCollectionRoutine *routine,
                                            const char *target, const char *formal) {
-    if (routine) {
+    if (formal) {
         for (size_t i = 0; i < collection_write_count; ++i)
             if (collection_write_sites[i].routine == routine &&
+                collection_write_sites[i].formal &&
                 !strcmp(collection_write_sites[i].target, target) &&
                 !strcmp(collection_write_sites[i].formal, formal)) return;
     }
@@ -5116,7 +5128,9 @@ static void index_live_collection_write(vpiHandle statement, void *context) {
     if (!end || !(*end == '=' || !strncmp(end, "<=", 2))) return;
     if (!strchr(target, '.') ||
         (!strncmp(target, owner, owner_length) && target[owner_length] == '.')) return;
-    remember_live_collection_write(statement, NULL, target, NULL);
+    struct LiveCollectionRoutine *routine = collection_scanning_routine;
+    remember_live_collection_write(statement, routine && routine->body == statement ? routine : NULL,
+                                   target, NULL);
 }
 
 static void index_live_collection_scope_routine(vpiHandle routine, void *context) {
@@ -5200,10 +5214,20 @@ static void watch_external_collection_writes(struct LiveCollectionWatch *watch) 
         if (!(site->registered & bit) && !strncmp(site->target, scope->path, length) &&
             site->target[length] == '.' &&
             collection_write_overlaps(site->target + length + 1, watch->path + length + 1)) {
-            if (site->routine)
+            if (site->formal) {
                 watch_live_collection_binding(site->routine, site->formal, scope, bit, 0);
-            else
+            } else {
                 watch_live_collection_statement(site->statement, scope);
+#ifdef cbStartOfFrame
+                if (site->routine) {
+                    vpiHandle routine = vpi_handle_by_name(site->routine->name, NULL);
+                    if (routine) {
+                        watch_live_collection_callback(routine, cbStartOfFrame, scope);
+                        vpi_free_object(routine);
+                    }
+                }
+#endif
+            }
             site->registered |= bit;
         }
     }
