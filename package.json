@@ -114,6 +114,21 @@
                 "default": false,
                 "description": "Record VCS thread IDs when UVM sequences enter start, dispatch body, and return."
               },
+              "vcsUvmSequenceThreadRecording": {
+                "type": "object",
+                "required": ["directory", "scope"],
+                "properties": {
+                  "directory": {
+                    "type": "string",
+                    "description": "New directory for sequences.fsdb and its thread recording."
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "VCS design scope to dump into the sequence FSDB."
+                  }
+                },
+                "description": "Save VCS sequence threads beside an FSDB recorded during the same run."
+              },
               "vcsCheckpointDepth": {
                 "type": "integer",
                 "minimum": 2,

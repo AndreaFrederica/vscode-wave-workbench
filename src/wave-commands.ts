@@ -70,6 +70,7 @@ import { isHierarchyRowMode, isVerdiHierarchyMode, separatesTransactionMessages 
 import { transactionDisplayRows, transactionHierarchyRows } from "./wave-transaction-display-rows";
 import { readNativeVerdiTransactionRows, verifyVerdiTransactionRows } from "./wave-verdi-transaction-rows";
 import { waveformHash } from "./rtl-execution";
+import { matchUvmSequenceThreads, readUvmSequenceThreads } from "./uvm-sequence-thread-recording";
 import { validDecoderInstances, type DecoderInstance } from "./decoder-runtime/types";
 import type { WaveState } from "./shared/protocol";
 import { cursorRange, parseWaveTick, type WaveTick } from "./shared/wave-tick";
@@ -308,6 +309,7 @@ export function registerWaveCommands(
     recordingFile: string,
     streams?: readonly string[],
     sequenceRows?: ReturnType<typeof recordedUvmSequenceRows>,
+    sequenceThreads?: ReturnType<typeof matchUvmSequenceThreads>,
   ): Promise<VerificationEvent | undefined> {
     type Attribute = NonNullable<VerificationEvent["attributes"]>[string];
     const entries = sequenceRows ?? events.map(event => ({ event, depth: 0, parentUnavailable: false }));
@@ -322,6 +324,8 @@ export function registerWaveCommands(
         attributes.set("Sequencer", sequence.sequencer);
         attributes.set("Sequencer ID", sequence.sequencerId);
         if (sequence.phase) attributes.set("Phase", sequence.phase);
+        const dispatch = sequenceThreads?.get(event)?.find(row => row.phase === "body");
+        if (dispatch) attributes.set("Thread", dispatch.thread);
       }
       if (event.uvmHistory?.kind === "phase") {
         const state = /^([A-Z_]+):/.exec(event.message ?? "")?.[1];
@@ -350,6 +354,7 @@ export function registerWaveCommands(
           nativeSpan,
           "Sequencer ID " + sequence.sequencerId,
           sequence.phase,
+          attributes.has("Thread") && "Thread " + attributes.get("Thread"),
         ] : [
           [...attributes].map(([key, value]) => key + "=" + value).join(", "),
           nativeSpan,

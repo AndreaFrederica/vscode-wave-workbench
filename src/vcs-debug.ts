@@ -13,6 +13,7 @@ import { waveformHash } from "./rtl-execution";
 import { parseLiveLaunch } from "./rtl-live-trace";
 import { readSolverDistribution, readSolverRelations, solverExpressionReferences, type readTemporarySolverConstraints, type SolverPackedMember } from "./vcs-solver-distribution";
 import { solverPackedFieldReferences } from "./vcs-solver-source";
+import { saveUvmSequenceThreads } from "./uvm-sequence-thread-recording";
 import { uvmCommonPhases, uvmPhaseStates, uvmSequenceMethods, uvmSequenceStates, vcsSequenceClass,
   type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog, type UvmSequenceThreadEvent } from "./verification-uvm-history";
 
@@ -518,6 +519,8 @@ export class VcsDebugSession {
   private sequencePass = 1;
   private sequenceThreadEvents: UvmSequenceThreadEvent[] = [];
   private droppedSequenceThreadEvents = 0;
+  private sequenceFsdb?: string;
+  private finishSequenceFsdb?: Promise<void>;
 
   constructor(
     private readonly root: string,
@@ -557,6 +560,13 @@ export class VcsDebugSession {
       workingDirectory: args.cwd, plusargs: args.plusargs, stimulusFiles: args.stimulusFiles,
     });
     const cwd = resolve(this.root, settings.workingDirectory ?? ".");
+    const sequenceRecording = args.vcsUvmSequenceThreadRecording as Body | undefined;
+    if (sequenceRecording !== undefined &&
+        (!sequenceRecording || typeof sequenceRecording !== "object" || Array.isArray(sequenceRecording) ||
+         typeof sequenceRecording.directory !== "string" || !sequenceRecording.directory.trim() ||
+         typeof sequenceRecording.scope !== "string" || !assertionPath.test(sequenceRecording.scope) ||
+         args.vcsRecordUvmSequenceThreads !== true))
+      throw Error("Specify a recording directory and a VCS scope with sequence thread recording enabled.");
     const files = [...new Set(settings.stimulusFiles?.map(file => resolve(cwd, file)))].sort();
     const build = isArchive || checkpoint === undefined ? await vcsBuildIdentity(this.program) : undefined;
     const runtime = build ? await vcsRuntimeIdentity(settings.plusargs ?? [], files) : undefined;
@@ -706,6 +716,14 @@ export class VcsDebugSession {
     if (args.vcsRecordUvmSequenceThreads === true) {
       await this.call("recordUvmSequenceThreads");
       this.sequenceRecording = true;
+    }
+    if (sequenceRecording) {
+      const directory = resolve(cwd, sequenceRecording.directory as string);
+      await mkdir(directory);
+      const file = resolve(directory, "sequences.fsdb");
+      await this.call("recordUvmSequenceFsdb", { path: file, scope: sequenceRecording.scope });
+      if (!(await stat(file)).isFile()) throw Error("VCS did not create the sequence FSDB.");
+      this.sequenceFsdb = file;
     }
     if (projectItems.length) {
       for (const item of projectItems) {
@@ -1318,6 +1336,10 @@ export class VcsDebugSession {
       if (forward && error instanceof VcsUcliExited && error.code === 0 && error.signal === null) {
         // VS Code may tear down the adapter on termination. Reply to the
         // outstanding run request before delivering the terminal events.
+        if (this.sequenceFsdb) {
+          await this.ucli.waitForProcessClose();
+          await this.finishSequenceThreadRecording();
+        }
         setImmediate(() => {
           this.event("exited", { exitCode: 0 });
           this.end();
@@ -1787,6 +1809,20 @@ export class VcsDebugSession {
       this.sequenceThreadEvents.shift();
       this.droppedSequenceThreadEvents++;
     }
+  }
+
+  private finishSequenceThreadRecording() {
+    const file = this.sequenceFsdb;
+    if (!file) return;
+    return this.finishSequenceFsdb ??= (async () => {
+      try {
+        if (this.sequencePass !== 1) throw Error("A restored simulation can rewrite its recorded sequence history.");
+        const path = await saveUvmSequenceThreads(file, this.sequenceThreadEvents, this.droppedSequenceThreadEvents);
+        this.event("output", { category: "console", output: "Saved UVM sequence thread recording " + path + "\n" });
+      } catch (error) {
+        this.event("output", { category: "stderr", output: "UVM sequence thread recording: " + String(error) + "\n" });
+      }
+    })();
   }
 
   private objectVariable(name: string, value: string, path: string | undefined, thread: number, frame?: Frame) {
@@ -2766,5 +2802,6 @@ export class VcsDebugSession {
     const closing = this.ucli.close();
     this.lifetime.abort();
     await closing;
+    await this.finishSequenceThreadRecording();
   }
 }

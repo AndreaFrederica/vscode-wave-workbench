@@ -257,6 +257,7 @@ export class VcsUcliSession {
   private readonly sequencePrefix = "WW_UCLI_SEQUENCE_" + randomUUID() + " ";
   private readonly sequenceProbeIds = new Set<string>();
   private child?: ChildProcessWithoutNullStreams;
+  private processClosed?: Promise<void>;
   private closing?: Promise<boolean>;
   private reverse = false;
   private processGroup = false;
@@ -337,6 +338,7 @@ export class VcsUcliSession {
         },
       );
       this.child = child;
+      this.processClosed = new Promise(resolve => child.once("close", () => resolve()));
       const fail = (error: Error) => {
         if (this.child !== child) return;
         this.pending?.finish(error);
@@ -455,6 +457,12 @@ export class VcsUcliSession {
         break;
       case "recordUvmSequenceThreads":
         return { action, output: await this.installUvmSequenceThreadProbes(operation) };
+      case "recordUvmSequenceFsdb": {
+        const file = quote(arg("path", sourcePath));
+        const scope = quote(arg("scope", signalPath));
+        command = "fsdbDumpfile " + file + "; fsdbDumpvars 0 " + scope;
+        break;
+      }
       case "runToTime":
       case "reverseToTime":
         command =
@@ -1921,6 +1929,10 @@ export class VcsUcliSession {
     this.interrupt();
     if (!await this.shutdown(30_000))
       throw Error("VCS did not shut down cleanly. Simulation output may be incomplete.");
+  }
+
+  async waitForProcessClose() {
+    await this.processClosed;
   }
 
   dispose() {

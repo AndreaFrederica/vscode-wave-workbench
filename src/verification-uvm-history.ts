@@ -64,6 +64,7 @@ export interface RecordedUvmSequence {
   kind: "sequence" | "item";
   className: string;
   objectId: string;
+  runtimeId: string;
   sequencer: string;
   sequencerId: string;
   phase?: string;
@@ -84,6 +85,7 @@ export function recordedUvmSequence(
     kind: typeof phase === "string" ? "sequence" : "item",
     className: object[1],
     objectId: object[2],
+    runtimeId: object[3],
     sequencer: stream.slice("$trans_root.".length),
     sequencerId: sequencer[2],
     ...(typeof phase === "string" && phase !== "N/A" && { phase }),
