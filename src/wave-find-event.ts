@@ -52,7 +52,7 @@ export async function findWaveEvent(
         condition.signal,
         ".",
       );
-      if (!descriptor.supported || descriptor.real)
+      if (!descriptor.supported || descriptor.real || descriptor.text)
         throw Error("Event search requires a supported digital signal.");
       const pattern = (value: unknown) => {
         if (
@@ -160,16 +160,18 @@ export async function orderedWaveEvents(
   const selected = block.events.filter(
     ([time]) => BigInt(time) === BigInt(tick),
   );
+  const observedValue = (raw: string | undefined) =>
+    descriptor.text ? raw : digitalValue(raw, descriptor);
   return {
     tick,
     ordered,
     truncated: block.truncated,
     stable: block.truncated
       ? undefined
-      : digitalValue(block.events.at(-1)?.[1], descriptor),
+      : observedValue(block.events.at(-1)?.[1]),
     changes: selected.map(([, raw], index) => ({
       order: ordered ? index + 1 : undefined,
-      value: digitalValue(raw, descriptor),
+      value: observedValue(raw),
     })),
   };
 }

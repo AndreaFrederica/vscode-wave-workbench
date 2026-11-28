@@ -36,6 +36,8 @@ export interface Signal {
   supported: boolean;
   rowHeight?: number;
   real?: boolean;
+  text?: boolean;
+  objectReference?: boolean;
   unit?: string;
   analogScale?: AnalogScale;
   group?: string;

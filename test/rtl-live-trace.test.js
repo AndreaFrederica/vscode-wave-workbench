@@ -2116,7 +2116,7 @@ test("VCS sequence field waves preserve same-tick changes and pin object identit
   const { checkpoint: beforeObjects } = await request("waveCheckpoint", { label: "Before sequence objects" });
   await to(10);
   const first = await object("nested");
-  await assert.rejects(add(first, ["m_sequence_state", "m_leaf_name"]), /digital field/);
+  await assert.rejects(add(first, ["m_sequence_state", "unknown_wave_member"]), /could not sample/);
   const a = await add(first, ["m_sequence_state", "m_inst_id"]);
   await to(11);
   const b = await add(await object("other"), ["m_sequence_state", "m_inst_id"]);
@@ -2181,6 +2181,66 @@ test("VCS sequence field waves preserve same-tick changes and pin object identit
   assert.equal((await request("waveRestoreCheckpoint", { checkpoint: beforeObjects })).tick, "0");
   assert.equal(session.sequenceFieldWave.pass, 4);
   assert.deepEqual(Object.keys(session.sequenceFieldWave.status().snapshot.values), [clock]);
+});
+
+const nativeUvmFieldValues = process.env.WAVE_TEST_VCS_UVM_FIELD_VALUES;
+test("VCS archives UVM string and object reference changes alongside RTL", {
+  skip: !nativeUvmFieldValues,
+  timeout: 45000,
+}, async (t) => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { Backend } = require("../dist/backend");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-field-values-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend"));
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    backend.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => session.request(command, args);
+  const go = tick => request("waveRunToTime", { timeFs: String(tick * 1000000) });
+  const base = "vcs_uvm_transactions_tb.unnamed$$_0.";
+  await session.launch({ program: path.join(nativeUvmFieldValues, "simv") });
+  await request("configurationDone");
+  await go(10);
+  const sequence = await request("waveVcsUvmSequence", { path: base + "nested" });
+  const { fields: [label, peer] } = await request("waveVcsCaptureSequenceFields", {
+    ...sequence, fields: ["wave_label", "wave_peer"],
+  });
+  const { checkpoint } = await request("waveCheckpoint");
+  const readPeer = async root =>
+    (await request("evaluate", { expression: base + root + ".child.m_inst_id" })).result;
+  const peers = [await readPeer("nested"), await readPeer("other")].map(raw =>
+    "UVM object #" + BigInt("0b" + raw.slice(2)));
+  assert.notEqual(...peers);
+  const clock = "vcs_uvm_transactions_tb.link.clk";
+  await request("waveVcsCaptureWaveSignals", { signals: [clock] });
+  await go(16);
+  const original = session.sequenceFieldWave;
+  await request("waveRestoreCheckpoint", { checkpoint });
+  await go(16);
+  for (const wave of [original, session.sequenceFieldWave]) {
+    const archive = path.join(root, "values-" + wave.pass + ".vcd");
+    await exportLiveCapture(wave, archive, AbortSignal.timeout(10000));
+    const meta = await backend.request("open", { path: archive });
+    const [a, b, clk] = [label, peer, clock].map(full =>
+      meta.signals.find(signal => signal.scope + "." + signal.name === full));
+    assert.equal(a.text, true);
+    assert.equal(b.text, true);
+    assert.equal(clk.text, undefined);
+    const changes = await backend.request("query", {
+      signals: [a.id, b.id, clk.id], start: "10", end: "16", preserveSameTick: true,
+    });
+    assert.deepEqual(changes[a.id].events, [
+      ["10", JSON.stringify("'b01")], ["12", JSON.stringify("First value")],
+      ["12", JSON.stringify("Second\nvalue")], ["15", '""'],
+    ]);
+    assert.deepEqual(changes[b.id].events, [["10", "null"], ["12", peers[0]], ["12", peers[1]], ["15", "null"]]);
+    assert(changes[clk.id].events.length > 2);
+  }
 });
 
 test("VCS records distinct UVM sequence caller and body threads in callback order", {

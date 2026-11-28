@@ -74,7 +74,7 @@ async function lookupSignal(backend: Backend, normalized: string, noCase: boolea
   const bit = /^(.*)\[(-?\d+)\]$/.exec(normalized);
   if (bit) {
     const s = await exactSignal(backend, bit[1], noCase);
-    if (s) {
+    if (s && !s.text) {
       const range = /\[\s*(-?\d+)\s*:\s*(-?\d+)\s*\]$/.exec(s.name),
         right = range ? Number(range[2]) : 0,
         direction = range && Number(range[1]) < right ? -1 : 1,

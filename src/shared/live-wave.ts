@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
+export const unavailableTextSample = "<unavailable>";
+
 export interface LiveWaveSample {
   tick: string;
   values: Record<string, string>;

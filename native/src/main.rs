@@ -56,6 +56,27 @@ mod native {
             cb: extern "C" fn(*mut c_void, u64, *const c_char, i64) -> i32,
             user: *mut c_void,
         ) -> i32;
+        fn wave_kdb_error() -> *const c_char;
+        fn wave_fsdb_object_signals(
+            home: *const c_char,
+            path: *const c_char,
+            logs: *const c_char,
+            emit: extern "C" fn(*mut c_void, *const c_char, u32, i32),
+            user: *mut c_void,
+        ) -> i32;
+        fn wave_fsdb_object_query(
+            home: *const c_char,
+            path: *const c_char,
+            logs: *const c_char,
+            name: *const c_char,
+            start: u64,
+            end: u64,
+            text: i32,
+            ordered: i32,
+            sequence: i32,
+            emit: extern "C" fn(*mut c_void, u64, *const c_char, i64) -> i32,
+            user: *mut c_void,
+        ) -> i32;
     }
     extern "C" fn signal(
         user: *mut c_void,
@@ -71,7 +92,9 @@ mod native {
                 scope: CStr::from_ptr(scope).to_string_lossy().into_owned(),
                 name: CStr::from_ptr(name).to_string_lossy().into_owned(),
                 width,
-                supported: supported != 0,
+                supported: supported > 0,
+                text: false,
+                object_reference: supported == -1,
                 real: supported == 2,
                 unit: None,
             });
@@ -81,6 +104,23 @@ mod native {
         events: Events,
         sequence: Option<Vec<Option<u32>>>,
         limit: usize,
+        text: bool,
+    }
+    extern "C" fn object_signal(user: *mut c_void, path: *const c_char, width: u32, text: i32) {
+        let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        let Some((scope, name)) = path.rsplit_once('.') else { return };
+        let signals = unsafe { &mut *user.cast::<Vec<Signal>>() };
+        signals.push(Signal {
+            id: format!("object:{path}"),
+            scope: scope.into(),
+            name: name.into(),
+            width,
+            supported: true,
+            real: false,
+            text: text != 0,
+            object_reference: false,
+            unit: None,
+        });
     }
     extern "C" fn event(user: *mut c_void, time: u64, value: *const c_char, order: i64) -> i32 {
         unsafe {
@@ -88,8 +128,9 @@ mod native {
             if c.events.len() >= c.limit {
                 return 0;
             }
-            c.events
-                .push((time, CStr::from_ptr(value).to_string_lossy().into_owned()));
+            let value = CStr::from_ptr(value).to_string_lossy();
+            let value = if c.text { json!(value).to_string() } else { value.into_owned() };
+            c.events.push((time, value));
             if let Some(sequence) = &mut c.sequence {
                 sequence.push(u32::try_from(order).ok());
             }
@@ -104,19 +145,22 @@ mod native {
         pub scale: String,
         pub ordered: bool,
         pub event_sequence: bool,
+        path: String,
+        object_labels: HashMap<String, (bool, bool)>,
+        pub object_warning: Option<String>,
     }
     impl Fsdb {
         pub fn open(path: &str) -> Result<Self, String> {
             let glitch_recording =
                 wavebench_reader::fsdb_container::Container::glitch_recording(path).unwrap_or(false);
-            let path = CString::new(path).map_err(|_| "Invalid path")?;
+            let filename = CString::new(path).map_err(|_| "Invalid path")?;
             let mut signals = vec![];
             let ptr = NonNull::new(unsafe {
-                wave_open(path.as_ptr(), signal, &mut signals as *mut _ as *mut c_void)
+                wave_open(filename.as_ptr(), signal, &mut signals as *mut _ as *mut c_void)
             })
             .ok_or("FSDB Reader failed to open file; check SDK compatibility/licensing")?;
             let event_sequence = unsafe { wave_has_sequence(ptr.as_ptr()) != 0 };
-            Ok(Self {
+            let mut result = Self {
                 ptr,
                 signals,
                 start: unsafe { wave_bound(ptr.as_ptr(), 0) },
@@ -128,7 +172,52 @@ mod native {
                         .to_string_lossy()
                         .into_owned()
                 },
-            })
+                path: path.into(),
+                object_labels: HashMap::new(),
+                object_warning: None,
+            };
+            if result.signals.iter().any(|signal| {
+                signal.scope == "$object_root" || signal.scope.starts_with("$object_root.")
+            }) {
+                if let Err(error) = result.load_objects() {
+                    result.object_warning = Some(error);
+                }
+            }
+            Ok(result)
+        }
+        fn load_objects(&mut self) -> Result<(), String> {
+            let (home, filename, _guard, logs) = fsdb_assertions::open_options(&self.path)?;
+            let mut objects: Vec<Signal> = Vec::new();
+            let result = unsafe {
+                wave_fsdb_object_signals(home.as_ptr(), filename.as_ptr(), logs.as_ptr(),
+                    object_signal, (&mut objects as *mut Vec<Signal>).cast())
+            };
+            if result < 0 {
+                let detail = unsafe { CStr::from_ptr(wave_kdb_error()) }.to_string_lossy();
+                return Err(format!("FSDB object members unavailable: {detail}"));
+            }
+            let reference_members: std::collections::HashSet<_> = self.signals.iter()
+                .filter(|entry| entry.object_reference)
+                .map(|entry| format!("{}.{}", entry.scope, entry.name))
+                .collect();
+            for mut entry in objects {
+                if entry.text {
+                    // NPI includes the instance in the path. FFR uses the class member path.
+                    let class_scope = entry.scope.split('.').filter(|part| {
+                        !part.rsplit_once('@').is_some_and(|(_, serial)|
+                            !serial.is_empty() && serial.bytes().all(|byte| byte.is_ascii_digit()))
+                    }).collect::<Vec<_>>().join(".");
+                    entry.object_reference =
+                        reference_members.contains(&format!("{class_scope}.{}", entry.name));
+                }
+                if self.object_labels.insert(entry.id.clone(), (entry.text, entry.object_reference)).is_none() {
+                    self.signals.push(entry);
+                }
+            }
+            if result > 0 {
+                self.object_warning = Some("FSDB object member enumeration reached its limit.".into());
+            }
+            Ok(())
         }
         pub fn query(
             &self,
@@ -159,9 +248,19 @@ mod native {
                 events: vec![],
                 sequence: sequence.then(Vec::new),
                 limit,
+                text: false,
             };
-            let result = unsafe {
-                wave_query(
+            let result = if let Some(&(text, object_reference)) = self.object_labels.get(id) {
+                let (home, filename, _guard, logs) = fsdb_assertions::open_options(&self.path)?;
+                let name = CString::new(&id["object:".len()..]).map_err(|_| "Invalid FSDB member name")?;
+                c.text = text && !object_reference;
+                unsafe {
+                    wave_fsdb_object_query(home.as_ptr(), filename.as_ptr(), logs.as_ptr(), name.as_ptr(),
+                        start, end, i32::from(text), i32::from(ordered), i32::from(sequence),
+                        event, (&mut c as *mut Collector).cast())
+                }
+            } else {
+                unsafe { wave_query(
                     self.ptr.as_ptr(),
                     id.parse().map_err(|_| "Invalid id")?,
                     start,
@@ -170,7 +269,7 @@ mod native {
                     i32::from(sequence),
                     event,
                     &mut c as *mut _ as *mut c_void,
-                )
+                ) }
             };
             if result < 0 {
                 return Err(format!(
@@ -209,6 +308,8 @@ impl IndependentFsdb {
                 name: row.name.clone(),
                 width: row.width,
                 supported: row.supported,
+                text: false,
+                object_reference: false,
                 real: row.real,
                 unit: None,
             })
@@ -430,6 +531,12 @@ impl Database {
         if let Self::Shm(wave) = self {
             if !wave.warnings.is_empty() {
                 result["warnings"] = json!(wave.warnings);
+            }
+        }
+        #[cfg(fsdb)]
+        if let Self::Fsdb(wave) = self {
+            if let Some(warning) = &wave.object_warning {
+                result["warnings"] = json!([warning]);
             }
         }
         result
@@ -757,7 +864,7 @@ impl Store {
             if !identity_ok {
                 return Err("Virtual source identity mismatch".into());
             }
-            if !s.supported || s.real {
+            if !s.supported || s.real || s.text {
                 return Err("Unsupported virtual operand".into());
             }
             if let Some(bit) = input.bit_offset {
@@ -814,6 +921,8 @@ impl Store {
             },
             width,
             supported: true,
+            text: false,
+            object_reference: false,
             real: definition.real == Some(true),
             unit: None,
         };
@@ -1041,6 +1150,7 @@ struct Request {
     live_vcd: Option<bool>,
     samples: Option<Vec<wavebench_reader::vcd::LiveSample>>,
     live_width: Option<u32>,
+    live_text: Option<bool>,
     signals: Option<Vec<String>>,
     start: Option<String>,
     end: Option<String>,
@@ -1192,8 +1302,11 @@ fn run(
                 return Err("No open live VCD".into());
             };
             let path = r.path.ok_or("Missing live signal path")?;
-            let index =
-                wave.add_live_signal(&path, r.live_width.ok_or("Missing live signal width")?)?;
+            let index = wave.add_live_signal(
+                &path,
+                r.live_width.ok_or("Missing live signal width")?,
+                r.live_text.unwrap_or_default(),
+            )?;
             let signal = &wave.signals[index];
             store.ids.entry(signal.id.clone()).or_default().push(index);
             store.search = None;

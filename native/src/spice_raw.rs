@@ -180,6 +180,8 @@ impl SpiceRaw {
                     name: format!("{name}{component}"),
                     width: 64,
                     supported: true,
+                    text: false,
+                    object_reference: false,
                     real: true,
                     unit: match kind.as_str() {
                         "voltage" => Some("V".into()),
@@ -294,6 +296,8 @@ impl SpiceRaw {
                         name: name.into(),
                         width: 64,
                         supported: true,
+                        text: false,
+                        object_reference: false,
                         real: true,
                         unit: match kind {
                             "V" | "I" => Some(if kind == "V" { "V" } else { "A" }.into()),

@@ -513,6 +513,8 @@ fn push_trace(
         name,
         width: 64,
         supported: true,
+        text: false,
+        object_reference: false,
         real: true,
         unit,
     });

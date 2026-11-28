@@ -160,6 +160,8 @@ export interface ComparisonGroup {
     candidate: string;
     noCase?: boolean;
     candidateAlternatives?: { name: string; noCase?: boolean }[];
+    textValuePairs?: { reference: string; candidate: string }[];
+    objectReferenceAnchors?: { reference: string; candidate: string }[];
   }[];
   pairRules?: ComparisonScopeRule[];
   startFs?: string;
@@ -430,7 +432,7 @@ export function parseComparisonOptions(
     );
   const result: ComparisonOptions = {
     ...(ncompareRuleChecks?.length && { ncompareRuleChecks }),
-    pairs: pairs.map(({ reference, candidate, noCase, candidateAlternatives }) => {
+    pairs: pairs.map(({ reference, candidate, noCase, candidateAlternatives, textValuePairs, objectReferenceAnchors }) => {
       if (noCase !== undefined && typeof noCase !== "boolean")
         throw Error("Invalid signal pair noCase.");
       if (candidateAlternatives !== undefined &&
@@ -438,9 +440,25 @@ export function parseComparisonOptions(
            candidateAlternatives.some((item) => !item || !signalName(item.name) ||
              (item.noCase !== undefined && typeof item.noCase !== "boolean"))))
         throw Error("Specify up to 32 alternative candidate names per signal pair.");
+      if (textValuePairs !== undefined) {
+        const valid = (value: unknown) => typeof value === "string" && value.length <= 4096;
+        if (!Array.isArray(textValuePairs) || !textValuePairs.length || textValuePairs.length > 512 ||
+            textValuePairs.some(row => !row || !valid(row.reference) || !valid(row.candidate)) ||
+            new Set(textValuePairs.map(row => row.reference)).size !== textValuePairs.length ||
+            new Set(textValuePairs.map(row => row.candidate)).size !== textValuePairs.length)
+          throw Error("Specify 1–512 unique text value pairs for a waveform signal pair.");
+      }
+      if (objectReferenceAnchors !== undefined &&
+          (!Array.isArray(objectReferenceAnchors) || !objectReferenceAnchors.length || objectReferenceAnchors.length > 64 ||
+           objectReferenceAnchors.some(row => !row || !signalName(row.reference) || !signalName(row.candidate))))
+        throw Error("Specify 1–64 pairs of recorded object reference anchor paths.");
       return { reference, candidate,
         ...(noCase !== undefined && { noCase }),
-        ...(candidateAlternatives?.length && { candidateAlternatives }) };
+        ...(candidateAlternatives?.length && { candidateAlternatives }),
+        ...(objectReferenceAnchors && {
+          objectReferenceAnchors: objectReferenceAnchors.map(({ reference, candidate }) => ({ reference, candidate })),
+        }),
+        ...(textValuePairs && { textValuePairs: textValuePairs.map(({ reference, candidate }) => ({ reference, candidate })) }) };
     }),
   };
   if (nativeMaxErrors !== undefined) result.nativeMaxErrors = nativeMaxErrors;

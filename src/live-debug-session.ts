@@ -319,7 +319,7 @@ export function createLiveDebugSession(
           const fields = await vscode.window.showInputBox({
             title: "Sequence fields to capture",
             value: "m_sequence_state, m_inst_id",
-            prompt: "Enter comma-separated digital field paths.",
+            prompt: "Enter comma-separated paths for digital fields, strings, or UVM object references.",
           });
           if (!fields?.trim() || !active()) return;
           await session.customRequest("waveVcsCaptureSequenceFields", {

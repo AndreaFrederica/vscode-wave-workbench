@@ -789,6 +789,7 @@ function format(raw, width, mode = radix) {
   }
 }
 function formatSignal(raw, s) {
+  if (s.text) return raw ?? "—";
   if (s.real) {
     const value = realLabel(raw);
     return s.unit && value !== "—" ? value + " " + s.unit : value;
@@ -2676,7 +2677,7 @@ function draw() {
           ctx.globalAlpha = 1;
         } else {
           const value = WaveSignal.project(min, s);
-          const level = value === "1" ? high : value === "0" ? low : middle;
+          const level = s.text ? middle : value === "1" ? high : value === "0" ? low : middle;
           ctx.moveTo(left, level);
           ctx.lineTo(right, level);
         }
@@ -2695,10 +2696,10 @@ function draw() {
           Math.min(traceEnd, Number(events[index + 1]?.[0] ?? traceEnd)),
         );
         if (right < left) continue;
-        const invalid = /[xz]/i.test(v),
-          color = /x/i.test(v)
+        const invalid = !s.text && /[xz]/i.test(v),
+          color = !s.text && /x/i.test(v)
             ? theme.error
-            : /z/i.test(v)
+            : !s.text && /z/i.test(v)
               ? theme.warning
               : s.highlight || colors[i % colors.length];
         ctx.strokeStyle = color;
@@ -2706,7 +2707,7 @@ function draw() {
         if (right - left < 0.8 && Math.floor(left) === lastPixel) continue;
         lastPixel = Math.floor(left);
         ctx.beginPath();
-        if (s.width === 1 && !invalid) {
+        if (s.width === 1 && !s.text && !invalid) {
           const level = v === "1" ? high : low;
           ctx.moveTo(left, high);
           ctx.lineTo(left, low);
@@ -2723,7 +2724,7 @@ function draw() {
           ctx.closePath();
         }
         ctx.stroke();
-        if (s.width > 1 && right - left >= 10) {
+        if ((s.text || s.width > 1) && right - left >= 10) {
           const decoded =
             showDecodedValues.checked &&
             s.decoder &&
@@ -5735,7 +5736,7 @@ vscode.postMessage({ type: "ready" });
         WaveSignal.label({ ...signal, displayName: undefined });
     tooltip.replaceChildren();
     const title = document.createElement("strong");
-    title.textContent = label + " · " + signal.width + " bit";
+    title.textContent = signal.text ? label : label + " · " + signal.width + " bit";
     const full = document.createElement("div");
     full.className = "hoverPath";
     full.textContent = path;
@@ -5786,14 +5787,12 @@ vscode.postMessage({ type: "ready" });
       for (const [name, value] of [
         ...(decoded ? [[localize("解码"), decoded]] : []),
         [localize("值"), formatSignal(raw, signal)],
-        ["Hex", format(projected, signal.width, "hex")],
-        ["Binary", format(projected, signal.width, "bin")],
-        [
-          "Unsigned / Signed",
-          format(projected, signal.width, "unsigned") +
-            " / " +
-            format(projected, signal.width, "signed"),
-        ],
+        ...(signal.text ? [] : [
+          ["Hex", format(projected, signal.width, "hex")],
+          ["Binary", format(projected, signal.width, "bin")],
+          ["Unsigned / Signed", format(projected, signal.width, "unsigned") +
+            " / " + format(projected, signal.width, "signed")],
+        ]),
       ]) {
         const row = document.createElement("div"),
           key = document.createElement("span"),

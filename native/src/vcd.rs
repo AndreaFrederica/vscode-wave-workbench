@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
     io::{Read, Write},
 };
 
@@ -21,6 +22,10 @@ pub struct Signal {
     pub supported: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub real: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text: bool,
+    #[serde(rename = "objectReference", skip_serializing_if = "std::ops::Not::not")]
+    pub object_reference: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
 }
@@ -43,6 +48,8 @@ pub fn parse_vcd(text: &str) -> Result<Vcd, String> {
     let mut scopes: Vec<String> = vec![];
     let mut time = 0;
     let mut count = 0;
+    let mut text_encoding = false;
+    let mut text_ids = HashSet::new();
     while let Some(t) = tokens.next() {
         if t.starts_with('$') {
             if matches!(
@@ -72,19 +79,28 @@ pub fn parse_vcd(text: &str) -> Result<Vcd, String> {
                 "$comment" if args == ["wave-workbench-live-slot-samples"] => {
                     v.end_of_slot_capture = true;
                 }
+                "$comment" if args == ["wave-workbench-utf8-hex-strings"] => {
+                    text_encoding = true;
+                }
                 "$var" if args.len() >= 4 => {
                     let width: u32 = args[1].parse().map_err(|_| "Invalid VCD width")?;
                     if width > 65536 || width == 0 {
                         return Err("Unsupported VCD width".into());
                     }
                     let id = args[2].to_string();
+                    let text = text_encoding && args[0] == "string";
+                    if text {
+                        text_ids.insert(id.clone());
+                    }
                     v.signals.push(Signal {
                         id: id.clone(),
                         scope: scopes.join("."),
                         name: args[3..].join(""),
                         width,
-                        supported: args[0] != "string",
+                        supported: args[0] != "string" || text,
                         real: matches!(args[0], "real" | "realtime" | "shortreal" | "wreal"),
+                        text,
+                        object_reference: false,
                         unit: None,
                     });
                     v.data.entry(id).or_default();
@@ -106,14 +122,22 @@ pub fn parse_vcd(text: &str) -> Result<Vcd, String> {
             {
                 (
                     tokens.next().ok_or("Missing VCD identifier")?,
-                    t[1..].to_lowercase(),
+                    &t[1..],
                 )
             } else if matches!(t.as_bytes()[0], b'0' | b'1' | b'x' | b'X' | b'z' | b'Z') {
-                (&t[1..], t[..1].to_lowercase())
+                (&t[1..], &t[..1])
             } else {
                 return Err(format!("Unsupported VCD token: {t}"));
             };
             if let Some(events) = v.data.get_mut(id) {
+                let value = if text_ids.contains(id) {
+                    if !t.starts_with('s') {
+                        return Err("Invalid VCD text token".into());
+                    }
+                    decode_text(value)?
+                } else {
+                    value.to_lowercase()
+                };
                 events.push((time, value));
                 count += 1;
                 if count > 2_000_000 {
@@ -126,6 +150,19 @@ pub fn parse_vcd(text: &str) -> Result<Vcd, String> {
         return Err("No VCD signals found".into());
     }
     Ok(v)
+}
+const MAX_TEXT_BYTES: usize = 8192 * 6 + 2;
+
+fn decode_text(value: &str) -> Result<String, String> {
+    if value.len() > MAX_TEXT_BYTES * 2 || value.len() % 2 != 0 || !value.is_ascii() {
+        return Err("Invalid VCD text encoding".into());
+    }
+    let bytes = (0..value.len())
+        .step_by(2)
+        .map(|offset| u8::from_str_radix(&value[offset..offset + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Invalid VCD text encoding")?;
+    String::from_utf8(bytes).map_err(|_| "Invalid VCD text UTF-8".into())
 }
 pub fn window(events: &[(u64, String)], start: u64, end: u64, limit: usize) -> (Events, bool) {
     let i = events.partition_point(|e| e.0 <= start).saturating_sub(1);
@@ -147,11 +184,12 @@ pub fn window(events: &[(u64, String)], start: u64, end: u64, limit: usize) -> (
 }
 
 impl Vcd {
-    pub fn add_live_signal(&mut self, path: &str, width: u32) -> Result<usize, String> {
+    pub fn add_live_signal(&mut self, path: &str, width: u32, text: bool) -> Result<usize, String> {
         let (scope, name) = path.rsplit_once('.').ok_or("Invalid live signal path")?;
         if scope.is_empty()
             || name.is_empty()
             || !(1..=65536).contains(&width)
+            || (text && width != 1)
             || self.signals.len() >= 512
         {
             return Err("Invalid live signal width, path or channel count".into());
@@ -172,6 +210,8 @@ impl Vcd {
             width,
             supported: true,
             real: false,
+            text,
+            object_reference: false,
             unit: None,
         });
         self.data.insert(id, Vec::new());
@@ -198,26 +238,38 @@ impl Vcd {
             if tick != end {
                 text.push_str(&format!("#{tick}\n"));
             }
-            for (index, (signal, bits)) in self.signals.iter().zip(sample.values).enumerate() {
-                let Some(bits) = bits else {
+            for (index, (signal, value)) in self.signals.iter().zip(sample.values).enumerate() {
+                let Some(value) = value else {
                     continue;
                 };
-                if bits.len() != signal.width as usize
-                    || !bits.bytes().all(|c| matches!(c, b'0' | b'1' | b'x' | b'z'))
-                {
+                let valid = if signal.text {
+                    value.len() <= MAX_TEXT_BYTES
+                } else {
+                    value.len() == signal.width as usize
+                        && value.bytes().all(|c| matches!(c, b'0' | b'1' | b'x' | b'z'))
+                };
+                if !valid {
                     return Err("Invalid live signal value".into());
                 }
                 let events = delta.entry(signal.id.clone()).or_default();
                 let last = events.last().or_else(|| self.data[&signal.id].last());
-                if last.is_some_and(|(_, value)| value == &bits) {
+                if last.is_some_and(|(_, last)| last == &value) {
                     continue;
                 }
                 // A batch may revise the current slot. Retain its latest sample on normal queries.
                 // A dynamic channel has no declaration in the backing VCD.
                 if index < self.signals.len() - self.live_added {
-                    text.push_str(&format!("b{bits} {}\n", signal.id));
+                    if signal.text {
+                        text.push('s');
+                        for byte in value.bytes() {
+                            write!(text, "{byte:02x}").unwrap();
+                        }
+                        writeln!(text, " {}", signal.id).unwrap();
+                    } else {
+                        writeln!(text, "b{value} {}", signal.id).unwrap();
+                    }
                 }
-                events.push((tick, bits));
+                events.push((tick, value));
             }
             end = tick;
         }

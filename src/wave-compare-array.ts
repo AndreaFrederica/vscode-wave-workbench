@@ -29,7 +29,7 @@ function recordedArray(name: string, signals: Signal[]): ComparisonArray | undef
   if (size !== members.length || !hasConsistentOrder ||
       !members.every((member, position) => {
         if (member.indices.length !== dimensions.length || !member.signal.supported ||
-            member.signal.real || member.signal.width !== first.signal.width) return false;
+            member.signal.real || member.signal.text || member.signal.width !== first.signal.width) return false;
         let index = position;
         return dimensions.every((_, reverseColumn) => {
           const column = dimensions.length - 1 - reverseColumn;

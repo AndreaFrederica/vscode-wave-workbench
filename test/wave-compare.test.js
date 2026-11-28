@@ -3852,6 +3852,115 @@ test("cycle alignment pairs reset-relative sampling edges with different phases 
   assert.equal(fsm.transitions[1].from.label, "BUSY");
 });
 
+test("text comparison keeps same-tick order, exact values and unavailable samples", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-text-compare-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const text = (value) => "s" + Buffer.from(value).toString("hex") + " !";
+  async function wave(name, pulse, state) {
+    const filename = path.join(directory, name + ".vcd");
+    await writeFile(filename, [
+      "$timescale 1ns $end",
+      "$comment wave-workbench-utf8-hex-strings $end",
+      "$scope module top $end",
+      "$var string 1 ! value $end",
+      "$var wire 1 + bit $end",
+      "$upscope $end",
+      "$enddefinitions $end",
+      "#0", text('"start"'), state + "+",
+      "#2", text(pulse), text('"start"'),
+      "#4", text(name === "ref" ? '"x"' : '"X"'),
+      "#6", text('""'),
+      "#7", text(name === "ref" ? "null" : "<unavailable>"),
+      "#8", text('"end"'),
+      "#10", "",
+    ].join("\n"));
+    const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"));
+    t.after(() => backend.dispose());
+    return { backend, meta: await backend.request("open", { path: filename }) };
+  }
+  const [reference, candidate] = await Promise.all([
+    wave("ref", '"Wait for x"', "x"), wave("cand", '"Wait for X"', "1"),
+  ]);
+  const options = {
+    pairs: [
+      { reference: "top.value", candidate: "top.value" },
+      { reference: "top.bit", candidate: "top.bit" },
+    ],
+    ignoreX: true,
+  };
+  const compare = (overrides = {}) => compareWaveforms(reference, candidate, { ...options, ...overrides }, operation());
+  const ordered = await compare();
+  assert.deepEqual(ordered.issues, [{ pair: 0, reason: "missingSample" }]);
+  assert.equal(ordered.complete, false);
+  assert.deepEqual(ordered.differences.map(row => [row.pair, row.startFs, row.endFsExclusive]), [
+    [0, "2000000", "2000000"], [0, "4000000", "6000000"],
+  ]);
+  assert.deepEqual(ordered.firstDifference.orderedChanges, {
+    reference: ['"Wait for x"', '"start"'],
+    candidate: ['"Wait for X"', '"start"'],
+  });
+  assert.deepEqual(ordered.differences.slice(1).map(row => [row.referenceValue, row.candidateValue]), [
+    ['"x"', '"X"'],
+  ]);
+  const stable = await compare({ digitalSampling: "stable" });
+  assert.equal(stable.differences.length, 1);
+  assert.equal(stable.firstDifference.startFs, "4000000");
+  const mappedOptions = parseComparisonOptions({
+    ...options,
+    pairs: [{ ...options.pairs[0], textValuePairs: [
+      { reference: "Wait for x", candidate: "Wait for X" },
+      { reference: "x", candidate: "X" },
+    ] }, options.pairs[1]],
+  });
+  const mapped = await compare(mappedOptions);
+  assert.deepEqual(mapped.differences, []);
+  assert.deepEqual(mapped.issues, ordered.issues);
+  assert.deepEqual(mapped.pairs[0].textValuePairs, mappedOptions.pairs[0].textValuePairs);
+  assert.throws(() => parseComparisonOptions({
+    pairs: [{ ...options.pairs[0], textValuePairs: [
+      { reference: "x", candidate: "X" },
+      { reference: "y", candidate: "X" },
+    ] }],
+  }), /unique text value pairs/);
+  const incompatible = await compare({ pairs: [{ reference: "top.value", candidate: "top.bit" }] });
+  assert.deepEqual(incompatible.issues, [{ pair: 0, reason: "incompatibleSignal" }]);
+});
+
+test("FSDB reference anchors remap shifted IDs and preserve same-tick omissions", {
+  skip: !process.env.WAVE_TEST_VCS_REFERENCE_ANCHORS || !process.env.WAVE_WORKBENCH_VERDI_BACKEND,
+}, async (t) => {
+  const directory = process.env.WAVE_TEST_VCS_REFERENCE_ANCHORS;
+  async function open(run) {
+    const backend = new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND);
+    t.after(() => backend.dispose());
+    const meta = await backend.request("open", { path: path.join(directory, run, "uvm-native.fsdb") });
+    return { backend, meta };
+  }
+  const [reference, shifted, changed] = await Promise.all(["reference", "shifted", "changed"].map(open));
+  const root = "$object_root.vcs_uvm_transactions_tb.parent_sequence.parent_sequence@";
+  const peer = root + "1.wave_peer";
+  const anchors = [1, 2].map(instance => {
+    const name = root + instance + ".child";
+    return { reference: name, candidate: name };
+  });
+  const compare = (candidate, objectReferenceAnchors) => compareWaveforms(reference, candidate,
+    parseComparisonOptions({ startFs: "11000000", endFs: "16000000",
+      pairs: [{ reference: peer, candidate: peer, objectReferenceAnchors }],
+    }), operation());
+  const equivalent = await compare(shifted, anchors);
+  assert.equal(equivalent.complete, true);
+  assert.deepEqual(equivalent.differences, []);
+  assert.equal(equivalent.pairs[0].textValuePairs.length, 2);
+  const omission = await compare(changed, anchors);
+  assert.equal(omission.complete, true);
+  assert.equal(omission.differences.length, 1);
+  assert.equal(omission.firstDifference.startFs, "12000000");
+  assert.deepEqual(Object.values(omission.firstDifference.orderedChanges).map(values => values.length), [2, 1]);
+  const incomplete = await compare(shifted, anchors.slice(0, 1));
+  assert.equal(incomplete.complete, false);
+  assert(incomplete.issues.some(issue => issue.reason === "unmappedObjectReference"));
+});
+
 test("analog comparison uses an explicit grid and keeps gaps without a linear endpoint", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-analog-compare-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

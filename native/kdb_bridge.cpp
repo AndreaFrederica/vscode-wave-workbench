@@ -22,6 +22,7 @@
 #include <set>
 static void* lib = nullptr;
 static bool initialized = false;
+static unsigned fsdb_api_users = 0;
 static std::string error_text;
 static decltype(&npi_init) init_api;
 static decltype(&npi_end) end_api;
@@ -697,6 +698,10 @@ bool init_fsdb_api(const char* home, const char* log_directory) {
         error_text = "FSDB verification data requires a separate Verdi backend process";
         return false;
     }
+    if (fsdb_api_users) {
+        ++fsdb_api_users;
+        return true;
+    }
     if (!lib) {
         const std::string library = std::string(home) + "/share/NPI/lib/linux64/libNPI.so";
         lib = dlopen(library.c_str(), RTLD_NOW | RTLD_GLOBAL);
@@ -715,6 +720,7 @@ bool init_fsdb_api(const char* home, const char* log_directory) {
     char** argv = args;
     int argc = 4;
     if (!init_api(argc, argv)) { error_text = "Could not initialize Verdi NPI"; return false; }
+    ++fsdb_api_users;
     return true;
 }
 struct FsdbVerification {
@@ -747,8 +753,171 @@ struct FsdbVerification {
 
     ~FsdbVerification() {
         if (file) close(file);
-        if (active) end_api();
+        if (active && --fsdb_api_users == 0) end_api();
         fflush(stdout);
+    }
+};
+
+using ObjectSignalCB = void (*)(void*, const char*, uint32_t, int);
+using ObjectEventCB = int (*)(void*, uint64_t, const char*, int64_t);
+
+struct FsdbObjectReader {
+    FsdbVerification database;
+    decltype(&npi_fsdb_iter_top_scope) top_scopes;
+    decltype(&npi_fsdb_iter_child_scope) child_scopes;
+    decltype(&npi_fsdb_iter_scope_next) next_scope;
+    decltype(&npi_fsdb_iter_scope_stop) stop_scopes;
+    decltype(&npi_fsdb_scope_property_str) scope_string;
+    decltype(&npi_fsdb_scope_by_name) scope_by_name;
+    decltype(&npi_fsdb_iter_sig) scope_signals;
+    decltype(&npi_fsdb_iter_member) members;
+    decltype(&npi_fsdb_iter_sig_next) next_signal;
+    decltype(&npi_fsdb_iter_sig_stop) stop_signals;
+    decltype(&npi_fsdb_sig_property) property;
+    decltype(&npi_fsdb_sig_property_str) signal_string;
+    decltype(&npi_fsdb_sig_by_name) by_name;
+    decltype(&npi_fsdb_create_vct) create_cursor;
+    decltype(&npi_fsdb_release_vct) release_cursor;
+    decltype(&npi_fsdb_goto_time) seek;
+    decltype(&npi_fsdb_goto_first) first;
+    decltype(&npi_fsdb_goto_next) next;
+    decltype(&npi_fsdb_vct_time) time;
+    decltype(&npi_fsdb_vct_value) value;
+    decltype(&npi_fsdb_vct_seq_num) sequence;
+
+    bool load(const char* home, const char* path, const char* logs) {
+        return database.load(home, path, logs) &&
+            bind(top_scopes, "_Z23npi_fsdb_iter_top_scopePv") &&
+            bind(child_scopes, "_Z25npi_fsdb_iter_child_scopePv") &&
+            bind(next_scope, "_Z24npi_fsdb_iter_scope_nextPv") &&
+            bind(stop_scopes, "_Z24npi_fsdb_iter_scope_stopPv") &&
+            bind(scope_string, "_Z27npi_fsdb_scope_property_str24npiFsdbScopePropertyTypePv") &&
+            bind(scope_by_name, "_Z22npi_fsdb_scope_by_namePvPKcS_") &&
+            bind(scope_signals, "_Z17npi_fsdb_iter_sigPv") &&
+            bind(members, "_Z20npi_fsdb_iter_memberPv") &&
+            bind(next_signal, "_Z22npi_fsdb_iter_sig_nextPv") &&
+            bind(stop_signals, "_Z22npi_fsdb_iter_sig_stopPv") &&
+            bind(property, "_Z21npi_fsdb_sig_property22npiFsdbSigPropertyTypePvPi") &&
+            bind(signal_string, "_Z25npi_fsdb_sig_property_str22npiFsdbSigPropertyTypePv") &&
+            bind(by_name, "_Z20npi_fsdb_sig_by_namePvPKcS_") &&
+            bind(create_cursor, "_Z19npi_fsdb_create_vctPv") &&
+            bind(release_cursor, "_Z20npi_fsdb_release_vctPv") &&
+            bind(seek, "_Z18npi_fsdb_goto_timePvy") &&
+            bind(first, "_Z19npi_fsdb_goto_firstPv") &&
+            bind(next, "_Z18npi_fsdb_goto_nextPv") &&
+            bind(time, "_Z17npi_fsdb_vct_timePvPy") &&
+            bind(value, "_Z18npi_fsdb_vct_valuePvP12npiFsdbValue") &&
+            bind(sequence, "_Z20npi_fsdb_vct_seq_numPvPj");
+    }
+
+    int prop(npiFsdbSigPropertyType type, npiFsdbSigHandle signal) {
+        NPI_INT32 result = 0;
+        property(type, signal, &result);
+        return result;
+    }
+
+    void signals(npiFsdbSigIter iter, ObjectSignalCB emit, void* user, int& remaining, unsigned depth = 0) {
+        if (!iter) return;
+        while (auto signal = next_signal(iter)) {
+            if (!remaining) { stop_signals(iter); return; }
+            if (depth >= 32) { remaining = 0; stop_signals(iter); return; }
+            if (!depth && prop(npiFsdbSigCompositeType, signal) != npiFsdbSigCtClassObject)
+                continue;
+            if (prop(npiFsdbSigHasMember, signal)) {
+                signals(members(signal), emit, user, remaining, depth + 1);
+            } else if (depth && !prop(npiFsdbSigIsReal, signal)) {
+                const auto name = signal_string(npiFsdbSigFullName, signal);
+                const auto width = prop(npiFsdbSigRangeSize, signal);
+                if (name && width > 0 && width <= 65536) {
+                    emit(user, name, width, prop(npiFsdbSigIsString, signal));
+                    --remaining;
+                }
+            }
+        }
+    }
+
+    void scopes(npiFsdbScopeIter iter, ObjectSignalCB emit, void* user, int& remaining, unsigned depth = 0) {
+        if (!iter) return;
+        while (auto scope = next_scope(iter)) {
+            if (!remaining) { stop_scopes(iter); return; }
+            if (depth >= 32) { remaining = 0; stop_scopes(iter); return; }
+            if (depth == 0) {
+                const auto name = scope_string(npiFsdbScopeName, scope);
+                if (!name || std::strcmp(name, "$object_root") != 0) continue;
+            } else {
+                signals(scope_signals(scope), emit, user, remaining);
+            }
+            scopes(child_scopes(scope), emit, user, remaining, depth + 1);
+        }
+    }
+
+    npiFsdbSigHandle find_member(npiFsdbSigIter iter, const std::string& target, unsigned depth = 0) {
+        if (!iter) return nullptr;
+        while (auto signal = next_signal(iter)) {
+            const auto name = signal_string(npiFsdbSigFullName, signal);
+            if (!name) continue;
+            npiFsdbSigHandle found = nullptr;
+            if (target == name) {
+                found = signal;
+            } else if (depth < 31 && target.compare(0, std::strlen(name) + 1, std::string(name) + ".") == 0 &&
+                       prop(npiFsdbSigHasMember, signal)) {
+                found = find_member(members(signal), target, depth + 1);
+            }
+            if (found) {
+                stop_signals(iter);
+                return found;
+            }
+        }
+        return nullptr;
+    }
+
+    int query(const char* name, uint64_t start, uint64_t end, bool text, bool ordered,
+              bool include_sequence, ObjectEventCB emit, void* user) {
+        auto signal = by_name(database.file, name, nullptr);
+        if (!signal) {
+            // The SDK can enumerate inherited members even when lookup by full name misses them.
+            const std::string target(name);
+            const auto ordinal = target.find('@');
+            const auto separator = ordinal == std::string::npos ? ordinal : target.rfind('.', ordinal);
+            if (separator != std::string::npos) {
+                const auto scope = scope_by_name(database.file, target.substr(0, separator).c_str(), nullptr);
+                if (scope) signal = find_member(scope_signals(scope), target);
+            }
+        }
+        if (!signal) return -1;
+        const auto cursor = create_cursor(signal);
+        if (!cursor) return -1;
+        struct Cursor {
+            npiFsdbVctHandle handle;
+            decltype(&npi_fsdb_release_vct) release;
+            ~Cursor() { release(handle); }
+        } guard{cursor, release_cursor};
+        const auto boundary = ordered && start ? start - 1 : start;
+        if ((!boundary || !seek(cursor, boundary)) && !first(cursor)) return 0;
+        std::string previous;
+        uint64_t previous_time = 0;
+        bool pending = false;
+        do {
+            npiFsdbTime tick;
+            if (!time(cursor, &tick)) return -1;
+            if (tick > end) break;
+            npiFsdbValue sample = {};
+            sample.format = text ? npiFsdbStringVal : npiFsdbBinStrVal;
+            if (!value(cursor, &sample) || !sample.value.str) return -1;
+            if (ordered) {
+                npiFsdbSeqNum order;
+                const int64_t ordinal = include_sequence && sequence(cursor, &order)
+                    ? static_cast<int64_t>(order) : -1;
+                if (!emit(user, tick, sample.value.str, ordinal)) return 1;
+            } else {
+                if (pending && previous_time != tick && !emit(user, previous_time, previous.c_str(), -1))
+                    return 1;
+                previous = sample.value.str;
+                previous_time = tick;
+                pending = true;
+            }
+        } while (next(cursor));
+        return pending && !emit(user, previous_time, previous.c_str(), -1) ? 1 : 0;
     }
 };
 
@@ -1245,6 +1414,30 @@ static bool packed_struct_leaves(npiHandle type, const std::string& object,
 
 extern "C" {
 const char* wave_kdb_error() { return error_text.c_str(); }
+int wave_fsdb_object_signals(const char* home, const char* path, const char* logs, ObjectSignalCB emit, void* user) {
+    try {
+        FsdbObjectReader reader;
+        if (!reader.load(home, path, logs)) return -1;
+        int remaining = 65536;
+        reader.scopes(reader.top_scopes(reader.database.file), emit, user, remaining);
+        return remaining ? 0 : 1;
+    } catch (...) {
+        error_text = "Could not enumerate recorded FSDB objects";
+        return -1;
+    }
+}
+int wave_fsdb_object_query(const char* home, const char* path, const char* logs, const char* name,
+                           uint64_t start, uint64_t end, int text, int ordered, int sequence,
+                           ObjectEventCB emit, void* user) {
+    try {
+        FsdbObjectReader reader;
+        if (!reader.load(home, path, logs)) return -1;
+        return reader.query(name, start, end, text, ordered, sequence, emit, user);
+    } catch (...) {
+        error_text = "Could not read recorded FSDB object waveform";
+        return -1;
+    }
+}
 void* wave_fsdb_open_assertions(const char* home, const char* path, const char* log_directory) {
     std::unique_ptr<AssertionScan> scan(new AssertionScan{});
     if (!scan->database.load(home, path, log_directory)) return nullptr;
@@ -1383,7 +1576,7 @@ int wave_fsdb_transactions(const char* home, const char* path, const char* log_d
     return 1;
 }
 int wave_kdb_load(const char* home, const char* dbdir) {
-    if(initialized) {error_text="KDB already loaded; attach a fresh backend for another database";return 0;}
+    if(initialized || fsdb_api_users) {error_text="Attach a fresh backend to open a KDB design";return 0;}
     std::string library=std::string(home)+"/share/NPI/lib/linux64/libNPI.so";
     lib=dlopen(library.c_str(),RTLD_NOW|RTLD_GLOBAL);
     if(!lib){error_text=dlerror();return 0;}

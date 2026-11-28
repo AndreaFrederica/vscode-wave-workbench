@@ -965,6 +965,8 @@ impl Sst2 {
                 scope: design.scopes[scope].path.clone(),
                 name,
                 width,
+                text: false,
+                object_reference: false,
                 real: matches!(
                     binding.format.encoding,
                     Encoding::Real | Encoding::ShortReal

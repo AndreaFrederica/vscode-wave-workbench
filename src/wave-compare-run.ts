@@ -137,6 +137,9 @@ export function createComparisonRunner(
       comparisonWaveform(project.candidate),
     ]);
     if (project.ncompareRule) {
+      if ((project.groups?.flatMap(group => group.pairs) ?? project.pairs)
+          .some(pair => pair.textValuePairs || pair.objectReferenceAnchors))
+        throw Error("Text value pairs and object reference anchors require a Workbench comparison project.");
       const native = await compileNCompareRule(project.ncompareRule, signal);
       if (!native.project.ncompareRule) throw Error("The saved rule no longer contains combined triggers. Reimport the rule.");
       const expected = await Promise.all([native.project.reference, native.project.candidate].map(file => realpath(file)));

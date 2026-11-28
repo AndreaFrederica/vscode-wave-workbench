@@ -6056,3 +6056,43 @@ VNC 从原清单和重建清单均打开 `source_tb.sv` 第 8 行。证据位于
 - [ ] **覆盖边界。** 自动重新绑定基于恢复点可以读取的对象身份。随后正向运行才创建的对象需重新选择。原生 FSDB 类实例历史和非数字字段的采集仍待对照。
 
 证据位于 `/tmp/ww-vcs-wave-passes.4vvMUj`，见 `desktop/passes.png`、`archives-verified.json`、`keepfuture.json` 和 `focused.log`。类型检查及构建通过。使用本机修改版 Vide 和真实 VCS、Verilator、OpenTitan、Nova 样本的集中回归通过 350 项，失败 0 项，跳过 401 项，见 `node.log`。
+
+### 长期对齐批次 707
+
+- [x] **在线 UVM 字符串和对象引用波形。** 对照《Verdi UVM Debug User Guide》第 74–75 页的 Add Sequence to Waveform。本机 VCS T-2022.06-SP2 的变化回调记录字符串及可读 `m_inst_id` 的 UVM 引用，与 RTL 时钟共用时间轴。定向测试验证了类似二进制字面量的字符串、大小写、空白、空字符串和 `null`。12 ns 两次写入的字符串和两个不同的引用均保留顺序。恢复到 10 ns 检查点重跑后，两段归档分别可读回相同变化。
+- [x] **VNC 保存和重开。** 从标准 `launch.json` 启动 VCS，采集 `wave_label`、`wave_peer` 和接口时钟。12 ns 的两条字符串变化可从在线查看器及重开的 `.waveproj` 查看。文本通过带标记的 UTF-8 十六进制 VCD 扩展归档。
+- [ ] **原生历史与覆盖边界。** 对批次 704 的类对象 FSDB 运行 Verdi T-2022.06-SP2 的 `fsdb2vcd -sv -seq`，输出只有头部和空的初始化区。原生 FSDB 类实例历史、任意类引用、动态聚合值以及文本信号的波形比较仍待核查。
+
+证据位于 `/tmp/ww-vcs-class-members.XQv8py`，见 `focused.log`、`desktop/verified.json`、`desktop/live-ordered.png`、`desktop/offline-ordered.png` 和 `objects.vcd`。类型检查及构建通过。包含真实 VCS、OpenTitan 和 Nova 夹具的集中回归通过 334 项，失败 0 项，跳过 418 项，见 `node.log`。另用修改版 Vide 和 Verilator 录波通过反相时钟域及 SDC 两项对照，见 `verilator.log`。
+
+### 长期对齐批次 708
+
+- [x] **比较字符串和 UVM 引用波形。** 两次真实 VCS 运行的归档均含字符串、引用和 RTL 时钟。同刻有序比较在 12 ns 定位到字符串大小写差异和一次缺失的引用切换。槽末值比较与时钟对齐比较在 15 ns 报告空字符串与 `done` 的差异。四态通配仅作用于数字信号，无法读取的文本样本报告为 `missingSample`。
+- [x] **保存工程、报告和桌面定位。** MCP 从保存的比较工程生成 JSON 和文本报告。VNC 打开相同工程，点击 12 ns 的差异行，两侧波形光标均定位到 12 ns。
+- [ ] **Verdi 对照与覆盖边界。** 本机 `vcd2fsdb -seq_num` 转换这两份归档时保留时钟事件，转换的文本通道没有可遍历的事件。原生 nCompare 的 `.nce` 明确报告跳过两个文本信号对。Workbench 引用比较基于各自归档内的 UVM ID 和 `null`，原生类历史和跨运行的对象身份重映射仍待核查。
+
+证据位于 `/tmp/ww-text-wave-compare.fQbCbj`，见 `reports.json`、`report.tsv`、`desktop/verified.json`、`desktop/cursor-jump.png`、`text.nce` 和 `focused-final.log`。类型检查及构建通过。含 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 340 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 709
+
+- [x] **原生 FSDB 类实例成员。** 对照《Verdi and Siloti Command Reference Manual》第 1296、1298 页的动态对象转储和 Add to Waveform。VCS 在 1 ns 为两个同类对象执行 `fsdbDumpClassObject`。Workbench 的 Verdi SDK 后端通过 NPI 枚举类实例并按完整路径读取数字和字符串成员。两个实例的值与 Verdi Tcl NPI 对照一致。启用 `+fsdb+delta` 后，第一个实例在 3 ns 保留 `17 → 18` 两次写入，稳定值读取为 18。
+- [x] **UVM 继承成员与桌面查看。** 在真实 UVM 录波中，用 Verdi NPI 成员遍历定位两层 `super` 下的 `m_sequence_state`。13 ns 两个 `parent_sequence` 实例分别保留七次与四次状态变化。VNC 重开原生 FSDB 工程，分别看到最小夹具的两个对象、字符串和 RTL 信号，并在 3 ns 用变化列表看到两个值。MCP 直接按实例路径比较原生 FSDB 数字及字符串成员。
+- [ ] **覆盖边界。** 本批读取依赖 Verdi SDK 和录波中的类对象实例。Verdi NPI 在 UVM 样本中将引用标为字符串，读取到 `null` 和带类名的对象序号。Workbench 当前按文本显示这些原始值。引用类型的区分、跨运行实例身份匹配和独立 FSDB 读者仍待核查。录波只含稳定值时按稳定值读取。
+
+证据位于 `/tmp/ww-native-fsdb-objects.VxsOHR`，见 `npi-children.log`、`npi-strings.log`、`npi-delta.log`、`uvm-ref-props.log`、`focused-objects.log`、`uvm-verified.json`、`compare-instances.json` 和 `desktop/ordered.png`。类型检查及 SDK 构建通过。首次集中回归与构建清理 `dist` 重叠，重跑通过 341 项，失败 0 项，跳过 413 项，覆盖真实 VCS、Verilator、OpenTitan 和 Nova 夹具，见 `node-final.log`。两项类实例定向验收分别通过，见 `focused-objects.log`。
+
+### 长期对齐批次 710
+
+- [x] **区分原生对象引用和字符串。** Verdi NPI 的两种读取格式都把引用和普通字符串返回为字符串，FFR 声明在实际录波中提供不同的类成员标记。Workbench 合并这两处信息，在原生实例成员上标记对象引用。引用保留类名、实例序号和 `null`，普通字符串保留文本表示。
+- [x] **跨运行实例配对。** Workbench 比较工程可在某一信号对配置 `textValuePairs`。真实 VCS 对照中，提前分配一个对象将两个子序列从 `@1、@2` 移到 `@2、@3`。显式配对后时间比较和时钟对齐比较均通过。再移除 12 ns 的一次引用写入，有序比较仍报告这次差异，报告保留两侧原始实例编号。VNC 打开这两份比较工程复现了结果。
+- [ ] **Verdi 对照与覆盖边界。** 本机 nCompare 在此次规则中比较了时钟，报告找不到按 NPI 路径指定的类引用信号。Workbench 的跨运行比较使用工程中配置的一对一映射。自动身份匹配、独立 FSDB 读者和原生 nCompare 规则的引用匹配仍待核查。
+
+证据位于 `/tmp/ww-fsdb-reference.uVckho`，见 `format-values.log`、`ffr-probe.log`、`native-refs.json`、`reports.json`、`clocked.json`、`reference.nce` 和 `desktop/verified.json`。类型检查及 SDK 构建通过。包含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 342 项，失败 0 项，跳过 413 项，见 `node.log`。
+
+### 长期对齐批次 711
+
+- [x] **从稳定的对象引用自动读出跨运行编号。** 比较工程用 `objectReferenceAnchors` 配置两侧记录的所有权路径。Workbench 在每侧读取参考成员的历史，建立一对一映射，并将路径与实际采用的编号配对一同写入报告。真实 VCS 样本中，从两个父序列的 `child` 成员读出 `@1 → @2` 和 `@2 → @3`，时间比较和时钟对齐比较都通过。Verdi Tcl NPI 对照读取到相同编号。
+- [x] **保留真实差异并报告缺失证据。** VNC 打开的对照工程对单纯编号偏移显示 0 处差异，对缺失一次引用写入的工程在 12 ns 保留有序差异。MCP 对同一引用指向多个对象、映射冲突、用待比较通道作为自身证据和只覆盖部分对象分别报告问题。缺失身份的引用在报告中保留原始值和侧别。
+- [ ] **覆盖边界。** 自动匹配需要工程指定对应的、已记录的稳定引用路径，使用录波提供的变化证据。无路径配置的身份发现与独立 FSDB 后端仍待核查。
+
+证据位于 `/tmp/ww-fsdb-auto-match.k8bEtF`，见 `reports.json`、`verdi-anchors.log`、`desktop/verified.json` 和 `desktop/real-difference.png`。类型检查及构建通过。含真实 VCS、Verilator、OpenTitan 和 Nova 夹具的集中回归通过 343 项，失败 0 项，跳过 413 项，见 `node.log`。

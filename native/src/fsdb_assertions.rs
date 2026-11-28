@@ -122,10 +122,10 @@ extern "C" fn record_attempt(
     1
 }
 
-fn open_options(path: &str) -> Result<(CString, CString, tempfile::TempDir, CString), String> {
+pub(super) fn open_options(path: &str) -> Result<(CString, CString, tempfile::TempDir, CString), String> {
     let home = std::env::var("VERDI_HOME")
         .or_else(|_| std::env::var("NOVAS_HOME"))
-        .map_err(|_| "Set VERDI_HOME to read FSDB verification records")?;
+        .map_err(|_| "Set VERDI_HOME to read FSDB data with NPI")?;
     let home = CString::new(home).map_err(|_| "Invalid Verdi installation path")?;
     let path = CString::new(path).map_err(|_| "Invalid FSDB path")?;
     let logs = tempfile::tempdir().map_err(|error| error.to_string())?;

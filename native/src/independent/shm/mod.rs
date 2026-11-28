@@ -362,6 +362,8 @@ impl Shm {
                     scope: scope.into(),
                     name: name.into(),
                     width: 64,
+                    text: false,
+                    object_reference: false,
                     real: true,
                     supported: trace.count != 0,
                     unit: trace.unit.clone(),

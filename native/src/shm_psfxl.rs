@@ -252,6 +252,8 @@ impl ShmPsfxl {
                 scope,
                 name: name.into(),
                 width: 64,
+                text: false,
+                object_reference: false,
                 real: true,
                 unit: None,
                 supported: true,

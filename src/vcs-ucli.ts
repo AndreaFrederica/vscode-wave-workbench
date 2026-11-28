@@ -22,6 +22,28 @@ const quote = (text: string) => '"' + text.replace(/[\\$"[\]{}]/g, "\\$&") + '"'
 const time = /^\d{1,30}(?:\.\d{1,15})?(?:fs|ps|ns|us|ms|s)$/;
 const signalPath = /^[\w$.[\]-]+$/;
 const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\0])*")\]|\.[\w$]+)+)$/;
+// Return a single wire-protocol token even for empty strings and whitespace.
+const waveValueTcl = String.raw`apply {{path kind width} {
+  if {$kind eq "string"} {
+    if {![catch {get $path -radix binary} value] && [string length $value] <= 8192} {
+      return "s[binary encode hex [encoding convertto utf-8 $value]]"
+    };
+    return "?"
+  };
+  if {$kind eq "reference"} {
+    if {![catch {get $path.m_inst_id -radix decimal} id] && [regexp {^[0-9]{1,16}$} $id]} {
+      return "o$id"
+    };
+    if {![catch {get $path -radix decimal} value] && $value eq "null"} {
+      return "null"
+    };
+    return "?"
+  };
+  if {![catch {get $path -radix binary} bits] && [regexp {^'b([01xXzZ]+)$} $bits -> digits] &&
+      ($width eq {} || [string length $digits] == $width)} {return [string tolower $digits]};
+  if {$width eq {}} {return "?"};
+  return [string repeat x $width]
+}}`.replace(/\n\s*/g, " ");
 export const isVcsReadPath = (value: string) => readPath.test(value);
 const routinePath = /^(?=.*\w)[\w$.[\]:\\ -]+$/;
 const objectRoutinePath = new RegExp(routinePath.source + "|" + readPath.source);
@@ -468,6 +490,21 @@ export class VcsUcliSession {
         break;
       case "recordUvmSequenceThreads":
         return { action, output: await this.installUvmSequenceThreadProbes(operation) };
+      case "waveValueKind": {
+        const path = quote(arg("path", readPath));
+        command = ["apply {{path} {",
+          "set declaration [lindex [show $path -type -limit 1] end];",
+          "if {$declaration eq {BASE {} string}} {return string};",
+          "if {[lindex $declaration 0] eq {CLASS} && [regexp {\\mm_inst_id\\M} $declaration]} {return reference};",
+          "return bits",
+          "}}", path].join(" ");
+        break;
+      }
+      case "readWaveValue":
+        command = waveValueTcl + " " + [
+          arg("path", readPath), arg("kind", /^(bits|string|reference)$/), "",
+        ].map(quote).join(" ");
+        break;
       case "recordWaveValue": {
         const identity = args.objectPath === undefined ? undefined : {
           path: arg("objectPath", readPath) + ".m_inst_id",
@@ -475,7 +512,7 @@ export class VcsUcliSession {
         };
         return { action, output: await this.installWaveValueProbe(
           arg("path", readPath), arg("key", /^\d+$/), arg("width", /^[1-9]\d{0,3}$/),
-          identity, operation,
+          arg("kind", /^(bits|string|reference)$/), identity, operation,
         ) };
       }
       case "removeWaveValue":
@@ -1796,24 +1833,20 @@ export class VcsUcliSession {
     }
   }
 
-  private async installWaveValueProbe(path: string, key: string, width: string,
+  private async installWaveValueProbe(path: string, key: string, width: string, kind: string,
     object: { path: string; id: string } | undefined, operation: AbortSignal) {
-    const callback = String.raw`apply {{prefix path identity runtimeId key width} {
+    const callback = String.raw`apply {{prefix path identity runtimeId key width kind} {
       set env [senv];
       if {![regexp -line {^time:[ \t]+([0-9]+)} $env -> tick] ||
           ![regexp -line {^timePrecision:[ \t]+([0-9]+)[ \t]*([a-z]+)} $env -> multiplier unit]} {return};
-      set value [string repeat x $width];
-      if {$identity ne {} && ([catch {get $identity -radix decimal} actual] || $actual ne $runtimeId)} {
-        puts "$prefix$key $tick $multiplier$unit $value";
-        flush stdout;
-        return
+      if {$kind eq "bits"} {set value [string repeat x $width]} else {set value "?"};
+      if {$identity eq {} || (![catch {get $identity -radix decimal} actual] && $actual eq $runtimeId)} {
+        set value [${waveValueTcl} $path $kind $width]
       };
-      if {![catch {get $path -radix binary} bits] && [regexp {^'b([01xXzZ]+)$} $bits -> digits] &&
-          [string length $digits] == $width} {set value [string tolower $digits]};
       puts "$prefix$key $tick $multiplier$unit $value";
       flush stdout
     }} `.replace(/\n\s*/g, " ") +
-      [this.fieldWavePrefix, path, object?.path ?? "", object?.id ?? "", key, width].map(quote).join(" ");
+      [this.fieldWavePrefix, path, object?.path ?? "", object?.id ?? "", key, width, kind].map(quote).join(" ");
     const id = await this.send("stop -change " + quote(path) + " -continue -command " + quote(callback), operation);
     if (!/^\d+$/.test(id)) throw Error("VCS could not watch " + path + ".");
     this.fieldProbeIds.add(id);

@@ -24,6 +24,12 @@
 
 数字信号的时间比较默认在两侧读者都提供有序历史时检查同刻变化。某侧只有槽末值时，报告标明稳定值采样。可设置 `"digitalSampling": "stable"` 固定按稳定值比较。`toleranceFs` 作用于稳定值差异区间。同刻差异单独记录时间和两侧有序值。方向性四态规则可用 `"stateMap": {"01": "equal", "zx": "ignore", "xz": "different"}`，键依次是基准位和待测位。显式规则优先于 X/Z 通配。
 
+Workbench 保存的 VCS 字符串和 UVM 对象引用可与 RTL 一起加入比较工程。文本比较区分大小写、保留空白，对象引用比较归档中的 UVM 对象 ID 或 `null`。时间比较可以显示同一 tick 的中间差异，也可以只比较槽末值。按时钟边沿对齐时比较采样值。四态通配只影响数字信号，缺失的文本样本显示在比较问题中。点击差异可将两侧光标定位到各自的 tick。
+
+两个运行对同一对象使用不同编号时，可在比较工程 JSON 的对应 `pairs` 项加入 `"textValuePairs": [{"reference": "tb.packet@1", "candidate": "tb.packet@2"}]`。每侧的值都必须唯一，差异报告保留两侧原始值。这个配置用于 Workbench 的时间比较和时钟对齐比较。
+
+也可以在同一 `pairs` 项用 `objectReferenceAnchors` 指定两侧已录制的稳定引用路径，例如各自父对象的 `child` 成员。每项填写 `reference` 和 `candidate` 路径。Workbench 从这些路径的历史读取实例编号，建立一对一映射，并把结果写入比较报告。比较目标及证据路径都须为原生 FSDB 中识别到的对象引用。录波中同一个证据路径指向多个对象时，该信号对会报告问题。比较期间遇到没有配对的非空引用时，报告保留差异并标记对应侧覆盖不完整。
+
 在新建对话框可输入 `scope:top.old=top.new` 按相对路径配对整个实例。比较工程的 `pairRules` 可以包含 `{"referenceScope":"top.old","candidateScope":"top.new","nameMaps":[{"referenceSuffix":"_o"}]}`。这里先尝试去掉基准相对路径的 `_o`，再尝试同名匹配。映射支持两端固定的前缀和后缀。使用 `"recursive": false` 只比较直属信号。显式 `pairs` 优先，报告列出未配对的信号和有歧义的匹配。显式配对上限仍为 512，整次比较最多 10,000 对，每条规则最多扫描每侧 50,000 个目录结果。
 
 在比较工程的 JSON 中也可以给 `nameMaps` 添加带变量的规则。以下配置把基准实例的 `lane[1].done` 配到待测实例的 `bank[2].valid`，同时把 `tag007_done` 配到 `tag007_valid`。
@@ -435,11 +441,13 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 在线列表可通过 **Show active sequences only** 筛选，或通过 **Enter a sequence handle** 直接读取完整句柄。**Set one-shot sequence method breakpoint** 在当前对象的选定方法上设置一次性断点，支持继承和重写的方法。直接使用暂停帧里的 `this` 可以查看当前序列、线程和类声明，也可用 **Find live sequence references** 查找其完整引用路径。
 
-选中具有完整句柄路径的活序列后，使用 **Add sequence fields to live waveform**。可以保留默认的 `m_sequence_state` 和 `m_inst_id`，或输入其他可读取为数字位向量的成员。实时查看器按 UVM 运行时对象 ID 命名通道，可将多个同名对象加入同一窗口。每个字段从添加时开始采集，并保留 VCS 回调在同一 tick 内报告的顺序。
+选中具有完整句柄路径的活序列后，使用 **Add sequence fields to live waveform**。可以保留默认的 `m_sequence_state` 和 `m_inst_id`，或输入数字位向量、字符串和可读取运行时 ID 的 UVM 对象引用成员。字符串保留大小写和空白，对象引用显示 UVM 对象 ID 或 `null`。实时查看器按所属序列的 UVM 运行时对象 ID 命名通道，可将多个同名对象加入同一窗口。每个字段从添加时开始采集，执行 **Show Changes at Cursor A** 可查看 VCS 回调在同一 tick 内报告的变化。
 
 在同一 VCS 会话暂停时，使用 **Add VCS Design Signals to Live Waveform** 加入数字设计信号，可和序列字段在同一个查看器中观察。两者共用 VCS 时间和变化回调。切到该查看器并执行 **Save Live Simulation Evidence** 后，`.waveproj` 及其 `.samples.vcd` 可一起归档。离线打开工程时可继续读取同 tick 的变化顺序，**Show Simulation Evidence** 列出每条通道首次采集的 tick。
 
-回退或恢复检查点后，Workbench 从恢复位置开始新的采集段，并重新绑定当时可用的数字通道。序列字段须通过对象身份校验。用 **Show VCS Waveform Passes** 选择采集段，可在各段查看器中分别保存工程。采集段编号一并写入 `.waveproj`。
+回退或恢复检查点后，Workbench 从恢复位置开始新的采集段，并重新绑定当时可读的通道。序列字段须通过对象身份校验。用 **Show VCS Waveform Passes** 选择采集段，可在各段查看器中分别保存工程。采集段编号一并写入 `.waveproj`。配套 VCD 使用带标记的 UTF-8 十六进制文本记录保存字符串和引用，Workbench 读者在离线重开时解码。
+
+使用 Verdi SDK 后端打开含 `fsdbDumpClassObject` 录制的 FSDB 时，可在波形信号列表中按实例名（例如 `parent_sequence@1`）搜索，加入数字、字符串和对象引用成员。引用显示 FSDB 中的类名与实例编号，或 `null`。继承字段保留各层 `super` 的路径。原生录波启用了 `+fsdb+delta` 时，可用 **Show Changes at Cursor A** 检查同一 tick 内的有序变化。保存工程会保留实例路径。
 
 选择 **Add sequence to Watch** 或 **Add sequencer to Watch** 可把选中的活对象加入 VS Code 原生 Watch。Watch 在每个暂停点按完整句柄重新求值，并可展开查看成员。sequencer 表达式通过序列的 `m_sequencer` 读取当前绑定。
 

@@ -3,6 +3,7 @@
 import type { Backend } from "./backend";
 import { findExactSignal, findSignal, normalName } from "./signal-lookup";
 import type { Metadata, Signal } from "./shared/protocol";
+import { unavailableTextSample } from "./shared/live-wave";
 import { label, project } from "./shared/signals";
 import {
   comparisonSelection, ncompareDefaultMaxErrorsPerSignal, packedCoordinateLayouts, parseNCompareTimeRanges, zeroPeriodCondition,
@@ -35,7 +36,7 @@ export async function findComparisonSignal(backend: Backend, name: string, noCas
     for (const { prefix, width, offset } of layouts) {
       const indices = point.slice(0, prefix).map(value => "[" + value + "]").join("");
       const signal = await findExactSignal(backend, base + indices, noCase);
-      if (signal?.width === width && !signal.real) {
+      if (signal?.width === width && !signal.real && !signal.text) {
         const declared = signal.packedRange ??
           (/\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(signal.name)
             ? comparisonSelection(signal.name).range : undefined);
@@ -66,7 +67,7 @@ export async function findComparisonSignal(backend: Backend, name: string, noCas
   const direction = declared[0] >= declared[1] ? 1 : -1;
   if (bits) {
     const offsets = bits.map(index => (index - declared[1]) * direction);
-    if (signal.real || new Set(bits).size !== bits.length ||
+    if (signal.real || signal.text || new Set(bits).size !== bits.length ||
         offsets.some(offset => !Number.isSafeInteger(offset) || offset < 0 || offset >= signal.width))
       throw Error("Invalid packed comparison slice: " + name);
     return { ...signal, width: bits.length, slice: { offsets, width: signal.width } };
@@ -74,7 +75,7 @@ export async function findComparisonSignal(backend: Backend, name: string, noCas
   const [left, right] = range!;
   const start = (right - declared[1]) * direction;
   const end = (left - declared[1]) * direction;
-  if (signal.real || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+  if (signal.real || signal.text || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
     start < 0 || end < start || end >= signal.width)
     throw Error("Invalid packed comparison slice: " + name);
   return {
@@ -197,6 +198,11 @@ export function digitalValue(raw: string | undefined, descriptor: CompareSignal)
   return value.padStart(descriptor.width, /^[xz]/.test(value) ? value[0] : "0");
 }
 
+function comparisonValue(raw: string | undefined, descriptor: CompareSignal) {
+  if (descriptor.text) return raw === unavailableTextSample ? undefined : raw;
+  return digitalValue(raw, descriptor);
+}
+
 export async function* readSignalEvents(
   source: CompareSource,
   descriptor: CompareSignal,
@@ -296,7 +302,7 @@ async function* physicalEvents(
   ))
     yield {
       time: tick * tickFs + offset,
-      value: digitalValue(raw, descriptor),
+      value: comparisonValue(raw, descriptor),
     };
 }
 
@@ -305,7 +311,7 @@ async function* compareToleranceEdges(
   candidate: AsyncGenerator<TimedValue>,
   bounds: { start: bigint; end: bigint },
   scales: { reference: bigint; candidate: bigint; offset: bigint },
-  options: ComparisonOptions,
+  options: ComparisonOptions & DigitalMatchOptions,
   ordered: boolean,
   operation: AbortSignal,
   condition?: ConditionChange[],
@@ -457,7 +463,7 @@ async function* conditionEvents(
   const descriptors = await Promise.all(compiled.operands.map(({ name, path }) =>
     findComparisonSignal(source.backend, Object.hasOwn(rule.signals ?? {}, name)
       ? rule.signals![name] : path, rule.noCase)));
-  if (descriptors.some(signal => !signal.supported || signal.real))
+  if (descriptors.some(signal => !signal.supported || signal.real || signal.text))
     throw Error("Comparison conditions require dumped digital signals.");
   const values: (string | undefined)[] = descriptors.map(() => undefined);
   const streams = descriptors.map((signal, index) =>
@@ -548,9 +554,10 @@ function max(a: bigint, b: bigint) {
 type DigitalMatchOptions = Pick<
   ComparisonOptions,
   "ignoreX" | "ignoreZ" | "stateMap"
->;
+> & { matchTextValues?: (reference: string, candidate: string) => boolean };
 
 export function sameValue(a: string, b: string, options: DigitalMatchOptions) {
+  if (options.matchTextValues) return options.matchTextValues(a, b);
   if (!options.ignoreX && !options.ignoreZ && !options.stateMap) return a === b;
   const wildcard = (bit: string) =>
     (options.ignoreX && bit === "x") || (options.ignoreZ && bit === "z");
@@ -562,6 +569,81 @@ export function sameValue(a: string, b: string, options: DigitalMatchOptions) {
       return false;
   }
   return true;
+}
+
+function textValueMatcher(pairs: NonNullable<ComparisonOptions["pairs"][number]["textValuePairs"]>,
+  onUnmapped?: (side: "reference" | "candidate") => void) {
+  const values = new Map(pairs.map(({ reference, candidate }) => [reference, candidate]));
+  const candidates = new Set(values.values());
+  const unquote = (value: string): string => {
+    if (!value.startsWith('"')) return value;
+    try {
+      const decoded = JSON.parse(value);
+      return typeof decoded === "string" ? decoded : value;
+    } catch {
+      return value;
+    }
+  };
+  return (reference: string, candidate: string) => {
+    const left = unquote(reference);
+    const right = unquote(candidate);
+    const expected = values.get(left);
+    if (onUnmapped) {
+      const leftKnown = left === "null" || expected !== undefined;
+      const rightKnown = right === "null" || candidates.has(right);
+      if (!leftKnown) onUnmapped("reference");
+      if (!rightKnown) onUnmapped("candidate");
+      if (!leftKnown || !rightKnown) return false;
+    }
+    return expected === undefined ? !candidates.has(right) && reference === candidate : expected === right;
+  };
+}
+
+async function resolveObjectReferenceAnchors(
+  reference: CompareSource,
+  candidate: CompareSource,
+  pair: ComparisonOptions["pairs"][number],
+  compared: readonly [Signal, Signal],
+  operation: AbortSignal,
+) {
+  const anchorValue = async (source: CompareSource, name: string, comparedId: string) => {
+    operation.throwIfAborted();
+    const signal = await findSignal(source.backend, name, ".");
+    if (!signal.supported || !signal.objectReference)
+      throw Error("Expected a recorded object reference at " + name + ".");
+    if (signal.id === comparedId)
+      throw Error("Choose identity evidence outside the compared reference waveform at " + name + ".");
+    const result = await source.backend.request("query", {
+      signals: [signal.id], start: source.meta.start, end: source.meta.end,
+      limit: 4096, preserveSameTick: source.meta.supportsOrderedHistory === true,
+    });
+    operation.throwIfAborted();
+    const block = result[signal.id];
+    if (!block || block.truncated || block.events.some(([, value]) => value === unavailableTextSample))
+      throw Error("Incomplete object reference history at " + name + ".");
+    const values = new Set(block.events.map(([, value]) => value).filter(value => value !== "null"));
+    if (values.size !== 1)
+      throw Error("Expected one object identity throughout the recording at " + name + ".");
+    return values.values().next().value!;
+  };
+  const direct = new Map<string, string>();
+  const reverse = new Map<string, string>();
+  const register = (left: string, right: string) => {
+    if (left === "null" || right === "null" ||
+        direct.has(left) && direct.get(left) !== right || reverse.has(right) && reverse.get(right) !== left)
+      throw Error("Object reference anchors must produce a one-to-one mapping of non-null objects.");
+    direct.set(left, right);
+    reverse.set(right, left);
+  };
+  for (const row of pair.textValuePairs ?? []) register(row.reference, row.candidate);
+  for (const anchor of pair.objectReferenceAnchors ?? []) {
+    const [left, right] = await Promise.all([
+      anchorValue(reference, anchor.reference, compared[0].id),
+      anchorValue(candidate, anchor.candidate, compared[1].id),
+    ]);
+    register(left, right);
+  }
+  return Array.from(direct, ([reference, candidate]) => ({ reference, candidate }));
 }
 
 export function firstDifferentIntermediate(
@@ -596,7 +678,7 @@ export function matchesDigitalPattern(
 
 async function alignmentSignal(source: CompareSource, name: string, noCase?: boolean) {
   const descriptor = await findSignal(source.backend, name, ".", noCase);
-  if (!descriptor.supported || descriptor.real)
+  if (!descriptor.supported || descriptor.real || descriptor.text)
     throw Error("Alignment requires a digital signal: " + name);
   return descriptor;
 }
@@ -3865,7 +3947,7 @@ async function* sampledValues(
       }
       while (!event.done && event.value[0] <= ticks[index]) {
         const [tick, raw] = event.value;
-        const next = digitalValue(raw, descriptor);
+        const next = comparisonValue(raw, descriptor);
         if (trackChanges && value !== undefined && next !== undefined && value !== next)
           lastChange = tick;
         if (tick === ticks[index] && next !== undefined && value !== next)
@@ -5677,6 +5759,7 @@ async function* planWaveformGroup(
   let truncated = false;
   const diagnosedZeroGateWindows = new Set<number>();
   const exhaustedSharedApertures = new Map<number, Omit<ConditionExhaustion, "pair" | "window">>();
+  const groupOptions = options;
   if (windows.length)
     for (const [pair, names] of mapping.pairs.entries()) {
       operation.throwIfAborted();
@@ -5716,6 +5799,34 @@ async function* planWaveformGroup(
             ),
           ]);
       if (!leftSignal || !rightSignal) continue;
+      const textPair = leftSignal.text && rightSignal.text;
+      if ((names.textValuePairs || names.objectReferenceAnchors) &&
+          (!textPair || groupOptions.trigger || nativePairLimit !== undefined)) {
+        issues.push({ pair, reason: "Text value pairs require two text signals and Workbench time or clock alignment." });
+        continue;
+      }
+      const unmapped = new Set<"reference" | "candidate">();
+      let textValuePairs = names.textValuePairs;
+      if (names.objectReferenceAnchors) {
+        if (!leftSignal.objectReference || !rightSignal.objectReference) {
+          issues.push({ pair, reason: "Object reference anchors require two recorded object reference signals." });
+          continue;
+        }
+        try {
+          textValuePairs = await resolveObjectReferenceAnchors(reference, candidate, names, [leftSignal, rightSignal], operation);
+          names.textValuePairs = textValuePairs;
+        } catch (error) {
+          operation.throwIfAborted();
+          issues.push({ pair, reason: error instanceof Error ? error.message : String(error) });
+          continue;
+        }
+      }
+      // Four-state rules apply only to bit vectors. Text labels compare as exact values.
+      const options = textPair
+        ? { ...groupOptions, ignoreX: false, ignoreZ: false, stateMap: undefined,
+            matchTextValues: textValuePairs && textValueMatcher(textValuePairs,
+              names.objectReferenceAnchors ? side => { unmapped.add(side); } : undefined) }
+        : groupOptions;
       const aggregate = Boolean(leftSignal.members || rightSignal.members);
       const requiresNativeAggregateTrigger = aggregate && !nativeClockPair && options.trigger &&
         [options.trigger.reference, options.trigger.candidate].some(rule => "clock" in rule || rule.clockFilter) &&
@@ -5859,6 +5970,7 @@ async function* planWaveformGroup(
           !rightSignal.supported ||
           leftSignal.real ||
           rightSignal.real ||
+          Boolean(leftSignal.text) !== Boolean(rightSignal.text) ||
           leftSignal.width !== rightSignal.width
         ) {
           issues.push({ pair, reason: "incompatibleSignal" });
@@ -7644,6 +7756,8 @@ async function* planWaveformGroup(
           break;
         }
       }
+      for (const side of unmapped)
+        issues.push({ pair, side, reason: "unmappedObjectReference" });
       if (nativePairLimit !== undefined) {
         differences.sort(compareDifferences);
         stabilityViolations.sort(compareStability);
@@ -7710,7 +7824,9 @@ async function* planWaveformGroup(
   } : undefined;
   const { pairs: _explicitPairs, ...appliedOptions } = options;
   return {
-    pairs: mapping.pairs.map(({ reference, candidate }) => ({ reference, candidate })),
+    pairs: mapping.pairs.map(({ reference, candidate, textValuePairs, objectReferenceAnchors }): ComparisonOptions["pairs"][number] => ({
+      reference, candidate, ...(textValuePairs && { textValuePairs }), ...(objectReferenceAnchors && { objectReferenceAnchors }),
+    })),
     options: appliedOptions,
     range: ranges.length ? {
       startFs: ranges[0].reference.startFs, endFs: ranges.at(-1)!.reference.endFs,

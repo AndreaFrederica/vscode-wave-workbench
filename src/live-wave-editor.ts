@@ -10,11 +10,12 @@ import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 
 function vcdHeader(
   snapshot: { scale: string; values: Record<string, string> },
-  ordered = false,
+  ordered?: VcsSequenceFieldWave,
 ) {
   const channels = Object.entries(snapshot.values).map(([path, bits]) => ({
     path,
-    width: bits.length,
+    width: ordered?.isText(path) ? 1 : bits.length,
+    text: ordered?.isText(path) ?? false,
   }));
   const scale = snapshot.scale.replace(/\s+/g, "").toLowerCase();
   if (!channels.length || channels.length > 512)
@@ -36,11 +37,12 @@ function vcdHeader(
     `$timescale ${scale} $end`,
     ordered ? "$comment wave-workbench-vcs-ordered-changes $end" : "$comment wave-workbench-live-slot-samples $end",
   ];
-  for (const [index, { path, width }] of channels.entries()) {
+  if (channels.some(channel => channel.text)) header.push("$comment wave-workbench-utf8-hex-strings $end");
+  for (const [index, { path, width, text }] of channels.entries()) {
     const parts = path.split(".");
     const name = parts.pop()!;
     for (const scope of parts) header.push(`$scope module ${scope} $end`);
-    header.push(`$var wire ${width} ${index} ${name} $end`);
+    header.push(`$var ${text ? "string" : "wire"} ${width} ${index} ${name} $end`);
     for (const _ of parts) header.push("$upscope $end");
   }
   header.push("$enddefinitions $end", "");
@@ -54,7 +56,7 @@ export function createLiveCapture(
 ) {
   const snapshot = session.status().snapshot;
   if (!snapshot) throw Error("The simulation has no waveform samples.");
-  const { channels, header } = vcdHeader(snapshot, "readAfter" in session);
+  const { channels, header } = vcdHeader(snapshot, "readAfter" in session ? session : undefined);
   const filename = join(
     mkdtempSync(join(tmpdir(), "wave-live-editor-")),
     title,
@@ -65,7 +67,7 @@ export function createLiveCapture(
 
 export function prepareSequenceFieldCapture(capture: LiveCapture) {
   if (!("readAfter" in capture.session)) return false;
-  const { channels, header } = vcdHeader(capture.session.status().snapshot, true);
+  const { channels, header } = vcdHeader(capture.session.status().snapshot, capture.session);
   writeFileSync(capture.filename, header + "#0\n", { mode: 0o600 });
   capture.channels = channels;
   return true;
@@ -132,8 +134,8 @@ async function exportVcsCapture(session: VcsSequenceFieldWave, filename: string,
     throw Error("Pause VCS or finish the run before saving its captured changes.");
   if (snapshot.tick === "0")
     throw Error("Advance VCS beyond tick zero before saving a waveform project.");
-  const { channels, scale, header } = vcdHeader(snapshot, true);
-  const signalIds = new Map(channels.map((channel, id) => [channel.path, id]));
+  const { channels, scale, header } = vcdHeader(snapshot, session);
+  const signalIds = new Map(channels.map((channel, id) => [channel.path, { id, text: channel.text }]));
   const sampleStarts: Record<string, string> = Object.create(null);
   const file = await open(filename, "wx", 0o600);
   let complete = false;
@@ -148,11 +150,12 @@ async function exportVcsCapture(session: VcsSequenceFieldWave, filename: string,
           tick = sample.tick;
           text += "#" + tick + "\n";
         }
-        for (const [path, bits] of Object.entries(sample.values)) {
-          const id = signalIds.get(path);
-          if (id === undefined) throw Error("A captured VCS signal has no waveform declaration.");
+        for (const [path, value] of Object.entries(sample.values)) {
+          const channel = signalIds.get(path);
+          if (!channel) throw Error("A captured VCS signal has no waveform declaration.");
           sampleStarts[path] ??= tick;
-          text += "b" + bits + " " + id + "\n";
+          const encoded = channel.text ? "s" + Buffer.from(value).toString("hex") : "b" + value;
+          text += encoded + " " + channel.id + "\n";
         }
       }
       await file.writeFile(text);
@@ -202,11 +205,13 @@ export function bindLiveCapture(
       const added = [];
       for (const [path, bits] of Object.entries(status.snapshot.values)) {
         if (names.has(path)) continue;
+        const text = "readAfter" in session && session.isText(path);
+        const width = text ? 1 : bits.length;
         const { signal, total } = await viewer.backend.request(
           "addLiveSignal",
-          { path, live_width: bits.length },
+          { path, live_width: width, ...(text && { live_text: true }) },
         );
-        channels.push({ path, width: bits.length });
+        channels.push({ path, width, text });
         viewer.meta = { ...viewer.meta, total };
         added.push(signal);
       }
@@ -222,9 +227,10 @@ export function bindLiveCapture(
         const result = await viewer.backend.request("appendLiveSamples", {
           samples: page.samples.map((sample) => ({
             tick: sample.tick,
-            values: channels.map(({ path, width }) => {
-              const bits = sample.values[path];
-              return bits?.length === width ? bits.toLowerCase() : null;
+            values: channels.map(({ path, width, text }) => {
+              const value = sample.values[path];
+              if (text) return value ?? null;
+              return value?.length === width ? value.toLowerCase() : null;
             }),
           })),
         });

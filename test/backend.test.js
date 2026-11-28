@@ -333,6 +333,61 @@ test('Verdi FSDB window seed keeps the original transition timestamp', {
   }
 });
 
+test("Verdi FSDB yields instance-qualified class members with separate histories", {
+  skip: independent || !process.env.WAVE_TEST_VERDI_OBJECT_FSDB,
+}, async t => {
+  const reader = new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND || fsdbBinary, fsdbOptions);
+  t.after(() => reader.dispose());
+  const metadata = await reader.request("open", { path: process.env.WAVE_TEST_VERDI_OBJECT_FSDB });
+  assert.equal(metadata.supportsOrderedHistory, true);
+  const root = "$object_root.vcs_fsdb_class_objects_tb.tag";
+  const names = [
+    [root + ".tag@1", "code"], [root + ".tag@2", "code"],
+    [root + ".tag@1", "title"], [root + ".tag@2", "title"],
+  ];
+  const entries = names.map(([scope, name]) =>
+    metadata.signals.find(signal => signal.scope === scope && signal.name === name && signal.supported));
+  assert(entries.every(Boolean));
+  assert.deepEqual(entries.map(signal => [signal.width, Boolean(signal.text)]), [
+    [8, false], [8, false], [1, true], [1, true],
+  ]);
+  const ids = entries.map(signal => signal.id);
+  assert.equal(new Set(ids).size, 4);
+  const ordered = await reader.request("query", {
+    signals: ids, start: "3", end: "5", preserveSameTick: true, includeEventSequence: true,
+  });
+  assert.deepEqual(ids.map(id => ordered[id].events), [
+    [["1", "00010000"], ["3", "00010001"], ["3", "00010010"], ["5", "00010110"]],
+    [["1", "00100000"], ["3", "00100001"], ["5", "00101100"]],
+    [["1", '"initial"'], ["3", '"first"']],
+    [["1", '"initial"'], ["5", '"second"']],
+  ]);
+  assert(ordered[ids[0]].eventSequence[1] < ordered[ids[0]].eventSequence[2]);
+  const stable = await reader.request("query", { signals: ids.slice(0, 1), start: "3", end: "5" });
+  assert.deepEqual(stable[ids[0]].events, [["3", "00010010"], ["5", "00010110"]]);
+});
+
+test("Verdi FSDB resolves inherited UVM state by its recorded instance", {
+  skip: independent || !process.env.WAVE_TEST_VERDI_UVM_OBJECT_FSDB,
+}, async t => {
+  const reader = new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND || fsdbBinary, fsdbOptions);
+  t.after(() => reader.dispose());
+  await reader.request("open", { path: process.env.WAVE_TEST_VERDI_UVM_OBJECT_FSDB });
+  const found = await reader.request("search", { query: "m_sequence_state", limit: 500 });
+  const root = "$object_root.vcs_uvm_transactions_tb.parent_sequence.parent_sequence@";
+  const channels = [1, 2].map(instance =>
+    found.signals.find(signal => signal.scope === root + instance + ".super.super" && signal.name === "m_sequence_state"));
+  assert(channels.every(Boolean));
+  const ids = channels.map(signal => signal.id);
+  const result = await reader.request("query", {
+    signals: ids, start: "13", end: "13", preserveSameTick: true,
+  });
+  assert.deepEqual(ids.map(id => result[id].events
+    .filter(([tick]) => tick === "13").map(([, value]) => parseInt(value, 2))), [
+    [64, 16, 32, 256, 2, 4, 8], [64, 16, 32, 256],
+  ]);
+});
+
 test('native FSDB virtual NOT matches source four-state value',{skip:!process.env.WAVE_TEST_FSDB},async t=>{
  const b=new Backend(fsdbBinary,fsdbOptions);t.after(()=>b.dispose());const m=await b.request('open',{path:process.env.WAVE_TEST_FSDB});const s=m.signals.find(s=>s.supported&&s.width===1&&s.name.includes('clk'));assert.ok(s);const d=await b.request('defineVirtual',{name:'inverted_clk',definition:{op:'not',inputs:[{id:s.id,scope:s.scope,name:s.name,bitOffset:null}]}});const time=String(Math.floor(Number(m.end)/2));const r=await b.request('query',{signals:[s.id,d.signal.id],start:time,end:time,limit:100});const raw=r[s.id].events.at(-1)[1].toLowerCase();assert.equal(r[d.signal.id].events.at(-1)[1],raw==='0'?'1':raw==='1'?'0':'x');
 });

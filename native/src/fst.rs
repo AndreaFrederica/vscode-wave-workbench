@@ -76,6 +76,8 @@ impl Fst {
                         },
                         width: length.max(1),
                         supported,
+                        text: false,
+                        object_reference: false,
                         real,
                         unit: None,
                     });

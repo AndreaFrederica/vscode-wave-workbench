@@ -12,6 +12,9 @@ export class VcsSequenceFieldWave {
   private tick = "0";
   private scale = "1fs";
   private bytes = 0;
+  private textPaths = new Set<string>();
+
+  isText(path: string) { return this.textPaths.has(path); }
 
   get closed() { return this.state === "exited" || this.state === "error"; }
 
@@ -42,18 +45,19 @@ export class VcsSequenceFieldWave {
     for (const listener of this.listeners) listener();
   }
 
-  record(tick: string, scale: string, path: string, bits: string) {
+  record(tick: string, scale: string, path: string, value: string, text = false) {
     if (this.closed || (this.samples.length && (scale !== this.scale || BigInt(tick) < BigInt(this.tick)))) return;
-    if (this.values[path] === bits) return;
-    const size = 32 + path.length + bits.length;
+    if (this.values[path] === value) return;
+    const size = 32 + path.length + Buffer.byteLength(value);
     if (this.samples.length >= 250000 || this.bytes + size > 24 * 1024 * 1024 ||
         BigInt(tick) > BigInt(Number.MAX_SAFE_INTEGER)) {
       this.finishWithError();
       return;
     }
     this.bytes += size;
-    this.values = { ...this.values, [path]: bits };
-    this.samples.push({ tick, values: { [path]: bits } });
+    if (text) this.textPaths.add(path);
+    this.values = { ...this.values, [path]: value };
+    this.samples.push({ tick, values: { [path]: value } });
     this.position(tick, scale, this.state);
   }
 

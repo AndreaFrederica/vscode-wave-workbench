@@ -71,6 +71,8 @@ impl VendorWave {
                 scope,
                 name: var.name().into(),
                 width,
+                text: false,
+                object_reference: false,
                 real,
                 unit: None,
                 supported,

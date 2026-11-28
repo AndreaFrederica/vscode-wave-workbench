@@ -46,6 +46,10 @@ module vcs_uvm_transactions_tb;
 
   class parent_sequence extends uvm_sequence #(transfer);
     child_sequence child;
+`ifdef WAVE_UVM_SEQUENCE_FIELD_VALUES
+    string wave_label = "'b01";
+    child_sequence wave_peer;
+`endif
     function new(string name = "parent_sequence");
       super.new(name);
       child = new;
@@ -120,6 +124,9 @@ module vcs_uvm_transactions_tb;
     transfer_sequence seq;
 `ifdef WAVE_NESTED_UVM_SEQUENCES
     parent_sequence nested;
+`ifdef WAVE_UVM_SEQUENCE_FIELD_VALUES
+    child_sequence earlier_child;
+`endif
 `ifdef WAVE_UVM_SEQUENCE_ARRAYS
     parent_sequence fixed_seq[2:-1];
     parent_sequence dynamic_seq[];
@@ -166,6 +173,9 @@ module vcs_uvm_transactions_tb;
 `endif
     $fclose(driver.records);
 `ifdef WAVE_NESTED_UVM_SEQUENCES
+`ifdef WAVE_UVM_SEQUENCE_FIELD_VALUES
+    if ($test$plusargs("WAVE_UVM_SHIFT_CHILD_ID")) earlier_child = new;
+`endif
     nested = new;
 `ifdef WAVE_UVM_SEQUENCE_ARRAYS
     fixed_seq[-1] = new("fixed_sequence");
@@ -198,6 +208,22 @@ module vcs_uvm_transactions_tb;
     other = new;
     other_sequencer = new("other_sequencer", null);
     fork
+`ifdef WAVE_UVM_SEQUENCE_FIELD_VALUES
+      begin
+        #4;
+        if (!$test$plusargs("WAVE_UVM_FIELD_VARIANT")) begin
+          nested.wave_label = "First value";
+          nested.wave_peer = nested.child;
+        end else begin
+          nested.wave_label = "first value";
+        end
+        nested.wave_label = "Second\nvalue";
+        nested.wave_peer = other.child;
+        #3;
+        nested.wave_label = $test$plusargs("WAVE_UVM_FIELD_VARIANT") ? "done" : "";
+        nested.wave_peer = null;
+      end
+`endif
       begin
         #1 nested.start(sequencer);
         nested.start(sequencer);

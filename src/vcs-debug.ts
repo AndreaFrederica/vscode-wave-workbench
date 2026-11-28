@@ -7,6 +7,7 @@ import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs
 import { isVcsCheckpointDepth, isVcsReadPath, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
 import { readWaveProject } from "./project";
 import { readSimulationBreakpoints, breakpointHitCondition } from "./shared/simulation-breakpoints";
+import { unavailableTextSample } from "./shared/live-wave";
 import { femtosecondsPerTick } from "./wave-compare";
 import { timeFs as parseTimeFs } from "./wave-time";
 import { waveformHash } from "./rtl-execution";
@@ -58,6 +59,15 @@ function readInvocationBreakpoints(value: unknown, root?: string): InvocationBre
 const nativeStopPattern = /\b(?:halted at breakpoint\s+|stop point\s*#)(\d+)\b/gi;
 type VcsBaseClass = { constructor: string; name: string; depth: number };
 type VcsObjectReference = { path: string; thread: number; baseClass?: VcsBaseClass; frame?: Frame };
+type WaveValueKind = "bits" | "string" | "reference";
+function decodeWaveValue(value: string, kind: WaveValueKind) {
+  if (kind === "bits") return /^[01xz]{1,4096}$/.test(value) ? value : undefined;
+  if (value === "?") return unavailableTextSample;
+  if (kind === "string" && /^s(?:[0-9a-f]{2})*$/.test(value))
+    return JSON.stringify(Buffer.from(value.slice(1), "hex").toString("utf8"));
+  if (kind === "reference" && /^o\d+$/.test(value)) return "UVM object #" + value.slice(1);
+  if (kind === "reference" && value === "null") return value;
+}
 type WaveValueTarget = {
   path: string;
   target: string;
@@ -532,7 +542,7 @@ export class VcsDebugSession {
   sequenceFieldWave?: VcsSequenceFieldWave;
   private fieldWavePass = 0;
   private waveTargets = new Map<string, WaveValueTarget>();
-  private fieldProbes = new Map<string, { path: string; id: string; width: number }>();
+  private fieldProbes = new Map<string, { path: string; id: string; width: number; kind: WaveValueKind }>();
   private nextFieldProbe = 0;
   private recordForwardFields = false;
 
@@ -1856,12 +1866,14 @@ export class VcsDebugSession {
 
   private recordSequenceField(message: string) {
     if (!this.recordForwardFields || this.sequenceFieldWave?.closed) return;
-    const match = /^(\d+) (\d{1,16}) (\d{1,6}(?:fs|ps|ns|us|ms|s)) ([01xz]+)$/.exec(message);
+    const match = /^(\d+) (\d{1,16}) (\d{1,6}(?:fs|ps|ns|us|ms|s)) (\S+)$/.exec(message);
     if (!match) return;
-    const [, key, tick, scale, bits] = match;
+    const [, key, tick, scale, raw] = match;
     const field = this.fieldProbes.get(key);
-    if (field?.width === bits.length)
-      this.sequenceFieldWave?.record(tick, scale, field.path, bits);
+    if (!field) return;
+    const value = decodeWaveValue(raw, field.kind);
+    if (value !== undefined && (field.kind !== "bits" || value.length === field.width))
+      this.sequenceFieldWave?.record(tick, scale, field.path, value);
   }
 
   private async captureSequenceFields(object: VcsObjectReference, identity: string, fields: unknown) {
@@ -1889,14 +1901,19 @@ export class VcsDebugSession {
   }
 
   private async installWaveValue(target: WaveValueTarget) {
-    const value = await this.call("get", { path: target.target });
-    const bits = /^'b([01xz]{1,4096})$/i.exec(value)?.[1].toLowerCase();
-    if (!bits) throw Error("VCS could not read " + target.target + " as a digital field.");
+    const path = target.target;
+    const type = target.objectPath ? (await this.call("waveValueKind", { path }).catch(() => "bits")).split(/\r?\n/).at(-1) : "bits";
+    const kind: WaveValueKind = type === "string" || type === "reference" ? type : "bits";
+    const raw = await this.call("readWaveValue", { path, kind });
+    const value = raw === "?" ? undefined : decodeWaveValue(raw, kind);
+    if (value === undefined)
+      throw Error("VCS could not sample " + path + " as a digital field, string, or UVM object reference.");
+    const width = kind === "bits" ? value.length : 1;
     const key = String(++this.nextFieldProbe);
     const id = await this.call("recordWaveValue", {
-      path: target.target, objectPath: target.objectPath, runtimeId: target.runtimeId, key, width: String(bits.length),
+      path, objectPath: target.objectPath, runtimeId: target.runtimeId, key, kind, width: String(width),
     });
-    return { key, id, path: target.path, bits };
+    return { key, id, path: target.path, value, width, kind };
   }
 
   private appendWaveCapture(probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[]) {
@@ -1904,9 +1921,9 @@ export class VcsDebugSession {
     const newPass = !this.sequenceFieldWave || this.sequenceFieldWave.closed;
     if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass);
     const wave = this.sequenceFieldWave!;
-    for (const { key, id, path, bits } of probes) {
-      this.fieldProbes.set(key, { path, id, width: bits.length });
-      wave.record(this.tick, this.scale, path, bits);
+    for (const { key, id, path, value, width, kind } of probes) {
+      this.fieldProbes.set(key, { path, id, width, kind });
+      wave.record(this.tick, this.scale, path, value, kind !== "bits");
     }
     if (newPass) this.captureChanged?.(wave);
   }

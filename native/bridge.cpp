@@ -42,7 +42,9 @@ static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
         const bool real = v->type == FSDB_VT_VCD_REAL &&
             (v->bytes_per_bit == FSDB_BYTES_PER_BIT_4B || v->bytes_per_bit == FSDB_BYTES_PER_BIT_8B);
         const bool digital = v->bytes_per_bit == FSDB_BYTES_PER_BIT_1B && width <= 65536;
-        r->cb(r->user, v->u.idcode, scope.c_str(), v->name, width, real ? 2 : digital ? 1 : 0);
+        const bool object_reference = v->type == FSDB_VT_STRING && v->is_class_in_obj != 0;
+        r->cb(r->user, v->u.idcode, scope.c_str(), v->name, width,
+              object_reference ? -1 : real ? 2 : digital ? 1 : 0);
     }
     return 1;
 }
