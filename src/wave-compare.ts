@@ -150,7 +150,17 @@ export interface ComparisonDifference {
   /** Zero denotes the value entering that side's reported tick. */
   changeOrders?: Partial<Record<"reference" | "candidate", number>>;
   nativeChangeEvidence?: Record<"reference" | "candidate", NativeChangeEvidence>;
+  nativeOutOfWindowValues?: NativeOutOfWindowValue[];
   nativeCode?: 510 | 511 | 512 | 513;
+}
+
+export interface NativeOutOfWindowValue {
+  side: "reference" | "candidate";
+  anchorFs: string;
+  anchorValue: string;
+  reportedValue: string;
+  windowEndFs: string;
+  recordedFs: string;
 }
 
 export type NativeChangeEvidence =
@@ -305,6 +315,29 @@ async function* physicalEvents(
       time: tick * tickFs + offset,
       value: comparisonValue(raw, descriptor),
     };
+}
+
+export async function nativeOutOfWindowValue(source: CompareSource, endpoint: string, anchor: bigint,
+  windowEnd: bigint, reported: string, operation: AbortSignal) {
+  const scale = femtosecondsPerTick(source.meta.scale);
+  const end = BigInt(source.meta.end) * scale;
+  if (anchor < BigInt(source.meta.start) * scale || anchor > windowEnd || windowEnd >= end || anchor % scale)
+    return;
+  const descriptor = await findComparisonSignal(source.backend, endpoint);
+  let anchorValue: string | undefined;
+  for await (const { time, value } of physicalEvents(source, descriptor, anchor, end, scale, 0n, operation, false)) {
+    if (value === undefined) return;
+    if (time <= anchor) {
+      anchorValue = value;
+      continue;
+    }
+    if (anchorValue === undefined || anchorValue === reported) return;
+    if (value === anchorValue) continue;
+    if (time > windowEnd && value === reported)
+      return { anchorFs: String(anchor), anchorValue, reportedValue: reported,
+        windowEndFs: String(windowEnd), recordedFs: String(time) };
+    return;
+  }
 }
 
 async function* compareToleranceEdges(
@@ -890,7 +923,8 @@ export type ComparisonMeasurements = {
   conditionWindows?: TimeWindow[];
   conditionHistoryGap?: boolean;
   strobeWindows?: TimeWindow[];
-  strobeDurations?: Map<number, { compared: bigint; mismatched: bigint }>;
+  strobeDurations?: Map<number, { compared: bigint; mismatched: bigint; candidateWindows?: TimeWindow[] }>;
+  completeStrobeDurations?: Set<number>;
   samples: Map<number, {
     measure: "analogSamples" | "pairedSamples";
     compared: number;
@@ -2187,13 +2221,13 @@ function compareCycleEnableGap(
   return { side, change, beganDifferent, exhaustedAt, spans, reference: reference.value, candidate: candidate.value };
 }
 
-async function readCycleChanges(events: AsyncGenerator<TimedValue>, end: bigint) {
+async function readCycleChanges(events: AsyncGenerator<TimedValue>, end: bigint, maxTransitions = 100000) {
   try {
     const initial = await events.next();
     if (initial.done || initial.value.value === undefined) return undefined;
     const transitions: { time: bigint; value: string }[] = [];
     for await (const event of events) {
-      if (event.value === undefined || transitions.length === 100000) return undefined;
+      if (event.value === undefined || transitions.length === maxTransitions) return undefined;
       transitions.push({ time: event.time, value: event.value });
       // Keep the first pending change and distinguish a pulse from a longer
       // history. Once the iterator advances past the selection it can stop.
@@ -2206,6 +2240,48 @@ async function readCycleChanges(events: AsyncGenerator<TimedValue>, end: bigint)
 }
 
 type CycleHistory = NonNullable<Awaited<ReturnType<typeof readCycleChanges>>>;
+
+function shiftedCycleLookahead(
+  histories: readonly (CycleHistory | undefined)[],
+  { start, end }: TimeWindow,
+  period: bigint,
+  delay: bigint,
+  width: bigint,
+  offsets: readonly [bigint, bigint],
+  options: DigitalMatchOptions,
+) {
+  if (histories.some(history => !history)) return;
+  const shift = offsets[1] < 0n ? -offsets[1] : offsets[1];
+  const pulses = histories.map(history => history!.transitions.filter(change => change.time <= end));
+  if (pulses.some((pulse, side) => pulse.length !== 0 &&
+      (pulse.length !== 2 || pulse[0].time < start - shift || pulse[1].value !== histories[side]!.initial))) return;
+  const [referenceReturn, candidateReturn] = pulses.map(pulse => pulse[1]?.time);
+  if (referenceReturn === candidateReturn) return;
+  const side = candidateReturn === undefined || referenceReturn !== undefined && referenceReturn > candidateReturn ? 0 : 1;
+  const pulse = pulses[side];
+  const history = histories[side]!;
+  const pending = history.transitions.find(change => change.time > end);
+  if (!pending) return;
+  const origin = start + delay;
+  const opening = origin + (max(origin, pulse[0].time) - origin) / period * period;
+  const anchor = opening + 2n * period;
+  if (pulse[1].time < opening + width || pulse[1].time >= opening + period || anchor > end ||
+      pulses.some(rows => rows.length && (rows[0].time < opening - delay - shift || rows[1].time >= opening + period))) return;
+  const values = histories.map(row => row!.initial) as [string, string];
+  const anchorValue = values[side];
+  values[side] = pending.value;
+  if (sameValue(...values, options)) return;
+  const finalAperture = origin + (end - origin) / period * period;
+  return {
+    start: anchor,
+    end: min(end, finalAperture + width),
+    values,
+    evidence: { side: side === 0 ? "reference" as const : "candidate" as const,
+      anchorFs: String(anchor - offsets[side]), anchorValue, reportedValue: pending.value,
+      windowEndFs: String(end - offsets[side]), recordedFs: String(pending.time - offsets[side]) },
+  };
+}
+
 type ClockPulseWindow = TimeWindow & { mode: "aligned" | "goldenWindow" | "opening"; heldEnd?: bigint };
 
 function reopenedClockPulsePlan(reference: ReturnType<typeof strobeWindows>, candidate: ReturnType<typeof strobeWindows>,
@@ -3638,6 +3714,7 @@ async function* compareStrobeWindows(
   candidate: AsyncGenerator<TimedValue>,
   windows: TimeWindow[],
   scales: readonly [bigint, bigint],
+  candidateOffset: bigint,
   options: DigitalMatchOptions,
   operation: AbortSignal,
   setupOnly: boolean,
@@ -3707,6 +3784,7 @@ async function* compareStrobeWindows(
             const time = String(event);
             onGlitch({
               startFs: time, endFsExclusive: time, candidateStartFs: time, candidateEndFsExclusive: time,
+              referenceSampleFs: time, candidateSampleFs: String(event - candidateOffset),
               referenceTick: String(event / scales[0]), candidateTick: String(event / scales[1]),
               referenceValue: referenceChanges[order] ?? left, candidateValue: candidateChanges[order] ?? right,
               orderedChanges: { reference: referenceChanges, candidate: candidateChanges },
@@ -3740,6 +3818,7 @@ async function* compareStrobeWindows(
         if (!active) active = {
           startFs: String(time), endFsExclusive: String(next),
           candidateStartFs: String(time), candidateEndFsExclusive: String(next),
+          referenceSampleFs: String(time), candidateSampleFs: String(time - candidateOffset),
           referenceTick: String(time / scales[0]), candidateTick: String(time / scales[1]),
           referenceValue: left, candidateValue: right,
         };
@@ -3784,7 +3863,7 @@ async function* compareStrobeWindows(
               const at = String(closingStrobe);
               yield { ...active, startFs: at, endFsExclusive: at, candidateStartFs: at,
                 candidateEndFsExclusive: at, referenceTick: String(closingStrobe / scales[0]),
-                candidateTick: String(closingStrobe / scales[1]) };
+                candidateTick: String(closingStrobe / scales[1]), referenceSampleFs: undefined, candidateSampleFs: undefined };
             }
           }
           return { missing, exhaustedSide };
@@ -3839,7 +3918,8 @@ async function* compareStrobeWindows(
           if (keepLastWindow) yield { ...active,
             startFs: String(last.start), endFsExclusive: String(last.end),
             candidateStartFs: String(last.start), candidateEndFsExclusive: String(last.end),
-            referenceTick: String(last.start / scales[0]), candidateTick: String(last.start / scales[1]) };
+            referenceTick: String(last.start / scales[0]), candidateTick: String(last.start / scales[1]),
+            referenceSampleFs: undefined, candidateSampleFs: undefined };
         }
         return { missing, exhaustedSide };
       }
@@ -5839,7 +5919,7 @@ async function* planWaveformGroup(
     measurements.samples.set(pair, counts);
     return counts;
   };
-  const measureStrobe = (pair: number, start: bigint, end: bigint) => {
+  const measureStrobe = (pair: number, start: bigint, end: bigint, recordWindows = false) => {
     if (!measurements) return undefined;
     measurements.strobeDurations ??= new Map();
     const durations = measurements.strobeDurations.get(pair) ?? { compared: 0n, mismatched: 0n };
@@ -5849,16 +5929,30 @@ async function* planWaveformGroup(
     const limit = cutoff === undefined ? end : min(end, cutoff + offset);
     return (first: bigint, last: bigint, equal: boolean) => {
       const stop = min(last, limit);
-      const duration = stop - max(first, through);
+      const begin = max(first, through);
+      const duration = stop - begin;
       if (duration <= 0n) return;
       through = stop;
       durations.compared += duration;
       if (!equal) durations.mismatched += duration;
+      if (recordWindows) {
+        const windows = durations.candidateWindows ??= [];
+        const start = begin - offset;
+        const end = stop - offset;
+        const previous = windows.at(-1);
+        if (previous && start <= previous.end) previous.end = max(previous.end, end);
+        else windows.push({ start, end });
+      }
     };
   };
   let truncated = false;
   const diagnosedZeroGateWindows = new Set<number>();
   const exhaustedSharedApertures = new Map<number, Omit<ConditionExhaustion, "pair" | "window">>();
+  const needsStrobeDuration = (window: TimeWindow) =>
+    max(window.start, measurements?.referenceStartFs ?? window.start) <
+    min(window.end, measurements?.candidateCutoffFs === undefined ? window.end : measurements.candidateCutoffFs + offset);
+  const requiredStrobeWindows = measurements && strobes && !orderedStrobes
+    ? windows.filter(needsStrobeDuration).length : 0;
   const groupOptions = options;
   if (windows.length)
     for (const [pair, names] of mapping.pairs.entries()) {
@@ -5938,6 +6032,7 @@ async function* planWaveformGroup(
       const differences: ComparisonDifference[] = nativePairLimit === undefined ? allDifferences : [];
       const stabilityViolations: StabilityViolation[] = nativePairLimit === undefined ? allStabilityViolations : [];
       const conditionExhaustions: ConditionExhaustion[] = nativePairLimit === undefined ? allConditionExhaustions : [];
+      let measuredStrobeWindows = 0;
       for (const [position, window] of windows.entries()) {
         const { index, start: windowStart, end, firstCycle, lastCycle, candidateFirst, candidateStart, candidateStop,
           exhaustedSampleSide, exhaustedClockTime } = window;
@@ -6130,7 +6225,7 @@ async function* planWaveformGroup(
                 candidateTick: String((BigInt(row.startFs) - offset) / candidateScale),
               });
             };
-            const comparisons = compareStrobeWindows(left, right, apertures, scales, options, operation,
+            const comparisons = compareStrobeWindows(left, right, apertures, scales, offset, options, operation,
               false, [], false, undefined, undefined, end, orderedStrobes ? append : undefined,
               undefined, undefined, undefined, firstApertureHold, false, measureStrobe(pair, windowStart, end));
             try {
@@ -6409,6 +6504,7 @@ async function* planWaveformGroup(
           continue;
         }
         if (strobes && !clockComparisonWindows) {
+          const precedingDifferences = differences.length;
           const { intervals, condition, firstEnableEnd, multipleEnables, sharedEnables, exhausted,
             heldSpan, closingStrobe, cycleGateEnd, enableStarts, closingTimes, sharedRestart, repeatedRestarts,
             filterExhaustion, unpairedEnabledClock, reopenedClockPulses, discarded, disjoint, disjointSampleTimes, filteredSide,
@@ -6590,7 +6686,7 @@ async function* planWaveformGroup(
                 differences.push({ ...row, pair, ...windowIdentity });
               } : undefined;
               const windows = synchronized ? [earlyEnabledClock.first, last] : [last];
-              const samples = compareStrobeWindows(left, right, windows, scales, options, operation,
+              const samples = compareStrobeWindows(left, right, windows, scales, offset, options, operation,
                 false, [], false, undefined, undefined, end, onGlitch);
               try {
                 for await (const row of samples) {
@@ -6705,7 +6801,7 @@ async function* planWaveformGroup(
                   candidateTick: String(candidateStart / candidateScale) });
               };
               try {
-                for await (const row of compareStrobeWindows(left, right, windows, scales, options, operation,
+                for await (const row of compareStrobeWindows(left, right, windows, scales, offset, options, operation,
                   false, [], true, undefined, undefined, end, orderedStrobes ? localize : undefined,
                   undefined, undefined, undefined, undefined, true)) localize(row);
               } finally {
@@ -6870,7 +6966,7 @@ async function* planWaveformGroup(
                   differences.push({ ...row, pair, ...windowIdentity });
                 } : undefined;
                 try {
-                  for await (const row of compareStrobeWindows(left, right, [window], scales, options, operation,
+                  for await (const row of compareStrobeWindows(left, right, [window], scales, offset, options, operation,
                     false, [], true, undefined, undefined, end, onGlitch)) {
                     differences.push({ ...row, pair, ...windowIdentity });
                   }
@@ -6982,6 +7078,12 @@ async function* planWaveformGroup(
           }
           const rules = options.trigger!;
           const cycle = filteredSide === undefined && ("periodFs" in rules.reference || "periodFs" in rules.candidate);
+          const { reference: referenceRule, candidate: candidateRule } = rules;
+          const periodicLookahead = (offset !== 0n || orderedStrobes) && nativePairLimit !== undefined &&
+            sharedEnables && condition.length === 1 && condition[0].start === start && condition[0].end === end &&
+            "periodFs" in referenceRule && "periodFs" in candidateRule &&
+            referenceRule.periodFs === candidateRule.periodFs && referenceRule.delayFs === candidateRule.delayFs &&
+            referenceRule.widthFs === candidateRule.widthFs;
           const setupOnly = [rules.reference, rules.candidate].every(rule =>
             "clock" in rule && BigInt(rule.holdFs ?? "0") === 0n);
           const opensAtSelectionEnd = sharedEnables && condition.length === 1 &&
@@ -7296,19 +7398,35 @@ async function* planWaveformGroup(
             const time = BigInt(row.startFs);
             if (glitchBefore !== undefined && time >= glitchBefore ||
                 finalPair?.referenceAtSelectionEnd && finalWindow && time >= finalWindow.start) return;
+            const changes = row.orderedChanges;
+            if (periodicLookahead && changes) {
+              const reference = changes.reference;
+              const candidate = changes.candidate;
+              const count = Math.max(reference.length, candidate.length);
+              // A mismatch that lasts through the entire tick is already reported by the strobe span.
+              const staysDifferent = Array.from({ length: count }, (_, index) => !sameValue(
+                reference[Math.min(index, reference.length - 1)] ?? row.referenceValue,
+                candidate[Math.min(index, candidate.length - 1)] ?? row.candidateValue, options,
+              )).every(Boolean);
+              if (staysDifferent) return;
+            }
             if (glitches.length < maxDifferences) glitches.push(localRow(row));
             else truncated = true;
           } : undefined;
-          const samples = compareStrobeWindows(left, right, comparisonWindows, scales, options, operation, setupOnly,
+          const samples = compareStrobeWindows(left, right, comparisonWindows, scales, offset, options, operation, setupOnly,
             condition, sharedEnables, closingStrobe, cycleGateEnd, end, onGlitch, closingTimes, retainedEnd?.start,
             extendedStarts, overlapHeldThrough ?? sparseClock?.single?.heldThrough,
             narrowClock !== undefined || pairedEnabledWindows !== undefined || laggingEnabledClock !== undefined,
-            measureStrobe(pair, windowStart, end));
+            measureStrobe(pair, windowStart, end, requiredStrobeWindows > 0));
           try {
             for (;;) {
               const row = await samples.next();
               if (row.done === true) {
                 if (row.value.missing) issues.push({ pair, reason: "missingSample" });
+                if (requiredStrobeWindows && needsStrobeDuration(window) && !row.value.missing &&
+                    !retainedEnd && !overlapClosing && !finalPair && !repeatedRow &&
+                    differences.length === precedingDifferences && retained.every(row => row.candidateSampleFs !== undefined))
+                  measuredStrobeWindows++;
                 const side = restartExhaustion ?? row.value.exhaustedSide;
                 if (side !== undefined) {
                   const at = restartExhaustionAt ?? sharedRestart?.[side].time ?? enableStarts?.[side] ?? condition[0].start;
@@ -7333,6 +7451,23 @@ async function* planWaveformGroup(
               }
               truncated ||= repeatedRow.truncated === true;
             } else differences.push(...retained, ...glitches);
+            if (periodicLookahead && !lookAhead) {
+              const period = BigInt(referenceRule.periodFs);
+              const delay = BigInt(referenceRule.delayFs ?? "0");
+              const width = BigInt(referenceRule.widthFs ?? "0");
+              const shift = offset < 0n ? -offset : offset;
+              if (width > 0n && shift < width && shift < period - width && end >= start + delay + 2n * period) {
+                const histories = await Promise.all(([0, 1] as const).map(side => {
+                  const recordedStart = BigInt(sources[side].meta.start) * scales[side] + offsets[side];
+                  const beforeOpening = max(recordedStart, start - shift - scales[side]);
+                  // The pending datum uses the settled value. The strobe comparison above retains ordered changes.
+                  return readCycleChanges(events(side, recordingEnd(side), false, beforeOpening), end, 3);
+                }));
+                const lookahead = shiftedCycleLookahead(histories, { start, end }, period, delay, width, offsets, options);
+                const row = lookahead && recordHeld(lookahead.start, lookahead.end, lookahead.values);
+                if (row && lookahead) row.nativeOutOfWindowValues = [lookahead.evidence];
+              }
+            }
             const previousWindow = comparisonWindows.at(-2);
             const lastDifference = retained.at(-1);
             if (finalPair?.secondaryEdgeAtOpening && finalWindow && previousWindow && lastDifference &&
@@ -8001,6 +8136,10 @@ async function* planWaveformGroup(
       }
       for (const side of unmapped)
         issues.push({ pair, side, reason: "unmappedObjectReference" });
+      if (measurements && requiredStrobeWindows && measuredStrobeWindows === requiredStrobeWindows) {
+        measurements.completeStrobeDurations ??= new Set();
+        measurements.completeStrobeDurations.add(pair);
+      }
       if (nativePairLimit !== undefined) {
         differences.sort(compareDifferences);
         stabilityViolations.sort(compareStability);
@@ -8259,10 +8398,15 @@ export async function compareWaveforms(
       String(min(BigInt(options.endFs), BigInt(group.endFs ?? options.endFs)));
     return applyTimeWindows({ ...group, startFs, endFs });
   });
+  const groupMeasurements = measurements && settings.map((): ComparisonMeasurements => ({
+    candidateCutoffFs: measurements.candidateCutoffFs,
+    referenceStartFs: measurements.referenceStartFs,
+    samples: new Map(),
+  }));
   const staged = [];
   if (settings.every(group => reverseMixedZeroClockTies(group, group.timeWindows?.length ?? 1))) {
-    for (const group of settings) {
-      const plan = planWaveformGroup(reference, candidate, group, operation, maxDifferences);
+    for (const [index, group] of settings.entries()) {
+      const plan = planWaveformGroup(reference, candidate, group, operation, maxDifferences, groupMeasurements?.[index]);
       const opening = await plan.next();
       const sample = opening.done ? undefined : opening.value;
       staged.push({ plan, sample });
@@ -8301,11 +8445,24 @@ export async function compareWaveforms(
     ? anchor.reference : undefined;
   for (const [index, group] of settings.entries()) {
     operation.throwIfAborted();
-    const plan = staged[index]?.plan ?? planWaveformGroup(reference, candidate, group, operation, maxDifferences);
+    const measured = groupMeasurements?.[index];
+    const plan = staged[index]?.plan ?? planWaveformGroup(reference, candidate, group, operation, maxDifferences, measured);
     if (!staged[index]) await plan.next();
     const partial = await finishWaveformGroup(plan,
       !nativeGroupOrder ? "independent" : firstGroups.has(index) ? "first" : "retained");
     const firstPair = pairs.length;
+    if (measurements && measured) {
+      for (const [pair, counts] of measured.samples) measurements.samples.set(firstPair + pair, counts);
+      for (const [pair, duration] of measured.strobeDurations ?? []) {
+        measurements.strobeDurations ??= new Map();
+        measurements.strobeDurations.set(firstPair + pair, duration);
+      }
+      for (const pair of measured.completeStrobeDurations ?? []) {
+        measurements.completeStrobeDurations ??= new Set();
+        measurements.completeStrobeDurations.add(firstPair + pair);
+      }
+      measurements.conditionHistoryGap ||= measured.conditionHistoryGap;
+    }
     if (comparisonOrder)
       for (let pair = 0; pair < partial.pairs.length; pair++) comparisonOrder.set(firstPair + pair, groupRanks.get(index)!);
     if (reverseMixedZeroClockTies(group, partial.windows?.length ?? 1) || zeroPeriodCondition(group))

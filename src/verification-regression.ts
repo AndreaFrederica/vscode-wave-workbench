@@ -103,7 +103,8 @@ export async function diagnoseRegressionFailure(
   const signals = new Set(event.signals);
   let unresolvedNativeSamples = 0;
   const eligible = result.differences.flatMap((row, index) => {
-    if (nativeReportNeedsSample(result, row.pair) && row.candidateSampleFs === undefined) {
+    if (row.nativeOutOfWindowValues?.length ||
+        nativeReportNeedsSample(result, row.pair) && row.candidateSampleFs === undefined) {
       unresolvedNativeSamples++;
       return [];
     }
@@ -137,6 +138,10 @@ export async function diagnoseRegressionFailure(
     ...(result.windows && { windows: result.windows }),
     ...(result.groups && { groups: result.groups }),
     ...(unresolvedNativeSamples > 0 && { unresolvedNativeSamples }),
+    ...(result.differences.some(row => row.nativeOutOfWindowValues?.length) && {
+      nativeOutOfWindowValues: result.differences.flatMap((row, difference) =>
+        row.nativeOutOfWindowValues?.map(value => ({ difference, pair: result.pairs[row.pair], ...value })) ?? []),
+    }),
     coversFailure,
   };
   if (!selection)

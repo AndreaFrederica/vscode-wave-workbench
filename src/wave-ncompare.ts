@@ -64,7 +64,7 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
   let problem: Error | undefined;
   const execution = { nativeOnly: false, mixedTriggers: false };
   const commands: { command: string; args: string[]; line?: number }[] = [];
-  const pairCommands: { index: number; reference: string; candidate: string; scope: boolean; recursive: boolean;
+  const pairCommands: { index: number; group: number; reference: string; candidate: string; scope: boolean; recursive: boolean;
     pattern?: boolean; shift?: string; delimiter: string }[] = [];
 
   const name = (value: string) => (delimiter === "/" ? value.replace(/^\/+/, "").replaceAll("/", ".") : value);
@@ -383,8 +383,6 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
         const pattern = endpoints.some(endpoint => endpoint.includes("%"));
         if (pattern && recursive !== undefined) throw Error("An nCompare signal pattern cannot set module depth.");
         const scope = !pattern && (recursive !== undefined || (!reference.includes(".") && !candidate.includes(".")));
-        pairCommands.push({ index: commands.length, reference, candidate, scope, recursive: recursive ?? false,
-          pattern, shift: offset, delimiter });
         const [golden, secondary] = ([0, 1] as const).map(side => {
           const clock = clockTriggers[side];
           const cycle = cycleTriggers[side];
@@ -428,6 +426,8 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
           groups.push(applied);
           appliedSettings = settingsKey;
         }
+        pairCommands.push({ index: commands.length, group: groups.length - 1, reference, candidate,
+          scope, recursive: recursive ?? false, pattern, shift: offset, delimiter });
         if (pattern) {
           const patternScope = (value: string) => {
             const literal = value.split("%", 1)[0];

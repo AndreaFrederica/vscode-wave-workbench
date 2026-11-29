@@ -187,7 +187,8 @@ function compareTicks(a: bigint, b: bigint) {
 
 async function rankNativeFanIn(measure: NonNullable<ComparisonResult["measureNativeFanIn"]>, pairs: Pair[],
   indices: number[], sources: Record<Side, CompareSource>, referenceStart: bigint, candidateCutoff: bigint,
-  coverage: { reference: ComparisonResult["range"]; candidate: ComparisonResult["candidateRange"]; sampling: string },
+  coverage: { reference: ComparisonResult["range"]; candidate: ComparisonResult["candidateRange"];
+    sampling: string; windows?: ComparisonResult["windows"] },
   operation: AbortSignal) {
   const measurements = await measure(indices, sources, referenceStart, candidateCutoff, operation);
   const rows = measurements.flatMap(row => "reason" in row ? [] : [row]);
@@ -459,6 +460,13 @@ export async function traceComparisonDivergence(
   const projectedTransitions: { side: Side; signal: string; orderAtTick: number }[] = [];
   const contexts = (await Promise.all(
     sides.map(async (side) => {
+      const outOfWindow = seed.nativeOutOfWindowValues?.find(value => value.side === side);
+      if (outOfWindow) {
+        issues.push({ side, reason: "The waveform holds " + outOfWindow.anchorValue +
+          " at the report anchor and next changes to the reported value " + outOfWindow.reportedValue +
+          " at " + outOfWindow.recordedFs + " fs after the comparison window." });
+        return [];
+      }
       const nativeEvidence = seed.nativeChangeEvidence?.[side];
       if (nativeEvidence && seed.changeOrders?.[side] === undefined) {
         issues.push({ side, reason: nativeEvidence.status === "ambiguous" ?
@@ -727,6 +735,7 @@ export async function traceComparisonDivergence(
 
     const observedPairs = new Set<number>();
     for (const difference of compared.differences) {
+      if (difference.nativeOutOfWindowValues?.length) continue;
       const index = difference.pair;
       if (observedPairs.has(index)) continue;
       const item = selected[index];
@@ -924,10 +933,10 @@ export async function traceComparisonDivergence(
         else if (!nativeMeasure) waveformRanking = { reason: "nativeSamplingPlanUnavailable" };
         else {
           const indices = candidates.map(pair => selected.findIndex(row => row.pair === pair));
+          const { range, candidateRange, digitalSampling, windows } = comparisonSettingsFor(result, seed.pair);
           waveformRanking = await rankNativeFanIn(nativeMeasure, selected.map(row => row.pair), indices, sources,
             historyStart, BigInt(options.rankThroughCandidateFs),
-            { reference: referenceRange, candidate: result.candidateRange,
-              sampling: comparisonSettingsFor(result, seed.pair).digitalSampling }, operation);
+            { reference: range, candidate: candidateRange, sampling: digitalSampling, windows }, operation);
         }
       } else waveformRanking = await rankUpstreamWaveforms(sources,
         zeroStrobe ? selected.map(({ pair }) => pair) : candidates,

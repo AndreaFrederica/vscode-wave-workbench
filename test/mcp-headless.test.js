@@ -7691,6 +7691,13 @@ const cycleFirstGapFixture = process.env.WAVE_TEST_VCS_CYCLE_FIRST_GAP;
 const cycleEarlierGapFixture = process.env.WAVE_TEST_VCS_CYCLE_EARLIER_GAP;
 const nativeApertureFixture = process.env.WAVE_TEST_VCS_NATIVE_APERTURE_TRACE;
 const nativeRegressionFixture = process.env.WAVE_TEST_VCS_NATIVE_REGRESSION;
+const nativeMultiWindowFixture = process.env.WAVE_TEST_NATIVE_MULTI_WINDOW_RANKING;
+const nativePairGroupsFixture = process.env.WAVE_TEST_NATIVE_PAIR_GROUP_RANKING;
+const nativeStrobeSampleFixture = process.env.WAVE_TEST_NATIVE_STROBE_SAMPLES;
+const nativeFutureValueFixture = process.env.WAVE_TEST_NATIVE_FUTURE_VALUES;
+const nativeOrderedFutureFixture = process.env.WAVE_TEST_NATIVE_ORDERED_FUTURE_VALUES;
+const nativeDurationRankingFixture = process.env.WAVE_TEST_NATIVE_DURATION_RANKING;
+const nativeInactiveTailFixture = process.env.WAVE_TEST_NATIVE_INACTIVE_TAIL;
 
 test("Regression diagnosis binds native comparison inputs and selects by verified sample time", {
   skip: !nativeRegressionFixture,
@@ -7725,6 +7732,185 @@ test("Regression diagnosis binds native comparison inputs and selects by verifie
   assert.equal(missing.reason, "unresolvedComparisonSamples");
   assert.equal(missing.coverage.unresolvedNativeSamples, 1);
   assert.equal(wrong.reason, "comparisonRunMismatch");
+});
+
+test("Native regression ranking counts paired samples from each selected window up to failure", {
+  skip: !nativeMultiWindowFixture,
+}, () => {
+  const cases = [
+    { run: "gapped-ncr", record: 3, expected: "1", secondStart: "5000000", firstEnd: "4000000" },
+    { run: "post-sample-nce", record: 2, expected: "1", secondStart: "6000000", firstEnd: "5000000" },
+    { run: "post-sample-nce", record: 3, expected: "2", secondStart: "6000000", firstEnd: "5000000" },
+  ];
+  const results = callTraceMcp(path.resolve(nativeMultiWindowFixture), cases.map(({ run, record }) =>
+    ["wave_regression_triage", { path: "regression.json", failure: { run, record } }]), 150000);
+  for (const [index, { expected, secondStart, firstEnd, record }] of cases.entries()) {
+    const { selected, divergence } = results[index];
+    assert.equal(selected.candidateEvidenceFs, "4000000");
+    const ranking = divergence.waveformRanking;
+    assert.equal(ranking.verifiedBy, "nativeComparisonReplay");
+    assert.equal(ranking.measure, "pairedSamples");
+    assert.equal(ranking.coverage.candidateCutoffFs, record === 2 ? "4000000" : "6000000");
+    assert.deepEqual(ranking.coverage.windows.map(({ reference }) => [reference.startFs, reference.endFs]),
+      [["0", firstEnd], [secondStart, "8000000"]]);
+    assert.deepEqual(ranking.candidates.map(row => [row.pair.candidate, row.total, row.mismatch]),
+      [["zero_rank_tb.drive", expected, expected]]);
+    assert.deepEqual(ranking.unranked, []);
+  }
+});
+
+test("Native ranking binds repeated endpoint names to the selected comparison group", {
+  skip: !nativePairGroupsFixture,
+}, () => {
+  const cases = ["reused-ncr", "reused-nce", "appended-ncr", "shifted-nce", "matching-settings-nce"];
+  const reports = callTraceMcp(path.resolve(nativePairGroupsFixture), cases.map(run =>
+    ["wave_regression_triage", { path: "regression.json", failure: { run, record: 2 } }]), 150000);
+  for (const [index, report] of reports.entries()) {
+    const name = cases[index];
+    assert.equal(report.selected.candidateEvidenceFs, "3000000", name);
+    const ranking = report.divergence.waveformRanking;
+    if (name === "matching-settings-nce") {
+      assert.deepEqual(ranking.candidates, [], name);
+      assert.equal(ranking.unranked[0].issues[0].reason, "nativeSamplingReplayMismatch");
+    } else {
+      assert.equal(ranking.verifiedBy, "nativeComparisonReplay", name);
+      assert.deepEqual(ranking.candidates.map(row => [row.pair.candidate, row.mismatch, row.total]),
+        [["zero_rank_tb.drive", "1", "2"]], name);
+      assert.deepEqual(ranking.unranked, [], name);
+    }
+  }
+});
+
+test("Native regression sample binding ignores an identical untriggered difference", {
+  skip: !nativePairGroupsFixture,
+}, () => {
+  const reports = callTraceMcp(path.resolve(nativePairGroupsFixture), ["ncr", "nce"].map(run =>
+    ["wave_regression_triage", { path: "seed/regression.json", failure: { run, record: 1 } }]), 90000);
+  for (const report of reports) {
+    assert.equal(report.coverage.unresolvedNativeSamples, undefined);
+    assert.equal(report.selected.candidateEvidenceSource, "verifiedSample");
+    assert.equal(report.selected.candidateEvidenceFs, "3000000");
+  }
+});
+
+test("Native gated strobe diagnosis verifies samples for reported full-width slices", {
+  skip: !nativeStrobeSampleFixture,
+}, () => {
+  for (const [design, time, upstream] of [
+    ["opentitan", "370000000", "rv32a_atomic_adapter_tb.dut.selected_hart[0:0]"],
+    ["nova", "65000000", "dual_tag_tb.dut.arbiter_output[37:0]"],
+  ]) {
+    const reports = callTraceMcp(path.resolve(nativeStrobeSampleFixture, design), ["ncr", "nce"].map(run =>
+      ["wave_regression_triage", { path: "regression.json", failure: { run, record: 1 } }]), 150000);
+    for (const report of reports) {
+      assert.equal(report.coverage.unresolvedNativeSamples, undefined, design);
+      assert.equal(report.selected.candidateEvidenceSource, "verifiedSample", design);
+      assert.equal(report.selected.candidateEvidenceFs, time, design);
+      assert.equal(report.selected.difference.referenceSampleFs, time, design);
+      assert.equal(report.divergence.earliestUpstream.pair.candidate, upstream, design);
+    }
+  }
+});
+
+test("Shifted native comparisons distinguish later recorded values from the report anchor", {
+  skip: !nativeFutureValueFixture,
+}, () => {
+  const workspace = path.resolve(nativeFutureValueFixture);
+  const manifest = JSON.parse(fs.readFileSync(path.join(workspace, "regression.json"), "utf8"));
+  const bound = { referenceProject: manifest.reference, candidateProject: manifest.runs[0].project };
+  const [rule, report, trace, shifted, reversed] = callTraceMcp(workspace, [
+    ...["ncr", "nce"].map(run => ["wave_regression_triage", { path: "regression.json", failure: { run, record: 1 } }]),
+    ["wave_trace_divergence", { ...bound, project: "1_400/rule.nce", difference: 1 }],
+    ...["1_400", "-1_400"].map(directory =>
+      ["wave_compare", { project: `${directory}/rule.ncr`, engine: "workbench" }]),
+  ], 150000);
+  const value = { side: "candidate", anchorFs: "389000000", anchorValue: "00", reportedValue: "10",
+    windowEndFs: "399000000", recordedFs: "455000000" };
+  for (const [comparison, expected] of [[shifted, value], [reversed, {
+    side: "reference", anchorFs: "390000000", anchorValue: "00", reportedValue: "01",
+    windowEndFs: "400000000", recordedFs: "455000000",
+  }]]) {
+    assert.equal(comparison.complete, true);
+    assert.equal(comparison.differences.length, 2);
+    const future = comparison.differences[1];
+    assert.deepEqual(future.nativeOutOfWindowValues, [expected]);
+    assert.equal(future.startFs, "390000000");
+    assert.equal(future.referenceSampleFs, undefined);
+    assert.equal(future.candidateSampleFs, undefined);
+  }
+  for (const diagnosis of [rule, report]) {
+    assert.equal(diagnosis.selected.candidateEvidenceFs, "369000000");
+    assert.equal(diagnosis.coverage.unresolvedNativeSamples, 1);
+    assert.deepEqual(diagnosis.coverage.nativeOutOfWindowValues, [{ difference: 1, pair: diagnosis.selected.pair, ...value }]);
+  }
+  assert.deepEqual(trace.seed.difference.nativeOutOfWindowValues, [value]);
+  assert.equal(trace.seed.difference.candidateSampleFs, undefined);
+  assert.ok(trace.issues.some(row => row.side === "candidate" && row.reason.includes("455000000 fs")));
+  assert.equal(trace.complete, false);
+});
+
+test("Ordered shifted periodic comparison retains future values without duplicating a sustained mismatch", {
+  skip: !nativeOrderedFutureFixture,
+}, () => {
+  const directories = ["ordered-glitch-1-400", "ordered-future-glitch-1-400", "ordered-steady-0-400"];
+  const reports = callTraceMcp(path.resolve(nativeOrderedFutureFixture), directories.flatMap(directory => [
+    ["wave_compare", { project: `${directory}/rule.ncr`, engine: "workbench" }],
+    ["wave_compare", { project: `${directory}/rule.nce` }],
+  ]), 90000);
+  const timeline = report => report.differences.map(row => [row.startFs, row.endFsExclusive,
+    row.candidateStartFs, row.candidateEndFsExclusive, row.referenceValue, row.candidateValue]);
+  for (const [index, directory] of directories.entries()) {
+    const [portable, native] = reports.slice(index * 2, index * 2 + 2);
+    assert.equal(portable.complete, true, directory);
+    assert.equal(portable.differences.length, 2, directory);
+    assert.deepEqual(timeline(portable), timeline(native), directory);
+    const future = portable.differences[1];
+    assert.equal(future.nativeOutOfWindowValues[0].recordedFs, "455000000", directory);
+    assert.equal(future.candidateSampleFs, undefined, directory);
+  }
+});
+
+test("Native gated ranking measures aligned windows through the candidate failure time", {
+  skip: !nativeDurationRankingFixture,
+}, () => {
+  for (const [design, cutoff, total, difference, paths] of [
+    ["opentitan", "373000000", "8000000", "3000000", ["rv32a_atomic_adapter_tb.dut.selected_hart[0:0]"]],
+    ["nova", "68000000", "3000000", "3000000", [
+      "dual_tag_tb.dut.arbiter_output[37:0]", "dual_tag_tb.dut.i_arbiter.data_o[37:0]",
+    ]],
+  ]) {
+    const reports = callTraceMcp(path.resolve(nativeDurationRankingFixture, design), ["ncr", "nce"].map(run =>
+      ["wave_regression_triage", { path: "regression.json", failure: { run, record: 1 } }]), 150000);
+    for (const report of reports) {
+      const ranking = report.divergence.waveformRanking;
+      assert.equal(ranking.verifiedBy, "nativeComparisonReplay", design);
+      assert.equal(ranking.coverage.candidateCutoffFs, cutoff, design);
+      assert.equal(ranking.measure, "durationFs", design);
+      assert.deepEqual(ranking.candidates.map(row => [row.pair.candidate, row.total, row.mismatch]),
+        paths.map(name => [name, total, difference]), design);
+      assert.deepEqual(ranking.unranked, [], design);
+    }
+  }
+});
+
+test("Native duration ranking excludes the inactive tail of a shifted difference", {
+  skip: !nativeInactiveTailFixture,
+}, () => {
+  const reports = callTraceMcp(path.resolve(nativeInactiveTailFixture), ["ncr", "nce"].map(run =>
+    ["wave_regression_triage", { path: "regression.json", failure: { run, record: 1 } }]), 150000);
+  for (const report of reports) {
+    const ranking = report.divergence.waveformRanking;
+    assert.equal(ranking.verifiedBy, "nativeComparisonReplay");
+    assert.equal(ranking.coverage.candidateCutoffFs, "398000000");
+    assert.equal(ranking.total, "20000000");
+    assert.deepEqual(ranking.candidates.map(row => [row.pair.candidate, row.mismatch]), [
+      ["rv32a_atomic_adapter_tb.dut.atomic_req_valid_i[1:0]", "11000000"],
+      ["rv32a_atomic_adapter_tb.atomic_req_valid[1:0]", "11000000"],
+      ["rv32a_atomic_adapter_tb.dut.selected_valid", "1000000"],
+    ]);
+    assert.deepEqual(ranking.unranked, []);
+    assert.equal(report.coverage.unresolvedNativeSamples, 1);
+  }
 });
 
 test("Traces mixed-period nCompare rows with their original signal pair order", {

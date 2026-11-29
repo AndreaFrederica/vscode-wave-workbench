@@ -6412,3 +6412,76 @@ DPI 导出的 HDL task 探针写入 111、112，VCS 在 HDL 侧读回 112。自�
 - [ ] **排名覆盖边界。** 多窗口规则的上游信号保留 `nativeSamplingPlanUnavailable`。原生 Verdi DUTRCA 排名对照仍受 `VERDI-APEX-RT` 许可限制。
 
 证据位于 `/tmp/ww-rank-742`，见 `paired.jsonl`、`unsupported.jsonl`、`desktop/report.json`、`desktop/report.png`、`focus.log`、`build-final.log` 和 `typecheck-final.log`。
+
+集中回归启用 Verdi、VCS、Verilator、OpenTitan 和 Nova 夹具，370 项通过，0 项失败，409 项跳过。见同目录的 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 743
+
+- [x] **跨时间窗口的上游排名。** 按本机《Verdi and Siloti Command Reference Manual》第 1977 页的 `cmpSetCmpOption -time` 保留多个选区。独立重放保持原生规则及信号对声明顺序，按信号对汇总已核验的有效取样，并在 `waveformRanking.coverage.windows` 显示两侧窗口。多组设置沿用各自的信号对索引。回归诊断用核验过的取样记录归属差异窗口。
+- [x] **Verdi、VCS 和 Verilator 对照。** 真实 VCS FSDB 与 Verilator VCD 转出的 FSDB 各验证 20 次诊断，覆盖两种输入、两个失败截止时间、相邻窗口、有间隔窗口和分组设置。第二个窗口有有效样本时，`drive` 从 4 ns 截止的 1/1 变为 6 ns 截止的 2/2。第二个窗口条件耗尽时维持 1/1。另一份需要保留前序声明的 VCS 规则从 `.ncr` 和 `.nce` 均给出 1/2。
+- [x] **VS Code 桌面。** 在 VNC 上用 Wave Workbench 和 VIDE 打开同一失败组。`.ncr` 和 `.nce` 两个入口均定位到 4 ns 的实际取样，排名记录两个窗口以及 `drive` 的 1/1。
+- [ ] **剩余排名边界。** 单个信号对同时产生有效点样本和有效持续时间时，报告 `mixedNativeSampleMeasures`，等待定义两种计量的排名关系。存在多条同名配对而无法唯一绑定目标时，保留重放证据缺口。原生 Verdi DUTRCA 排名仍依赖 `VERDI-APEX-RT`。
+
+证据位于 `/tmp/ww-rank-743`，见两个模拟器目录的 `results.jsonl`、`prefix/results.jsonl`、原生规则及 `.nce` 报告、`desktop/report.json` 和 `desktop/report.png`。两个排名定向测试通过，波形比较专项 61 项通过、14 项按夹具跳过。构建、类型检查和空白检查通过。
+
+### 长期对齐批次 744
+
+- [x] **按比较组绑定重复信号对。** 本机《Verdi and Siloti Command Reference Manual》第 1986–1987 页规定 `cmpSetSignalPair` 使用声明时的比较选项及触发器。Workbench 保留声明所属的比较组，在完整规则中重放触发顺序，再用选中组的信号索引和原生记录校验排名。原规则已经比较过的上游对与追踪期间追加的上游对都能确定所属组。
+- [x] **原生录波和桌面。** VCS FSDB 和 Verilator VCD 转出的 FSDB 分别验证三种同名信号对规则。复用原规则、追加信号对和另一组设置时移的情形，从 `.ncr` 和 `.nce` 入口均报告 `drive` 有 2 笔有效采样，其中 1 笔差异。VNC 中的失败组报告也复现两个入口。
+- [x] **失败取样绑定。** VCS 规则在普通比较和零周期条件比较中，对 `sampled` 产生两条区间和值完全相同的原生差异。重放按触发类型限制候选，两个入口均恢复 3 ns 的已核验取样。OpenTitan 和 Nova 的同类试验也产生两条同区间差异，其非零宽度窗口的独立报告仍缺少实际取样字段，分组诊断各保留一条未核验记录。
+- [ ] **重复声明与混合计量边界。** 同一设置下的重复声明可生成无法归属到单次声明的相同原生记录。本批对照保留 `nativeSamplingReplayMismatch`。混合点样本和持续时间，以及原生 DUTRCA 排名许可证边界仍待核查。
+
+证据位于 `/tmp/ww-rank-744`，见 `vcs/before.jsonl` 的前两条、`vcs/results.jsonl`、`verilator/results.jsonl`、`desktop/report.json`、`desktop/report.png`、`seed/before.jsonl`、`seed/after.jsonl` 和 `soc/` 下的对照。构建、类型检查和空白检查通过。
+
+集中回归覆盖分组排名、多窗口、OpenTitan 和 Nova 夹具，363 项通过、0 项失败、418 项跳过。随后加入取样绑定修正，新增定向回归通过，发布构建通过。见 `node.log`、`node.exit`、`seed/focus.log` 和 `build-release.log`。
+
+### 长期对齐批次 745
+
+- [x] **带宽度触发窗口的取样证据。** 参照本机《Verdi and Siloti Command Reference Manual》第 1979–1980 页，比较窗口内第一次实际观察到差异时保留两侧各自的物理时间。有序同刻差异也保留取样时间。仅为复现原生区间而补出的报告行保留取样缺口。
+- [x] **整条总线的原生绑定。** `.nce` 可以用完整位范围报告规则中未显式切片的信号。Workbench 检查两侧录波中的位宽和切片范围，再把报告与独立重放的实际取样关联。OpenTitan 在 370 ns 追到 `selected_hart`，Nova 在 65 ns 追到 `arbiter_output`。单组规则和附带同名普通比较的规则均验证了 `.ncr` 和 `.nce` 入口。VNC 复现 OpenTitan 的两个入口。
+- [x] **时移和录波对照。** 待测侧时移 1 ns 时，OpenTitan 保留参考侧 370 ns 和候选侧 369 ns，Nova 保留参考侧 65 ns 和候选侧 64 ns。单使能规则在 VCS 和 Verilator 录波上均由两个入口核验了 3 ns 的取样。
+- [ ] **持续时间排名与后续窗口。** 本批补齐时间证据，持续时间排名仍需完整分母。OpenTitan 时移规则另有一条 390 ns 原生差异，独立重放缺这条记录，因此诊断保留一条未核验取样。VCS 和 Verilator 的另一条跨两段使能、数据发生变化的规则仍需要原生比较。
+
+证据位于 `/tmp/ww-rank-745`，见 `single/`、`soc/`、`shifted/`、`one-enable/`、`recordings/` 以及 `desktop/report.json` 和 `desktop/report.png`。波形比较专项 61 项通过、14 项按夹具跳过，OpenTitan 与 Nova 的带宽度取样定向回归通过。构建、类型检查和空白检查通过。
+
+集中回归覆盖原生比较、跨窗口分组排名及 OpenTitan 和 Nova 夹具，367 项通过、0 项失败、416 项按夹具跳过。见 `node.log` 和 `node.exit`。
+
+### 长期对齐批次 746
+
+- [x] **复现跨选区的原生值。** OpenTitan 23 条原生规则覆盖不同时移和选区终点。另以两份最小录波对照 48 条未来变化规则和 39 条周期相位规则。原规则的差异以参考侧 390 ns、候选侧 389 ns 为锚点，候选侧录波在锚点持有 `00`，到选区外的 455 ns 才变为报告中的 `10`。删去候选侧这次变化，正时移的 390 ns 记录消失。负时移的对照则可在参考侧观察到同类现象。
+- [x] **保留报告和录波两类时间。** 回归诊断在 `coverage.nativeOutOfWindowValues` 显示报告锚点、彼时的波形值、选区终点和下一次实际变化。直接选中该原生差异追踪时，受影响的一侧显示证据缺口。369 ns 的已核验差异仍用于定位 OpenTitan 失败。
+- [ ] **独立比较的原生提前取值。** 不同相位和两侧变化次序会改变原生记录。独立比较尚未复现这类提前取值，诊断保留该行及其未核验状态。持续时间排名仍需完整分母。
+
+证据位于 `/tmp/ww-rank-746`，见 `before.jsonl`、`reduced/report.log`、`phase/report.log`、`evidence.jsonl` 和原生 `.nce` 报告。OpenTitan 定向回归通过。VNC 的 `.ncr` 和 `.nce` 分组报告均保留了选区外证据，见 `desktop/report.json` 和 `desktop/report.png`。构建、类型检查和空白检查通过，波形比较专项 61 项通过、14 项按夹具跳过。
+
+### 长期对齐批次 747
+
+- [x] **核验持续时间分母。** 重放原生周期条件规则，合计候选侧失败时刻以前实际比较的时间。各相关选区都必须有完整的比较时段记录。差异行核对两侧锚点、值和截止时刻以前的区间，稳定性与耗尽记录也逐条核对。
+- [x] **真实录波与桌面。** OpenTitan `.ncr` 和 `.nce` 在 373 ns 截止均给出 `selected_hart` 共比较 8 ns、其中 3 ns 有差异，VNC 分组报告复现。Nova 在 68 ns 截止，两条上游总线各比较 3 ns、各有 3 ns 差异。把 Nova 候选侧时移 1 ns 后，两条总线各比较 4 ns、各有 4 ns 差异。
+- [ ] **覆盖边界。** OpenTitan 时移对照中 `selected_valid` 可核验 1 ns 差异及 20 ns 分母。两条请求有效总线的重放记录仍不一致，保留 `nativeSamplingReplayMismatch`。特殊重开、缺少比较时段记录和原生 DUTRCA 排名仍需核查。
+
+证据位于 `/tmp/ww-rank-747`，见 `clipped/`、`controls/`、`opentitan-upstream/`、`desktop/report.json` 和 `desktop/report.png`。原生排名定向回归通过，波形比较专项 61 项通过、14 项按夹具跳过。构建、类型检查和空白检查通过。
+
+### 长期对齐批次 748
+
+- [x] **按实际窗口核验差异尾部。** OpenTitan 候选侧时移 1 ns 时，两条请求有效总线在候选侧 379 ns 报告相同取值。Workbench 区间止于 394 ns 的最后一个有效窗口，Verdi 区间延伸到 399 ns。持续时间排名保留差异起点和值，并以已记录的比较窗口核验区间终点。
+- [x] **真实录波对照。** 在候选侧 398 ns 截止，两条请求有效总线均比较 20 ns，其中 11 ns 有差异。`selected_valid` 比较 20 ns，其中 1 ns 有差异。`.ncr` 和 `.nce` 入口一致。Nova 时移对照的两条总线各比较 4 ns，均保留 4 ns 差异。
+- [ ] **提前取值的独立重放。** OpenTitan 比较输出信号自身的 389 ns 候选锚点仍对应一条选区外的取值，保留未核验状态，详见批次 746。
+
+证据位于 `/tmp/ww-rank-748`，见 `before.jsonl`、两条请求有效总线的原生 `.nce` 和 `controls/`。VNC 分组报告复现两个入口，见 `desktop/report.json` 和 `desktop/report.png`。新旧排名定向回归共 3 项通过。构建、类型检查和空白检查通过。波形比较专项 61 项通过，14 项按夹具跳过。
+
+### 长期对齐批次 749
+
+- [x] **独立重放原生提前取值。** 对齐持续使能、等周期和正宽度的稳定值比较。两侧各有至多一次返回原值的脉冲时，验证先后变化、后续周期和选区外下一次变化后，生成带录波来源的差异。Workbench 与 Verdi T-2022.06-SP2 的 110 条规则逐行匹配两侧物理起止时间和值，其中包括真实 OpenTitan 录波上的 23 条规则，以及对照脉冲、正负时移和相位的 87 条规则。
+- [x] **诊断和查看器保留实际录波时间。** OpenTitan 正时移差异的候选侧报告锚点为 389 ns，锚点值为 `00`，报告值 `10` 的实际变化时刻为 455 ns。负时移用例将参考侧 390 ns 的锚点与 455 ns 的变化分开保存。差异表和文本导出均显示证据，回归仍使用已核验的 369 ns 差异。
+- [ ] **范围。** 已验证的提前取值分支覆盖连续使能和单次返回脉冲。多段使能、同刻有序变化和非对称周期的提前取值仍待对照。
+
+证据位于 `/tmp/ww-rank-749`，见 `check.log`、`release.jsonl`、`focus.log`、`text-result.jsonl`、`desktop/row.txt` 和 `desktop/report.png`。OpenTitan 定向测试和 61 项波形比较测试通过。构建、类型检查和空白检查通过。
+
+### 长期对齐批次 750
+
+- [x] **原生有序录波的提前取值。** 真实 VCS 使用 `+fsdb+delta` 和 `+fsdb+sequential` 录波。有效窗口内仍比较同刻有序变化。对于同一 tick 内各阶段持续不等的值，Verdi 以持续区间覆盖该差异。提前取值用选区外录波的槽末值，原始锚点与记录时间分开保存。
+- [x] **正负时移和无时移对照。** 45 条原生有序规则覆盖双方均有脉冲、一侧保持、没有后续变化、选区内同刻变化和选区外同刻变化。Workbench 对照 45 条全部匹配。VNC 比较表显示候选侧 389 ns 的锚点和 455 ns 的实际变化。
+- [ ] **不等周期。** 27 条规则和 11 组周期组合显示，不等周期时原生 `533` 会随较短周期所在侧切换，但值差异的窗口、锚点和终点也随两侧周期改变。独立实现仍待对齐。
+
+证据位于 `/tmp/ww-rank-750`，见 `vcs/` 的真实录波、`ordered-vcs/check-before.log`、`ordered-vcs/check-final.log`、`focus.log` 和 `desktop/report.png`。批次 749 的 110 条稳定值规则复跑全部匹配，见 `check-stable.log`。新增定向回归通过，构建、类型检查和空白检查通过。波形比较专项 61 项通过，14 项按夹具跳过。

@@ -60,11 +60,14 @@ function resultPage(result: ComparisonResult, nonce: string) {
           side === "reference" ? item.referenceValue : item.candidateValue;
         const order = item.changeOrders?.[side];
         const evidence = item.nativeChangeEvidence?.[side];
+        const later = item.nativeOutOfWindowValues?.find(value => value.side === side);
         return escape(ordered?.length ? ordered.join(" → ") : stable || "—") +
           (order !== undefined ? (order === 0 ? " · 槽前" : " · 变化 " + order) :
             evidence?.status === "ambiguous" ? " · 多个匹配变化" :
             evidence?.status === "valueNotRecorded" ? " · 波形中无此值" :
-            evidence?.status === "unavailable" ? " · 变化序号不可用" : "");
+            evidence?.status === "unavailable" ? " · 变化序号不可用" : "") +
+          (later ? '<span class="candidate-time">' + escape(
+            "锚点值 " + later.anchorValue + "，报告值记录于选区外 " + later.recordedFs + " fs") + "</span>" : "");
       };
       return (
         '<tr data-index="' +

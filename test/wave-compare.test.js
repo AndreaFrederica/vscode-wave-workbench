@@ -2939,6 +2939,8 @@ test("ordered combined triggers compare glitches only inside an enabled strobe",
     row.startFs, row.endFsExclusive, row.referenceValue, row.candidateValue, row.changeOrders]),
   [["10", "10", "10000000", "10000000", "0", "1", { reference: 0, candidate: 1 }],
     ["14", "14", "14000000", "14000000", "0", "1", { reference: 0, candidate: 1 }]]);
+  assert.deepEqual(compared.differences.map(row => [row.referenceSampleFs, row.candidateSampleFs]),
+    [["10000000", "10000000"], ["14000000", "14000000"]]);
   const disabled = await compareWaveforms(interruptedRef, interruptedCandidate, options, operation());
   assert.equal(disabled.complete, true);
   assert.deepEqual(disabled.differences, []);
