@@ -959,6 +959,63 @@ function intersectWindows(left: TimeWindow[], right: TimeWindow[]) {
   return overlap;
 }
 
+function pairPeriodicWindows(
+  reference: bigint[], candidate: bigint[], referenceWidth: bigint, candidateWidth: bigint, end: bigint,
+) {
+  const windows: TimeWindow[] = [];
+  let cursor = 0;
+  for (const start of reference) {
+    // Each golden aperture consumes the next secondary aperture. A secondary
+    // aperture that already closed is skipped before attempting the pair.
+    while (cursor < candidate.length && candidate[cursor] + candidateWidth <= start) cursor++;
+    if (cursor === candidate.length || start >= end) break;
+    const close = min(end, min(start + referenceWidth, candidate[cursor++] + candidateWidth));
+    windows.push({ start, end: close });
+  }
+  return windows;
+}
+
+function unequalPeriodicSettings(options: ComparisonGroup) {
+  const { condition, digitalSampling, nativeMaxErrorsPerSignal, trigger } = options;
+  if (!condition || digitalSampling === "ordered" || nativeMaxErrorsPerSignal === undefined || !trigger) return;
+  const { reference, candidate } = trigger;
+  if (!("periodFs" in reference) || !("periodFs" in candidate) || reference.periodFs === candidate.periodFs ||
+      [reference, candidate].some(rule => rule.clockFilter || BigInt(rule.delayFs ?? "0") !== 0n ||
+        BigInt(rule.widthFs ?? "0") <= 0n || BigInt(rule.widthFs!) >= BigInt(rule.periodFs))) return;
+  return { condition, reference, candidate };
+}
+
+type PeriodicConditionCursor = Map<string, {
+  offset: bigint;
+  side: ConditionExhaustion["side"];
+  group: number;
+  tail: "none" | "pending" | "closed" | "unresolved" | "opening";
+  selectionConsumed?: boolean;
+  reopened?: { side: 0 | 1; time: bigint; sample?: bigint };
+}>;
+
+type PeriodicExhaustionOrder = WeakMap<ConditionExhaustion, {
+  offset: bigint;
+  retained: boolean;
+  openingAfterRecordingStart: boolean;
+}>;
+
+function sortPeriodicExhaustions(rows: ConditionExhaustion[], order: PeriodicExhaustionOrder) {
+  rows.sort((a, b) => {
+    const first = order.get(a);
+    const second = order.get(b);
+    if (a.startFs !== b.startFs || !first || !second) return compareDifferences(a, b);
+    if (first.retained !== second.retained) return first.retained ? 1 : -1;
+    if (first.retained)
+      return first.offset === second.offset ? b.pair - a.pair : first.offset < second.offset ? -1 : 1;
+    if (first.openingAfterRecordingStart !== second.openingAfterRecordingStart)
+      return first.openingAfterRecordingStart ? 1 : -1;
+    if (first.openingAfterRecordingStart && first.offset !== second.offset)
+      return first.offset < second.offset ? -1 : 1;
+    return first.offset === second.offset ? a.pair - b.pair : first.offset > second.offset ? -1 : 1;
+  });
+}
+
 function strobeWindows(
   trigger: ComparisonTrigger,
   samples: ClockSamples | undefined,
@@ -2241,6 +2298,211 @@ async function readCycleChanges(events: AsyncGenerator<TimedValue>, end: bigint,
 
 type CycleHistory = NonNullable<Awaited<ReturnType<typeof readCycleChanges>>>;
 
+type FutureCondition = { closes?: bigint; opens?: bigint };
+
+function reopenedCycleEnds(start: bigint, end: bigint, fast: bigint, slow: bigint, width: bigint) {
+  const firstFast = start + 3n * fast;
+  const firstSlow = start + 3n * slow;
+  if (end < firstSlow) return [];
+  const limits = [min(end, end < firstFast + fast ? firstFast + width :
+    end < firstSlow + slow ? firstSlow + width : firstFast + fast + width)];
+  let fastOpening = firstFast + 3n * fast;
+  let slowOpening = firstSlow + 2n * slow;
+  while (max(fastOpening, slowOpening) <= end) {
+    limits.unshift(min(end, min(fastOpening, slowOpening) + width));
+    fastOpening += 2n * fast;
+    slowOpening += 2n * slow;
+  }
+  return limits;
+}
+
+function reopenedUnequalCycle(
+  histories: readonly (CycleHistory | undefined)[], tails: FutureCondition[], { start, end }: TimeWindow,
+  periods: readonly [bigint, bigint], widths: readonly [bigint, bigint], offset: bigint,
+) {
+  const [left, right] = tails;
+  if (left.closes === undefined || right.closes === undefined || left.opens === undefined || right.opens === undefined) return;
+  const next = histories.map(history => history?.transitions.find(change => change.time > end));
+  const phases = next.map((change, side) => !change ? "empty" :
+    change.time < tails[side].closes! ? "before" : change.time < tails[side].opens! ? "gap" : "after");
+  const faster = min(...periods);
+  const slower = max(...periods);
+  const side: 0 | 1 = periods[0] > periods[1] ? 0 : 1;
+  // The restart iterator is verified for schedules with overlapping first
+  // apertures and staggered third openings.
+  if (slower * 5n !== faster * 6n || widths.some(width => 2n * width !== faster)) return;
+  if (phases.every(phase => phase === "before" || phase === "empty"))
+    return { mode: "original" as const };
+  if (phases.every(phase => phase === "gap"))
+    return offset < 0n ? { mode: "original" as const, side: 0 as const, suppressLookahead: true } :
+      { mode: "closed" as const };
+  if (phases.some(phase => phase === "gap" || phase === "before")) return;
+  const anchor = max(left.opens, right.opens);
+  const staticPair = histories.every(history => history?.transitions.every(change => change.time > end));
+  const shiftedSide = offset < 0n ? 0 : 1;
+  const limits = offset && phases[shiftedSide] === "after" && !staticPair
+    ? reopenedCycleEnds(start, end, faster, slower, widths[0]) : [];
+  const record = phases[side] === "after" && (offset >= 0n || side === 0 || staticPair);
+  const firstReopenedLimit = start + 4n * faster;
+  let peer: { side: 0 | 1; time: bigint } = { side, time: start };
+  if (record) {
+    if (staticPair || offset === 0n || offset > 0n && phases.every(phase => phase === "after") && end >= firstReopenedLimit ||
+        offset > 0n && phases[0] === "after" && side === 0) {
+      peer = { side, time: tails[side].opens! };
+    } else if (offset > 0n && phases[0] === "empty" && side === 1) {
+      peer = { side: 0, time: start };
+    } else if (offset < 0n && limits.length) {
+      const current = start + (end - start) / (2n * faster) * (2n * faster);
+      peer = end < current + faster ? { side: 1, time: start } : { side, time: tails[side].opens! };
+    }
+  }
+  return { mode: "reopen" as const, side, time: record ? tails[side].opens : undefined, peer, limits, anchor, next, shiftedSide, staticPair };
+}
+
+function fasterSecondaryPendingWindows(
+  origin: bigint, anchor: bigint, end: bigint,
+  goldenPeriod: bigint, secondaryPeriod: bigint, goldenWidth: bigint, secondaryWidth: bigint,
+) {
+  const secondaryAtOrBefore = (time: bigint) => origin + (time - origin) / secondaryPeriod * secondaryPeriod;
+  const closeAt = (time: bigint) => {
+    const preceding = secondaryAtOrBefore(time);
+    const following = preceding + secondaryPeriod;
+    return min(end, min(time + goldenWidth, (following <= end ? following : preceding) + secondaryWidth));
+  };
+  let close = closeAt(anchor);
+  for (let golden = anchor + goldenPeriod; golden <= end; golden += goldenPeriod) {
+    const secondary = secondaryAtOrBefore(golden - 1n);
+    if (secondary + secondaryWidth <= golden) {
+      const windows = [{ start: anchor, end: secondary + secondaryWidth }];
+      const resumed = golden + goldenPeriod;
+      if (resumed <= end) {
+        windows.push({ start: resumed, end: min(end, secondaryAtOrBefore(resumed) + secondaryWidth) });
+        return { windows, complete: end <= resumed + goldenPeriod, pending: true };
+      }
+      // The secondary aperture closed before the next golden opening.
+      // Later signal pairs can report exhaustion at the retained opening.
+      return { windows, complete: true, pending: false };
+    }
+    close = closeAt(golden);
+  }
+  return { windows: [{ start: anchor, end: close }], complete: true, pending: true };
+}
+
+function fasterSecondaryPairedWindows(
+  golden: bigint, secondary: bigint, end: bigint,
+  goldenPeriod: bigint, secondaryPeriod: bigint, goldenWidth: bigint, secondaryWidth: bigint,
+) {
+  const windows: TimeWindow[] = [];
+  const extendsFirst = golden < secondary && golden + goldenPeriod <= end;
+  const firstClose = extendsFirst ? secondary + secondaryWidth : min(golden + goldenWidth, secondary + secondaryWidth);
+  windows.push({ start: golden, end: min(end, firstClose) });
+  golden += 2n * goldenPeriod;
+  secondary += 2n * secondaryPeriod;
+  for (; golden <= end; golden += 2n * goldenPeriod, secondary += 2n * secondaryPeriod)
+    windows.push({ start: golden, end: min(end, min(golden + goldenWidth, secondary + secondaryWidth)) });
+  return { windows, complete: true, pending: end < secondary - secondaryPeriod };
+}
+
+function fasterSecondaryHeldWindows(
+  origin: bigint, anchor: bigint, end: bigint,
+  goldenPeriod: bigint, secondaryPeriod: bigint, goldenWidth: bigint, secondaryWidth: bigint,
+  retainPairedOpenings = false,
+) {
+  const secondaryAtOrBefore = (time: bigint) => origin + (time - origin) / secondaryPeriod * secondaryPeriod;
+  const windows: TimeWindow[] = [];
+  let opening = anchor;
+  let close = anchor;
+  for (let golden = anchor; golden <= end; golden += goldenPeriod) {
+    const secondary = secondaryAtOrBefore(golden - 1n);
+    if (golden !== opening && secondary + secondaryWidth <= golden) {
+      windows.push({ start: opening, end: secondary + secondaryWidth });
+      golden += goldenPeriod;
+      opening = golden;
+      if (opening > end) return { windows, complete: true, pending: false };
+      const paired = secondaryAtOrBefore(opening);
+      if (retainPairedOpenings && paired + secondaryWidth > opening) {
+        // After resuming inside a secondary aperture, the held values use
+        // every other opening on each schedule until the selection ends.
+        const resumed = fasterSecondaryPairedWindows(opening, paired, end,
+          goldenPeriod, secondaryPeriod, goldenWidth, secondaryWidth);
+        return { ...resumed, windows: windows.concat(resumed.windows) };
+      }
+    }
+    const active = secondaryAtOrBefore(golden);
+    const next = active + secondaryPeriod;
+    close = min(end, min(golden + goldenWidth, (next <= end ? next : active) + secondaryWidth));
+  }
+  windows.push({ start: opening, end: close });
+  return { windows, complete: true, pending: true };
+}
+
+function retainedUnequalCycleData(
+  histories: readonly (CycleHistory | undefined)[], { start, end }: TimeWindow,
+  periods: readonly [bigint, bigint], widths: readonly [bigint, bigint], offset: bigint,
+  options: DigitalMatchOptions,
+) {
+  const [goldenPeriod, secondaryPeriod] = periods;
+  if (max(...periods) - min(...periods) >= min(...widths)) return;
+  const slot = min(...periods);
+  const [left, right] = histories;
+  if (!left || !right || !sameValue(left.initial, right.initial, options)) return;
+  const transitions = histories.map(history => history!.transitions.filter(change => change.time <= end));
+  const pulseSide = transitions[0].length === 2 && transitions[1].length === 1 ? 0 :
+    transitions[1].length === 2 && transitions[0].length === 1 ? 1 : undefined;
+  if (pulseSide === undefined) return;
+  const peer = 1 - pulseSide;
+  const [pulse, returns] = transitions[pulseSide];
+  const [held] = transitions[peer];
+  const localTime = (side: number, time: bigint) => time - (side === 1 ? offset : 0n);
+  const width = min(...widths);
+  const pulseTime = localTime(pulseSide, pulse.time);
+  const turns = [localTime(pulseSide, returns.time), localTime(peer, held.time)] as const;
+  const secondGolden = start + 2n * goldenPeriod;
+  const secondSecondaryClose = start + 2n * secondaryPeriod + widths[1];
+  const afterSecondaryClose = goldenPeriod > secondaryPeriod && secondSecondaryClose <= secondGolden &&
+    start + goldenPeriod < start + secondaryPeriod + widths[1] &&
+    max(...turns) <= secondGolden && min(...turns) >= secondGolden - width - (goldenPeriod - secondaryPeriod);
+  const phaseOnGolden = goldenPeriod > secondaryPeriod && max(...turns) === secondGolden &&
+    secondGolden < secondSecondaryClose;
+  const firstSlot = start + (phaseOnGolden || afterSecondaryClose ? goldenPeriod : slot);
+  const secondSlot = 2n * firstSlot - start;
+  if (pulseTime > firstSlot || (afterSecondaryClose ? pulseTime < firstSlot - width : pulseTime <= firstSlot - width) ||
+      !afterSecondaryClose && (max(...turns) !== secondSlot || min(...turns) <= secondSlot - width) ||
+      !sameValue(pulse.value, held.value, options) || !sameValue(returns.value, histories[pulseSide]!.initial, options)) return;
+  const pending = histories.map(history => history!.transitions.find(change => change.time > end));
+  if (pending[pulseSide] && !sameValue(pending[pulseSide]!.value, held.value, options) ||
+      pending[peer] && !sameValue(pending[peer]!.value, returns.value, options)) return;
+  const bothPending = pending.every(change => change !== undefined);
+  if (!bothPending && (pending[peer] || !afterSecondaryClose &&
+      (min(...turns) !== secondSlot || pulseTime !== firstSlot))) return;
+  const lastGolden = start + (end - start) / goldenPeriod * goldenPeriod;
+  const lastSecondary = start + (end - start) / secondaryPeriod * secondaryPeriod;
+  // The shifted side must reach the second opening to extend an already
+  // reported duration when the other side has the longer cycle.
+  const shiftedSide = offset < 0n ? 0 : 1;
+  const shiftedTurn = shiftedSide === pulseSide ? turns[0] : turns[1];
+  const closing = goldenPeriod < secondaryPeriod && (offset === 0n || shiftedTurn === secondSlot)
+    ? min(end, min(lastGolden + widths[0], lastSecondary + widths[1])) : undefined;
+  const stableTail = afterSecondaryClose || (phaseOnGolden ? offset === 0n || shiftedTurn === secondSlot :
+    goldenPeriod > secondaryPeriod && !bothPending &&
+      (!pending[pulseSide] || (pulseSide === 0 ? offset >= 0n : offset <= 0n)));
+  const settledAt = max(returns.time, held.time);
+  const secondApertureMissed = afterSecondaryClose ? settledAt > secondGolden :
+    phaseOnGolden && settledAt >= secondSecondaryClose;
+  const anchor = start + (stableTail && !secondApertureMissed ? 2n : 3n) * goldenPeriod;
+  const windows = !phaseOnGolden && goldenPeriod > secondaryPeriod && offset === 0n && anchor <= end
+    ? fasterSecondaryPendingWindows(start, anchor, end, ...periods, ...widths) : undefined;
+  const secondary = start + (anchor - start) / secondaryPeriod * secondaryPeriod;
+  const paired = secondary + widths[1] <= anchor && secondary + secondaryPeriod <= end
+    ? secondary + secondaryPeriod : secondary;
+  return { comparisonStop: afterSecondaryClose ? secondGolden : anchor, closing, windows: stableTail && anchor <= end
+    ? afterSecondaryClose ? fasterSecondaryPairedWindows(anchor, paired, end, ...periods, ...widths)
+      : fasterSecondaryHeldWindows(start, anchor, end, ...periods, ...widths, phaseOnGolden) : windows,
+    settledAt: phaseOnGolden || afterSecondaryClose ? settledAt : undefined,
+    retainsOriginalOpening: afterSecondaryClose && end < secondGolden,
+    pendingTimes: pending.map(change => change?.time) };
+}
+
 function shiftedCycleLookahead(
   histories: readonly (CycleHistory | undefined)[],
   { start, end }: TimeWindow,
@@ -2249,6 +2511,7 @@ function shiftedCycleLookahead(
   width: bigint,
   offsets: readonly [bigint, bigint],
   options: DigitalMatchOptions,
+  aperture?: TimeWindow,
 ) {
   if (histories.some(history => !history)) return;
   const shift = offsets[1] < 0n ? -offsets[1] : offsets[1];
@@ -2263,10 +2526,12 @@ function shiftedCycleLookahead(
   const pending = history.transitions.find(change => change.time > end);
   if (!pending) return;
   const origin = start + delay;
-  const opening = origin + (max(origin, pulse[0].time) - origin) / period * period;
+  const opening = aperture?.start ?? origin + (max(origin, pulse[0].time) - origin) / period * period;
   const anchor = opening + 2n * period;
-  if (pulse[1].time < opening + width || pulse[1].time >= opening + period || anchor > end ||
-      pulses.some(rows => rows.length && (rows[0].time < opening - delay - shift || rows[1].time >= opening + period))) return;
+  const close = aperture?.end ?? opening + width;
+  if (pulse[1].time < close || pulse[1].time >= opening + period || anchor > end ||
+      pulses.some(rows => rows.length &&
+        (rows[0].time < (aperture ? opening - period : opening - delay - shift) || rows[1].time >= opening + period))) return;
   const values = histories.map(row => row!.initial) as [string, string];
   const anchorValue = values[side];
   values[side] = pending.value;
@@ -4087,6 +4352,8 @@ async function* planWaveformGroup(
   operation: AbortSignal,
   maxDifferences = 1000,
   measurements?: ComparisonMeasurements,
+  periodicExhaustionOrder: PeriodicExhaustionOrder = new WeakMap(),
+  periodicReplay?: { cursor: PeriodicConditionCursor; group: number; firstOffset: bigint },
 ) {
   const referenceScale = femtosecondsPerTick(reference.meta.scale);
   const candidateScale = femtosecondsPerTick(candidate.meta.scale);
@@ -4673,6 +4940,19 @@ async function* planWaveformGroup(
           }
           return opening;
         };
+        const conditionAfterSelection = async (): Promise<FutureCondition> => {
+          const through = delays.length
+            ? delays.reduce((limit, delay) => min(limit, sourceEnd + delay), sourceEnd + delays[0])
+            : end;
+          let closes: bigint | undefined;
+          if (through <= end) return {};
+          for await (const edge of conditionEvents(rule, source, scale, compiled, delays, end, through, operation)) {
+            if (edge.time <= end) continue;
+            if (!edge.active) closes = edge.time;
+            else if (closes !== undefined) return { closes, opens: edge.time };
+          }
+          return { closes };
+        };
         const openingBeforeSelection = async () => {
           // The initial state is seeded at the query boundary. Expand the query
           // until the transition that opened this interval is inside the history.
@@ -4687,7 +4967,7 @@ async function* planWaveformGroup(
             if (opening !== from || from === recordedStart) return opening;
           }
         };
-        return { rows, first, last, count, lastEnable, enableAt, openingBeforeSelection, recordedStart };
+        return { rows, first, last, count, lastEnable, enableAt, openingBeforeSelection, conditionAfterSelection, recordedStart };
       }));
     const [golden, secondary] = histories;
     let exhausted: Omit<ConditionExhaustion, "pair" | "window"> | undefined;
@@ -4785,6 +5065,7 @@ async function* planWaveformGroup(
       traces: histories.map(history => history.rows),
       enableAt: histories.map(history => history.enableAt),
       openingBeforeSelection: histories.map(history => history.openingBeforeSelection),
+      conditionAfterSelection: histories.map(history => history.conditionAfterSelection),
       recordedStarts: histories.map(history => history.recordedStart),
       coversWindow,
       synchronized,
@@ -5104,6 +5385,7 @@ async function* planWaveformGroup(
       "periodFs" in triggers[1] && triggers[1].clockFilter ? 1 : undefined;
     const effectiveRule = (rule: ComparisonTrigger) => "periodFs" in rule ? rule.clockFilter ?? rule : rule;
     const rules = [effectiveRule(triggers[0]), effectiveRule(triggers[1])] as const;
+    const unequal = unequalPeriodicSettings(options);
     if (filteredSide !== undefined && !rules.every(rule => "clock" in rule))
       throw Error("Clock-filtered periodic triggers with a periodic peer and a condition require Verdi nCompare.");
     const sources = [reference, candidate] as const;
@@ -5183,6 +5465,28 @@ async function* planWaveformGroup(
       const emptyClockSide = retainedPoints?.length === 0 ? filteredSide : undefined;
       const continuouslyEnabled = conditions.every(gates =>
         gates.length === 1 && gates[0].start === start && gates[0].end === end);
+      let unequalPeriods: {
+        windows: TimeWindow[];
+        exhaustion?: ReturnType<typeof strobeExhaustion>;
+        secondaryClose: bigint;
+        periods: readonly [bigint, bigint];
+        widths: readonly [bigint, bigint];
+        openings: readonly [bigint, bigint];
+        tails: FutureCondition[];
+      } | undefined;
+      if (unequal && continuouslyEnabled && enable.traces.every(trace => trace.at(-1)?.active)) {
+        const [golden, secondary] = unfiltered.map(strobe => strobe.points);
+        const widths = [BigInt(unequal.reference.widthFs!), BigInt(unequal.candidate.widthFs!)] as const;
+        const intervals = pairPeriodicWindows(golden, secondary, ...widths, end);
+        const side = golden.length < secondary.length ? 0 : 1;
+        const [referenceOpening, candidateOpening] = await Promise.all(enable.openingBeforeSelection.map(open => open()));
+        const openings = [referenceOpening, candidateOpening] as const;
+        const tails = await Promise.all(enable.conditionAfterSelection.map(read => read()));
+        const exhaustion = golden.length === secondary.length ? undefined
+          : strobeExhaustion(side, openings[side], end);
+        unequalPeriods = { windows: intervals, exhaustion, secondaryClose: min(end, secondary.at(-1)! + widths[1]),
+          periods: [BigInt(unequal.reference.periodFs), BigInt(unequal.candidate.periodFs)], widths, openings, tails };
+      }
       let narrowClock: {
         windows: TimeWindow[];
         laggingSide: 0 | 1;
@@ -5615,7 +5919,7 @@ async function* planWaveformGroup(
       const earlyEnabledClock = offset === 0n && alignedPrefix && filteredSide !== undefined &&
         interruptions.every(changes => !changes.size || start === 0n && changes.size === 1 && changes.has(start))
         ? earlyEnabledClockPlan(unfiltered, conditions, filteredSide, accepted!, start, end) : undefined;
-      if (!matchingPoints && !clockTail && !sparseClock && !alternatingClock && !retainedAlternatingClock &&
+      if (!matchingPoints && !unequalPeriods && !clockTail && !sparseClock && !alternatingClock && !retainedAlternatingClock &&
           !lateEnabledClock && !earlyEnabledClock && !separatedClock && !narrowClock &&
           !overlappingClockTail && !pairedEnabledWindows && !laggingEnabledClock && !leadingEnabledClock &&
           emptyClockSide === undefined && mutedClockSide === undefined &&
@@ -5627,7 +5931,7 @@ async function* planWaveformGroup(
       const differentClockEnables = filteredSide !== undefined && (!matchingPoints || condition.length > 0) &&
         unfiltered[0].points.some((point, at) =>
           unfiltered[0].clockIntervals.has(point) !== unfiltered[1].clockIntervals.has(unfiltered[1].points[at]));
-      let shiftedWindows: TimeWindow[] | undefined;
+      let shiftedWindows = unequalPeriods?.windows;
       let emptyClockExhaustion: ReturnType<typeof strobeExhaustion> | undefined;
       let exhaustedClockSide: 0 | 1 | undefined;
       const availableWindows: [TimeWindow[], TimeWindow[]] = [[], []];
@@ -5878,12 +6182,17 @@ async function* planWaveformGroup(
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
       const clockComparisonWindows = overlappingClockEnable ? sharedIntervals :
         orderedStrobes && synchronizedClockWindows ? intervals : undefined;
-      return { intervals, condition, closingStrobe, cycleGateEnd, sharedRestart, repeatedRestarts,
+      const terminalPeriodicOpening = nativePairLimit !== undefined && !orderedStrobes && !unequalPeriods &&
+        continuouslyEnabled && !shiftedWindows && enable.traces.every(trace => trace.at(-1)?.active) &&
+        left.points.at(-1) === end && right.points.at(-1) === end &&
+        "periodFs" in rules[0] && "periodFs" in rules[1] && rules[0].periodFs === rules[1].periodFs &&
+        rules[0].delayFs === rules[1].delayFs && rules[0].widthFs === rules[1].widthFs ? end : undefined;
+      return { intervals, condition, closingStrobe, cycleGateEnd, sharedRestart, repeatedRestarts, terminalPeriodicOpening,
         enableStarts: orderedClosing ? conditions.map(gates => gates[0].start) : undefined,
         closingTimes: orderedClosing ? [conditions[0][0].end, conditions[1][0].end] as const : undefined,
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
-        sharedEnables, clockComparisonWindows, exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses,
+        sharedEnables, clockComparisonWindows, exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods,
         discarded, disjoint, disjointSampleTimes, filteredSide, shiftedWindows,
         skippedWindows, extendedStarts, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
         separatedClock, narrowClock,
@@ -5954,6 +6263,7 @@ async function* planWaveformGroup(
   const requiredStrobeWindows = measurements && strobes && !orderedStrobes
     ? windows.filter(needsStrobeDuration).length : 0;
   const groupOptions = options;
+  const periodicConditionCursor = periodicReplay?.cursor ?? new Map();
   if (windows.length)
     for (const [pair, names] of mapping.pairs.entries()) {
       operation.throwIfAborted();
@@ -6041,8 +6351,9 @@ async function* planWaveformGroup(
         const explicitWindow = options.timeWindows !== undefined;
         const windowIdentity = explicitWindow ? { window: index } : {};
         const enable = enables[position];
-        const clockComparisonWindows = nativePairLimit !== undefined && strobes
-          ? strobes[position].clockComparisonWindows : undefined;
+        const strobe = strobes?.[position];
+        const clockComparisonWindows = nativePairLimit !== undefined
+          ? strobe?.clockComparisonWindows : undefined;
         if (requiresNativeAggregateTrigger && !clockComparisonWindows) {
           issues.push({ pair, reason: "Array aggregate edge triggers require Verdi nCompare for these sampling options." });
           continue;
@@ -6503,7 +6814,7 @@ async function* planWaveformGroup(
           }
           continue;
         }
-        if (strobes && !clockComparisonWindows) {
+        if (strobe && !clockComparisonWindows) {
           const precedingDifferences = differences.length;
           const { intervals, condition, firstEnableEnd, multipleEnables, sharedEnables, exhausted,
             heldSpan, closingStrobe, cycleGateEnd, enableStarts, closingTimes, sharedRestart, repeatedRestarts,
@@ -6511,7 +6822,62 @@ async function* planWaveformGroup(
             shiftedWindows, skippedWindows,
             extendedStarts, exhaustedClockLags, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
             separatedClock, narrowClock, overlappingClockTail, pairedEnabledWindows, laggingEnabledClock,
-            leadingEnabledClock } = strobes[position];
+            leadingEnabledClock, unequalPeriods, terminalPeriodicOpening } = strobe;
+          const unequalExhaustion = unequalPeriods?.exhaustion;
+          const cursorKey = `${start}/${end}`;
+          const cursor = unequalPeriods && periodicConditionCursor.get(cursorKey);
+          const periodicGroup = periodicReplay?.group ?? 0;
+          if (unequalPeriods && unequalPeriods.openings[0] === start &&
+              (unequalPeriods.periods[0] > unequalPeriods.periods[1] ||
+                periodicReplay && periodicReplay.firstOffset !== offset)) {
+            issues.push({ pair, reason: "Unequal periodic comparison at the original gate opening requires Verdi nCompare." });
+            break;
+          }
+          const sameShift = cursor?.offset === offset &&
+            (cursor.group === periodicGroup || periodicReplay?.firstOffset === offset);
+          if (cursor?.selectionConsumed && cursor.offset === offset && cursor.group === periodicGroup) continue;
+          const addPeriodicExhaustion = (record: NonNullable<typeof unequalExhaustion>, retained: boolean) => {
+            const row = { pair, ...windowIdentity, ...record };
+            const side = record.side === "reference" ? 0 : 1;
+            const openingAfterRecordingStart = BigInt(record.startFs) + offsets[side] > enable!.recordedStarts[side];
+            periodicExhaustionOrder.set(row, { offset, retained, openingAfterRecordingStart });
+            conditionExhaustions.push(row);
+          };
+          const reopenedCursor = cursor?.reopened;
+          if (cursor && !reopenedCursor && !cursor.selectionConsumed && (sameShift || cursor.side === "reference" || cursor.tail !== "none")) {
+            // A later pair retains the exhausted condition at the selection
+            // opening. Pending data consumes the rest of its shift group.
+            if (cursor.tail === "unresolved" && (sameShift || cursor.side === "candidate")) {
+              issues.push({ pair, reason: "Shared condition exhaustion after an unresolved periodic comparison requires Verdi nCompare." });
+              break;
+            }
+            if (cursor.tail === "opening" && sameShift && unequalExhaustion) {
+              addPeriodicExhaustion(unequalExhaustion, true);
+            } else if (!sameShift || cursor.tail === "none") {
+              const side = sameShift && cursor.side === "candidate" ? 1 : 0;
+              addPeriodicExhaustion(strobeExhaustion(side, start, end), start > unequalPeriods!.openings[side]);
+            }
+            break;
+          }
+          const closingSides = unequalPeriods?.tails.map(tail => tail.closes !== undefined);
+          const closesAfterSelection = closingSides?.some(Boolean) === true;
+          let retainedUnequalData = false;
+          const recordUnequalExhaustion = (tail: NonNullable<typeof cursor>["tail"], differs: boolean) => {
+            if (!unequalExhaustion || !unequalPeriods) return;
+            let side = unequalExhaustion.side;
+            if (tail !== "closed") {
+              if (!retainedUnequalData && closesAfterSelection && closingSides![0] !== closingSides![1]) {
+                const closedSide = closingSides![0] ? 0 : 1;
+                const at = differs ? unequalPeriods.openings[closedSide] : start;
+                const record = strobeExhaustion(closedSide, at, end);
+                side = record.side;
+                addPeriodicExhaustion(record, at > unequalPeriods.openings[closedSide]);
+              } else if (retainedUnequalData || !closesAfterSelection) {
+                addPeriodicExhaustion(unequalExhaustion, tail === "opening");
+              }
+            }
+            periodicConditionCursor.set(cursorKey, { offset, side, group: periodicGroup, tail });
+          };
           if (exhausted && !heldSpan && !reopenedClockPulses) {
             conditionExhaustions.push({ pair, ...windowIdentity, ...exhausted });
             break;
@@ -6521,6 +6887,11 @@ async function* planWaveformGroup(
           const events = (side: 0 | 1, until = end, ordered = false, from = start) => valueChanges(
             physicalEvents(sources[side], signals[side], from, until, scales[side], offsets[side], operation, ordered));
           const recordingEnd = (side: 0 | 1) => BigInt(sources[side].meta.end) * scales[side] + offsets[side];
+          const cycleHistories = (shift: bigint) => Promise.all(([0, 1] as const).map(side => {
+            const recordedStart = BigInt(sources[side].meta.start) * scales[side] + offsets[side];
+            const beforeOpening = max(recordedStart, start - shift - scales[side]);
+            return readCycleChanges(events(side, recordingEnd(side), false, beforeOpening), end, 3);
+          }));
           const nextChange = async (side: 0 | 1, after: bigint, through = recordingEnd(side), ordered = false) => {
             const change = await nextRecordedChange(sources[side], signals[side], after - offsets[side],
               scales[side], operation, (through - offsets[side]) / scales[side], ordered);
@@ -6543,6 +6914,20 @@ async function* planWaveformGroup(
           const sampleAt = (time: bigint) => Promise.all(([0, 1] as const).map(side =>
             heldValue(valueChanges(physicalEvents(sources[side], signals[side], time, time,
               scales[side], offsets[side], operation, false)))));
+          if (reopenedCursor && unequalPeriods) {
+            const side = reopenedCursor.side;
+            if (unequalExhaustion) addPeriodicExhaustion(strobeExhaustion(side, reopenedCursor.time, end), true);
+            if (reopenedCursor.sample !== undefined) {
+              const time = max(...unequalPeriods.tails.map(tail => tail.opens ?? reopenedCursor.sample!) as [bigint, bigint]);
+              const values = await sampleAt(time);
+              const row = recordHeld(time, end, values);
+              if (row) {
+                row.referenceSampleFs = row.startFs;
+                row.candidateSampleFs = row.candidateStartFs;
+              }
+            }
+            continue;
+          }
           if (reopenedClockPulses && filterExhaustion &&
               sources.every(source => source.meta.supportsOrderedHistory === true)) {
             const [left, right] = await Promise.all(([0, 1] as const).map(side =>
@@ -7079,6 +7464,47 @@ async function* planWaveformGroup(
           const rules = options.trigger!;
           const cycle = filteredSide === undefined && ("periodFs" in rules.reference || "periodFs" in rules.candidate);
           const { reference: referenceRule, candidate: candidateRule } = rules;
+          let unequalHistories: Awaited<ReturnType<typeof cycleHistories>> | undefined;
+          let retainedCycle: ReturnType<typeof retainedUnequalCycleData>;
+          let reopenCycle: ReturnType<typeof reopenedUnequalCycle>;
+          if (unequalPeriods && "periodFs" in referenceRule) {
+            const shift = offset < 0n ? -offset : offset;
+            const histories = await cycleHistories(shift);
+            const [left, right] = histories;
+            const inRangeChanges = histories.map(history => history?.transitions.filter(change => change.time <= end));
+            const bounded = left && right && sameValue(left.initial, right.initial, options) &&
+              inRangeChanges.every((changes, side) => changes &&
+                (!changes.length || changes.length === 2 && changes[1].value === histories[side]!.initial));
+            const staticSingleWindow = intervals.length === 1 && inRangeChanges.every(changes => changes?.length === 0);
+            retainedCycle = retainedUnequalCycleData(histories, { start, end }, unequalPeriods.periods,
+              unequalPeriods.widths, offset, options);
+            if (retainedCycle && unequalPeriods.tails.some((tail, side) => {
+              const pending = retainedCycle!.pendingTimes[side];
+              return pending !== undefined && tail.closes !== undefined && tail.closes <= pending;
+            })) retainedCycle = undefined;
+            retainedUnequalData = retainedCycle !== undefined;
+            if (!bounded && !staticSingleWindow && !retainedCycle) {
+              issues.push({ pair, reason: "Held or repeated changes across unequal periodic apertures require Verdi nCompare." });
+              if (unequalExhaustion) {
+                recordUnequalExhaustion("unresolved", false);
+                break;
+              }
+              continue;
+            }
+            if (!retainedCycle && closesAfterSelection && unequalPeriods.tails.some(tail => tail.opens !== undefined) &&
+                !histories.every((history, side) => history?.transitions.find(change => change.time > end)?.time ===
+                  unequalPeriods.tails[side].closes)) {
+              reopenCycle = bounded ? reopenedUnequalCycle(histories, unequalPeriods.tails,
+                { start, end }, unequalPeriods.periods, unequalPeriods.widths, offset) : undefined;
+              if (!reopenCycle) {
+                issues.push({ pair, reason: "An unequal periodic condition reopens after the selection." });
+                recordUnequalExhaustion("unresolved", false);
+                continue;
+              }
+              retainedUnequalData = reopenCycle.mode === "original";
+            }
+            if (bounded) unequalHistories = histories;
+          }
           const periodicLookahead = (offset !== 0n || orderedStrobes) && nativePairLimit !== undefined &&
             sharedEnables && condition.length === 1 && condition[0].start === start && condition[0].end === end &&
             "periodFs" in referenceRule && "periodFs" in candidateRule &&
@@ -7088,7 +7514,7 @@ async function* planWaveformGroup(
             "clock" in rule && BigInt(rule.holdFs ?? "0") === 0n);
           const opensAtSelectionEnd = sharedEnables && condition.length === 1 &&
             enables[position]?.traces.every(rows => rows.at(-1)?.time === end && rows.at(-1)?.active);
-          let comparisonWindows = intervals;
+          let comparisonWindows = retainedCycle ? intervals.filter(window => window.start < retainedCycle!.comparisonStop) : intervals;
           let restartExhaustion: 0 | 1 | undefined;
           let restartExhaustionAt: bigint | undefined;
           let glitchBefore: bigint | undefined;
@@ -7380,6 +7806,8 @@ async function* planWaveformGroup(
           const right = comparisonEvents(1);
           const retained: ComparisonDifference[] = [];
           const glitches: ComparisonDifference[] = [];
+          let completeMeasurement = false;
+          let pendingPeriodicData: boolean | undefined = false;
           const finalPair = overlappingClockTail?.finalPair;
           const finalWindow = comparisonWindows.at(-1);
           const localRow = (row: Omit<ComparisonDifference, "pair" | "window">) => {
@@ -7415,8 +7843,9 @@ async function* planWaveformGroup(
           } : undefined;
           const samples = compareStrobeWindows(left, right, comparisonWindows, scales, offset, options, operation, setupOnly,
             condition, sharedEnables, closingStrobe, cycleGateEnd, end, onGlitch, closingTimes, retainedEnd?.start,
-            extendedStarts, overlapHeldThrough ?? sparseClock?.single?.heldThrough,
-            narrowClock !== undefined || pairedEnabledWindows !== undefined || laggingEnabledClock !== undefined,
+            extendedStarts, overlapHeldThrough ?? sparseClock?.single?.heldThrough ?? terminalPeriodicOpening,
+            unequalPeriods !== undefined || narrowClock !== undefined ||
+              pairedEnabledWindows !== undefined || laggingEnabledClock !== undefined,
             measureStrobe(pair, windowStart, end, requiredStrobeWindows > 0));
           try {
             for (;;) {
@@ -7426,7 +7855,7 @@ async function* planWaveformGroup(
                 if (requiredStrobeWindows && needsStrobeDuration(window) && !row.value.missing &&
                     !retainedEnd && !overlapClosing && !finalPair && !repeatedRow &&
                     differences.length === precedingDifferences && retained.every(row => row.candidateSampleFs !== undefined))
-                  measuredStrobeWindows++;
+                  completeMeasurement = true;
                 const side = restartExhaustion ?? row.value.exhaustedSide;
                 if (side !== undefined) {
                   const at = restartExhaustionAt ?? sharedRestart?.[side].time ?? enableStarts?.[side] ?? condition[0].start;
@@ -7457,17 +7886,96 @@ async function* planWaveformGroup(
               const width = BigInt(referenceRule.widthFs ?? "0");
               const shift = offset < 0n ? -offset : offset;
               if (width > 0n && shift < width && shift < period - width && end >= start + delay + 2n * period) {
-                const histories = await Promise.all(([0, 1] as const).map(side => {
-                  const recordedStart = BigInt(sources[side].meta.start) * scales[side] + offsets[side];
-                  const beforeOpening = max(recordedStart, start - shift - scales[side]);
-                  // The pending datum uses the settled value. The strobe comparison above retains ordered changes.
-                  return readCycleChanges(events(side, recordingEnd(side), false, beforeOpening), end, 3);
-                }));
+                // The pending datum uses the settled value. The strobe comparison above retains ordered changes.
+                const histories = await cycleHistories(shift);
                 const lookahead = shiftedCycleLookahead(histories, { start, end }, period, delay, width, offsets, options);
                 const row = lookahead && recordHeld(lookahead.start, lookahead.end, lookahead.values);
                 if (row && lookahead) row.nativeOutOfWindowValues = [lookahead.evidence];
               }
             }
+            if (unequalPeriods && unequalHistories && retained.length &&
+                (!closesAfterSelection || reopenCycle?.mode === "original" && !reopenCycle.suppressLookahead) &&
+                "periodFs" in referenceRule) {
+              const [goldenPeriod, secondaryPeriod] = unequalPeriods.periods;
+              const width = BigInt(referenceRule.widthFs!);
+              const lastDifference = BigInt(retained.at(-1)!.startFs);
+              const aperture = intervals.find(window => window.start <= lastDifference && lastDifference < window.end);
+              const pending = aperture && shiftedCycleLookahead(
+                unequalHistories, { start, end }, goldenPeriod, 0n, width, offsets, options, aperture,
+              );
+              if (pending) {
+                const paired = intervals.find(window => window.start === pending.start);
+                let pendingWindows: TimeWindow[] = [];
+                let complete = true;
+                let consumesPeer = true;
+                if (goldenPeriod < secondaryPeriod && secondaryPeriod < 2n * goldenPeriod) {
+                  if (paired) pendingWindows.push({ start: pending.start,
+                    end: end < pending.start + goldenPeriod ? paired.end : min(pending.end, unequalPeriods.secondaryClose) });
+                } else if (goldenPeriod > secondaryPeriod && goldenPeriod < 2n * secondaryPeriod &&
+                    (pending.start - start) % secondaryPeriod !== 0n) {
+                  ({ windows: pendingWindows, complete, pending: consumesPeer } = fasterSecondaryPendingWindows(
+                    start, pending.start, end, goldenPeriod, secondaryPeriod, ...unequalPeriods.widths,
+                  ));
+                } else if (goldenPeriod > secondaryPeriod || paired) {
+                  complete = false;
+                }
+                for (const window of pendingWindows) {
+                  const row = recordHeld(window.start, window.end, pending.values);
+                  if (row) row.nativeOutOfWindowValues = [{ ...pending.evidence,
+                    anchorFs: String(window.start - offsets[pending.evidence.side === "reference" ? 0 : 1]) }];
+                }
+                if (!complete) {
+                  issues.push({ pair, reason: "Pending data at the end of unequal periodic apertures requires Verdi nCompare." });
+                  completeMeasurement = false;
+                  pendingPeriodicData = undefined;
+                } else if (pendingWindows.length) {
+                  completeMeasurement = false;
+                  pendingPeriodicData = consumesPeer;
+                }
+              }
+            }
+            if (reopenCycle?.mode === "reopen" && unequalHistories && retained.length && reopenCycle.limits.length) {
+              const { anchor, limits, shiftedSide } = reopenCycle;
+              const next = reopenCycle.next[shiftedSide]!;
+              const values = unequalHistories.map(history => history!.initial);
+              const anchorValue = values[shiftedSide];
+              values[shiftedSide] = next.value;
+              for (const stop of limits) {
+                const row = recordHeld(anchor, stop, values);
+                if (row) row.nativeOutOfWindowValues = [{
+                  side: shiftedSide === 0 ? "reference" : "candidate",
+                  anchorFs: String(anchor - offsets[shiftedSide]), anchorValue, reportedValue: next.value,
+                  windowEndFs: String(end - offsets[shiftedSide]), recordedFs: String(next.time - offsets[shiftedSide]),
+                }];
+              }
+              completeMeasurement = false;
+            }
+            if (retainedCycle && retained.length) {
+              if (retainedCycle.closing !== undefined && retained.length > 1) {
+                const last = retained.at(-1)!;
+                last.endFsExclusive = String(retainedCycle.closing);
+                last.candidateEndFsExclusive = String(retainedCycle.closing - offset);
+                pendingPeriodicData = true;
+              } else if (retainedCycle.windows) {
+                const firstWindow = retainedCycle.windows.windows[0];
+                const readAt = max(firstWindow.start, retainedCycle.settledAt ?? firstWindow.start);
+                const [referenceValue, candidateValue] = await sampleAt(readAt);
+                for (const window of retainedCycle.windows.windows) {
+                  const from = max(window.start, readAt);
+                  if (from !== window.start && from >= window.end) continue;
+                  const row = recordHeld(from, window.end, [referenceValue, candidateValue]);
+                  if (row) {
+                    row.referenceSampleFs = row.startFs;
+                    row.candidateSampleFs = row.candidateStartFs;
+                  }
+                }
+                pendingPeriodicData = retainedCycle.windows.complete ? retainedCycle.windows.pending : undefined;
+                if (!retainedCycle.windows.complete)
+                  issues.push({ pair, reason: "Held data resumes beyond the verified unequal periodic apertures." });
+              }
+              completeMeasurement = false;
+            }
+            if (completeMeasurement) measuredStrobeWindows++;
             const previousWindow = comparisonWindows.at(-2);
             const lastDifference = retained.at(-1);
             if (finalPair?.secondaryEdgeAtOpening && finalWindow && previousWindow && lastDifference &&
@@ -7532,11 +8040,39 @@ async function* planWaveformGroup(
           } catch (error) {
             operation.throwIfAborted();
             issues.push({ pair, reason: error instanceof Error ? error.message : String(error) });
+            pendingPeriodicData = undefined;
           } finally {
             await Promise.all([
               samples.return({ missing: false }), left.return(undefined), right.return(undefined),
             ]);
           }
+          if (reopenCycle?.mode === "reopen") {
+            if (unequalExhaustion) {
+              const { side, time } = reopenCycle;
+              addPeriodicExhaustion(strobeExhaustion(side, time ?? unequalPeriods!.openings[side], end), time !== undefined);
+            }
+            periodicConditionCursor.set(cursorKey, {
+              offset, side: reopenCycle.peer.side === 0 ? "reference" : "candidate", group: periodicGroup, tail: "none",
+              reopened: { ...reopenCycle.peer, sample: reopenCycle.staticPair ? reopenCycle.anchor : undefined },
+            });
+            break;
+          }
+          if (unequalExhaustion && reopenCycle?.mode === "original" && reopenCycle.side !== undefined) {
+            const side = reopenCycle.side;
+            addPeriodicExhaustion(strobeExhaustion(side, unequalPeriods!.openings[side], end), false);
+            periodicConditionCursor.set(cursorKey, { offset, side: side === 0 ? "reference" : "candidate", group: periodicGroup, tail: "none" });
+            break;
+          }
+          if (unequalExhaustion) {
+            const tail = retainedCycle?.retainsOriginalOpening ? "opening" : pendingPeriodicData === undefined ? "unresolved" :
+              pendingPeriodicData ? "pending" : !retainedUnequalData && closingSides?.every(Boolean) ? "closed" : "none";
+            recordUnequalExhaustion(tail, differences.length > precedingDifferences);
+            break;
+          }
+          if (retainedCycle && pendingPeriodicData !== undefined && differences.length > precedingDifferences)
+            periodicConditionCursor.set(cursorKey, {
+              offset, side: "reference", group: periodicGroup, tail: "none", selectionConsumed: true,
+            });
           continue;
         }
         if (window.sampleClocks) {
@@ -8357,12 +8893,16 @@ export async function compareWaveforms(
     if (!windows) throw Error("Invalid nCompare time range reference.");
     return { ...settings, timeWindows: windows };
   };
+  const periodicExhaustionOrder: PeriodicExhaustionOrder = new WeakMap();
   if (!options.groups) {
     if (!options.pairs.length && !options.pairRules?.length) throw Error("Specify signal pairs or comparison scope rules.");
     const settings = applyTimeWindows(options);
-    const plan = planWaveformGroup(reference, candidate, settings, operation, maxDifferences, measurements);
+    const plan = planWaveformGroup(reference, candidate, settings, operation, maxDifferences, measurements,
+      periodicExhaustionOrder);
     await plan.next();
     const result = await finishWaveformGroup(plan, "first");
+    if (unequalPeriodicSettings(settings) && result.conditionExhaustions.every(row => periodicExhaustionOrder.has(row)))
+      sortPeriodicExhaustions(result.conditionExhaustions, periodicExhaustionOrder);
     if (reverseMixedZeroClockTies(settings, result.windows?.length ?? 1)) {
       result.differences.sort(compareMixedZeroClockReport);
       result.firstDifference = result.differences[0] ?? null;
@@ -8403,6 +8943,31 @@ export async function compareWaveforms(
     referenceStartFs: measurements.referenceStartFs,
     samples: new Map(),
   }));
+  const unequalPeriodicGroups = new Map<string, number[]>();
+  for (const [index, group] of settings.entries()) {
+    const trigger = unequalPeriodicSettings(group);
+    if (!trigger) continue;
+    const key = JSON.stringify([trigger, group.timeWindows, group.startFs, group.endFs]);
+    const related = unequalPeriodicGroups.get(key);
+    if (related) related.push(index);
+    else unequalPeriodicGroups.set(key, [index]);
+  }
+  const periodicResults = new Map<number, GroupResult>();
+  for (const indices of unequalPeriodicGroups.values()) {
+    if (indices.length < 2) continue;
+    const offsetFor = (index: number) => BigInt(settings[index].candidateOffsetFs ?? "0");
+    // Native rules compare larger shifts first. Emit groups in declaration
+    // order so pair IDs and navigation stay associated with the input rule.
+    indices.sort((a, b) => offsetFor(a) === offsetFor(b) ? a - b : offsetFor(a) > offsetFor(b) ? -1 : 1);
+    const cursor: PeriodicConditionCursor = new Map();
+    const firstOffset = offsetFor(indices[0]);
+    for (const index of indices) {
+      const plan = planWaveformGroup(reference, candidate, settings[index], operation, maxDifferences,
+        groupMeasurements?.[index], periodicExhaustionOrder, { cursor, group: index, firstOffset });
+      await plan.next();
+      periodicResults.set(index, await finishWaveformGroup(plan, "independent"));
+    }
+  }
   const staged = [];
   if (settings.every(group => reverseMixedZeroClockTies(group, group.timeWindows?.length ?? 1))) {
     for (const [index, group] of settings.entries()) {
@@ -8446,10 +9011,14 @@ export async function compareWaveforms(
   for (const [index, group] of settings.entries()) {
     operation.throwIfAborted();
     const measured = groupMeasurements?.[index];
-    const plan = staged[index]?.plan ?? planWaveformGroup(reference, candidate, group, operation, maxDifferences, measured);
-    if (!staged[index]) await plan.next();
-    const partial = await finishWaveformGroup(plan,
-      !nativeGroupOrder ? "independent" : firstGroups.has(index) ? "first" : "retained");
+    let partial = periodicResults.get(index);
+    if (!partial) {
+      const plan = staged[index]?.plan ??
+        planWaveformGroup(reference, candidate, group, operation, maxDifferences, measured, periodicExhaustionOrder);
+      if (!staged[index]) await plan.next();
+      partial = await finishWaveformGroup(plan,
+        !nativeGroupOrder ? "independent" : firstGroups.has(index) ? "first" : "retained");
+    }
     const firstPair = pairs.length;
     if (measurements && measured) {
       for (const [pair, counts] of measured.samples) measurements.samples.set(firstPair + pair, counts);
@@ -8475,8 +9044,12 @@ export async function compareWaveforms(
     for (const row of partial.differences) differences.push({ ...row, pair: row.pair + firstPair });
     for (const row of partial.stabilityViolations)
       stabilityViolations.push({ ...row, pair: row.pair + firstPair });
-    for (const row of partial.conditionExhaustions)
-      conditionExhaustions.push({ ...row, pair: row.pair + firstPair });
+    for (const row of partial.conditionExhaustions) {
+      const rebased = { ...row, pair: row.pair + firstPair };
+      const order = periodicExhaustionOrder.get(row);
+      if (order) periodicExhaustionOrder.set(rebased, order);
+      conditionExhaustions.push(rebased);
+    }
     if (stabilityViolations.length > maxDifferences) {
       stabilityViolations.sort(compareStability);
       stabilityViolations.length = maxDifferences;
@@ -8532,6 +9105,8 @@ export async function compareWaveforms(
       return group !== undefined && group === reverseExhaustionGroups.get(b.pair)
         ? compareMixedZeroClockReport(a, b) : compareDifferences(a, b);
     });
+  if (unequalPeriodicGroups.size && conditionExhaustions.every(row => periodicExhaustionOrder.has(row)))
+    sortPeriodicExhaustions(conditionExhaustions, periodicExhaustionOrder);
   if (reverseReportGroups.size)
     differences.sort((a, b) => {
       const group = reverseReportGroups.get(a.pair);

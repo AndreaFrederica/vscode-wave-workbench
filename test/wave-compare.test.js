@@ -2160,6 +2160,185 @@ test("nCompare rules replay through a saved comparison project", async (t) => {
   await assert.rejects(readNCompareRule(rule, operation()), /Unsupported nCompare trigger unknown/);
 });
 
+test("nCompare pairs continuous unequal periodic windows and preserves exhaustion and pending data", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-unequal-periods-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const openHistory = async (side, events) => {
+    const filename = path.join(directory, side + ".vcd");
+    await writeFile(filename, [
+      "$timescale 1ns $end", "$scope module tb $end",
+      "$var wire 2 ! q [1:0] $end", "$var wire 1 + gate $end", "$var wire 1 % stamp $end",
+      "$upscope $end", "$enddefinitions $end",
+      ...events, "",
+    ].join("\n"));
+    const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"));
+    t.after(() => backend.dispose());
+    return { backend, meta: await backend.request("open", { path: filename }) };
+  };
+  const open = (side, pulse, pending, held = false, closes = false) => openHistory(side, [
+    "#0", "b00 !", "1+", "0%", "#370", "b" + pulse + " !", ...(held ? [] : ["#375", "b00 !"]),
+    ...(closes ? ["#445", "0+"] : []),
+    ...(pending ? ["#455", "b" + pending + " !", "#465", "b00 !"] : []), "#500", "1%",
+  ]);
+  const [reference, candidate, candidateWithoutPending, heldCandidate] = await Promise.all([
+    open("reference", "10", "01"), open("candidate", "01", "10"), open("no-pending", "01"),
+    open("held", "01", undefined, true),
+  ]);
+  const rule = path.join(directory, "unequal.ncr");
+  const compare = async (referencePeriod, candidatePeriod, stop, source = candidate,
+    declarations = ["cmpSetSignalPair tb.q -shift 1ns"], baseline = reference) => {
+    await writeFile(rule, [
+      "cmpOpenFsdb reference.vcd candidate.vcd", `cmpSetCmpOption -time (360ns,${stop}ns) -glitch F`,
+      `cmpSetCmpTrigger GOLDEN -cycle ${referencePeriod}ns -width 5ns -when {"tb.gate"}`,
+      `cmpSetCmpTrigger SECONDARY -cycle ${candidatePeriod}ns -width 5ns -when {"tb.gate"}`,
+      ...declarations, "cmpCompare",
+    ].join("\n"));
+    return compareWaveforms(baseline, source, await readNCompareRule(rule), operation());
+  };
+  const ns = tick => String(tick * 1000000);
+  const ranges = report => report.differences.map(row => [
+    row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    row.referenceValue, row.candidateValue,
+  ]);
+  const fasterReference = await compare(10, 12, 400);
+  assert.equal(fasterReference.complete, true);
+  assert.deepEqual(ranges(fasterReference), [
+    [ns(370), ns(375), ns(369), ns(374), "10", "00"],
+    [ns(390), ns(400), ns(389), ns(399), "00", "10"],
+  ]);
+  assert.equal(fasterReference.differences[0].candidateSampleFs, ns(369));
+  assert.equal(fasterReference.differences[1].candidateSampleFs, undefined);
+  assert.deepEqual(fasterReference.differences[1].nativeOutOfWindowValues, [{
+    side: "candidate", anchorFs: ns(389), anchorValue: "00", reportedValue: "10",
+    windowEndFs: ns(399), recordedFs: ns(455),
+  }]);
+  assert.deepEqual(fasterReference.conditionExhaustions, [
+    { pair: 0, window: 0, side: "candidate", startFs: "0", endFs: ns(399), startTick: "0" },
+  ]);
+  const shortSelection = await compare(10, 12, 395);
+  assert.equal(shortSelection.complete, true);
+  assert.deepEqual(ranges(shortSelection), ranges(fasterReference).slice(0, 1));
+  const fasterCandidate = await compare(12, 10, 400, candidateWithoutPending);
+  assert.equal(fasterCandidate.complete, true);
+  assert.deepEqual(ranges(fasterCandidate), [[ns(372), ns(375), ns(371), ns(374), "10", "01"]]);
+  assert.deepEqual(fasterCandidate.conditionExhaustions, [
+    { pair: 0, window: 0, side: "reference", startFs: "0", endFs: ns(400), startTick: "0" },
+  ]);
+  const pendingFasterCandidate = await compare(12, 10, 400);
+  assert.equal(pendingFasterCandidate.complete, true);
+  assert.deepEqual(ranges(pendingFasterCandidate), [
+    ...ranges(fasterCandidate), [ns(396), ns(400), ns(395), ns(399), "00", "10"],
+  ]);
+  const signed = await compare(12, 10, 398);
+  assert.equal(signed.complete, true);
+  assert.deepEqual(signed.conditionExhaustions, []);
+  assert.deepEqual(ranges(signed), [
+    ...ranges(fasterCandidate), [ns(396), ns(395), ns(395), ns(394), "00", "10"],
+  ]);
+  assert.equal(signed.differences.at(-1).nativeOutOfWindowValues[0].recordedFs, ns(455));
+  const interrupted = await compare(12, 10, 410, candidate,
+    ["cmpSetSignalPair tb.q -shift 1ns", "cmpSetSignalPair tb.gate -shift 1ns"]);
+  assert.equal(interrupted.complete, true);
+  assert.deepEqual(ranges(interrupted), [
+    ...ranges(fasterCandidate), [ns(396), ns(405), ns(395), ns(404), "00", "10"],
+  ]);
+  assert.deepEqual(interrupted.conditionExhaustions, [
+    { pair: 0, window: 0, side: "reference", startFs: "0", endFs: ns(410), startTick: "0" },
+    { pair: 1, window: 0, side: "reference", startFs: ns(360), endFs: ns(410), startTick: "360" },
+  ]);
+  const prefix = ["#0", "b01 !", "0+", "0%", "#35", "1+"];
+  const [terminalReference, terminalCandidate, staggeredReference, staggeredCandidate] = await Promise.all([
+    openHistory("terminal-ref", [...prefix, "#380", "b00 !", "#500", "1%"]),
+    openHistory("terminal-cand", [...prefix, "#370", "b00 !", "#380", "b01 !", "#500", "1%"]),
+    openHistory("staggered-ref", [...prefix, "#380", "b00 !", "#455", "b01 !", "#500", "1%"]),
+    openHistory("staggered-cand", [...prefix, "#367", "b00 !", "#378", "b01 !", "#456", "b00 !", "#500", "1%"]),
+  ]);
+  const terminal = await compare(12, 10, 410, terminalCandidate,
+    ["cmpSetSignalPair tb.q", "cmpSetSignalPair tb.stamp"], terminalReference);
+  assert.equal(terminal.complete, true);
+  assert.deepEqual(ranges(terminal), [
+    [ns(372), ns(375), ns(372), ns(375), "01", "00"],
+    [ns(384), ns(395), ns(384), ns(395), "00", "01"],
+    [ns(408), ns(410), ns(408), ns(410), "00", "01"],
+  ]);
+  assert.deepEqual(terminal.conditionExhaustions, [
+    { pair: 0, window: 0, side: "reference", startFs: ns(35), endFs: ns(410), startTick: "35" },
+  ]);
+  assert.equal(terminal.differences.at(-1).candidateSampleFs, ns(408));
+  const repeated = await compare(10, 8, 440, terminalCandidate,
+    ["cmpSetSignalPair tb.q", "cmpSetSignalPair tb.stamp"], terminalReference);
+  assert.equal(repeated.complete, true);
+  assert.deepEqual(ranges(repeated), [
+    [ns(370), ns(373), ns(370), ns(373), "01", "00"],
+    [ns(380), ns(389), ns(380), ns(389), "00", "01"],
+    [ns(400), ns(405), ns(400), ns(405), "00", "01"],
+    [ns(420), ns(421), ns(420), ns(421), "00", "01"],
+    [ns(440), ns(437), ns(440), ns(437), "00", "01"],
+  ]);
+  assert.deepEqual(repeated.conditionExhaustions.map(({ pair, startFs, endFs }) => [pair, startFs, endFs]),
+    [[0, ns(35), ns(440)], [1, ns(360), ns(440)]]);
+  assert.equal(repeated.differences.at(-1).candidateSampleFs, ns(440));
+  const lateReturn = await compare(10, 7, 410, terminalCandidate,
+    ["cmpSetSignalPair tb.q -shift 1ns", "cmpSetSignalPair tb.stamp -shift 1ns"], terminalReference);
+  assert.equal(lateReturn.complete, true);
+  assert.deepEqual(ranges(lateReturn), [
+    [ns(371), ns(372), ns(370), ns(371), "01", "00"],
+    [ns(390), ns(393), ns(389), ns(392), "00", "01"],
+    [ns(410), ns(407), ns(409), ns(406), "00", "01"],
+  ]);
+  assert.deepEqual(lateReturn.conditionExhaustions.map(({ pair, startFs }) => [pair, startFs]),
+    [[0, ns(35)], [1, ns(360)]]);
+  const beforeResume = await compare(12, 8, 381, terminalCandidate,
+    ["cmpSetSignalPair tb.q", "cmpSetSignalPair tb.stamp"], terminalReference);
+  assert.equal(beforeResume.complete, true);
+  assert.deepEqual(ranges(beforeResume), [[ns(372), ns(373), ns(372), ns(373), "01", "00"]]);
+  assert.deepEqual(beforeResume.conditionExhaustions.map(({ pair, startFs }) => [pair, startFs]),
+    [[1, ns(35)], [0, ns(35)]]);
+  for (const [shift, end] of [[0, 400], [1, 385]]) {
+    const staggered = await compare(10, 12, 400, staggeredCandidate,
+      [`cmpSetSignalPair tb.q -shift ${shift}ns`], staggeredReference);
+    assert.equal(staggered.complete, true);
+    assert.deepEqual(ranges(staggered), [
+      [ns(370), ns(375), ns(370 - shift), ns(375 - shift), "01", "00"],
+      [ns(380), ns(end), ns(380 - shift), ns(end - shift), "00", "01"],
+    ]);
+  }
+  const held = await compare(10, 12, 400, heldCandidate);
+  assert.equal(held.complete, false);
+  assert.match(held.issues[0].reason, /Held or repeated changes/);
+  assert.deepEqual(held.conditionExhaustions, fasterReference.conditionExhaustions);
+  const gateFirst = await compare(10, 12, 400, candidate,
+    ["cmpSetSignalPair tb.gate -shift 1ns", "cmpSetSignalPair tb.q -shift 1ns", "cmpSetSignalPair tb.stamp -shift 1ns"]);
+  assert.equal(gateFirst.complete, true);
+  assert.deepEqual(gateFirst.differences, []);
+  assert.deepEqual(gateFirst.conditionExhaustions, [
+    ...fasterReference.conditionExhaustions,
+    ...[2, 1].map(pair => ({ pair, window: 0, side: "candidate", startFs: ns(359), endFs: ns(399), startTick: "359" })),
+  ]);
+  const dataFirst = await compare(10, 12, 400, candidate,
+    ["cmpSetSignalPair tb.q -shift 1ns", "cmpSetSignalPair tb.gate -shift 1ns"]);
+  assert.equal(dataFirst.complete, true);
+  assert.deepEqual(ranges(dataFirst), ranges(fasterReference));
+  assert.deepEqual(dataFirst.conditionExhaustions, fasterReference.conditionExhaustions);
+  const shiftedFirst = await compare(10, 12, 400, candidate,
+    ["cmpSetSignalPair tb.gate", "cmpSetSignalPair tb.q -shift 1ns"]);
+  assert.equal(shiftedFirst.complete, true);
+  assert.equal(shiftedFirst.differences[0].pair, 1);
+  assert.deepEqual(ranges(shiftedFirst), ranges(fasterReference));
+  assert.deepEqual(shiftedFirst.conditionExhaustions, [
+    { ...fasterReference.conditionExhaustions[0], pair: 1 },
+    { pair: 0, window: 0, side: "reference", startFs: ns(360), endFs: ns(400), startTick: "360" },
+  ]);
+  const [closingReference, closingCandidate] = await Promise.all([
+    open("closing-reference", "10", "01", false, true), open("closing-candidate", "01", "10", false, true),
+  ]);
+  const closes = await compare(10, 12, 400, closingCandidate,
+    ["cmpSetSignalPair tb.gate", "cmpSetSignalPair tb.q -shift 1ns"], closingReference);
+  assert.equal(closes.complete, true);
+  assert.deepEqual(ranges(closes), ranges(fasterReference).slice(0, 1));
+  assert.deepEqual(closes.conditionExhaustions, [shiftedFirst.conditionExhaustions[1]]);
+});
+
 test("nCompare clock and period triggers retain the exhausted side and its local clock", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-mixed-trigger-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
