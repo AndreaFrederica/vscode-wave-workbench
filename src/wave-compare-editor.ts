@@ -66,8 +66,8 @@ function resultPage(result: ComparisonResult, nonce: string) {
             evidence?.status === "ambiguous" ? " · 多个匹配变化" :
             evidence?.status === "valueNotRecorded" ? " · 波形中无此值" :
             evidence?.status === "unavailable" ? " · 变化序号不可用" : "") +
-          (later ? '<span class="candidate-time">' + escape(
-            "锚点值 " + later.anchorValue + "，报告值记录于选区外 " + later.recordedFs + " fs") + "</span>" : "");
+          (later ? '<span class="candidate-time">锚点值 ' + escape(later.anchorValue) +
+            ' · <button data-action="recorded-' + side + '">定位选区外取值 ' + escape(later.recordedFs) + " fs</button></span>" : "");
       };
       return (
         '<tr data-index="' +
@@ -454,6 +454,8 @@ export function registerWaveComparison(
             "jump",
             "stability-jump",
             "condition-jump",
+            "recorded-reference",
+            "recorded-candidate",
             "source-reference",
             "source-candidate",
             "trace-reference",
@@ -477,17 +479,21 @@ export function registerWaveComparison(
               ? files.openProject(file, columns[side])
               : files.openWaveform(file, { column: columns[side] });
           };
-          if (check || action.startsWith("source-") || action.startsWith("trace-") && action !== "trace-divergence") {
+          if (check || action.startsWith("recorded-") || action.startsWith("source-") ||
+              action.startsWith("trace-") && action !== "trace-divergence") {
             const side = (check ? check.side === "candidate" : action.endsWith("candidate")) ? 1 : 0;
             const sideName = side ? "candidate" : "reference";
             const view = views?.[side] && !views[side].disposed ? views[side] : await open(side);
             if (!view) return;
-            if (check) {
-              activePair = check.pair;
-              const signals = await comparisonWaveSignals(view.backend, result.pairs[check.pair][check.side]);
+            const later = entry?.nativeOutOfWindowValues?.find(value => value.side === sideName);
+            if (check || action.startsWith("recorded-")) {
+              if (!check && !later) return;
+              activePair = check?.pair ?? entry.pair;
+              const signals = await comparisonWaveSignals(view.backend, result.pairs[activePair][sideName]);
               view.panel.reveal(columns[side], true);
               await editWaveView(view, { action: "add", signals }, controller.signal);
-              const tick = stability?.changeTick ?? check.startTick;
+              const tick = check ? stability?.changeTick ?? check.startTick :
+                String(BigInt(later!.recordedFs) / femtosecondsPerTick(view.meta.scale));
               if (tick !== undefined) await setCursor(view, tick);
               return;
             }
@@ -497,6 +503,7 @@ export function registerWaveComparison(
               await source.openKdbSource(view, selection.bits ? selection.name : path);
               return;
             }
+            if (later) throw Error("该侧报告值记录于选区外 " + later.recordedFs + " fs。可在差异列表中定位该取值。");
             let signal = path;
             let tick = side ? entry.candidateTick : entry.referenceTick;
             let changeOrder = entry.changeOrders?.[sideName];
@@ -546,14 +553,6 @@ export function registerWaveComparison(
           let focus = entry;
           if (action === "trace-divergence") {
             const [reference, candidate] = views;
-            const choices: { referenceChangeOrder?: number; candidateChangeOrder?: number } = {};
-            for (const side of ["reference", "candidate"] as const) {
-              if (entry.nativeChangeEvidence?.[side]?.status !== "ambiguous") continue;
-              const choice = await pickChange(entry, side);
-              if (!choice || controller.signal.aborted) return;
-              if (side === "reference") choices.referenceChangeOrder = choice.order;
-              else choices.candidateChangeOrder = choice.order;
-            }
             await panel.webview.postMessage({ message: "正在追踪两次运行的上游分叉…" });
             const traceInput = result.nativeReport ? (await runner.prepareNativeTrace(result, index, controller.signal, {
               chooseRule: async () => (await code.window.showOpenDialog({
@@ -562,6 +561,15 @@ export function registerWaveComparison(
                 canSelectMany: false,
               }))?.[0]?.fsPath,
             })).result : result;
+            const traceSeed = traceInput.differences[index];
+            const choices: { referenceChangeOrder?: number; candidateChangeOrder?: number } = {};
+            for (const side of ["reference", "candidate"] as const) {
+              if (traceSeed.nativeChangeEvidence?.[side]?.status !== "ambiguous") continue;
+              const choice = await pickChange(traceSeed, side);
+              if (!choice || controller.signal.aborted) return;
+              if (side === "reference") choices.referenceChangeOrder = choice.order;
+              else choices.candidateChangeOrder = choice.order;
+            }
             const divergence = await traceComparisonDivergence(
               traceInput,
               { reference, candidate },
@@ -579,12 +587,18 @@ export function registerWaveComparison(
               .map((issue) => issue.reason)
               .slice(0, 3)
               .join(" · ");
+            const sample = traceSeed.candidateSampleFs !== undefined && traceSeed.candidateSampleFs !== entry.candidateStartFs
+              ? " · 待测取样 " + traceSeed.candidateSampleFs + " fs"
+              : "seedSampleSource" in divergence && divergence.seedSampleSource === "reportAnchor" ? " · 采样时刻待核验" : "";
+            const unverified = "scope" in divergence ? divergence.scope?.unverifiedUpstreamSamples : undefined;
             await panel.webview.postMessage({
               message:
                 (divergence.upstream.length
                   ? "上游分叉候选 " + divergence.upstream.length
                   : "未找到有采样证据的上游差异") +
                 status +
+                sample +
+                (unverified ? " · " + unverified + " 条上游取样待核验" : "") +
                 (reason ? " · " + reason : ""),
             });
             if (!divergence.upstream.length) return;
@@ -592,14 +606,16 @@ export function registerWaveComparison(
               divergence.upstream.map((item, position) => ({
                 label: (position === 0 ? "最早 · " : "") + item.pair.reference,
                 description:
-                  item.difference.startFs +
+                  item.comparisonTimeFs +
                   " fs · " +
                   (item.difference.orderedChanges?.reference.join(" → ") ||
                     item.difference.referenceValue) +
                   " ↔ " +
                   (item.difference.orderedChanges?.candidate.join(" → ") ||
                     item.difference.candidateValue),
-                detail: (item.sampleSource === "nativeDifferenceStart" ? "由原生差异起点采样 · " : "") +
+                detail: (item.sampleSource === "verifiedSample" ? "已核验取样 " + item.difference.candidateSampleFs + " fs · " :
+                  item.sampleSource === "nativeDifferenceStart" ? "由原生差异起点采样 · " :
+                  item.sampleSource === "reportAnchor" ? "使用报告锚点 · " : "") +
                   item.evidence[0].path.join(" → "),
                 item,
               })),

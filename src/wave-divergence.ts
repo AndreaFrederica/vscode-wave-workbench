@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type { ObservedContext } from "./wave-analysis-observations";
-import { comparisonSettingsFor, referenceWindowFor, type ComparisonResult } from "./wave-compare-run";
+import { comparisonSettingsFor, nativeReportNeedsSample, referenceWindowFor, type ComparisonResult } from "./wave-compare-run";
 import { comparisonSelection, zeroPeriodCondition, type ComparisonGroup, type ComparisonProject } from "./wave-compare-project";
 import type { VideTrace } from "./rtl-trace";
 import type { BackendProtocol } from "./shared/protocol";
@@ -86,7 +86,7 @@ export function createComparisonTracer<Source extends CompareSource>(
       const dutBoundary = await compareDutBoundary(sources,
         (side, scope, signal) => scanPorts(sources[side], scope, signal),
         result, options.dutScope, referenceScope,
-        divergence.seed, divergence.scope.startFs, divergence.upstream, operation);
+        divergence.seed, divergence.scope, divergence.upstream, operation);
       return { ...divergence, dutBoundary };
     } catch (error) {
       operation.throwIfAborted();
@@ -186,11 +186,11 @@ function compareTicks(a: bigint, b: bigint) {
 }
 
 async function rankNativeFanIn(measure: NonNullable<ComparisonResult["measureNativeFanIn"]>, pairs: Pair[],
-  indices: number[], sources: Record<Side, CompareSource>, referenceStart: bigint, candidateCutoff: bigint,
+  indices: number[], referenceStart: bigint, candidateCutoff: bigint,
   coverage: { reference: ComparisonResult["range"]; candidate: ComparisonResult["candidateRange"];
     sampling: string; windows?: ComparisonResult["windows"] },
   operation: AbortSignal) {
-  const measurements = await measure(indices, sources, referenceStart, candidateCutoff, operation);
+  const measurements = await measure(indices, operation);
   const rows = measurements.flatMap(row => "reason" in row ? [] : [row]);
   rows.sort((left, right) => compareTicks(right.mismatch * left.total, left.mismatch * right.total));
   const first = rows[0];
@@ -420,18 +420,26 @@ export async function traceComparisonDivergence(
   const referenceRange = referenceWindowFor(result, seed)!;
   const { options: pairOptions, alignment } = comparisonSettingsFor(result, seed.pair);
   const names = result.pairs[seed.pair];
+  const cycles = alignment.mode === "cycle";
+  const offset = BigInt(alignment.candidateOffsetFs ?? "0");
+  const hasComparedSamples = (difference: ComparisonDifference) =>
+    difference.referenceSampleFs !== undefined && difference.candidateSampleFs !== undefined;
+  const comparisonTime = (difference: ComparisonDifference) => {
+    const reference = BigInt(difference.referenceSampleFs ?? difference.startFs);
+    if (!hasComparedSamples(difference) || cycles) return reference;
+    const candidate = BigInt(difference.candidateSampleFs!) + offset;
+    return reference > candidate ? reference : candidate;
+  };
   if (options.startFs !== undefined && !/^-?\d{1,30}$/.test(options.startFs))
     throw Error("The divergence start must be an integer in femtoseconds.");
   const historyStart = BigInt(options.startFs ?? referenceRange.startFs);
   if (
     historyStart < BigInt(referenceRange.startFs) ||
-    historyStart > BigInt(seed.startFs)
+    historyStart > BigInt(seed.referenceSampleFs ?? seed.startFs)
   )
     throw Error(
       "The divergence start must lie within the selected comparison window and precede or equal the difference.",
     );
-  const cycles = alignment.mode === "cycle";
-  const offset = BigInt(alignment.candidateOffsetFs ?? "0");
   const sideOffset = { reference: 0n, candidate: offset };
   const firstIntermediate = (difference: ComparisonDifference) => {
     const changes = difference.orderedChanges;
@@ -457,6 +465,10 @@ export async function traceComparisonDivergence(
     candidate: femtosecondsPerTick(sources.candidate.meta.scale),
   };
   const issues: { side?: Side; signal?: string; reason: string }[] = [];
+  const needsNativeSample = nativeReportNeedsSample(result, seed.pair);
+  const seedSampleSource = needsNativeSample
+    ? seed.candidateSampleFs !== undefined ? "verifiedSample" : "reportAnchor"
+    : undefined;
   const projectedTransitions: { side: Side; signal: string; orderAtTick: number }[] = [];
   const contexts = (await Promise.all(
     sides.map(async (side) => {
@@ -687,7 +699,8 @@ export async function traceComparisonDivergence(
     difference: ComparisonDifference;
     evidence: Evidence[];
     priority: number;
-    sampleSource?: "nativeDifferenceStart";
+    comparisonTimeFs: string;
+    sampleSource?: "nativeDifferenceStart" | "verifiedSample" | "reportAnchor";
     conditionExhaustions?: ComparisonResult["conditionExhaustions"];
   }[] = [];
   let nativeMeasure: ComparisonResult["measureNativeFanIn"];
@@ -700,7 +713,8 @@ export async function traceComparisonDivergence(
       ? BigInt(seed.candidateSampleFs) + offset
       : seed.changeOrders && seed.candidateStartFs !== undefined
       ? BigInt(seed.candidateStartFs) + offset : symptom;
-    const lastSymptom = symptom > candidateSymptom ? symptom : candidateSymptom;
+    const lastSymptom = hasComparedSamples(seed) ? comparisonTime(seed) :
+      symptom > candidateSymptom ? symptom : candidateSymptom;
     // A zero-period condition that opens at the symptom needs its remaining
     // gate history to establish the pairing. Check the read ticks below.
     const sampleEnd = zeroStrobe ? runEnd : lastSymptom + tolerance < runEnd ? lastSymptom + tolerance : runEnd;
@@ -708,7 +722,10 @@ export async function traceComparisonDivergence(
     const native = result.compareNativeFanIn;
     const measuredStrobes: ComparisonMeasurements | undefined = zeroStrobe && !native
       ? { samples: new Map() } : undefined;
-    const nativeResult = native && await native(pairs, operation);
+    const rankThrough = options.rankThroughCandidateFs;
+    const nativeResult = native && await native(pairs, sources, operation, rankThrough === undefined ? undefined : {
+      referenceStartFs: historyStart, candidateCutoffFs: BigInt(rankThrough),
+    });
     nativeMeasure = nativeResult?.measureNativeFanIn;
     const compared = nativeResult ?? await compareWaveforms(
       sources.reference,
@@ -734,17 +751,20 @@ export async function traceComparisonDivergence(
       issues.push({ reason: "faninClockHistoryGap" });
 
     const observedPairs = new Set<number>();
-    for (const difference of compared.differences) {
+    const timedDifferences = compared.differences.map(difference => ({ difference, time: comparisonTime(difference) }));
+    timedDifferences.sort((a, b) => compareTicks(a.time, b.time));
+    for (const { difference, time } of timedDifferences) {
       if (difference.nativeOutOfWindowValues?.length) continue;
       const index = difference.pair;
       if (observedPairs.has(index)) continue;
       const item = selected[index];
       const lo = BigInt(difference.startFs);
-      if (lo > lastSymptom && !zeroStrobe) break;
+      if (time > lastSymptom && !zeroStrobe) break;
       const hi = BigInt(difference.endFsExclusive);
-      if (native && hi < historyStart) continue;
-      const strobePoint = measuredStrobes?.samples.has(index);
-      if (zeroStrobe && sides.some(side => {
+      const verifiedNativeSample = native && hasComparedSamples(difference);
+      if (native && (verifiedNativeSample ? time : hi) < historyStart) continue;
+      const strobePoint = verifiedNativeSample || measuredStrobes?.samples.has(index);
+      if ((zeroStrobe || verifiedNativeSample && seedSampleSource === "verifiedSample") && sides.some(side => {
         const sample = difference[side === "reference" ? "referenceSampleFs" : "candidateSampleFs"];
         const selectedSample = seed[side === "reference" ? "referenceSampleFs" : "candidateSampleFs"];
         const tick = side === "reference" ? "referenceTick" : "candidateTick";
@@ -855,6 +875,10 @@ export async function traceComparisonDivergence(
           difference,
           evidence: evidence.slice(0, 16),
           priority: Math.min(...evidence.map(priority)),
+          comparisonTimeFs: String(time),
+          ...(native && difference.nativeCode === 510 && {
+            sampleSource: verifiedNativeSample ? "verifiedSample" as const : "reportAnchor" as const,
+          }),
           ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),
         });
         observedPairs.add(index);
@@ -904,6 +928,7 @@ export async function traceComparisonDivergence(
             },
             evidence,
             priority: Math.min(...evidence.map(priority)),
+            comparisonTimeFs: String(comparisonTime(seed)),
             sampleSource: "nativeDifferenceStart",
           });
         } catch (error) {
@@ -916,8 +941,8 @@ export async function traceComparisonDivergence(
   upstream.sort(
     (a, b) =>
       compareTicks(
-        BigInt(a.difference.startFs),
-        BigInt(b.difference.startFs),
+        BigInt(a.comparisonTimeFs),
+        BigInt(b.comparisonTimeFs),
       ) || a.priority - b.priority,
   );
   let waveformRanking: Awaited<ReturnType<typeof rankUpstreamWaveforms>> |
@@ -934,7 +959,7 @@ export async function traceComparisonDivergence(
         else {
           const indices = candidates.map(pair => selected.findIndex(row => row.pair === pair));
           const { range, candidateRange, digitalSampling, windows } = comparisonSettingsFor(result, seed.pair);
-          waveformRanking = await rankNativeFanIn(nativeMeasure, selected.map(row => row.pair), indices, sources,
+          waveformRanking = await rankNativeFanIn(nativeMeasure, selected.map(row => row.pair), indices,
             historyStart, BigInt(options.rankThroughCandidateFs),
             { reference: range, candidate: candidateRange, sampling: digitalSampling, windows }, operation);
         }
@@ -956,8 +981,10 @@ export async function traceComparisonDivergence(
     historyStart: context?.historyStart,
   }));
   const conditionExhaustions = result.nativeReport && result.conditionExhaustions.filter(row => row.pair === seed.pair);
+  const unverifiedUpstreamSamples = upstream.filter(row => row.sampleSource === "reportAnchor").length;
   return {
     seed: { pair: names, difference: seed },
+    ...(seedSampleSource && { seedSampleSource }),
     ...(result.nativeReport?.resolvedRule && { nativeRule: result.nativeReport.resolvedRule }),
     ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),
     ...(mismatch && sides.some(side => comparisonSelection(names[side]).bits) && {
@@ -974,10 +1001,13 @@ export async function traceComparisonDivergence(
     examinedSignals: selected.length,
     scope: {
       startFs: String(historyStart),
-      endFs: seed.startFs,
+      endFs: String(comparisonTime(seed)),
       sampling: result.digitalSampling,
+      ...(unverifiedUpstreamSamples > 0 && { unverifiedUpstreamSamples }),
     },
     complete:
+      seedSampleSource !== "reportAnchor" &&
+      unverifiedUpstreamSamples === 0 &&
       !result.issues.length &&
       !result.mappingIssues.length &&
       !alignment.clockGap &&

@@ -92,3 +92,33 @@ export async function mappedChangeOrders(
     throw Error("The mapped comparison transition is missing from the recorded signal.");
   return orders;
 }
+
+export async function orderedPortSample(source: CompareSource, endpoint: string, tick: bigint,
+  order: number | undefined, operation: AbortSignal) {
+  if (!source.meta.supportsOrderedHistory) return { reason: "orderedPortHistoryUnavailable" } as const;
+  if (tick < BigInt(source.meta.start) || tick > BigInt(source.meta.end))
+    return { reason: "portSampleOutsideRecording" } as const;
+  const descriptor = await findComparisonSignal(source.backend, endpoint);
+  if (!descriptor.supported || descriptor.real || descriptor.text)
+    return { reason: "unsupportedPortSample" } as const;
+  let held: string | undefined;
+  const values: string[] = [];
+  for await (const [time, raw] of readSignalEvents(source, descriptor, tick, tick, operation, true)) {
+    const value = digitalValue(raw, descriptor);
+    if (value === undefined) return { reason: "missingPortSample" } as const;
+    if (time < tick) {
+      held = value;
+      continue;
+    }
+    if (held === undefined && tick !== BigInt(source.meta.start)) return { reason: "missingPortSample" } as const;
+    if (value !== (values.at(-1) ?? held)) values.push(value);
+  }
+  if (order !== undefined) {
+    const value = order === 0 ? held : held === undefined ? undefined : values[order - 1];
+    return value === undefined ? { reason: "portSampleOrderUnavailable" } as const : { value, order };
+  }
+  const possible = new Set(held === undefined ? values : [held, ...values]);
+  if (possible.size > 1) return { reason: "ambiguousPortSampleOrder", values: [...possible] } as const;
+  const value = possible.values().next().value;
+  return value === undefined ? { reason: "missingPortSample" } as const : { value };
+}

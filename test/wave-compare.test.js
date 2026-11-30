@@ -814,6 +814,57 @@ test("Mixed-period gate declarations retain their source and separate sample tim
     [["tb.stable", "reference"], ["tb.gate_change", "reference"]]);
 });
 
+test("native divergence orders upstream evidence by aligned sample time", async () => {
+  const ns = value => String(value * 1000000);
+  const names = ["output", "a", "b", "fallback", "late"].map(name => "tb." + name);
+  const pairs = names.map(name => ({ reference: name, candidate: name }));
+  const difference = (pair, anchor, reference, candidate) => ({
+    pair, nativeCode: 510, startFs: ns(anchor), endFsExclusive: ns(anchor + 1),
+    candidateStartFs: ns(anchor - 1), candidateEndFsExclusive: ns(anchor),
+    referenceTick: String(reference ?? anchor), candidateTick: String(candidate ?? anchor - 1),
+    referenceSampleFs: reference === undefined ? undefined : ns(reference),
+    candidateSampleFs: candidate === undefined ? undefined : ns(candidate),
+    referenceValue: "0", candidateValue: "1",
+  });
+  const seed = difference(0, 8, 9, 9);
+  const rows = [difference(1, 1, 4, 7), difference(1, 2, 4, 6), difference(2, 3, 4, 5),
+    difference(3, 8), difference(4, 4, 4, 10)];
+  const recording = { start: "0", scale: "1ns" };
+  const sources = { reference: { meta: recording }, candidate: { meta: recording } };
+  const trace = async (side, { tick }) => {
+    assert.equal(tick, "9");
+    const nodes = [{ signal: 0, tick }];
+    const waveformBindings = { "0:": names[0] };
+    for (const row of rows) {
+      const signal = nodes.length;
+      nodes.push({ signal, tick: row[side === "reference" ? "referenceTick" : "candidateTick"],
+        value: side === "reference" ? "0" : "1" });
+      waveformBindings[signal + ":"] = names[row.pair];
+    }
+    return { context: { waveformBindings, temporalTrace: { nodes, coverage: { status: "resolvedWithinWindow" },
+      edges: nodes.slice(1).map(({ signal }) => ({ source: signal, target: 0, kind: "data" })) } } };
+  };
+  const result = { pairs, range: { startFs: "0", endFs: ns(15) }, options: {}, digitalSampling: "stable",
+    alignment: { mode: "time", candidateOffsetFs: ns(1) }, complete: true, issues: [], mappingIssues: [],
+    conditionExhaustions: [], differences: [seed], nativeReport: { pairTriggers: [[{ condition: true, cycle: true }]] } };
+  const compareNativeFanIn = async requested => ({ ...result,
+    differences: rows.filter(row => row.pair !== 3 || includeFallback).map(row => ({ ...row,
+      pair: requested.findIndex(pair => pair.reference === names[row.pair]),
+    })) });
+  let includeFallback = true;
+  const partial = await traceComparisonDivergence({ ...result, compareNativeFanIn }, sources, trace, operation());
+  assert.deepEqual(partial.upstream.map(row => [row.pair.reference, row.difference.startFs, row.comparisonTimeFs]),
+    [["tb.b", ns(3), ns(6)], ["tb.a", ns(2), ns(7)], ["tb.fallback", ns(8), ns(8)]]);
+  assert.equal(partial.earliestUpstream.pair.reference, "tb.b");
+  assert.equal(partial.scope.endFs, ns(10));
+  assert.equal(partial.scope.unverifiedUpstreamSamples, 1);
+  assert.equal(partial.upstream[2].sampleSource, "reportAnchor");
+  assert.equal(partial.complete, false);
+  includeFallback = false;
+  const verified = await traceComparisonDivergence({ ...result, compareNativeFanIn }, sources, trace, operation());
+  assert.equal(verified.complete, true);
+});
+
 test("ordered nCompare reports recover only uniquely recorded changes", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-nce-ordered-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -2514,6 +2565,30 @@ test("nCompare pairs continuous unequal periodic windows and preserves exhaustio
   assert.equal(imported.conditionExhaustions[0].window, 0);
   assert.equal(imported.firstDifference.window, 0);
   assert.deepEqual(imported.firstDifference.nativeOutOfWindowValues, [{ side: "reference", ...recorded }]);
+
+  const archive = path.join(directory, "archived.nce");
+  const left = path.join(directory, "reference.vcd");
+  const right = path.join(directory, "candidate.vcd");
+  await writeFile(archive, [
+    '100 "missing.ncr" 0 0',
+    '011 1 F `` "R" 20ns 20ns 0ns T 10ns 0ns 5ns T `G:"tb.gate"`',
+    '011 2 F `` "R" 20ns 20ns 0ns T 12ns 0ns 5ns T `S:"tb.gate"`',
+    "010 3 F F 1000 100 F F 0ns 0ns 1ns 1 360ns 400ns 2 2",
+    "010 4 F F 1000 100 F F 0ns 0ns 1ns 1 360ns 456ns 2 2",
+    "010 5 F F 1000 100 F F 0ns 0ns 0ns 1 360ns 400ns 2 2",
+    '500 "reference.vcd" "candidate.vcd" 1n 1n 1 1 4',
+    "510 390ns 389ns 10ns 10ns `/tb/q[1:0]` `/tb/q[1:0]` 3 1 2 00 10",
+    "510 390ns 389ns 11ns 11ns `/tb/q[1:0]` `/tb/q[1:0]` 3 1 2 00 10",
+    "510 390ns 389ns 66ns 66ns `/tb/q[1:0]` `/tb/q[1:0]` 4 1 2 00 10",
+    "510 390ns 390ns 5ns 5ns `/tb/q[1:0]` `/tb/q[1:0]` 5 1 2 00 10",
+  ].join("\n"));
+  const archiveEvidence = [{ side: "candidate", anchorFs: ns(389), anchorValue: "00", reportedValue: "10",
+    windowEndFs: ns(399), recordedFs: ns(455) }];
+  const archiveResult = (await runner.regressionInput(archive, left, right, operation())).result;
+  assert.deepEqual(archiveResult.firstDifference.nativeOutOfWindowValues, archiveEvidence);
+  assert.deepEqual(archiveResult.differences.map(row => row.nativeOutOfWindowValues),
+    [archiveEvidence, archiveEvidence, undefined, [{ ...archiveEvidence[0], anchorFs: ns(390), windowEndFs: ns(400) }]]);
+  assert.ok(archiveResult.differences.every(row => row.candidateSampleFs === undefined));
 });
 
 test("nCompare clock and period triggers retain the exhausted side and its local clock", async t => {

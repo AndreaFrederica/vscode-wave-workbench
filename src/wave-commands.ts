@@ -2196,7 +2196,7 @@ export function registerWaveCommands(
         );
       if (signals.length < 2 || signals.length > 32)
         throw Error("Select 2–32 dumped digital signals.");
-      const query = { signals, tick: String(cursorA), ...(recurring === true && { maxOnsetsPerSignal: 8 }) };
+      const query = { signals, tick: String(cursorA), ...(recurring === true && { maxOnsetsPerSignal: 8, onsetMode: "bits" }) };
       let summary = await traceUnknownSummary(viewer, query, AbortSignal.timeout(60000));
       type Cause = UnknownTraceSummary["possibleCauses"][number];
       type Item = vscode.QuickPickItem & {
@@ -2235,11 +2235,11 @@ export function registerWaveCommands(
             ? `Possible X pessimism · ${pessimism.observed.toUpperCase()} → ${pessimism.binaryCompletions.toUpperCase()} across binary completions`
             : firstUnknown === null ? "No X transition observed" : coverage?.reasons.join(", ") || "Observed X"),
           transition: firstUnknown,
-          children: onsets && onsets.length > 1 ? onsets.map(({ observed, error: onsetError }) => ({
+          children: onsets && onsets.length > 1 ? onsets.map(({ observed, error: onsetError, bitTraces }) => ({
             label: signal,
             description: [observed.tick, observed.changeOrder === undefined ? undefined : `change ${observed.changeOrder}`, observed.value]
               .filter(Boolean).join(" · "),
-            detail: onsetError,
+            detail: onsetError ?? bitTraces?.map(row => row.signal).join(", "),
             transition: observed,
             buttons: [faninButton],
           })) : undefined,

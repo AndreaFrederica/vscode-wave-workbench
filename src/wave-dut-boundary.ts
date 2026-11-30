@@ -4,11 +4,12 @@ import type { DesignSession } from "./kdb";
 import type { BackendProtocol } from "./shared/protocol";
 import {
   compareWaveforms, comparisonSignalIssue, findComparisonSignal,
-  type CompareSource, type ComparisonDifference,
+  femtosecondsPerTick, sameValue, type CompareSource, type ComparisonDifference,
 } from "./wave-compare";
-import type { ComparisonResult } from "./wave-compare-run";
+import { comparisonSettingsFor, nativeReportNeedsSample, type ComparisonResult } from "./wave-compare-run";
 import { comparisonSelection, packedBitCoverage, packedCoordinateLayouts } from "./wave-compare-project";
 import { label } from "./shared/signals";
+import { orderedPortSample } from "./wave-ordered-projection";
 
 type Side = "reference" | "candidate";
 type Scan = BackendProtocol["kdbPortLinks"]["result"];
@@ -35,10 +36,12 @@ export async function compareDutBoundary(
   scope: string,
   referenceScope: string,
   seed: { pair: Pair; difference: ComparisonDifference },
-  startFs: string,
+  traceRange: { startFs: string; endFs: string },
   upstream: {
     pair: Pair;
     difference: ComparisonDifference;
+    comparisonTimeFs: string;
+    sampleSource?: string;
     evidence: { side: Side; path: string[] }[];
   }[],
   operation: AbortSignal,
@@ -162,10 +165,13 @@ export async function compareDutBoundary(
         unmatched.push({ side, name, direction: port.direction, reason: "unresolvedPackedPort", error: String(error) });
       }
     }
-  const { pairRules: _rules, analog: _analog, ...settings } = result.options;
+  const { options, alignment, digitalSampling } = comparisonSettingsFor(result, seed.difference.pair);
+  const { pairRules: _rules, analog: _analog, ncompareTimeCheck: _check, ...settings } = options;
+  const { startFs, endFs } = traceRange;
   const comparison = pairs.length ? await compareWaveforms(
     sources.reference, sources.candidate,
-    { ...settings, pairs, startFs, endFs: seed.difference.startFs },
+    { ...settings, pairs, startFs, endFs,
+      ...(alignment.mode === "time" && { candidateOffsetFs: alignment.candidateOffsetFs }) },
     operation,
   ) : undefined;
   const atPort = (side: Side, signal: string, port: string) => {
@@ -191,6 +197,7 @@ export async function compareDutBoundary(
   const firstByPort = new Map<number, {
     difference: ComparisonDifference;
     linkedDifference?: ComparisonDifference;
+    upstreamSample?: { referenceFs: string; candidateFs: string; comparisonTimeFs: string };
   }>();
   const overlaps = (left: ComparisonDifference, right: ComparisonDifference) =>
     left.startFs === right.startFs ||
@@ -199,38 +206,137 @@ export async function compareDutBoundary(
   for (const difference of comparison?.differences ?? []) {
     const port = pairs[difference.pair];
     const match = firstByPort.get(difference.pair) ?? { difference };
-    if (!match.linkedDifference && upstream.some(item =>
+    const observed = !match.linkedDifference && upstream.find(item =>
       overlaps(item.difference, difference) &&
       sides.every(side => atPort(side, item.pair[side], port[side])) &&
-      item.evidence.some(({ side, path }) => path.length > 1 && atPort(side, path[0], port[side]))))
+      item.evidence.some(({ side, path }) => path.length > 1 && atPort(side, path[0], port[side])));
+    if (observed) {
       match.linkedDifference = difference;
+      const { referenceSampleFs, candidateSampleFs } = observed.difference;
+      if (observed.sampleSource === "verifiedSample" && referenceSampleFs !== undefined && candidateSampleFs !== undefined)
+        match.upstreamSample = { referenceFs: referenceSampleFs, candidateFs: candidateSampleFs,
+          comparisonTimeFs: observed.comparisonTimeFs };
+    }
     firstByPort.set(difference.pair, match);
   }
-  const changes = [...firstByPort].map(([index, { difference, linkedDifference }]) => ({
+  const changes = [...firstByPort].map(([index, { difference, linkedDifference, upstreamSample }]) => ({
     ...pairs[index], difference, linked: linkedDifference !== undefined,
     linkedDifference: linkedDifference === difference ? undefined : linkedDifference,
+    ...(upstreamSample && { upstreamSample }),
   }));
+  const scale = (side: Side) => femtosecondsPerTick(sources[side].meta.scale);
+  const explicitOrder = digitalSampling === "ordered" && seed.difference.changeOrders !== undefined;
+  const referenceSampleFs = seed.difference.referenceSampleFs ??
+    (explicitOrder ? String(BigInt(seed.difference.referenceTick) * scale("reference")) : undefined);
+  const candidateSampleFs = seed.difference.candidateSampleFs ??
+    (explicitOrder ? String(BigInt(seed.difference.candidateTick) * scale("candidate")) : undefined);
+  const differentSampleTimes = alignment.mode === "time" && referenceSampleFs !== undefined && candidateSampleFs !== undefined &&
+    BigInt(referenceSampleFs) !== BigInt(candidateSampleFs) + BigInt(alignment.candidateOffsetFs ?? "0");
+  const orderedSampleTimes = alignment.mode === "time" && digitalSampling === "ordered" &&
+    referenceSampleFs !== undefined && candidateSampleFs !== undefined;
+  const portMatches = (item: Pair, port: Pair) =>
+    sides.every(side => item[side] === port[side] || item[side] === physicalNames[side].get(port[side]));
+  const sampleTime = (difference: ComparisonDifference, side: Side) => {
+    const time = side === "reference" ? difference.referenceSampleFs : difference.candidateSampleFs;
+    if (time !== undefined || !orderedSampleTimes || !difference.changeOrders) return time;
+    const tick = side === "reference" ? difference.referenceTick : difference.candidateTick;
+    return String(BigInt(tick) * scale(side));
+  };
+  const sampledUpstream = (port: Pair) => upstream.find(item => portMatches(item.pair, port) &&
+    sampleTime(item.difference, "reference") === referenceSampleFs && sampleTime(item.difference, "candidate") === candidateSampleFs &&
+    item.evidence.some(({ side, path }) => path.length > 1 && atPort(side, path[0], port[side])));
+  const sampled = differentSampleTimes && digitalSampling === "stable" && pairs.length ? await compareWaveforms(
+    sources.reference, sources.candidate,
+    { pairs, startFs: referenceSampleFs, endFs: referenceSampleFs,
+      candidateOffsetFs: String(BigInt(referenceSampleFs) - BigInt(candidateSampleFs)), digitalSampling: "stable",
+      ignoreX: settings.ignoreX, ignoreZ: settings.ignoreZ, stateMap: settings.stateMap },
+    operation,
+  ) : undefined;
+  const sampledChanges = (sampled?.differences ?? []).map(difference => {
+    const port = pairs[difference.pair];
+    const observed = sampledUpstream(port);
+    return { ...port, referenceValue: difference.referenceValue, candidateValue: difference.candidateValue,
+      linked: observed?.difference.referenceValue === difference.referenceValue &&
+        observed.difference.candidateValue === difference.candidateValue,
+      orders: undefined as { reference?: number; candidate?: number } | undefined };
+  });
+  const sampleIssues: { port: typeof pairs[number]; side?: Side; reason: string; values?: readonly string[] }[] =
+    sampled?.issues.map(({ pair, ...issue }) => ({ ...issue, port: pairs[pair] })) ?? [];
+  if (orderedSampleTimes) {
+    for (const port of pairs) {
+      const observed = sampledUpstream(port);
+      const owned = portMatches(seed.pair, port) ? seed.difference : observed?.difference;
+      const [reference, candidate] = await Promise.all(sides.map(async side => {
+        const time = BigInt(side === "reference" ? referenceSampleFs : candidateSampleFs);
+        const resolution = scale(side);
+        if (time % resolution) return { reason: "portSampleBetweenTicks" } as const;
+        const order = owned?.changeOrders?.[side];
+        try {
+          const sample = await orderedPortSample(sources[side], port[side], time / resolution, order, operation);
+          const expected = side === "reference" ? owned?.referenceValue : owned?.candidateValue;
+          if (order !== undefined && sample.value !== undefined && sample.value !== expected)
+            return { reason: "portSampleValueMismatch" } as const;
+          return sample;
+        } catch (error) {
+          operation.throwIfAborted();
+          const reason = error instanceof Error ? comparisonSignalIssue(error) : undefined;
+          return { reason: reason ?? "portSampleReadFailed" } as const;
+        }
+      }));
+      for (const [side, sample] of [["reference", reference], ["candidate", candidate]] as const)
+        if ("reason" in sample && sample.reason) sampleIssues.push({ port, side, reason: sample.reason,
+          ...("values" in sample && { values: sample.values }) });
+      if (!("value" in reference) || reference.value === undefined || !("value" in candidate) || candidate.value === undefined) continue;
+      if (reference.value.length !== candidate.value.length) {
+        sampleIssues.push({ port, reason: "incompatibleSignal" });
+        continue;
+      }
+      if (!sameValue(reference.value, candidate.value, settings)) {
+        const orders = reference.order !== undefined || candidate.order !== undefined
+          ? { reference: reference.order, candidate: candidate.order } : undefined;
+        sampledChanges.push({ ...port, referenceValue: reference.value, candidateValue: candidate.value,
+          linked: observed?.difference.referenceValue === reference.value && observed.difference.candidateValue === candidate.value,
+          orders });
+      }
+    }
+  }
   const input = changes.filter(({ direction }) => direction === "input");
   const inout = changes.filter(({ direction }) => direction === "inout");
+  const sampledInput = sampledChanges.filter(({ direction }) => direction === "input");
   const sourcePorts = pairs.filter(({ direction }) => direction !== "output");
   const tracesInternal = upstream.some(({ pair }) => sides.every(side =>
     pair[side].startsWith(scopes[side] + ".") &&
     !portsBySide[side].has(portName(side, pair[side]))));
-  const inputCoverage = !!sourcePorts.length && !!comparison?.range &&
-    !scans.some(({ partial }) => partial) && !unmatched.some(port => port.direction !== "output") &&
-    !mappingIssues.length &&
+  const timedSeed = !nativeReportNeedsSample(result, seed.difference.pair) || seed.difference.candidateSampleFs !== undefined;
+  const coveredTime = alignment.mode === "cycle" || comparison?.range?.startFs === traceRange.startFs &&
+    comparison?.range?.endFs === traceRange.endFs;
+  const portCoverage = !!sourcePorts.length && !scans.some(({ partial }) => partial) &&
+    !unmatched.some(port => port.direction !== "output") && !mappingIssues.length;
+  const inputCoverage = portCoverage && !!comparison?.range && timedSeed && coveredTime &&
     !!comparison && !comparison.truncated && !comparison.alignment.clockGap &&
     !comparison.issues.some(({ pair }) => pairs[pair].direction !== "output");
+  const attemptedSamples = differentSampleTimes || orderedSampleTimes;
+  const sampledInputCoverage = portCoverage && (orderedSampleTimes || !!sampled?.range && !sampled.truncated) &&
+    !sampleIssues.some(({ port }) => port.direction !== "output");
   const assessment = input.some(({ linked }) => linked) ? "tracedInputDifference"
+    : sampledInput.some(({ linked }) => linked) ? "tracedSampledInputDifference"
     : input.length ? "inputDifferenceObserved"
+    : sampledInput.length ? "sampledInputDifferenceObserved"
     : inout.length ? "inoutDifferenceObserved"
-    : tracesInternal && inputCoverage ? "internalDivergenceWithMatchingInputs"
+    : sampledChanges.some(({ direction }) => direction === "inout") ? "sampledInoutDifferenceObserved"
+    : tracesInternal && inputCoverage && (!attemptedSamples || sampledInputCoverage) ? "internalDivergenceWithMatchingInputs"
     : tracesInternal ? "internalDivergenceWithPartialInputCoverage"
     : "inconclusive";
   return {
     scope, referenceScope, assessment, inputCoverage, changes, unmatched, mappingIssues, coordinateCoverage,
     sampling: comparison?.digitalSampling,
     range: comparison?.range,
+    traceRange: { startFs, endFs },
+    ...(attemptedSamples && { sampled: { referenceFs: referenceSampleFs, candidateFs: candidateSampleFs,
+      changes: sampledChanges, inputCoverage: sampledInputCoverage,
+      issues: sampleIssues,
+      ...(digitalSampling !== "stable" && !orderedSampleTimes && { reason: "sampledPortOrderUnverified" }),
+    } }),
     scans: scans.map(({ side, ports, partial, error }) => ({ side, ports: ports.length, partial, error })),
     issues: comparison?.issues.map(({ pair, ...issue }) => ({ ...issue, port: pairs[pair] })) ?? [],
     truncated: comparison?.truncated ?? false,

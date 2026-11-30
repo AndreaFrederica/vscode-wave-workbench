@@ -18,7 +18,10 @@ import type { AnalysisDesign } from "./wave-analysis-design";
 import { createTraceGraphs } from "./wave-analysis-graphs";
 import { createTraceTool } from "./wave-analysis-trace-tool";
 import { firstUnknown, unknownOnsets, unknownPessimism, unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
-import { traceSignalScope, type staticTraceCoverage, type VideTrace } from "./rtl-trace";
+import { declaredSignalName, traceSignalScope, type staticTraceCoverage, type VideTrace } from "./rtl-trace";
+import { tracePackedSelection } from "./rtl-trace-observations";
+import { findSignal } from "./signal-lookup";
+import { mappedChangeOrders } from "./wave-ordered-projection";
 import type { ObservedContext } from "./wave-analysis-observations";
 import { contentionByTimeRange, type createXCausePages } from "./wave-x-causes";
 import { readExecutionEvidence } from "./rtl-execution";
@@ -52,7 +55,8 @@ export type UnknownTraceSummary = {
   symptoms: (UnknownTraceEvidence & {
     signal: string;
     firstUnknown?: UnknownOnset | null;
-    onsets?: (UnknownTraceEvidence & { observed: UnknownOnset })[];
+    onsets?: (UnknownTraceEvidence & { observed: UnknownOnset;
+      bitTraces?: (UnknownTraceEvidence & { signal: string; changeOrder?: number })[] })[];
     truncated?: boolean;
   })[];
   possibleCauses: ReportedUnknownCause[];
@@ -291,7 +295,8 @@ export function createAnalysisTools<V extends AnalysisView>(
       return unknownFanin(trace, mode === "active");
     }
     if (name === "wave_trace_x_summary") {
-      const { signals, maxOnsetsPerSignal, resumeFrom, ...traceArgs } = args;
+      const { signals, maxOnsetsPerSignal, resumeFrom, onsetMode = "signal", ...traceArgs } = args;
+      if (onsetMode !== "signal" && onsetMode !== "bits") throw Error("Choose signal or bit X onsets.");
       if (
         !Array.isArray(signals) ||
         !signals.length ||
@@ -325,19 +330,45 @@ export function createAnalysisTools<V extends AnalysisView>(
         if (resumeFrom !== undefined && !positions.has(signal)) continue;
         operation.throwIfAborted();
         try {
+          const descriptor = onsetMode === "bits" ? await findSignal(viewer.backend, signal, ".") : undefined;
+          const vector = descriptor && descriptor.width > 1;
+          const range = vector ? tracePackedSelection(descriptor).range : undefined;
+          if (vector && (!range || Math.abs(range[0] - range[1]) + 1 !== descriptor.width))
+            throw Error("Bit onset tracing requires a known packed range.");
           const onsets: NonNullable<UnknownTraceSummary["symptoms"][number]["onsets"]> = [];
           let truncated = false;
-          for await (const observed of unknownOnsets(viewer, signal, traceArgs.from as string | undefined,
-            String(traceArgs.tick), operation, positions.get(signal))) {
+          for await (const observed of unknownOnsets(viewer, descriptor ?? signal, traceArgs.from as string | undefined,
+            String(traceArgs.tick), operation, positions.get(signal), "x", onsetMode === "bits")) {
             if (onsets.length === limit) {
               truncated = true;
               nextOnsets.push({ signal, tick: observed.tick, changeOrder: observed.changeOrder });
               break;
             }
             try {
-              const found = await traceUnknownAt({ ...traceArgs, signal }, observed);
-              onsets.push({ observed, coverage: found.trace.context?.temporalTrace?.coverage, pessimism: found.pessimism });
-              for (const cause of found.candidates) {
+              const bitSignals = range ? Array.from(observed.value).flatMap((value, offset) =>
+                value === "x" && observed.previous?.[offset] !== "x" ?
+                  [`${declaredSignalName(signal)}[${range[0] + offset * Math.sign(range[1] - range[0])}]`] : []) : undefined;
+              const orders = bitSignals && observed.changeOrder !== undefined
+                ? await mappedChangeOrders(viewer, signal, bitSignals, observed.tick, observed.changeOrder, operation) : undefined;
+              const traces: (UnknownTraceEvidence & { signal: string; changeOrder?: number })[] = [];
+              const candidates = [];
+              for (const [index, target] of (bitSignals ?? [signal]).entries()) {
+                const changeOrder = bitSignals ? orders?.[index] : observed.changeOrder;
+                try {
+                  const found = await traceUnknownAt({ ...traceArgs, signal: target }, { ...observed, changeOrder });
+                  traces.push({ signal: target, changeOrder, coverage: found.trace.context?.temporalTrace?.coverage,
+                    pessimism: found.pessimism });
+                  candidates.push(...found.candidates);
+                } catch (error) {
+                  operation.throwIfAborted();
+                  if (!bitSignals) throw error;
+                  traces.push({ signal: target, changeOrder, error: error instanceof Error ? error.message : String(error) });
+                }
+              }
+              const weakest = traces.find(row => row.coverage?.status !== "resolvedWithinWindow") ?? traces[0];
+              onsets.push({ observed, coverage: weakest?.coverage, error: traces.find(row => row.error)?.error,
+                ...(bitSignals ? { bitTraces: traces } : { pessimism: traces[0]?.pessimism }) });
+              for (const cause of candidates) {
                 if (!cause.signal) continue;
                 const { instance, tick, value, changeOrder, kind } = cause;
                 const key = JSON.stringify([instance, cause.signal, tick, value, changeOrder]);
@@ -360,7 +391,7 @@ export function createAnalysisTools<V extends AnalysisView>(
           symptoms.push({
             signal, firstUnknown: first?.observed ?? null,
             coverage: first?.coverage, pessimism: first?.pessimism, error: first?.error,
-            ...(maxOnsetsPerSignal !== undefined && { onsets, truncated }),
+            ...(maxOnsetsPerSignal !== undefined || onsetMode === "bits" ? { onsets, truncated } : {}),
           });
         } catch (error) {
           operation.throwIfAborted();

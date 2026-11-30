@@ -9388,7 +9388,7 @@ type ComparisonOutput = Omit<GroupResult, "digitalSampling"> & {
     text: string;
   }[];
   groups?: (Pick<GroupResult, "range" | "candidateRange" | "windows" | "alignment" |
-    "options" | "digitalSampling"> & { firstPair: number; pairCount: number })[];
+    "options" | "digitalSampling"> & { firstPair: number; pairCount: number; complete?: boolean })[];
 };
 
 export async function compareWaveforms(
@@ -9626,7 +9626,7 @@ export async function compareWaveforms(
       for (let pair = 0; pair < partial.pairs.length; pair++) reverseReportGroups.set(firstPair + pair, firstPair);
     if (pairsSeparateGateAndCycle(group))
       for (let pair = 0; pair < partial.pairs.length; pair++) reverseExhaustionGroups.set(firstPair + pair, firstPair);
-    groups.push({ firstPair, pairCount: partial.pairs.length, range: partial.range,
+    groups.push({ firstPair, pairCount: partial.pairs.length, complete: partial.complete, range: partial.range,
       candidateRange: partial.candidateRange, windows: partial.windows, alignment: partial.alignment,
       digitalSampling: partial.digitalSampling, options: partial.options });
     for (const row of partial.differences) differences.push({ ...row, pair: row.pair + firstPair });

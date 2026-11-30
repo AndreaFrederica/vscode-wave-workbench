@@ -13,8 +13,9 @@ import {
 } from "./verification-events";
 import { femtosecondsPerTick } from "./wave-compare";
 import { parseComparisonOptions, type ComparisonOptions } from "./wave-compare-project";
-import { comparisonSettingsFor, nativeReportNeedsSample, type createComparisonRunner } from "./wave-compare-run";
+import { comparisonSettingsFor, nativeReportNeedsSample, type ComparisonResult, type createComparisonRunner } from "./wave-compare-run";
 import type { createComparisonTracer } from "./wave-divergence";
+import type { compareDutBoundary } from "./wave-dut-boundary";
 import { correlateRegressionChanges, mapRegressionSource, sourceWithinResolved } from "./regression-source-changes";
 
 const referenceIssues = ["missingReferenceRun", "ambiguousReferenceRun", "unavailableReferenceWaveform"] as const;
@@ -57,6 +58,7 @@ export type Triage = Awaited<ReturnType<typeof triageVerificationRegression>>;
 type Failure = Group["failures"][number];
 type Compare = Pick<ReturnType<typeof createComparisonRunner>, "regressionInput" | "prepareNativeTrace">;
 type Trace = ReturnType<typeof createComparisonTracer>;
+type DutBoundary = Awaited<ReturnType<typeof compareDutBoundary>>;
 export const regressionGroupRunLimit = 8;
 
 function dutLocation(scope: string | undefined, instances: (string | undefined)[]) {
@@ -78,12 +80,40 @@ export function failureTime(event: VerificationEvent, scaleFs?: bigint) {
   return tick === undefined || scale === undefined ? undefined : BigInt(tick) * scale;
 }
 
+function indexRegressionDifferences(result: ComparisonResult, operation: AbortSignal) {
+  const scale = femtosecondsPerTick(result.candidate.scale);
+  type Entry = { row: ComparisonResult["differences"][number]; index: number; time: bigint };
+  let earliest: Entry | undefined;
+  let unresolvedNativeSamples = 0;
+  const bySignal = new Map<string, Entry>();
+  for (const [index, row] of result.differences.entries()) {
+    operation.throwIfAborted();
+    if (row.nativeOutOfWindowValues?.length ||
+        nativeReportNeedsSample(result, row.pair) && row.candidateSampleFs === undefined) {
+      unresolvedNativeSamples++;
+      continue;
+    }
+    const { alignment } = comparisonSettingsFor(result, row.pair);
+    const time = row.candidateSampleFs !== undefined ? BigInt(row.candidateSampleFs)
+      : alignment.mode === "cycle" ? BigInt(row.candidateTick) * scale
+      : row.candidateStartFs !== undefined ? BigInt(row.candidateStartFs)
+      : BigInt(row.startFs) - BigInt(alignment.candidateOffsetFs ?? "0");
+    const entry = { row, index, time };
+    if (!earliest || time < earliest.time) earliest = entry;
+    const signal = result.pairs[row.pair].candidate;
+    const first = bySignal.get(signal);
+    if (!first || time < first.time) bySignal.set(signal, entry);
+  }
+  return { earliest, bySignal, unresolvedNativeSamples };
+}
+
 export async function diagnoseRegressionFailure(
   triage: Omit<Triage, "groups" | "gaps">,
   failure: Failure,
   compare: Compare,
   trace: Trace,
   operation: AbortSignal,
+  indexDifferences = indexRegressionDifferences,
 ) {
   operation.throwIfAborted();
   const run = triage.runs.find(({ name }) => name === failure.run)!;
@@ -99,26 +129,15 @@ export async function diagnoseRegressionFailure(
   const input = await compare.regressionInput(run.comparison, referenceProject, run.project, operation);
   if (!input) return { evidence, ...timing, reason: "comparisonRunMismatch" };
   const { result } = input;
-  const candidateScale = femtosecondsPerTick(result.candidate.scale);
   const signals = new Set(event.signals);
-  let unresolvedNativeSamples = 0;
-  const eligible = result.differences.flatMap((row, index) => {
-    if (row.nativeOutOfWindowValues?.length ||
-        nativeReportNeedsSample(result, row.pair) && row.candidateSampleFs === undefined) {
-      unresolvedNativeSamples++;
-      return [];
-    }
-    const { alignment } = comparisonSettingsFor(result, row.pair);
-    const time = row.candidateSampleFs !== undefined ? BigInt(row.candidateSampleFs)
-      : alignment.mode === "cycle"
-      ? BigInt(row.candidateTick) * candidateScale
-      : (row.candidateStartFs === undefined
-        ? BigInt(row.startFs) - BigInt(alignment.candidateOffsetFs ?? "0")
-        : BigInt(row.candidateStartFs));
-    return time <= cutoff ? [{ row, index, time }] : [];
-  }).sort((left, right) => left.time < right.time ? -1 : left.time > right.time ? 1 : 0);
-  const matched = eligible.find(({ row }) => signals.has(result.pairs[row.pair].candidate));
-  const selection = matched ?? eligible[0];
+  const { earliest, bySignal, unresolvedNativeSamples } = indexDifferences(result, operation);
+  let matched: typeof earliest;
+  for (const signal of signals) {
+    const entry = bySignal.get(signal);
+    if (entry && entry.time <= cutoff && (!matched || entry.time < matched.time ||
+        entry.time === matched.time && entry.index < matched.index)) matched = entry;
+  }
+  const selection = matched ?? (earliest && earliest.time <= cutoff ? earliest : undefined);
   const { candidateRange } = result;
   const signalGroups = result.groups?.filter(group =>
     result.pairs.slice(group.firstPair, group.firstPair + group.pairCount).some(pair => signals.has(pair.candidate)));
@@ -137,6 +156,7 @@ export async function diagnoseRegressionFailure(
     candidateRange,
     ...(result.windows && { windows: result.windows }),
     ...(result.groups && { groups: result.groups }),
+    ...(result.nativeSampleReplay && { nativeSampleReplay: result.nativeSampleReplay }),
     ...(unresolvedNativeSamples > 0 && { unresolvedNativeSamples }),
     ...(result.differences.some(row => row.nativeOutOfWindowValues?.length) && {
       nativeOutOfWindowValues: result.differences.flatMap((row, difference) =>
@@ -194,8 +214,7 @@ export async function diagnoseRegressionFailure(
   }
 }
 
-export function regressionGroupRepresentatives(triage: Triage, group: Group) {
-  const firstByRun = new Map<string, { failure: Failure; time?: bigint }>();
+function* timedGroupFailures(triage: Triage, group: Group) {
   const scales = new Map(triage.runs.map(({ name, scale }) => {
     try {
       return [name, scale ? femtosecondsPerTick(scale) : undefined] as const;
@@ -203,8 +222,13 @@ export function regressionGroupRepresentatives(triage: Triage, group: Group) {
       return [name, undefined] as const;
     }
   }));
-  for (const failure of group.failures) {
-    const time = failureTime(failure.event, scales.get(failure.run));
+  for (const failure of group.failures)
+    yield { failure, time: failureTime(failure.event, scales.get(failure.run)) };
+}
+
+export function regressionGroupRepresentatives(triage: Triage, group: Group) {
+  const firstByRun = new Map<string, { failure: Failure; time?: bigint }>();
+  for (const { failure, time } of timedGroupFailures(triage, group)) {
     const previous = firstByRun.get(failure.run);
     if (!previous || (time !== undefined && (previous.time === undefined || time < previous.time)))
       firstByRun.set(failure.run, { failure, time });
@@ -222,6 +246,7 @@ export async function diagnoseRegressionGroup(
 ) {
   const firstByRun = regressionGroupRepresentatives(triage, group);
   const runs = [];
+  const supplementalRuns = new Set<string>();
   const changes = new Map<string, {
     file: string;
     fingerprint: string;
@@ -238,15 +263,58 @@ export async function diagnoseRegressionGroup(
     }[];
   }>();
   const pending = triage.runs.filter(({ name }) => firstByRun.has(name));
+  const dutReports = new Map<string, DutBoundary>();
   for (const run of pending.slice(0, maxRuns)) {
     operation.throwIfAborted();
     const { failure } = firstByRun.get(run.name)!;
     const row = { run: run.name, seed: run.seed, record: failure.event.record };
     try {
-      const report = await diagnoseRegressionFailure(triage, failure, compare, trace, operation);
+      let opened: ReturnType<Compare["regressionInput"]> | undefined;
+      const runComparison: Compare = {
+        regressionInput: (...args) => opened ??= compare.regressionInput(...args),
+        prepareNativeTrace: (...args) => compare.prepareNativeTrace(...args),
+      };
+      let indexed: ReturnType<typeof indexRegressionDifferences> | undefined;
+      const index = (result: ComparisonResult, signal: AbortSignal) => indexed ??= indexRegressionDifferences(result, signal);
+      let report = await diagnoseRegressionFailure(triage, failure, runComparison, trace, operation, index);
+      let diagnosedRecord = row.record;
+      let firstFailure: { reason: string; candidateFailureFs?: string; comparisonCoverage?: unknown } | undefined;
+      let supplementalRecords: number[] | undefined;
+      let supplementalTraceError: string | undefined;
+      if ("reason" in report && ["failureOutsideComparison", "unresolvedComparisonSamples", "noDifferenceAtOrBeforeFailure"]
+        .includes(report.reason)) {
+        firstFailure = { reason: report.reason,
+          candidateFailureFs: "candidateFailureFs" in report ? report.candidateFailureFs : undefined,
+          comparisonCoverage: "coverage" in report ? report.coverage : undefined };
+        const firstTime = firstByRun.get(run.name)!.time;
+        const earliest = indexed?.earliest?.time;
+        const later: { failure: Failure; time: bigint }[] = [];
+        if (firstTime !== undefined && earliest !== undefined) {
+          for (const { failure: other, time } of timedGroupFailures(triage, group)) {
+            operation.throwIfAborted();
+            if (other.run === run.name && time !== undefined && time > firstTime && time >= earliest)
+              later.push({ failure: other, time });
+          }
+        }
+        later.sort((left, right) => left.time < right.time ? -1 : left.time > right.time ? 1 : 0);
+        supplementalRecords = [];
+        for (const { failure: other } of later) {
+          supplementalRecords.push(other.event.record);
+          const attempt = await diagnoseRegressionFailure(triage, other, runComparison, trace, operation, index);
+          if ("divergence" in attempt) {
+            report = attempt;
+            diagnosedRecord = other.event.record;
+            supplementalRuns.add(run.name);
+            break;
+          }
+          if ("traceError" in attempt) supplementalTraceError ??= attempt.traceError;
+        }
+      }
+      const supplemental = supplementalRecords?.length ? { firstFailure, supplementalRecords,
+        ...(supplementalTraceError && { supplementalTraceError }) } : {};
       if (!("divergence" in report)) {
         runs.push({
-          ...row,
+          ...row, ...supplemental,
           reason: "reason" in report ? report.reason : report.traceError,
           candidateFailureFs: "candidateFailureFs" in report ? report.candidateFailureFs : undefined,
           comparisonCoverage: "coverage" in report ? report.coverage : undefined,
@@ -254,11 +322,16 @@ export async function diagnoseRegressionGroup(
         continue;
       }
       const { matches, ...sourceCoverage } = report.designChanges;
+      if ("dutBoundary" in report.divergence && "inputCoverage" in report.divergence.dutBoundary)
+        dutReports.set(run.name, report.divergence.dutBoundary);
       runs.push({
-        ...row, candidateFailureFs: report.candidateFailureFs,
+        ...row, ...supplemental, ...(diagnosedRecord !== row.record && { diagnosedRecord }),
+        candidateFailureFs: report.candidateFailureFs,
         selected: report.selected, comparisonCoverage: report.coverage,
         ...("nativeRule" in report.divergence && { nativeRule: report.divergence.nativeRule }),
         earliestUpstream: report.divergence.earliestUpstream,
+        ...("scope" in report.divergence && { traceScope: report.divergence.scope }),
+        ...("seedSampleSource" in report.divergence && { seedSampleSource: report.divergence.seedSampleSource }),
         ...("waveformRanking" in report.divergence && { waveformRanking: report.divergence.waveformRanking }),
         ...("dutBoundary" in report.divergence && { dutBoundary: report.divergence.dutBoundary }),
         traceComplete: report.divergence.complete, traceIssues: report.divergence.issues,
@@ -271,7 +344,7 @@ export async function diagnoseRegressionGroup(
         const instances = [...new Set(evidence.map(({ instance }) => instance))];
         const scope = run.dutScope ?? triage.dutScope;
         entry.reports.push({
-          ...row, candidate: hunk.candidate, paths,
+          ...row, record: diagnosedRecord, candidate: hunk.candidate, paths,
           instances: instances.filter((instance): instance is string => instance !== undefined),
           origins: [...new Set(evidence.map(({ support }) => support))],
           dutLocation: dutLocation(scope, instances),
@@ -283,13 +356,67 @@ export async function diagnoseRegressionGroup(
       runs.push({ ...row, reason: String(error) });
     }
   }
+  const dutAttribution = pending.some(run => run.dutScope ?? triage.dutScope)
+    ? summarizeDutAttribution(pending, dutReports, supplementalRuns) : undefined;
   return {
     key: group.key, label: group.label, totalFailures: group.failures.length,
     runs, omittedRuns: pending.slice(maxRuns).map(({ name }) => name),
+    ...(dutAttribution && { dutAttribution }),
     changes: [...changes.values()].map(change => ({
       ...change, runCount: new Set(change.reports.map(({ run }) => run)).size,
       seedCount: new Set(change.reports.map(({ seed }) => seed)).size,
     })).sort((left, right) => right.runCount - left.runCount || right.seedCount - left.seedCount),
+  };
+}
+
+function summarizeDutAttribution(runs: Pick<RegressionRun, "name" | "seed">[], reports: Map<string, DutBoundary>,
+  supplementalRuns: Set<string>) {
+  const assessments = new Map<DutBoundary["assessment"], string[]>();
+  type InputPort = { reference: string; candidate: string; direction: "input" | "inout" };
+  type Observation = { continuous?: "linked" | "observed"; sampled?: "linked" | "observed" };
+  const inputPorts = new Map<string, InputPort & { reports: (Observation & { run: string; seed: string })[] }>();
+  const partialInputRuns: string[] = [];
+  const unresolvedRuns: string[] = [];
+  for (const run of runs) {
+    const boundary = reports.get(run.name);
+    if (!boundary) {
+      unresolvedRuns.push(run.name);
+      continue;
+    }
+    const matching = assessments.get(boundary.assessment) ?? [];
+    matching.push(run.name);
+    assessments.set(boundary.assessment, matching);
+    if (!boundary.inputCoverage || boundary.sampled?.inputCoverage === false) partialInputRuns.push(run.name);
+    const observations = new Map<string, Observation & { port: InputPort }>();
+    for (const [kind, changes] of [["continuous", boundary.changes], ["sampled", boundary.sampled?.changes ?? []]] as const) {
+      for (const { reference, candidate, direction, linked } of changes) {
+        if (direction === "output") continue;
+        const key = JSON.stringify([reference, candidate, direction]);
+        const entry = observations.get(key) ?? { port: { reference, candidate, direction } };
+        entry[kind] = linked || entry[kind] === "linked" ? "linked" : "observed";
+        observations.set(key, entry);
+      }
+    }
+    for (const [key, { port, ...evidence }] of observations) {
+      const entry = inputPorts.get(key) ?? { ...port, reports: [] };
+      entry.reports.push({ run: run.name, seed: run.seed, ...evidence });
+      inputPorts.set(key, entry);
+    }
+  }
+  const [onlyAssessment] = assessments.keys();
+  const complete = unresolvedRuns.length === 0 && partialInputRuns.length === 0 && supplementalRuns.size === 0 &&
+    !assessments.has("inconclusive");
+  return {
+    totalRuns: runs.length, assessedRuns: reports.size, complete, unresolvedRuns, partialInputRuns,
+    ...(supplementalRuns.size && { supplementalRuns: [...supplementalRuns] }),
+    assessments: [...assessments].map(([assessment, runs]) => ({ assessment, runs })),
+    ...(complete && assessments.size === 1 && { commonAssessment: onlyAssessment }),
+    inputPorts: [...inputPorts.values()].map(port => {
+      const linked = port.reports.filter(row => row.continuous === "linked" || row.sampled === "linked");
+      return { ...port, runCount: port.reports.length, seedCount: new Set(port.reports.map(row => row.seed)).size,
+        linkedRunCount: linked.length, linkedSeedCount: new Set(linked.map(row => row.seed)).size };
+    }).sort((left, right) => right.linkedSeedCount - left.linkedSeedCount || right.linkedRunCount - left.linkedRunCount ||
+      right.runCount - left.runCount || right.seedCount - left.seedCount),
   };
 }
 

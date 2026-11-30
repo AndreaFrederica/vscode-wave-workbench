@@ -7695,6 +7695,7 @@ const nativeMultiWindowFixture = process.env.WAVE_TEST_NATIVE_MULTI_WINDOW_RANKI
 const nativePairGroupsFixture = process.env.WAVE_TEST_NATIVE_PAIR_GROUP_RANKING;
 const nativeStrobeSampleFixture = process.env.WAVE_TEST_NATIVE_STROBE_SAMPLES;
 const nativeFutureValueFixture = process.env.WAVE_TEST_NATIVE_FUTURE_VALUES;
+const nativePartialReplayFixture = process.env.WAVE_TEST_NATIVE_PARTIAL_REPLAY;
 const nativeOrderedFutureFixture = process.env.WAVE_TEST_NATIVE_ORDERED_FUTURE_VALUES;
 const nativeDurationRankingFixture = process.env.WAVE_TEST_NATIVE_DURATION_RANKING;
 const nativeInactiveTailFixture = process.env.WAVE_TEST_NATIVE_INACTIVE_TAIL;
@@ -7732,6 +7733,157 @@ test("Regression diagnosis binds native comparison inputs and selects by verifie
   assert.equal(missing.reason, "unresolvedComparisonSamples");
   assert.equal(missing.coverage.unresolvedNativeSamples, 1);
   assert.equal(wrong.reason, "comparisonRunMismatch");
+});
+
+test("Regression groups retain the first failure and diagnose a later one with verified samples", {
+  skip: !nativeRegressionFixture,
+}, () => {
+  const workspace = path.resolve(nativeRegressionFixture);
+  const request = options => ["wave_regression_triage", { path: "regression.json", ...options }];
+  const [listing] = callTraceMcp(workspace, [request()]);
+  const group = listing.groups.find(item => item.failures.some(row => row.run === "rule"));
+  const [report] = callTraceMcp(workspace, [request({ group: group.key })], 120000);
+  assert.equal(report.runs.length, 2);
+  for (const run of report.runs) {
+    assert.equal(run.record, 1);
+    assert.equal(run.firstFailure.reason, "noDifferenceAtOrBeforeFailure");
+    assert.equal(run.firstFailure.candidateFailureFs, "3000000");
+    assert.deepEqual(run.supplementalRecords, [2]);
+    assert.equal(run.diagnosedRecord, 2);
+    assert.equal(run.candidateFailureFs, "4000000");
+    assert.equal(run.selected.candidateEvidenceSource, "verifiedSample");
+    assert.equal(run.earliestUpstream.pair.candidate, "zero_rank_tb.drive");
+  }
+});
+
+test("Regression group diagnosis reaches eligible samples after many early failures", {
+  skip: !nativeRegressionFixture,
+}, t => {
+  const source = path.resolve(nativeRegressionFixture);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-regression-index-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const manifest = JSON.parse(fs.readFileSync(path.join(source, "regression.json"), "utf8"));
+  const archived = manifest.runs.find(run => run.name === "report");
+  const event = JSON.parse(fs.readFileSync(path.resolve(source, archived.events), "utf8").split("\n")[0]);
+  const events = Array.from({ length: 1001 }, (_, index) => {
+    const tick = String(3000 + index);
+    return JSON.stringify({ ...event, attempt: tick, tick, endTick: tick });
+  });
+  fs.writeFileSync(path.join(workspace, "events.jsonl"), events.join("\n") + "\n");
+  fs.writeFileSync(path.join(workspace, "regression.json"), JSON.stringify({ ...manifest,
+    reference: path.resolve(source, manifest.reference),
+    runs: [{ ...archived, project: path.resolve(source, archived.project), comparison: path.resolve(source, archived.comparison),
+      scale: "1ps", events: "events.jsonl" }],
+  }));
+  const request = options => ["wave_regression_triage", { path: "regression.json", ...options }];
+  const [listing] = callTraceMcp(workspace, [request()]);
+  const [report] = callTraceMcp(workspace, [request({ group: listing.groups[0].key })], 120000);
+  const [run] = report.runs;
+  assert.equal(report.totalFailures, 1001);
+  assert.equal(run.record, 1);
+  assert.equal(run.firstFailure.candidateFailureFs, "3000000");
+  assert.deepEqual(run.supplementalRecords, [1001]);
+  assert.equal(run.diagnosedRecord, 1001);
+  assert.equal(run.selected.candidateEvidenceFs, "4000000");
+  assert.equal(run.earliestUpstream.pair.candidate, "zero_rank_tb.drive");
+});
+
+test("Direct native divergence traces the verified strobe rather than the report anchor", {
+  skip: !nativeRegressionFixture,
+}, () => {
+  const workspace = path.resolve(nativeRegressionFixture);
+  const manifest = JSON.parse(fs.readFileSync(path.join(workspace, "regression.json"), "utf8"));
+  const reports = callTraceMcp(workspace, manifest.runs.filter(run => ["rule", "report"].includes(run.name)).map(run =>
+    ["wave_trace_divergence", { project: run.comparison, difference: 0,
+      referenceProject: manifest.reference, candidateProject: run.project }]), 120000);
+  assert.equal(reports.length, 2);
+  for (const report of reports) {
+    assert.equal(report.seed.difference.candidateStartFs, "3000000");
+    assert.equal(report.seed.difference.candidateSampleFs, "4000000");
+    assert.equal(report.seed.difference.candidateTick, "4");
+    assert.equal(report.earliestUpstream.pair.candidate, "zero_rank_tb.drive");
+    assert.equal(report.seedSampleSource, "verifiedSample");
+    const upstream = report.earliestUpstream;
+    assert.equal(upstream.sampleSource, "verifiedSample");
+    assert.equal(upstream.difference.candidateStartFs, "3000000");
+    assert.equal(upstream.difference.candidateSampleFs, "4000000");
+    assert.equal(upstream.comparisonTimeFs, "4000000");
+    assert.equal(report.scope.endFs, "4000000");
+    assert.ok(upstream.evidence.some(row => row.side === "candidate" && row.tick === "1" && row.heldAtTick === "4"));
+  }
+});
+
+const sampledDutBoundary = process.env.WAVE_TEST_VCS_SAMPLED_DUT_BOUNDARY;
+const skewedDutBoundary = process.env.WAVE_TEST_VCS_SKEWED_DUT_BOUNDARY;
+test("DUT boundary follows the verified native sampling horizon", {
+  skip: !sampledDutBoundary,
+}, () => {
+  const reports = callTraceMcp(path.resolve(sampledDutBoundary), ["ncr", "nce"].map(extension =>
+    ["wave_trace_divergence", { project: "boundary." + extension, dutScope: "boundary_tb.dut",
+      referenceProject: "reference.waveproj", candidateProject: "candidate.waveproj" }]), 90000);
+  for (const report of reports) {
+    const boundary = report.dutBoundary;
+    assert.equal(report.seed.difference.startFs, "0");
+    assert.equal(boundary.range.endFs, "4000000");
+    assert.equal(boundary.assessment, "tracedInputDifference");
+    assert.equal(boundary.inputCoverage, true);
+    const drive = boundary.changes.find(row => row.candidate === "boundary_tb.dut.drive");
+    assert.equal(drive.difference.startFs, "1000000");
+    assert.equal(drive.linked, true);
+    assert.deepEqual(drive.upstreamSample, { referenceFs: "0", candidateFs: "4000000", comparisonTimeFs: "4000000" });
+  }
+});
+
+test("DUT boundary compares identical input waveforms at different verified sample times", {
+  skip: !skewedDutBoundary,
+}, () => {
+  const workspace = path.resolve(skewedDutBoundary);
+  const [continuous, ...reports] = callTraceMcp(workspace, [
+    ["wave_compare", { project: "continuous.nce" }],
+    ...["ncr", "nce"].map(extension => ["wave_trace_divergence", {
+      project: "boundary." + extension, dutScope: "boundary_tb.dut",
+      referenceProject: "reference.waveproj", candidateProject: "candidate.waveproj",
+    }]),
+  ], 90000);
+  assert.equal(continuous.nativeReport.comparedSignals, 3);
+  assert.deepEqual(continuous.differences.map(row => continuous.pairs[row.pair].candidate), ["boundary_tb.dut.sampled"]);
+  for (const report of reports) {
+    const boundary = report.dutBoundary;
+    assert.equal(boundary.assessment, "sampledInputDifferenceObserved");
+    assert.ok(boundary.changes.every(row => row.direction === "output"));
+    assert.equal(boundary.sampled.referenceFs, "0");
+    assert.equal(boundary.sampled.candidateFs, "4000000");
+    assert.equal(boundary.sampled.inputCoverage, true);
+    assert.deepEqual(boundary.sampled.changes.filter(row => row.direction === "input")
+      .map(row => [row.candidate, row.referenceValue, row.candidateValue, row.linked]).sort(), [
+      ["boundary_tb.dut.drive", "0", "1", false], ["boundary_tb.dut.launch", "0", "1", false],
+    ]);
+  }
+});
+
+const orderedDutBoundary = process.env.WAVE_TEST_VCS_ORDERED_DUT_BOUNDARY;
+test("DUT boundary uses each port's ordered history at the selected tick", {
+  skip: !orderedDutBoundary,
+}, () => {
+  const [report] = callTraceMcp(path.resolve(orderedDutBoundary), [
+    ["wave_trace_divergence", { project: "boundary.nce", dutScope: "boundary_tb.dut",
+      referenceProject: "reference.waveproj", candidateProject: "candidate.waveproj" }],
+  ]);
+  const { sampled } = report.dutBoundary;
+  assert.deepEqual([sampled.referenceFs, sampled.candidateFs, sampled.inputCoverage], ["5000000", "5000000", false]);
+  const values = new Map(sampled.changes.map(row => [row.candidate, row]));
+  assert.deepEqual(values.get("boundary_tb.dut.sampled").orders, { reference: 0, candidate: 1 });
+  const steady = values.get("boundary_tb.dut.steady");
+  assert.deepEqual([steady.referenceValue, steady.candidateValue, steady.orders], ["0", "1", undefined]);
+  const drive = values.get("boundary_tb.dut.drive");
+  assert.deepEqual(drive.orders, { reference: 0, candidate: 1 });
+  assert.equal(drive.linked, true);
+  assert.equal(values.has("boundary_tb.dut.spare"), false);
+  const [ambiguous] = sampled.issues;
+  assert.equal(ambiguous.port.candidate, "boundary_tb.dut.spare");
+  assert.equal(ambiguous.side, "candidate");
+  assert.equal(ambiguous.reason, "ambiguousPortSampleOrder");
+  assert.deepEqual(ambiguous.values, ["0", "1"]);
 });
 
 test("Native regression ranking counts paired samples from each selected window up to failure", {
@@ -7847,6 +7999,25 @@ test("Shifted native comparisons distinguish later recorded values from the repo
   assert.equal(trace.seed.difference.candidateSampleFs, undefined);
   assert.ok(trace.issues.some(row => row.side === "candidate" && row.reason.includes("455000000 fs")));
   assert.equal(trace.complete, false);
+});
+
+test("Regression keeps verified native samples when another signal pair cannot be replayed", {
+  skip: !nativePartialReplayFixture,
+}, () => {
+  const reports = callTraceMcp(path.resolve(nativePartialReplayFixture),
+    ["missing-same-ncr", "missing-other-nce", "stale-nce"].map(run =>
+      ["wave_regression_triage", { path: "regression.json", failure: { run, record: 1 } }]), 240000);
+  for (const report of reports.slice(0, 2)) {
+    assert.equal(report.selected.candidateEvidenceSource, "verifiedSample");
+    assert.equal(report.selected.candidateEvidenceFs, "369000000");
+    assert.equal(report.coverage.unresolvedNativeSamples, 1);
+    assert.deepEqual(report.coverage.nativeSampleReplay.issues.map(issue => [issue.side, issue.reason,
+      issue.pair[issue.side].split(".").at(-1)]), [
+      ["candidate", "missingSignal", "no_such_signal"], ["reference", "missingSignal", "no_such_signal"],
+    ]);
+  }
+  assert.equal(reports[2].selected, undefined);
+  assert.equal(reports[2].reason, "unresolvedComparisonSamples");
 });
 
 test("Ordered shifted periodic comparison retains future values without duplicating a sustained mismatch", {
@@ -8739,6 +8910,34 @@ test("Nova native FSDB keeps the aggregate order unknown with delta dumping disa
 });
 
 const groupedRegression = process.env.WAVE_TEST_OPENTITAN_REGRESSION_GROUP;
+const groupedDutBoundary = process.env.WAVE_TEST_VCS_GROUPED_DUT_BOUNDARY;
+test("Regression groups preserve linked and observed DUT boundary evidence across runs", {
+  skip: !groupedDutBoundary,
+}, () => {
+  const workspace = path.resolve(groupedDutBoundary);
+  const request = options => ["wave_regression_triage", { path: "regression.json", ...options }];
+  const [{ groups: [group] }] = callTraceMcp(workspace, [request()]);
+  const [full, bounded] = callTraceMcp(workspace, [request({ group: group.key }),
+    request({ group: group.key, maxRuns: 1 })], 180000);
+  assert.equal(full.dutAttribution.complete, true);
+  assert.equal(full.dutAttribution.commonAssessment, undefined);
+  assert.deepEqual(full.dutAttribution.assessments, [
+    { assessment: "tracedInputDifference", runs: ["continuous"] },
+    { assessment: "sampledInputDifferenceObserved", runs: ["sampled"] },
+  ]);
+  const [drive, launch] = full.dutAttribution.inputPorts;
+  assert.equal(drive.candidate, "boundary_tb.dut.drive");
+  assert.deepEqual([drive.runCount, drive.seedCount, drive.linkedRunCount, drive.linkedSeedCount], [2, 2, 1, 1]);
+  assert.deepEqual(drive.reports, [
+    { run: "continuous", seed: "1", continuous: "linked", sampled: "linked" },
+    { run: "sampled", seed: "2", sampled: "observed" },
+  ]);
+  assert.equal(launch.linkedRunCount, 0);
+  assert.equal(bounded.dutAttribution.complete, false);
+  assert.deepEqual(bounded.dutAttribution.unresolvedRuns, ["sampled"]);
+  assert.equal(bounded.dutAttribution.commonAssessment, undefined);
+});
+
 test("OpenTitan groups common RTL edits across VCS seeds with per-seed reference waveforms", {
   skip: !groupedRegression,
 }, () => {
@@ -8760,6 +8959,10 @@ test("OpenTitan groups common RTL edits across VCS seeds with per-seed reference
   assert.equal(boundary.assessment, "internalDivergenceWithPartialInputCoverage");
   assert.equal(boundary.inputCoverage, false);
   assert.ok(boundary.issues.some(issue => issue.port.candidate.endsWith(".atomic_req_i")));
+  assert.equal(report.dutAttribution.assessedRuns, 2);
+  assert.equal(report.dutAttribution.complete, false);
+  assert.ok(report.dutAttribution.partialInputRuns.includes("OpenTitan arbiter"));
+  assert.equal(report.dutAttribution.commonAssessment, undefined);
   const [change] = report.changes;
   assert.ok(change.file.endsWith("/rv32a_atomic_adapter.sv"));
   assert.equal(change.reference.start, 408);

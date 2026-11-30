@@ -219,15 +219,7 @@ export function createComparisonRunner(
 
   async function runNativeReport(filename: string, signal: AbortSignal, limit?: number): Promise<ComparisonResult> {
     const result = await readNCompareReport(filename, signal, limit);
-    // Signed rows after a gate restart may reference values outside their
-    // selection, including a change at the report anchor itself.
-    const reopenedRows = result.differences.filter(row => {
-      if (row.nativeCode !== 510 || BigInt(row.endFsExclusive) >= BigInt(row.startFs)) return false;
-      const settings = comparisonSettingsFor(result, row.pair);
-      const end = settings.windows?.find(window => window.index === row.window)?.reference.endFs;
-      return end !== undefined && BigInt(row.startFs) > BigInt(end);
-    });
-    await inspectNativeOutOfWindowValues(result, reopenedRows, signal);
+    await inspectNativeOutOfWindowValues(result, signal);
     const rows = result.differences.filter(row => row.nativeCode === 510 &&
       result.groups?.[row.pair]?.digitalSampling === "ordered");
     if (!rows.length) return result;
@@ -380,7 +372,7 @@ export function createComparisonRunner(
       result = await run(project, signal);
     }
     const report = result.nativeReport;
-    const needsSamples = result.differences.some(row => nativeReportNeedsSample(result, row.pair));
+    const needsSamples = result.differences.some(row => needsNativeSample(result, row));
     if (!report || !needsSamples) return { project, result };
     const rule = await findNativeRule(report);
     if (!rule) return { project, result };
@@ -388,8 +380,19 @@ export function createComparisonRunner(
       const input = await readComparisonInput(rule, signal);
       if (!input || !await matchesWaveforms(input, reference, candidate)) return { project, result };
       const bound = { ...input, reference, candidate };
+      return { project, result: await verifyNativeSamples(result, bound, signal, reportInput) };
+    } catch (error) {
+      signal.throwIfAborted();
+      log("Unable to load the original comparison rule: " + String(error));
+      return { project, result };
+    }
+  }
+
+  async function verifyNativeSamples(result: ComparisonResult, bound: ComparisonProject, signal: AbortSignal,
+    reportInput: boolean, selected?: number): Promise<ComparisonResult> {
+    try {
       const replay = await run(bound, signal, undefined, "workbench");
-      if (!replay.complete) return { project, result };
+      if (replay.truncated || replay.ruleDiagnostics?.length || !replay.differences.length) return result;
       const readers = createReaders(signal);
       const aliases = await Promise.all((["reference", "candidate"] as const).map(async side => {
         const names = new Set([...result.pairs, ...replay.pairs].map(pair => pair[side]));
@@ -426,8 +429,12 @@ export function createComparisonRunner(
         comparison.pairs[row.pair], identity(comparison, row), row.nativeCode, comparison.nativeReport?.pairSettings?.[row.pair],
       ]);
       const replayedReport = reportInput ? await run(bound, signal) : result;
-      if (!replayedReport.nativeReport || !replayedReport.complete) return { project, result };
-      const verified = new Set(replayedReport.differences.map(row => nativeIdentity(replayedReport, row)));
+      if (!replayedReport.nativeReport || !replayedReport.complete) return result;
+      const verified = new Map<string, number | undefined>();
+      for (const row of replayedReport.differences) {
+        const key = nativeIdentity(replayedReport, row);
+        verified.set(key, verified.has(key) ? undefined : row.pair);
+      }
       const reportOccurrences = new Map<string, number>();
       for (const row of result.differences) {
         if (row.nativeCode !== 510 || !nativeReportNeedsSample(result, row.pair)) continue;
@@ -441,57 +448,91 @@ export function createComparisonRunner(
         const key = identity(replay, row);
         rows.set(key, rows.has(key) ? undefined : row);
       }
-      const differences = result.differences.map(row => {
-        if (!nativeReportNeedsSample(result, row.pair) || row.nativeCode !== 510) return row;
+      const checkedPairs = new Map<string, boolean>();
+      const differences = result.differences.map((row, index) => {
+        if ((selected !== undefined && index !== selected) || !needsNativeSample(result, row)) return row;
         const key = identity(result, row);
-        if (reportOccurrences.get(key) !== 1 || !verified.has(nativeIdentity(result, row))) return row;
+        const verifiedPair = verified.get(nativeIdentity(result, row));
+        if (reportOccurrences.get(key) !== 1 || verifiedPair === undefined) return row;
         const sample = rows.get(key);
         if (!sample || sample.candidateSampleFs === undefined || sample.referenceSampleFs === undefined) return row;
-        const sameTicks = row.candidateTick === sample.candidateTick && row.referenceTick === sample.referenceTick;
-        return { ...row, candidateSampleFs: sample.candidateSampleFs, referenceSampleFs: sample.referenceSampleFs,
-          candidateTick: sample.candidateTick, referenceTick: sample.referenceTick, window: sample.window ?? row.window,
-          ...(!sameTicks && { nativeChangeEvidence: undefined, changeOrders: sample.changeOrders,
-            orderedChanges: sample.orderedChanges }) };
+        if (!replay.complete) {
+          const pairKey = `${row.pair}/${verifiedPair}/${sample.pair}`;
+          if (!checkedPairs.has(pairKey)) checkedPairs.set(pairKey, canVerifyReplayPair(replay, sample.pair) &&
+            sameFanInRecords(result, pair => pair === row.pair, replay, sample.pair) &&
+            (!reportInput || sameFanInRecords(replayedReport, pair => pair === verifiedPair, replay, sample.pair)));
+          if (!checkedPairs.get(pairKey)) return row;
+        }
+        return withNativeSample(row, sample);
       });
-      await inspectNativeOutOfWindowValues(result, differences, signal);
-      return { project, result: { ...result, differences, firstDifference: differences[0] ?? null } };
+      const nativeSampleReplay = !replay.complete ? {
+        issues: replay.issues.map(({ pair, ...issue }) => ({ ...issue, pair: replay.pairs[pair] })),
+        mappingIssues: replay.mappingIssues, omittedMappingIssues: replay.omittedMappingIssues,
+        clockGap: replay.alignment.clockGap,
+      } : undefined;
+      return { ...result, differences, firstDifference: differences[0] ?? null, nativeSampleReplay };
     } catch (error) {
       signal.throwIfAborted();
-      log("Unable to verify regression samples with the original rule: " + String(error));
-      return { project, result };
+      log("Unable to verify samples with the original comparison rule: " + String(error));
+      return result;
     }
   }
 
-  async function inspectNativeOutOfWindowValues(result: ComparisonResult, rows: ComparisonResult["differences"],
-    signal: AbortSignal) {
-    const shifted = rows.filter(row => row.nativeCode === 510 && row.candidateSampleFs === undefined &&
-      !row.nativeOutOfWindowValues && comparisonSettingsFor(result, row.pair).digitalSampling === "stable" &&
-      BigInt(comparisonSettingsFor(result, row.pair).alignment.candidateOffsetFs ?? "0") !== 0n &&
-      result.nativeReport?.pairTriggers[row.pair]?.every(trigger => trigger.cycle && trigger.condition && !trigger.clock));
-    if (!shifted.length) return;
+  async function inspectNativeOutOfWindowValues(result: ComparisonResult, signal: AbortSignal) {
+    // The archived report and waveforms can identify a reported value seen
+    // after the selection. Sample verification still needs the rule.
+    const periodicRows = result.differences.flatMap(row => {
+      if (row.nativeCode !== 510 || row.window === undefined ||
+          !result.nativeReport?.pairTriggers[row.pair]?.every(trigger => trigger.cycle && trigger.condition && !trigger.clock))
+        return [];
+      const settings = comparisonSettingsFor(result, row.pair);
+      if (settings.digitalSampling !== "stable") return [];
+      const window = settings.windows?.find(window => window.index === row.window);
+      return window ? [{ row, window }] : [];
+    });
+    if (!periodicRows.length) return;
     const readers = createReaders(signal);
+    const sides = ["reference", "candidate"] as const;
     try {
-      await Promise.allSettled((["reference", "candidate"] as const).map(async side => {
-        const source = await readers.open(result[side].path);
-        for (const row of shifted) {
+      const evidence = await Promise.allSettled(sides.map(async side => {
+        const input = result[side];
+        const source = await readers.open(input.path);
+        if (femtosecondsPerTick(source.meta.scale) !== femtosecondsPerTick(input.scale))
+          throw Error("The waveform time unit differs from the report.");
+        const checked = new Map<string, Awaited<ReturnType<typeof nativeOutOfWindowValue>>>();
+        const values = [];
+        for (const { row, window } of periodicRows) {
           signal.throwIfAborted();
-          const settings = comparisonSettingsFor(result, row.pair);
           const anchor = side === "reference" ? row.startFs : row.candidateStartFs;
-          const window = settings.windows?.find(window => window.index === row.window);
-          const end = window?.[side]?.endFs;
-          if (anchor === undefined || end === undefined) continue;
-          try {
-            const value = await nativeOutOfWindowValue(source, result.pairs[row.pair][side], BigInt(anchor), BigInt(end),
-              side === "reference" ? row.referenceValue : row.candidateValue, signal);
-            if (value) (row.nativeOutOfWindowValues ??= []).push({ side, ...value });
-          } catch (error) {
-            signal.throwIfAborted();
-            log("Unable to check the reported value against the waveform: " + String(error));
+          const end = window[side]?.endFs;
+          if (anchor === undefined || end === undefined) {
+            values.push(undefined);
+            continue;
           }
+          const name = result.pairs[row.pair][side];
+          const reported = side === "reference" ? row.referenceValue : row.candidateValue;
+          const key = JSON.stringify([name, anchor, end, reported]);
+          if (!checked.has(key)) {
+            try {
+              checked.set(key, await nativeOutOfWindowValue(source, name, BigInt(anchor), BigInt(end), reported, signal));
+            } catch (error) {
+              signal.throwIfAborted();
+              checked.set(key, undefined);
+              log("Unable to check the reported value against the waveform: " + String(error));
+            }
+          }
+          values.push(checked.get(key));
         }
+        return values;
       }));
       signal.throwIfAborted();
-      for (const row of shifted) row.nativeOutOfWindowValues?.sort((a, b) => a.side === b.side ? 0 : a.side === "reference" ? -1 : 1);
+      for (const [index, { row }] of periodicRows.entries()) {
+        const values = evidence.flatMap((outcome, side) => {
+          const value = outcome.status === "fulfilled" ? outcome.value[index] : undefined;
+          return value ? [{ side: sides[side], ...value }] : [];
+        });
+        if (values.length) row.nativeOutOfWindowValues = values;
+      }
     } finally {
       readers.dispose();
     }
@@ -522,9 +563,11 @@ export function createComparisonRunner(
       candidate: files.candidate ? resolve(base, files.candidate) : original.candidate,
     };
     await Promise.all([verify(project.reference, "reference"), verify(project.candidate, "candidate")]);
-    await inspectNativeOutOfWindowValues(report, [seed], operation);
-
     if (original.ncompareRule) {
+      if (needsNativeSample(report, seed)) {
+        const fromArchivedReport = !native.combinedTriggers || native.path !== original.ncompareRule;
+        report = await verifyNativeSamples(report, project, operation, fromArchivedReport, difference);
+      }
       const pair = report.pairs[seed.pair];
       const signature = JSON.stringify(native.pairSettings?.[seed.pair]);
       const sameSettings = (result: ComparisonResult, index: number) =>
@@ -569,18 +612,39 @@ export function createComparisonRunner(
         "Several combined trigger settings reproduce this report row." :
         "The original combined trigger rule does not reproduce this report row.");
       const selected = matches.values().next().value!;
-      const compareNativeFanIn: NonNullable<ComparisonResult["compareNativeFanIn"]> = async (pairs, signal) => {
+      const compareNativeFanIn: NonNullable<ComparisonResult["compareNativeFanIn"]> = async (pairs, sources, signal, bounds) => {
         const endpoint = (name: string) => "@" + (selected.delimiter === "/" ? name.replaceAll(".", "/") : name);
         const differences: ComparisonResult["differences"] = [];
         const stabilityViolations: ComparisonResult["stabilityViolations"] = [];
         const conditionExhaustions: ComparisonResult["conditionExhaustions"] = [];
         const issues: ComparisonResult["issues"] = [];
-        const probes = new Map<number, { result: ComparisonResult; includes: (index: number) => boolean;
-          commands?: { command: string; args: string[] }[] }>();
+        type Probe = { result: ComparisonResult; includes: (index: number) => boolean;
+          commands?: { command: string; args: string[] }[] };
+        const probes = new Map<number, Probe>();
+        const replays = new Map<number, Awaited<ReturnType<typeof replayProbe>>>();
         const hasPreviousPairs = selected.prefix.some(row => row.command === "cmpSetSignalPair");
-        const takeRows = (source: ComparisonResult, pair: number, includes: (index: number) => boolean) => {
-          for (const row of source.differences) {
-            if (includes(row.pair)) differences.push({ ...row, pair });
+        const takeRows = ({ result: source, includes }: Probe, pair: number) => {
+          const replay = replays.get(pair);
+          const samples = new Map<string, ComparisonResult["differences"][number] | undefined>();
+          if (replay && "portable" in replay && sameFanInRecords(source, includes, replay.portable, replay.target)) {
+            for (const row of replay.portable.differences) {
+              if (row.pair !== replay.target) continue;
+              const key = nativeDifferenceKey(row);
+              samples.set(key, samples.has(key) ? undefined : row);
+            }
+          }
+          const rows = source.differences.filter(row => includes(row.pair));
+          const counts = new Map<string, number>();
+          for (const row of rows) {
+            const key = nativeDifferenceKey(row);
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+          }
+          for (const row of rows) {
+            const key = nativeDifferenceKey(row);
+            const sample = counts.get(key) === 1 ? samples.get(key) : undefined;
+            const verified = sample?.candidateSampleFs !== undefined && sample.referenceSampleFs !== undefined
+              ? withNativeSample(row, sample) : row;
+            differences.push({ ...verified, pair });
           }
           for (const row of source.stabilityViolations) {
             if (includes(row.pair)) stabilityViolations.push({ ...row, pair });
@@ -620,7 +684,6 @@ export function createComparisonRunner(
             if (existing !== undefined) {
               const includes = (index: number) => index === existing;
               probes.set(pair, { result, includes });
-              takeRows(result, pair, includes);
               continue;
             }
             const requested = pairs[pair];
@@ -630,72 +693,83 @@ export function createComparisonRunner(
               return names.reference === requested.reference && names.candidate === requested.candidate && sameSettings(result, index);
             };
             probes.set(pair, { result, includes, commands });
-            takeRows(result, pair, includes);
             for (const message of result.nativeReport?.messages ?? [])
               if (message.code === "101" || message.code === "201") issues.push({ pair, reason: message.text });
+          }
+          await Promise.all(pairs.slice(first, first + 4).map(async (_, position) => {
+            const pair = first + position;
+            const probe = probes.get(pair);
+            if (!probe) return;
+            if (probe.result.differences.some(row => probe.includes(row.pair) && needsNativeSample(probe.result, row)))
+              replays.set(pair, await replayProbe(pair, probe));
+          }));
+          for (let pair = first; pair < Math.min(first + 4, pairs.length); pair++) {
+            const probe = probes.get(pair);
+            if (probe) takeRows(probe, pair);
+          }
+        }
+        async function replayProbe(pair: number, probe: Probe) {
+          if (!probe.result.complete || issues.some(issue => issue.pair === pair))
+            return { reason: "incompleteNativeFanIn" } as const;
+          try {
+            const replay = probe.commands
+              ? await withNCompareRuleFile(probe.commands, signal, filename => compileNCompareRule(filename, signal))
+              : compiled;
+            const { project, mixedTriggers } = replay;
+            // Replay the entire rule for its trigger context, then measure only
+            // the settings group containing the selected or appended declaration.
+            const targetGroup = probe.commands ? replay.pairCommands.at(-1)?.group : selected.group;
+            const settings = project.groups ?? [project];
+            const target = targetGroup === undefined ? undefined : settings[targetGroup];
+            if (mixedTriggers || targetGroup === undefined || !target?.trigger || !target.condition) {
+              return { reason: "nativeSamplingPlanUnavailable" } as const;
+            }
+            const measurements: ComparisonMeasurements | undefined = bounds && { samples: new Map(), ...bounds };
+            const portable = await compareWaveforms(sources.reference, sources.candidate, project, signal, 10000, measurements);
+            const names = pairs[pair];
+            const group = portable.groups?.[targetGroup];
+            const firstPair = group?.firstPair ?? 0;
+            const pairCount = group?.pairCount ?? (project.groups ? 0 : portable.pairs.length);
+            const targets = portable.pairs.slice(firstPair, firstPair + pairCount).flatMap((row, index) =>
+              row.reference === names.reference && row.candidate === names.candidate ? [firstPair + index] : []);
+            if (targets.length !== 1 || !canVerifyReplayPair(portable, targets[0]) || measurements?.conditionHistoryGap)
+              return { reason: "nativeSamplingReplayMismatch" } as const;
+            return { portable, target: targets[0], zeroPeriod: zeroPeriodCondition(target), measurements } as const;
+          } catch (error) {
+            signal.throwIfAborted();
+            log("Unable to replay native fan-in samples: " + String(error));
+            return { reason: "nativeSamplingPlanUnavailable" } as const;
           }
         }
         differences.sort((left, right) => BigInt(left.startFs) < BigInt(right.startFs) ? -1 :
           BigInt(left.startFs) > BigInt(right.startFs) ? 1 : left.pair - right.pair);
-        const measureNativeFanIn: NonNullable<ComparisonResult["measureNativeFanIn"]> = async (
-          indices, sources, referenceStartFs, candidateCutoffFs, operation,
-        ) => {
+        const measureNativeFanIn: NonNullable<ComparisonResult["measureNativeFanIn"]> = async (indices, operation) => {
           const measured: NativeFanInMeasurement[] = [];
           for (const pair of indices) {
             operation.throwIfAborted();
             const probe = probes.get(pair);
-            if (!probe?.result.complete || issues.some(issue => issue.pair === pair)) {
-              measured.push({ pair, reason: "incompleteNativeFanIn" });
+            const replay = probe && (replays.get(pair) ?? await replayProbe(pair, probe));
+            if (!probe || !replay || "reason" in replay || !replay.measurements) {
+              measured.push({ pair, reason: replay?.reason ?? "incompleteNativeFanIn" });
               continue;
             }
-            try {
-              const replay = probe.commands
-                ? await withNCompareRuleFile(probe.commands, operation, filename => compileNCompareRule(filename, operation))
-                : compiled;
-              const { project, mixedTriggers } = replay;
-              // Replay the entire rule for its trigger context, then measure only
-              // the settings group containing the selected or appended declaration.
-              const targetGroup = probe.commands ? replay.pairCommands.at(-1)?.group : selected.group;
-              const settings = project.groups ?? [project];
-              const target = targetGroup === undefined ? undefined : settings[targetGroup];
-              if (mixedTriggers || targetGroup === undefined || !target?.trigger || !target.condition) {
-                measured.push({ pair, reason: "nativeSamplingPlanUnavailable" });
-                continue;
-              }
-              const measurements: ComparisonMeasurements = { samples: new Map(), referenceStartFs, candidateCutoffFs };
-              const portable = await compareWaveforms(sources.reference, sources.candidate, project, operation, 10000, measurements);
-              const names = pairs[pair];
-              const group = portable.groups?.[targetGroup];
-              const firstPair = group?.firstPair ?? 0;
-              const pairCount = group?.pairCount ?? (project.groups ? 0 : portable.pairs.length);
-              const targets = portable.pairs.slice(firstPair, firstPair + pairCount).flatMap((row, index) =>
-                row.reference === names.reference && row.candidate === names.candidate ? [firstPair + index] : []);
-              if (!portable.complete || measurements.conditionHistoryGap || targets.length !== 1) {
-                measured.push({ pair, reason: "nativeSamplingReplayMismatch" });
-                continue;
-              }
-              const zeroPeriod = zeroPeriodCondition(target);
-              const completeDuration = measurements.completeStrobeDurations?.has(targets[0]);
-              const durations = zeroPeriod || completeDuration
-                ? measurements.strobeDurations?.get(targets[0]) : undefined;
-              if (!sameFanInRecords(probe.result, probe.includes, portable, targets[0],
-                !zeroPeriod && completeDuration ? durations?.candidateWindows : undefined)) {
-                measured.push({ pair, reason: "nativeSamplingReplayMismatch" });
-                continue;
-              }
-              const samples = zeroPeriod ? measurements.samples.get(targets[0]) : undefined;
-              if (samples?.compared && durations?.compared)
-                measured.push({ pair, reason: "mixedNativeSampleMeasures" });
-              else if (samples?.compared) measured.push({ pair, measure: samples.measure, total: BigInt(samples.compared),
-                mismatch: BigInt(samples.mismatched), missingSamples: samples.missing, unstableSamples: samples.unstable });
-              else if (durations?.compared) measured.push({ pair, measure: "durationFs", total: durations.compared,
-                mismatch: durations.mismatched });
-              else measured.push({ pair, reason: samples || durations ? "noComparableSamples" : "unmeasuredConditionalStrobes" });
-            } catch (error) {
-              operation.throwIfAborted();
-              log("Unable to measure native fan-in samples: " + String(error));
-              measured.push({ pair, reason: "nativeSamplingPlanUnavailable" });
+            const { portable, target, zeroPeriod, measurements } = replay;
+            const completeDuration = measurements.completeStrobeDurations?.has(target);
+            const durations = zeroPeriod || completeDuration
+              ? measurements.strobeDurations?.get(target) : undefined;
+            if (!sameFanInRecords(probe.result, probe.includes, portable, target,
+              !zeroPeriod && completeDuration ? durations?.candidateWindows : undefined)) {
+              measured.push({ pair, reason: "nativeSamplingReplayMismatch" });
+              continue;
             }
+            const samples = zeroPeriod ? measurements.samples.get(target) : undefined;
+            if (samples?.compared && durations?.compared)
+              measured.push({ pair, reason: "mixedNativeSampleMeasures" });
+            else if (samples?.compared) measured.push({ pair, measure: samples.measure, total: BigInt(samples.compared),
+              mismatch: BigInt(samples.mismatched), missingSamples: samples.missing, unstableSamples: samples.unstable });
+            else if (durations?.compared) measured.push({ pair, measure: "durationFs", total: durations.compared,
+              mismatch: durations.mismatched });
+            else measured.push({ pair, reason: samples || durations ? "noComparableSamples" : "unmeasuredConditionalStrobes" });
           }
           return measured;
         };
@@ -772,9 +846,15 @@ export type ComparisonResult = Awaited<ReturnType<typeof compareWaveforms>> & {
   reference: { path: string; project: string; scale: string };
   candidate: { path: string; project: string; scale: string };
   nativeReport?: NCompareReportSummary;
-  compareNativeFanIn?: (pairs: ComparisonResult["pairs"], operation: AbortSignal) => Promise<ComparisonResult>;
-  measureNativeFanIn?: (indices: number[], sources: { reference: CompareSource; candidate: CompareSource },
-    referenceStartFs: bigint, candidateCutoffFs: bigint, operation: AbortSignal) => Promise<NativeFanInMeasurement[]>;
+  nativeSampleReplay?: {
+    issues: { pair: ComparisonResult["pairs"][number]; side?: "reference" | "candidate"; reason: string }[];
+    mappingIssues: ComparisonResult["mappingIssues"];
+    omittedMappingIssues: number;
+    clockGap: boolean;
+  };
+  compareNativeFanIn?: (pairs: ComparisonResult["pairs"], sources: { reference: CompareSource; candidate: CompareSource },
+    operation: AbortSignal, bounds?: { referenceStartFs: bigint; candidateCutoffFs: bigint }) => Promise<ComparisonResult>;
+  measureNativeFanIn?: (indices: number[], operation: AbortSignal) => Promise<NativeFanInMeasurement[]>;
 };
 
 type NativeFanInMeasurement = { pair: number; reason: string } | {
@@ -785,6 +865,33 @@ type NativeFanInMeasurement = { pair: number; reason: string } | {
   missingSamples?: number;
   unstableSamples?: number;
 };
+
+function canVerifyReplayPair(replay: Awaited<ReturnType<typeof compareWaveforms>>, pair: number) {
+  if (replay.complete) return true;
+  if (replay.truncated || replay.ruleDiagnostics?.length) return false;
+  const group = replay.groups?.find(({ firstPair, pairCount }) => pair >= firstPair && pair < firstPair + pairCount);
+  if (group?.complete) return true;
+  const settings = group ?? replay;
+  if (!settings.range || settings.alignment.clockGap || replay.mappingIssues.length || replay.omittedMappingIssues) return false;
+  const issues = group ? replay.issues.filter(issue => issue.pair >= group.firstPair && issue.pair < group.firstPair + group.pairCount)
+    : replay.issues;
+  // An unresolved endpoint is skipped before comparing data or advancing the shared cursor.
+  return issues.length > 0 && issues.every(issue => issue.pair !== pair && issue.reason === "missingSignal");
+}
+
+function nativeDifferenceKey(row: ComparisonResult["differences"][number], referenceEnd = row.endFsExclusive,
+  candidateEnd = row.candidateEndFsExclusive) {
+  return JSON.stringify([row.nativeCode ?? 510, row.startFs, referenceEnd, row.candidateStartFs, candidateEnd,
+    row.referenceValue, row.candidateValue]);
+}
+
+function withNativeSample(row: ComparisonResult["differences"][number], sample: ComparisonResult["differences"][number]) {
+  const sameTicks = row.candidateTick === sample.candidateTick && row.referenceTick === sample.referenceTick;
+  return { ...row, candidateSampleFs: sample.candidateSampleFs, referenceSampleFs: sample.referenceSampleFs,
+    candidateTick: sample.candidateTick, referenceTick: sample.referenceTick, window: sample.window ?? row.window,
+    ...(row.nativeOutOfWindowValues && { nativeOutOfWindowValues: undefined }),
+    ...(!sameTicks && { nativeChangeEvidence: undefined, changeOrders: sample.changeOrders, orderedChanges: sample.orderedChanges }) };
+}
 
 function sameFanInRecords(native: ComparisonResult, nativePair: (index: number) => boolean,
   portable: Awaited<ReturnType<typeof compareWaveforms>>, portablePair: number,
@@ -814,8 +921,7 @@ function sameFanInRecords(native: ComparisonResult, nativePair: (index: number) 
         referenceEnd = String(BigInt(row.startFs) + stop - candidateStart);
         candidateEnd = String(stop);
       }
-      return JSON.stringify([row.nativeCode ?? 510, row.startFs, referenceEnd, row.candidateStartFs, candidateEnd,
-        row.referenceValue, row.candidateValue]);
+      return nativeDifferenceKey(row, referenceEnd, candidateEnd);
     }).sort();
     const stability = result.stabilityViolations.filter(row => includes(row.pair))
       .map(row => JSON.stringify([row.side, row.kind, row.startFs, row.endFs])).sort();
@@ -829,6 +935,10 @@ function sameFanInRecords(native: ComparisonResult, nativePair: (index: number) 
 export function nativeReportNeedsSample(result: ComparisonResult, pair: number) {
   const triggers = result.nativeReport?.pairTriggers[pair];
   return triggers?.some(trigger => trigger.condition) && triggers.some(trigger => trigger.clock || trigger.cycle);
+}
+
+function needsNativeSample(result: ComparisonResult, row: ComparisonResult["differences"][number]) {
+  return row.nativeCode === 510 && row.candidateSampleFs === undefined && nativeReportNeedsSample(result, row.pair);
 }
 
 export function comparisonSettingsFor(result: ComparisonResult, pair: number) {
