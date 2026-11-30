@@ -400,6 +400,10 @@
         "title": "Wave Workbench: Add VCS Design Signals to Live Waveform…"
       },
       {
+        "command": "waveWorkbench.captureVcsSourceSignal",
+        "title": "Wave Workbench: Sample Selected HDL Signal…"
+      },
+      {
         "command": "waveWorkbench.captureVcsCollectionElements",
         "title": "Wave Workbench: Sample VCS Collection Elements at Source Lines…"
       },
@@ -878,6 +882,11 @@
         }
       ],
       "editor/context": [
+        {
+          "command": "waveWorkbench.captureVcsSourceSignal",
+          "when": "waveWorkbench.vcsSession && debugState == stopped && (editorLangId == systemverilog || editorLangId == verilog)",
+          "group": "debug@7"
+        },
         {
           "command": "waveWorkbench.reverseToSource",
           "when": "inDebugMode && debugType == wave-workbench-live && (editorLangId == systemverilog || editorLangId == verilog)",

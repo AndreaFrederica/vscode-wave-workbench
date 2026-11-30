@@ -2559,6 +2559,9 @@ test("VCS automatically samples ordered collection changes and rebinds after a c
   const go = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
   await go(1);
   const scope = "vcs_collection_escaped_real_tb";
+  const design = await session.request("waveVcsBrowseDesign", { scope });
+  assert.deepEqual(design.collections, [{ path: scope + ".slots", kind: "ARRAY_ASSOC" }]);
+  assert(design.signals.some(({ path }) => path === scope + ".marker"));
   const { tracks } = await session.request("waveVcsDiscoverCollectionElements", { path: scope + ".slots" });
   const gain = tracks.find(track => track.path.endsWith(".sample.gain"));
   const sample = tracks.find(track => track.path.endsWith(".sample"));
@@ -2587,6 +2590,60 @@ test("VCS automatically samples ordered collection changes and rebinds after a c
     assert.deepEqual(metadata.statementObservations, { [real]: scope, [aggregate]: scope });
     assert.equal(metadata.sourceObservations, undefined);
   }
+});
+
+test("VCS fixed object captures a later cross-module alias and restores through it", {
+  skip: !process.env.WAVE_TEST_VCS_FIXED_OBJECT_ALIAS,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-fixed-object-alias-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_FIXED_OBJECT_ALIAS });
+  await session.request("configurationDone", {});
+  const move = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const handle = "cross_tb.watched";
+  await move(1);
+  const { identity, pause } = await session.request("waveVcsDiscoverObjectTracks", { path: handle });
+  assert.match(identity, / @\d+$/);
+  const { signals: [member, snapshot] } = await session.request("waveVcsCaptureObjectTracks", {
+    path: handle, identity, pause, elements: [handle + ".value", handle],
+  });
+  await move(5);
+  const { checkpoint } = await session.request("waveCheckpoint", {});
+  await move(9);
+  const samples = (signal, decode) => session.sequenceFieldWave.readAfter(0, 100)
+    .flatMap(({ tick, values }) => values[signal] === undefined ? [] : [[tick, decode(JSON.parse(values[signal]))]]);
+  const bits = value => Number.parseInt(value.slice(2), 2);
+  const expected = [["1", 3], ["4", 7], ["4", 8], ["6", 10]];
+  assert.deepEqual(samples(member, bits), expected);
+  assert.deepEqual(samples(snapshot, value => bits(value.value)), expected);
+  const { checkpoint: released } = await session.request("waveCheckpoint", {});
+  await move(10);
+  await session.request("waveRestoreCheckpoint", { checkpoint: released });
+  const missing = session.sequenceFieldWave;
+  assert.equal(missing.pass, 2);
+  assert.deepEqual(missing.status().snapshot.values, {
+    [member]: "<unavailable>",
+    [snapshot]: "<unavailable>",
+  });
+  const evidence = await exportLiveCapture(missing, path.join(root, "released.vcd"), AbortSignal.timeout(5000));
+  assert.deepEqual({ ...evidence.sampleStarts }, { [member]: "9", [snapshot]: "9" });
+  await move(10);
+  assert.deepEqual(missing.status().snapshot.values, {
+    [member]: "<unavailable>",
+    [snapshot]: "<unavailable>",
+  });
+  await session.request("waveRestoreCheckpoint", { checkpoint });
+  await move(9);
+  assert.equal(session.sequenceFieldWave.pass, 3);
+  assert.deepEqual(samples(member, bits), [["5", 8], ["6", 10]]);
 });
 
 test("VCS statement sampling follows collection writes in class methods and NBA updates", {
@@ -5100,6 +5157,55 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
   await assert.rejects(fs.stat(path.join(original, "state.fsdb")), { code: "ENOENT" });
   assert.deepEqual(await fs.readFile(path.join(original, "tagged.fsdb")),
     await fs.readFile(path.join(root, "original-tagged.fsdb")));
+});
+
+test("VCS starts empty and captures newly selected waveform signals from the current pause", {
+  skip: !process.env.WAVE_TEST_VCS_FSDB_STOP,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-add-samples-"));
+  const captures = [];
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, stop: () => {},
+    vcsWaveCaptureChanged: (wave) => captures.push(wave),
+  });
+  t.after(async () => {
+    debug.dispose();
+    for (const wave of captures) wave.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
+  const top = "vcs_fsdb_stop_tb";
+  const count = top + ".count", aux = top + ".aux_count";
+  await request("initialize");
+  await request("launch", {
+    backend: "vcs-ucli", program: path.resolve(process.env.WAVE_TEST_VCS_FSDB_STOP),
+    cwd: root, waveformView: "panel",
+  });
+  await request("configurationDone");
+  await request("waveSimulationPosition");
+  assert.equal(captures.length, 1);
+  const [first] = captures;
+  assert.equal(first.waveUpdate().firstTick, undefined);
+  await request("waveRunToTime", { timeFs: "3000000" });
+  await request("waveVcsCaptureWaveSignals", { signals: [count] });
+  await request("waveRunToTime", { timeFs: "5000000" });
+  const added = await request("waveVcsCaptureWaveSignals", { signals: [aux] });
+  assert.equal(added.body.tick, "5");
+  assert.equal(first.waveUpdate().firstTick, "3");
+  assert.equal((await first.readWaveWindow(3n, 5n, 4n)).cursor.values[aux], undefined);
+  assert.equal(parseInt((await first.readWaveWindow(3n, 5n, 5n)).cursor.values[aux], 2), 108);
+  await request("waveRunToTime", { timeFs: "7000000" });
+  assert.equal(parseInt(first.status().snapshot.values[aux], 2), 112);
+  await request("waveReverseToTime", { timeFs: "4000000" });
+  assert.equal(captures.length, 2);
+  const second = captures[1];
+  assert.equal(second.waveUpdate().firstTick, "4");
+  assert.equal(parseInt(second.status().snapshot.values[aux], 2), 106);
+  assert.equal(first.status().snapshot.tick, "7");
+  await request("disconnect");
 });
 
 test("VCS DAP conditions use sampled X, hit counts, instance filters and continuing logpoints", {

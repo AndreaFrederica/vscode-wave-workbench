@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { localize } from "../shared/localization";
+import { liveScopeMime, liveScopeSignalsMime, waveSignalMime, vcsDesignScope, vcsDesignSignal } from "../shared/live-wave";
 import type {
+  LiveDesignScope,
   LiveWaveSample,
+  LiveWaveSelection,
   LiveWaveUpdate,
   LiveWaveWindow,
 } from "../shared/live-wave";
@@ -25,6 +28,64 @@ const options = byId("channel-options");
 const fit = byId<HTMLButtonElement>("fit");
 const zoomIn = byId<HTMLButtonElement>("zoom-in");
 const zoomOut = byId<HTMLButtonElement>("zoom-out");
+const openEditor = byId<HTMLButtonElement>("open-editor");
+const addSignals = byId<HTMLButtonElement>("add-signals");
+const designPicker = byId<HTMLDetailsElement>("design");
+const designScope = byId("design-scope");
+const designOptions = byId("design-options");
+let currentScope: string | undefined;
+let designRequest = 0;
+
+function requestDesign(scope?: string) {
+  currentScope = scope;
+  designScope.textContent = scope ?? localize("设计顶层");
+  designOptions.textContent = localize("正在读取设计层次…");
+  vscode.postMessage({ type: "browseDesign", sessionId, request: ++designRequest, scope });
+}
+
+function captureSelection(selection: LiveWaveSelection) {
+  if (!designPicker.hidden) vscode.postMessage({ type: "addSignals", sessionId, selection });
+}
+
+function renderDesign(design: LiveDesignScope) {
+  designOptions.replaceChildren();
+  const button = (label: string, click: () => void, drag?: [string, string]) => {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.textContent = label;
+    control.onclick = click;
+    if (drag) {
+      control.draggable = true;
+      control.ondragstart = event => event.dataTransfer?.setData(...drag);
+    }
+    designOptions.append(control);
+  };
+  const scopePath = currentScope;
+  if (scopePath) {
+    const boundary = scopePath.lastIndexOf(".");
+    button(localize("上一级实例"), () => requestDesign(boundary < 0 ? undefined : scopePath.slice(0, boundary)));
+    if (design.signals.some(signal => signal.port))
+      button(localize("添加实例端口"), () => captureSelection({ portsOf: scopePath }), [liveScopeMime, scopePath]);
+    if (design.signals.length || design.scopes.length || design.truncated)
+      button(localize("按层次添加信号…"), () => captureSelection({ signalsOf: scopePath }), [liveScopeSignalsMime, scopePath]);
+  }
+  for (const scope of design.scopes)
+    button("▸ " + scope.path, () => requestDesign(scope.path), [liveScopeMime, scope.path]);
+  for (const { path, kind } of design.collections ?? []) {
+    const label = kind === "ARRAY_DYNAMIC" ? localize("动态数组")
+      : kind === "ARRAY_QUEUE" ? localize("队列") : localize("关联数组");
+    const relative = scopePath ? path.slice(scopePath.length + 1) : path;
+    button(relative + " · " + label + "…", () => captureSelection({ browseCollection: path }));
+  }
+  for (const path of design.objects ?? []) {
+    const relative = scopePath ? path.slice(scopePath.length + 1) : path;
+    button(relative + " · " + localize("类对象") + "…", () => captureSelection({ browseObject: path }));
+  }
+  for (const { path } of design.signals)
+    button("+ " + (scopePath ? path.slice(scopePath.length + 1) : path),
+      () => captureSelection({ signals: [path] }), ["text/plain", path]);
+  if (design.truncated) designOptions.append(localize("目录已截断，可输入完整信号路径。"));
+}
 
 const rulerHeight = 24;
 const rowHeight = 27;
@@ -165,6 +226,7 @@ function refreshPicker() {
 function display() {
   const active = lastTick !== undefined;
   follow.disabled = !active;
+  openEditor.disabled = !active;
   fit.disabled = zoomIn.disabled = zoomOut.disabled = !active;
   picker.setAttribute("aria-disabled", String(!active));
   const hasRows = active && enabled.size > 0;
@@ -172,7 +234,9 @@ function display() {
   empty.hidden = hasRows;
   empty.textContent = active
     ? localize("从「信号」菜单选择要显示的信号。")
-    : localize("启动或附加在线仿真后，采样的信号会显示在这里。");
+    : addSignals.hidden
+      ? localize("启动或附加在线仿真后，采样的信号会显示在这里。")
+      : localize("添加信号以从当前仿真时刻开始采样。");
 }
 
 function receive(update: LiveWaveUpdate) {
@@ -180,7 +244,6 @@ function receive(update: LiveWaveUpdate) {
   if (!newSession && update.revision < revision) return;
   if (newSession) {
     sessionId = update.sessionId;
-    document.querySelector<HTMLButtonElement>("#open-editor")!.disabled = false;
     channels.clear();
     enabled.clear();
     follow.checked = true;
@@ -188,6 +251,9 @@ function receive(update: LiveWaveUpdate) {
     windowError = undefined;
     clearTimeout(windowTimer);
     request++;
+    currentScope = undefined;
+    designPicker.open = false;
+    designRequest++;
   }
   firstTick =
     update.firstTick === undefined ? undefined : BigInt(update.firstTick);
@@ -212,6 +278,8 @@ function receive(update: LiveWaveUpdate) {
     stateLabels[update.state] +
     (update.historyFailure ? localize(" · 波形记录已停止") : "");
   summaryTitle = update.historyFailure ?? update.failure ?? "";
+  addSignals.hidden = !update.canAddSignals;
+  designPicker.hidden = !update.canBrowseDesign;
   if (lastTick !== undefined) alignWindow();
   if (follow.checked) {
     samples = overview;
@@ -222,6 +290,7 @@ function receive(update: LiveWaveUpdate) {
   if (changed) {
     refreshRows();
     refreshPicker();
+    if (!follow.checked) inspectWindow();
   }
   requestDraw();
 }
@@ -524,9 +593,60 @@ new MutationObserver(requestDraw).observe(document.body, {
 window.addEventListener("message", ({ data }: MessageEvent) => {
   if (data?.type === "liveWave") receive(data);
   if (data?.type === "liveWaveWindow") receiveWindow(data);
+  if (data?.type === "liveDesign" && data.sessionId === sessionId && data.request === designRequest) {
+    if (data.design) renderDesign(data.design);
+    else designOptions.textContent = data.error ?? "";
+  }
+  if (data?.type === "showChannels" && data.sessionId === sessionId) {
+    for (const signal of data.signals as string[]) enabled.add(signal);
+    display();
+    refreshRows();
+    refreshPicker();
+  }
 });
-document.querySelector<HTMLButtonElement>("#open-editor")!.onclick = () => {
+openEditor.onclick = () => {
   if (sessionId) vscode.postMessage({ type: "openEditor", sessionId });
 };
+addSignals.onclick = () => {
+  if (sessionId) vscode.postMessage({ type: "addSignals", sessionId });
+};
+designPicker.ontoggle = () => {
+  if (designPicker.open && !designPicker.hidden) requestDesign(currentScope);
+};
+document.body.addEventListener("dragover", event => {
+  if (designPicker.hidden || !event.dataTransfer?.types.some(type =>
+    [liveScopeMime, liveScopeSignalsMime, waveSignalMime, "text/plain"].includes(type))) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "copy";
+  document.body.classList.add("live-drop");
+});
+document.body.addEventListener("dragleave", event => {
+  if (!document.body.contains(event.relatedTarget as Node | null)) document.body.classList.remove("live-drop");
+});
+document.body.addEventListener("drop", event => {
+  document.body.classList.remove("live-drop");
+  const data = event.dataTransfer;
+  if (!data || designPicker.hidden) return;
+  event.preventDefault();
+  const signalsScope = data.getData(liveScopeSignalsMime);
+  if (vcsDesignScope.test(signalsScope)) return captureSelection({ signalsOf: signalsScope });
+  const scope = data.getData(liveScopeMime);
+  if (vcsDesignScope.test(scope)) return captureSelection({ portsOf: scope });
+  const raw = data.getData(waveSignalMime);
+  let names: string[];
+  if (raw && raw.length < 65536) {
+    try {
+      const rows = JSON.parse(raw) as { scope: string; name: string }[];
+      names = rows.map(row => row.scope + "." + row.name.replace(/\s*\[-?\d+\s*:\s*-?\d+\]$/, ""));
+    } catch {
+      return;
+    }
+  } else {
+    names = data.getData("text/plain").trim().split(/[\s,]+/).map(name =>
+      vcsDesignSignal.test(name) || !currentScope ? name : currentScope + "." + name);
+  }
+  if (names.length && names.length <= 16 && names.every(name => vcsDesignSignal.test(name)))
+    captureSelection({ signals: names });
+});
 display();
 vscode.postMessage({ type: "ready" });

@@ -7,7 +7,7 @@ import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs
 import { isVcsCheckpointDepth, isVcsReadPath, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
 import { readWaveProject } from "./project";
 import { readSimulationBreakpoints, breakpointHitCondition } from "./shared/simulation-breakpoints";
-import { unavailableTextSample } from "./shared/live-wave";
+import { liveCaptureCategories, unavailableTextSample, vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope } from "./shared/live-wave";
 import { femtosecondsPerTick } from "./wave-compare";
 import { timeFs as parseTimeFs } from "./wave-time";
 import { waveformHash } from "./rtl-execution";
@@ -15,7 +15,7 @@ import { parseLiveLaunch } from "./rtl-live-trace";
 import { readSolverDistribution, readSolverRelations, solverExpressionReferences, type readTemporarySolverConstraints, type SolverPackedMember } from "./vcs-solver-distribution";
 import { solverPackedFieldReferences } from "./vcs-solver-source";
 import { saveUvmSequenceThreads } from "./uvm-sequence-thread-recording";
-import { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
+import { VcsSequenceFieldWave, type WavePackedRange } from "./vcs-sequence-field-wave";
 import { uvmCommonPhases, uvmPhaseStates, uvmSequenceMethods, uvmSequenceStates, vcsSequenceClass,
   type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog, type UvmSequenceThreadEvent } from "./verification-uvm-history";
 
@@ -123,8 +123,13 @@ type WaveValueTarget = {
   sampleAt?: SourceLocation[];
   collectionStatements?: boolean;
   collectionReal?: boolean;
+  classHandle?: string;
+  pinnedIdentity?: string;
 };
 type VcsArrayRange = { first: number; last: number };
+type WaveDesignCatalog = Omit<LiveDesignScope, "signals"> & {
+  signals: (LiveDesignScope["signals"][number] & { declaration: string })[];
+};
 type VcsArrayReference = { path: string; dimensions: VcsArrayRange[]; frame?: Frame; thread: number };
 const vcsArrayKind = "ARRAY(?:_DYNAMIC|_QUEUE)?";
 const vcsVariableType = new RegExp(
@@ -1952,10 +1957,14 @@ export class VcsDebugSession {
     this.lifetime.signal.throwIfAborted();
   }
 
-  private async installWaveValue(target: WaveValueTarget) {
-    const path = target.target;
+  private async installWaveValue(target: WaveValueTarget, reboundHandle = target.classHandle) {
+    const pinRoot = target.pinnedIdentity ? reboundHandle : undefined;
+    const path = pinRoot ? pinRoot + target.target.slice(target.classHandle!.length) : target.target;
     let kind: WaveValueKind = "collection";
-    if (target.sampleAt || target.collectionStatements) {
+    let reportedRange: WavePackedRange | undefined;
+    if (target.classHandle) {
+      kind = target.collectionReal ? "collection-vpi-real" : "collection-vpi";
+    } else if (target.sampleAt || target.collectionStatements) {
       const containers = [...path.matchAll(collectionIndices)].map(index => path.slice(0, index.index));
       let supported = false;
       for (const container of containers) {
@@ -1976,8 +1985,10 @@ export class VcsDebugSession {
         if (type === "real") kind = "real";
       }
     } else {
-      const type = (await this.call("waveValueKind", { path }).catch(() => "bits")).split(/\r?\n/).at(-1);
+      const [type, left, right] = (await this.call("waveValueKind", { path }).catch(() => "bits"))
+        .split(/\r?\n/).at(-1)!.split(" ");
       kind = type === "string" || type === "reference" || type === "real" ? type : "bits";
+      if (left !== undefined && right !== undefined) reportedRange = [Number(left), Number(right)];
     }
     const key = String(++this.nextFieldProbe);
     const ids: string[] = [];
@@ -1986,7 +1997,7 @@ export class VcsDebugSession {
       let raw: string;
       if (target.collectionStatements) {
         const [scope, count, unavailable, initial] =
-          (await this.call("watchCollectionStatements", { path, key })).split(" ");
+          (await this.call("watchCollectionStatements", { path, key, pinRoot })).split(" ");
         ids.push("auto:" + key);
         statementScope = scope;
         raw = initial;
@@ -2005,6 +2016,8 @@ export class VcsDebugSession {
         throw Error("VCS could not sample " + path + ".");
       }
       const width = kind === "bits" ? value.length : 1;
+      const range = kind === "bits" && reportedRange?.every(Number.isSafeInteger) &&
+        Math.abs(reportedRange[0] - reportedRange[1]) + 1 === width ? reportedRange : undefined;
       if (!target.collectionStatements) {
         for (const point of target.sampleAt ?? [undefined]) {
           ids.push(await this.call("recordWaveValue", {
@@ -2014,7 +2027,7 @@ export class VcsDebugSession {
         }
       }
       if (kind === "collection-vpi-real") target.collectionReal = true;
-      return { key, ids, path: target.path, value, width, kind, sampleAt: target.sampleAt, statementScope };
+      return { key, ids, path: target.path, value, width, kind, range, sampleAt: target.sampleAt, statementScope };
     } catch (error) {
       for (const id of ids) await this.call("removeWaveValue", { id }).catch(() => undefined);
       throw error;
@@ -2024,29 +2037,59 @@ export class VcsDebugSession {
   private appendWaveCapture(
     probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[],
     reveal = false,
+    missingPinned: readonly WaveValueTarget[] = [],
   ) {
-    if (!probes.length) return;
+    if (!probes.length && !missingPinned.length && !this.openWaveCapture) return;
     const newPass = !this.sequenceFieldWave || this.sequenceFieldWave.closed;
     if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass);
     const wave = this.sequenceFieldWave!;
-    for (const { key, ids, path, value, width, kind, sampleAt, statementScope } of probes) {
+    for (const { key, ids, path, value, width, kind, range, sampleAt, statementScope } of probes) {
       this.fieldProbes.set(key, { path, ids, width, kind });
       if (sampleAt) wave.registerSourceSamples(path, sampleAt);
       if (statementScope) wave.registerStatementSamples(path, statementScope);
       const channel = kind === "real" || kind === "collection-vpi-real" ? "real" : kind === "bits" ? "digital" : "text";
-      wave.record(this.tick, this.scale, path, value, channel);
+      wave.record(this.tick, this.scale, path, value, channel, range);
     }
+    for (const { path, collectionReal } of missingPinned) {
+      const value = collectionReal ? "nan" : unavailableTextSample;
+      wave.record(this.tick, this.scale, path, value, collectionReal ? "real" : "text");
+    }
+    wave.position(this.tick, this.scale, "paused");
     if (newPass) this.captureChanged?.(wave, reveal);
   }
 
   private async restoreWaveCapture() {
     const unavailable: string[] = [];
+    const missingPinned: WaveValueTarget[] = [];
     const probes = [];
     const identities = new Map<string, { identity: string; runtimeId: string } | undefined>();
+    const pinnedHandles = new Map<string, string | undefined>();
     if (BigInt(this.tick) <= BigInt(Number.MAX_SAFE_INTEGER)) {
       await this.selectActiveFrame();
       for (const target of this.waveTargets.values()) {
         try {
+          const { pinnedIdentity, classHandle } = target;
+          if (pinnedIdentity && classHandle) {
+            if (!pinnedHandles.has(pinnedIdentity)) {
+              const current = await this.call("objectIdentity", { path: classHandle }).catch(() => "");
+              let handle = current === pinnedIdentity ? classHandle : undefined;
+              if (!handle) {
+                await this.scanObjectHandles([classHandle.slice(0, classHandle.lastIndexOf("."))], candidate => {
+                  if (!handle && candidate.identity === pinnedIdentity && vcsDesignSignal.test(candidate.path))
+                    handle = candidate.path;
+                });
+              }
+              pinnedHandles.set(pinnedIdentity, handle);
+            }
+            const handle = pinnedHandles.get(pinnedIdentity);
+            if (!handle) {
+              unavailable.push(target.path);
+              missingPinned.push(target);
+              continue;
+            }
+            probes.push(await this.installWaveValue(target, handle));
+            continue;
+          }
           const { objectPath } = target;
           if (objectPath) {
             if (!identities.has(objectPath)) {
@@ -2065,14 +2108,104 @@ export class VcsDebugSession {
         } catch {
           this.lifetime.signal.throwIfAborted();
           unavailable.push(target.path);
+          if (target.pinnedIdentity) missingPinned.push(target);
         }
       }
     } else unavailable.push(...this.waveTargets.keys());
-    this.appendWaveCapture(probes, this.openWaveCapture);
+    this.appendWaveCapture(probes, this.openWaveCapture, missingPinned);
     if (unavailable.length)
       this.event("output", { category: "console",
         output: "VCS waveform channels unavailable at " + this.tick + " × " + this.scale +
           " — " + unavailable.join(", ") + "\n" });
+  }
+
+  private async readWaveDesignScope(
+    scope: string | undefined, portsOnly: boolean, categories: readonly LiveCaptureCategory[],
+  ): Promise<WaveDesignCatalog | undefined> {
+    const output = await this.call("waveDesignScope", { path: scope, portsOnly, categories: categories.join(" ") });
+    if (/^scopeUnavailable$/m.test(output)) return;
+    const scopes = new Map<string, { path: string; kind: string }>();
+    const signals = new Map<string, WaveDesignCatalog["signals"][number]>();
+    const collections = new Map<string, NonNullable<LiveDesignScope["collections"]>[number]>();
+    const objects = new Set<string>();
+    for (const [, category, hex, detail] of output.matchAll(/^(scope|port|signal|collection|object):((?:[0-9a-f]{2})+):(\w+)$/gm)) {
+      const path = Buffer.from(hex, "hex").toString("utf8");
+      if (path.length > 512 || (scope && !path.startsWith(scope + "."))) continue;
+      if (category === "scope" && vcsDesignScope.test(path)) scopes.set(path, { path, kind: detail });
+      if (category === "object" && vcsDesignSignal.test(path)) objects.add(path);
+      if (category === "collection" && vcsDesignSignal.test(path) &&
+          (detail === "ARRAY_DYNAMIC" || detail === "ARRAY_QUEUE" || detail === "ARRAY_ASSOC"))
+        collections.set(path, { path, kind: detail });
+      if ((category === "port" || category === "signal") && vcsDesignSignal.test(path) && !signals.has(path)) {
+        const declaration = Buffer.from(detail, "hex").toString("utf8");
+        signals.set(path, { path, declaration, ...(category === "port" && { port: true }) });
+      }
+    }
+    return { scopes: [...scopes.values()], signals: [...signals.values()],
+      ...(collections.size && { collections: [...collections.values()] }),
+      ...(objects.size && { objects: [...objects] }), truncated: /^truncated$/m.test(output) };
+  }
+
+  private async waveDesignScope(
+    value: unknown, portsOnly = false, depth = 1, categories: readonly LiveCaptureCategory[] = liveCaptureCategories,
+  ) {
+    if ((value !== undefined || portsOnly) &&
+        (typeof value !== "string" || value.length > 512 || !vcsDesignScope.test(value)))
+      throw Error("Choose an elaborated VCS instance path.");
+    const scope = value as string | undefined;
+    const directory = new Map<string | undefined, WaveDesignCatalog | undefined>();
+    const read = async (path: string | undefined) => {
+      if (!directory.has(path)) directory.set(path, await this.readWaveDesignScope(path, portsOnly, categories));
+      return directory.get(path);
+    };
+    const children = async (path: string | undefined): Promise<LiveDesignScope> => {
+      let catalog = await read(path);
+      let ancestor = path;
+      // UCLI flattens generate scopes into their nearest enclosing instance.
+      while (!catalog && ancestor?.includes(".") && !portsOnly) {
+        ancestor = ancestor.slice(0, ancestor.lastIndexOf("."));
+        catalog = await read(ancestor);
+      }
+      if (!catalog) throw Error("VCS could not resolve instance " + path + ".");
+      const prefix = path ? path + "." : "";
+      const scopes = new Map<string, LiveDesignScope["scopes"][number]>();
+      const signals: LiveDesignScope["signals"] = [];
+      const addIntermediate = (fullPath: string) => {
+        const boundary = fullPath.indexOf(".", prefix.length);
+        if (boundary < 0) return false;
+        const parent = fullPath.slice(0, boundary);
+        if (!scopes.has(parent)) scopes.set(parent, { path: parent, kind: "generate" });
+        return true;
+      };
+      for (const item of catalog.scopes) {
+        if (item.path.startsWith(prefix) && !addIntermediate(item.path)) scopes.set(item.path, item);
+      }
+      for (const item of catalog.signals) {
+        if (item.declaration.startsWith(prefix) && !addIntermediate(item.declaration))
+          signals.push({ path: item.path, ...(item.port && { port: true }) });
+      }
+      const collections = catalog.collections?.filter(item => item.path.startsWith(prefix) && !addIntermediate(item.path));
+      const objects = catalog.objects?.filter(item => item.startsWith(prefix) && !addIntermediate(item));
+      if (ancestor !== path && !signals.length && !scopes.size && !collections?.length && !objects?.length && !catalog.truncated)
+        throw Error("VCS could not resolve instance " + path + ".");
+      return { scopes: [...scopes.values()], signals, ...(collections?.length && { collections }),
+        ...(objects?.length && { objects }), truncated: catalog.truncated };
+    };
+    const first = await children(scope);
+    if (depth === 1) return first;
+    const signals = new Map(first.signals.map(item => [item.path, item]));
+    const pending = first.scopes.map(item => ({ path: item.path, level: 2 }));
+    let truncated = first.truncated;
+    for (let index = 0; index < pending.length && !truncated; index++) {
+      const { path, level } = pending[index];
+      if (depth !== 0 && level > depth) break;
+      const nested = await children(path);
+      for (const item of nested.signals) signals.set(item.path, item);
+      truncated = nested.truncated || signals.size > 128;
+      if (depth === 0 || level < depth)
+        for (const item of nested.scopes) pending.push({ path: item.path, level: level + 1 });
+    }
+    return { scopes: first.scopes, signals: [...signals.values()], truncated };
   }
 
   private async captureWaveValues(selected: WaveValueTarget[]) {
@@ -2236,6 +2369,10 @@ export class VcsDebugSession {
         Error("Wait until VCS is executing the run or step command."),
       );
     }
+    if (this.running && ["waveVcsCaptureWaveSignals", "waveVcsBrowseDesign",
+      "waveVcsDiscoverCollectionElements", "waveVcsCaptureCollectionElements",
+      "waveVcsDiscoverObjectTracks", "waveVcsCaptureObjectTracks"].includes(command))
+      return Promise.reject(Error("Pause the VCS simulation before selecting waveform signals."));
     const reply = this.requests.then(() => {
       this.lifetime.signal.throwIfAborted();
       return this.handleRequest(command, args);
@@ -2253,7 +2390,7 @@ export class VcsDebugSession {
         if (this.configured)
           throw Error("The simulation is already configured.");
         this.configured = true;
-        if (this.openWaveCapture && this.defaultSignals.length) {
+        if (this.openWaveCapture) {
           for (const path of this.defaultSignals) this.waveTargets.set(path, { path, target: path });
           try {
             await this.restoreWaveCapture();
@@ -2557,11 +2694,67 @@ export class VcsDebugSession {
             ...(collectionStatements ? { collectionStatements } : { sampleAt: [...points.values()] }) };
         }));
       }
+      case "waveVcsBrowseDesign":
+        return { ...await this.waveDesignScope(args.scope) };
+      case "waveVcsDiscoverObjectTracks":
+      case "waveVcsCaptureObjectTracks": {
+        const { path } = args;
+        if (typeof path !== "string" || path.length > 512 || !vcsDesignSignal.test(path))
+          throw Error("Choose a qualified VCS class handle.");
+        await this.selectActiveFrame();
+        const type = await this.call("waveCollectionType", { path });
+        if (!/^CLASS\b/m.test(type)) throw Error("Choose a VCS class handle.");
+        const output = await this.call("waveCollectionVpiMembers", { path, direct: true });
+        const tracks = [...output.matchAll(/^member ((?:[0-9a-f]{2})+) (\w+)$/gm)]
+          .map(([, encoded, kind]) => ({ path: Buffer.from(encoded, "hex").toString("utf8"), kind }))
+          .filter(item => vcsDesignSignal.test(item.path) && (item.path === path || item.path.startsWith(path + ".")));
+        if (!tracks.length) throw Error("VCS could not read the class handle. Use a VCS build linked with the current Workbench VPI library.");
+        if (command === "waveVcsDiscoverObjectTracks")
+          return { tracks, truncated: output.includes("member_limit 1"), pause: this.objectBrowsePause,
+            identity: await this.call("objectIdentity", { path }).catch(() => "") };
+        if (args.pause !== this.objectBrowsePause)
+          throw Error("The simulation position changed. Select the object again at the current pause.");
+        const { elements } = args;
+        if (!Array.isArray(elements) || !elements.length || elements.length > 16 ||
+            elements.some(item => !tracks.some(track => track.path === item)))
+          throw Error("Select up to 16 currently available object tracks.");
+        const identity = args.identity;
+        if (identity !== undefined && (typeof identity !== "string" || !/ @\d+$/.test(identity) ||
+            identity !== await this.call("objectIdentity", { path }).catch(() => "")))
+          throw Error("The selected object ID is no longer bound to this handle.");
+        const suffix = typeof identity === "string" ? "@" + identity.split("@").at(-1) : "";
+        return this.captureWaveValues([...new Set<string>(elements)].map(target => ({
+          path: "vcs_objects." + path + suffix + target.slice(path.length), target, classHandle: path,
+          ...(typeof identity === "string" && { pinnedIdentity: identity }), collectionStatements: true,
+        })));
+      }
       case "waveVcsCaptureWaveSignals": {
         const signals = args.signals;
+        const portsOnly = args.portsOf !== undefined;
+        const categories = args.categories ?? (portsOnly ? liveCaptureCategories : []);
+        if (!Array.isArray(categories) || categories.length > liveCaptureCategories.length ||
+            categories.some(category => !liveCaptureCategories.includes(category)))
+          throw Error("Choose the supported packed array, memory, or structure capture categories.");
+        if (portsOnly || args.signalsOf !== undefined) {
+          if (signals !== undefined || (portsOnly &&
+              (args.signalsOf !== undefined || args.depth !== undefined || args.categories !== undefined)))
+            throw Error("Select signal paths, instance ports, or the signals within one scope.");
+          const depth = args.depth ?? 1;
+          if (!Number.isSafeInteger(depth) || Number(depth) < 0)
+            throw Error("Set the capture depth to a positive integer or 0 for all levels.");
+          const catalog = await this.waveDesignScope(
+            portsOnly ? args.portsOf : args.signalsOf, portsOnly, Number(depth), [...new Set<LiveCaptureCategory>(categories)]);
+          if (catalog.truncated || catalog.signals.length > 128)
+            throw Error("The selected hierarchy exceeds the live capture limits. Select fewer levels or individual signals.");
+          if (!catalog.signals.length) throw Error("The selection has no supported signals.");
+          await this.selectActiveFrame();
+          return this.captureWaveValues(catalog.signals.map(({ path }) => ({ path, target: path })));
+        }
+        if (args.depth !== undefined || args.categories !== undefined)
+          throw Error("Set capture depth and categories with an instance scope.");
         if (!Array.isArray(signals) || signals.length < 1 || signals.length > 16 ||
           signals.some(name => typeof name !== "string" || name.length > 512 ||
-            !/^[A-Za-z_$][\w$]*(?:\[-?\d+\]|\.[A-Za-z_$][\w$]*)+$/u.test(name) ||
+            !vcsDesignSignal.test(name) ||
             name.startsWith("uvm_sequences.") || name.split(".").includes("$end")))
           throw Error("Choose 1–16 fully qualified VCS design signals or integer-indexed elements.");
         await this.selectActiveFrame();

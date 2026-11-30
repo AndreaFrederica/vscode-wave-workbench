@@ -8,12 +8,26 @@ import type { LiveTraceSession } from "./rtl-live-trace";
 import type { Viewer } from "./viewer";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 
+type LiveWaveSource = LiveTraceSession | VcsSequenceFieldWave;
+
+function signalRange(session: LiveWaveSource, path: string) {
+  return "readAfter" in session
+    ? session.packedRange(path)
+    : session.sampledDeclarationShapes().get(path)?.range;
+}
+
+export function liveWaveSignalPath(session: LiveWaveSource, path: string, separator = "") {
+  const range = signalRange(session, path);
+  return range ? path + separator + "[" + range.join(":") + "]" : path;
+}
+
 function vcdHeader(
   snapshot: { scale: string; values: Record<string, string> },
-  ordered?: VcsSequenceFieldWave,
+  session: LiveWaveSource,
 ) {
+  const ordered = "readAfter" in session;
   const channels = Object.entries(snapshot.values).map(([path, value]) => {
-    const kind = ordered?.kind(path) ?? "digital";
+    const kind = ordered ? session.kind(path) : "digital";
     return { path, width: kind === "digital" ? value.length : 1, kind };
   });
   const scale = snapshot.scale.replace(/\s+/g, "").toLowerCase();
@@ -38,7 +52,7 @@ function vcdHeader(
   ];
   if (channels.some(channel => channel.kind === "text")) header.push("$comment wave-workbench-utf8-hex-strings $end");
   for (const [index, { path, width, kind }] of channels.entries()) {
-    const parts = path.split(".");
+    const parts = liveWaveSignalPath(session, path, " ").split(".");
     const name = parts.pop()!;
     for (const scope of parts) header.push(`$scope module ${scope} $end`);
     const type = kind === "text" ? "string" : kind === "real" ? "real" : "wire";
@@ -56,7 +70,7 @@ export function createLiveCapture(
 ) {
   const snapshot = session.status().snapshot;
   if (!snapshot) throw Error("The simulation has no waveform samples.");
-  const { channels, header } = vcdHeader(snapshot, "readAfter" in session ? session : undefined);
+  const { channels, header } = vcdHeader(snapshot, session);
   const filename = join(
     mkdtempSync(join(tmpdir(), "wave-live-editor-")),
     title,
@@ -90,7 +104,7 @@ export async function exportLiveCapture(
     !["paused", "exited"].includes(status.state)
   )
     throw Error("Pause or finish the simulation before saving its evidence.");
-  const { channels, header, scale } = vcdHeader(snapshot);
+  const { channels, header, scale } = vcdHeader(snapshot, session);
   const file = await open(filename, "wx", 0o600);
   let complete = false;
   try {
@@ -215,7 +229,7 @@ export function bindLiveCapture(
         const width = kind === "digital" ? value.length : 1;
         const { signal, total } = await viewer.backend.request(
           "addLiveSignal",
-          { path, live_width: width, ...(kind === "text" && { live_text: true }),
+          { path: liveWaveSignalPath(session, path), live_width: width, ...(kind === "text" && { live_text: true }),
             ...(kind === "real" && { live_real: true }) },
         );
         channels.push({ path, width, kind });

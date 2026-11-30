@@ -5,6 +5,7 @@ import { LiveWaveHistory } from "./live-wave-history";
 import type { LiveWaveSample, LiveWaveUpdate } from "./shared/live-wave";
 
 export type WaveChannelKind = "digital" | "text" | "real";
+export type WavePackedRange = readonly [number, number];
 
 export class VcsSequenceFieldWave {
   readonly id = randomUUID();
@@ -20,10 +21,12 @@ export class VcsSequenceFieldWave {
   private scale = "1fs";
   private bytes = 0;
   private kinds = new Map<string, WaveChannelKind>();
+  private ranges = new Map<string, WavePackedRange>();
   private sourceSamples = new Map<string, { file: string; line: number }[]>();
   private statementSamples = new Map<string, string>();
 
   kind(path: string) { return this.kinds.get(path) ?? "digital"; }
+  packedRange(path: string) { return this.ranges.get(path); }
   registerSourceSamples(path: string, points: { file: string; line: number }[]) {
     this.sourceSamples.set(path, points);
   }
@@ -92,7 +95,7 @@ export class VcsSequenceFieldWave {
     for (const listener of this.listeners) listener();
   }
 
-  record(tick: string, scale: string, path: string, value: string, kind?: WaveChannelKind) {
+  record(tick: string, scale: string, path: string, value: string, kind?: WaveChannelKind, range?: WavePackedRange) {
     if (this.closed || (this.samples.length && (scale !== this.scale || BigInt(tick) < BigInt(this.tick)))) return;
     if (this.values[path] === value) return;
     const size = 32 + path.length + Buffer.byteLength(value);
@@ -103,6 +106,7 @@ export class VcsSequenceFieldWave {
     }
     this.bytes += size;
     if (kind) this.kinds.set(path, kind);
+    if (range) this.ranges.set(path, range);
     this.values = { ...this.values, [path]: value };
     this.samples.push({ tick, values: { [path]: value } });
     this.position(tick, scale, this.state);

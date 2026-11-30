@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -14,6 +14,14 @@
   <button id="zoom-in" type="button" aria-label="放大">+</button>
   <button id="fit" type="button">全览</button>
   <button id="open-editor" type="button" disabled>打开完整波形</button>
+  <button id="add-signals" type="button" hidden>添加采样信号</button>
+  <details id="design" hidden>
+    <summary>设计层次</summary>
+    <div class="signal-picker">
+      <div id="design-scope"></div>
+      <div id="design-options"></div>
+    </div>
+  </details>
   <details id="channels">
     <summary>信号</summary>
     <div class="signal-picker">

@@ -7166,3 +7166,98 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [x] **保留同刻变化。** 紧凑面板按 tick 显示最终采样并延续已有信号的值。完整采集和导出保留已录制的同 tick 变化。测试另核对了后加入的信号在其首个样本之前没有值。
 
 类型检查、构建和 3 项定向测试通过。集中回归 311 项通过、0 项失败、519 项按夹具配置跳过。新增的紧凑面板用例在定向测试中运行。记录见 `/tmp/ww-ucli-compact-820` 的 `vnc/verified.json`、`vnc/switch.log`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 821
+
+- [x] **在紧凑实时面板动态加采。** 标准 `launch.json` 的 VCS UCLI 会话可以无预设信号启动。在暂停时输入完整 HDL 路径即可添加并显示信号。VCS VPI 会话复用原有的加采及实例信号查询能力。VNC 验证 VCS UCLI 在 3 ns 加采 `count`、5 ns 加采 `aux_count`，旧信号仍在同一面板。VCS VPI 紧凑面板通过同一按键添加了 `clock_tb.d`。
+- [x] **保留各轮的采集区间。** VCS DAP 验证第一轮中的 `aux_count` 在 4 ns 没有样本，5 ns 从 108 开始，7 ns 为 112。反向到 4 ns 后，新一轮从 106 开始，旧一轮保留至 7 ns。VNC 点击“打开完整波形”进入含两个信号的第二轮。
+- [x] **与 Verdi 动态录波对照。** 本机《Verdi SVTB Interactive Simulation Debug User Guide》印刷页 84–85 说明动态录波从当前仿真时间开始。关闭夹具自动录波后，原版 Verdi 在 5 ns 暂停时读到 108，通过仿真控制台加采 `aux_count`。导出的原生 FSDB 从 5 ns 开始，记录的是同一时刻继续执行后的 110。Workbench 在添加时立即记录暂停值 108，继续后可保留已观测的同 tick 变化。紧凑面板显示每 tick 的最后一个采样值。
+- [x] **补充选择入口。** 手册覆盖 HDL 源码、实例端口和层次浏览器。Workbench 对应入口和原生录制对照见批次 822。
+
+类型检查和构建通过。集中 Node 回归 289 项通过、0 项失败、543 项按夹具配置跳过，覆盖实际 OpenTitan、Nova、VCS 与 Verilator。原版 Verdi 对照和 VS Code VNC 证据见 `/tmp/ww-live-add-821` 的 `native/oracle/inter.vcd`、`native/oracle/verdiLog`、`desktop/verified.json`、`desktop/vcs-add.png`、`desktop/vpi-add.png` 和 `node.log`。
+
+### 长期对齐批次 822
+
+- [x] **从真实仿真层次选信号和端口。** 暂停的 VCS UCLI 会话按层列出已展开的设计实例、直属信号和端口。点击或拖放信号即可开始采样，拖放实例可一次加采端口。目录直接读取仿真器的设计信息，支持调试工程未录制的信号。
+- [x] **从 HDL 源码选择并绑定具体实例。** VS Code 源码命令使用选中的 HDL 名称，通过运行中的层次选择具体实例。同一模块存在两个实例时，本例分别绑定 `left.hidden` 和 `right.hidden`。VNC 在 3 ns 拖放右侧实例的三个端口，5 ns 拖放左侧内部信号，7 ns 通过源码命令加采右侧内部信号。完整波形包含两侧信号，DAP 另核对了左侧内部信号在 5 ns 之前未采集。
+- [x] **Verdi 原生录制对照。** 本机 Verdi T-2022.06-SP2 连接同一份 VCS 构建，在 3、5、7 ns 通过仿真控制台分别加采右侧端口、左侧内部信号、右侧内部信号。原生 FSDB 导出逐信号确认首个 tick 一致。暂停初值与继续执行后的同 tick 值受采样阶段影响，边界见批次 821。
+- [x] **层次范围。** 本批的批量入口覆盖单个实例的直属端口。递归加采与源码编辑器直接拖放的复核见批次 823。
+
+类型检查和构建通过。集中 Node 回归 289 项通过、0 项失败、543 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-pick-822` 的 `desktop/steps.json`、`desktop/ports.png`、`desktop/source.png`、`dap.log`、`native/inter.vcd` 和 `node.log`。
+
+### 长期对齐批次 823
+
+- [x] **按深度递归加采。** 在 VCS UCLI 的实时面板选中实例或 `generate` 层次，通过“按层次添加信号”输入深度。1 层采直属信号，2 层含直属子实例，0 表示所有层。拖放该操作也可选择深度。VCS UCLI 把夹具的 `bank[0]` 对象列在父实例下面，Workbench 按完整路径恢复它的独立层次。
+- [x] **逐信号核对原生 FSDB。** 同一份 VCS 构建在 3 ns 分别按深度 1、2、3、0 动态录制，有 3、7、11、14 个信号路径，与 Workbench DAP 返回一致。本机 Verdi T-2022.06-SP2 的交互控制台另录了深度 0，导出的层次和声明与 VCS UCLI 一致。Workbench 保留各信号开始采样前的空白，回到 2 ns 开启的新一轮恢复已选通道。
+- [x] **实测桌面与容量边界。** VNC 在 3 ns 加采顶层及下一层，在 5 ns 从 `bank[0]` 递归加采并切换到完整波形。另用 130 条可读信号触发当前 128 通道上限，原有时钟采集保持可用，仿真可继续到 5 ns。
+- [ ] **源码拖放与数据类别。** VNC 用实际 VS Code 编辑区的选中文本跨面板拖放，实时面板未收到 `drop` 事件。已验收的源码右键命令仍可绑定实际实例。原生 FSDB 的数组、对象和类型过滤选项仍需单独核对。
+
+类型检查和构建通过。集中 Node 回归 289 项通过、0 项失败、543 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-depth-823` 的 `dap.log`、`native-verdi/inter.vcd`、`desktop/steps.json`、`desktop/hierarchy-depth.png`、`desktop/source-drag.json`、`wide/limit.log` 和 `node.log`。
+
+### 长期对齐批次 824
+
+- [x] **按数据类别加采。** VCS UCLI 层次加采默认选择普通信号。可另外选择 packed 多维数组、固定大小的 memory 和 unpacked 数组、结构体与联合体成员。与原版 `+mda` 一致，选择 memory 和 unpacked 数组也包含 packed 多维数组。采集使用 HDL 下标及成员路径，负下标和嵌套联合体成员有独立通道。
+- [x] **对照原版录制。** 同一 VCS 构建的默认、`+packedmda`、`+struct`、`+mda`、`+all` 分别录到 3、5、10、11、18 个信号路径。Workbench 与 Verdi 工具导出的路径及 4、5、6 ns 的值逐条一致。原版 Verdi 交互控制台的 `+all` 录波也确认了 18 个声明。Workbench VCD 导出的路径和采样起点通过核对，声明中的 packed 范围仍沿用实时 VCD 的位宽表示。
+- [x] **桌面验收。** VNC 在 3 ns 选择数组类别并显示 11 条信号，在 5 ns 追加结构体和联合体成员至 18 条，随后进入同一轮完整波形。批次 823 的实例及 `generate` 深度对照也复验。
+- [ ] **其余原生类别。** 类对象的句柄及成员采集见批次 828–830。固定对象 ID 的其余生命周期边界见批次 830。packed 声明范围、固定聚合数组及动态容器分别见批次 825、826、827。
+
+类型检查和构建通过。集中 Node 回归 289 项通过、0 项失败、543 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-types-824` 的 `dap-final.log`、`native-verdi/inter.vcd`、`desktop/steps.json`、`desktop/categories.png` 和 `node-final.log`。深度复验证据见 `/tmp/ww-live-depth-823/dap-824-final.log`。
+
+### 长期对齐批次 825
+
+- [x] **保留仿真器报告的一维 packed 声明范围。** VCS UCLI 和 VPI 的完整实时编辑器与 VCD 导出使用实际 HDL 左右边界。UCLI 在叶切片的局部声明缺少范围时，从父 packed 数组保留最后一维，并核对其宽度。VCS 两个入口均导出了升序 `[4:7]`、负下标 `[-2:1]` 和降序 `[15:12]`。
+- [x] **对照 Verdi 与重开工程。** 批次 824 的原生 FSDB 转换结果中，普通向量、两条 packed 子向量、两条 memory 元素、结构体和联合体成员共九个范围与 Workbench 导出一致。DAP 复验反向后新一轮采集。VNC 在完整波形展开 `vector_value[4:1]` 得到位 4、3、2、1，追加 `memory_value[-1][3:0]` 并按实际下标展开。保存及重开 `.waveproj` 后仍关联原有三个通道及采样起点。
+- [ ] **范围边界。** 单通道表示整个多维 packed 值时仍使用平坦位宽。UCLI 未报告 enum 底层范围时也使用已观测位宽。类及动态容器的完整声明形状仍待核查。
+
+类型检查和构建通过。集中 Node 回归 289 项通过、0 项失败、543 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。用当前 VPI 探针重建夹具后，两个 VPI 定向测试通过。验证记录见 `/tmp/ww-live-range-825` 的 `dap.log`、`directions.log`、`vpi-rebuilt.log`、`desktop/steps.json`、`desktop/proof.waveproj`、`desktop/proof.samples.vcd` 和 `node.log`。
+
+### 长期对齐批次 826
+
+- [x] **采集固定数组中的结构体和联合体成员。** 使用实际元素声明解析 UCLI 简化的数组类型，再展开嵌套成员、成员数组与 packed 子向量。保留数组下标及向量方向。多维 packed 子向量可从最近具有声明范围的祖先查到负下标，即使外面还有 unpacked 数组。
+- [x] **核对六种原生录波配置。** 默认、`+packedmda`、`+struct`、`+mda`、`+packedmda+struct`、`+all` 分别匹配 1、1、1、5、5、29 条路径。原生与 Workbench 逐条比较 4、5、6 ns 值。Workbench 导出路径也逐条核对，反向后的新一轮保留已选信号的实测声明范围。
+- [x] **桌面及原版 Verdi。** VS Code VNC 通过正式的层次加采入口在 3 ns 采到 29 条，完整波形显示 `data[4:7]` 等成员。Verdi 交互控制台以 `+all` 录制同一构建，导出声明与 VCS UCLI 的原生录制逐条相同。Verdi 窗口在采集结束后由测试超时退出，导出的 FSDB 和 VCD 可读取。
+
+类型检查和构建通过。集中 Node 回归 289 项通过、0 项失败、543 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-aggregate-826` 的 `dap-final.log`、`native-verdi/inter.vcd`、`native-verdi/declarations.diff`、`desktop/steps.json`、`desktop/verified.log` 和 `node.log`。
+
+### 长期对齐批次 827
+
+- [x] **从设计层次加采动态容器元素。** 暂停的 VCS UCLI 会话列出模块内的动态数组、队列和关联数组。选择当前可见的下标或键后，通过现有 VPI 语句观察加入同一轮实时波形。VNC 从层次分别选择三类元素并与 RTL 时钟同屏，随后在完整波形查看。
+- [x] **删除、重插与反向恢复。** DAP 在 1 ns 选中三个元素，3 ns 删除后均显示不可用，5 ns 重新插入后读到 5、14、23。4 ns 重新浏览关联数组时只列出仍存在的 `other` 键。恢复 1 ns 检查点后逐条重放一致，导出的三个元素保留采样起点和语句观察来源。
+- [x] **实测原版控制台能力。** Verdi T-2022.06-SP2 的 `fsdbDumpvars 1 collections_tb +all` 在同一 VCS 构建中只录到时钟。原版仿真控制台对三个显式下标或键均报告参数无效。Verdi 对象界面的容器录制属于待验收路径。
+- [ ] **剩余边界。** 已选下标或键会继续被观察，运行中出现的新键需要再次浏览和选择。本夹具的同一源码行有多个写入，当前语句观察只记录了该行结束后的删除状态。类对象、自动新增通道及语句粒度仍待继续核查。
+
+类型检查、构建和两项 VCS 语句观察定向测试通过。集中 Node 回归 291 项通过、0 项失败、541 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-collections-827` 的 `dap.log`、`focused.log`、`desktop/steps.json`、`desktop/collections.png`、`native-verdi/inter.vcd`、`native-verdi/verdiLog` 和 `node.log`。
+
+### 长期对齐批次 828
+
+- [x] **从设计层次加采类对象。** 模块类句柄可打开对象快照及成员选择，包括嵌套对象成员。VPI 语句观察在同一轮采集中保留对象状态、成员变化与 RTL 信号。需要用当前 Workbench VPI 探针链接 VCS 模型。
+- [x] **同 tick 写入、置空与重新绑定。** `item.value` 在 3 ns 依次记录 5、6。5 ns 句柄为 `null` 且成员不可用，7 ns 对象快照随句柄切换到新对象，成员读到 9 和 10。检查点恢复后逐条重放一致，旧暂停位置的选择会失效。VNC 验证对象、成员、时钟同屏并打开完整波形。
+- [x] **对照原版对象 ID 录制。** Verdi T-2022.06-SP2 对同一构建设置 `fsdbDumpClassObject`。FSDB 中第一个对象在 5 ns 仍可经别名继续变化到 8，第二个对象从 7 ns 的 9 开始。Workbench 这一入口跟随所选句柄的当前对象。原版样本的 3 ns 值为 6，Workbench 的语句观察另保留了此前的 5。
+- [ ] **剩余范围。** 固定对象 ID 的实时采集见批次 829。同值对象替换的引用身份变化、声明范围及从对象局部变量视图直接加采仍待核查。
+
+类型检查和构建通过。集中回归 291 项通过、0 项失败、541 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-objects-828` 的 `dap-final.log`、`desktop/steps.json`、`desktop/objects.png`、`native-verdi/events.jsonl` 和 `node-final.log`。
+
+### 长期对齐批次 829
+
+- [x] **固定当前对象 ID 实时加采。** 从设计层次选择对象或成员后，可以绑定当前 VCS 对象 ID。新录制通道带 `@ID`，和跟随句柄的通道有各自的历史。加采需链接当前 Workbench VPI 探针。检查点恢复时重新校验对象 ID，并可用可见别名重新绑定。
+- [x] **验证同模块的别名写入与反向恢复。** 固定 `item@1` 后，3 ns 依次记录 5、6，5 ns 原句柄置空，仍记录别名写入的 8。7 ns 原句柄的新对象保持独立。DAP 从 6 ns 检查点通过仍存在的别名恢复固定采集，并以 1 ns 检查点复验全部采样序列。VNC 通过设计层次完成同一操作，完整波形保留固定通道。
+- [x] **用批次 828 的原版 FSDB 对照。** 同一源码的 Verdi 记录按对象 ID 保存，第一个对象在 5 ns 为 8，第二个对象在 7 ns 为 9。Workbench 的固定通道保留第一个对象的状态，并保留 3 ns 语句观察中的中间值 5。
+- [x] **跨模块补充验收。** 批次 830 核对了已有别名、加采后建立的别名，以及检查点恢复时的可见句柄边界。
+
+类型检查和构建通过。集中回归 291 项通过、0 项失败、541 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-fixed-object-829` 的 `dap-final.log`、`desktop/steps.json`、`desktop/objects.png` 和 `node.log`。原版对象记录见 `/tmp/ww-live-objects-828/native-verdi/events.jsonl`。
+
+### 长期对齐批次 830
+
+- [x] **捕获跨模块别名写入。** 固定对象的 VPI 语句观察覆盖持有别名的模块，并预先注册声明类型兼容的模块句柄。加采后才建立的同类型别名也能触发采样。修复前，4 ns 的两次写入只在 5 ns 暂停时读到最终值，6 ns 写入漏报。修复后，固定成员和对象快照均在 4 ns 依次记录 7、8，并在 6 ns 记录 10。已覆盖存在于加采前以及加采后建立的两种别名。
+- [x] **恢复与原生录制对照。** 从 5 ns 检查点通过跨模块别名重新绑定原对象，重放得到 5 ns 的初始值 8 和 6 ns 的写入值 10。Verdi SDK 读取同一设计的原生对象 FSDB，得到 1、4、6 ns 的 3、8、10。VNC 通过正常层次入口加采，完整波形可查看该固定对象的成员。
+- [ ] **剩余覆盖。** 全部可见别名释放后的检查点显示与更早检查点的重新绑定见批次 831。局部变量和动态容器内的潜在别名，以及释放所有 HDL 引用后的长期运行行为仍待核查。
+
+类型检查和构建通过。集中回归 292 项通过、0 项失败、541 项按夹具配置跳过，新增长期回归覆盖加采后建立的跨模块别名。证据见 `/tmp/ww-fixed-cross-830` 的 `before.log`、`after.log`、`late.log`、`no-alias.log`、`native/events.jsonl`、`desktop/steps.json` 和 `node.log`。
+
+### 长期对齐批次 831
+
+- [x] **恢复后保留不可用的固定对象通道。** 恢复到跨模块别名均已释放的 9 ns 检查点时，新一轮仍保留固定对象及成员通道，采样从 9 ns 开始并保持不可用。旧一轮保留原始样本。DAP 验证导出及继续运行后的状态，VNC 验证紧凑面板状态并打开同一轮的完整波形。
+- [x] **恢复更早的检查点后继续录制原对象。** 恢复到 5 ns 检查点时通过跨模块别名重新绑定原对象。DAP 重放得到 5 ns 的 8 和 6 ns 的 10，VNC 同样读到 10。夹具中原句柄指向的替代对象与固定通道保持独立。
+- [ ] **按 ID 访问已失去可见引用的对象。** 在 9 ns 暂停时，原生 VCS UCLI 的 `get` 和 `show -value` 均将试用的对象 ID 路径报告为未知对象。另试的 `stop -object_id` 命令报告方法作用域不匹配。无可见句柄时按 ID 重绑定仍待核查。
+
+类型检查、构建和实际 VCS 定向测试通过。证据见 `/tmp/ww-fixed-rebind-831` 的 `focused.log`、`desktop/steps.json`、`desktop/unavailable.png` 和 `native/lookup.log`。

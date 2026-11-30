@@ -59,7 +59,12 @@ details { position: relative; }
   color: var(--vscode-input-foreground);
   border: 1px solid var(--vscode-input-border, var(--border));
 }
-#channel-options { max-height: 46vh; overflow: auto; }
+#channel-options, #design-options { max-height: 40vh; overflow: auto; }
+#design-options { display: grid; }
+#design-options button { text-align: start; overflow-wrap: anywhere; }
+#design-options [draggable="true"] { cursor: grab; }
+#design .signal-picker { inset-inline-end: auto; }
+body.live-drop { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
 #channel-options label { padding: 3px; overflow-wrap: anywhere; white-space: normal; }
 #wave {
   display: grid;

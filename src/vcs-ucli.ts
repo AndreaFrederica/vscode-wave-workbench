@@ -7,6 +7,7 @@ import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promis
 import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { parseLiveLaunch } from "./rtl-live-trace";
+import { vcsDesignScope } from "./shared/live-wave";
 import { timeFs as parseTimeToFs } from "./wave-time";
 import { addVcsRecordFields, readOriginalSolverObject, readSolverDistribution, readSolverPartitions, readSolverVariableLocation, readSolverVariables, readTemporarySolverConstraints, readVcsAggregate, readVcsPackedMemberType, solverPackedColumnType, splitVcsPackedStruct, type SolverPackedLayout, type SolverPackedMember } from "./vcs-solver-distribution";
 
@@ -26,7 +27,7 @@ const waveKinds = /^(bits|string|reference|real|collection|collection-vpi|collec
 const readRealVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_read_real} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
 const readCollectionVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_collection_member} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
 const collectionValue = "(?:s(?:[0-9a-f]{2})*|r[0-9a-f]{16}|a[0-9a-fnprs=;?!]*|null|\\?)";
-const collectionMonitor = (task: "watch" | "unwatch", path: string, tag: string) =>
+const collectionMonitor = (task: "watch" | "unwatch" | "pin", path: string, tag: string) =>
   "call " + quote('$wave_workbench_collection_' + task + '("' + Buffer.from(path).toString("hex") + '","' + tag + '")');
 // Return a single wire-protocol token even for empty strings and whitespace.
 const waveValueTcl = String.raw`apply {{path kind width} {
@@ -496,15 +497,135 @@ export class VcsUcliSession {
         break;
       case "recordUvmSequenceThreads":
         return { action, output: await this.installUvmSequenceThreadProbes(operation) };
+      case "waveDesignScope": {
+        const scope = quote(args.path === undefined ? "$root" : arg("path", vcsDesignScope));
+        const kinds = args.portsOnly === true ? "ports"
+          : args.path === undefined ? "instances" : "instances scopes ports signals variables";
+        const categories = quote(arg("categories", /^(?:(?:packedmda|mda|struct) ?)*$/));
+        // VCS prints adjacent range pairs without a space and can label a complex ARRAY element as BASE.
+        command = `apply {{scope kinds categories} {
+          if {$scope ne {$root} && [catch {show $scope -type -limit 1}]} {return "scopeUnavailable"};
+          set rows {};
+          set expand {{expand path description categories} {
+            set description [string map [list [format {%c%c} 125 123] [format {%c %c} 125 123]] $description];
+            set type [lindex $description 0];
+            if {$type in {BASE VECTOR ENUM NET}} {return [list $path]};
+            if {$type in {STRUCT UNION PACKED_STRUCT PACKED_UNION} && "struct" in $categories} {
+              set members {};
+              foreach member [lindex $description 2] {
+                set memberPath "$path.[lindex $member 0]";
+                set memberType [lrange $member 1 end];
+                if {[llength $memberType] == 1 && ![catch {show $memberPath -type} memberRow]} {
+                  set memberType [lindex $memberRow end];
+                };
+                lappend members {*}[apply $expand $expand $memberPath $memberType $categories];
+                if {[llength $members] > 256} {return [lrange $members 0 256]};
+              };
+              return $members;
+            };
+            if {$type eq "ARRAY" && "mda" in $categories} {
+              set dimensions [lindex $description 2];
+            } elseif {$type eq "ARRAY_PACKED" && ("mda" in $categories || "packedmda" in $categories)} {
+              set dimensions [lindex $description 2];
+              set element [lrange $description 3 end];
+              if {[lindex $element 0] in {PACKED_STRUCT PACKED_UNION}} {
+                if {"struct" ni $categories} {return {}};
+              } else {
+                set dimensions [lrange $dimensions 0 end-1];
+                set element {VECTOR};
+              }
+            } else {return {}};
+            set elements [list $path];
+            foreach range $dimensions {
+              lassign $range first last;
+              if {![string is integer -strict $first] || ![string is integer -strict $last]} {return {}};
+              set next {};
+              set step [expr {$first <= $last ? 1 : -1}];
+              foreach elementPath $elements {
+                for {set i $first} {$step * ($last - $i) >= 0} {incr i $step} {
+                  lappend next [format {%s[%s]} $elementPath $i];
+                  if {[llength $next] > 256} {break};
+                };
+                if {[llength $next] > 256} {break};
+              };
+              set elements $next;
+            };
+            if {$type eq "ARRAY"} {
+              if {[catch {show [lindex $elements 0] -type} elementRow]} {return {}};
+              set element [lindex $elementRow end];
+            };
+            set leaves {};
+            foreach elementPath $elements {
+              lappend leaves {*}[apply $expand $expand $elementPath $element $categories];
+              if {[llength $leaves] > 256} {return [lrange $leaves 0 256]};
+            };
+            return $leaves;
+          }};
+          foreach kind $kinds {
+            set result [show $scope -$kind -type -fullname -limit 257];
+            if {[llength [split $result "\\n"]] > 256} {lappend rows "truncated"};
+            foreach row [lrange [split $result "\\n"] 0 255] {
+              if {[catch {llength $row} count] || $count != 3} {continue};
+              lassign $row name type path;
+              if {[lindex $type 0] eq "INSTANCE"} {
+                set type [lindex $type end];
+                if {$type ni {module interface program generate genblk named_block}} {continue};
+                lappend rows [join [list scope [binary encode hex [encoding convertto utf-8 $path]] $type] ":"];
+                continue;
+              };
+              if {[lindex $type 0] in {ARRAY_DYNAMIC ARRAY_QUEUE ARRAY_ASSOC}} {
+                lappend rows [join [list collection [binary encode hex [encoding convertto utf-8 $path]] [lindex $type 0]] ":"];
+                continue;
+              };
+              if {[lindex $type 0] eq "CLASS"} {
+                lappend rows [join [list object [binary encode hex [encoding convertto utf-8 $path]] CLASS] ":"];
+                continue;
+              };
+              set kindOfRow [expr {$kind eq "ports" ? "port" : "signal"}];
+              set declaration [binary encode hex [encoding convertto utf-8 $path]];
+              set leaves [apply $expand $expand $path $type $categories];
+              if {[llength $leaves] > 256} {lappend rows "truncated"};
+              foreach leaf [lrange $leaves 0 255] {
+                lappend rows [join [list $kindOfRow [binary encode hex [encoding convertto utf-8 $leaf]] $declaration] ":"];
+                if {[llength $rows] >= 1024} {return [join [linsert $rows end "truncated"] "\\n"]};
+              };
+            };
+          };
+          return [join $rows "\\n"];
+        }} ${scope} {${kinds}} ${categories}`.replace(/\n\s*/g, " ");
+        break;
+      }
       case "waveValueKind": {
         const path = quote(arg("path", readPath));
-        command = ["apply {{path} {",
-          "set declaration [lindex [show $path -type -limit 1] end];",
-          "if {$declaration eq {BASE {} string}} {return string};",
-          "if {$declaration in {{BASE {} real} {BASE {} shortreal} {BASE {} realtime}}} {return real};",
-          "if {[lindex $declaration 0] eq {CLASS} && [regexp {\\mm_inst_id\\M} $declaration]} {return reference};",
-          "return bits",
-          "}}", path].join(" ");
+        command = String.raw`apply {{path} {
+          set declaration [lindex [show $path -type -limit 1] end];
+          if {$declaration eq {BASE {} string}} {return string};
+          if {$declaration in {{BASE {} real} {BASE {} shortreal} {BASE {} realtime}}} {return real};
+          if {[lindex $declaration 0] eq "CLASS" && [regexp {\mm_inst_id\M} $declaration]} {return reference};
+          set type [lindex $declaration 0];
+          if {$type eq "VECTOR"} {
+            set dimensions [lindex $declaration 2];
+            if {[regexp {^\{(-?[0-9]+) (-?[0-9]+)\}$} $dimensions -> left right]} {
+              return [list bits $left $right]
+            };
+            set base $path;
+            set selected 0;
+            while {$dimensions eq {} && [regsub {\[-?[0-9]+\]$} $base {} base]} {
+              incr selected;
+              if {[catch {show $base -type} baseDeclaration]} {continue};
+              set baseType [lindex $baseDeclaration end];
+              if {[lindex $baseType 0] eq "ARRAY_PACKED"} {
+                set ranges [regexp -all -inline {\{-?[0-9]+ -?[0-9]+\}} [lindex $baseType 2]];
+                if {[llength $ranges] == 1 + $selected} {
+                  lassign [string trim [lindex $ranges end] "{}"] left right;
+                  return [list bits $left $right]
+                };
+                break
+              }
+            }
+          };
+          return bits
+        }} `.replace(/\n\s*/g, " ") + path;
         break;
       }
       case "waveCollectionType": {
@@ -539,7 +660,7 @@ export class VcsUcliSession {
       case "waveCollectionVpiMembers": {
         const path = arg("path", readPath);
         command = "apply {{path tag} {" + readCollectionVpi + "}} " +
-          [path, "WW_VCS_ASSOC_MEMBERS"].map(quote).join(" ");
+          [path, args.direct === true ? "WW_VCS_OBJECT_MEMBERS" : "WW_VCS_ASSOC_MEMBERS"].map(quote).join(" ");
         break;
       }
       case "waveCollectionKeys": {
@@ -575,7 +696,10 @@ export class VcsUcliSession {
       case "watchCollectionStatements": {
         const path = arg("path", readPath);
         const key = arg("key", /^\d+$/);
-        const output = await this.send(collectionMonitor("watch", path, this.fieldWavePrefix + key), operation).catch(() => "");
+        const pin = args.pinRoot === undefined ? undefined : arg("pinRoot", vcsDesignScope);
+        if (pin && path !== pin && !path.startsWith(pin + ".")) throw Error("The selected member is outside the class handle.");
+        const selector = pin ? pin + "|" + path.slice(pin.length) : path;
+        const output = await this.send(collectionMonitor(pin ? "pin" : "watch", selector, this.fieldWavePrefix + key), operation).catch(() => "");
         operation.throwIfAborted();
         const result = new RegExp("^WW_COLLECTION_WATCH ([\\w$.[\\]-]+) (\\d+) (\\d+) (" + collectionValue + ")$", "m").exec(output);
         if (!result)

@@ -10,6 +10,7 @@ import { LiveWaveView, liveWaveViewId } from "./live-wave-view";
 import {
   createLiveCapture,
   exportLiveCapture,
+  liveWaveSignalPath,
   type LiveCapture,
 } from "./live-wave-editor";
 import { readWaveProject, saveWaveProject, type TraceProjectSelection } from "./project";
@@ -30,6 +31,7 @@ import { uvmPhaseBreakpoint, uvmSequenceMethods, vcsSequenceClass,
   type RecordedUvmSequence, type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog,
   type UvmSequenceThreadEvent } from "./verification-uvm-history";
 import type { Signal, WaveState } from "./shared/protocol";
+import { vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveWaveSelection } from "./shared/live-wave";
 import {
   executionRecordingSummary,
   simulatorWaveSummary,
@@ -452,13 +454,19 @@ export function createLiveDebugSession(
     liveTrace?.dispose();
     liveTrace = latestSimulation = session;
     clearTraceContinuation("live");
-    liveWave.setSession(session);
+    bindSamplingWave(session);
     if (showPanel) showLiveWave();
     return session;
   }
 
   function showLiveWave() {
     void liveWave.show().catch((error) => output.appendLine(String(error)));
+  }
+
+  function bindSamplingWave(session: LiveTraceSession) {
+    liveWave.setSession(session, session.status().capabilities.dynamicSampling
+      ? () => vscode.commands.executeCommand<string[] | undefined>("waveWorkbench.addLiveSampleSignal")
+      : undefined);
   }
 
   async function openLiveWaveEditor(location?: "editor" | "docked") {
@@ -505,7 +513,7 @@ export function createLiveDebugSession(
     if (liveTrace !== previous) throw Error("The live simulation changed during replay.");
     liveTrace = latestSimulation = next;
     clearTraceContinuation("live");
-    liveWave.setSession(next);
+    bindSamplingWave(next);
   }
 
   function reverseSession(allowReplay = false) {
@@ -515,6 +523,154 @@ export function createLiveDebugSession(
     if (session?.type !== liveDebugType || session.configuration.backend !== "vcs-ucli")
       throw Error("Launch a Wave Workbench session with the vcs-ucli backend first.");
     return session;
+  }
+
+  async function captureVcsWaveSignals(
+    panelSource?: VcsSequenceFieldWave, debugSession?: vscode.DebugSession, selection?: LiveWaveSelection,
+  ) {
+    try {
+      const session = debugSession ?? reverseSession();
+      const sameSession = () => vscode.debug.activeDebugSession === session &&
+        (!panelSource || (liveWave.source === panelSource && !panelSource.closed));
+      if (!sameSession()) return;
+      if (selection) {
+        if ("browseObject" in selection) {
+          const path = selection.browseObject;
+          const { tracks, pause, truncated, identity } = await session.customRequest("waveVcsDiscoverObjectTracks", { path }) as {
+            tracks: { path: string; kind: string }[]; pause: number; truncated: boolean; identity?: string;
+          };
+          if (!sameSession()) return;
+          const picked = await vscode.window.showQuickPick(
+            tracks.map(track => ({
+              label: track.path,
+              description: track.path === path ? "Object snapshot" : track.kind,
+            })),
+            { canPickMany: true, ignoreFocusOut: true, title: "VCS object waveform tracks",
+              placeHolder: truncated ? "Partial list. Select the tracks to sample." : "Select an object snapshot or individual members." },
+          );
+          if (!picked?.length || !sameSession()) return;
+          let fixed = false;
+          if (identity) {
+            const mode = await vscode.window.showQuickPick([
+              { label: "Follow handle", fixed: false },
+              { label: "Keep selected object", description: identity, fixed: true },
+            ], { title: "Object waveform binding" });
+            if (!mode || !sameSession()) return;
+            fixed = mode.fixed;
+          }
+          const result = await session.customRequest("waveVcsCaptureObjectTracks", {
+            path, pause, elements: picked.map(item => item.label), ...(fixed && { identity }),
+          }) as { signals: string[] };
+          return result.signals;
+        }
+        if ("browseCollection" in selection) {
+          const picked = await pickVcsCollectionElements(session, selection.browseCollection, sameSession);
+          if (!picked?.length || !sameSession()) return;
+          const result = await session.customRequest("waveVcsCaptureCollectionElements", {
+            elements: picked, observation: "statements",
+          }) as { signals: string[] };
+          return result.signals;
+        }
+        if ("signalsOf" in selection && selection.depth === undefined) {
+          const depth = await vscode.window.showInputBox({
+            title: "VCS hierarchy capture depth",
+            prompt: "Enter 1 for the selected instance, 2 to include its children, or 0 for all levels.",
+            value: "1",
+            validateInput: value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value))
+              ? undefined : "Enter a nonnegative integer.",
+          });
+          if (depth === undefined || !sameSession()) return;
+          const options: { label: string; category: LiveCaptureCategory }[] = [
+            { label: "Packed multidimensional arrays", category: "packedmda" },
+            { label: "Memories and unpacked arrays", category: "mda" },
+            { label: "Structure and union members", category: "struct" },
+          ];
+          const extra = await vscode.window.showQuickPick(options, {
+            title: "Additional VCS waveform data categories", canPickMany: true,
+            placeHolder: "Press Enter for ordinary signals, or select additional categories",
+          });
+          if (!extra || !sameSession()) return;
+          selection = { signalsOf: selection.signalsOf, depth: Number(depth), categories: extra.map(item => item.category) };
+        }
+        const reply = await session.customRequest("waveVcsCaptureWaveSignals", selection) as { signals: string[] };
+        return reply.signals;
+      }
+      const viewer = panelSource ? undefined : getCurrent();
+      const view = viewer && await viewer.ui("clipContext") as { selected: Signal[] } | undefined;
+      const suggested = view?.selected.filter(signal => signal.supported && signal.scope &&
+        !signal.scope.startsWith("uvm_sequences.") && !signal.definition)
+        .slice(0, 16).map(signal => signal.scope + "." + signal.name.replace(/\s*\[-?\d+\s*:\s*-?\d+\]$/, ""));
+      const input = await vscode.window.showInputBox({
+        title: "VCS design signals to capture",
+        prompt: "Enter comma-separated, fully qualified VCS signal or member paths.",
+        value: suggested?.join(", "),
+      });
+      if (!input?.trim() || !sameSession()) return;
+      const { signals } = await session.customRequest("waveVcsCaptureWaveSignals", {
+        signals: input.split(",").map(name => name.trim()),
+      }) as { signals: string[] };
+      if (!panelSource && sameSession()) await openVcsCaptureEditor();
+      return signals;
+    } catch (error) { report(error); }
+  }
+
+  async function pickVcsCollectionElements(session: vscode.DebugSession, path: string, isCurrent: () => boolean) {
+    const { tracks, keysUnavailable, truncated } = await session.customRequest(
+      "waveVcsDiscoverCollectionElements", { path },
+    ) as { tracks: { path: string; kind: string }[]; keysUnavailable: boolean; truncated: boolean };
+    if (!isCurrent()) return;
+    if (!tracks.length) {
+      void vscode.window.showInformationMessage(keysUnavailable
+        ? "This VCS build requires the Workbench VPI library to list associative keys. You can enter a known key in the source-line sampling command."
+        : "This collection has no visible elements at the current pause.");
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(
+      tracks.map(track => ({ label: track.path, description: track.kind })),
+      { canPickMany: true, ignoreFocusOut: true, title: "VCS collection elements and members",
+        placeHolder: truncated ? "Partial list. Enter an element path to browse additional members." :
+          "Select collection elements or members." },
+    );
+    return picked?.map(track => track.label);
+  }
+
+  async function captureVcsSourceSignal() {
+    try {
+      const session = reverseSession();
+      const wave = liveWave.source;
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || !wave || !("readAfter" in wave) || wave.closed) return;
+      const range = editor.selection.isEmpty
+        ? editor.document.getWordRangeAtPosition(editor.selection.active, /[A-Za-z_$][\w$]*/)
+        : editor.selection;
+      const selector = range && editor.document.getText(range).trim();
+      if (!selector || !vcsDesignScope.test(selector))
+        throw Error("Select an HDL signal name or fully qualified signal path.");
+      let signal = selector;
+      if (!vcsDesignSignal.test(selector)) {
+        let scope: string | undefined;
+        for (;;) {
+          if (vscode.debug.activeDebugSession !== session || liveWave.source !== wave || wave.closed) return;
+          const design = await session.customRequest("waveVcsBrowseDesign", { scope }) as LiveDesignScope;
+          const local = scope ? scope + "." + selector : undefined;
+          const present = design.signals.some(({ path }) => path === local || path === local?.replace(/\[-?\d+\]$/, ""));
+          const choice = await vscode.window.showQuickPick([
+            ...(local && present ? [{ label: local, signal: local, scope }] : []),
+            ...design.scopes.map(({ path, kind }) => ({ label: path, description: kind, scope: path, signal: undefined })),
+            ...(scope ? [{ label: "Go to parent instance", scope: scope.includes(".") ? scope.slice(0, scope.lastIndexOf(".")) : undefined,
+              signal: undefined }] : []),
+          ], { title: "Select the live instance of " + selector });
+          if (!choice) return;
+          if (choice.signal) {
+            signal = choice.signal;
+            break;
+          }
+          scope = choice.scope;
+        }
+      }
+      const signals = await captureVcsWaveSignals(wave, session, { signals: [signal] });
+      if (signals) await liveWave.revealSignals(wave, signals);
+    } catch (error) { report(error); }
   }
 
   async function openSolverMacroProject(session: vscode.DebugSession) {
@@ -1046,26 +1202,8 @@ export function createLiveDebugSession(
         }
       },
     ),
-    vscode.commands.registerCommand("waveWorkbench.captureVcsWaveSignals", async () => {
-      try {
-        const session = reverseSession();
-        const viewer = getCurrent();
-        const view = viewer && await viewer.ui("clipContext") as { selected: Signal[] } | undefined;
-        const suggested = view?.selected.filter(signal => signal.supported && signal.scope &&
-          !signal.scope.startsWith("uvm_sequences.") && !signal.definition)
-          .slice(0, 16).map(signal => signal.scope + "." + signal.name.replace(/\s*\[-?\d+\s*:\s*-?\d+\]$/, ""));
-        const input = await vscode.window.showInputBox({
-          title: "VCS design signals to capture",
-          prompt: "Enter comma-separated, fully qualified VCS signal or member paths.",
-          value: suggested?.join(", "),
-        });
-        if (!input?.trim() || vscode.debug.activeDebugSession !== session) return;
-        await session.customRequest("waveVcsCaptureWaveSignals", { signals: input.split(",").map(name => name.trim()) });
-        if (vscode.debug.activeDebugSession === session) await openVcsCaptureEditor();
-      } catch (error) {
-        report(error);
-      }
-    }),
+    vscode.commands.registerCommand("waveWorkbench.captureVcsWaveSignals", () => captureVcsWaveSignals()),
+    vscode.commands.registerCommand("waveWorkbench.captureVcsSourceSignal", captureVcsSourceSignal),
     ...(["captureVcsCollectionElements", "browseVcsCollectionElements"] as const).map(command =>
       vscode.commands.registerCommand("waveWorkbench." + command, async () => {
       try {
@@ -1082,23 +1220,9 @@ export function createLiveDebugSession(
         const paths = elements.trim();
         let selected: string[];
         if (browse) {
-          const { tracks, keysUnavailable, truncated } = await session.customRequest(
-            "waveVcsDiscoverCollectionElements", { path: paths },
-          ) as { tracks: { path: string; kind: string }[]; keysUnavailable: boolean; truncated: boolean };
-          if (!tracks.length) {
-            void vscode.window.showInformationMessage(keysUnavailable
-              ? "This VCS build requires the Workbench VPI library to list associative keys. You can enter a known key in the source-line sampling command."
-              : "This collection has no visible elements at the current pause.");
-            return;
-          }
-          const picked = await vscode.window.showQuickPick(
-            tracks.map(track => ({ label: track.path, description: track.kind })),
-            { canPickMany: true, ignoreFocusOut: true, title: "VCS collection elements and members",
-              placeHolder: truncated ? "Partial list. Enter an element path to browse additional members." :
-                "Select collection elements or members." },
-          );
+          const picked = await pickVcsCollectionElements(session, paths, () => vscode.debug.activeDebugSession === session);
           if (!picked?.length) return;
-          selected = picked.map(track => track.label);
+          selected = picked;
           const mode = await vscode.window.showQuickPick(
             ["Automatic statement sampling", "Sample at specified source lines"],
             { title: "VCS collection sampling", ignoreFocusOut: true },
@@ -1139,7 +1263,7 @@ export function createLiveDebugSession(
       "waveWorkbench.showVcsWavePasses",
       async () => {
         try {
-          const passes = [...vcsWavePasses].reverse().map(([wave, entry]) => {
+          const passes = [...vcsWavePasses].filter(([wave]) => wave.sampleCount).reverse().map(([wave, entry]) => {
             const { state, snapshot } = wave.status();
             return {
               label: entry.session + " · Pass " + wave.pass,
@@ -1166,8 +1290,7 @@ export function createLiveDebugSession(
         try {
           const filenameInView = getCurrent()?.uri.fsPath;
           const currentCapture = filenameInView && captureFor(filenameInView);
-          const session = (currentCapture ? currentCapture.session : undefined) ?? latestSimulation ??
-            liveDebugger?.sequenceFieldWave ?? [...vcsWavePasses.keys()].at(-1);
+          const session = (currentCapture ? currentCapture.session : undefined) ?? liveWave.source;
           if (!session) throw Error("Start a simulation first.");
           const filename =
             specified?.project?.fsPath ??
@@ -1204,7 +1327,8 @@ export function createLiveDebugSession(
           );
           try {
             const chosen = Object.keys(evidence.sampleStarts).map(
-              (full, index) => {
+              (path, index) => {
+                const full = liveWaveSignalPath(session, path);
                 const boundary = full.lastIndexOf(".");
                 return {
                   id: String(index),
@@ -1403,9 +1527,10 @@ export function createLiveDebugSession(
             !launchingSimulation && !simulationIsActive(liveTrace),
           vcsWaveCaptureChanged: (wave, reveal) => {
             vcsWavePasses.set(wave, { session: debugSession.name });
-            liveWave.setSession(wave);
+            liveWave.setSession(wave, selection => captureVcsWaveSignals(wave, debugSession, selection),
+              scope => debugSession.customRequest("waveVcsBrowseDesign", { scope }) as Thenable<LiveDesignScope>);
             if (reveal) {
-              if (fullEditor) void openVcsCaptureEditor(wave, view).catch(report);
+              if (fullEditor && wave.sampleCount) void openVcsCaptureEditor(wave, view).catch(report);
               else showLiveWave();
             }
           },
@@ -1704,14 +1829,16 @@ export function createLiveDebugSession(
             prompt: "Fully qualified VCS signal path",
             placeHolder: "tb.dut.signal",
           });
-          if (!signal) return;
-          const status = await session.addSampleSignal(signal.trim());
+          if (!signal?.trim() || liveTrace !== session) return;
+          signal = signal.trim();
+          const status = await session.addSampleSignal(signal);
           void vscode.window.showInformationMessage(
             signal +
               " is sampled from tick " +
-              status.sampleStarts[signal.trim()] +
+              status.sampleStarts[signal] +
               ".",
           );
+          return [signal];
         } catch (error) {
           report(error);
         }

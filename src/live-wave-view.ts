@@ -6,13 +6,20 @@ import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { LiveTraceSession } from "./rtl-live-trace";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
+import type { LiveDesignScope, LiveWaveSelection } from "./shared/live-wave";
 
 export const liveWaveViewId = "waveWorkbench.liveWave";
+
+type AddSignals = (selection?: LiveWaveSelection) => PromiseLike<readonly string[] | undefined>;
+type BrowseDesign = (scope?: string) => PromiseLike<LiveDesignScope>;
 
 export class LiveWaveView
   implements vscode.WebviewViewProvider, vscode.Disposable
 {
   private session?: LiveTraceSession | VcsSequenceFieldWave;
+  private addSignals?: AddSignals;
+  private browseDesign?: BrowseDesign;
+  private adding = false;
   private unsubscribe?: () => void;
   private view?: vscode.WebviewView;
   private ready = false;
@@ -33,11 +40,13 @@ export class LiveWaveView
 
   get source() { return this.session; }
 
-  setSession(session: LiveTraceSession | VcsSequenceFieldWave) {
+  setSession(session: LiveTraceSession | VcsSequenceFieldWave, addSignals?: AddSignals, browseDesign?: BrowseDesign) {
     if (this.session === session) return;
     this.unsubscribe?.();
     this.session?.disposeWaveHistory();
     this.session = session;
+    this.addSignals = addSignals;
+    this.browseDesign = browseDesign;
     this.unsubscribe = session.onWaveUpdate(() => this.schedule());
     this.schedule();
   }
@@ -90,6 +99,10 @@ export class LiveWaveView
         void this.readWindow(view, message);
       } else if (message?.type === "openEditor" && this.session?.id === message.sessionId) {
         void this.code.commands.executeCommand("waveWorkbench.openLiveWaveEditor");
+      } else if (message?.type === "addSignals" && this.session?.id === message.sessionId) {
+        void this.requestSignals(view, message.selection);
+      } else if (message?.type === "browseDesign" && this.session?.id === message.sessionId) {
+        void this.readDesign(view, message.request, message.scope);
       }
     });
     const visibility = view.onDidChangeVisibility(() => {
@@ -104,6 +117,46 @@ export class LiveWaveView
         this.posted = undefined;
       }
     });
+  }
+
+  private async requestSignals(view: vscode.WebviewView, selection?: LiveWaveSelection) {
+    const { session, addSignals } = this;
+    if (!session || !addSignals || this.adding || session.status().state !== "paused" ||
+        (selection !== undefined && !this.browseDesign)) return;
+    this.adding = true;
+    try {
+      const signals = await addSignals(selection);
+      if (signals?.length && this.session === session && this.view === view)
+        await view.webview.postMessage({ type: "showChannels", sessionId: session.id, signals });
+    } catch {
+      // The command reports capture errors and a closed webview can cancel delivery.
+    } finally {
+      this.adding = false;
+    }
+  }
+
+  private async readDesign(view: vscode.WebviewView, request: number, scope?: string) {
+    const { session, browseDesign } = this;
+    if (!session || !browseDesign || session.status().state !== "paused" || !Number.isSafeInteger(request)) return;
+    const result = await Promise.resolve().then(() => browseDesign(scope)).then(
+      design => ({ design }),
+      (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+    );
+    if (this.session === session && this.view === view) {
+      try {
+        await view.webview.postMessage({ type: "liveDesign", sessionId: session.id, request, ...result });
+      } catch {
+        // Closing the view can cancel delivery.
+      }
+    }
+  }
+
+  async revealSignals(session: VcsSequenceFieldWave, signals: readonly string[]) {
+    if (this.session !== session) return;
+    await this.show();
+    if (this.session === session) {
+      await this.view?.webview.postMessage({ type: "showChannels", sessionId: session.id, signals });
+    }
   }
 
   private schedule() {
@@ -133,7 +186,10 @@ export class LiveWaveView
     this.sending = true;
     try {
       if (
-        (await view.webview.postMessage({ type: "liveWave", ...update })) &&
+        (await view.webview.postMessage({
+          type: "liveWave", ...update, canAddSignals: !!this.addSignals && update.state === "paused",
+          canBrowseDesign: !!this.browseDesign && update.state === "paused",
+        })) &&
         this.view === view &&
         this.posted === previous
       ) {
@@ -196,5 +252,7 @@ export class LiveWaveView
     this.session?.disposeWaveHistory();
     this.view = undefined;
     this.session = undefined;
+    this.addSignals = undefined;
+    this.browseDesign = undefined;
   }
 }
