@@ -7089,3 +7089,18 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **较大同 tick 组和选择字段的边界。** 当前核查覆盖 2 对 3 笔及其反向，单选属性仅做了原版探针。非重复流的两个低阈值边界和两处末笔展示顺序仍见批次 809。
 
 类型检查、构建和 16 项定向测试通过。集中回归 304 项通过、0 项失败、525 项按夹具配置跳过，覆盖 OpenTitan、Nova 和 Verilator。证据见 `/tmp/ww-transaction-same-tick-attrs-810` 的 `native/`、`reverse/`、`selection/`、`verified.log`、`focused.log`、`node.log` 和 `desktop/verified.json`。批次 801 的复验见 `/tmp/ww-transaction-attribute-pairing-801/verified810.log`。
+
+### 长期对齐批次 811
+
+- [x] **从 Trace X 结果添加直接扇入。** 桌面和 `wave_trace_x_fanin` 现可按活动或静态依赖添加根信号和一级输入。多级展开仍可选。用同一 VCS FSDB 和 KDB 在 Verdi T-2022.06-SP2 执行 Temporal Flow 文件夹的原生扇入命令。活动模式的信号集合为 `culprit`、`prepared` 和 `choose_a`，全部模式多一个 `b`。Workbench 的 Verdi SDK 和独立 FSDB 读者均得到相同集合。VNC 中两种添加均把 A 游标定位到 4 ns。Workbench 仍显示活动边的采样证据状态。
+- [x] **从断言注解精确跳到大 tick。** 断言操作选择器使用查看器已有的整数 tick 路径。用模拟的注解报告和真实 VCS FSDB、KDB，在 VNC 选择 `q` 后，波形添加 `q` 并从 `9007199254740992` 精确移动到 `9007199254740993` ps。此项验证覆盖报告到波形的跳转。原生 Verdi 生成这一时间规模的断言报告仍待验收。
+- [ ] **原生扇入显示余项。** Verdi 导出中还有独立信号组、颜色和标记。直接模式已核对信号集合，原生 Trace X 菜单入口和分组标记仍待核对。
+
+类型检查、构建、定向测试通过。集中回归 305 项通过、0 项失败、524 项按夹具配置跳过，覆盖 OpenTitan、Nova 和 Verilator。原版导出、双后端结果和桌面证据见 `/tmp/ww-trace-direct-811` 的 `native/_nWave2.rc`、`native-active/_nWave2.rc`、`fanin.jsonl`、`independent.jsonl`、`desktop/verified.json` 和 `node.log`。
+
+### 长期对齐批次 812
+
+- [x] **在波形中分组显示 Trace X 的直接扇入和观测时间。** 波形组按追踪模式、根信号和事件命名，并区分已确认、可能活动和仅有静态依赖的信号。时间标记使用已记录的观测时间，保留 B 游标。VCS 同一份 FSDB 和 KDB 的原版导出显示，活动组标记在 0、4 ns，全部组另含 `b` 的 2 ns 记录。VNC 验证 Workbench 两种操作得到对应的信号和时间标记，A 定位在 4 ns，B 保留在 8 ns。
+- [ ] **在多组中同时保留同一信号及其行内标记。** 原版导出可在活动和全部两组各保留一份信号并在每行定位。Workbench 为每个物理信号保留一行，重叠信号归入最新结果组，每次操作的时间标记保存在全局时间轴。原生 Trace X 菜单入口仍待核对。
+
+类型检查、构建和 VCS 定向测试通过。原版导出、Workbench MCP 输出及 VNC 验收见 `/tmp/ww-trace-groups-812` 的 `native/_nWave2.rc`、`direct.jsonl`、`focused.log` 和 `desktop/verified.json`。

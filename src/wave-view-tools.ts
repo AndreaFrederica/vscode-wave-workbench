@@ -1,9 +1,45 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { createHash } from "node:crypto";
 import type { Backend } from "./backend";
 import type { Metadata } from "./shared/protocol";
 import { findSignal } from "./signal-lookup";
 import { parseWaveTick, waveTick } from "./shared/wave-tick";
+import type { UnknownFanin } from "./wave-analysis-tools";
+
+export async function addDirectFanin(
+  view: Parameters<typeof editWaveView>[0],
+  group: string,
+  marks: NonNullable<UnknownFanin["marks"]>,
+  operation: AbortSignal,
+) {
+  operation.throwIfAborted();
+  const colors = { root: "#68c7f4", active: "#68c7f4", possible: "#efbf64", other: "#8d97a8" };
+  const signals = await Promise.all(marks.map(async mark => {
+    const signal = await findSignal(view.backend, mark.signal);
+    if (!signal.supported) throw Error("A selected fan-in signal has an unsupported encoding.");
+    return { ...signal, highlight: colors[mark.role], group };
+  }));
+  const times = new Map<string, string>();
+  for (const mark of marks) {
+    const time = parseWaveTick(mark.tick);
+    if (time === undefined || time < BigInt(view.meta.start) || time > BigInt(view.meta.end)) continue;
+    const key = String(time);
+    if (!times.has(key) || mark.role === "root") times.set(key, colors[mark.role]);
+  }
+  operation.throwIfAborted();
+  const markerGroup = group.length <= 96 ? group :
+    group.slice(0, 76) + " … " + createHash("sha256").update(group).digest("hex").slice(0, 12);
+  await view.ui("addSignals", {
+    signals,
+    faninGroup: group,
+    faninMarkers: [...times].map(([tick, color]) => ({
+      name: markerGroup + " · " + tick,
+      time: waveTick(BigInt(tick)),
+      color,
+    })),
+  });
+}
 
 export async function editWaveView(
   view: {

@@ -3960,6 +3960,12 @@ async function uiAction(name, p) {
     return { added, duplicates: p.signals.length - added };
   }
   if (name === "addSignals") {
+    const faninGroup = p.faninGroup as string | undefined;
+    const faninMarkers = (p.faninMarkers ?? []) as Marker[];
+    const existingMarkerNames = new Set(faninMarkers.length ? markers.map(marker => marker.name) : []);
+    const newMarkers = faninMarkers.filter(marker => !existingMarkerNames.has(marker.name));
+    if (markers.length + newMarkers.length > 2000)
+      throw Error(localize("最多支持 2000 个时间标记"));
     if (p.clear) {
       expandedBuses.clear();
       groupParents.clear();
@@ -3968,29 +3974,39 @@ async function uiAction(name, p) {
       collapsedGroups.clear();
     }
     const next = p.clear ? [] : [...chosen],
-      keys = new Set(next.map(key));
-    let lastAdded: Signal;
+      indices = new Map(next.map((signal, index) => [key(signal), index]));
+    let lastAdded: number | undefined;
     const targetGroup = activeGroup;
     for (const signal of p.signals) {
-      if (!keys.has(key(signal))) {
+      const index = indices.get(key(signal));
+      if (index === undefined) {
         const entry = {
           ...signal,
           group: signal.group ?? (targetGroup || undefined),
         };
+        lastAdded = next.length;
         next.push(entry);
-        keys.add(key(entry));
-        lastAdded = entry;
+        indices.set(key(entry), lastAdded);
+      } else if (faninGroup) {
+        next[index] = { ...next[index], highlight: signal.highlight };
+        lastAdded = index;
       }
     }
     if (next.length > MAX_SIGNALS)
       throw new Error(localize("已达到 100000 个已添加信号的会话上限"));
     chosen = next;
-    if (lastAdded || p.clear) {
-      active = Math.max(0, chosen.length - 1);
+    if (lastAdded !== undefined || p.clear) {
+      active = lastAdded ?? 0;
       selectedKeys = new Set(chosen[active] ? [key(chosen[active])] : []);
-      activateSignalGroup(lastAdded);
+      activateSignalGroup(chosen[active]);
     }
-    request();
+    if (faninGroup) {
+      markers.push(...newMarkers);
+      collapsedGroups.delete(faninGroup);
+      assignGroup(faninGroup, p.signals);
+    } else {
+      request();
+    }
     return 1;
   }
   if (name === "clear") {

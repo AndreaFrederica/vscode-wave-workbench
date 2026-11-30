@@ -6203,10 +6203,12 @@ test("VCS X trace fan-in distinguishes the active mux branch from the structural
   skip: !xFaninFixture,
 }, () => {
   const signal = "x_fanin_tb.culprit";
-  const [, active, all] = callTraceMcp(path.resolve(xFaninFixture), [
+  const [, active, all, directActive, directAll] = callTraceMcp(path.resolve(xFaninFixture), [
     ["wave_open", { path: "run.waveproj" }],
     ["wave_trace_x_fanin", { signal, tick: "4", mode: "active", maxDepth: 8 }],
     ["wave_trace_x_fanin", { signal, tick: "4", mode: "all", maxDepth: 8 }],
+    ["wave_trace_x_fanin", { signal, tick: "4", mode: "active", faninDepth: "direct" }],
+    ["wave_trace_x_fanin", { signal, tick: "4", mode: "all", faninDepth: "direct" }],
   ]);
   const paths = names => names.map(name => "x_fanin_tb." + name).sort();
   assert.deepEqual(active.signals.sort(), paths(["a", "choose_a", "mask", "prepared"]));
@@ -6214,6 +6216,14 @@ test("VCS X trace fan-in distinguishes the active mux branch from the structural
   assert.ok(active.possible.length);
   assert.equal(active.complete, false);
   assert.deepEqual(all.unmapped, []);
+  assert.deepEqual(directActive.signals.sort(), paths(["culprit", "choose_a", "prepared"]));
+  assert.deepEqual(directAll.signals.sort(), paths(["culprit", "b", "choose_a", "prepared"]));
+  assert.deepEqual(directActive.possible.sort(), paths(["choose_a", "prepared"]));
+  assert.deepEqual(directAll.unmapped, []);
+  assert.deepEqual(directAll.marks.map(({ signal, role, tick }) => [signal.split(".").at(-1), role, tick]).sort(), [
+    ["b", "other", "2"], ["choose_a", "possible", "0"], ["culprit", "root", "4"],
+    ["prepared", "possible", "4"],
+  ]);
 });
 test("VCS X trace groups recurring causes and reports per-signal onset limits", {
   skip: !recurringXFixture,

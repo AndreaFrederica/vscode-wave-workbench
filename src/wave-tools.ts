@@ -969,6 +969,10 @@ export const toolDefinitions = [
       ...traceProperties,
       tick: { type: "string", description: "Selected observation tick." },
       mode: { type: "string", enum: ["all", "active"] },
+      faninDepth: {
+        type: "string", enum: ["direct", "transitive"],
+        description: "Direct includes the selected root and its immediate inputs. Defaults to transitive.",
+      },
       historyStart: { type: "string" },
       executionLog: { type: "string" },
       changeOrder: temporalLimits.changeOrder,

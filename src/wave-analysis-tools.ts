@@ -153,6 +153,7 @@ export type UnknownFanin = {
   unmapped: string[];
   possible: string[];
   complete: boolean;
+  marks?: { signal: string; role: "root" | "active" | "possible" | "other"; tick?: string }[];
 };
 
 function unknownFanin(
@@ -161,16 +162,25 @@ function unknownFanin(
     staticCoverage: ReturnType<typeof staticTraceCoverage>;
   },
   active: boolean,
+  direct: boolean,
 ): UnknownFanin {
   const { root, context } = trace;
   const declarations = new Map(trace.signals.map(signal => [signal.id, signal]));
-  const bindings = new Map(context?.observations.map(({ signal, waveformSignal }) => [signal, waveformSignal]));
+  const observations = new Map(context?.observations.map(observation => [observation.signal, observation]));
+  const bindings = (id: number) => observations.get(id)?.waveformSignal;
   const mapped = new Set<string>();
   const unmapped = new Set<string>();
   const possible = new Set<string>();
+  const directInputs = new Map<string, { role: "active" | "possible"; tick?: string }>();
+  const directMarks = new Map<string, { role: "root" | "other"; tick?: string }>();
   let anchorFound = false;
-  const add = (id: number, path = bindings.get(id), uncertain = false) => {
-    if (id === root) return;
+  const observedTick = (id: number, path: string) => {
+    const observation = observations.get(id);
+    if (observation?.waveformSignal !== path || observation.historyTruncated) return;
+    return observation.history?.at(-1)?.tick ?? observation.initial?.tick;
+  };
+  const add = (id: number, path = bindings(id), uncertain = false) => {
+    if (id === root && !direct) return;
     if (!path) {
       const signal = declarations.get(id);
       if (signal && !signal.parameterValue && !signal.instanceParameter && !signal.enumValue &&
@@ -179,10 +189,12 @@ function unknownFanin(
       return;
     }
     mapped.add(path);
+    if (direct && !directMarks.has(path))
+      directMarks.set(path, { role: id === root ? "root" : "other", tick: observedTick(id, path) });
     if (uncertain) possible.add(path);
   };
   const graph = context?.temporalTrace;
-  if (active && graph) {
+  if (graph && (active || direct)) {
     const incoming = new Map<number, typeof graph.edges>();
     for (const edge of graph.edges) {
       const edges = incoming.get(edge.target) ?? [];
@@ -193,20 +205,34 @@ function unknownFanin(
       (!context.selectedTransition || (node.tick === context.selectedTransition.tick &&
         (node.orderAtTick ?? 1) === context.selectedTransition.orderAtTick)));
     anchorFound = anchor >= 0;
+    if (direct && anchorFound) {
+      const point = graph.nodes[anchor];
+      const path = context.waveformBindings?.[root + ":" + (point.bit ?? "")] ?? bindings(root);
+      if (path) directMarks.set(path, { role: "root", tick: point.tick });
+      if (active) add(root, path);
+    }
     const pending = new Set(anchor < 0 ? [] : [anchor]);
     for (const target of pending) {
       for (const edge of incoming.get(target) ?? []) {
         const point = graph.nodes[edge.source];
         const path = context.waveformBindings?.[point.signal + ":" + (point.bit ?? "")];
-        add(point.signal, path, edge.confidence === "possible");
-        pending.add(edge.source);
+        const uncertain = edge.confidence === "possible";
+        if (active) add(point.signal, path, uncertain);
+        const boundPath = path ?? bindings(point.signal);
+        if (direct && boundPath && directInputs.get(boundPath)?.role !== "active") {
+          const tick = point.sampleOnly ? observedTick(point.signal, boundPath) : point.tick;
+          directInputs.set(boundPath, { role: uncertain ? "possible" : "active", tick });
+        }
+        if (!direct) pending.add(edge.source);
       }
     }
     for (const gap of graph.gaps) {
-      if (gap.use && pending.has(gap.use.target) && gap.reason === "unmapped")
+      if (active && gap.use && pending.has(gap.use.target) && gap.reason === "unmapped")
         add(gap.signal);
     }
-  } else if (!active) {
+  }
+  if (!active) {
+    if (direct) add(root);
     const incoming = new Map<number, number[]>();
     for (const assignment of trace.assignments) {
       for (const target of assignment.targets) {
@@ -219,7 +245,7 @@ function unknownFanin(
     for (const target of pending) {
       for (const source of incoming.get(target) ?? []) {
         add(source);
-        pending.add(source);
+        if (!direct) pending.add(source);
       }
     }
   }
@@ -227,6 +253,11 @@ function unknownFanin(
     signals: [...mapped],
     unmapped: [...unmapped],
     possible: [...possible],
+    ...(direct && { marks: [...mapped].map(signal => ({
+      signal,
+      ...(directMarks.get(signal)?.role === "root" ? directMarks.get(signal)!
+        : directInputs.get(signal) ?? directMarks.get(signal)!),
+    })) }),
     complete: !unmapped.size && !possible.size && (active
       ? anchorFound && graph?.coverage.status === "resolvedWithinWindow"
       : trace.staticCoverage.status === "resolvedWithinScope"),
@@ -307,13 +338,15 @@ export function createAnalysisTools<V extends AnalysisView>(
       }, operation);
     }
     if (name === "wave_trace_x_fanin") {
-      const { mode, ...traceArgs } = args;
+      const { mode, faninDepth, ...traceArgs } = args;
       if (mode !== "all" && mode !== "active")
         throw Error("Choose all or active X fan-in.");
+      if (faninDepth !== undefined && faninDepth !== "direct" && faninDepth !== "transitive")
+        throw Error("Choose direct or transitive X fan-in.");
       const trace = await request("wave_trace_context", {
         ...traceArgs, output: "trace",
       }, operation, requestProject) as Parameters<typeof unknownFanin>[0];
-      return unknownFanin(trace, mode === "active");
+      return unknownFanin(trace, mode === "active", faninDepth === "direct");
     }
     if (name === "wave_trace_x_summary") {
       const { signals, maxOnsetsPerSignal, resumeFrom, onsetMode = "signal", ...traceArgs } = args;

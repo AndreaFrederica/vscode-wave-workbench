@@ -89,8 +89,7 @@ export function registerWaveAssertionOperations(
           const physical = BigInt(tick) * BigInt(evidence.scaleFs);
           const scale = femtosecondsPerTick(viewer.meta.scale);
           const target = physical / scale;
-          if (physical % scale === 0n && Number.isSafeInteger(Number(target)) &&
-              target >= BigInt(viewer.meta.start) && target <= BigInt(viewer.meta.end))
+          if (physical % scale === 0n && target >= BigInt(viewer.meta.start) && target <= BigInt(viewer.meta.end))
             await editWaveView(viewer, { action: "cursor", tick: String(target), reveal: true }, AbortSignal.timeout(30000));
         }
         if (operation.reference) {

@@ -44,7 +44,7 @@ import { firstUnknown } from "./wave-trace-unknown";
 import { appendUnknownTraceSummary, type UnknownContinuation, type UnknownFanin, type UnknownTraceSummary } from "./wave-analysis-tools";
 import { xCauseReasonLabel, type contentionByTimeRange, type XCausePage } from "./wave-x-causes";
 import type { applyClockSdc } from "./wave-clock-sdc";
-import { editWaveView } from "./wave-view-tools";
+import { addDirectFanin, editWaveView } from "./wave-view-tools";
 
 import { inspectStateMachine } from "./wave-fsm";
 import { showStateGraph } from "./wave-fsm-view";
@@ -168,7 +168,8 @@ export function registerWaveCommands(
     ) => Promise<UnknownTraceSummary>;
     traceUnknownFanin: (
       viewer: Viewer,
-      args: { signal: string; tick: string; changeOrder?: number; mode: "active" | "all" },
+      args: { signal: string; tick: string; changeOrder?: number; mode: "active" | "all";
+        faninDepth?: "direct" | "transitive" },
       operation: AbortSignal,
     ) => Promise<UnknownFanin>;
     traceXCauses: (viewer: Viewer, args: Record<string, unknown>, operation: AbortSignal) => Promise<XCausePage>;
@@ -2350,15 +2351,25 @@ export function registerWaveCommands(
       const { tick, changeOrder } = selectedEvent.item.transition;
       if (addFanin) {
         const action = await vscode.window.showQuickPick([
-          { label: "Add active fan-in signals", mode: "active" as const },
-          { label: "Add all fan-in signals", mode: "all" as const },
-        ], { title: item.label });
+          { label: "Add direct active fan-in", mode: "active", faninDepth: "direct" },
+          { label: "Add all direct fan-in", mode: "all", faninDepth: "direct" },
+          { label: "Add active fan-in signals", mode: "active", faninDepth: "transitive" },
+          { label: "Add all fan-in signals", mode: "all", faninDepth: "transitive" },
+        ] as const, { title: item.label });
         if (!action || viewer.disposed) return;
         const timeout = AbortSignal.timeout(30000);
-        const fanin = await traceUnknownFanin(viewer, { signal: target, tick, changeOrder, mode: action.mode }, timeout);
+        const fanin = await traceUnknownFanin(viewer, {
+          signal: target, tick, changeOrder, mode: action.mode, faninDepth: action.faninDepth,
+        }, timeout);
         if (viewer.disposed) return;
         if (fanin.signals.length) {
-          await editWaveView(viewer, { action: "add", signals: fanin.signals }, timeout);
+          if (action.faninDepth === "direct" && fanin.marks?.length) {
+            const occurrence = changeOrder && changeOrder > 1 ? " #" + changeOrder : "";
+            const mode = action.mode === "active" ? "Active" : "All";
+            await addDirectFanin(viewer, `${mode} fan-in · ${target} @ ${tick}${occurrence}`, fanin.marks, timeout);
+          } else {
+            await editWaveView(viewer, { action: "add", signals: fanin.signals }, timeout);
+          }
           await editWaveView(viewer, { action: "cursor", tick, reveal: true }, timeout);
           viewer.panel.reveal(viewer.panel.viewColumn, true);
         }
