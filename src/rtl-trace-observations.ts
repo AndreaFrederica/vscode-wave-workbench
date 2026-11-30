@@ -8,7 +8,7 @@ import { packedBitCoverage } from "./wave-compare-project";
 
 interface CursorSamples {
   initial?: { tick: string; value: string | undefined };
-  events: { tick: string; value: string | undefined }[];
+  events: { tick: string; value: string | undefined; recordedEvent?: { id: string; sequence: number } }[];
   truncated: boolean;
 }
 
@@ -45,8 +45,9 @@ function packedSamples(binding: PackedTraceBinding, blocks: QueryResult) {
     // Verify their uniqueness and consistency with each member's event order.
     const sequence = new Set<number>();
     const prior = new Map<number, number>();
-    const hasSequence = slot.length > 1 && slot.every(({ piece, sequence: order }) => {
-      if (typeof order !== "number" || sequence.has(order) || order <= (prior.get(piece) ?? -1))
+    const hasSequence = slot.every(({ piece, sequence: order }) => {
+      if (typeof order !== "number" || !Number.isSafeInteger(order) ||
+          sequence.has(order) || order <= (prior.get(piece) ?? -1))
         return false;
       sequence.add(order);
       prior.set(piece, order);
@@ -55,11 +56,14 @@ function packedSamples(binding: PackedTraceBinding, blocks: QueryResult) {
     if (hasSequence) slot.sort((a, b) => a.sequence! - b.sequence!);
     const changed = new Set<number>();
     const samples: CursorSamples["events"] = [];
-    for (const { raw, piece } of slot) {
+    for (const { raw, piece, sequence } of slot) {
       const value = traceSample(raw, pieces[piece].signal);
       if (values[piece] !== value) changed.add(piece);
       values[piece] = value;
-      samples.push({ tick, value: sample() });
+      samples.push({ tick, value: sample(),
+        ...(hasSequence && typeof sequence === "number" && {
+          recordedEvent: { id: pieces[piece].signal.id, sequence },
+        }) });
     }
     // A dump orders records within a fragment. Coincident changes on distinct
     // fragments identify the final sample but leave the aggregate order open.
@@ -325,6 +329,11 @@ export async function readTraceObservations(
       ...tracePackedSelection(binding),
       waveformSignal:
         binding.scope + "." + label({ ...binding, displayName: undefined }),
+      recordedSignal: {
+        id: binding.id, scope: binding.scope, name: binding.name, supported: binding.supported,
+        width: binding.width, sourceWidth: binding.sourceWidth, bitOffset: binding.bitOffset,
+        real: binding.real, text: binding.text, packedRange: binding.packedRange,
+      } satisfies Signal as Signal | undefined,
       value,
       status: cursor?.truncated
         ? "truncated"
@@ -359,7 +368,7 @@ export async function readTraceObservations(
     const value = cursor.truncated ? undefined : cursor.events.at(-1)?.value;
     observations.push({
       signal, width: binding.width, range, bit: undefined, projected: false,
-      real: undefined, signed: signedness?.get(signal), waveformSignal: binding.name, value,
+      real: undefined, signed: signedness?.get(signal), waveformSignal: binding.name, recordedSignal: undefined, value,
       ...(binding.struct && { aggregateHistory: "fsdbMemberChanges" as const }),
       status: cursor.truncated ? "truncated" : value === undefined ? "unavailable" : "observed",
       initial: history.events.findLast(sample => BigInt(sample.tick) < lower),

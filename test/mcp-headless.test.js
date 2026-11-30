@@ -5679,6 +5679,259 @@ test("VCS X cause tracing preserves packed bit identity through masks, concatena
   assert.deepEqual(causes(point), [["a[3]", "9", [3]]]);
   assert.equal(point.causes[0].members[0].tick, "2");
 });
+test("VCS recurring X trace finds new X bits in partially unknown vectors", {
+  skip: !xVectorFixture,
+}, () => {
+  const prefix = "x_vector_tb.";
+  const signals = ["q", "swapped", "asc"].map(name => prefix + name);
+  const args = { signals, from: "1", tick: "10", maxOnsetsPerSignal: 8 };
+  const bitArgs = { ...args, onsetMode: "bits", maxOnsetsPerSignal: 1 };
+  const [, legacy, full, limited, resumed] = callTraceMcp(path.resolve(xVectorFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x_summary", args],
+    ["wave_trace_x_summary", { ...bitArgs, maxOnsetsPerSignal: 8 }],
+    ["wave_trace_x_summary", bitArgs],
+    ["wave_trace_x_summary", { ...bitArgs, resumeFrom: [{ signal: signals[0], tick: "9", changeOrder: 1 }] }],
+  ]);
+  assert.deepEqual(legacy.symptoms.map(item => item.onsets.map(onset => onset.observed.tick)), [["8"], ["6"], ["6"]]);
+  const entries = result => result.symptoms.map(item => item.onsets.map(({ observed, bitTraces, error }) => {
+    assert.equal(error, undefined);
+    assert.ok(bitTraces.every(bit => bit.changeOrder === 1 && !bit.error));
+    return [observed.tick, bitTraces.map(bit => bit.signal.slice(prefix.length))];
+  }));
+  assert.deepEqual(entries(full), [
+    [["8", ["q[3]", "q[1]"]], ["9", ["q[2]"]], ["10", ["q[0]"]]],
+    [["6", ["swapped[2]"]], ["7", ["swapped[3]"]]],
+    [["6", ["asc[0]"]], ["7", ["asc[3]"]]],
+  ]);
+  const sources = full.symptoms.slice(0, 2).flatMap(item => item.onsets.flatMap(onset =>
+    onset.bitTraces.flatMap(bit => {
+      assert.deepEqual(bit.sources.gaps, []);
+      return bit.sources.causes.map(cause => [cause.signal.slice(prefix.length), cause.tick]);
+    })));
+  assert.deepEqual(sources, [["a[3]", "2"], ["b[1]", "3"], ["a[2]", "9"], ["b[0]", "10"],
+    ["asc[0]", "6"], ["asc[3]", "7"]]);
+  assert.ok(full.causeGroups.some(group => group.signal === "a[2]" && group.occurrences[0].tick === "9"));
+  assert.deepEqual(limited.nextOnsets, [
+    { signal: signals[0], tick: "9", changeOrder: 1 },
+    { signal: signals[1], tick: "7", changeOrder: 1 },
+    { signal: signals[2], tick: "7", changeOrder: 1 },
+  ]);
+  assert.deepEqual(entries(resumed), [[["9", ["q[2]"]]]]);
+  assert.deepEqual(resumed.nextOnsets, [{ signal: signals[0], tick: "10", changeOrder: 1 }]);
+});
+const xPackedOnsetFixture = process.env.WAVE_TEST_VCS_X_PACKED_ONSETS;
+test("VCS recurring X trace pages a fragmented packed declaration by recorded change order", {
+  skip: !xPackedOnsetFixture,
+}, () => {
+  const signal = "x_nested_onset_tb.q";
+  const args = { signals: [signal], from: "1", tick: "7", onsetMode: "bits", maxOnsetsPerSignal: 8 };
+  const position = { signal, tick: "4", changeOrder: 2 };
+  const summary = ["wave_trace_x_summary", args];
+  const [, full, first, resumed, , independent] = callTraceMcp(path.resolve(xPackedOnsetFixture, "delta"), [
+    ["wave_open", { path: "run.waveproj", backend: "verdi" }],
+    summary,
+    ["wave_trace_x_summary", { ...args, maxOnsetsPerSignal: 1 }],
+    ["wave_trace_x_summary", { ...args, resumeFrom: [position] }],
+    ["wave_open", { path: "run.waveproj", backend: "independent" }],
+    summary,
+  ]);
+  const entries = page => page.symptoms[0].onsets.map(({ observed, bitTraces }) => {
+    assert.equal(observed.ordered, true);
+    const [bit] = bitTraces;
+    assert.equal(bit.error, undefined);
+    assert.deepEqual(bit.sources.gaps, []);
+    assert.equal(bit.sources.causes[0].changeOrder, bit.changeOrder);
+    return [observed.tick, observed.changeOrder, bit.signal.slice(signal.length), bit.changeOrder];
+  });
+  assert.equal(full.symptoms[0].aggregate, "fragments");
+  assert.deepEqual(entries(full), [
+    ["4", 1, "@[2:3][7:4]{(3,5)}", 1], ["4", 2, "@[2:3][7:4]{(2,7)}", 1],
+    ["4", 4, "@[2:3][7:4]{(3,5)}", 3], ["4", 5, "@[2:3][7:4]{(2,6)}", 1],
+    ["6", 1, "@[2:3][7:4]{(2,4)}", 1],
+  ]);
+  assert.deepEqual(first.nextOnsets, [position]);
+  assert.deepEqual(entries(resumed), entries(full).slice(1));
+  assert.deepEqual(independent, full);
+});
+
+test("packed X summary retains local onsets in a VCD slot without cross-fragment sequence", {
+  skip: !xPackedOnsetFixture,
+}, () => {
+  const signal = "x_nested_onset_tb.q";
+  const args = { signals: [signal], from: "1", tick: "7", onsetMode: "bits", maxOnsetsPerSignal: 1 };
+  const position = { signal, tick: "6", changeOrder: 1 };
+  const [, first, resumed] = callTraceMcp(path.resolve(xPackedOnsetFixture, "vcd"), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_trace_x_summary", args],
+    ["wave_trace_x_summary", { ...args, resumeFrom: [position] }],
+  ]);
+  const [onset] = first.symptoms[0].onsets;
+  assert.equal(onset.observed.ordered, false);
+  assert.equal(onset.observed.changeOrder, undefined);
+  assert.equal(onset.observed.value, "xx0000x0");
+  assert.deepEqual(onset.bitTraces.map(bit => [bit.signal.slice(signal.length), bit.changeOrder]), [
+    ["@[2:3][7:4]{(2,7)}", 1], ["@[2:3][7:4]{(2,6)}", 1],
+    ["@[2:3][7:4]{(3,5)}", 1], ["@[2:3][7:4]{(3,5)}", 3],
+  ]);
+  assert.deepEqual(first.nextOnsets, [position]);
+  assert.equal(resumed.symptoms[0].firstUnknown.tick, "6");
+  assert.deepEqual(resumed.nextOnsets, []);
+});
+test("packed X summary reads mixed widths and reports undumped coordinates separately", {
+  skip: !xPackedOnsetFixture,
+}, t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-x-packed-mixed-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const design = path.resolve(xPackedOnsetFixture, "delta");
+  const base = "x_nested_onset_tb.q";
+  const physical = base + "[3][5]";
+  const coordinate = base + "@[2:3][7:4]{(3,5)}";
+  for (const [name, missing] of [["mixed", false], ["partial", true]]) {
+    fs.writeFileSync(path.join(directory, name + ".vcd"), [
+      "$timescale 1ns $end", "$scope module x_nested_onset_tb $end",
+      "$var reg 4 a q [2][7:4] $end", "$var reg 1 b q [3][7] $end",
+      "$var reg 1 c q [3][6] $end", "$var reg 1 d q [3][5] $end",
+      ...(missing ? [] : ["$var reg 1 e q [3][4] $end"]),
+      "$upscope $end", "$enddefinitions $end", "#0", "b0000 a", "0b", "0c", "0d",
+      ...(missing ? [] : ["0e"]), "#4", "xd", "bx000 a", "0d", "xd", "bxx00 a",
+      "#6", "bxx0x a", "#8", "",
+    ].join("\n"));
+    fs.writeFileSync(path.join(directory, name + ".waveproj"), JSON.stringify({
+      format: "wave-workbench-project", version: 1, waveform: name + ".vcd",
+      kdb: path.join(design, "simv.daidir"),
+      traceProject: { filelist: path.join(design, "sources.f"), workingDirectory: design },
+      view: { chosen: [], start: 0, end: 8, cursorA: 0, cursorB: null, markers: [], radix: "hex" },
+    }));
+    const [, summary, ...traces] = callTraceMcp(directory, [
+      ["wave_open", { path: name + ".waveproj" }],
+      ["wave_trace_x_summary", { signals: [base], onsetMode: "bits", maxOnsetsPerSignal: 2, from: "1", tick: "7" }],
+      ...[coordinate, physical].map(signal => ["wave_trace_context", {
+        signal, tick: "4", changeOrder: 3, output: "trace",
+      }]),
+    ]);
+    const [symptom] = summary.symptoms;
+    assert.equal(symptom.error, undefined);
+    assert.deepEqual(symptom.packedCoverage, {
+      totalBits: 8, coveredBits: missing ? 7 : 8, missingOffsets: missing ? [[0, 0]] : [],
+    });
+    const [first, second] = symptom.onsets;
+    assert.equal(first.observed.value, missing ? "xx0000x?" : "xx0000x0");
+    assert.deepEqual(first.bitTraces.filter(bit => bit.signal === coordinate).map(bit => bit.changeOrder), [1, 3]);
+    assert.equal(second.bitTraces[0].signal, base + "@[2:3][7:4]{(2,4)}");
+    for (const trace of traces) {
+      assert.equal(trace.bitSelection.bit, 1);
+      assert.equal(trace.context.selectedTransition.orderAtTick, 3);
+      assert.equal(trace.context.waveformBindings[trace.root + ":1"], physical);
+    }
+  }
+});
+test("packed X summary distinguishes redundant bits from conflicting settled values and same-tick histories", {
+  skip: !xPackedOnsetFixture,
+}, t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-x-packed-overlap-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const design = path.resolve(xPackedOnsetFixture, "delta");
+  const base = "x_nested_onset_tb.q";
+  const bit = base + "[3][5]";
+  const coordinate = base + "@[2:3][7:4]{(3,5)}";
+  const cases = [
+    ["equal", ["xs", "0s", "xs"], undefined, ["0", "x", "0", "x"]],
+    ["ordered", ["xs"], "orderedChanges", ["0", "x"]],
+    ["settled", ["1s"], "settledValue", ["0", "1"]],
+  ];
+  for (const [name, samples, conflictKind, alternativeValues] of cases) {
+    fs.writeFileSync(path.join(directory, name + ".vcd"), [
+      "$timescale 1ns $end", "$scope module x_nested_onset_tb $end",
+      "$var reg 8 w q [7:0] $end", "$var reg 4 r q [3][7:4] $end",
+      "$var reg 1 s q [3][5] $end", "$var reg 1 t q [2][4] $end",
+      "$upscope $end", "$enddefinitions $end",
+      "#0", "b00000000 w", "b0000 r", "0s", "1t",
+      "#2", "b000000x0 w", "b00x0 r", "xs", "#3", "b00000000 w", "b0000 r", "0s", "#4", ...samples,
+      "b000000x0 w", "b00x0 r", "b00000000 w", "b0000 r", "b000000x0 w", "b00x0 r",
+      "#5", "#6", "b00000000 w", "b0000 r", "0s", "#7", "b000000x0 w", "b00x0 r", "xs",
+      "#8", "b000x00x0 w", "#9", "",
+    ].join("\n"));
+    fs.writeFileSync(path.join(directory, name + ".waveproj"), JSON.stringify({
+      format: "wave-workbench-project", version: 1, waveform: name + ".vcd",
+      kdb: path.join(design, "simv.daidir"),
+      traceProject: { filelist: path.join(design, "sources.f"), workingDirectory: design },
+      view: { chosen: [], start: 0, end: 9, cursorA: 0, cursorB: null, markers: [], radix: "hex" },
+    }));
+    const args = { signals: [base], onsetMode: "bits", maxOnsetsPerSignal: 2, from: "1", tick: "8" };
+    const navigation = base + "@[2:3][7:4]{(2,4)}";
+    const [, first, resumed, middle, later, canonical, physical, canonicalCauses, physicalCauses, rowBit] =
+      callTraceMcp(directory, [
+      ["wave_open", { path: name + ".waveproj" }],
+      ["wave_trace_x_summary", args],
+      ["wave_trace_x_summary", { ...args, maxOnsetsPerSignal: 4, resumeFrom: [{ signal: base, tick: "4", changeOrder: 3 }] }],
+      ["wave_trace_x_summary", { ...args, from: "5", tick: "5" }],
+      ["wave_trace_x_summary", { ...args, from: "7", tick: "8" }],
+      ["wave_trace_context", { signal: coordinate, tick: "4", changeOrder: 3, output: "trace" }],
+      ["wave_trace_context", { signal: bit, tick: "4", output: "trace" }],
+      ["wave_trace_x_causes", { signal: navigation, tick: "8" }],
+      ["wave_trace_x_causes", { signal: base + "[2][4]", tick: "8" }],
+      ["wave_trace_context", { signal: base + "[3][5:5]", tick: "4", changeOrder: 3, output: "trace" }],
+    ]);
+    assert.deepEqual(first.nextOnsets, [{ signal: base, tick: "4", changeOrder: 3 }]);
+    const expected = conflictKind ? [{ tick: "4", offset: 1, primary: base + "[7:0]", alternative: bit,
+      primaryValues: ["0", "x", "0", "x"], alternativeValues, kind: conflictKind }] : undefined;
+    for (const result of [first, resumed, middle])
+      assert.deepEqual(result.symptoms[0].packedConflicts?.filter(conflict => conflict.offset === 1) ?? [], expected ?? []);
+    assert.ok(!later.symptoms[0].packedConflicts?.some(conflict => conflict.offset === 1));
+    const earlierCause = first.symptoms[0].onsets[0].bitTraces[0].sources;
+    const recoveredCause = resumed.symptoms[0].onsets[1].bitTraces[0].sources;
+    for (const [report, tick] of [[earlierCause, "2"], [recoveredCause, "7"]])
+      assert.equal(report.causes[0].tick, tick);
+    if (conflictKind) {
+      assert.deepEqual(first.symptoms[0].onsets[1].bitTraces[0].sources.causes, []);
+      assert.deepEqual(resumed.symptoms[0].onsets[0].bitTraces[0].sources.causes, []);
+      assert.equal(middle.complete, false);
+    }
+    assert.equal(canonical.context.selectedTransition.orderAtTick, 3);
+    assert.equal(physical.context.observations.find(row => row.signal === physical.root).value, alternativeValues.at(-1));
+    assert.deepEqual(canonicalCauses.gaps, []);
+    assert.equal(canonicalCauses.causes[0].tick, "8");
+    assert.equal(canonicalCauses.causes[0].changeOrder, 1);
+    assert.equal(canonicalCauses.causes[0].waveformCoordinate, navigation);
+    assert.equal(canonicalCauses.causes[0].waveformSelection, base + "[4:4]");
+    assert.deepEqual(physicalCauses.gaps, ["No X is observed at the selected point."]);
+    assert.equal(rowBit.context.selectedTransition.orderAtTick, 3);
+    const row = rowBit.context.observations.find(observation => observation.signal === rowBit.root);
+    assert.equal(row.recordedSignal.name, "q[3][7:4]");
+    assert.equal(row.recordedSignal.bitOffset, 1);
+    assert.equal(row.value, "x");
+    assert.equal(resumed.symptoms[0].onsets[2].bitTraces[0].signal, base + "@[2:3][7:4]{(2,4)}");
+  }
+});
+const xAggregateEventFixture = process.env.WAVE_TEST_VCS_X_AGGREGATE_EVENTS;
+test("Trace X samples split packed inputs at the selected FSDB event", {
+  skip: !xAggregateEventFixture,
+}, () => {
+  const directory = path.resolve(xAggregateEventFixture);
+  const signal = "x_aggregate_event_tb.out";
+  const requests = [1, 2, 3].map(changeOrder => ["wave_trace_x_causes", {
+    signal, tick: "4", changeOrder,
+  }]);
+  for (const backend of ["verdi", "independent"]) {
+    const [, first, cleared, third] = callTraceMcp(path.join(directory, "native"), [
+      ["wave_open", { path: "run.waveproj", backend }], ...requests,
+    ]);
+    assert.deepEqual(cleared.causes, []);
+    assert.deepEqual(cleared.gaps, ["No X is observed at the selected point."]);
+    for (const [result, order, value] of [[first, 1, "00x0"], [third, 3, "00x1"]]) {
+      assert.deepEqual(result.gaps, []);
+      assert.deepEqual(result.causes.map(cause => [
+        cause.signal, cause.changeOrder, cause.evidence, cause.waveformSelection, cause.declaration?.value,
+      ]), [["x_aggregate_event_tb.data[3][5]", order, "settledExpression", "x_aggregate_event_tb.data[3][5:5]", value]]);
+    }
+  }
+  const [, unsequenced] = callTraceMcp(path.join(directory, "vcd"), [
+    ["wave_open", { path: "run.waveproj" }], requests[0],
+  ]);
+  assert.deepEqual(unsequenced.gaps, ["The selected X requires transition-level evidence."]);
+  assert.ok(unsequenced.causes.every(cause => cause.evidence === "temporalCandidate"));
+});
 test("VCS X trace fan-in distinguishes the active mux branch from the structural inputs", {
   skip: !xFaninFixture,
 }, () => {
@@ -5717,6 +5970,33 @@ test("VCS X trace groups recurring causes and reports per-signal onset limits", 
   assert.deepEqual(limited.symptoms.map(symptom => symptom.truncated), [false, true]);
   assert.equal(limited.complete, false);
   assert.deepEqual(ticks(windowed), [["8"], ["8", "12"]]);
+});
+test("bit X onset ordinals follow value changes from the first tick and through duplicate samples", t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-bit-x-order-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(workspace, "trace.vcd"), [
+    "$timescale 1ns $end", "$scope module tb $end", "$var reg 3 q q [1:3] $end",
+    "$var reg 1 b other $end", "$upscope $end", "$enddefinitions $end",
+    "#0", "b000 q", "0b", "bx00 q", "#4", "bx00 q", "bxx0 q", "b0x0 q", "bxx0 q", "bx00 q", "bx0x q",
+    "#5", "b000 q", "#6", "xb", "#7", "0b", "#9", "",
+  ].join("\n"));
+  const args = { signals: ["tb.q", "tb.other"], tick: "9", onsetMode: "bits", maxOnsetsPerSignal: 8 };
+  const resume = { signal: "tb.q", tick: "4", changeOrder: 3 };
+  const [, full, limited, resumed] = callTraceMcp(workspace, [
+    ["wave_open", { path: "trace.vcd" }],
+    ["wave_trace_x_summary", args],
+    ["wave_trace_x_summary", { ...args, maxOnsetsPerSignal: 2 }],
+    ["wave_trace_x_summary", { ...args, resumeFrom: [resume] }],
+  ]);
+  const positions = result => result.symptoms[0].onsets.map(({ observed, bitTraces }) => [
+    observed.tick, observed.changeOrder, ...bitTraces.map(bit => [bit.signal, bit.changeOrder]),
+  ]);
+  assert.deepEqual(positions(full), [
+    ["0", 1, ["tb.q[1]", 1]], ["4", 1, ["tb.q[2]", 1]],
+    ["4", 3, ["tb.q[1]", 2]], ["4", 5, ["tb.q[3]", 1]],
+  ]);
+  assert.deepEqual(limited.nextOnsets, [resume]);
+  assert.deepEqual(positions(resumed), positions(full).slice(2));
 });
 test("X onset continuation resumes on the same tick and skips exhausted signals", t => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-x-onset-resume-"));

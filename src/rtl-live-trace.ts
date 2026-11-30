@@ -1399,6 +1399,7 @@ export class LiveTraceSession {
       return {
         signal,
         waveformSignal,
+        recordedSignal: undefined,
         width: binding?.width ?? value?.length ?? 0,
         real: binding?.real || undefined,
         signed: signedness?.get(signal),

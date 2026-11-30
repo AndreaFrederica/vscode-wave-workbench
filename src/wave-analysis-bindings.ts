@@ -7,7 +7,8 @@ import type { BackendProtocol, Signal } from "./shared/protocol";
 import * as path from "node:path";
 import { type TraceProjectSelection } from "./project";
 import { findExactSignal, findRtlSignals, fsdbGenerateScope } from "./signal-lookup";
-import { packedCoordinateLayouts, packedCoordinatesAtOffset } from "./wave-compare-project";
+import { packedCoordinateLayouts } from "./wave-compare-project";
+import { findPackedFragments } from "./wave-compare";
 import { isMissingKdbDeclaration } from "./kdb";
 import { resolveBoundSource } from "./rtl-project-binding";
 import {
@@ -280,23 +281,12 @@ export function createAnalysisBindings<V extends AnalysisView>(
                 issues.set(candidate.id, "declarationMismatch");
                 continue;
               }
-              const pieces: PackedTraceBinding["pieces"] = [];
+              let pieces: PackedTraceBinding["pieces"];
               if (exact?.length === 1 && !exact[0].real && exact[0].width === layout.width) {
-                pieces.push({ offset: 0, signal: exact[0] });
+                pieces = [{ offset: 0, signal: exact[0] }];
                 bindings.set(candidate.id, exact[0]);
               } else {
-                const inner = dimensions.at(-1)!;
-                const width = Math.abs(inner[0] - inner[1]) + 1;
-                for (let offset = 0; offset < layout.width; offset += width) {
-                  operation?.throwIfAborted();
-                  const indices = packedCoordinatesAtOffset(dimensions, offset).slice(0, -1);
-                  const suffix = indices.map(index => "[" + index + "]").join("");
-                  const fragment = await findExactSignal(viewer.backend, full + suffix);
-                  const range = tracePackedSelection(fragment).range;
-                  if (fragment?.supported && !fragment.real && fragment.width === width &&
-                      (!range || (range[0] === inner[0] && range[1] === inner[1])))
-                    pieces.push({ offset, signal: fragment });
-                }
+                pieces = await findPackedFragments(viewer.backend, full, dimensions, operation);
               }
               packedBindings.set(candidate.id, { name: full, width: layout.width, dimensions, pieces });
               packedRanges.set(candidate.id, [layout.width - 1, 0]);
@@ -686,6 +676,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
       observations.push({
         signal: field.id,
         waveformSignal: field.instance + "." + field.name,
+        recordedSignal: undefined,
         value: latest.value,
         width: first.value.length,
         real: undefined,

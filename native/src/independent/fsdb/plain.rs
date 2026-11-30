@@ -161,11 +161,19 @@ impl Groups<'_> {
         let left = bound(cursor, shape & 3)?;
         let right = bound(cursor, shape >> 2 & 3)?;
         let id = cursor.uint(2)?;
-        if !(1..self.signal_count).contains(&id)
-            || shape != 0x10 && !name.ends_with(&format!("[{left}:{right}]"))
-            || !self.seen.insert((scope.to_owned(), name.clone()))
-        {
-            return Err(invalid("Plain FSDB wire ID, name or range mismatch"));
+        let matches_range = shape == 0x10
+            || name.ends_with(&format!("[{left}:{right}]"))
+            || left == right && name.ends_with(&format!("[{left}]"));
+        if !(1..self.signal_count).contains(&id) {
+            return Err(invalid("Plain FSDB wire ID exceeds the declaration table"));
+        }
+        if !matches_range {
+            return Err(invalid(format!(
+                "Plain FSDB wire {name:?} does not match its range [{left}:{right}]"
+            )));
+        }
+        if !self.seen.insert((scope.to_owned(), name.clone())) {
+            return Err(invalid("Duplicate plain FSDB wire name in scope"));
         }
         let width = left.abs_diff(right) + 1;
         self.output.push(Declaration {
@@ -203,4 +211,26 @@ fn bound(input: &mut Cursor<'_>, encoding: u8) -> io::Result<i64> {
     } else {
         value as i64
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_bit_declarations_accept_matching_index_suffix() {
+        let mut groups = Groups {
+            stream: &[],
+            signal_count: 3,
+            spans: Vec::new(),
+            output: Vec::new(),
+            seen: HashSet::new(),
+        };
+        let declaration = b"q[3][7]\x00\x15\x07\x07\x01\x00";
+        groups.variable("tb", &mut Cursor::new(declaration)).unwrap();
+        assert_eq!(groups.output[0].name, "q[3][7]");
+        assert_eq!(groups.output[0].width, 1);
+        let bad_range = b"q[3][6]\x00\x15\x07\x07\x02\x00";
+        assert!(groups.variable("tb", &mut Cursor::new(bad_range)).is_err());
+    }
 }

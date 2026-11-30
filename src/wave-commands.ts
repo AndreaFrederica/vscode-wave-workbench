@@ -2168,7 +2168,8 @@ export function registerWaveCommands(
           if ((cause.reason === "indeterminateSwitch" || cause.reason === "mixedContention") && cause.continuousDrivers)
             showContentionSchematic(viewer, { ...cause, continuousDrivers: cause.continuousDrivers });
           else if (cause.evidence !== "declarationRange" && (viewer.kdb || (await viewer.attachKdb())))
-            await showSignalTrace(viewer, cause.signal, "context", cause.tick, undefined, cause.changeOrder);
+            await showSignalTrace(viewer, cause.waveformSelection ?? cause.waveformCoordinate ?? cause.signal,
+              "context", cause.tick, undefined, cause.changeOrder);
           return;
         }
         if (choice.label === "Trace next X cause" && page.continuationCursor) {
@@ -2201,6 +2202,7 @@ export function registerWaveCommands(
       type Cause = UnknownTraceSummary["possibleCauses"][number];
       type Item = vscode.QuickPickItem & {
         transition?: { tick: string; changeOrder?: number } | null;
+        waveformSelection?: string;
         children?: Item[];
         loadMore?: true;
         save?: true;
@@ -2216,8 +2218,35 @@ export function registerWaveCommands(
           ].filter(Boolean).join(" · "),
           detail: cause.symptoms.join(", "),
           transition: cause,
+          waveformSelection: cause.waveformSelection ?? cause.waveformCoordinate,
           buttons: [faninButton],
       });
+      const transitionDescription = ({ tick, changeOrder }: NonNullable<Item["transition"]>, value?: string) =>
+        [tick, changeOrder === undefined ? undefined : `change ${changeOrder}`, value].filter(Boolean).join(" · ");
+      const onsetEntry = (signal: string, onset: NonNullable<UnknownTraceSummary["symptoms"][number]["onsets"]>[number],
+        fragmented: boolean): Item => {
+        const { observed, error, bitTraces } = onset;
+        return {
+          label: signal,
+          description: transitionDescription(observed, observed.value),
+          detail: error ?? [fragmented && !observed.ordered ? "Cross-fragment order unavailable" : undefined,
+            bitTraces?.map(row => row.signal).join(", ")].filter(Boolean).join(" · "),
+          transition: observed,
+          buttons: fragmented ? undefined : [faninButton],
+          children: bitTraces?.map(bit => {
+            const transition = { tick: observed.tick, changeOrder: bit.changeOrder };
+            const sources = bit.sources?.causes.map(cause => `${cause.signal} at ${cause.tick}`).join(", ");
+            return {
+              label: bit.signal,
+              description: transitionDescription(transition, "X"),
+              detail: bit.error ?? ([sources, ...(bit.sources?.gaps ?? []), ...(bit.coverage?.reasons ?? [])]
+                .filter(Boolean).join(" · ") || undefined),
+              transition,
+              buttons: [faninButton],
+            };
+          }),
+        };
+      };
       const entries = (): Item[] => [
         ...(summary.causeGroups?.map(group => group.occurrences.length === 1
         ? causeEntry(group.occurrences[0])
@@ -2227,23 +2256,19 @@ export function registerWaveCommands(
           detail: [...new Set(group.occurrences.flatMap(cause => cause.symptoms))].join(", "),
           children: group.occurrences.map(causeEntry),
         } satisfies Item) ?? summary.possibleCauses.map(causeEntry)),
-        ...summary.symptoms.map(({ signal, firstUnknown, coverage, error, pessimism, onsets, truncated }) => ({
+        ...summary.symptoms.map(({ signal, firstUnknown, coverage, error, pessimism, onsets, truncated, aggregate,
+          packedConflicts, packedCoverage }) => ({
           label: signal,
           description: onsets?.length
             ? `${onsets.length} X onsets${truncated ? " · more available" : ""}` : firstUnknown?.tick ?? "",
-          detail: error ?? (pessimism
+          detail: error ?? (packedConflicts?.length ? `Overlapping records disagree at ${packedConflicts[0].tick}` :
+            packedCoverage?.missingOffsets.length ? `${packedCoverage.coveredBits}/${packedCoverage.totalBits} bits recorded` : undefined) ?? (pessimism
             ? `Possible X pessimism · ${pessimism.observed.toUpperCase()} → ${pessimism.binaryCompletions.toUpperCase()} across binary completions`
             : firstUnknown === null ? "No X transition observed" : coverage?.reasons.join(", ") || "Observed X"),
           transition: firstUnknown,
-          children: onsets && onsets.length > 1 ? onsets.map(({ observed, error: onsetError, bitTraces }) => ({
-            label: signal,
-            description: [observed.tick, observed.changeOrder === undefined ? undefined : `change ${observed.changeOrder}`, observed.value]
-              .filter(Boolean).join(" · "),
-            detail: onsetError ?? bitTraces?.map(row => row.signal).join(", "),
-            transition: observed,
-            buttons: [faninButton],
-          })) : undefined,
-          buttons: firstUnknown && !(onsets && onsets.length > 1) ? [faninButton] : undefined,
+          children: onsets?.length === 1 && !aggregate ? onsetEntry(signal, onsets[0], false).children :
+            onsets?.map(onset => onsetEntry(signal, onset, !!aggregate)),
+          buttons: firstUnknown && !aggregate && !(onsets && onsets.length > 1) ? [faninButton] : undefined,
         })),
         ...(summary.nextOnsets?.length ? [{ label: "$(arrow-down) Load more X onsets", loadMore: true } as const] : []),
         { label: "$(save) Save X trace results…", save: true },
@@ -2306,12 +2331,13 @@ export function registerWaveCommands(
         }
         return;
       }
-      if (selectedEvent.item.children) {
+      while (selectedEvent?.item.children?.length && !selectedEvent.addFanin && !viewer.disposed) {
         selectedEvent = await pick(selectedEvent.item.children, selectedEvent.item.label,
           "Select an occurrence to trace");
       }
       if (!selectedEvent?.item.transition || viewer.disposed) return;
       const { item, addFanin } = selectedEvent;
+      const target = item.waveformSelection ?? item.label;
       const { tick, changeOrder } = selectedEvent.item.transition;
       if (addFanin) {
         const action = await vscode.window.showQuickPick([
@@ -2320,7 +2346,7 @@ export function registerWaveCommands(
         ], { title: item.label });
         if (!action || viewer.disposed) return;
         const timeout = AbortSignal.timeout(30000);
-        const fanin = await traceUnknownFanin(viewer, { signal: item.label, tick, changeOrder, mode: action.mode }, timeout);
+        const fanin = await traceUnknownFanin(viewer, { signal: target, tick, changeOrder, mode: action.mode }, timeout);
         if (viewer.disposed) return;
         if (fanin.signals.length) {
           await editWaveView(viewer, { action: "add", signals: fanin.signals }, timeout);
@@ -2342,7 +2368,7 @@ export function registerWaveCommands(
         AbortSignal.timeout(10000),
       );
       if (viewer.kdb || (await viewer.attachKdb()))
-        await showSignalTrace(viewer, item.label, "context", tick, undefined, changeOrder);
+        await showSignalTrace(viewer, target, "context", tick, undefined, changeOrder);
     },
     inspectClockDomainsWithSdc: async () => {
       const sdc = (await vscode.window.showOpenDialog({

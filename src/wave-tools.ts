@@ -984,7 +984,7 @@ export const toolDefinitions = [
         maximum: 32,
         description: "Trace up to this many onsets per signal and group repeated causes. Reports confirmed truncation.",
       },
-      onsetMode: { type: "string", enum: ["signal", "bits"], description: "Trace new X bits even while other bits of the vector remain X." },
+      onsetMode: { type: "string", enum: ["signal", "bits"], description: "Trace each newly unknown bit, including packed declarations stored as separate waveform fragments." },
       resumeFrom: {
         type: "array",
         minItems: 1,

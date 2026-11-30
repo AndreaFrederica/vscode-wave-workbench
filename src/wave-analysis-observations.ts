@@ -1203,6 +1203,9 @@ export function createAnalysisObservations<V extends AnalysisView>(
           : traceCursorWriters(trace, evidence),
         temporalTrace,
         waveformBindings: waveformSelections,
+        ...(packedBindings.size > 0 && { waveformFragments: Object.fromEntries(
+          [...packedBindings].filter(([, binding]) => binding.pieces.length).map(([id, binding]) => [id, binding.pieces]),
+        ) }),
         ...(waveformStructFields && { waveformStructFields }),
         ...(Object.keys(waveformCoordinates).length ? { waveformCoordinates } : {}),
         unmapped: trace.signals

@@ -54,6 +54,12 @@ export type ProjectTrace = {
   analysisProject: VideTraceProject | undefined;
 };
 
+export function traceDesignScope(host: TraceHost, viewer: AnalysisView, dump: string) {
+  const cfg = host.workspace.getConfiguration("waveWorkbench", viewer.uri);
+  const mapped = mapPrefix(dump, boundHierarchyMappings(viewer.document?.rtlBinding, cfg.get("hierarchyMappings")));
+  return viewer.kdb?.kind === "kdb" ? kdbGenerateScope(mapped) : mapped;
+}
+
 export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
   const portTraceCache = new WeakMap<
     VideTraceProject,
@@ -111,17 +117,23 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         binding,
         cfg.get("sourcePathMappings"),
       );
-    const hierarchy = boundHierarchyMappings(binding, cfg.get("hierarchyMappings"));
-    const designScope = (dump: string) => {
-      const mapped = mapPrefix(dump, hierarchy);
-      return design.kind === "kdb" ? kdbGenerateScope(mapped) : mapped;
-    };
     const requested = comparisonSelection(fullname);
     const packedEndpoint = requested.coordinates;
     const split = requested.name.lastIndexOf(".");
     if (packedEndpoint && (split < 1 || packedEndpoint.points.length !== 1))
       throw Error("Specify a single packed coordinate on a full signal path.");
     let signal = packedEndpoint ? undefined : await findSignal(viewer.backend, fullname, ".");
+    const singleton = !packedEndpoint && /\[\s*(-?\d+)\s*:\s*\1\s*\]$/.exec(fullname);
+    if (singleton && signal && signal.width > 1 && !signal.real && !signal.text) {
+      // A one-bit part selection names the parent record, even if the
+      // waveform also contains an independent scalar with the same bit name.
+      const [left, right] = tracePackedSelection(signal).range ?? [signal.width - 1, 0];
+      const offset = (Number(singleton[1]) - right) * (left >= right ? 1 : -1);
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= signal.width)
+        throw Error("Packed selection does not match the dumped range for " + fullname);
+      signal = { ...signal, sourceWidth: signal.width, width: 1, bitOffset: offset };
+    }
+    const designScope = (dump: string) => traceDesignScope(host, viewer, dump);
     const scope = designScope(signal?.scope ?? requested.name.slice(0, split));
     const physicalName = signal ? declaredSignalName(signal.name) : "";
     let name = packedEndpoint ? requested.name.slice(split + 1) : physicalName;
@@ -143,21 +155,25 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         if (signal.bitOffset === undefined && prefix === 0) continue;
         const declaration = prefix === 0 ? record : await resolve(base);
         const dimensions = declaration?.packedDimensions;
-        if (!dimensions || dimensions.length < 2 || prefix >= dimensions.length ||
-            (signal.bitOffset === undefined && prefix !== dimensions.length - 1)) continue;
+        if (!dimensions || dimensions.length < 2 || prefix > dimensions.length ||
+            (prefix === dimensions.length && fragmentWidth !== 1) ||
+            (signal.bitOffset === undefined && prefix < dimensions.length - 1)) continue;
         const point = [
           ...indices.slice(indices.length - prefix).map(([, value]) => Number(value)),
           ...packedCoordinatesAtOffset(dimensions.slice(prefix), bitOffset),
         ];
-        const layout = packedCoordinateLayouts(dimensions, point)?.at(-1);
-        if (!layout) continue;
+        const layouts = packedCoordinateLayouts(dimensions, point);
+        const layout = layouts?.at(-1);
+        const fragment = layouts?.find(candidate => candidate.prefix === prefix);
+        if (!layout || (fragment ? fragment.width !== fragmentWidth || fragment.offset !== bitOffset
+          : prefix !== dimensions.length || fragmentWidth !== 1 || bitOffset !== 0)) continue;
+        const inner = prefix === dimensions.length - 1 ? dimensions[prefix] : undefined;
+        const physicalRange = tracePackedSelection(signal).range;
+        if (inner && physicalRange && (physicalRange[0] !== inner[0] || physicalRange[1] !== inner[1])) continue;
         const dumpName = signal.scope + "." + base;
-        const endpoint = coordinateEndpoint(dumpName, dimensions, [point]);
-        const projected = await findComparisonSignal(viewer.backend, endpoint).catch(() => undefined);
-        if (projected?.id !== signal.id || projected.bitOffset !== bitOffset ||
-            projected.sourceWidth !== fragmentWidth) continue;
         const first = layout.offset - bitOffset;
-        signal = { ...signal, packedRange: [first + fragmentWidth - 1, first] };
+        signal = { ...signal, packedRange: [first + fragmentWidth - 1, first],
+          ...(prefix === dimensions.length && { bitOffset: 0, sourceWidth: 1 }) };
         packedRoot = { name: dumpName, declaration: base, dimensions, width: layout.width };
         record = declaration;
         name = base;

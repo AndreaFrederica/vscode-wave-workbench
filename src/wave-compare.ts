@@ -6,7 +6,8 @@ import type { Metadata, Signal } from "./shared/protocol";
 import { unavailableTextSample } from "./shared/live-wave";
 import { label, project } from "./shared/signals";
 import {
-  comparisonSelection, ncompareDefaultMaxErrorsPerSignal, packedCoordinateLayouts, parseNCompareTimeRanges, zeroPeriodCondition,
+  comparisonSelection, ncompareDefaultMaxErrorsPerSignal, packedCoordinateLayouts, packedCoordinateSelectionWidth,
+  parseNCompareTimeRanges, zeroPeriodCondition,
   type AlignmentSide, type ComparisonGroup, type ComparisonOptions, type ComparisonTrigger, type NCompareRuleCheck,
 } from "./wave-compare-project";
 import { resolveComparisonPairs } from "./wave-compare-mapping";
@@ -24,6 +25,44 @@ type CompareSignal = Signal & {
   declaration?: string;
 };
 
+async function findPackedRecord(backend: Backend, name: string, width: number,
+  range?: readonly [number, number], noCase = false) {
+  const signal = await findExactSignal(backend, name, noCase);
+  if (!signal?.supported || signal.width !== width || signal.real || signal.text) return;
+  const declared = signal.packedRange ??
+    (/\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(signal.name) ? comparisonSelection(signal.name).range : undefined);
+  if (range && declared && (declared[0] !== range[0] || declared[1] !== range[1])) return;
+  return signal;
+}
+
+export type PackedWaveFragment = { signal: Signal; offset: number };
+
+export async function findPackedFragments(backend: Backend, name: string, dimensions: [number, number][],
+  operation?: AbortSignal) {
+  const pieces: PackedWaveFragment[] = [];
+  await visit(name, 0, 0, packedCoordinateSelectionWidth(dimensions, 0));
+  return pieces;
+
+  async function visit(path: string, depth: number, offset: number, width: number) {
+    operation?.throwIfAborted();
+    const range = depth === dimensions.length - 1 ? dimensions[depth] : undefined;
+    const signal = await findPackedRecord(backend, path, width, range);
+    if (signal) {
+      pieces.push({ offset, signal });
+      return;
+    }
+    const bounds = dimensions[depth];
+    if (!bounds) return;
+    const [left, right] = bounds;
+    const count = Math.abs(right - left) + 1;
+    const stride = width / count;
+    const step = left >= right ? 1 : -1;
+    for (let index = 0; index < count; index++) {
+      await visit(path + "[" + (right + index * step) + "]", depth + 1, offset + index * stride, stride);
+    }
+  }
+}
+
 export async function findComparisonSignal(backend: Backend, name: string, noCase = false): Promise<CompareSignal> {
   const { name: base, range, bits, coordinates } = comparisonSelection(name);
   if (coordinates) {
@@ -33,20 +72,15 @@ export async function findComparisonSignal(backend: Backend, name: string, noCas
     const layouts = points.length === 1 && packedCoordinateLayouts(dimensions, point);
     if (!layouts)
       throw Error("Invalid packed comparison coordinate: " + name);
-    for (const { prefix, width, offset } of layouts) {
+    for (const { prefix, width, offset } of layouts.reverse()) {
       const indices = point.slice(0, prefix).map(value => "[" + value + "]").join("");
-      const signal = await findExactSignal(backend, base + indices, noCase);
-      if (signal?.width === width && !signal.real && !signal.text) {
-        const declared = signal.packedRange ??
-          (/\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(signal.name)
-            ? comparisonSelection(signal.name).range : undefined);
-        const inner = dimensions.at(-1)!;
-        if (prefix === point.length - 1 && declared &&
-            (declared[0] !== inner[0] || declared[1] !== inner[1]))
-          throw Error("Invalid packed comparison coordinate: " + name);
-        return { ...signal, width: 1, sourceWidth: signal.width, bitOffset: offset };
-      }
+      const inner = prefix === point.length - 1 ? dimensions.at(-1) : undefined;
+      const signal = await findPackedRecord(backend, base + indices, width, inner, noCase);
+      if (signal) return { ...signal, width: 1, sourceWidth: signal.width, bitOffset: offset };
     }
+    const scalar = await findPackedRecord(backend, base + point.map(value => "[" + value + "]").join(""),
+      1, undefined, noCase);
+    if (scalar) return { ...scalar, sourceWidth: 1, bitOffset: 0 };
     throw Error("Packed comparison coordinate is unavailable: " + name);
   }
   const isRange = /\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(name);
@@ -255,6 +289,14 @@ export async function* readSignalEvents(
       await Promise.all(events.map(iterator => iterator.return(undefined)));
     }
   }
+  for await (const [tick, value] of readSignalEventRecords(source, descriptor, start, end, operation, ordered, limit))
+    yield [tick, value];
+}
+
+export async function* readSignalEventRecords(
+  source: CompareSource, descriptor: Signal, start: bigint, end: bigint, operation: AbortSignal,
+  ordered: boolean, limit = 4096, includeSequence = false,
+): AsyncGenerator<[bigint, string, number | null | undefined]> {
   let firstPage = true;
   while (start <= end) {
     operation.throwIfAborted();
@@ -264,6 +306,7 @@ export async function* readSignalEvents(
       end: String(end),
       limit,
       preserveSameTick: ordered,
+      ...(includeSequence && { includeEventSequence: true }),
     });
     operation.throwIfAborted();
     const block = result[descriptor.id];
@@ -285,7 +328,7 @@ export async function* readSignalEvents(
         (tick >= start || firstPage) &&
         (boundary === undefined || tick < boundary)
       )
-        yield [tick, value];
+        yield [tick, value, block.eventSequence?.[index]];
     }
     if (boundary === undefined) return;
     firstPage = false;

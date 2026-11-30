@@ -6718,3 +6718,92 @@ VCS 实际录波和 Verdi 原生 `.ncr`、`.nce` 均通过。该例基准锚点�
 将 1001 条合成失败记录绑定到真实 VCS FSDB 和 Verdi `.nce`。前 1000 条早于实际取样，第 1001 条在 4 ns。回归保留 3 ns 的首条失败，仅对第 1001 条启动追踪，并找到 `zero_rank_tb.drive`。原始双入口用例和 OpenTitan 双种子对照通过。波形和回归专项 82 项通过、15 项按夹具跳过。类型检查、构建通过。
 
 证据见 `/tmp/ww-regression-index-776` 的 `headless.log` 和 `unit.log`。
+
+### 长期对齐批次 775
+
+- [x] **向量部分未知时继续追踪新进入 X 的位。** 真实 VCS FSDB 中，`q` 在 8 ns 进入部分未知，随后分别在 9 ns 和 10 ns 有新位进入 X。逐位汇总返回各次新进入的位和相应源位，支持升序声明。MCP 通过 `onsetMode: "bits"` 启用，桌面的重复 X 追踪采用这一模式。
+- [x] **有序事件和续页。** 同一扫描记录整线续页序号和每位的变化序号，按实际值变化计数。首个 tick 的初值及同 tick 的重复采样均不占用变化序号。桌面可以展开到单个位，查看上游证据并从该位发起追踪。
+- [ ] **剩余覆盖。** 按位汇总要求一维 packed 声明范围可用。无同 tick 历史的录波只能追踪可观察到的状态。多维 packed 声明的续页和局部变化序号仍待验收。
+
+真实 VCS FSDB 上，Verdi SDK 和独立 FSDB 后端的汇总及续页结果一致。Verdi T-2022.06-SP2 的六份原生 Trace X 报告与 Workbench 定位到相同的六个源位。原生对照中 `a[3]` 和 `b[1]` 分别报告 4 ns 和 5 ns 的声明变化，Workbench 逐位证据同时保留源位实际进入 X 的 2 ns 和 3 ns。VCD 定向回归覆盖首个 tick、重复采样和同 tick 续页。Verilator 5.054 的二态对照没有可观察的 X 进入事件。
+
+VNC 上从汇总展开 9 ns 的事件，确认 `q[2]` 的源为同一时刻的 `a[2]`。选择该位后，波形游标跳到 9 ns 并打开 `q[2]` 的 RTL Trace。类型检查和构建通过，七项 X 追踪专项通过。集中 Node 回归 291 项通过、508 项按夹具配置跳过，含 OpenTitan 和 Nova 实际录波的组合触发与 RTL 追踪。
+
+证据见 `/tmp/ww-x-vector-onsets-777` 的 `oracle/*.rst`、`sdk-final.jsonl`、`independent-final.jsonl`、`verilator-final.jsonl`、`desktop/verified.json`、`x-final-tests.log` 和 `node-final.log`。
+
+### 长期对齐批次 776
+
+- [x] **多维 packed 声明的逐位 X 汇总。** 从 elaboration 读取声明范围，接受整条声明名，支持波形中的单条扁平向量和按最内维保存的片段。报告用声明坐标引用具体位，并同时保留整线续页序号和逐位 Trace 序号。
+- [x] **跨片段有序事件与退化。** 使用已核验的 FSDB 全局事件顺序合并片段。缺少跨片段顺序时，同一 tick 的事件合并到一项，每一位仍保留录波可证明的进入 X 次数和局部序号。续页使用可验证的时间和整线序号。无 delta 录波保留槽末可观察的 X 状态。
+- [x] **源位跳转序号。** 重新读取源位历史时按该位实际的值变化计数。曾被源片段另一位的变化推成序号 2 的 `q[2][6]` 现可用序号 1 定位。
+- [ ] **剩余覆盖。** 缺失或尺寸不匹配的片段仍报告覆盖缺口。混合粒度的片段拼接另需对照。Verdi 原生 Trace X 只导出三个目标的报告，输出采用省略外层下标的名称。对 `q[3][5]` 的原生 Trace X 未生成报告。该位的两次进入 X 由 VCS FSDB 和 Verdi `fsdb2vcd -seq` 的事件逐条核对。
+
+真实 VCS 用例 `test/fixtures/trace/x_nested_onset_tb.sv` 使用 `logic [2:3][7:4]`。Verdi SDK 与独立后端在 `+fsdb+delta` 及附加 `+fsdb+sequential` 的两组录波中均得到 4 ns 的整线序号 1、2、4、5，以及 6 ns 的序号 1。4 ns 的 `q[3][5]` 两次进入 X 分别是该位的序号 1 和 3。Verdi 导出的分片 VCD 保留两次进入事件，Workbench 标记跨片段顺序缺失。由同一导出记录生成的扁平 VCD 重现全部五次有序事件。二态 Verilator 5.054 的已有对照仍无可观察的 X 进入事件。类型检查、构建和九项 X 追踪专项通过。
+
+VNC 上从片段 `q[3][7:4]` 展开两次同 tick 事件，选择第 3 次变化后打开 `q[3][5]` 的 RTL Trace，游标跳到 4 ns。集中 Node 回归 295 项通过、506 项按夹具配置跳过，涵盖 OpenTitan 和 Nova 实际录波的组合触发及 RTL 追踪。
+
+证据见 `/tmp/ww-x-packed-onsets-778` 的 `compare.log`、`native-order.log`、`oracle/`、`vcd/`、`flat/`、`verilator.jsonl`、`desktop/verified.json`、`x-tests-final.log` 和 `node-final.log`。
+
+### 长期对齐批次 777
+
+- [x] **混合粒度的 packed 波形。** 从 elaboration 声明查找整条向量、子向量和独立录制的标量位。直接选择 `q[3][5]` 或使用声明坐标，均定位到全声明位偏移 1，并选择 4 ns 的局部变化序号 3。聚合 X 汇总在位缺失时保留其他位的观测，用 `?` 显示缺失位，并报告实际覆盖及缺失偏移。
+- [x] **Verdi 转换的 FSDB 单位声明。** 独立后端读取 `vcd2fsdb` 写出的单下标名称，并核对它与录波中的同值左右边界一致。同一文件用 Verdi SDK 及修复后独立后端得到一致的 X 汇总。该转换保留槽末状态。
+- [ ] **剩余覆盖。** 同一个 packed 位同时出现在宽记录和独立记录、且两份录波值或顺序不同的情况仍待核对。
+
+将真实 VCS 录波中 `q[3]` 的行记录按位拆分，保留两个同 tick 的 X 进入事件。混合粒度 VCD 的 8 位全部可读，移除 `q[3][4]` 后其余 7 位仍可追踪。独立的 Verdi 转换及回导核对了四个槽末 X 位。类型检查及构建通过，集中 Node 回归 298 项通过、504 项按夹具配置跳过，含 OpenTitan 和 Nova 的真实录波；Rust 回归 18 项通过、1 项忽略。
+
+证据见 `/tmp/ww-x-packed-mixed-779` 的 `mixed/`、`partial/`、`fsdb/`、`focused-with-vide.log`、`node-final.log` 和 `native-test.log`。
+
+### 长期对齐批次 778
+
+- [x] **识别重叠录波冲突。** 整条声明和规范坐标统一使用覆盖该位的最宽兼容记录。直接选择独立录制的位仍读取其自身记录。在查询窗口内比较重叠的记录，区分槽末值冲突及同 tick 逐位变化序列冲突。值和序列一致的冗余记录正常参与追踪。
+- [x] **冲突覆盖及续页。** 汇总保留两份录波路径和首个冲突的逐位值序列。冲突位仍显示基准记录中的 X 事件，冲突位的源归因标为待核实。其他位继续追踪。续页沿用原查询窗口的冲突判断。
+- [ ] **剩余覆盖。** 无有序历史的录波可核对槽末值。跨片段的全局先后仍需要录波本身提供事件序号。本批以逐位值序列为对照。
+
+用 VCS 导出的 packed 行录波构造等价、同 tick 少两次变化、槽末值不一致三组对照。改动前汇总遗漏冲突。改动后，4 ns 的序列冲突报告 `0 → X → 0 → X` 与 `0 → X`，槽末值冲突报告 `X` 和 `1`。Verdi 转换成 FSDB 后保留槽末值，两种后端对同一冲突给出一致记录。VNC 确认整条声明和具体位均可看到冲突提示。类型检查和构建通过。集中 Node 回归 299 项通过、504 项按夹具配置跳过，覆盖 OpenTitan 和 Nova 的真实录波。
+
+证据见 `/tmp/ww-x-packed-overlaps-780` 的 `equal/`、`order/`、`value/`、`native/`、`desktop/verified.json`、`conflict-test.log` 和 `node-final.log`。
+
+### 长期对齐批次 779
+
+- [x] **按冲突时段判定 X 归因。** 同一个位在冲突前可正常归因。冲突开始后，两份记录需回到相同的已知值，后续的新 X 才重新归因。槽末同为 X 的记录仍可能来自不同变化，继续保留冲突覆盖。查询起点落在未解决的冲突内时，报告保留真实发生时刻。续页延用同样的判断。
+- [x] **保留录波事件序号。** 录波提供可核验的同 tick 序号时，冲突记录附上两份记录各自可用的序号。对比以各记录的逐位值变化为依据。VCS 原生 FSDB 保持转义标识符的独立身份。
+- [ ] **剩余覆盖。** 本批核验了逐位变化及其录波序号。跨多个重叠记录进行调度级因果对齐仍需各记录共享可验证的时序证据。
+
+真实 VCS `+fsdb+delta +fsdb+sequential` 录波通过 Verdi 回导为 VCD，导出默认去掉转义标识符的斜杠，构成重叠对照。Workbench 归因到 2 ns 的 X，标记 4 ns 同一位的两次冲突事件，并在共同已知值之后恢复 6 ns 的 X 归因。用原生 FSDB 的真实事件做受控对照，仅在测试中将独立标识符映射为重叠记录。Verdi SDK 与独立后端均得到 4 ns 的变更序号 3、7、9。
+
+类型检查和构建通过。集中 Node 回归 299 项通过、504 项按夹具配置跳过，涵盖 OpenTitan 和 Nova 的真实录波。
+
+证据见 `/tmp/ww-x-packed-conflict-window-781` 的 `vcd/result-final.jsonl`、`native/sequence-audit.log`、`conflict-test.log` 和 `node-final.log`。
+
+### 长期对齐批次 780
+
+- [x] **保留精确录波绑定。** RTL Trace 的波形观测保留记录 ID、物理名称及位投影。Trace X 使用相同的记录读取进入 X 的历史和同 tick 顺序。规范坐标保留 packed 行投影，直接选择独立记录时读取该记录。
+- [x] **同 tick 的局部变化序号和导航。** 在所选事件处按该位实际发生的变化截取上游历史。报告按录波声明显示位号及位范围，规范坐标随来源保留，供桌面的来源跳转使用。
+- [ ] **剩余覆盖。** 由多个记录重建的聚合观测仍需证明各片段的时序关系。本批核验了直接观测、packed 行和独立位的绑定。
+
+用 Verdi 转换的重叠 FSDB 核对。4 ns 时，packed 行的 `q[3][5]` 为 X，独立录制的同名位为 1。修复前，规范坐标的 RTL Trace 已读到 X，Trace X 随后遗漏来源。修复后，Verdi SDK 与独立后端均报告 packed 行的 X 来源和 `[7:4]` 范围，直接选择独立位时均报告该点未观察到 X。VCD 定向用例另核对 4 ns 的局部变化序号 3 和规范坐标。
+
+类型检查和构建通过。集中 Node 回归 299 项通过、504 项按夹具配置跳过，包含 OpenTitan 和 Nova 的真实录波。规范坐标的来源跳转参数已经核对，桌面端到端复验仍待补。
+
+证据见 `/tmp/ww-x-packed-binding-782` 的 `baseline.jsonl`、`sdk-final.jsonl`、`independent-final.jsonl`、`alias-final.log` 和 `node-recheck.log`。
+
+### 长期对齐批次 781
+
+- [x] **桌面 X 来源跳转保留录波投影。** 从 packed 行展开来源时，跳转使用父记录上的单比特部分选择。VS Code 继续显示 HDL 位名，Trace 使用父记录的实际投影和该位的局部变化序号。重复 X 汇总的来源跳转和扇入同样沿用该选择。
+- [x] **单比特部分选择。** `q[3][5:5]` 读取 `q[3][7:4]` 的第 5 位。直接选择独立录制的 `q[3][5]` 时仍读取其自身。VCD 对照核对了父记录、位偏移 1，以及该位在 4 ns 的变化序号 3。
+
+VNC 使用 Verdi 转换的重叠 FSDB 复现并验收。从 `q[3][7:4]` 的 4 ns X 来源点击 `q[3][5]` 后，修复前 Trace 显示 1。修复后 Verdi SDK 和独立后端均打开该行里的第 5 位并显示 X。类型检查、构建和九项 packed X 追踪专项通过。集中 Node 回归 299 项通过、504 项按夹具配置跳过，包含 OpenTitan 和 Nova 的真实录波。
+
+证据见 `/tmp/ww-x-packed-navigation-783` 的 `baseline-verdi/trace.md`、`final/trace.md`、`final-independent/trace.md`、`selection-test.log` 和 `node-final.log`。
+
+### 长期对齐批次 782
+
+- [x] **多片段 packed 输入按所选 FSDB 事件取样。** 合成变化保留对应物理片段的记录 ID 和事件序号。Trace X 校验序号后，按所选输出事件截取输入历史。单比特常量选择继续追溯到实际的录波片段，报告物理位名、部分选择和当时的片段值。
+- [ ] **采样边界。** 缺少可核验跨记录顺序的 VCD 场景仍保留候选及覆盖说明。片段缺失时仍依赖已有的部分观测能力。
+
+真实 VCS 使用 `+fsdb+delta +fsdb+sequential`。4 ns 的输出依次为 X、0、X。Verdi SDK 和独立后端均将第 1、3 次输出变化对应到 `data[3][5]` 的第 1、3 次变化，源行分别为 `00x0` 和 `00x1`。Verdi T-2022.06-SP2 原生 Trace X 报告该声明的扁平位 `data[1]` 在 4 ns 来自 initial block。事件号对应关系通过 Verdi 有序导出与 FSDB 回读核对。VNC 实测选择第 3 次输出变化后可打开实际源位。类型检查、构建和十项 packed X 专项通过。
+
+集中 Node 回归 300 项通过、504 项按夹具配置跳过，包含 OpenTitan 和 Nova 的真实录波。
+
+证据见 `/tmp/ww-x-packed-aggregate-784` 的 `baseline-vide.jsonl`、`final-verdi.jsonl`、`final-independent.jsonl`、`final-vcd.jsonl`、`oracle/out4.rst`、`desktop/trace.md`、`focused.log` 和 `node-final.log`。

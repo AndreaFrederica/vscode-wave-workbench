@@ -4,6 +4,7 @@ import { findSignal } from "./signal-lookup";
 import type { Signal } from "./shared/protocol";
 import {
   digitalValue,
+  readSignalEventRecords,
   readSignalEvents,
   type CompareSource,
 } from "./wave-compare";
@@ -661,17 +662,9 @@ export async function firstUnknown(
 }
 
 export type UnknownOnsetPosition = { tick: string; changeOrder?: number };
+type EnteredBit = { offset: number; changeOrder?: number };
 
-export async function* unknownOnsets(
-  source: CompareSource,
-  signal: string | Signal,
-  from: string | undefined,
-  to: string,
-  operation: AbortSignal,
-  resumeFrom?: UnknownOnsetPosition,
-  state: "x" | "z" = "x",
-  byBit = false,
-) {
+function unknownWindow(source: CompareSource, from: string | undefined, to: string, resumeFrom?: UnknownOnsetPosition) {
   const lower = BigInt(source.meta.start);
   const upper = BigInt(source.meta.end);
   const parse = (raw: string) => {
@@ -686,30 +679,59 @@ export async function* unknownOnsets(
   const begin = resumeFrom ? parse(resumeFrom.tick) : first;
   const end = parse(to);
   if (begin < first || end < begin) throw Error("Unknown search position outside its time range.");
+  return { begin, end, seed: begin > lower ? begin - 1n : begin };
+}
+
+function enteredUnknownBits(value: string, previous: string | undefined, state: "x" | "z",
+  orders?: Uint32Array, firstOffset = 0): EnteredBit[] {
+  const entered: EnteredBit[] = [];
+  for (let offset = 0; offset < value.length; offset++) {
+    if (value[offset] === previous?.[offset]) continue;
+    if (orders && previous !== undefined) orders[offset]++;
+    if (value[offset] === state)
+      entered.push({ offset: firstOffset + offset, changeOrder: previous !== undefined ? orders?.[offset] : undefined });
+  }
+  return entered;
+}
+
+export async function* unknownOnsets(
+  source: CompareSource,
+  signal: string | Signal,
+  from: string | undefined,
+  to: string,
+  operation: AbortSignal,
+  resumeFrom?: UnknownOnsetPosition,
+  state: "x" | "z" = "x",
+  byBit = false,
+) {
+  const { begin, end, seed } = unknownWindow(source, from, to, resumeFrom);
   const descriptor = typeof signal === "string" ? await findSignal(source.backend, signal, ".") : signal;
   if (!descriptor.supported || descriptor.real)
     throw Error("Choose a dumped digital signal.");
   const ordered = source.meta.supportsOrderedHistory === true;
+  const bitOrders = byBit && ordered && descriptor.width > 1 ? new Uint32Array(descriptor.width) : undefined;
   let previous: string | undefined;
   let lastTick: bigint | undefined;
   let order = 0;
   for await (const [tick, raw] of readSignalEvents(
     source,
     descriptor,
-    begin > lower ? begin - 1n : begin,
+    seed,
     end,
     operation,
     ordered,
   )) {
     const value = digitalValue(raw, descriptor);
-    // Projected trace positions count changes of the selected bit.
-    if (byBit && descriptor.bitOffset !== undefined && value === previous) continue;
-    order = tick === lastTick ? order + 1 : 1;
+    if (byBit && value === previous) continue;
+    if (tick !== lastTick) {
+      order = 0;
+      bitOrders?.fill(0);
+    }
     lastTick = tick;
+    if (!byBit || (previous !== undefined && value !== undefined)) order++;
     const changeOrder = ordered && previous !== undefined ? order : undefined;
-    const enters = byBit
-      ? value && Array.from(value).some((bit, index) => bit === state && previous?.[index] !== state)
-      : value?.includes(state) && !previous?.includes(state);
+    const enteredBits = byBit && value ? enteredUnknownBits(value, previous, state, bitOrders) : [];
+    const enters = byBit ? enteredBits.length > 0 : value?.includes(state) && !previous?.includes(state);
     if (tick >= begin && (tick > begin || resumeFrom?.changeOrder === undefined ||
         (changeOrder ?? 0) >= resumeFrom.changeOrder) && value && enters)
       yield {
@@ -719,8 +741,99 @@ export async function* unknownOnsets(
         changeOrder,
         firstObservedSample: previous === undefined,
         ordered,
+        ...(byBit && { enteredBits }),
       };
     previous = value;
+  }
+}
+
+export async function* packedUnknownOnsets(source: CompareSource, width: number, pieces: { signal: Signal; offset: number }[],
+  from: string | undefined, to: string, operation: AbortSignal, resumeFrom?: UnknownOnsetPosition) {
+  const { begin, end, seed } = unknownWindow(source, from, to, resumeFrom);
+  const localOrder = source.meta.supportsOrderedHistory === true;
+  const sequenceRecorded = localOrder && source.meta.supportsEventSequence === true;
+  const parts = pieces.map(({ signal, offset }) => ({
+    signal, offset, value: undefined as string | undefined,
+    orders: localOrder ? new Uint32Array(signal.width) : undefined,
+    iterator: readSignalEventRecords(source, signal, seed, end, operation, localOrder, 4096, sequenceRecorded),
+  }));
+  const valueAt = () => {
+    if (!parts.some(part => part.value !== undefined)) return;
+    const samples = Array<string>(width).fill("?");
+    for (const { offset, value } of parts)
+      if (value !== undefined)
+        for (let i = 0; i < value.length; i++) samples[offset + i] = value[i];
+    return samples.join("");
+  };
+  type Change = { part: typeof parts[number]; value: string; sequence: number | null | undefined };
+  try {
+    const heads = await Promise.all(parts.map(({ iterator }) => iterator.next()));
+    for (;;) {
+      operation.throwIfAborted();
+      let tick: bigint | undefined;
+      for (const head of heads)
+        if (!head.done && (tick === undefined || head.value[0] < tick)) tick = head.value[0];
+      if (tick === undefined) return;
+      const changes: Change[] = [];
+      let changedParts = 0;
+      let ordered = localOrder;
+      const sequences = new Set<number>();
+      await Promise.all(parts.map(async (part, index) => {
+        let head = heads[index];
+        let prior = part.value;
+        let priorSequence = -1;
+        let changed = false;
+        part.orders?.fill(0);
+        while (!head.done && head.value[0] === tick) {
+          const [, raw, sequence] = head.value;
+          const value = digitalValue(raw, part.signal);
+          if (value === undefined) throw Error("A packed fragment contains an unsupported waveform value.");
+          if (value !== prior) {
+            changes.push({ part, value, sequence });
+            changed = true;
+            prior = value;
+            if (typeof sequence !== "number" || sequence <= priorSequence || sequences.has(sequence)) {
+              ordered = false;
+            } else {
+              sequences.add(sequence);
+              priorSequence = sequence;
+            }
+          }
+          head = await part.iterator.next();
+        }
+        if (changed) changedParts++;
+        heads[index] = head;
+      }));
+      ordered = localOrder && (changedParts <= 1 || (sequenceRecorded && ordered));
+      if (ordered && changedParts > 1) changes.sort((a, b) => a.sequence! - b.sequence!);
+      const beforeSlot = valueAt();
+      let current = beforeSlot;
+      const slotEntries: EnteredBit[] = [];
+      let order = 0;
+      for (const { part, value } of changes) {
+        const firstSample = part.value === undefined;
+        const enteredBits = enteredUnknownBits(value, part.value, "x", part.orders, part.offset);
+        part.value = value;
+        if (!ordered) {
+          slotEntries.push(...enteredBits);
+          continue;
+        }
+        const previous = current;
+        current = valueAt();
+        if (!firstSample) order++;
+        const entries = previous === undefined && current ? enteredUnknownBits(current, undefined, "x") : enteredBits;
+        if (tick >= begin && current && entries.length &&
+            (tick > begin || resumeFrom?.changeOrder === undefined || order >= resumeFrom.changeOrder))
+          yield { tick: String(tick), value: current, previous, changeOrder: firstSample ? undefined : order,
+            firstObservedSample: firstSample, ordered: true, enteredBits: entries };
+      }
+      const value = valueAt();
+      if (tick >= begin && value && slotEntries.length && (tick > begin || resumeFrom?.changeOrder === undefined))
+        yield { tick: String(tick), value, previous: beforeSlot, firstObservedSample: beforeSlot === undefined,
+          changeOrder: undefined, ordered: false, enteredBits: slotEntries.sort((a, b) => a.offset - b.offset) };
+    }
+  } finally {
+    await Promise.all(parts.map(({ iterator }) => iterator.return(undefined)));
   }
 }
 

@@ -17,37 +17,45 @@ import type { AnalysisContext } from "./wave-analysis-context";
 import type { AnalysisDesign } from "./wave-analysis-design";
 import { createTraceGraphs } from "./wave-analysis-graphs";
 import { createTraceTool } from "./wave-analysis-trace-tool";
-import { firstUnknown, unknownOnsets, unknownPessimism, unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
+import { firstUnknown, packedUnknownOnsets, unknownOnsets, unknownPessimism, unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
 import { declaredSignalName, traceSignalScope, type staticTraceCoverage, type VideTrace } from "./rtl-trace";
 import { tracePackedSelection } from "./rtl-trace-observations";
 import { findSignal } from "./signal-lookup";
-import { mappedChangeOrders } from "./wave-ordered-projection";
+import { findPackedFragments, type PackedWaveFragment } from "./wave-compare";
+import { findPackedRecordingConflicts, type PackedRecordingConflict } from "./wave-packed-conflicts";
+import { coordinateEndpoint, packedBitCoverage, packedCoordinatesAtOffset, packedCoordinateSelectionWidth } from "./wave-compare-project";
+import { traceDesignScope } from "./wave-analysis-static";
+import type { Signal } from "./shared/protocol";
 import type { ObservedContext } from "./wave-analysis-observations";
-import { contentionByTimeRange, type createXCausePages } from "./wave-x-causes";
+import { contentionByTimeRange, reportXCauses, type createXCausePages } from "./wave-x-causes";
 import { readExecutionEvidence } from "./rtl-execution";
 import { resolve } from "node:path";
 
-type UnknownTrace = Parameters<typeof unknownPessimism>[0] & {
-  context?: {
-    temporalTrace?: Parameters<typeof unknownTraceCandidates>[1];
-  };
-};
+type UnknownTrace = VideTrace & Pick<ObservedContext, "context" | "execution">;
 
 type UnknownCause = {
   signal: string;
   instance?: string;
+  waveformCoordinate?: string;
+  waveformSelection?: string;
   tick: string;
   value: string;
   changeOrder?: number;
   symptoms: string[];
 };
 
-type UnknownOnset = NonNullable<Awaited<ReturnType<typeof firstUnknown>>>;
+type UnknownOnset = Omit<NonNullable<Awaited<ReturnType<typeof firstUnknown>>>, "enteredBits">;
 type UnknownTraceEvidence = {
   coverage?: NonNullable<NonNullable<UnknownTrace["context"]>["temporalTrace"]>["coverage"];
   error?: string;
   pessimism?: NonNullable<ReturnType<typeof unknownPessimism>>;
 };
+type UnknownBitTrace = UnknownTraceEvidence & {
+  signal: string;
+  changeOrder?: number;
+  sources?: Awaited<ReturnType<typeof reportXCauses>>;
+};
+type UnknownSummaryOnset = UnknownTraceEvidence & { observed: UnknownOnset; bitTraces?: UnknownBitTrace[] };
 type ReportedUnknownCause = UnknownCause & { kinds: string[] };
 export type UnknownContinuation = UnknownOnsetPosition & { signal: string };
 
@@ -55,8 +63,10 @@ export type UnknownTraceSummary = {
   symptoms: (UnknownTraceEvidence & {
     signal: string;
     firstUnknown?: UnknownOnset | null;
-    onsets?: (UnknownTraceEvidence & { observed: UnknownOnset;
-      bitTraces?: (UnknownTraceEvidence & { signal: string; changeOrder?: number })[] })[];
+    aggregate?: "fragments";
+    packedCoverage?: { totalBits: number; coveredBits: number; missingOffsets: [number, number][] };
+    packedConflicts?: PackedRecordingConflict[];
+    onsets?: UnknownSummaryOnset[];
     truncated?: boolean;
   })[];
   possibleCauses: ReportedUnknownCause[];
@@ -79,7 +89,7 @@ function recurringUnknownSummary(
   for (const cause of possibleCauses) {
     const { instance, signal } = cause;
     const kinds = [...cause.kinds].sort();
-    const key = JSON.stringify([instance, signal, kinds]);
+    const key = JSON.stringify([instance, signal, cause.waveformSelection ?? cause.waveformCoordinate, kinds]);
     const group = groups.get(key) ?? { instance, signal, kinds, occurrences: [] };
     group.occurrences.push(cause);
     groups.set(key, group);
@@ -91,13 +101,17 @@ function recurringUnknownSummary(
   }
   return {
     symptoms, possibleCauses, nextOnsets, causeGroups: [...groups.values()],
-    complete: symptoms.every(item => !item.error && !item.truncated &&
-      item.onsets?.every(onset => !onset.error && onset.coverage?.status === "resolvedWithinWindow")),
+    complete: symptoms.every(item => !item.error && !item.truncated && !item.packedCoverage?.missingOffsets.length &&
+      !item.packedConflicts?.length &&
+      item.onsets?.every(onset => !onset.error && onset.coverage?.status === "resolvedWithinWindow" &&
+        !(item.aggregate && !onset.observed.ordered) &&
+        !onset.bitTraces?.some(bit => bit.sources?.gaps.length))),
   };
 }
 
 function unknownCauseKey(cause: UnknownCause) {
-  return JSON.stringify([cause.instance, cause.signal, cause.tick, cause.value, cause.changeOrder]);
+  return JSON.stringify([cause.instance, cause.signal, cause.waveformSelection ?? cause.waveformCoordinate,
+    cause.tick, cause.value, cause.changeOrder]);
 }
 
 export function appendUnknownTraceSummary(previous: UnknownTraceSummary, page: UnknownTraceSummary) {
@@ -105,11 +119,18 @@ export function appendUnknownTraceSummary(previous: UnknownTraceSummary, page: U
   const symptoms = previous.symptoms.map(symptom => {
     const next = updates.get(symptom.signal);
     if (!next) return symptom;
+    const conflicts = [...(symptom.packedConflicts ?? []), ...(next.packedConflicts ?? [])];
+    const firstConflicts = new Map<string, PackedRecordingConflict>();
+    for (const conflict of conflicts) {
+      const key = JSON.stringify([conflict.primary, conflict.alternative, conflict.offset]);
+      if (!firstConflicts.has(key)) firstConflicts.set(key, conflict);
+    }
     return {
       ...symptom,
       error: symptom.error ?? next.error,
       truncated: next.truncated,
       onsets: [...(symptom.onsets ?? []), ...(next.onsets ?? [])],
+      ...(conflicts.length && { packedConflicts: [...firstConflicts.values()] }),
     };
   });
   const causes = new Map<string, ReportedUnknownCause>();
@@ -330,50 +351,76 @@ export function createAnalysisTools<V extends AnalysisView>(
         if (resumeFrom !== undefined && !positions.has(signal)) continue;
         operation.throwIfAborted();
         try {
-          const descriptor = onsetMode === "bits" ? await findSignal(viewer.backend, signal, ".") : undefined;
-          const vector = descriptor && descriptor.width > 1;
-          const range = vector ? tracePackedSelection(descriptor).range : undefined;
-          if (vector && (!range || Math.abs(range[0] - range[1]) + 1 !== descriptor.width))
-            throw Error("Bit onset tracing requires a known packed range.");
+          const packed = onsetMode === "bits" ? await xOnsetSelection(viewer, signal, operation) : undefined;
+          const from = traceArgs.from as string | undefined;
+          const tick = String(traceArgs.tick);
+          const resume = positions.get(signal);
+          const conflictStart = from ?? String(viewer.meta.start);
+          const recording = packed?.recording;
+          const bitPath = packed?.bitPath;
+          const conflictEvidence = recording && /^\d{1,20}$/.test(conflictStart) && /^\d{1,20}$/.test(tick)
+            ? await findPackedRecordingConflicts(viewer, recording.base, recording.dimensions,
+              recording.records, BigInt(conflictStart), BigInt(tick), operation)
+            : undefined;
+          const packedConflicts = conflictEvidence?.conflicts;
+          const events = packed?.pieces
+            ? packedUnknownOnsets(viewer, packed.width, packed.pieces, from, tick, operation, resume)
+            : unknownOnsets(viewer, packed?.descriptor ?? signal, from, tick, operation, resume, "x", onsetMode === "bits");
           const onsets: NonNullable<UnknownTraceSummary["symptoms"][number]["onsets"]> = [];
           let truncated = false;
-          for await (const observed of unknownOnsets(viewer, descriptor ?? signal, traceArgs.from as string | undefined,
-            String(traceArgs.tick), operation, positions.get(signal), "x", onsetMode === "bits")) {
+          for await (const { enteredBits, ...observed } of events) {
             if (onsets.length === limit) {
               truncated = true;
               nextOnsets.push({ signal, tick: observed.tick, changeOrder: observed.changeOrder });
               break;
             }
             try {
-              const bitSignals = range ? Array.from(observed.value).flatMap((value, offset) =>
-                value === "x" && observed.previous?.[offset] !== "x" ?
-                  [`${declaredSignalName(signal)}[${range[0] + offset * Math.sign(range[1] - range[0])}]`] : []) : undefined;
-              const orders = bitSignals && observed.changeOrder !== undefined
-                ? await mappedChangeOrders(viewer, signal, bitSignals, observed.tick, observed.changeOrder, operation) : undefined;
-              const traces: (UnknownTraceEvidence & { signal: string; changeOrder?: number })[] = [];
-              const candidates = [];
-              for (const [index, target] of (bitSignals ?? [signal]).entries()) {
-                const changeOrder = bitSignals ? orders?.[index] : observed.changeOrder;
+              const bits = bitPath && enteredBits?.map(({ offset, changeOrder }) => ({
+                signal: bitPath(offset), changeOrder,
+                disputed: recording && conflictEvidence?.isDisputed(recording.width - 1 - offset, BigInt(observed.tick)),
+              }));
+              const traces: UnknownBitTrace[] = [];
+              const candidates: (Omit<UnknownCause, "symptoms"> & { kind: string })[] = [];
+              for (const { signal: target, changeOrder, disputed } of bits ?? [{ signal, changeOrder: observed.changeOrder, disputed: false }]) {
+                if (disputed) {
+                  traces.push({ signal: target, changeOrder,
+                    sources: { causes: [], gaps: ["Overlapping waveform records disagree for this bit."] } });
+                  continue;
+                }
                 try {
-                  const found = await traceUnknownAt({ ...traceArgs, signal: target }, { ...observed, changeOrder });
+                  const includeHistory = bits && typeof traceArgs.executionLog === "string" && traceArgs.historyStart === undefined;
+                  const found = await traceUnknownAt({ ...traceArgs, signal: target,
+                    ...(includeHistory && { historyStart: String(viewer.meta.start) }) }, { ...observed, changeOrder });
+                  const sources = bits ? await reportXCauses(viewer, found.trace, observed.tick, operation) : undefined;
                   traces.push({ signal: target, changeOrder, coverage: found.trace.context?.temporalTrace?.coverage,
-                    pessimism: found.pessimism });
-                  candidates.push(...found.candidates);
+                    pessimism: found.pessimism, sources });
+                  if (sources?.causes.length) {
+                    for (const source of sources.causes) {
+                      const split = source.signal.lastIndexOf(".");
+                      candidates.push({
+                        ...source, signal: source.signal.slice(split + 1),
+                        instance: split < 0 ? undefined : source.signal.slice(0, split),
+                        kind: source.reason ?? source.evidence,
+                      });
+                    }
+                  } else {
+                    candidates.push(...found.candidates);
+                  }
                 } catch (error) {
                   operation.throwIfAborted();
-                  if (!bitSignals) throw error;
+                  if (!bits) throw error;
                   traces.push({ signal: target, changeOrder, error: error instanceof Error ? error.message : String(error) });
                 }
               }
               const weakest = traces.find(row => row.coverage?.status !== "resolvedWithinWindow") ?? traces[0];
               onsets.push({ observed, coverage: weakest?.coverage, error: traces.find(row => row.error)?.error,
-                ...(bitSignals ? { bitTraces: traces } : { pessimism: traces[0]?.pessimism }) });
+                ...(bits ? { bitTraces: traces } : { pessimism: traces[0]?.pessimism }) });
               for (const cause of candidates) {
                 if (!cause.signal) continue;
-                const { instance, tick, value, changeOrder, kind } = cause;
-                const key = JSON.stringify([instance, cause.signal, tick, value, changeOrder]);
+                const { instance, waveformCoordinate, waveformSelection, tick, value, changeOrder, kind } = cause;
+                const key = unknownCauseKey({ ...cause, symptoms: [] });
                 const group = causes.get(key) ?? {
-                  signal: cause.signal, instance, tick, value, changeOrder,
+                  signal: cause.signal, instance, waveformCoordinate, waveformSelection, tick, value, changeOrder,
                   symptoms: [], kinds: new Set<string>(),
                 };
                 if (group.symptoms.at(-1) !== signal) group.symptoms.push(signal);
@@ -391,6 +438,9 @@ export function createAnalysisTools<V extends AnalysisView>(
           symptoms.push({
             signal, firstUnknown: first?.observed ?? null,
             coverage: first?.coverage, pessimism: first?.pessimism, error: first?.error,
+            ...(packed?.pieces && { aggregate: "fragments" as const }),
+            ...(packed?.packedCoverage && { packedCoverage: packed.packedCoverage }),
+            ...(packedConflicts?.length && { packedConflicts }),
             ...(maxOnsetsPerSignal !== undefined || onsetMode === "bits" ? { onsets, truncated } : {}),
           });
         } catch (error) {
@@ -410,7 +460,11 @@ export function createAnalysisTools<V extends AnalysisView>(
         symptoms, possibleCauses,
         complete: symptoms.every(
           (item) => !item.error &&
-            (item.firstUnknown === null || item.coverage?.status === "resolvedWithinWindow"),
+            !item.packedCoverage?.missingOffsets.length &&
+            !item.packedConflicts?.length &&
+            (item.firstUnknown === null || item.coverage?.status === "resolvedWithinWindow") &&
+            !(item.aggregate && item.firstUnknown && !item.firstUnknown.ordered) &&
+            !item.onsets?.[0]?.bitTraces?.some(bit => bit.sources?.gaps.length),
         ),
       } satisfies UnknownTraceSummary;
     }
@@ -472,6 +526,48 @@ export function createAnalysisTools<V extends AnalysisView>(
         request,
       );
     throw Error("Unknown RTL analysis tool: " + name);
+  }
+  async function xOnsetSelection(viewer: V, signal: string, operation: AbortSignal): Promise<
+    ({ descriptor: Signal; bitPath?: (offset: number) => string; pieces?: never; width?: never; packedCoverage?: never } |
+    { pieces: { signal: Signal; offset: number }[]; width: number; descriptor?: never;
+      packedCoverage: UnknownTraceSummary["symptoms"][number]["packedCoverage"]; bitPath: (offset: number) => string }) &
+    { recording?: { base: string; dimensions: [number, number][]; records: PackedWaveFragment[]; width: number } }
+  > {
+    const base = declaredSignalName(signal);
+    const split = base.lastIndexOf(".");
+    const descriptor = await findSignal(viewer.backend, signal, ".").catch(error => {
+      if (!String(error).includes("Dumped signal not found:")) throw error;
+      return undefined;
+    });
+    if (descriptor?.width === 1) return { descriptor };
+    let dimensions: [number, number][] | undefined;
+    if (viewer.kdb && split > 0 && !base.endsWith("]")) {
+      const rtlScope = traceDesignScope(host, viewer, base.slice(0, split));
+      const object = await viewer.kdb.resolve(rtlScope + "." + base.slice(split + 1)).catch(() => undefined);
+      dimensions = object?.packedDimensions;
+    }
+    operation.throwIfAborted();
+    if (dimensions && dimensions.length > 1) {
+      const width = packedCoordinateSelectionWidth(dimensions, 0);
+      if (!Number.isSafeInteger(width) || width < 1 || width > 4096)
+        throw Error("The elaborated packed width is unavailable or exceeds the trace limit.");
+      const bitPath = (offset: number) =>
+        coordinateEndpoint(base, dimensions, [packedCoordinatesAtOffset(dimensions, width - 1 - offset)]);
+      if (descriptor?.supported && !descriptor.real && descriptor.width === width)
+        return { descriptor, bitPath, recording: { base, dimensions, records: [{ signal: descriptor, offset: 0 }], width } };
+      const records = await findPackedFragments(viewer.backend, base, dimensions, operation);
+      if (!records.length) throw Error("No compatible waveform fragments for packed declaration: " + base);
+      const { coveredBits, missingOffsets } = packedBitCoverage(records.map(({ offset, signal }) =>
+        [offset, offset + signal.width]), width);
+      const pieces = [...records].reverse().map(({ offset, signal }) => ({ signal, offset: width - signal.width - offset }));
+      return { pieces, width, bitPath, packedCoverage: { totalBits: width, coveredBits, missingOffsets },
+        recording: { base, dimensions, records, width } };
+    }
+    if (!descriptor) throw Error("Dumped signal not found: " + signal);
+    const range = tracePackedSelection(descriptor).range;
+    if (!range || Math.abs(range[0] - range[1]) + 1 !== descriptor.width)
+      throw Error("Bit onset tracing requires a known packed range.");
+    return { descriptor, bitPath: offset => `${base}[${range[0] + offset * Math.sign(range[1] - range[0])}]` };
   }
   return async (
     name: string,
