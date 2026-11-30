@@ -462,6 +462,8 @@ export function createLiveDebugSession(
   }
 
   async function openLiveWaveEditor(location?: "editor" | "docked") {
+    const source = liveWave.source;
+    if (source && "readAfter" in source) return openVcsCaptureEditor(source, location);
     const session = latestSimulation;
     if (!session) throw Error("Start a Wave Workbench simulation first.");
     if (liveCapture?.session !== session)
@@ -480,13 +482,18 @@ export function createLiveDebugSession(
     liveCapture?.filename === filename ? liveCapture :
       [...vcsWavePasses.values()].find(pass => pass.capture?.filename === filename)?.capture;
 
-  async function openVcsCaptureEditor(source = liveDebugger?.sequenceFieldWave) {
+  async function openVcsCaptureEditor(
+    source = liveDebugger?.sequenceFieldWave,
+    location?: "editor" | "docked",
+  ) {
     if (!source) throw Error("The live VCS waveform is unavailable.");
     const entry = vcsWavePasses.get(source);
     if (!entry) throw Error("The VCS waveform pass is unavailable.");
-    entry.capture ??= createLiveCapture(source, false, "Live VCS Signals and Fields - Pass " + source.pass + ".vcd");
-    await vscode.commands.executeCommand("vscode.openWith", vscode.Uri.file(entry.capture.filename),
-      "waveWorkbench.viewer");
+    entry.capture ??= createLiveCapture(source, location === "docked", "Live VCS Signals and Fields - Pass " + source.pass + ".vcd");
+    await vscode.commands.executeCommand(
+      "vscode.openWith", vscode.Uri.file(entry.capture.filename), "waveWorkbench.viewer",
+      location ? { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true } : undefined,
+    );
   }
 
   function stopLiveTrace(session: LiveTraceSession) {
@@ -1372,6 +1379,9 @@ export function createLiveDebugSession(
       resolveDebugConfiguration(_folder, configuration) {
         return {
           ...configuration,
+          ...(configuration.backend === "vcs-ucli" && {
+            waveformView: configuration.waveformView ?? "panel",
+          }),
           internalConsoleOptions:
             configuration.internalConsoleOptions ?? "neverOpen",
         };
@@ -1391,7 +1401,14 @@ export function createLiveDebugSession(
           active: () => liveTrace,
           canLaunchNative: () => vscode.workspace.isTrusted &&
             !launchingSimulation && !simulationIsActive(liveTrace),
-          vcsWaveCaptureChanged: wave => vcsWavePasses.set(wave, { session: debugSession.name }),
+          vcsWaveCaptureChanged: (wave, reveal) => {
+            vcsWavePasses.set(wave, { session: debugSession.name });
+            liveWave.setSession(wave);
+            if (reveal) {
+              if (fullEditor) void openVcsCaptureEditor(wave, view).catch(report);
+              else showLiveWave();
+            }
+          },
           start: async (...args) => {
             if (
               liveTrace &&

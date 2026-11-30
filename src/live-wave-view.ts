@@ -5,13 +5,14 @@ import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { LiveTraceSession } from "./rtl-live-trace";
+import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 
 export const liveWaveViewId = "waveWorkbench.liveWave";
 
 export class LiveWaveView
   implements vscode.WebviewViewProvider, vscode.Disposable
 {
-  private session?: LiveTraceSession;
+  private session?: LiveTraceSession | VcsSequenceFieldWave;
   private unsubscribe?: () => void;
   private view?: vscode.WebviewView;
   private ready = false;
@@ -30,7 +31,9 @@ export class LiveWaveView
     private readonly context: vscode.ExtensionContext,
   ) {}
 
-  setSession(session: LiveTraceSession) {
+  get source() { return this.session; }
+
+  setSession(session: LiveTraceSession | VcsSequenceFieldWave) {
     if (this.session === session) return;
     this.unsubscribe?.();
     this.session?.disposeWaveHistory();
@@ -85,6 +88,8 @@ export class LiveWaveView
         this.schedule();
       } else if (message?.type === "readWindow") {
         void this.readWindow(view, message);
+      } else if (message?.type === "openEditor" && this.session?.id === message.sessionId) {
+        void this.code.commands.executeCommand("waveWorkbench.openLiveWaveEditor");
       }
     });
     const visibility = view.onDidChangeVisibility(() => {

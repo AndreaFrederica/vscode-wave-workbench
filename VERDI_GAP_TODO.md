@@ -7101,6 +7101,68 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 ### 长期对齐批次 812
 
 - [x] **在波形中分组显示 Trace X 的直接扇入和观测时间。** 波形组按追踪模式、根信号和事件命名，并区分已确认、可能活动和仅有静态依赖的信号。时间标记使用已记录的观测时间，保留 B 游标。VCS 同一份 FSDB 和 KDB 的原版导出显示，活动组标记在 0、4 ns，全部组另含 `b` 的 2 ns 记录。VNC 验证 Workbench 两种操作得到对应的信号和时间标记，A 定位在 4 ns，B 保留在 8 ns。
-- [ ] **在多组中同时保留同一信号及其行内标记。** 原版导出可在活动和全部两组各保留一份信号并在每行定位。Workbench 为每个物理信号保留一行，重叠信号归入最新结果组，每次操作的时间标记保存在全局时间轴。原生 Trace X 菜单入口仍待核对。
+- [x] **核查多组显示和行内标记差距。** 原版导出可在活动和全部两组各保留一份信号并在每行定位。该批 Workbench 使用全局时间标记并将重叠信号移入最新组。多行显示、行内标记和原版菜单实测见批次 813。
 
 类型检查、构建和 VCS 定向测试通过。原版导出、Workbench MCP 输出及 VNC 验收见 `/tmp/ww-trace-groups-812` 的 `native/_nWave2.rc`、`direct.jsonl`、`focused.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 813
+
+- [x] **每次直接扇入独立分组并保留行内观测。** 活动和全部组可以同时保留同一物理信号，并共用后端的波形读取。再次执行同一操作会新增编号组。点击行上的观测标记可把 A 光标移到对应时间并保留 B。波形工程和 Workbench Tcl 可保存、重开这些行及标记。
+- [x] **核对原版结果菜单及重复分组。** 本机 Verdi 手册的印刷页 779 列出两种添加动作。在真实 VCS 夹具中，从原生 Trace Active X Results 选择初始块根因 `x_fanin_tb.a@4` 后分别执行两个菜单动作，nWave 保留两行 `a`。另从 Temporal Flow 对 `culprit@4` 依次执行活动、全部、活动，原版生成三个组，两个活动组的时间为 0 和 4 ns。全部组在只添加活动和全部两组时还记录 `b@2`，再次添加活动组后的原版导出保留 `b` 行但其标记消失。Workbench 保留原有组的观测标记。
+- [ ] **对照原版菜单对非终止根因的可用范围。** 原版结果菜单实测覆盖初始块根因。多输入扇入对照来自同一录波的 Temporal Flow 文件夹。继续核对带可展开路径的原生 Trace X 结果菜单。
+
+类型检查、构建和 12 项浏览器测试通过。集中 Node 回归 305 项通过、0 项失败、524 项按可用夹具跳过，覆盖 OpenTitan、Nova 和 Verilator。VNC 用真实 FSDB 保存并重开三个组共十个行内标记，点击 `choose_a` 标记后 A 为 0 ns，B 为 8 ns。原版重复分组、原生结果菜单和 Workbench 证据见 `/tmp/ww-trace-rows-813` 的 `native/_nWave2.rc`、`menu/tested.png`、`menu/after-both.png`、`desktop/verified.json`、`ui-final.log` 和 `node.log`。
+
+### 长期对齐批次 814
+
+- [x] **从单信号 Trace X 的根因行添加直接扇入。** 波形动作使用所选根因的实际录波位、时刻和变化序号。按声明合并的根因先选择具体位。若追踪指定了执行录制，扇入也使用该录制并保留已录历史。
+- [x] **用同一 VCS 波形核对 X 进入和保持期间。** 在 4 ns 和 5 ns 从 `one` 查出 `a@4 ns`。VNC 在单信号结果选中 `a` 后，活动和全部模式分别生成只有 `a` 的组，行内记录为 4 ns，A 定位到 4 ns，B 留在 8 ns。原版 Trace Active X 在 5 ns 使用 `-traceNonTrigX` 也报告初始块根因 `a@4 ns`。同一根因在 4 ns 的两个原版菜单动作见批次 813。
+- [ ] **原版可展开根因的扇入菜单。** 对同一夹具限制到 `-maxLev 1` 时，原版停在时序流图，未生成可选根因报告。仍需要能产生可展开根因行的样本。
+
+类型检查、构建和 VNC 验收通过。集中回归初跑 304 项通过、1 项失败、524 项跳过。唯一失败来自启动时提前创建菜单图标，已移到命令打开时创建。修复后侧栏、VCS 扇入和槽末 Trace X 定向复跑均通过。证据见 `/tmp/ww-x-result-actions-814` 的 `native/held.rst`、`native/limit.log`、`desktop/verified-held.json`、`verify-final.log` 和 `node.log`。
+
+### 长期对齐批次 815
+
+- [x] **裁剪和导出保留重复追踪行。** 同一物理信号在多个组中按所选行分别导出，共用一次录波查询。JSON、CSV 和 PNG 保留选区内的观测位置，VCD 以注释保留原始 tick 和组名。恢复交互分组仍使用波形工程。VNC 打开真实 VCS 工程后导出三份分别分组的 `culprit`、共十个行内观测，并检查 PNG 文件。浏览器另校验了两组独立标记的像素。
+- [x] **VCD 默认保留有序录波的同 tick 变化。** 对真实 VCS FSDB，Verdi SDK、独立读者和原版 `fsdb2vcd -seq` 在 4 ns 的七次跨信号变化逐项一致。Workbench 从 4 ns 开始裁剪时先输出之前的值，再保留边界的七次变化，原版 `-bt 4ns` 从该 tick 的最终值初始化。重开裁剪的 VCD 并查询，两个信号各自的变化仍完整。大 tick 以整数计算相对时间戳，验证相隔一 tick 的变化保留。
+- [x] **录波格式及读者边界。** 跨信号排序使用已录序号，缺少序号时报告各信号自身的顺序。只有槽末值的录波报告稳定值。本批本地旧二进制曾拒绝多声明快照的裁剪录波，默认独立读者已于批次 816 更新复验。
+
+类型检查、构建、定向 Node 与浏览器测试通过。集中回归 305 项通过、0 项失败、525 项按夹具配置跳过，包含 OpenTitan、Nova 和 Verilator。记录见 `/tmp/ww-wave-clip-815` 的 `original/comparison.log`、`native-start4.vcd`、`reopen.log`、`desktop/verified.json`、`desktop/clip.png`、`focused-final.log`、`ui-final.log` 和 `node.log`。
+
+### 长期对齐批次 816
+
+- [x] **更新默认独立读者并验收裁剪 FSDB。** 本地默认二进制仍使用单快照实现，当前 Rust 源码已包含多快照解析。用锁定依赖的 release 构建更新本地默认入口。两个裁剪和两个保留完整声明的 VCS 变体，信号及宽度、采样变化和事件序号均与 Verdi SDK 一致。扩展原有 VCD 专项，让两种后端对裁剪样本都验证跨信号顺序。
+- [x] **实际从独立读者执行 Trace X 和裁剪。** VNC 直接打开有序裁剪 FSDB，以槽末模式在 4 ns 找到 `data[3][5]` 的第 3 次变化，片段值为 `00x1`。从同一窗口读取裁剪结果，保留该 tick 的变化和序号。
+
+集中回归 310 项通过、0 项失败、520 项按夹具配置跳过，覆盖 OpenTitan、Nova 和 Verilator。Rust 测试 18 项通过、1 项忽略。记录见 `/tmp/ww-fsdb-refresh-816` 的 `build.log`、`*-trace-{verdi,built}.json`、`focused-installed.log`、`node.log`、`native-test-final.log` 和 `desktop/verified.json`。本地二进制是构建产物，由现有打包流程生成。
+
+### 长期对齐批次 817
+
+- [x] **从旧录波工程运行至已保存的仿真断点。** 波形右键菜单和命令面板可选择当前工作区的标准 `launch.json` 配置。保存并核对工程断点后，将工程路径传给本次启动，并直接运行到断点。在多根工作区按工作区名称区分同名配置，变量替换沿用所选配置的文件夹。
+- [x] **实际 VCS 和新录波验收。** VNC 单根和双根工作区均在 3 ns 命中旧工程的绝对时间断点，命中后打开新会话的完整实时波形编辑器。双根工作区从独立的仿真目录启动，校验旧 FSDB 摘要。停止后 Verdi `fsdb2vcd -seq` 可读取该次仿真新写的 FSDB。原版工程断点的互导和停点对照见批次 439。
+- [x] **新入口的其余验收。** 实际 Verilator harness、VCS UCLI 与检查点启动见批次 818。精确时间和槽内暂停沿用所选仿真后端的能力。
+
+类型检查、构建、3 项浏览器测试和 4 项定向 Node 测试通过。集中回归 310 项通过、0 项失败、520 项按夹具配置跳过。记录见 `/tmp/ww-wave-launch-817` 的 `verified.json`、`verified-single.json`、`live.png`、`rerun.vcd`、`browser.log`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 818
+
+- [x] **恢复检查点后跳过已过期的绝对时间断点。** OpenTitan 仲裁器的 Verilator harness 从 5 ns 恢复，旧工程保存了 3 ns 和 7 ns 两个断点。修复前 3 ns 断点在 5 ns 误触发，修复后直接命中 7 ns。定向 DAP 回归还核对恢复后的仲裁值与原始仿真相同。
+- [x] **四条桌面启动路径通过。** VNC 从旧录波工程选标准 `launch.json`。VCS UCLI 冷启动在 3 ns 停住，从 4 ns 检查点恢复后在 6 ns 停住。OpenTitan Verilator 冷启动在 3 ns 停住，从 5 ns 检查点恢复后在 7 ns 停住。恢复运行生成的 VCS FSDB 由 Verdi 读取到计数 0–5。Verilator 断点按 harness 的采样时刻判定。
+
+类型检查、构建与 OpenTitan 仲裁器 DAP 定向测试通过。VCS UCLI 的绝对及相对时间断点归档测试均通过。集中回归 311 项通过、0 项失败、519 项按夹具配置跳过。记录见 `/tmp/ww-checkpoint-launch-818` 的 `before.log`、`focused.log`、`ucli-history.log`、`node.log`、`vnc/verified.json` 和 `restored-native.vcd`。
+
+### 长期对齐批次 819
+
+- [x] **VCS UCLI 启动时打开完整实时波形。** 标准 `launch.json` 选择 `waveformView: "editor"` 或 `"docked"` 时，从启动或恢复位置采集 `signals` 列表。复用 VCS 的值变化监视，无法读取的信号逐条报告。VNC 冷启动在 3 ns 停住时编辑器显示 `count=2`，检查点恢复后在 6 ns 停住时底部波形显示 `count=5`。
+- [x] **反向移动后开启新一轮波形。** VNC 从 6 ns 反向到 5 ns，打开第二轮波形并存成可重开的证据工程，首个样本为 `count=4`。每轮以各自开始采集的时间为准。真实 VCS DAP 测试还确认启动和跨目录恢复的实时采样，以及 Verdi 可读取原生续写的两份 FSDB。
+- [x] **紧凑面板接入。** VCS UCLI 自动采集覆盖完整编辑器、底部波形及紧凑面板。紧凑面板的验收见批次 820。实时采集从当前运行位置开始，完整历史由原生 FSDB 提供。
+
+类型检查、构建和 VCS DAP 定向回归通过。集中回归 311 项通过、0 项失败、519 项按夹具配置跳过。记录见 `/tmp/ww-ucli-live-wave-819` 的 `vnc/verified.json`、`vnc/reverse-wave.waveproj`、`vnc/reverse-wave.samples.vcd`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 820
+
+- [x] **紧凑实时面板跟随 VCS UCLI。** 使用默认视图或指定 `waveformView: "panel"` 时，面板显示 `signals` 的当前采集。VNC 通过标准 `launch.json` 从旧工程启动，冷启动停在 3 ns 并看到 0–3 ns，检查点恢复后停在 6 ns 并看到 4–6 ns。
+- [x] **从面板切换到同一份完整波形。** 从 6 ns 反向到 5 ns 后面板切到第二轮采集。点击“打开完整波形”打开相同的第二轮。在同一桌面随后运行 OpenTitan 的 Verilator 夹具，面板和完整编辑器切到新的仿真会话。
+- [x] **保留同刻变化。** 紧凑面板按 tick 显示最终采样并延续已有信号的值。完整采集和导出保留已录制的同 tick 变化。测试另核对了后加入的信号在其首个样本之前没有值。
+
+类型检查、构建和 3 项定向测试通过。集中回归 311 项通过、0 项失败、519 项按夹具配置跳过。新增的紧凑面板用例在定向测试中运行。记录见 `/tmp/ww-ucli-compact-820` 的 `vnc/verified.json`、`vnc/switch.log`、`focused.log` 和 `node.log`。

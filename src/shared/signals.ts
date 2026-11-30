@@ -15,6 +15,15 @@ const baseKey = (s: Pick<Signal, "id" | "scope" | "name">) =>
 const key = (s: Pick<Signal, "id" | "scope" | "name" | "bitOffset">) =>
   baseKey(s) +
   (Number.isInteger(s.bitOffset) ? "\u0000bit:" + s.bitOffset : "");
+const rowSuffix = (s: { rowId?: string }) => s.rowId ? "\u0000row:" + s.rowId : "";
+const rowKey = (s: Pick<Signal, "id" | "scope" | "name" | "bitOffset" | "rowId">) =>
+  key(s) + rowSuffix(s);
+const rowBaseKey = (s: Parameters<typeof rowKey>[0]) => baseKey(s) + rowSuffix(s);
+function findRow(rows: Signal[], target: Parameters<typeof rowKey>[0]) {
+  const identity = rowKey(target);
+  return rows.find(row => rowKey(row) === identity) ??
+    (target.rowId ? undefined : rows.find(row => key(row) === identity));
+}
 function label(s: Pick<Signal, "name" | "displayName" | "bitOffset" | "sourceWidth">) {
   if (s.displayName) return s.displayName;
   if (s.sourceWidth === 1 || typeof s.bitOffset !== "number" || !Number.isInteger(s.bitOffset))
@@ -52,7 +61,8 @@ function bits(s: Signal): Signal[] {
     bitOffset: s.width - 1 - i,
     displayRadix: "bin",
     displayName: undefined,
-    parentBus: key(s),
+    parentBus: rowKey(s),
+    traceTick: undefined,
     decoder: undefined,
     annotation: undefined,
   }));
@@ -69,6 +79,7 @@ function restore(s: Partial<Signal>, canonical: Signal): Signal {
     !canonical.real && !canonical.text && s.decoder ? validateProfile(s.decoder) : undefined;
   if (decoder && !supportsProfile(decoder, bit ? 1 : canonical.width))
     throw Error("解码配置与信号位宽不符");
+  const traceTick = parseWaveTick(s.traceTick);
   return {
     ...canonical,
     rowHeight:
@@ -83,6 +94,9 @@ function restore(s: Partial<Signal>, canonical: Signal): Signal {
         ? s.unit.slice(0, 24)
         : canonical.unit,
     group: typeof s.group === "string" ? s.group : undefined,
+    rowId: typeof s.rowId === "string" && /^[0-9a-f-]{36}$/i.test(s.rowId)
+      ? s.rowId : undefined,
+    traceTick: traceTick === undefined ? undefined : waveTick(traceTick),
     displayName: typeof s.displayName === "string" ? s.displayName : undefined,
     highlight: /^#[0-9a-f]{6}$/i.test(s.highlight || "")
       ? s.highlight
@@ -124,4 +138,4 @@ function analogScale(scale: Signal["analogScale"]): Signal["analogScale"] {
   if (scale?.mode === "cursors") return scale;
 }
 
-export { baseKey, key, label, project, bits, restore };
+export { baseKey, key, rowKey, rowBaseKey, findRow, label, project, bits, restore };

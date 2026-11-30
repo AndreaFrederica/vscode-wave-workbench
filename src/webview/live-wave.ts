@@ -180,6 +180,7 @@ function receive(update: LiveWaveUpdate) {
   if (!newSession && update.revision < revision) return;
   if (newSession) {
     sessionId = update.sessionId;
+    document.querySelector<HTMLButtonElement>("#open-editor")!.disabled = false;
     channels.clear();
     enabled.clear();
     follow.checked = true;
@@ -524,5 +525,8 @@ window.addEventListener("message", ({ data }: MessageEvent) => {
   if (data?.type === "liveWave") receive(data);
   if (data?.type === "liveWaveWindow") receiveWindow(data);
 });
+document.querySelector<HTMLButtonElement>("#open-editor")!.onclick = () => {
+  if (sessionId) vscode.postMessage({ type: "openEditor", sessionId });
+};
 display();
 vscode.postMessage({ type: "ready" });

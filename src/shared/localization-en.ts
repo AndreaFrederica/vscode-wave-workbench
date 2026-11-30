@@ -240,6 +240,7 @@ export const english: Record<string, string> = {
   "在 A 处添加时间标记…": "Add Time Marker at A…",
   "在此处设置仿真断点…": "Set Simulation Breakpoint Here…",
   "管理仿真断点…": "Manage Simulation Breakpoints…",
+  "运行至工程仿真断点…": "Run with Project Simulation Breakpoints…",
   "从此处反向调试仿真…": "Reverse Simulation from Waveform…",
   "在 A 处添加标记 M": "Add marker at A M",
   在信号名旁显示标签: "Show tags beside signal names",
@@ -280,6 +281,7 @@ export const english: Record<string, string> = {
   "展开 Bus 位": "Expand bus bits",
   "展开/折叠 ": "Expand / collapse ",
   "展开/收回 Bus 位": "Expand / collapse bus bits",
+  "跳到追踪观测时间 {0}": "Go to trace observation at {0}",
   展开上游: "Expand upstream",
   展开下游: "Expand downstream",
   展开全部: "Expand all",
@@ -689,6 +691,7 @@ export const english: Record<string, string> = {
   调整信号栏与波形画布宽度: "Resize the signal list and waveform canvas",
   起点: "Start",
   跟随最新: "Follow latest",
+  打开完整波形: "Open full waveform",
   跳转: "Go to",
   "跳转到 RTL 源码": "Go to RTL Source",
   "输入 nWave Tcl 脚本；使用 waveHelp 查看命令":

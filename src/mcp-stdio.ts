@@ -35,6 +35,11 @@ export const clipProperties = {
       "Start tick, as an integer string. Together with end, defaults to explicit range.",
   },
   end: { type: "string", description: "End tick, as an integer string." },
+  eventMode: {
+    type: "string",
+    enum: ["stable", "ordered"],
+    description: "Keep the final value at each tick, or preserve recorded same-tick changes. Ordered VCD uses cross-signal sequence numbers when available.",
+  },
   limit: {
     type: "integer",
     minimum: 1,

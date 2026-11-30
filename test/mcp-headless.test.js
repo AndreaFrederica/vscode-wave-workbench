@@ -5974,6 +5974,45 @@ test("Trace X distinguishes a sampled packed source bit from an omitted source b
   }
 });
 const xOrderedPartialPackedFixture = process.env.WAVE_TEST_VCS_X_ORDERED_PARTIAL_PACKED;
+test("ordered FSDB clips export cross-signal sequence at a large or clipped origin", {
+  skip: !xOrderedPartialPackedFixture,
+}, () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-ordered-clip-"));
+  try {
+    const base = "x_aggregate_event_tb.";
+    const waveform = path.join(xOrderedPartialPackedFixture, "recorded", "trace.fsdb");
+    const signals = [base + "out", base + "data[3]"];
+    const args = { signals, start: "4", end: "6" };
+    const clips = ["verdi", "independent"].map(backend => {
+      const [, clip, file] = callTraceMcp(directory, [
+        ["wave_open", { path: waveform, backend }],
+        ["wave_clip", { ...args, eventMode: "ordered" }],
+        ["wave_export", { ...args, format: "vcd", path: backend + ".vcd" }],
+      ]);
+      assert.equal(clip.eventOrder, "recordedSequence");
+      assert.deepEqual(clip.traces[0].eventSequence, [null, 3, 5, 8, 3]);
+      assert.deepEqual(fs.readFileSync(file.path, "utf8").split("#0\n")[1].split("#2\n")[0].trim().split("\n"), [
+        "0s0", "b0000 s1", "b00x0 s1", "xs0", "b0000 s1", "0s0", "b0001 s1", "b00x1 s1", "xs0",
+      ]);
+      return clip;
+    });
+    assert.deepEqual(clips[0], clips[1]);
+    const [clip] = clips;
+
+    const { serializeClip } = require("../dist/wave-clip");
+    const tick = 9007199254740992n;
+    const shifted = {
+      ...clip, start: String(tick), end: String(tick + 3n),
+      traces: [{
+        ...clip.traces[0],
+        events: [[String(tick), "0"], [String(tick + 1n), "x"], [String(tick + 2n), "0"]],
+      }],
+    };
+    assert.match(serializeClip(shifted, "vcd"), /#0\n0s0\n#1\nxs0\n#2\n0s0\n#3\n$/);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
 test("Trace X identifies explicit and final same-tick X entries in a partial FSDB", {
   skip: !xOrderedPartialPackedFixture,
 }, () => {
@@ -6203,12 +6242,15 @@ test("VCS X trace fan-in distinguishes the active mux branch from the structural
   skip: !xFaninFixture,
 }, () => {
   const signal = "x_fanin_tb.culprit";
-  const [, active, all, directActive, directAll] = callTraceMcp(path.resolve(xFaninFixture), [
+  const root = "x_fanin_tb.a";
+  const [, active, all, directActive, directAll, sourceActive, sourceAll] = callTraceMcp(path.resolve(xFaninFixture), [
     ["wave_open", { path: "run.waveproj" }],
     ["wave_trace_x_fanin", { signal, tick: "4", mode: "active", maxDepth: 8 }],
     ["wave_trace_x_fanin", { signal, tick: "4", mode: "all", maxDepth: 8 }],
     ["wave_trace_x_fanin", { signal, tick: "4", mode: "active", faninDepth: "direct" }],
     ["wave_trace_x_fanin", { signal, tick: "4", mode: "all", faninDepth: "direct" }],
+    ["wave_trace_x_fanin", { signal: root, tick: "4", mode: "active", faninDepth: "direct" }],
+    ["wave_trace_x_fanin", { signal: root, tick: "4", mode: "all", faninDepth: "direct" }],
   ]);
   const paths = names => names.map(name => "x_fanin_tb." + name).sort();
   assert.deepEqual(active.signals.sort(), paths(["a", "choose_a", "mask", "prepared"]));
@@ -6224,6 +6266,10 @@ test("VCS X trace fan-in distinguishes the active mux branch from the structural
     ["b", "other", "2"], ["choose_a", "possible", "0"], ["culprit", "root", "4"],
     ["prepared", "possible", "4"],
   ]);
+  for (const source of [sourceActive, sourceAll]) {
+    assert.deepEqual(source.signals, [root]);
+    assert.deepEqual(source.marks, [{ signal: root, role: "root", tick: "4" }]);
+  }
 });
 test("VCS X trace groups recurring causes and reports per-signal onset limits", {
   skip: !recurringXFixture,

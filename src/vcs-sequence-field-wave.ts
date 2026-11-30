@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { randomUUID } from "node:crypto";
+import { LiveWaveHistory } from "./live-wave-history";
 import type { LiveWaveSample, LiveWaveUpdate } from "./shared/live-wave";
 
 export type WaveChannelKind = "digital" | "text" | "real";
 
 export class VcsSequenceFieldWave {
+  readonly id = randomUUID();
+
   constructor(readonly pass = 1) {}
 
   private values: Record<string, string> = {};
   private samples: LiveWaveSample[] = [];
+  private panelHistory?: LiveWaveHistory;
   private listeners = new Set<() => void>();
   private state: LiveWaveUpdate["state"] = "paused";
   private tick = "0";
@@ -41,6 +46,36 @@ export class VcsSequenceFieldWave {
     return () => { this.listeners.delete(listener); };
   }
 
+  waveUpdate(): LiveWaveUpdate {
+    return {
+      sessionId: this.id,
+      state: this.state,
+      scale: this.scale,
+      ...this.getPanelHistory().overviewFrame(),
+    };
+  }
+
+  readWaveWindow(start: bigint, end: bigint, cursor: bigint) {
+    return this.getPanelHistory().read(start, end, cursor);
+  }
+
+  disposeWaveHistory() {
+    this.panelHistory?.dispose();
+    this.panelHistory = undefined;
+  }
+
+  private getPanelHistory() {
+    if (this.panelHistory) return this.panelHistory;
+    const history = new LiveWaveHistory();
+    let values: Record<string, string> = {};
+    for (const sample of this.samples) {
+      values = { ...values, ...sample.values };
+      history.push({ tick: sample.tick, values });
+    }
+    this.panelHistory = history;
+    return history;
+  }
+
   position(tick: string, scale: string, state: LiveWaveUpdate["state"]) {
     if (this.closed) return;
     if (BigInt(tick) > BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -52,6 +87,8 @@ export class VcsSequenceFieldWave {
     this.tick = tick;
     if (this.samples.length && this.samples.at(-1)?.tick !== tick)
       this.samples.push({ tick, values: {} });
+    if (this.samples.length && this.panelHistory)
+      this.panelHistory.push({ tick, values: this.values });
     for (const listener of this.listeners) listener();
   }
 

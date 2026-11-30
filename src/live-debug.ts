@@ -294,7 +294,7 @@ export interface DebugHost {
   stop(session: LiveTraceSession): void;
   showWave?(): void;
   canLaunchNative?(): boolean;
-  vcsWaveCaptureChanged?(wave: VcsSequenceFieldWave): void;
+  vcsWaveCaptureChanged?(wave: VcsSequenceFieldWave, reveal: boolean): void;
   release(): void;
 }
 
@@ -887,8 +887,9 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         const target = entry.kind === "absolute"
           ? time
           : current + time;
-        // VCS schedules absolute stops strictly after the binding position.
-        if (session.backend === "vcs" && target <= current) continue;
+        // A restored sample cannot satisfy an absolute stop earlier in the recording.
+        // VCS also binds native absolute stops strictly after the current time.
+        if (target < current || (session.backend === "vcs" && target === current)) continue;
         const condition = entry.condition ? systemVerilogCondition(entry.condition, snapshot.values, undefined, undefined, shapes) : undefined;
         if (target / this.sampleScale > (1n << 64n) - 1n)
           throw Error("Simulation breakpoint time exceeds the simulator's tick range.");
@@ -900,9 +901,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
             throw Error("The periodic breakpoint interval falls between simulator ticks.");
           periods.add(period / this.sampleScale);
         }
-        if (this.ownsSession || target >= current)
-          this.projectTimes.push({ id, target, period, condition, skip: entry.skip ?? 0,
-            beforeSlot: timeSlotEntry && target > current && target % this.sampleScale === 0n });
+        this.projectTimes.push({ id, target, period, condition, skip: entry.skip ?? 0,
+          beforeSlot: timeSlotEntry && target > current && target % this.sampleScale === 0n });
       }
     }
     const scheduled = await session.scheduleDebugTimes(

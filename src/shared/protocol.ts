@@ -41,6 +41,8 @@ export interface Signal {
   unit?: string;
   analogScale?: AnalogScale;
   group?: string;
+  rowId?: string;
+  traceTick?: WaveTick;
   displayName?: string;
   displayRadix?: Radix;
   highlight?: string;
@@ -586,8 +588,12 @@ export interface WaveClip {
     decoder?: DecoderProfile;
     annotation?: Annotation;
     events: [string, string][];
+    eventSequence?: (number | null)[];
+    initialSample?: true;
+    observation?: { tick: string; color?: string };
     truncated: boolean;
   }[];
+  eventOrder?: "stable" | "perSignal" | "recordedSequence";
   eventLimitPerSignal: number;
   truncated: boolean;
   markers: Marker[];

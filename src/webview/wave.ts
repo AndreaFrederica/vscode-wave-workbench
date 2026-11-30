@@ -563,7 +563,7 @@ $("configureWaveDecoder").onclick = () =>
   vscode.postMessage({ type: "configureWaveDecoder" });
 $("manageWaveDecoders").onclick = () =>
   vscode.postMessage({ type: "manageWaveDecoders" });
-const key = WaveSignal.key;
+const key = WaveSignal.rowKey;
 let selectedKeys = new Set<string>(),
   selectionAnchor = 0,
   displayRows: {
@@ -705,6 +705,8 @@ function persist() {
           scope: s.scope,
           name: s.name,
           group: s.group,
+          rowId: s.rowId,
+          traceTick: s.traceTick,
           displayRadix: s.displayRadix,
           displayName: s.displayName,
           highlight: s.highlight,
@@ -1083,7 +1085,7 @@ function restoreSourceBus() {
       Number.isInteger(s.bitOffset),
     ),
     sources = new Map();
-  for (const s of selected) sources.set(WaveSignal.baseKey(s), s);
+  for (const s of selected) sources.set(WaveSignal.rowBaseKey(s), s);
   if (!sources.size) return;
   const parents = [];
   for (const [base, s] of sources) {
@@ -1100,7 +1102,7 @@ function restoreSourceBus() {
     );
     expandedBuses.delete(base);
   }
-  chosen = chosen.filter((s) => !sources.has(WaveSignal.baseKey(s)));
+  chosen = chosen.filter((s) => !sources.has(WaveSignal.rowBaseKey(s)));
   chosen.push(...parents);
   active = chosen.length - parents.length;
   selectedKeys = new Set(parents.map(key));
@@ -1146,6 +1148,21 @@ function renameGroup(name, next) {
 function selectedSignals() {
   const items = chosen.filter((s) => selectedKeys.has(key(s)));
   return items.length ? items : chosen[active] ? [chosen[active]] : [];
+}
+function displayedSignalKeys(signals: Signal[]) {
+  const requested = new Set(signals.map(key));
+  const exact = new Set<string>();
+  const copies = new Map<string, string>();
+  for (const row of chosen) {
+    const rowKey = key(row);
+    if (requested.has(rowKey)) exact.add(rowKey);
+    if (!row.rowId) continue;
+    const source = WaveSignal.key(row);
+    if (requested.has(source) && !copies.has(source)) copies.set(source, rowKey);
+  }
+  for (const [source, copy] of copies)
+    if (!exact.has(source)) exact.add(copy);
+  return exact;
 }
 function selectRow(index: number, event: Partial<MouseEvent> = {}) {
   if (event.shiftKey) {
@@ -2328,6 +2345,22 @@ function render() {
     nameContent.className = "signalNameContent";
     nameContent.textContent = WaveSignal.label(s);
     name.append(nameContent);
+    if (markersVisible && s.traceTick !== undefined) {
+      const tick = s.traceTick;
+      const marker = document.createElement("button");
+      marker.type = "button";
+      marker.className = "traceObservation";
+      marker.textContent = "◆";
+      marker.title = localize("跳到追踪观测时间 {0}", timeLabel(tick));
+      marker.setAttribute("aria-label", marker.title);
+      marker.onclick = (event) => {
+        event.stopPropagation();
+        selectRow(i);
+        void uiAction("cursor", { time: tick, reveal: true });
+      };
+      marker.ondblclick = (event) => event.stopPropagation();
+      name.append(marker);
+    }
     if (s.annotation) {
       const tags = s.annotation.tags.map((tag) => "#" + tag).join(" ");
       const inline = showInlineTags.checked && tags;
@@ -2795,6 +2828,20 @@ function draw() {
         rowHeight,
       );
       ctx.restore();
+    }
+    if (markersVisible && s.traceTick !== undefined) {
+      const tick = BigInt(s.traceTick);
+      if (tick >= windowStart && tick <= windowEnd) {
+        const position = Math.max(1, Math.min(width - 1, x(plotTick(tick))));
+        ctx.strokeStyle = ctx.fillStyle = s.highlight || theme.foreground;
+        ctx.beginPath();
+        ctx.moveTo(position, high);
+        ctx.lineTo(position, low);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(position, high, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
   ctx.restore();
@@ -3543,10 +3590,8 @@ window.addEventListener("message", async (e) => {
   } else if (msg.type === "waveMeasurement") {
     measurements.receive(msg);
   } else if (msg.type === "analogUnit") {
-    const signal = chosen.find(
-      (signal) => signal.real && key(signal) === key(msg.signal),
-    );
-    if (signal) {
+    const signal = WaveSignal.findRow(chosen, msg.signal);
+    if (signal?.real) {
       signal.unit = msg.unit || undefined;
       request();
     }
@@ -3868,7 +3913,7 @@ async function uiAction(name, p) {
   }
   if (name === "activeSignal") return chosen[active] || null;
   if (name === "setDecoder" || name === "annotateSignal") {
-    const signal = chosen.find((s) => key(s) === key(p.signal));
+    const signal = WaveSignal.findRow(chosen, p.signal);
     if (!signal) throw Error(localize("信号还未添加到当前波形"));
     if (name === "setDecoder") {
       const profile = p.profile && validateProfile(p.profile);
@@ -3959,13 +4004,28 @@ async function uiAction(name, p) {
     if (added) ensureActive();
     return { added, duplicates: p.signals.length - added };
   }
+  if (name === "addTraceFanin") {
+    const signals: Signal[] = p.signals;
+    if (!signals.length) return 0;
+    const usedGroups = new Set(groupOrder);
+    let group: string = p.group;
+    for (let copy = 2; usedGroups.has(group); copy++) group = p.group + " (" + copy + ")";
+    const rows = new Map(signals.map(signal => [
+      WaveSignal.key(signal), { ...signal, group, rowId: p.rowId },
+    ]));
+    if (chosen.length + rows.size > MAX_SIGNALS)
+      throw Error(localize("已达到 100000 个已添加信号的会话上限"));
+    active = chosen.length;
+    chosen.push(...rows.values());
+    groupOrder.push(group);
+    activeGroup = group;
+    selectionAnchor = active;
+    selectedKeys = new Set([key(chosen[active])]);
+    request();
+    ensureActive();
+    return 1;
+  }
   if (name === "addSignals") {
-    const faninGroup = p.faninGroup as string | undefined;
-    const faninMarkers = (p.faninMarkers ?? []) as Marker[];
-    const existingMarkerNames = new Set(faninMarkers.length ? markers.map(marker => marker.name) : []);
-    const newMarkers = faninMarkers.filter(marker => !existingMarkerNames.has(marker.name));
-    if (markers.length + newMarkers.length > 2000)
-      throw Error(localize("最多支持 2000 个时间标记"));
     if (p.clear) {
       expandedBuses.clear();
       groupParents.clear();
@@ -3987,9 +4047,6 @@ async function uiAction(name, p) {
         lastAdded = next.length;
         next.push(entry);
         indices.set(key(entry), lastAdded);
-      } else if (faninGroup) {
-        next[index] = { ...next[index], highlight: signal.highlight };
-        lastAdded = index;
       }
     }
     if (next.length > MAX_SIGNALS)
@@ -4000,13 +4057,7 @@ async function uiAction(name, p) {
       selectedKeys = new Set(chosen[active] ? [key(chosen[active])] : []);
       activateSignalGroup(chosen[active]);
     }
-    if (faninGroup) {
-      markers.push(...newMarkers);
-      collapsedGroups.delete(faninGroup);
-      assignGroup(faninGroup, p.signals);
-    } else {
-      request();
-    }
+    request();
     return 1;
   }
   if (name === "clear") {
@@ -4025,7 +4076,7 @@ async function uiAction(name, p) {
   }
   if (name === "deleteSignals") {
     const old = chosen.length,
-      keys = new Set(p.signals.map(key));
+      keys = displayedSignalKeys(p.signals);
     chosen = chosen.filter((s) => !keys.has(key(s)) && !keys.has(s.parentBus));
     selectedKeys = new Set(
       chosen.filter((s) => selectedKeys.has(key(s))).map(key),
@@ -4035,11 +4086,11 @@ async function uiAction(name, p) {
     return old - chosen.length;
   }
   if (name === "selectSignals") {
-    const keys = new Set(p.signals.map(key)),
+    const keys = displayedSignalKeys(p.signals),
       indices = chosen
         .map((s, i) => (keys.has(key(s)) ? i : -1))
         .filter((i) => i >= 0);
-    if (indices.length !== keys.size)
+    if (keys.size !== new Set(p.signals.map(key)).size)
       throw new Error("Signal is not displayed");
     active = indices[0] ?? 0;
     selectedKeys = keys as Set<string>;
@@ -4075,13 +4126,10 @@ async function uiAction(name, p) {
       if (p.operation !== "assign" && !groupOrder.includes(p.group))
         throw Error(localize("分组不存在"));
       if (p.operation === "assign") {
-        if (
-          p.signals.some(
-            (signal) => !chosen.some((row) => key(row) === key(signal)),
-          )
-        )
+        const keys = displayedSignalKeys(p.signals);
+        if (keys.size !== new Set(p.signals.map(key)).size)
           throw Error(localize("信号尚未添加到波形"));
-        assignGroup(p.group, p.signals);
+        assignGroup(p.group, chosen.filter(row => keys.has(key(row))));
       } else if (p.operation === "move") moveGroup(p.group, p.target, p.after);
       else if (p.operation === "rename") renameGroup(p.group, p.target);
       else if (p.operation === "remove") removeGroup(p.group);
@@ -4174,9 +4222,8 @@ async function uiAction(name, p) {
     return 1;
   }
   if (name === "radix") {
-    const targets = p.signals
-      ? chosen.filter((s) => p.signals.some((x) => key(x) === key(s)))
-      : selectedSignals();
+    const keys = p.signals && displayedSignalKeys(p.signals);
+    const targets = keys ? chosen.filter(s => keys.has(key(s))) : selectedSignals();
     if (!targets.length) throw new Error("Select or add a signal first");
     for (const s of targets) s.displayRadix = p.radix;
     persist();
@@ -4472,6 +4519,9 @@ vscode.postMessage({ type: "ready" });
           signal,
         })],
         [localize("管理仿真断点…"), () => vscode.postMessage({ type: "manageSimulationBreakpoints" })],
+        ...(simulationBreakpoints.some(point => point.enabled) ? [
+          [localize("运行至工程仿真断点…"), () => vscode.postMessage({ type: "runProjectBreakpoints" })] as const,
+        ] : []),
         [localize("从此处反向调试仿真…"), () => vscode.postMessage({
           type: "reverseFromWaveform", tick: breakpointTime, signal,
         })],

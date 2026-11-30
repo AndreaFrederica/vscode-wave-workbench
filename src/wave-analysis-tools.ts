@@ -345,6 +345,8 @@ export function createAnalysisTools<V extends AnalysisView>(
         throw Error("Choose direct or transitive X fan-in.");
       const trace = await request("wave_trace_context", {
         ...traceArgs, output: "trace",
+        ...(typeof traceArgs.executionLog === "string" && traceArgs.historyStart === undefined &&
+          { historyStart: String(viewer.meta.start) }),
       }, operation, requestProject) as Parameters<typeof unknownFanin>[0];
       return unknownFanin(trace, mode === "active", faninDepth === "direct");
     }

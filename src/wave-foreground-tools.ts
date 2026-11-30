@@ -488,7 +488,7 @@ export function registerWaveForegroundTools(
               if (!viewer.panel.visible) viewer.panel.reveal(undefined, true);
               const clip = await collectClip(
                 viewer,
-                args as ClipOptions,
+                { eventMode: args.format === "vcd" ? "ordered" : "stable", ...args } as ClipOptions,
                 name === "wave_clip",
               );
               if (name === "wave_clip") {

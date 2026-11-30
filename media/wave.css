@@ -207,6 +207,17 @@ button.signalAnnotation:hover, button.signalAnnotation:focus-visible {
   color: var(--text);
   background: var(--hover);
 }
+.row button.traceObservation {
+  margin-left: 4px;
+  padding: 0 3px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 10px;
+}
+.row button.traceObservation:hover, .row button.traceObservation:focus-visible {
+  background: var(--hover);
+}
 #displayMenu input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
 #names {
   --wave-value-width: 90px;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { Backend } from "./backend";
 import type { Metadata } from "./shared/protocol";
 import { findSignal } from "./signal-lookup";
@@ -18,27 +18,13 @@ export async function addDirectFanin(
   const signals = await Promise.all(marks.map(async mark => {
     const signal = await findSignal(view.backend, mark.signal);
     if (!signal.supported) throw Error("A selected fan-in signal has an unsupported encoding.");
-    return { ...signal, highlight: colors[mark.role], group };
-  }));
-  const times = new Map<string, string>();
-  for (const mark of marks) {
     const time = parseWaveTick(mark.tick);
-    if (time === undefined || time < BigInt(view.meta.start) || time > BigInt(view.meta.end)) continue;
-    const key = String(time);
-    if (!times.has(key) || mark.role === "root") times.set(key, colors[mark.role]);
-  }
+    const traceTick = time !== undefined && time >= BigInt(view.meta.start) && time <= BigInt(view.meta.end)
+      ? waveTick(time) : undefined;
+    return { ...signal, highlight: colors[mark.role], traceTick };
+  }));
   operation.throwIfAborted();
-  const markerGroup = group.length <= 96 ? group :
-    group.slice(0, 76) + " … " + createHash("sha256").update(group).digest("hex").slice(0, 12);
-  await view.ui("addSignals", {
-    signals,
-    faninGroup: group,
-    faninMarkers: [...times].map(([tick, color]) => ({
-      name: markerGroup + " · " + tick,
-      time: waveTick(BigInt(tick)),
-      color,
-    })),
-  });
+  await view.ui("addTraceFanin", { group, signals, rowId: randomUUID() });
 }
 
 export async function editWaveView(

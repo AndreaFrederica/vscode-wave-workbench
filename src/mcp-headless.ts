@@ -769,7 +769,7 @@ async function main(workspace: string) {
     const clip = await readClip(
       session,
       session.view,
-      args as ClipOptions,
+      { eventMode: format === "vcd" ? "ordered" : "stable", ...args } as ClipOptions,
       !format,
     );
     signal.throwIfAborted();
@@ -805,6 +805,7 @@ async function main(workspace: string) {
       end: clip.end,
       signalCount: clip.traces.length,
       truncated: clip.truncated,
+      ...(clip.eventOrder && { eventOrder: clip.eventOrder }),
     };
     const data =
       format === "png"

@@ -589,6 +589,7 @@ export class VcsDebugSession {
   private sequenceFsdb?: string;
   private finishSequenceFsdb?: Promise<void>;
   sequenceFieldWave?: VcsSequenceFieldWave;
+  private openWaveCapture = false;
   private fieldWavePass = 0;
   private waveTargets = new Map<string, WaveValueTarget>();
   private fieldProbes = new Map<string, { path: string; ids: string[]; width: number; kind: WaveValueKind }>();
@@ -599,7 +600,7 @@ export class VcsDebugSession {
     private readonly root: string,
     private readonly event: (name: string, body?: Body) => void,
     private readonly end: () => void,
-    private readonly captureChanged?: (wave: VcsSequenceFieldWave) => void,
+    private readonly captureChanged?: (wave: VcsSequenceFieldWave, reveal: boolean) => void,
   ) {
     this.ucli = new VcsUcliSession(root, message =>
       this.event("output", { category: "console", output: message + "\n" }),
@@ -680,6 +681,7 @@ export class VcsDebugSession {
         throw Error("Set signals to at most 64 VCS hierarchical paths.");
       this.defaultSignals = [...new Set(args.signals as string[])];
     }
+    this.openWaveCapture = args.waveformView === "panel" || args.waveformView === "editor" || args.waveformView === "docked";
     await this.ucli.invoke(
       {
         action: "open",
@@ -2019,7 +2021,10 @@ export class VcsDebugSession {
     }
   }
 
-  private appendWaveCapture(probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[]) {
+  private appendWaveCapture(
+    probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[],
+    reveal = false,
+  ) {
     if (!probes.length) return;
     const newPass = !this.sequenceFieldWave || this.sequenceFieldWave.closed;
     if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass);
@@ -2031,7 +2036,7 @@ export class VcsDebugSession {
       const channel = kind === "real" || kind === "collection-vpi-real" ? "real" : kind === "bits" ? "digital" : "text";
       wave.record(this.tick, this.scale, path, value, channel);
     }
-    if (newPass) this.captureChanged?.(wave);
+    if (newPass) this.captureChanged?.(wave, reveal);
   }
 
   private async restoreWaveCapture() {
@@ -2063,10 +2068,11 @@ export class VcsDebugSession {
         }
       }
     } else unavailable.push(...this.waveTargets.keys());
-    this.appendWaveCapture(probes);
+    this.appendWaveCapture(probes, this.openWaveCapture);
     if (unavailable.length)
       this.event("output", { category: "console",
-        output: "VCS waveform channels unavailable at the restored position: " + unavailable.join(", ") + "\n" });
+        output: "VCS waveform channels unavailable at " + this.tick + " × " + this.scale +
+          " — " + unavailable.join(", ") + "\n" });
   }
 
   private async captureWaveValues(selected: WaveValueTarget[]) {
@@ -2247,6 +2253,15 @@ export class VcsDebugSession {
         if (this.configured)
           throw Error("The simulation is already configured.");
         this.configured = true;
+        if (this.openWaveCapture && this.defaultSignals.length) {
+          for (const path of this.defaultSignals) this.waveTargets.set(path, { path, target: path });
+          try {
+            await this.restoreWaveCapture();
+          } catch (error) {
+            this.lifetime.signal.throwIfAborted();
+            this.event("output", { category: "stderr", output: String(error) + "\n" });
+          }
+        }
         if (this.stopOnEntry) return;
         return this.move("run", {}, "pause");
       case "setBreakpoints":

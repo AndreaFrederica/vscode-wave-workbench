@@ -316,6 +316,9 @@ function createWaveEditor(
               unbindLive = bindLiveCapture(viewer, liveCapture, log);
             }
           });
+        } else if (msg.type === "runProjectBreakpoints") {
+          setCurrent(viewer);
+          await vscode.commands.executeCommand("waveWorkbench.runProjectBreakpoints");
         } else if (msg.type === "reverseFromWaveform") {
           setCurrent(viewer);
           await vscode.commands.executeCommand("waveWorkbench.reverseFromWaveform", { tick: msg.tick, signal: msg.signal });

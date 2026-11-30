@@ -209,7 +209,7 @@
                   "docked"
                 ],
                 "default": "panel",
-                "description": "Show sampled signals in the compact live panel, the full editor beside the RTL source, or the full viewer in the bottom panel."
+                "description": "Show sampled signals in the compact live panel, the full editor beside the RTL source, or the full viewer in the bottom panel. For vcs-ucli, capture starts with the configured signals."
               },
               "plusargs": {
                 "type": "array",
@@ -711,6 +711,10 @@
       {
         "command": "waveWorkbench.manageSimulationBreakpoints",
         "title": "Wave Workbench: Manage Simulation Breakpoints…"
+      },
+      {
+        "command": "waveWorkbench.runProjectBreakpoints",
+        "title": "Wave Workbench: Run with Project Simulation Breakpoints…"
       },
       {
         "command": "waveWorkbench.setMarker",

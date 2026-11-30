@@ -30,7 +30,7 @@ async function setup(page,filename,kdbPath,decoderConfig,options={}){
       return decoderEditor.receive({postMessage:send},m);
     if(m.type==='waveMath')mathRequests.push(m);
     if(m.type==='showTclConsole')consoleRequests.push(m);
-    if(['rtlTrace','rtlSchematic','rtlModuleSchematic','rtlTraceSchematic','simulationBreakpoint'].includes(m.type))rtlRequests.push(m);
+    if(['rtlTrace','rtlSchematic','rtlModuleSchematic','rtlTraceSchematic','simulationBreakpoint','runProjectBreakpoints'].includes(m.type))rtlRequests.push(m);
     if(m.type==='ready'){await send({type:'metadata',...viewer.meta,title:path.basename(filename),vide:'1.2.5'});}
     else if(m.type==='queryWaveDecoder'){decoderRequests.push(m);}
     else if (m.type === 'measureWave') {
@@ -555,8 +555,17 @@ test('waveform breakpoint uses the clicked time and signal and survives view res
     expect(saved.cursorA).toBe(5);
     expect(saved.simulationBreakpoints).toEqual(items);
     await env.viewer.ui('simulationBreakpoints', {items:[]});
+    await canvas.click({button: 'right', position: {x: plot.width / 2, y: 45}});
+    const run = page.locator('#contextMenu').getByRole('menuitem', {
+      name: /Run with Project Simulation Breakpoints|运行至工程仿真断点/,
+    });
+    await expect(run).toHaveCount(0);
+    await page.keyboard.press('Escape');
     await env.viewer.ui('restoreView', saved);
     expect((await env.viewer.ui('snapshot')).simulationBreakpoints).toEqual(items);
+    await canvas.click({button: 'right', position: {x: plot.width / 2, y: 45}});
+    await run.click();
+    await expect.poll(() => env.rtlRequests.at(-1)?.type).toBe('runProjectBreakpoints');
   } finally {
     env.dispose();
   }
@@ -941,6 +950,78 @@ test('narrow bus cells render compact values on the canvas and in PNG', async ({
     expect(await env.run('waveBusLabels auto')).toBe('auto');
     await expect(page.getByLabel('总线格数值')).toHaveValue('auto');
     await expect.poll(() => labels(true)).toContain('5');
+  } finally {
+    env.dispose();
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('trace observations keep independent rows and restore with the waveform project', async ({page}) => {
+  const file = path.resolve(__dirname, '../examples/demo.vcd');
+  const env = await setup(page, file);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wave-trace-rows-'));
+  const {addDirectFanin} = require('../dist/wave-view-tools');
+  const {saveWaveProject, readWaveProject} = require('../dist/project');
+  const {restoreView} = require('../dist/view-state');
+  try {
+    const add = (group, tick) => addDirectFanin(env.viewer, group, [
+      {signal: 'tb.dut.clk', role: 'root', tick},
+      {signal: 'tb.dut.data[7:0]', role: 'possible', tick: '0'},
+    ], new AbortController().signal);
+    await env.run('wvAddSignal -group {Original {/tb/dut/clk}}; wvSetMarker 8');
+    await add('Active fan-in', '4');
+    await add('All fan-in', '6');
+    await page.locator('.row').filter({hasText: 'All fan-in'}).filter({hasText: 'data[7:0]'}).click();
+    await env.viewer.ui('expandBus');
+    const snapshot = await env.viewer.ui('snapshot');
+    expect(snapshot.chosen.filter(row => row.name === 'clk').map(row => [row.group, row.traceTick]))
+      .toEqual([['Original', undefined], ['Active fan-in', 4], ['All fan-in', 6]]);
+    expect(snapshot.chosen.filter(row => row.parentBus)).toHaveLength(8);
+    expect(snapshot.chosen.filter(row => row.parentBus).every(row => row.group === 'All fan-in' && row.traceTick === undefined)).toBe(true);
+    const projectFile = path.join(directory, 'trace.waveproj');
+    const replayFile = path.join(directory, 'trace.tcl');
+    await saveWaveProject(projectFile, file, snapshot);
+    await env.run('wvSaveSignal ' + quote(replayFile));
+    await env.viewer.ui('clear');
+    await env.viewer.ui('restoreView', await restoreView(env.viewer.backend, (await readWaveProject(projectFile)).view, env.viewer.meta));
+    const traceRows = (await env.viewer.ui('snapshot')).chosen;
+    expect(traceRows).toEqual(snapshot.chosen);
+    const { collectClip, serializeClip } = require('../dist/wave-clip');
+    const view = await env.viewer.ui('clipContext');
+    const clipped = await collectClip(env.viewer, { start: '1', end: '7' }, true, {
+      ...view,
+      selected: view.displayed.filter(row => row.name === 'clk'),
+    });
+    expect(clipped.traces.map(row => [row.group, row.observation?.tick]))
+      .toEqual([['Original', undefined], ['Active fan-in', '4'], ['All fan-in', '6']]);
+    expect(serializeClip(clipped, 'csv')).toContain('"All fan-in",6');
+    expect(serializeClip(clipped, 'vcd')).toContain('s2 observation at source tick 6 All fan-in');
+    const image = await env.viewer.ui('renderClipImage', clipped);
+    const pixels = await page.evaluate(async base64 => {
+      const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(bitmap, 0, 0);
+      return [[886, 140], [1237, 182]].map(([x, y]) =>
+        [...ctx.getImageData(x, y, 1, 1).data]);
+    }, image);
+    expect(pixels).toEqual([[104, 199, 244, 255], [104, 199, 244, 255]]);
+    await page.locator('.row').filter({hasText: 'All fan-in'}).filter({hasText: 'clk'}).locator('.traceObservation').click();
+    expect(await env.viewer.ui('snapshot')).toMatchObject({cursorA: 6, cursorB: 8});
+    expect(await env.viewer.ui('activeSignal')).toMatchObject({name: 'clk', group: 'All fan-in'});
+    await env.viewer.ui('remove');
+    expect((await env.viewer.ui('snapshot')).chosen.filter(row => row.name === 'clk').map(row => row.group))
+      .toEqual(['Original', 'Active fan-in']);
+    await env.run('wvRestoreSignal ' + quote(replayFile));
+    await env.run('wvSelectSignal /tb/dut/clk');
+    expect(await env.viewer.ui('activeSignal')).toMatchObject({name: 'clk', group: 'Original'});
+    expect((await env.viewer.ui('snapshot')).chosen).toEqual(traceRows);
+    await expect(page.locator('.traceObservation')).toHaveCount(4);
+    await add('Active fan-in', '4');
+    expect((await env.viewer.ui('snapshot')).chosen.filter(row => row.name === 'clk').map(row => row.group))
+      .toEqual(['Original', 'Active fan-in', 'All fan-in', 'Active fan-in (2)']);
+    await expect(page.locator('.traceObservation')).toHaveCount(6);
   } finally {
     env.dispose();
     fs.rmSync(directory, {recursive: true, force: true});

@@ -13,8 +13,70 @@ import { findExactSignal, kdbGenerateScope } from "./signal-lookup";
 import { mapPrefix } from "./kdb";
 import { boundHierarchyMappings } from "./rtl-project-binding";
 import { breakpointTimeText as timeText, readVerdiBreakpoints, writeVerdiBreakpoints } from "./wave-verdi-breakpoints";
+import { liveDebugType } from "./live-debug";
+import { readWaveProject } from "./project";
 
 type BreakpointPoint = { tick: WaveTick; signal?: Signal };
+
+export async function launchWaveBreakpoints(
+  code: typeof vscode,
+  viewer: Viewer,
+  save: (viewer: Viewer) => Promise<void>,
+) {
+  await viewer.ready;
+  if (viewer.disposed) return;
+  if (!code.workspace.isTrusted)
+    throw Error("Trust the workspace before launching a simulation.");
+  if (viewer.meta.axis === "frequency" || viewer.meta.axis === "sweep")
+    throw Error("Open a time-domain waveform to run project breakpoints.");
+  const snapshot: WaveState = await viewer.ui("snapshot");
+  const points = readSimulationBreakpoints(snapshot.simulationBreakpoints);
+  if (!points.some(point => point.enabled))
+    throw Error("Enable a simulation breakpoint in this waveform first.");
+
+  const folders = code.workspace.workspaceFolders ?? [];
+  const waveFolder = code.workspace.getWorkspaceFolder(viewer.uri);
+  const choices: (vscode.QuickPickItem & {
+    folder?: vscode.WorkspaceFolder;
+    config: vscode.DebugConfiguration;
+  })[] = [];
+  for (const folder of folders) {
+    const launch = code.workspace.getConfiguration("launch", folder.uri);
+    const configs = launch.inspect<vscode.DebugConfiguration[]>("configurations")?.workspaceFolderValue ?? [];
+    for (const config of configs)
+      if (config.type === liveDebugType && config.request === "launch")
+        choices.push({ label: config.name, description: folder.name, config, folder });
+  }
+  if (code.workspace.workspaceFile || !choices.length) {
+    // In a folder window VS Code exposes the folder's launch.json at both scopes.
+    const workspaceLaunch = code.workspace.getConfiguration("launch")
+      .inspect<vscode.DebugConfiguration[]>("configurations");
+    for (const config of workspaceLaunch?.workspaceValue ?? [])
+      if (config.type === liveDebugType && config.request === "launch")
+        choices.push({ label: config.name, description: "Workspace", config, folder: waveFolder ?? folders[0] });
+  }
+  if (!choices.length)
+    throw Error("Add a Wave Workbench simulation launch configuration to this workspace.");
+  const choice = await code.window.showQuickPick(choices, {
+    title: "Run with this waveform's simulation breakpoints",
+  });
+  if (!choice || viewer.disposed) return;
+
+  await save(viewer);
+  const projectPath = viewer.document.projectPath;
+  if (!projectPath || viewer.disposed || viewer.document.dirty) return;
+  const project = await readWaveProject(projectPath);
+  const current: WaveState = await viewer.ui("snapshot");
+  const breakpoints = readSimulationBreakpoints(current.simulationBreakpoints);
+  if (JSON.stringify(project.view.simulationBreakpoints) !== JSON.stringify(breakpoints))
+    throw Error("The waveform breakpoints changed during save. Run the command again.");
+  if (!breakpoints.some(point => point.enabled)) return;
+  await code.debug.startDebugging(choice.folder, {
+    ...choice.config,
+    breakpointProject: projectPath,
+    stopOnEntry: false,
+  });
+}
 
 function timeValue(input: string) {
   return /^0+(?:\.0+)?\s*(fs|ps|ns|us|ms|s)$/i.test(input.trim())

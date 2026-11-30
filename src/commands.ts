@@ -479,9 +479,7 @@ class WaveCommands<V extends CommandViewer = Viewer> {
             }),
           );
         const snapshot = await ui("snapshot");
-        const row = (snapshot.chosen as Signal[]).find(
-          (item) => WaveSignal.key(item) === WaveSignal.key(signal),
-        );
+        const row = WaveSignal.findRow(snapshot.chosen, signal);
         return JSON.stringify(row?.annotation ?? null);
       }
       case "waveMeasureAnalog": {
@@ -526,9 +524,7 @@ class WaveCommands<V extends CommandViewer = Viewer> {
           throw Error("Invalid event window or limit");
         const decode = command === "waveDecodeEvents";
         const configured: Signal | undefined = decode
-          ? (await ui("snapshot")).chosen.find(
-              (item: Signal) => WaveSignal.key(item) === WaveSignal.key(signal),
-            )
+          ? WaveSignal.findRow((await ui("snapshot")).chosen, signal)
           : undefined;
         if (decode && !configured?.decoder)
           throw Error("Signal has no decoder: " + args[0]);
@@ -702,6 +698,8 @@ class WaveCommands<V extends CommandViewer = Viewer> {
           s.chosen.some(
             (signal) =>
               Number.isInteger(signal.bitOffset) ||
+              signal.rowId ||
+              signal.traceTick !== undefined ||
               signal.decoder ||
               signal.annotation ||
               signal.id.startsWith("@virtual:"),

@@ -41,6 +41,7 @@ export function createWaveClipExport(
       end: clip.end,
       signalCount: clip.traces.length,
       truncated: clip.truncated,
+      ...(clip.eventOrder && { eventOrder: clip.eventOrder }),
     };
     if (!filename && format !== "png")
       throw Error("A path is required for this format");
@@ -111,7 +112,7 @@ export function createWaveClipExport(
     const clip = await trackTask("截取波形", viewer.uri.fsPath, async () => {
       const result = await collectClip(
         viewer,
-        { range: interval.range },
+        { range: interval.range, eventMode: kind.format === "vcd" ? "ordered" : "stable" },
         false,
         {
           ...view,

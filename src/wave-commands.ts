@@ -19,7 +19,7 @@ import { quote } from "./commands";
 import { label } from "./shared/signals";
 import type { Signal } from "./shared/protocol";
 import { findWaveEvent, orderedWaveEvents } from "./wave-find-event";
-import { addWaveBreakpoint, manageWaveBreakpoints } from "./wave-breakpoints";
+import { addWaveBreakpoint, launchWaveBreakpoints, manageWaveBreakpoints } from "./wave-breakpoints";
 import {
   decoderVerificationResult,
   readVerificationEvents,
@@ -169,7 +169,7 @@ export function registerWaveCommands(
     traceUnknownFanin: (
       viewer: Viewer,
       args: { signal: string; tick: string; changeOrder?: number; mode: "active" | "all";
-        faninDepth?: "direct" | "transitive" },
+        faninDepth?: "direct" | "transitive"; executionLog?: string },
       operation: AbortSignal,
     ) => Promise<UnknownFanin>;
     traceXCauses: (viewer: Viewer, args: Record<string, unknown>, operation: AbortSignal) => Promise<XCausePage>;
@@ -1791,6 +1791,74 @@ export function registerWaveCommands(
     for (const tab of [...(transactionTabs.get(viewer) ?? [])]) if (tab.virtual) tab.dispose();
   }
 
+  function traceFaninButton() {
+    return { iconPath: new vscode.ThemeIcon("list-tree"), tooltip: "Add fan-in signals to waveform" };
+  }
+
+  function pickTraceResult<Item extends vscode.QuickPickItem>(
+    items: Item[], title: string, placeholder?: string,
+  ) {
+    return new Promise<{ item: Item; addFanin?: true } | undefined>(resolve => {
+      const menu = vscode.window.createQuickPick<Item>();
+      menu.title = title;
+      menu.placeholder = placeholder;
+      menu.matchOnDescription = true;
+      menu.matchOnDetail = true;
+      menu.items = items;
+      menu.onDidAccept(() => {
+        const item = menu.selectedItems[0];
+        if (item) resolve({ item });
+        menu.hide();
+      });
+      menu.onDidTriggerItemButton(({ item }) => {
+        resolve({ item, addFanin: true });
+        menu.hide();
+      });
+      menu.onDidHide(() => {
+        resolve(undefined);
+        menu.dispose();
+      });
+      menu.show();
+    });
+  }
+
+  async function addTraceResultFanin(
+    viewer: Viewer, title: string, signal: string,
+    { tick, changeOrder }: { tick: string; changeOrder?: number },
+    executionLog?: string,
+  ) {
+    const action = await vscode.window.showQuickPick([
+      { label: "Add direct active fan-in", mode: "active", faninDepth: "direct" },
+      { label: "Add all direct fan-in", mode: "all", faninDepth: "direct" },
+      { label: "Add active fan-in signals", mode: "active", faninDepth: "transitive" },
+      { label: "Add all fan-in signals", mode: "all", faninDepth: "transitive" },
+    ] as const, { title });
+    if (!action || viewer.disposed) return;
+    const operation = AbortSignal.timeout(30000);
+    const fanin = await traceUnknownFanin(viewer, {
+      signal, tick, changeOrder, mode: action.mode, faninDepth: action.faninDepth, executionLog,
+    }, operation);
+    if (viewer.disposed) return;
+    if (fanin.signals.length) {
+      if (action.faninDepth === "direct" && fanin.marks?.length) {
+        const occurrence = changeOrder && changeOrder > 1 ? " #" + changeOrder : "";
+        const mode = action.mode === "active" ? "Active" : "All";
+        await addDirectFanin(viewer, `${mode} fan-in · ${signal} @ ${tick}${occurrence}`, fanin.marks, operation);
+      } else {
+        await editWaveView(viewer, { action: "add", signals: fanin.signals }, operation);
+      }
+      await editWaveView(viewer, { action: "cursor", tick, reveal: true }, operation);
+      viewer.panel.reveal(viewer.panel.viewColumn, true);
+    }
+    if (!fanin.signals.length || !fanin.complete)
+      void vscode.window.showInformationMessage([
+        `${fanin.signals.length} fan-in signals in waveform`,
+        ...(fanin.possible.length ? [`${fanin.possible.length} possible`] : []),
+        ...(fanin.unmapped.length ? [`${fanin.unmapped.length} unmapped`] : []),
+        ...(!fanin.complete ? ["partial trace evidence"] : []),
+      ].join(" · "));
+  }
+
   for (const [id, handler] of Object.entries({
     debugLayout: () => applyDebugLayout(getCurrent(), true),
     configureLayout: async () => {
@@ -2126,6 +2194,7 @@ export function registerWaveCommands(
       const title = `${signal} · X causes at ${tick}${changeOrder === undefined
         ? sampling === "endOfTick" ? " · end of tick" : "" : " · change " + changeOrder}`;
       const rows = [...page.causes];
+      const faninButton = traceFaninButton();
       const strengthNames: Record<number, string> = { 1: "high-Z", 2: "small", 4: "medium",
         8: "weak", 16: "large", 32: "pull", 64: "strong", 128: "supply" };
       const driverDetail = ({ continuousDrivers }: XCausePage["causes"][number]) =>
@@ -2134,7 +2203,7 @@ export function registerWaveCommands(
             driver.sourceStrength && `${strengthNames[driver.sourceStrength]} → ${strengthNames[driver.strength]}`]
             .filter(Boolean).join(" · ")).join(" · ");
       while (!viewer.disposed) {
-        const choice = await vscode.window.showQuickPick<vscode.QuickPickItem & {
+        const selection = await pickTraceResult<vscode.QuickPickItem & {
           cause?: XCausePage["causes"][number];
         }>([
           ...rows.map(cause => {
@@ -2155,13 +2224,15 @@ export function registerWaveCommands(
                 cause.evidence === "declarationRange" ? "Declaration range only" : undefined]
                 .filter(Boolean).join(" · "),
               detail: site ? `${site.file}:${site.line}` : driverDetail(cause),
+              buttons: cause.members?.length || cause.evidence !== "declarationRange" ? [faninButton] : undefined,
               cause,
             };
           }),
           ...(page.continuationCursor ? [{ label: "Trace next X cause" }] : []),
           ...page.gaps.map(gap => ({ label: gap, description: "Evidence gap" })),
-        ], { title, matchOnDescription: true });
-        if (!choice || viewer.disposed) return;
+        ], title);
+        if (!selection || viewer.disposed) return;
+        const { item: choice, addFanin } = selection;
         if (choice.cause) {
           const { members } = choice.cause;
           const cause = members && members.length > 1
@@ -2174,12 +2245,17 @@ export function registerWaveCommands(
             })), { title: `${choice.cause.signal} · Select source bit transition` }))?.member
             : members?.[0] ?? choice.cause;
           if (!cause || viewer.disposed) return;
+          const target = cause.waveformSelection ?? cause.waveformCoordinate ?? cause.signal;
+          if (addFanin) {
+            if (cause.evidence !== "declarationRange")
+              await addTraceResultFanin(viewer, cause.signal, target, cause, executionLog);
+            return;
+          }
           await editWaveView(viewer, { action: "cursor", tick: cause.tick, reveal: true }, AbortSignal.timeout(10000));
           if ((cause.reason === "indeterminateSwitch" || cause.reason === "mixedContention") && cause.continuousDrivers)
             showContentionSchematic(viewer, { ...cause, continuousDrivers: cause.continuousDrivers });
           else if (cause.evidence !== "declarationRange" && (viewer.kdb || (await viewer.attachKdb())))
-            await showSignalTrace(viewer, cause.waveformSelection ?? cause.waveformCoordinate ?? cause.signal,
-              "context", cause.tick, undefined, cause.changeOrder);
+            await showSignalTrace(viewer, target, "context", cause.tick, undefined, cause.changeOrder);
           return;
         }
         if (choice.label === "Trace next X cause" && page.continuationCursor) {
@@ -2217,7 +2293,7 @@ export function registerWaveCommands(
         loadMore?: true;
         save?: true;
       };
-      const faninButton = { iconPath: new vscode.ThemeIcon("list-tree"), tooltip: "Add fan-in signals to waveform" };
+      const faninButton = traceFaninButton();
       const causeEntry = (cause: Cause): Item => ({
           label: [cause.instance, cause.signal].filter(Boolean).join("."),
           description: [
@@ -2283,29 +2359,7 @@ export function registerWaveCommands(
         ...(summary.nextOnsets?.length ? [{ label: "$(arrow-down) Load more X onsets", loadMore: true } as const] : []),
         { label: "$(save) Save X trace results…", save: true },
       ];
-      const pick = (items: Item[], title: string, placeHolder?: string) =>
-        new Promise<{ item: Item; addFanin?: true } | undefined>(resolve => {
-          const menu = vscode.window.createQuickPick<Item>();
-          menu.title = title;
-          menu.placeholder = placeHolder;
-          menu.matchOnDetail = true;
-          menu.items = items;
-          menu.onDidAccept(() => {
-            const item = menu.selectedItems[0];
-            if (item) resolve({ item });
-            menu.hide();
-          });
-          menu.onDidTriggerItemButton(({ item }) => {
-            resolve({ item, addFanin: true });
-            menu.hide();
-          });
-          menu.onDidHide(() => {
-            resolve(undefined);
-            menu.dispose();
-          });
-          menu.show();
-        });
-      const pickSummary = () => pick(entries(),
+      const pickSummary = () => pickTraceResult(entries(),
         summary.complete ? "Observed X sources" : "Observed X sources · partial evidence");
       let selectedEvent = await pickSummary();
       while (selectedEvent?.item.loadMore && summary.nextOnsets?.length && !viewer.disposed) {
@@ -2342,7 +2396,7 @@ export function registerWaveCommands(
         return;
       }
       while (selectedEvent?.item.children?.length && !selectedEvent.addFanin && !viewer.disposed) {
-        selectedEvent = await pick(selectedEvent.item.children, selectedEvent.item.label,
+        selectedEvent = await pickTraceResult(selectedEvent.item.children, selectedEvent.item.label,
           "Select an occurrence to trace");
       }
       if (!selectedEvent?.item.transition || viewer.disposed) return;
@@ -2350,36 +2404,7 @@ export function registerWaveCommands(
       const target = item.waveformSelection ?? item.label;
       const { tick, changeOrder } = selectedEvent.item.transition;
       if (addFanin) {
-        const action = await vscode.window.showQuickPick([
-          { label: "Add direct active fan-in", mode: "active", faninDepth: "direct" },
-          { label: "Add all direct fan-in", mode: "all", faninDepth: "direct" },
-          { label: "Add active fan-in signals", mode: "active", faninDepth: "transitive" },
-          { label: "Add all fan-in signals", mode: "all", faninDepth: "transitive" },
-        ] as const, { title: item.label });
-        if (!action || viewer.disposed) return;
-        const timeout = AbortSignal.timeout(30000);
-        const fanin = await traceUnknownFanin(viewer, {
-          signal: target, tick, changeOrder, mode: action.mode, faninDepth: action.faninDepth,
-        }, timeout);
-        if (viewer.disposed) return;
-        if (fanin.signals.length) {
-          if (action.faninDepth === "direct" && fanin.marks?.length) {
-            const occurrence = changeOrder && changeOrder > 1 ? " #" + changeOrder : "";
-            const mode = action.mode === "active" ? "Active" : "All";
-            await addDirectFanin(viewer, `${mode} fan-in · ${target} @ ${tick}${occurrence}`, fanin.marks, timeout);
-          } else {
-            await editWaveView(viewer, { action: "add", signals: fanin.signals }, timeout);
-          }
-          await editWaveView(viewer, { action: "cursor", tick, reveal: true }, timeout);
-          viewer.panel.reveal(viewer.panel.viewColumn, true);
-        }
-        if (!fanin.signals.length || !fanin.complete)
-          void vscode.window.showInformationMessage([
-            `${fanin.signals.length} fan-in signals in waveform`,
-            ...(fanin.possible.length ? [`${fanin.possible.length} possible`] : []),
-            ...(fanin.unmapped.length ? [`${fanin.unmapped.length} unmapped`] : []),
-            ...(!fanin.complete ? ["partial trace evidence"] : []),
-          ].join(" · "));
+        await addTraceResultFanin(viewer, item.label, target, { tick, changeOrder });
         return;
       }
       await editWaveView(
@@ -3874,6 +3899,11 @@ export function registerWaveCommands(
       const viewer = getCurrent();
       if (!viewer) throw Error("Open a waveform first.");
       await manageWaveBreakpoints(vscode, viewer);
+    },
+    runProjectBreakpoints: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      await launchWaveBreakpoints(vscode, viewer, saveActiveProject);
     },
     setCursor: async () => {
       const value = await vscode.window.showInputBox({

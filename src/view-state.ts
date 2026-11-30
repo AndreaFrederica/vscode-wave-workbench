@@ -111,8 +111,9 @@ async function restoreView(
             ...style,
             parentBus:
               switchingShm && style.parentBus
-                ? WaveSignal.baseKey(s)
+                ? WaveSignal.rowBaseKey({ ...s, rowId: style.rowId })
                 : style.parentBus,
+            traceTick: validCursor(style.traceTick) ? style.traceTick : undefined,
           },
           s,
         ),
@@ -122,8 +123,8 @@ async function restoreView(
   if (!switchingShm) return { ...state, chosen: signals };
   const expanded = new Map(
     state.chosen.map((signal, index) => [
-      WaveSignal.baseKey(signal),
-      WaveSignal.baseKey(signals[index]),
+      WaveSignal.rowBaseKey(signal),
+      WaveSignal.rowBaseKey(signals[index]),
     ]),
   );
   return {

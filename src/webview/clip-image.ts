@@ -147,6 +147,16 @@ export function paintClipImage(
       ctx.fillStyle = colors.muted;
       label(trace.group, 18, mid + 15, left - 36);
     }
+    const drawObservation = () => {
+      if (!trace.observation) return;
+      const position = xAt(offset(trace.observation.tick));
+      const color = /^#[0-9a-f]{6}$/i.test(trace.observation.color || "")
+        ? trace.observation.color
+        : colors.foreground;
+      stroke(color, [[position, high - 5], [position, low + 5]]);
+      ctx.fillStyle = color;
+      ctx.fillRect(position - 2, high - 7, 5, 5);
+    };
     if (trace.real) {
       ctx.strokeStyle = colors.bus;
       const end = trace.truncated
@@ -174,6 +184,7 @@ export function paintClipImage(
           left - 36,
         );
       }
+      drawObservation();
       continue;
     }
     const scalarY = (value: string) =>
@@ -237,6 +248,7 @@ export function paintClipImage(
         if (right - x > 75) ctx.fillText("TRUNCATED", x + 7, mid + 4);
       }
     }
+    drawObservation();
   }
 
   for (const marker of clip.markers) {

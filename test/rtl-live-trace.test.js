@@ -714,6 +714,23 @@ test("Verilator DAP restores an OpenTitan arbiter checkpoint in a new process", 
   assert.deepEqual(suffix.map(sample => sample["TOP.gnt_o"]), ["0000", "1000", "0001", "0010", "0010", "0100"]);
   await second.request("disconnect");
 
+  const breakpointProject = path.join(root, "previous.waveproj");
+  await fs.writeFile(breakpointProject, JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [3, 7].map(ns => ({
+      kind: "absolute", enabled: true, timeFs: String(ns * 1000000),
+    })) },
+  }));
+  const fromProject = await open({ ...launch, checkpointPath: checkpoint, breakpointProject, stopOnEntry: false });
+  assert.ok(!fromProject.messages.some(message =>
+    message.event === "stopped" && message.body.description.includes("5 × ")),
+  "The expired 3 ns breakpoint must not fire at the 5 ns restore location.");
+  assert.deepEqual(await fromProject.waitStop("7", 0), suffix[1]);
+  assert.deepEqual(fromProject.messages.filter(message => message.event === "stopped").map(message => [
+    message.body.reason, message.body.hitBreakpointIds,
+  ]), [["breakpoint", [2]]]);
+  await fromProject.request("disconnect");
+
   await fs.appendFile(path.join(checkpoint, "state.bin"), "changed");
   await assert.rejects(LiveTraceSession.start(executable, root, () => {}, undefined, resume), /differs from its manifest/);
 
@@ -1217,6 +1234,23 @@ test("Verilator reverse source selects ordered same-line assignments at a verifi
   assert.equal(session.status().events.at(-1).ordinal, positioned.eventOrdinal);
   assert.equal(session.status().missingOrdinals, 0);
   await request("disconnect");
+});
+
+test("the compact VCS waveform carries values across changes and keeps same-tick capture events", async t => {
+  const { VcsSequenceFieldWave } = require("../dist/vcs-sequence-field-wave");
+  const wave = new VcsSequenceFieldWave();
+  t.after(() => wave.disposeWaveHistory());
+  wave.record("4", "1ns", "tb.count", "001");
+  assert.equal(wave.waveUpdate().firstTick, "4");
+  wave.record("5", "1ns", "tb.ready", "0");
+  wave.record("5", "1ns", "tb.ready", "1");
+  wave.position("6", "1ns", "paused");
+  assert.deepEqual((await wave.readWaveWindow(4n, 6n, 4n)).cursor.values, { "tb.count": "001" });
+  assert.deepEqual((await wave.readWaveWindow(4n, 6n, 6n)).cursor.values, { "tb.count": "001", "tb.ready": "1" });
+  assert.deepEqual(wave.readAfter(0, 10).flatMap(({ values }) => values["tb.ready"] ?? []), ["0", "1"]);
+  wave.disposeWaveHistory();
+  assert.equal(wave.waveUpdate().lastTick, "6");
+  assert.deepEqual((await wave.readWaveWindow(4n, 6n, 5n)).cursor.values, { "tb.count": "001", "tb.ready": "1" });
 });
 
 test("live waves grow from the first tick and can seek into spilled history", async (t) => {
@@ -5005,7 +5039,11 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
   const { execFileSync } = require("node:child_process");
   const { AutomationDebugger } = require("../dist/wave-debug-tools");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-fsdb-stop-"));
-  const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
+  const captures = [];
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, stop: () => {},
+    vcsWaveCaptureChanged: (wave, reveal) => captures.push({ wave, reveal }),
+  });
   t.after(async () => {
     debug.dispose();
     await fs.rm(root, { recursive: true, force: true });
@@ -5015,6 +5053,7 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
   const checkpointPath = path.join(root, "saved.wwvcscheckpoint");
   const original = path.join(root, "original");
   const restored = path.join(root, "restored");
+  const count = "vcs_fsdb_stop_tb.count";
   await fs.mkdir(original);
   await fs.mkdir(restored);
   const request = (command, args = {}) =>
@@ -5022,7 +5061,10 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
   const launch = async checkpoint => {
     await request("initialize");
     const cwd = checkpoint ? restored : original;
-    await request("launch", { backend: "vcs-ucli", program, cwd, ...(checkpoint ? { checkpointPath } : {}) });
+    await request("launch", {
+      backend: "vcs-ucli", program, cwd, signals: [count, "vcs_fsdb_stop_tb.missing"],
+      waveformView: "editor", ...(checkpoint ? { checkpointPath } : {}),
+    });
     await request("configurationDone");
   };
   async function samples(cwd, name) {
@@ -5035,6 +5077,11 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
   }
   await launch(false);
   await request("waveRunToTime", { timeFs: "4000000" });
+  assert.equal(captures.length, 1);
+  assert.equal(captures[0].reveal, true);
+  assert.deepEqual(Object.keys(captures[0].wave.status().snapshot.values), [count]);
+  assert.deepEqual(captures[0].wave.readAfter(0, 100).flatMap(({ values }) =>
+    values[count] === undefined ? [] : [parseInt(values[count], 2)]), [0, 1, 2, 3]);
   assert.equal((await request("waveSaveCheckpoint", { path: checkpointPath })).body.tick, "4");
   await request("terminate");
   assert.deepEqual(await samples(original, "state"), [0, 1, 2, 3]);
@@ -5043,6 +5090,10 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
   await launch(true);
   assert.equal((await request("waveSimulationPosition")).body.tick, "4");
   await request("waveRunToTime", { timeFs: "8000000" });
+  assert.equal(captures.length, 2);
+  assert.equal(captures[1].reveal, true);
+  assert.equal(captures[1].wave.readAfter(0, 1)[0].tick, "4");
+  assert.equal(captures[1].wave.status().snapshot.tick, "8");
   await request("disconnect");
   assert.deepEqual(await samples(restored, "state"), [0, 1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual(await samples(restored, "tagged"), [100, 102, 104, 106, 108, 110, 112, 114]);
