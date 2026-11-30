@@ -320,10 +320,27 @@ async function* physicalEvents(
 export async function nativeOutOfWindowValue(source: CompareSource, endpoint: string, anchor: bigint,
   windowEnd: bigint, reported: string, operation: AbortSignal) {
   const scale = femtosecondsPerTick(source.meta.scale);
+  const start = BigInt(source.meta.start) * scale;
   const end = BigInt(source.meta.end) * scale;
-  if (anchor < BigInt(source.meta.start) * scale || anchor > windowEnd || windowEnd >= end || anchor % scale)
+  if (min(anchor, windowEnd) < start || anchor > end || windowEnd >= end || anchor % scale)
     return;
   const descriptor = await findComparisonSignal(source.backend, endpoint);
+  if (anchor > windowEnd) {
+    // A reopened gate can move the report anchor beyond the selected range.
+    // Read the actual anchor value and the first change after the selection.
+    const anchorValue = await heldValue(valueChanges(
+      physicalEvents(source, descriptor, anchor, anchor, scale, 0n, operation, false)));
+    if (anchorValue === undefined) return;
+    for await (const { time, value } of valueChanges(
+      physicalEvents(source, descriptor, windowEnd, end, scale, 0n, operation, false))) {
+      if (time <= windowEnd) continue;
+      if (value === reported)
+        return { anchorFs: String(anchor), anchorValue, reportedValue: reported,
+          windowEndFs: String(windowEnd), recordedFs: String(time) };
+      return;
+    }
+    return;
+  }
   let anchorValue: string | undefined;
   for await (const { time, value } of physicalEvents(source, descriptor, anchor, end, scale, 0n, operation, false)) {
     if (value === undefined) return;
@@ -985,25 +1002,43 @@ function unequalPeriodicSettings(options: ComparisonGroup) {
   return { condition, reference, candidate };
 }
 
+type ReopenedConditionCursor = {
+  side: 0 | 1;
+  atReopen?: boolean;
+  emitWithoutExhaustion?: boolean;
+  sample?: bigint;
+};
+
 type PeriodicConditionCursor = Map<string, {
   offset: bigint;
   side: ConditionExhaustion["side"];
   group: number;
   tail: "none" | "pending" | "closed" | "unresolved" | "opening";
   selectionConsumed?: boolean;
-  reopened?: { side: 0 | 1; time: bigint; sample?: bigint };
+  reopened?: ReopenedConditionCursor;
 }>;
 
 type PeriodicExhaustionOrder = WeakMap<ConditionExhaustion, {
   offset: bigint;
   retained: boolean;
   openingAfterRecordingStart: boolean;
+  openingOrder?: number;
+}>;
+
+type InitialPeriodicCursor = Map<string, {
+  pairs: number;
+  firstOffset: bigint;
+  firstMismatch: boolean;
+  advancedPending: boolean;
 }>;
 
 function sortPeriodicExhaustions(rows: ConditionExhaustion[], order: PeriodicExhaustionOrder) {
   rows.sort((a, b) => {
     const first = order.get(a);
     const second = order.get(b);
+    if (a.window === b.window && a.startFs === b.startFs &&
+        first?.openingOrder !== undefined && second?.openingOrder !== undefined)
+      return first.openingOrder - second.openingOrder;
     if (a.startFs !== b.startFs || !first || !second) return compareDifferences(a, b);
     if (first.retained !== second.retained) return first.retained ? 1 : -1;
     if (first.retained)
@@ -2300,20 +2335,140 @@ type CycleHistory = NonNullable<Awaited<ReturnType<typeof readCycleChanges>>>;
 
 type FutureCondition = { closes?: bigint; opens?: bigint };
 
-function reopenedCycleEnds(start: bigint, end: bigint, fast: bigint, slow: bigint, width: bigint) {
+function cycleValueAt(history: CycleHistory, time: bigint) {
+  return history.transitions.findLast(record => record.time <= time)?.value ?? history.initial;
+}
+
+function compareInitialPeriodicChanges(
+  histories: readonly [CycleHistory, CycleHistory],
+  { origin, end, start, golden, secondary, width, offset, firstOffset, first, delayed }: {
+    origin: bigint; end: bigint; start: bigint; golden: bigint; secondary: bigint; width: bigint;
+    offset: bigint; firstOffset: bigint; first: boolean; delayed: boolean;
+  },
+  options: DigitalMatchOptions,
+) {
+  const cycles = (end - origin) / golden;
+  const fast = min(golden, secondary);
+  const slow = max(golden, secondary);
+  if (cycles < 2n || cycles > 3n || fast * 6n !== slow * 5n || width * 2n !== fast ||
+      !sameValue(histories[0].initial, histories[1].initial, options)) return;
+  const inRange = histories.map(history => history.transitions.filter(change => change.time <= end));
+  if (inRange.some((changes, side) => changes.length > 2 || changes.length === 2 &&
+      !sameValue(changes[1].value, histories[side].initial, options))) return;
+
+  const closes = (cycle: bigint) => min(end, origin + cycle * fast + width);
+  const opens = (cycle: bigint) => origin + cycle * golden;
+  const valuesAt = (time: bigint): [string, string] =>
+    [cycleValueAt(histories[0], time), cycleValueAt(histories[1], time)];
+  const changeTimes = histories.flatMap(history => history.transitions.map(change => change.time));
+  type Pending = { side: 0 | 1; change: CycleHistory["transitions"][number] };
+  const spans: (TimeWindow & { values: [string, string]; pending?: Pending })[] = [];
+  const append = (start: bigint, end: bigint, values: [string, string], pending?: Pending) => {
+    if (!sameValue(values[0], values[1], options)) spans.push({ start, end, values, pending });
+  };
+  const pendingChange = (side: 0 | 1) => {
+    const change = histories[side].transitions.find(change => change.time > end);
+    return change ? { side, change } : undefined;
+  };
+  const compare = (opening: bigint, close: bigint, retain = false, pending?: Pending) => {
+    opening = max(start, opening);
+    if (opening >= close) return;
+    const times = [opening, ...new Set(changeTimes.filter(time => opening < time && time < close))]
+      .sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+    let mismatch: { time: bigint; values: [string, string] } | undefined;
+    for (const time of times) {
+      const values = valuesAt(time);
+      if (pending) values[pending.side] = pending.change.value;
+      if (!sameValue(values[0], values[1], options)) mismatch ??= { time, values };
+      else if (mismatch) {
+        if (retain) break;
+        append(mismatch.time, time, mismatch.values, pending);
+        mismatch = undefined;
+      }
+    }
+    if (mismatch) append(mismatch.time, close, mismatch.values, pending);
+  };
+  const comparePendingOpening = (side: 0 | 1, opening: bigint, close: bigint) => {
+    const pending = pendingChange(side);
+    if (!pending) return;
+    const values = valuesAt(opening);
+    values[side] = pending.change.value;
+    append(opening, close, values, pending);
+  };
+
+  const fasterReference = golden < secondary;
+  if (offset < 0n && (firstOffset === 0n || delayed)) {
+    // A later pair can retain the first mismatch through the candidate
+    // aperture and resume at the third reference opening.
+    const firstClose = min(end, origin + secondary + width);
+    if (fasterReference) append(opens(1n), firstClose, valuesAt(opens(1n)));
+    else compare(opens(1n), firstClose, true);
+    if (!fasterReference && !spans.length) compare(opens(2n), closes(2n));
+    if (cycles === 3n && spans.length && spans[0].start < opens(2n))
+      append(opens(3n), closes(3n), valuesAt(opens(3n)));
+    return spans;
+  }
+
+  const delayedPrimary = delayed && first && offset > 0n;
+  const unshiftedPeer = delayed && !first && offset === 0n && firstOffset > 0n;
+  const peerClip = unshiftedPeer ? firstOffset : 0n;
+  compare(origin, closes(0n) - peerClip);
+  compare(opens(1n) + (fasterReference ? peerClip : 0n), closes(1n) - (fasterReference ? 0n : peerClip));
+  if (unshiftedPeer && !fasterReference) {
+    if (cycles === 3n && spans.length) append(opens(3n), closes(3n) - peerClip, valuesAt(opens(3n)));
+    return spans;
+  }
+
+  const persistent = inRange.map(changes => changes.length === 1);
+  const firstMismatch = spans.at(-1);
+  const bothPersistent = persistent.every(Boolean);
+  const candidateChangesInAperture = inRange[1].some(change => opens(1n) < change.time && change.time < closes(1n));
+  const holdsAcrossApertures = delayedPrimary && (bothPersistent || fasterReference && !persistent[0] && persistent[1]) ||
+    fasterReference && !unshiftedPeer && offset === 0n && bothPersistent && candidateChangesInAperture;
+  if (firstMismatch && holdsAcrossApertures) {
+    firstMismatch.end = closes(cycles);
+    return spans;
+  }
+  if (firstMismatch && bothPersistent && offset < 0n) return spans;
+
+  const extendSecond = firstMismatch && persistent.some(Boolean) && inRange.every(changes => changes.length <= 1);
+  if (extendSecond) {
+    const pending = bothPersistent || unshiftedPeer ? undefined : pendingChange(persistent[0] ? 0 : 1);
+    const close = unshiftedPeer && cycles === 2n ? min(closes(cycles), end - peerClip) : closes(cycles);
+    compare(opens(2n), close, false, pending);
+    return spans;
+  }
+  compare(opens(2n), min(closes(2n), end - peerClip));
+  if (cycles < 3n) return spans;
+
+  // The last reference opening may reuse a pending change. A previously
+  // reported mismatch at the second opening has already used that value.
+  if (fasterReference && offset >= 0n) compare(opens(3n), closes(3n));
+  const last = spans.at(-1);
+  if (last && last.start >= opens(2n)) return spans;
+  if (delayedPrimary) comparePendingOpening(1, opens(3n), closes(3n));
+  else if (offset < 0n && (!last || last.end === closes(1n) &&
+      (fasterReference ? last.start > opens(1n) : last.start === opens(1n))))
+    comparePendingOpening(0, opens(3n), closes(3n));
+  return spans;
+}
+
+function reopenedCycleLimits(start: bigint, end: bigint, fast: bigint, slow: bigint, width: bigint) {
   const firstFast = start + 3n * fast;
   const firstSlow = start + 3n * slow;
-  if (end < firstSlow) return [];
+  if (end < firstSlow) return;
   const limits = [min(end, end < firstFast + fast ? firstFast + width :
     end < firstSlow + slow ? firstSlow + width : firstFast + fast + width)];
+  let opening = firstFast + fast;
   let fastOpening = firstFast + 3n * fast;
   let slowOpening = firstSlow + 2n * slow;
   while (max(fastOpening, slowOpening) <= end) {
-    limits.unshift(min(end, min(fastOpening, slowOpening) + width));
+    opening = max(fastOpening, slowOpening);
+    limits.push(min(end, min(fastOpening, slowOpening) + width));
     fastOpening += 2n * fast;
     slowOpening += 2n * slow;
   }
-  return limits;
+  return { limits: limits.reverse(), opening };
 }
 
 function reopenedUnequalCycle(
@@ -2337,26 +2492,29 @@ function reopenedUnequalCycle(
     return offset < 0n ? { mode: "original" as const, side: 0 as const, suppressLookahead: true } :
       { mode: "closed" as const };
   if (phases.some(phase => phase === "gap" || phase === "before")) return;
-  const anchor = max(left.opens, right.opens);
+  const anchor = offset < 0n ? left.opens : max(left.opens, right.opens);
   const staticPair = histories.every(history => history?.transitions.every(change => change.time > end));
   const shiftedSide = offset < 0n ? 0 : 1;
-  const limits = offset && phases[shiftedSide] === "after" && !staticPair
-    ? reopenedCycleEnds(start, end, faster, slower, widths[0]) : [];
+  const restart = offset && phases[shiftedSide] === "after" && !staticPair
+    ? reopenedCycleLimits(start, end, faster, slower, widths[0]) : undefined;
   const record = phases[side] === "after" && (offset >= 0n || side === 0 || staticPair);
   const firstReopenedLimit = start + 4n * faster;
-  let peer: { side: 0 | 1; time: bigint } = { side, time: start };
+  let peer: ReopenedConditionCursor = { side };
   if (record) {
-    if (staticPair || offset === 0n || offset > 0n && phases.every(phase => phase === "after") && end >= firstReopenedLimit ||
-        offset > 0n && phases[0] === "after" && side === 0) {
-      peer = { side, time: tails[side].opens! };
+    if (staticPair || offset === 0n || offset > 0n &&
+        (phases.every(phase => phase === "after") && end >= firstReopenedLimit ||
+          phases[0] === "after" && phases[1] === "empty" && side === 0)) {
+      peer = { side, atReopen: true };
     } else if (offset > 0n && phases[0] === "empty" && side === 1) {
-      peer = { side: 0, time: start };
-    } else if (offset < 0n && limits.length) {
-      const current = start + (end - start) / (2n * faster) * (2n * faster);
-      peer = end < current + faster ? { side: 1, time: start } : { side, time: tails[side].opens! };
+      peer = { side: 0 };
+    } else if (offset < 0n && restart) {
+      peer = end < restart.opening + faster ? { side: 1 } : { side, atReopen: true };
     }
   }
-  return { mode: "reopen" as const, side, time: record ? tails[side].opens : undefined, peer, limits, anchor, next, shiftedSide, staticPair };
+  if (offset < 0n && restart && peer.side === 1) peer.emitWithoutExhaustion = true;
+  if (staticPair) peer.sample = max(left.opens, right.opens);
+  return { mode: "reopen" as const, side, time: record ? tails[side].opens : undefined, peer,
+    limits: restart?.limits ?? [], anchor, next, shiftedSide };
 }
 
 function fasterSecondaryPendingWindows(
@@ -4353,7 +4511,13 @@ async function* planWaveformGroup(
   maxDifferences = 1000,
   measurements?: ComparisonMeasurements,
   periodicExhaustionOrder: PeriodicExhaustionOrder = new WeakMap(),
-  periodicReplay?: { cursor: PeriodicConditionCursor; group: number; firstOffset: bigint },
+  periodicReplay?: {
+    cursor: PeriodicConditionCursor;
+    initialCursor: InitialPeriodicCursor;
+    group: number;
+    firstOffset: bigint;
+    lastOffset: bigint;
+  },
 ) {
   const referenceScale = femtosecondsPerTick(reference.meta.scale);
   const candidateScale = femtosecondsPerTick(candidate.meta.scale);
@@ -4947,7 +5111,6 @@ async function* planWaveformGroup(
           let closes: bigint | undefined;
           if (through <= end) return {};
           for await (const edge of conditionEvents(rule, source, scale, compiled, delays, end, through, operation)) {
-            if (edge.time <= end) continue;
             if (!edge.active) closes = edge.time;
             else if (closes !== undefined) return { closes, opens: edge.time };
           }
@@ -5397,7 +5560,7 @@ async function* planWaveformGroup(
     }));
     if (timing.some(samples => samples?.truncated))
       throw Error("Combined trigger clock history exceeds 100000 samples.");
-    return Promise.all(windows.map(async ({ start, end }, index) => {
+    return Promise.all(windows.map(async ({ start, end, requestedStart }, index) => {
       const filter = filteredSide === undefined ? undefined : triggers[filteredSide];
       let accepted: ReadonlySet<bigint> | undefined;
       if (filteredSide !== undefined && filter && "periodFs" in filter) {
@@ -5465,6 +5628,22 @@ async function* planWaveformGroup(
       const emptyClockSide = retainedPoints?.length === 0 ? filteredSide : undefined;
       const continuouslyEnabled = conditions.every(gates =>
         gates.length === 1 && gates[0].start === start && gates[0].end === end);
+      const periods = unequal && [BigInt(unequal.reference.periodFs), BigInt(unequal.candidate.periodFs)] as const;
+      const widths = unequal && [BigInt(unequal.reference.widthFs!), BigInt(unequal.candidate.widthFs!)] as const;
+      const selectedOpening = requestedStart === undefined ? start : BigInt(requestedStart);
+      const shortShift = offset < 0n ? -offset : offset;
+      const opensAtSelection = widths && shortShift < min(...widths) &&
+        conditions.every((gates, side) => gates.length === 1 && gates[0].end === end &&
+          gates[0].start === max(start, selectedOpening + offsets[side]));
+      const tails = unequal && (continuouslyEnabled || opensAtSelection)
+        ? await Promise.all(enable.conditionAfterSelection.map(read => read())) : undefined;
+      const openings = unequal && tails ? await Promise.all(enable.openingBeforeSelection.map(open => open())) : undefined;
+      const initialPeriods = periods && widths && openings && opensAtSelection &&
+        tails?.every(tail => tail.closes === undefined) &&
+        openings.every((opening, side) =>
+          (conditions[side][0].start > start ? conditions[side][0].start : opening) === selectedOpening + offsets[side])
+        ? { origin: selectedOpening, periods, widths, delayed: selectedOpening > enable.recordedStarts[0] }
+        : undefined;
       let unequalPeriods: {
         windows: TimeWindow[];
         exhaustion?: ReturnType<typeof strobeExhaustion>;
@@ -5474,18 +5653,15 @@ async function* planWaveformGroup(
         openings: readonly [bigint, bigint];
         tails: FutureCondition[];
       } | undefined;
-      if (unequal && continuouslyEnabled && enable.traces.every(trace => trace.at(-1)?.active)) {
+      if (periods && widths && openings && tails && continuouslyEnabled && (enable.traces.every(trace => trace.at(-1)?.active) ||
+          tails.every(tail => tail.opens !== undefined))) {
         const [golden, secondary] = unfiltered.map(strobe => strobe.points);
-        const widths = [BigInt(unequal.reference.widthFs!), BigInt(unequal.candidate.widthFs!)] as const;
         const intervals = pairPeriodicWindows(golden, secondary, ...widths, end);
         const side = golden.length < secondary.length ? 0 : 1;
-        const [referenceOpening, candidateOpening] = await Promise.all(enable.openingBeforeSelection.map(open => open()));
-        const openings = [referenceOpening, candidateOpening] as const;
-        const tails = await Promise.all(enable.conditionAfterSelection.map(read => read()));
         const exhaustion = golden.length === secondary.length ? undefined
           : strobeExhaustion(side, openings[side], end);
         unequalPeriods = { windows: intervals, exhaustion, secondaryClose: min(end, secondary.at(-1)! + widths[1]),
-          periods: [BigInt(unequal.reference.periodFs), BigInt(unequal.candidate.periodFs)], widths, openings, tails };
+          periods, widths, openings: [openings[0], openings[1]], tails };
       }
       let narrowClock: {
         windows: TimeWindow[];
@@ -5919,7 +6095,7 @@ async function* planWaveformGroup(
       const earlyEnabledClock = offset === 0n && alignedPrefix && filteredSide !== undefined &&
         interruptions.every(changes => !changes.size || start === 0n && changes.size === 1 && changes.has(start))
         ? earlyEnabledClockPlan(unfiltered, conditions, filteredSide, accepted!, start, end) : undefined;
-      if (!matchingPoints && !unequalPeriods && !clockTail && !sparseClock && !alternatingClock && !retainedAlternatingClock &&
+      if (!matchingPoints && !initialPeriods && !unequalPeriods && !clockTail && !sparseClock && !alternatingClock && !retainedAlternatingClock &&
           !lateEnabledClock && !earlyEnabledClock && !separatedClock && !narrowClock &&
           !overlappingClockTail && !pairedEnabledWindows && !laggingEnabledClock && !leadingEnabledClock &&
           emptyClockSide === undefined && mutedClockSide === undefined &&
@@ -6130,7 +6306,7 @@ async function* planWaveformGroup(
         rules.every(rule => "periodFs" in rule && BigInt(rule.widthFs ?? "0") > 0n) &&
         conditions[0][0].start === conditions[1][0].start && conditions[0][0].end === conditions[1][0].end &&
         conditions[0][0].end < end ? conditions[0][0].end : undefined;
-      if (shiftedWindows || disjoint || disjointExhaustion) {
+      if (initialPeriods || shiftedWindows || disjoint || disjointExhaustion) {
         // The retained clock windows are compared separately below.
       } else if (empty !== undefined && isolatedEnables[empty] !== undefined) {
         const at = isolatedEnables[empty]!;
@@ -6192,7 +6368,7 @@ async function* planWaveformGroup(
         closingTimes: orderedClosing ? [conditions[0][0].end, conditions[1][0].end] as const : undefined,
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
-        sharedEnables, clockComparisonWindows, exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods,
+        sharedEnables, clockComparisonWindows, exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
         discarded, disjoint, disjointSampleTimes, filteredSide, shiftedWindows,
         skippedWindows, extendedStarts, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
         separatedClock, narrowClock,
@@ -6264,6 +6440,7 @@ async function* planWaveformGroup(
     ? windows.filter(needsStrobeDuration).length : 0;
   const groupOptions = options;
   const periodicConditionCursor = periodicReplay?.cursor ?? new Map();
+  const initialPeriodicCursor: InitialPeriodicCursor = periodicReplay?.initialCursor ?? new Map();
   if (windows.length)
     for (const [pair, names] of mapping.pairs.entries()) {
       operation.throwIfAborted();
@@ -6822,12 +6999,12 @@ async function* planWaveformGroup(
             shiftedWindows, skippedWindows,
             extendedStarts, exhaustedClockLags, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
             separatedClock, narrowClock, overlappingClockTail, pairedEnabledWindows, laggingEnabledClock,
-            leadingEnabledClock, unequalPeriods, terminalPeriodicOpening } = strobe;
+            leadingEnabledClock, unequalPeriods, initialPeriods, terminalPeriodicOpening } = strobe;
           const unequalExhaustion = unequalPeriods?.exhaustion;
           const cursorKey = `${start}/${end}`;
           const cursor = unequalPeriods && periodicConditionCursor.get(cursorKey);
           const periodicGroup = periodicReplay?.group ?? 0;
-          if (unequalPeriods && unequalPeriods.openings[0] === start &&
+          if (!initialPeriods && unequalPeriods && unequalPeriods.openings[0] === start &&
               (unequalPeriods.periods[0] > unequalPeriods.periods[1] ||
                 periodicReplay && periodicReplay.firstOffset !== offset)) {
             issues.push({ pair, reason: "Unequal periodic comparison at the original gate opening requires Verdi nCompare." });
@@ -6844,7 +7021,7 @@ async function* planWaveformGroup(
             conditionExhaustions.push(row);
           };
           const reopenedCursor = cursor?.reopened;
-          if (cursor && !reopenedCursor && !cursor.selectionConsumed && (sameShift || cursor.side === "reference" || cursor.tail !== "none")) {
+          if (!initialPeriods && cursor && !reopenedCursor && !cursor.selectionConsumed && (sameShift || cursor.side === "reference" || cursor.tail !== "none")) {
             // A later pair retains the exhausted condition at the selection
             // opening. Pending data consumes the rest of its shift group.
             if (cursor.tail === "unresolved" && (sameShift || cursor.side === "candidate")) {
@@ -6878,7 +7055,7 @@ async function* planWaveformGroup(
             }
             periodicConditionCursor.set(cursorKey, { offset, side, group: periodicGroup, tail });
           };
-          if (exhausted && !heldSpan && !reopenedClockPulses) {
+          if (!initialPeriods && exhausted && !heldSpan && !reopenedClockPulses) {
             conditionExhaustions.push({ pair, ...windowIdentity, ...exhausted });
             break;
           }
@@ -6914,11 +7091,420 @@ async function* planWaveformGroup(
           const sampleAt = (time: bigint) => Promise.all(([0, 1] as const).map(side =>
             heldValue(valueChanges(physicalEvents(sources[side], signals[side], time, time,
               scales[side], offsets[side], operation, false)))));
+          if (initialPeriods) {
+            const { origin, periods: [golden, secondary], widths: [goldenWidth, secondaryWidth], delayed } = initialPeriods;
+            const openingKey = `${origin}/${end}`;
+            const state = initialPeriodicCursor.get(openingKey) ?? {
+              pairs: 0, firstOffset: offset, firstMismatch: false, advancedPending: false,
+            };
+            initialPeriodicCursor.set(openingKey, state);
+            const ordinal = state.pairs++;
+            const first = ordinal === 0;
+            const mixedShift = periodicReplay !== undefined && periodicReplay.firstOffset !== periodicReplay.lastOffset;
+            const secondarySlower = golden < secondary;
+            const mixedPositiveAtStart = !delayed && mixedShift && state.firstOffset > 0n &&
+              periodicReplay!.lastOffset === 0n;
+            const phase = delayed ? origin : max(origin, origin + offset);
+            const lastGolden = (end - phase) / golden;
+            const lastSecondary = (end - phase) / secondary;
+            const fasterOrdinal = max(lastGolden, lastSecondary);
+            const slowerOrdinal = min(lastGolden, lastSecondary);
+            const exhaustedInitial = lastGolden !== lastSecondary;
+            const equalShiftedSchedules = !exhaustedInitial && offset !== 0n && lastGolden > 0n;
+            let side: 0 | 1 = secondarySlower ? 1 : 0;
+            let cursorStart = origin + offsets[side];
+            if (secondarySlower && mixedShift && offset < 0n ||
+                secondarySlower && delayed && !first && offset > 0n && lastSecondary > 0n) {
+              side = 0;
+              cursorStart = origin;
+            } else if (secondarySlower && !first && offset < 0n) {
+              cursorStart = origin;
+            } else if (!secondarySlower && !delayed && (!first || mixedPositiveAtStart) && offset > 0n) {
+              cursorStart += offset;
+            }
+            const shiftedExhaustion = strobeExhaustion(side, cursorStart, end);
+            const exhaustion = { pair, ...windowIdentity, ...shiftedExhaustion };
+            const reverseTies = delayed && !(secondarySlower && !mixedShift && offset < 0n) ||
+              secondarySlower && !first && !mixedShift && offset < 0n;
+            periodicExhaustionOrder.set(exhaustion, { offset, retained: false,
+              openingAfterRecordingStart: delayed, openingOrder: mixedPositiveAtStart || reverseTies ? -ordinal : ordinal });
+
+            const histories = await cycleHistories(offset < 0n ? -offset : offset);
+            const [left, right] = histories;
+            if (!left || !right) {
+              if (exhaustedInitial) conditionExhaustions.push(exhaustion);
+              issues.push({ pair, reason: "The initial unequal periodic condition needs additional signal history." });
+              if (exhaustedInitial) break;
+              continue;
+            }
+            const peerChanges = (history: CycleHistory) => history.transitions.some(change => change.time <= end);
+            const sameHeldValue = !peerChanges(left) && !peerChanges(right) && sameValue(left.initial, right.initial, options);
+            const pending = sameHeldValue &&
+              left.transitions[0] && right.transitions[0]?.time === left.transitions[0].time + offset &&
+              sameValue(left.transitions[0].value, right.transitions[0].value, options) &&
+              !sameValue(right.initial, right.transitions[0].value, options) ? right.transitions[0] : undefined;
+            const sample = cycleValueAt;
+            const pairedLimit = lastSecondary;
+            const recordPending = (at: bigint, close: bigint, next: NonNullable<typeof pending>) => {
+              const row = recordHeld(at, close, [sample(left, at), next.value]);
+              if (row) row.nativeOutOfWindowValues = [{
+                side: "candidate", anchorFs: String(at - offset), anchorValue: sample(right, at),
+                reportedValue: next.value, windowEndFs: String(end - offset), recordedFs: String(next.time - offset),
+              }];
+            };
+            const goldenCycles = (end - origin) / golden;
+            const candidateCycles = (end - origin) / secondary;
+            // With a faster candidate, the recording boundary keeps the
+            // shifted reference opening and the peer's unshifted range end.
+            if (mixedShift && sameHeldValue && state.firstOffset > 0n && !delayed &&
+                goldenCycles < candidateCycles && candidateCycles <= 6n) {
+              const peerEnd = end - origin - periodicReplay!.lastOffset;
+              if (first || periodicReplay!.lastOffset <= 0n || peerEnd / secondary > peerEnd / golden) {
+                const at = first ? origin + offset : origin;
+                const row = { pair, ...windowIdentity, ...strobeExhaustion(0, at, end) };
+                periodicExhaustionOrder.set(row, { offset, retained: true, openingAfterRecordingStart: false });
+                conditionExhaustions.push(row);
+                break;
+              }
+              continue;
+            }
+            if (mixedShift && sameHeldValue && state.firstOffset > 0n && !delayed &&
+                goldenCycles > candidateCycles && goldenCycles <= 6n) {
+              const smallerShift = periodicReplay!.lastOffset;
+              const length = end - origin;
+              const peerEnd = length - max(0n, smallerShift);
+              const bothReachSameOrdinal = peerEnd / golden === peerEnd / secondary;
+              if (bothReachSameOrdinal) {
+                if (first) {
+                  const row = { pair, ...windowIdentity, ...strobeExhaustion(0, origin + offset, end) };
+                  periodicExhaustionOrder.set(row, { offset, retained: true, openingAfterRecordingStart: false });
+                  conditionExhaustions.push(row);
+                }
+                break;
+              }
+              const primaryClipped = length - state.firstOffset < goldenCycles * golden;
+              const needsPrimary = goldenCycles > 2n || !primaryClipped;
+              if (!first || needsPrimary) {
+                const retainsStart = first && goldenCycles === 1n && smallerShift < 0n;
+                const at = origin + offset + (retainsStart ? offset : 0n);
+                const row = { pair, ...windowIdentity, ...strobeExhaustion(1, at, end) };
+                periodicExhaustionOrder.set(row, { offset, retained: true, openingAfterRecordingStart: false,
+                  openingOrder: -ordinal });
+                conditionExhaustions.push(row);
+              }
+              const next = right.transitions[0];
+              if (first && next) {
+                if (goldenCycles === 2n && smallerShift < 0n) {
+                  const at = origin + offset + golden;
+                  const close = primaryClipped ? at + goldenWidth : origin + secondary + secondaryWidth + 2n * offset;
+                  recordPending(at, close, next);
+                } else if (goldenCycles >= 4n) {
+                  const advanced = (length - secondary) / (2n * secondary);
+                  const close = origin + offset + (advanced + 2n) * golden + goldenWidth;
+                  recordPending(origin + offset + 2n * golden, close, next);
+                }
+              }
+              break;
+            }
+            if (mixedShift && goldenCycles === candidateCycles && goldenCycles <= 4n) {
+              const exhaustedAtRecordingStart = !delayed && first && state.firstOffset > 0n;
+              const singleAperture = goldenCycles === 1n;
+              const changingApertures = !sameHeldValue && !singleAperture && !exhaustedAtRecordingStart &&
+                goldenWidth === secondaryWidth
+                ? compareInitialPeriodicChanges([left, right], {
+                  origin, start, end, golden, secondary, width: goldenWidth, offset,
+                  firstOffset: state.firstOffset, first, delayed,
+                }, options)
+                : undefined;
+              if (!sameHeldValue && !exhaustedAtRecordingStart && !singleAperture && !changingApertures) {
+                issues.push({ pair, reason: "Mixed shifts with changing data at the first unequal periodic gate require Verdi nCompare." });
+                continue;
+              }
+              const smallerShift = periodicReplay!.lastOffset;
+              const slowerPeriod = max(golden, secondary);
+              const clippedPeer = smallerShift > 0n &&
+                (end - origin - smallerShift) / slowerPeriod < goldenCycles;
+              const referenceReachedNextWindow = !secondarySlower && offset === 0n &&
+                (end - origin + state.firstOffset) / secondary > candidateCycles;
+              const retainedReference = !first && goldenCycles >= 2n && offset !== 0n;
+              // At recording start a positive shift exhausts the reference
+              // cursor. If the peer's closing aperture is also clipped, the
+              // report keeps one exhaustion row for each shift group.
+              const recordingStartExhausted = !delayed && state.firstOffset > 0n && (first || clippedPeer);
+              const side: 0 | 1 = recordingStartExhausted && secondarySlower && clippedPeer ? 1 : 0;
+              const reportAt = recordingStartExhausted ?
+                origin + (side === 1 || first ? offset : 0n) :
+                (delayed || state.firstOffset === 0n) && (retainedReference || delayed && referenceReachedNextWindow)
+                  ? origin : undefined;
+              const compareRetainedApertures = !sameHeldValue && singleAperture && delayed && !first && offset === 0n;
+              if (reportAt !== undefined) {
+                const row = { pair, ...windowIdentity, ...strobeExhaustion(side, reportAt, end) };
+                periodicExhaustionOrder.set(row, { offset, retained: true, openingAfterRecordingStart: delayed,
+                  openingOrder: -ordinal });
+                conditionExhaustions.push(row);
+                if (!compareRetainedApertures && !changingApertures) break;
+              }
+              if (changingApertures) {
+                for (const { start, end: close, values, pending } of changingApertures) {
+                  const row = recordHeld(start, close, values);
+                  if (!row) continue;
+                  if (!pending) {
+                    row.referenceSampleFs = row.startFs;
+                    row.candidateSampleFs = row.candidateStartFs;
+                    continue;
+                  }
+                  const { side, change } = pending;
+                  row.nativeOutOfWindowValues = [{
+                    side: side === 0 ? "reference" : "candidate", anchorFs: String(start - offsets[side]),
+                    anchorValue: sample(side === 0 ? left : right, start), reportedValue: change.value,
+                    windowEndFs: String(end - offsets[side]), recordedFs: String(change.time - offsets[side]),
+                  }];
+                }
+                if (reportAt !== undefined) break;
+                continue;
+              }
+              if (!sameHeldValue && singleAperture) {
+                const peerClip = delayed && !first && offset === 0n ? max(0n, state.firstOffset) : 0n;
+                const peerEnd = end - peerClip;
+                const transitions = [...left.transitions, ...right.transitions]
+                  .map(change => change.time).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+                const recordApertureMismatch = (at: bigint, stop: bigint, values: [string, string]) => {
+                  const row = recordHeld(at, stop, values);
+                  if (row) {
+                    row.referenceSampleFs = row.startFs;
+                    row.candidateSampleFs = row.candidateStartFs;
+                  }
+                };
+                for (const cycle of [0n, 1n]) {
+                  const opening = max(start, origin + cycle * golden);
+                  const apertureEnd = min(origin + cycle * golden + goldenWidth,
+                    origin + cycle * secondary + secondaryWidth);
+                  const clippedAperture = cycle === 0n || !secondarySlower;
+                  const close = min(peerEnd, clippedAperture ? apertureEnd - peerClip : apertureEnd);
+                  if (opening > end || opening === close) continue;
+                  // A clipped aperture can retain its opening value even
+                  // when the peer's range ends before that opening.
+                  if (opening > close) {
+                    recordApertureMismatch(opening, close, [sample(left, opening), sample(right, opening)]);
+                    continue;
+                  }
+                  let mismatch: { at: bigint; values: [string, string] } | undefined;
+                  const points = [opening, ...new Set(transitions.filter(time => opening < time && time < close))];
+                  for (const at of points) {
+                    const values: [string, string] = [sample(left, at), sample(right, at)];
+                    if (!sameValue(values[0], values[1], options)) mismatch ??= { at, values };
+                    else if (mismatch) {
+                      recordApertureMismatch(mismatch.at, at, mismatch.values);
+                      mismatch = undefined;
+                    }
+                  }
+                  if (mismatch) recordApertureMismatch(mismatch.at, close, mismatch.values);
+                }
+                if (reportAt !== undefined) break;
+                continue;
+              }
+              const next = right.transitions[0];
+              if (delayed && offset > 0n && next && goldenCycles > 0n) {
+                const at = origin + golden;
+                const fasterWidth = secondarySlower ? goldenWidth : secondaryWidth;
+                const peerEnd = end - (state.firstOffset - offset);
+                const lastAperture = origin + goldenCycles * min(golden, secondary) + fasterWidth;
+                const retainedOpening = origin + goldenCycles * golden;
+                const resumesAfterClose = !secondarySlower && goldenCycles === 4n &&
+                  retainedOpening <= peerEnd && retainedOpening > lastAperture;
+                const close = resumesAfterClose ? lastAperture - secondary : min(peerEnd, lastAperture);
+                if (at < close || !first && at <= end && close < at) recordPending(at, close, next);
+                if (resumesAfterClose) recordPending(retainedOpening, lastAperture, next);
+              }
+              continue;
+            }
+            if (equalShiftedSchedules) {
+              if (mixedShift || !sameHeldValue) {
+                issues.push({ pair, reason: "Changing values or shifts in equal-length periodic schedules require Verdi nCompare." });
+                continue;
+              }
+              // The first signal pair consumes the aligned apertures. After
+              // two cycles a peer can report exhaustion on the displaced side.
+              const consumed = lastGolden >= 2n;
+              if (consumed && !first) {
+                const exhaustedSide = offset < 0n ? 1 : 0;
+                const at = offset > 0n && !delayed ? phase : origin;
+                const row = { pair, ...windowIdentity, ...strobeExhaustion(exhaustedSide, at, end) };
+                periodicExhaustionOrder.set(row, { offset, retained: true, openingAfterRecordingStart: delayed,
+                  openingOrder: -ordinal });
+                conditionExhaustions.push(row);
+                break;
+              }
+              if (delayed && offset > 0n) {
+                // The candidate can supply its next value after the selection.
+                // Its reported interval ends at the faster side's last close.
+                const at = origin + golden;
+                const faster = min(golden, secondary);
+                const fasterWidth = secondarySlower ? goldenWidth : secondaryWidth;
+                const close = min(end, origin + lastGolden * faster + fasterWidth);
+                const next = right.transitions[0];
+                if (next && at < close) recordPending(at, close, next);
+              }
+              continue;
+            }
+            const shortMixedAfterGate = mixedShift && delayed && state.firstOffset > 0n && sameHeldValue &&
+              fasterOrdinal >= 1n && fasterOrdinal <= 6n;
+            if (shortMixedAfterGate && exhaustedInitial) {
+              const oddOrdinal = fasterOrdinal % 2n === 1n;
+              const reachesPeer = (end - origin + state.firstOffset) / secondary > candidateCycles;
+              if (first || !secondarySlower && (offset !== 0n || oddOrdinal)) {
+                conditionExhaustions.push(exhaustion);
+              } else if (secondarySlower) {
+                const retainsCandidate = fasterOrdinal === 1n && (offset < 0n || end === origin + golden) ||
+                  offset === 0n && oddOrdinal && !reachesPeer &&
+                    (fasterOrdinal >= 5n || end - origin - fasterOrdinal * golden <= state.firstOffset);
+                if (retainsCandidate || offset !== 0n && fasterOrdinal >= 4n || offset === 0n && !oddOrdinal && reachesPeer) {
+                  const side = retainsCandidate ? 1 : 0;
+                  const row = { pair, ...windowIdentity, ...strobeExhaustion(side, origin + offsets[side], end) };
+                  periodicExhaustionOrder.set(row, { offset, retained: true, openingAfterRecordingStart: true,
+                    openingOrder: -ordinal });
+                  conditionExhaustions.push(row);
+                }
+              }
+              const next = right.transitions[0];
+              // A zero or earlier shift in the later group inherits the
+              // exhaustion without sampling the pending candidate value.
+              if (first && next && fasterOrdinal > 1n) {
+                const at = origin + golden;
+                const close = min(end, !secondarySlower && fasterOrdinal >= 4n ?
+                  origin + 3n * secondary + secondaryWidth :
+                  origin + slowerOrdinal * max(golden, secondary) + (secondarySlower ? goldenWidth : secondaryWidth));
+                if (at < close) recordPending(at, close, next);
+                if (!secondarySlower && fasterOrdinal >= 5n) {
+                  const resumedOpening = origin + 4n * golden;
+                  const resumedApertureEnd = fasterOrdinal === 5n
+                    ? resumedOpening + goldenWidth : origin + 5n * secondary + secondaryWidth;
+                  const resumedClose = min(end, resumedApertureEnd);
+                  if (resumedOpening < resumedClose) recordPending(resumedOpening, resumedClose, next);
+                }
+              }
+              break;
+            }
+            const shortShifted = exhaustedInitial && !mixedShift && offset !== 0n && sameHeldValue && fasterOrdinal <= 4n;
+            if (shortShifted && !first &&
+                (fasterOrdinal === 2n && (secondarySlower && offset < 0n || !secondarySlower && !delayed && offset > 0n) ||
+                  delayed && secondarySlower && offset > 0n && fasterOrdinal >= 2n && fasterOrdinal < 4n)) {
+              // The opening already belongs to the preceding signal pair.
+              continue;
+            }
+            if (exhaustedInitial) conditionExhaustions.push(exhaustion);
+            if (shortShifted && delayed && offset > 0n) {
+              const next = right.transitions[0];
+              if (next && fasterOrdinal >= 2n && (first || !secondarySlower && slowerOrdinal === 1n)) {
+                const at = origin + golden;
+                const closingPeriod = !secondarySlower && slowerOrdinal >= 3n ? secondary : max(golden, secondary);
+                const closingWidth = secondarySlower ? goldenWidth : secondaryWidth;
+                const close = min(end, origin + slowerOrdinal * closingPeriod + closingWidth);
+                if (at < close) recordPending(at, close, next);
+              }
+              break;
+            }
+            if (secondarySlower && !delayed && offset > 0n && pending) {
+              if (pairedLimit < 3n) {
+                if (exhaustedInitial) break;
+                continue;
+              }
+              if (mixedShift || !first && !state.firstMismatch) {
+                const advanced = (end - (mixedShift ? origin : phase) - secondary) / (2n * secondary);
+                const close = phase + (advanced + 2n) * golden + goldenWidth;
+                recordPending(phase + 2n * golden, close, pending);
+              }
+              if (exhaustedInitial) break;
+              continue;
+            }
+            if (first && pending && offset > 0n && delayed && lastGolden > 0n && lastSecondary > 0n) {
+              state.advancedPending = true;
+              if (secondarySlower) {
+                recordPending(phase + golden, phase + (pairedLimit + 1n) * golden + goldenWidth, pending);
+              } else {
+                for (let index = 1n; phase + index * golden <= end; index = index === 1n ? 4n : index + 2n) {
+                  const close = phase + (index === 1n ? 3n : index + 1n) * secondary + secondaryWidth;
+                  recordPending(phase + index * golden, close, pending);
+                }
+              }
+              if (exhaustedInitial) break;
+              continue;
+            }
+            if (!secondarySlower && mixedPositiveAtStart && offset > 0n ||
+                !first && !delayed && !mixedShift && state.firstOffset > 0n && !state.firstMismatch ||
+                !first && secondarySlower && !mixedShift && offset < 0n) {
+              if (exhaustedInitial) break;
+              continue;
+            }
+            const shiftOnFasterReference = secondarySlower && offset > 0n;
+            const retainedUnshifted = !first && secondarySlower && mixedShift && offset < 0n;
+            const retainedShifted = shiftOnFasterReference && state.advancedPending;
+            const openings = new Set<bigint>();
+            if (shiftOnFasterReference && !delayed && first) {
+              const change = left.transitions[0]?.time;
+              const firstReference = change === undefined ? undefined : phase + (change - phase + golden - 1n) / golden * golden;
+              // The reference can change between paired samples before the candidate pulse reaches the next one.
+              if (change !== undefined && firstReference !== undefined && change > phase && change % golden !== origin % golden &&
+                  firstReference - change > offset && (firstReference - phase) / golden <= pairedLimit)
+                openings.add(change);
+            }
+            for (let at = phase; at <= end; at += golden) openings.add(at);
+            let lastMismatch: bigint | undefined;
+            let referenceChangedFirst = false;
+            for (const at of openings) {
+              operation.throwIfAborted();
+              const index = (at - phase) / golden;
+              if (at < start || secondarySlower && !retainedUnshifted && !retainedShifted && index > pairedLimit) continue;
+              const values = [sample(left, at), sample(right, at)];
+              if (sameValue(values[0], values[1], options)) continue;
+              let close = min(end, at + goldenWidth);
+              if (shiftOnFasterReference && (at - phase) % golden !== 0n)
+                close = min(close, at + offset);
+              if (shiftOnFasterReference && values.includes(left.initial)) {
+                const settles = (values[0] === left.initial ? right : left).transitions.find(change => change.time > at);
+                if (settles?.value === left.initial) close = min(close, settles.time);
+              }
+              if (retainedUnshifted || retainedShifted) {
+                const advanced = (end - phase - (retainedUnshifted ? secondary : 0n)) / (2n * secondary);
+                close = min(close, phase + (index - advanced) * secondary + secondaryWidth);
+              }
+              if (!secondarySlower) {
+                const count = (end - origin) / golden;
+                let peer = index + 1n;
+                if (!first && !state.firstMismatch) {
+                  if (offset < 0n || state.advancedPending && state.firstOffset === offset) peer -= count / 2n;
+                  else if (state.advancedPending) peer++;
+                  else if (offset === 0n && !mixedShift) peer += count % 2n;
+                }
+                close = min(close, phase + peer * secondary + secondaryWidth -
+                  (state.advancedPending && state.firstOffset !== offset ? state.firstOffset : 0n));
+              }
+              const row = recordHeld(at, close, values);
+              if (row) {
+                row.referenceSampleFs = row.startFs;
+                row.candidateSampleFs = row.candidateStartFs;
+                if (first) state.firstMismatch = true;
+                lastMismatch = at;
+                referenceChangedFirst = values[0] !== left.initial;
+              }
+            }
+            if (shiftOnFasterReference && first && lastMismatch !== undefined && (!delayed || referenceChangedFirst)) {
+              const next = right.transitions.find(change => change.time > end);
+              const anchor = phase + ((lastMismatch - phase) / golden + 2n) * golden;
+              const close = phase + (pairedLimit + 1n) * golden + goldenWidth;
+              if (next && anchor + golden <= close) recordPending(anchor, close, next);
+            }
+            if (exhaustedInitial) break;
+            continue;
+          }
           if (reopenedCursor && unequalPeriods) {
-            const side = reopenedCursor.side;
-            if (unequalExhaustion) addPeriodicExhaustion(strobeExhaustion(side, reopenedCursor.time, end), true);
-            if (reopenedCursor.sample !== undefined) {
-              const time = max(...unequalPeriods.tails.map(tail => tail.opens ?? reopenedCursor.sample!) as [bigint, bigint]);
+            const { side, sample } = reopenedCursor;
+            const time = reopenedCursor.atReopen ? unequalPeriods.tails[side].opens ?? start : start;
+            if (unequalExhaustion || reopenedCursor.emitWithoutExhaustion)
+              addPeriodicExhaustion(strobeExhaustion(side, time, end), true);
+            if (sample !== undefined) {
+              const [left, right] = unequalPeriods.tails;
+              const time = max(left.opens ?? sample, right.opens ?? sample);
               const values = await sampleAt(time);
               const row = recordHeld(time, end, values);
               if (row) {
@@ -7938,11 +8524,11 @@ async function* planWaveformGroup(
               const { anchor, limits, shiftedSide } = reopenCycle;
               const next = reopenCycle.next[shiftedSide]!;
               const values = unequalHistories.map(history => history!.initial);
-              const anchorValue = values[shiftedSide];
+              const anchorValue = (await sampleAt(anchor))[shiftedSide];
               values[shiftedSide] = next.value;
               for (const stop of limits) {
                 const row = recordHeld(anchor, stop, values);
-                if (row) row.nativeOutOfWindowValues = [{
+                if (row && anchorValue !== undefined) row.nativeOutOfWindowValues = [{
                   side: shiftedSide === 0 ? "reference" : "candidate",
                   anchorFs: String(anchor - offsets[shiftedSide]), anchorValue, reportedValue: next.value,
                   windowEndFs: String(end - offsets[shiftedSide]), recordedFs: String(next.time - offsets[shiftedSide]),
@@ -8053,7 +8639,7 @@ async function* planWaveformGroup(
             }
             periodicConditionCursor.set(cursorKey, {
               offset, side: reopenCycle.peer.side === 0 ? "reference" : "candidate", group: periodicGroup, tail: "none",
-              reopened: { ...reopenCycle.peer, sample: reopenCycle.staticPair ? reopenCycle.anchor : undefined },
+              reopened: reopenCycle.peer,
             });
             break;
           }
@@ -8960,10 +9546,12 @@ export async function compareWaveforms(
     // order so pair IDs and navigation stay associated with the input rule.
     indices.sort((a, b) => offsetFor(a) === offsetFor(b) ? a - b : offsetFor(a) > offsetFor(b) ? -1 : 1);
     const cursor: PeriodicConditionCursor = new Map();
+    const initialCursor: InitialPeriodicCursor = new Map();
     const firstOffset = offsetFor(indices[0]);
+    const lastOffset = offsetFor(indices.at(-1)!);
     for (const index of indices) {
       const plan = planWaveformGroup(reference, candidate, settings[index], operation, maxDifferences,
-        groupMeasurements?.[index], periodicExhaustionOrder, { cursor, group: index, firstOffset });
+        groupMeasurements?.[index], periodicExhaustionOrder, { cursor, initialCursor, group: index, firstOffset, lastOffset });
       await plan.next();
       periodicResults.set(index, await finishWaveformGroup(plan, "independent"));
     }

@@ -463,7 +463,7 @@ export async function traceComparisonDivergence(
       const outOfWindow = seed.nativeOutOfWindowValues?.find(value => value.side === side);
       if (outOfWindow) {
         issues.push({ side, reason: "The waveform holds " + outOfWindow.anchorValue +
-          " at the report anchor and next changes to the reported value " + outOfWindow.reportedValue +
+          " at the report anchor. The first change after the selection records the reported value " + outOfWindow.reportedValue +
           " at " + outOfWindow.recordedFs + " fs after the comparison window." });
         return [];
       }

@@ -166,8 +166,17 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
           readBounded(differences, () => {
             const [start, candidateStart, duration, candidateDuration] = fields.slice(0, 4).map(time);
             const pair = registerPair(signalName(fields[4]), signalName(fields[5]), fields[6], fields[7], fields[8]);
-            const window = options.get(fields[6])?.windows.find(({ reference }) =>
+            const windows = options.get(fields[6])?.windows;
+            let window = windows?.find(({ reference }) =>
               start >= BigInt(reference.startFs) && start <= BigInt(reference.endFs))?.index;
+            if (window === undefined && duration < 0n && candidateDuration < 0n) {
+              // Gate-restart mismatches can begin after their comparison range.
+              const endingWithin = ({ startFs, endFs }: Range, end: bigint, anchor: bigint) =>
+                end >= BigInt(startFs) && end <= BigInt(endFs) && anchor > BigInt(endFs);
+              const matches = windows?.filter(item => endingWithin(item.reference, start + duration, start) &&
+                item.candidate && endingWithin(item.candidate, candidateStart + candidateDuration, candidateStart));
+              if (matches?.length === 1) window = matches[0].index;
+            }
             return {
               pair, window, nativeCode: Number(code) as 510 | 511 | 512 | 513,
               startFs: String(start), endFsExclusive: String(start + duration),
@@ -213,10 +222,15 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
     const startFs = String(instant);
     const endFs = String(instant + oneSidedTime(width, printedScale, scales[ordinal]));
     const startTick = String(instant / scales[ordinal]);
-    const window = options.get(option)?.windows.find(item => {
+    const windows = options.get(option)?.windows;
+    let window = windows?.find(item => {
       const bounds = item[side]!;
       return instant >= BigInt(bounds.startFs) && instant <= BigInt(bounds.endFs);
     })?.index;
+    if (window === undefined && code === "533" && BigInt(endFs) < instant) {
+      const matches = windows?.filter(item => item[side]?.endFs === endFs);
+      if (matches?.length === 1) window = matches[0].index;
+    }
     if (code === "533") conditionExhaustions.push({ pair, side, window, startFs, endFs, startTick });
     else stabilityViolations.push({ pair, side, window, startFs, endFs, startTick,
       kind: code === "530" ? "setup" : code === "531" ? "hold" : "cycle" });

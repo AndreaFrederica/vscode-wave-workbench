@@ -219,6 +219,15 @@ export function createComparisonRunner(
 
   async function runNativeReport(filename: string, signal: AbortSignal, limit?: number): Promise<ComparisonResult> {
     const result = await readNCompareReport(filename, signal, limit);
+    // Signed rows after a gate restart may reference values outside their
+    // selection, including a change at the report anchor itself.
+    const reopenedRows = result.differences.filter(row => {
+      if (row.nativeCode !== 510 || BigInt(row.endFsExclusive) >= BigInt(row.startFs)) return false;
+      const settings = comparisonSettingsFor(result, row.pair);
+      const end = settings.windows?.find(window => window.index === row.window)?.reference.endFs;
+      return end !== undefined && BigInt(row.startFs) > BigInt(end);
+    });
+    await inspectNativeOutOfWindowValues(result, reopenedRows, signal);
     const rows = result.differences.filter(row => row.nativeCode === 510 &&
       result.groups?.[row.pair]?.digitalSampling === "ordered");
     if (!rows.length) return result;
