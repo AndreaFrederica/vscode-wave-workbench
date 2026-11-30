@@ -2646,6 +2646,221 @@ test("VCS fixed object captures a later cross-module alias and restores through 
   assert.deepEqual(samples(member, bits), [["5", 8], ["6", 10]]);
 });
 
+test("VCS fixed object follows collection and active task aliases across checkpoints", {
+  skip: !process.env.WAVE_TEST_VCS_FIXED_OBJECT_CONTAINER,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-fixed-object-container-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_FIXED_OBJECT_CONTAINER });
+  await session.request("configurationDone", {});
+  const move = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const handle = "container_tb.watched";
+  await move(1);
+  const { identity, pause } = await session.request("waveVcsDiscoverObjectTracks", { path: handle });
+  assert.match(identity, / @\d+$/);
+  const { signals: [member, snapshot] } = await session.request("waveVcsCaptureObjectTracks", {
+    path: handle, identity, pause, elements: [handle + ".value", handle],
+  });
+  await move(3);
+  const listing = await session.request("waveVcsBrowseObjects", { scope: "container_tb.owner" });
+  const forPath = suffix => listing.objects.find(row => row.path === "container_tb.owner." + suffix);
+  const key = forPath('by_key["only.key|ref"]');
+  assert.equal(key?.identity, identity);
+  // This VCS build reports signed integral keys as padded unsigned bit patterns.
+  const numericKey = forPath("by_number[04294967279]");
+  assert.equal(numericKey?.identity, identity);
+  assert.notEqual(forPath('by_key["other"]')?.identity, identity);
+  assert.equal(forPath('by_key["empty"]')?.state, "null");
+  const found = await session.request("waveVcsObjectReferences", { variablesReference: key.reference });
+  assert.equal(found.identity, identity);
+  assert.deepEqual(found.references.map(row => row.path), [
+    'container_tb.owner.by_key["only.key|ref"]', numericKey.path,
+    "container_tb.owner.queue[0]", handle,
+  ]);
+  assert.deepEqual(await session.request("waveVcsDeclaration", { variablesReference: key.reference }), {
+    file: path.resolve(__dirname, "fixtures/trace/vcs_fixed_object_container_tb.sv"), line: 17,
+  });
+  assert.equal(found.unavailable, 0);
+  const arrayObject = await session.request("waveVcsDiscoverObjectTracks", { variablesReference: key.reference });
+  assert.equal(arrayObject.identity, identity);
+  assert.equal(arrayObject.fixedOnly, false);
+  const { signals: [arrayField] } = await session.request("waveVcsCaptureObjectTracks", {
+    variablesReference: key.reference, pause: arrayObject.pause, identity, elements: [arrayObject.path + ".value"],
+  });
+  assert.equal(arrayField, 'vcs_objects.container_tb.owner.by_key["only%2Ekey%7Cref"]@1.value');
+  await move(5);
+  const { checkpoint: queue } = await session.request("waveCheckpoint", {});
+  await move(7);
+  const { checkpoint: associative } = await session.request("waveCheckpoint", {});
+  const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_fixed_object_container_tb.sv") };
+  const lines = (await fs.readFile(source.path, "utf8")).split("\n");
+  const line = lines.findIndex(text => text.includes("alias_in_frame.value = 12")) + 1;
+  const { breakpoints } = await session.request("setBreakpoints", { source, breakpoints: [{ line }] });
+  assert.equal(breakpoints[0].verified, true);
+  await move(11);
+  assert.equal((await session.request("waveSimulationPosition", {})).tick, "10");
+  const { threads } = await session.request("threads", {});
+  const { stackFrames } = await session.request("stackTrace", { threadId: threads[0].id });
+  const frameId = stackFrames[0].id;
+  const { scopes } = await session.request("scopes", { frameId });
+  const vars = async variablesReference => (await session.request("variables", { variablesReference })).variables;
+  const alias = (await vars(scopes.find(scope => scope.name === "Locals").variablesReference))
+    .find(row => row.name === "alias_in_frame");
+  const watchedAlias = await session.request("evaluate", { expression: "alias_in_frame", context: "watch", frameId });
+  const field = (await vars(alias.variablesReference)).find(row => row.name === "value");
+  const memberSelector = { parentReference: alias.variablesReference, memberPath: field.evaluateName };
+  const objectSelector = { watchExpression: "alias_in_frame" };
+  assert.ok(watchedAlias.variablesReference);
+  const localObject = await session.request("waveVcsDiscoverObjectTracks", objectSelector);
+  const localMember = await session.request("waveVcsDiscoverObjectTracks", memberSelector);
+  assert.equal(localObject.identity, identity);
+  assert.equal(localObject.fixedOnly, true);
+  assert.equal(localMember.member, localObject.path + ".value");
+  assert.deepEqual(localMember.tracks.map(row => row.path), [localMember.member]);
+  await assert.rejects(session.request("waveVcsCaptureObjectTracks", {
+    ...memberSelector, pause: localMember.pause, elements: [localMember.member],
+  }), /requires its current VCS object ID/);
+  const { signals: [localField] } = await session.request("waveVcsCaptureObjectTracks", {
+    ...memberSelector, pause: localMember.pause, identity, elements: [localMember.member],
+  });
+  const { signals: [localSnapshot] } = await session.request("waveVcsCaptureObjectTracks", {
+    ...objectSelector, pause: localObject.pause, identity, elements: [localObject.path],
+  });
+  const { checkpoint: local } = await session.request("waveCheckpoint", {});
+  await session.request("setBreakpoints", { source, breakpoints: [] });
+  await move(13);
+
+  const samples = (signal, decode) => session.sequenceFieldWave.readAfter(0, 100)
+    .flatMap(({ tick, values }) => values[signal] === undefined ? [] : [[tick, decode(JSON.parse(values[signal]))]]);
+  const bits = value => Number.parseInt(value.slice(2), 2);
+  const assertSamples = expected => {
+    assert.deepEqual(samples(member, bits), expected);
+    assert.deepEqual(samples(snapshot, value => bits(value.value)), expected);
+  };
+  assertSamples([["1", 3], ["4", 7], ["4", 8], ["6", 10], ["6", 11], ["10", 12], ["10", 13]]);
+  assert.deepEqual(samples(localField, bits), [["10", 11], ["10", 12], ["10", 13]]);
+  assert.deepEqual(samples(localSnapshot, value => bits(value.value)), [["10", 11], ["10", 12], ["10", 13]]);
+  assert.deepEqual(samples(arrayField, bits), [["3", 3], ["4", 7], ["4", 8], ["6", 10], ["6", 11], ["10", 12], ["10", 13]]);
+  await assert.rejects(session.request("waveVcsCaptureObjectTracks", {
+    ...memberSelector, pause: localMember.pause, identity, elements: [localMember.member],
+  }), /simulation position changed/);
+  await session.request("waveRestoreCheckpoint", { checkpoint: local });
+  await move(13);
+  assert.equal(session.sequenceFieldWave.pass, 2);
+  assertSamples([["10", 11], ["10", 12], ["10", 13]]);
+  await session.request("waveRestoreCheckpoint", { checkpoint: associative });
+  await move(13);
+  assert.equal(session.sequenceFieldWave.pass, 3);
+  assertSamples([["7", 11], ["10", 12], ["10", 13]]);
+  await session.request("waveRestoreCheckpoint", { checkpoint: queue });
+  await move(13);
+  assert.equal(session.sequenceFieldWave.pass, 4);
+  assertSamples([["5", 8], ["6", 10], ["6", 11], ["10", 12], ["10", 13]]);
+});
+
+test("VCS object tracks preserve reference changes and packed member coordinates", {
+  skip: !process.env.WAVE_TEST_VCS_OBJECT_REFERENCE_WAVE,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-object-references-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_OBJECT_REFERENCE_WAVE });
+  await session.request("configurationDone", {});
+  const move = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const discover = path => session.request("waveVcsDiscoverObjectTracks", { path });
+  const capture = (path, { pause, identity }, references, elements = []) =>
+    session.request("waveVcsCaptureObjectTracks", { path, pause, identity, references, elements });
+  await move(1);
+  const handle = "pointer_tb.watched";
+  const { pause, identity, tracks } = await discover(handle);
+  const memberNames = ["value", "negative_index", "descending", "matrix[-1]", "matrix[0]", "state",
+    "packet.raw", "packet.fields.flags", "packet.fields.count"];
+  const packed = memberNames.map(name => handle + "." + name);
+  const ranges = [[4, 7], [-2, 1], [15, 12], [4, 7], [4, 7], [3, 0], [-3, 3], [4, 7], [2, 0]];
+  assert.deepEqual(packed.map(path => tracks.find(track => track.path === path)?.range), ranges);
+  const { signals: [snapshot, reference] } = await capture(handle, { pause }, [handle], [handle]);
+  const { signals: [fixed] } = await capture(handle, { pause, identity }, [handle]);
+  const { signals: packedChannels } = await session.request("waveVcsCaptureObjectTracks", { path: handle, pause, packed });
+  const { signals: [fixedMember] } = await session.request("waveVcsCaptureObjectTracks", {
+    path: handle, pause, identity, packed: [packed[0]],
+  });
+  const { signals: [fixedSlice] } = await session.request("waveVcsCaptureObjectTracks", {
+    path: handle, pause, identity, packed: [packed[3]],
+  });
+  const box = "pointer_tb.box";
+  const { signals: [nested] } = await capture(box, await discover(box), [box + ".child"]);
+  await assert.rejects(capture(handle, { pause }, [handle + ".value"]), /currently available object tracks/);
+  const { checkpoint: first } = await session.request("waveCheckpoint", {});
+  await move(5);
+  const { checkpoint: empty } = await session.request("waveCheckpoint", {});
+  await move(7);
+
+  const samples = signal => session.sequenceFieldWave.readAfter(0, 100)
+    .flatMap(({ tick, values }) => values[signal] === undefined ? [] : [[tick, values[signal]]]);
+  const followed = samples(reference);
+  const firstPointer = followed[0][1];
+  const otherPointer = followed[1][1];
+  assert.match(firstPointer, /^0x[0-9a-f]{16}$/);
+  assert.match(otherPointer, /^0x[0-9a-f]{16}$/);
+  assert.notEqual(firstPointer, otherPointer);
+  assert.deepEqual(followed, [["1", firstPointer], ["2", otherPointer], ["2", "null"], ["2", firstPointer],
+    ["4", "null"], ["6", otherPointer]]);
+  assert.deepEqual(samples(nested), followed);
+  assert.deepEqual(samples(fixed), [["1", firstPointer]]);
+  assert.equal(samples(snapshot).some(([tick, value]) => tick === "2" && value === "null"), true);
+  const initialValues = ["0011", "1x0z", "1010", "10xz", "0110", "1100", "01xz110", "01xz", "110"];
+  for (const [index, channel] of packedChannels.entries()) {
+    const value = initialValues[index];
+    assert.equal(session.sequenceFieldWave.kind(channel), "digital");
+    assert.deepEqual(session.sequenceFieldWave.packedRange(channel), ranges[index]);
+    const missing = "x".repeat(value.length);
+    assert.deepEqual(samples(channel), [["1", value], ["2", missing], ["2", value], ["4", missing], ["6", value]]);
+  }
+  assert.deepEqual(samples(fixedMember), [["1", "0011"]]);
+  assert.deepEqual(samples(fixedSlice), [["1", "10xz"]]);
+  const filename = path.join(root, "references.vcd");
+  const metadata = await exportLiveCapture(session.sequenceFieldWave, filename, AbortSignal.timeout(5000));
+  assert.equal(metadata.sampleStarts[reference], "1");
+  assert.equal(metadata.statementObservations[reference], "pointer_tb");
+  const vcd = await fs.readFile(filename, "utf8");
+  for (const [index, path] of memberNames.entries()) {
+    const name = path.split(".").at(-1);
+    assert.ok(vcd.split("\n").some(line => line.startsWith("$var wire " + initialValues[index].length + " ") &&
+      line.endsWith(" " + name + " [" + ranges[index].join(":") + "] $end")));
+  }
+  await session.request("waveRestoreCheckpoint", { checkpoint: empty });
+  await move(7);
+  assert.deepEqual(samples(reference).map(([tick, value]) => [tick, value === "null"]), [["5", true], ["6", false]]);
+  assert.deepEqual(samples(nested), samples(reference));
+  for (const [index, channel] of packedChannels.entries()) {
+    assert.deepEqual(session.sequenceFieldWave.packedRange(channel), ranges[index]);
+    assert.deepEqual(samples(channel), [["5", "x".repeat(initialValues[index].length)], ["6", initialValues[index]]]);
+  }
+  await session.request("waveRestoreCheckpoint", { checkpoint: first });
+  await move(7);
+  const replay = samples(reference);
+  assert.deepEqual(replay, [["1", replay[0][1]], ["2", replay[1][1]], ["2", "null"], ["2", replay[0][1]],
+    ["4", "null"], ["6", replay[1][1]]]);
+  assert.notEqual(replay[0][1], replay[1][1]);
+  assert.deepEqual(samples(fixed), [["1", replay[0][1]]]);
+  assert.deepEqual(session.sequenceFieldWave.packedRange(fixedSlice), [4, 7]);
+  assert.deepEqual(samples(fixedSlice), [["1", "10xz"]]);
+});
+
 test("VCS statement sampling follows collection writes in class methods and NBA updates", {
   skip: !process.env.WAVE_TEST_VCS_AUTO_COLLECTION_METHODS_PROGRAM,
   timeout: 45000,

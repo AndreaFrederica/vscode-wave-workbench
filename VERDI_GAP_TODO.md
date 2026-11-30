@@ -7233,7 +7233,7 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [x] **从设计层次加采类对象。** 模块类句柄可打开对象快照及成员选择，包括嵌套对象成员。VPI 语句观察在同一轮采集中保留对象状态、成员变化与 RTL 信号。需要用当前 Workbench VPI 探针链接 VCS 模型。
 - [x] **同 tick 写入、置空与重新绑定。** `item.value` 在 3 ns 依次记录 5、6。5 ns 句柄为 `null` 且成员不可用，7 ns 对象快照随句柄切换到新对象，成员读到 9 和 10。检查点恢复后逐条重放一致，旧暂停位置的选择会失效。VNC 验证对象、成员、时钟同屏并打开完整波形。
 - [x] **对照原版对象 ID 录制。** Verdi T-2022.06-SP2 对同一构建设置 `fsdbDumpClassObject`。FSDB 中第一个对象在 5 ns 仍可经别名继续变化到 8，第二个对象从 7 ns 的 9 开始。Workbench 这一入口跟随所选句柄的当前对象。原版样本的 3 ns 值为 6，Workbench 的语句观察另保留了此前的 5。
-- [ ] **剩余范围。** 固定对象 ID 的实时采集见批次 829。同值对象替换的引用身份变化、声明范围及从对象局部变量视图直接加采仍待核查。
+- [ ] **剩余范围。** 固定对象 ID 的实时采集见批次 829。Variables 和 Watch 加采见批次 834。同值对象替换和一维 packed 声明范围分别见批次 835、836。
 
 类型检查和构建通过。集中回归 291 项通过、0 项失败、541 项按夹具配置跳过，覆盖 OpenTitan、Nova、VCS 与 Verilator。证据见 `/tmp/ww-live-objects-828` 的 `dap-final.log`、`desktop/steps.json`、`desktop/objects.png`、`native-verdi/events.jsonl` 和 `node-final.log`。
 
@@ -7250,7 +7250,7 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 
 - [x] **捕获跨模块别名写入。** 固定对象的 VPI 语句观察覆盖持有别名的模块，并预先注册声明类型兼容的模块句柄。加采后才建立的同类型别名也能触发采样。修复前，4 ns 的两次写入只在 5 ns 暂停时读到最终值，6 ns 写入漏报。修复后，固定成员和对象快照均在 4 ns 依次记录 7、8，并在 6 ns 记录 10。已覆盖存在于加采前以及加采后建立的两种别名。
 - [x] **恢复与原生录制对照。** 从 5 ns 检查点通过跨模块别名重新绑定原对象，重放得到 5 ns 的初始值 8 和 6 ns 的写入值 10。Verdi SDK 读取同一设计的原生对象 FSDB，得到 1、4、6 ns 的 3、8、10。VNC 通过正常层次入口加采，完整波形可查看该固定对象的成员。
-- [ ] **剩余覆盖。** 全部可见别名释放后的检查点显示与更早检查点的重新绑定见批次 831。局部变量和动态容器内的潜在别名，以及释放所有 HDL 引用后的长期运行行为仍待核查。
+- [ ] **剩余覆盖。** 全部可见别名释放后的检查点显示见批次 831。容器与活动任务局部变量的覆盖见批次 832。释放所有 HDL 引用后的长期运行行为仍待核查。
 
 类型检查和构建通过。集中回归 292 项通过、0 项失败、541 项按夹具配置跳过，新增长期回归覆盖加采后建立的跨模块别名。证据见 `/tmp/ww-fixed-cross-830` 的 `before.log`、`after.log`、`late.log`、`no-alias.log`、`native/events.jsonl`、`desktop/steps.json` 和 `node.log`。
 
@@ -7260,4 +7260,68 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [x] **恢复更早的检查点后继续录制原对象。** 恢复到 5 ns 检查点时通过跨模块别名重新绑定原对象。DAP 重放得到 5 ns 的 8 和 6 ns 的 10，VNC 同样读到 10。夹具中原句柄指向的替代对象与固定通道保持独立。
 - [ ] **按 ID 访问已失去可见引用的对象。** 在 9 ns 暂停时，原生 VCS UCLI 的 `get` 和 `show -value` 均将试用的对象 ID 路径报告为未知对象。另试的 `stop -object_id` 命令报告方法作用域不匹配。无可见句柄时按 ID 重绑定仍待核查。
 
-类型检查、构建和实际 VCS 定向测试通过。证据见 `/tmp/ww-fixed-rebind-831` 的 `focused.log`、`desktop/steps.json`、`desktop/unavailable.png` 和 `native/lookup.log`。
+类型检查、构建和实际 VCS 定向测试通过。集中回归 292 项通过、0 项失败、541 项按夹具配置跳过。证据见 `/tmp/ww-fixed-rebind-831` 的 `focused.log`、`desktop/steps.json`、`desktop/unavailable.png`、`native/lookup.log` 和 `node.log`。
+
+### 长期对齐批次 832
+
+- [x] **捕获经容器和任务局部别名写入的固定对象。** 固定对象的 VPI 语句观察按声明类型查找兼容的容器和模块任务句柄，覆盖加采后才建立的别名。真实 VCS 先经队列、再经字符串键关联数组、最后经另一模块的自动任务写入同一实例。固定成员和对象快照分别在 4、6、10 ns 保留 7→8、10→11、12→13。
+- [x] **从仅剩单类别名的检查点重绑。** DAP 依次恢复到 10 ns 任务源码断点、7 ns 关联数组和 5 ns 队列检查点，重新校验同一对象 ID，并逐条核对新一轮重放。关联数组夹具的键包含点号和竖线，固定通道名称沿用最初选中的对象。VNC 从标准 `launch.json` 复验三类检查点，并通过实时面板按钮在完整波形看到 7 ns 的固定成员值 11。
+- [x] **原版录制对照。** 本机手册第 71 页以对象 ID 查同一对象的引用，第 192 页列出交互转储的动态容器及部分自动变量限制。VCS 同一构建用原版 `fsdbDumpClassObject` 记录固定对象，Verdi SDK 读到 1、4、6、10 ns 的 3、8、11、13，分别与 Workbench 在各时刻的末值相符。
+- [ ] **剩余范围。** 自动局部重绑已覆盖检查点处活动源码帧。静态关联数组的对象浏览和非活动帧的原生绑定限制见批次 833。
+
+类型检查、构建和 VCS 定向测试通过。集中回归 293 项通过、0 项失败、541 项按夹具配置跳过，覆盖 VCS、Verilator、OpenTitan 和 Nova。证据见 `/tmp/ww-fixed-container-832` 的 `before/before.log`、`focused-local.log`、`native-local/events.jsonl`、`desktop-button/steps.json`、`desktop-button/full.png` 和 `node-final.log`。
+
+### 长期对齐批次 833
+
+- [x] **自动列出关联数组的对象引用。** 按本机 Verdi SVTB 手册第 71 页的引用查询流程，Object Browser 从已链接 Workbench VPI 的 VCS 读取静态关联数组的现存键。可以从数组元素发起对象 ID 引用查询并跳到声明。真实 VS Code 在 3 ns 从字符串键找到整数键、队列元素和原始句柄，选择整数键后停在其声明行。不同 ID 与空句柄在浏览器中独立显示。VCS 将夹具的有符号键 `-17` 报告为 `04294967279`，浏览器沿用这条可以重新解析的原生路径。
+- [x] **复验实时波形和原版记录。** 同一 VCS 构建的队列、关联数组和活动任务检查点继续按对象 ID 重绑。Verdi FSDB 记录 1、4、6、10 ns 的值 3、8、11、13。未链接键枚举探针的既有 UVM 夹具继续支持通过显式键查找序列。
+- [ ] **非活动帧仍缺少可靠的对象绑定。** 并发自动任务夹具在 9 ns 的两个帧分别读到 11 和 9。原生 UCLI 附加到线程 4 后，`senv` 的线程字段和相对局部值跟随线程 4，但使用该局部句柄安装的构造器断点仍绑定活动线程 5 的 `@2`。VPI 全层级固定探针在两个线程中也都读到 9。DAP 恢复同一检查点时将目标 `@1` 显示为不可用，恢复到 10 ns 的活动任务停点时重新绑定它并读到 11、重放到 13。自动任务局部关联数组的键枚举仍受帧上下文限制。
+
+类型检查、构建、VCS 定向测试和 VNC 通过。集中回归 294 项通过、0 项失败、540 项按夹具配置跳过，覆盖 VCS、Verilator、OpenTitan 和 Nova。证据见 `/tmp/ww-object-references-833` 的 `keys-fixed.log`、`desktop/desktop.json`、`desktop/references.png`、`native/scopes.log`、`native/pin.log`、`native/audit.log`、`verdi/events.jsonl` 和 `node.log`。
+
+### 长期对齐批次 834
+
+- [x] **从 Variables、Watch 和对象浏览器直接加采。** 对照本机 Verdi SVTB 手册第 88–89 页，在 VS Code 调试视图使用 **Add to Live Waveform…**。选择对象时可以挑选快照或成员，选择已展开的成员时直接加采该通道。静态句柄可以跟随句柄或固定对象 ID。活动任务的自动局部对象固定当前对象 ID，暂停位置变化后的旧选择会失效。DAP 另复验了从静态关联数组元素加采以及键名编码。
+- [x] **实测活动帧和完整波形。** VNC 从标准启动配置在 10 ns 停到任务语句，从 Variables 加采成员，再从 Watch 加入对象快照，两条通道即时显示。继续到 13 ns 后值均为 13，并可切到完整波形。VCS 定向测试逐条核对了初值 11 及 10 ns 内的 12、13。原版 Verdi FSDB 的 10 ns 末值同为 13。
+- [ ] **剩余差距。** 指针值通道和同值替换见批次 835。设计层次拖放和原生 Variables、Watch 的拖放边界见批次 839。非活动自动帧的对象绑定限制仍待处理。
+
+类型检查和构建通过。集中回归 294 项通过、0 项失败、540 项按夹具配置跳过。最终构建的 VCS 定向测试 2 项通过，Chromium 43 项通过、9 项按夹具配置跳过，VNC 复验通过。证据见 `/tmp/ww-debug-object-wave-834` 的 `node.log`、`focused-final.log`、`playwright.log`、`native/pin.log`、`desktop/steps.json` 和 `desktop/full.png`。原版录制见 `/tmp/ww-object-references-833/verdi/events.jsonl`。
+
+### 长期对齐批次 835
+
+- [x] **采集对象引用波形。** 对照本机 Verdi SVTB 手册第 88–89 页，在对象加采列表选择 **Object reference**。VCS 探针读取对象句柄的原生指针值，实时面板、完整波形及 VCD 导出保留十六进制值和 `null`。顶层句柄和嵌套类成员均可采集。跟随模式记录句柄赋值，固定模式使用所选对象作为根。
+- [x] **同值替换、同 tick 和检查点。** 两个对象的成员始终为 3。DAP 对顶层及嵌套句柄逐条核对 2 ns 的另一对象、`null`、原对象，4 ns 的 `null` 和 6 ns 的另一对象。固定对象的引用保持原值。分别恢复非空和空句柄检查点，按每一轮实际 VCS 指针值检查重放。VNC 通过对象选择器加采并在完整波形确认替换后的值。
+- [x] **原生对照和语义边界。** VCS UCLI 确认两个对象是 `@1` 和 `@2`，别名读取相同的 VPI 指针。该版本的 VPI `vpiObjId` 查询返回错误。原版 `fsdbDumpClassObject` 将两个对象分别列出，其成员均为 3。此次 UCLI 的 `fsdbDumpvars +all` 未生成对应句柄通道，Verdi GUI 通过拖放录制指针的逐条对照仍待验收。Workbench 的十六进制值应按当前仿真运行解读。
+
+类型检查、构建、VCS 定向测试和 VNC 通过。集中回归 295 项通过、0 项失败、540 项按夹具配置跳过，覆盖 VCS、Verilator、OpenTitan 和 Nova。证据见 `/tmp/ww-object-pointer-835` 的 `probe/native.log`、`focused.log`、`verdi/events.jsonl`、`desktop/steps.json`、`desktop/full.png` 和 `node.log`。
+
+### 长期对齐批次 836
+
+- [x] **一维 packed 类成员以数字通道录制。** VCS VPI 在发现阶段报告左右位号。常规对象选择器和直接加采成员使用这些位号。真实 VCS 验证了升序 `[4:7]`、含负位号的 `[-2:1]` 和降序 `[15:12]`。DAP 验证了跟随句柄、固定对象和恢复空句柄检查点。数字通道在空句柄期间以全 X 表示，重新绑定后恢复四态采样。
+- [x] **核对原版 FSDB、VCD 和桌面工程。** 同一夹具原版 FSDB 的声明与 Workbench 导出一致，初值分别为 `0011`、`1x0z`、`1010`。VNC 从实时面板加采三路成员，保存工程后在完整波形按实际 HDL 位号展开所有 12 位。
+- [x] **后续复验。** 多维 packed 切片、枚举和 packed 聚合的叶成员见批次 837。直接打开实时完整波形后的逐位交互见批次 838。
+
+类型检查、构建和 VCS 定向测试通过。集中回归 295 项通过、0 项失败、540 项按夹具配置跳过。证据见 `/tmp/ww-object-ranges-836` 的 `fixture/ranges.log`、`focused.log`、`verdi/events.jsonl`、`desktop/steps.json`、`desktop/full.png`、`desktop/packed.samples.vcd` 和 `node.log`。
+
+### 长期对齐批次 837
+
+- [x] **按 HDL 坐标加采多维 packed 类成员。** 对象选择器根据 VCS VPI 的逐维边界提供最内维切片。夹具的 `logic [-1:0][4:7]` 提供 `matrix[-1][4:7]` 与 `matrix[0][4:7]` 两条数字通道。DAP 逐条核对跟随句柄、固定对象及检查点重放。
+- [x] **采集枚举和 packed 聚合的叶成员。** 实测枚举底层声明为 `[6:3]`，VCS VPI 可读到宽度，未提供该范围，原版 FSDB 将其记为 `[3:0]`。Workbench 在此情况下采用同样的位号。packed union 的原始向量、嵌套 packed struct 的标志和计数均保留原位号与四态值。
+- [x] **原版 FSDB 与桌面对照。** 用同一 VCS 构建和 Verdi FSDB 对照 Workbench VCD，六条通道的声明及 1 ns 初值逐项一致。VNC 从实时对象选择器加采，保存并打开波形工程，展开多维切片、枚举、union 原始向量和 struct 标志；VCD 核对其余两条通道的声明。
+
+类型检查、构建、VCS 定向测试和 VNC 通过。集中回归 295 项通过、0 项失败、540 项按夹具配置跳过。证据见 `/tmp/ww-object-shapes-837` 的 `focused.log`、`comparison.json`、`verdi/events-final.jsonl`、`desktop/full.png`、`desktop/steps.json`、`desktop/shapes.samples.vcd` 和 `node.log`。
+
+### 长期对齐批次 838
+
+- [x] **复现暂停后的实时波形编辑器切换。** VCS 在 7 ns 暂停后，从实时面板打开完整查看器。修复前，VS Code 先激活波形标签，约 250 ms 后又在同一组激活 HDL 源码。此时波形 Webview 仍能找到声明标签，但总线展开按钮无法点击。
+- [x] **并排显示实时波形与源码。** 打开完整实时查看器时，首次在旁边的编辑器组打开波形。重复打开及检查点恢复后的新一轮复用已有波形组。VNC 实测 VCS 源码仍可见，完整实时波形可直接展开 packed 切片、枚举、union 和 struct 成员，无需保存工程。恢复检查点后的第 2 轮出现在原波形组。
+- [x] **复验 OpenTitan 的 Verilator 实时流程。** 从标准启动配置打开仲裁器的源码和完整实时波形，单步到 1 ns，源码与波形各自显示在所属编辑器组，波形包含 `clk_i`、`req_i` 和 `gnt_o`。
+
+类型检查和构建通过，VCS 与 Verilator 定向测试 2 项通过，Chromium 回归 43 项通过、9 项按夹具配置跳过。证据见 `/tmp/ww-live-editor-838` 的 `baseline/tab-events.json`、`fixed/steps.json`、`fixed/full.png`、`verilator/steps.json`、`verilator/wave.png`、`focused.log` 和 `playwright.log`。
+
+### 长期对齐批次 839
+
+- [x] **从实时设计层次拖放类和集合。** 对照本机 Verdi SVTB 手册第 88 页，暂停时可将 VCS 类对象、队列、动态数组或关联数组拖到实时面板的时间线，打开对应的采集选择器。拖放数据携带目标类型与波形会话 ID。VNC 用标准启动配置验证了队列成员 `queue[0].value` 和类指针通道的实际采集。
+- [ ] **原生调试视图和跨 Webview 的交付边界。** 在本机 VS Code，Variables 的对象行无拖放，Watch 的表达式行发起文本拖放，但波形 Webview 未收到事件。使用 VNC 鼠标与 Playwright 试验从实时面板拖到另一编辑器的完整波形，目标也未收到拖放事件。Variables 和 Watch 的右键加采仍可使用。
+
+类型检查和构建通过，Chromium 回归 43 项通过、9 项按夹具配置跳过。证据见 `/tmp/ww-live-drop-839` 的 `final/steps.json`、`final/drag.png`、`watch/steps.json`、`drag/cross-events.json` 和 `playwright.log`。

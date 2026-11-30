@@ -26,8 +26,8 @@ const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\
 const waveKinds = /^(bits|string|reference|real|collection|collection-vpi|collection-vpi-real)$/;
 const readRealVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_read_real} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
 const readCollectionVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_collection_member} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
-const collectionValue = "(?:s(?:[0-9a-f]{2})*|r[0-9a-f]{16}|a[0-9a-fnprs=;?!]*|null|\\?)";
-const collectionMonitor = (task: "watch" | "unwatch" | "pin", path: string, tag: string) =>
+const collectionValue = "(?:s(?:[0-9a-f]{2})*|[hr][0-9a-f]{16}|a[0-9a-fnprs=;?!]*|null|\\?)";
+const collectionMonitor = (task: "watch" | "unwatch" | "pin" | "watch_reference" | "pin_reference", path: string, tag: string) =>
   "call " + quote('$wave_workbench_collection_' + task + '("' + Buffer.from(path).toString("hex") + '","' + tag + '")');
 // Return a single wire-protocol token even for empty strings and whitespace.
 const waveValueTcl = String.raw`apply {{path kind width} {
@@ -696,10 +696,11 @@ export class VcsUcliSession {
       case "watchCollectionStatements": {
         const path = arg("path", readPath);
         const key = arg("key", /^\d+$/);
-        const pin = args.pinRoot === undefined ? undefined : arg("pinRoot", vcsDesignScope);
+        const pin = args.pinRoot === undefined ? undefined : arg("pinRoot", readPath);
         if (pin && path !== pin && !path.startsWith(pin + ".")) throw Error("The selected member is outside the class handle.");
         const selector = pin ? pin + "|" + path.slice(pin.length) : path;
-        const output = await this.send(collectionMonitor(pin ? "pin" : "watch", selector, this.fieldWavePrefix + key), operation).catch(() => "");
+        const task = args.reference === true ? (pin ? "pin_reference" : "watch_reference") : (pin ? "pin" : "watch");
+        const output = await this.send(collectionMonitor(task, selector, this.fieldWavePrefix + key), operation).catch(() => "");
         operation.throwIfAborted();
         const result = new RegExp("^WW_COLLECTION_WATCH ([\\w$.[\\]-]+) (\\d+) (\\d+) (" + collectionValue + ")$", "m").exec(output);
         if (!result)
@@ -923,9 +924,21 @@ export class VcsUcliSession {
         const locals = args.locals === true ? "1" : "0";
         const sequences = args.sequences === true ? "1" : "0";
         const arrayLimit = args.arrayLimit === undefined ? "-1" : arg("arrayLimit", /^\d{1,3}$/);
-        const definition = `set ww_browse_objects {{scope object locals sequences arrayLimit} {
+        const elements = args.elements === undefined ? [] : args.elements;
+        if (!Array.isArray(elements) || elements.length > 256 ||
+            !elements.every(path => typeof path === "string" && path.length <= 512 && readPath.test(path)))
+          throw Error("Choose up to 256 qualified VCS class elements.");
+        const definition = `set ww_browse_objects {{scope object locals sequences arrayLimit elements} {
           set rows {WW_VCS_OBJECTS};
-          if {$locals} {
+          set handles {};
+          set raw {};
+          if {[llength $elements]} {
+            foreach element $elements {
+              if {[catch {show $element -type -fullname -limit 1} detail] ||
+                  [lindex $detail 2] ne $element || [lindex [lindex $detail 1] 0] ne "CLASS"} { continue };
+              lappend handles [list [lindex $detail 1] $element]
+            };
+          } elseif {$locals} {
             thread -active;
             set scope [scope -active];
             if {![regexp {^thread #([0-9]+)} [thread -current] -> threadId] ||
@@ -944,14 +957,14 @@ export class VcsUcliSession {
               lappend rows [join $fields ":"]
             }
           };
-          set raw {};
-          if {$locals} {
-            set raw [show -variables -type -fullname -limit 128]
-          } else {
-            set raw [show $scope -variables -type -fullname -limit 128]
+          if {![llength $elements]} {
+            if {$locals} {
+              set raw [show -variables -type -fullname -limit 128]
+            } else {
+              set raw [show $scope -variables -type -fullname -limit 128]
+            }
           };
           set entry {};
-          set handles {};
           set inspected 0;
           set associative 0;
           set truncated 0;
@@ -970,7 +983,12 @@ export class VcsUcliSession {
             };
             if {$arrayLimit < 0 || [lindex $type 3] ne "CLASS"} { continue };
             if {$typeKind eq "ARRAY_ASSOC"} {
-              if {[lindex $type 2] > 0} { incr associative };
+              if {[lindex $type 2] > 0} {
+                incr associative;
+                set fields {};
+                foreach field [list assoc $path [lindex $type 2]] { lappend fields [binary encode hex [encoding convertto utf-8 $field]] };
+                lappend rows [join $fields ":"]
+              };
               continue
             };
             set ranges [lindex $type 2];
@@ -1036,7 +1054,8 @@ export class VcsUcliSession {
           };
           join $rows "\\n"
         }}; list`.replace(/\n\s*/g, " ");
-        const query = "apply $ww_browse_objects " + [quote(scope), object, locals, sequences, arrayLimit].join(" ");
+        const query = "apply $ww_browse_objects " + [quote(scope), object, locals, sequences, arrayLimit,
+          "[list " + elements.map(quote).join(" ") + "]"].join(" ");
         if (this.objectBrowseQueryReady) {
           const output = await this.send("if {[info exists ww_browse_objects]} {" + query +
             "} else {list WW_VCS_BROWSE_QUERY_MISSING}", operation);

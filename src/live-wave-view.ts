@@ -23,6 +23,7 @@ export class LiveWaveView
   private unsubscribe?: () => void;
   private view?: vscode.WebviewView;
   private ready = false;
+  private readonly revealedSignals = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private posted?: {
     sessionId: string;
@@ -45,6 +46,7 @@ export class LiveWaveView
     this.unsubscribe?.();
     this.session?.disposeWaveHistory();
     this.session = session;
+    this.revealedSignals.clear();
     this.addSignals = addSignals;
     this.browseDesign = browseDesign;
     this.unsubscribe = session.onWaveUpdate(() => this.schedule());
@@ -153,10 +155,9 @@ export class LiveWaveView
 
   async revealSignals(session: VcsSequenceFieldWave, signals: readonly string[]) {
     if (this.session !== session) return;
+    for (const signal of signals) this.revealedSignals.add(signal);
     await this.show();
-    if (this.session === session) {
-      await this.view?.webview.postMessage({ type: "showChannels", sessionId: session.id, signals });
-    }
+    this.schedule();
   }
 
   private schedule() {
@@ -176,25 +177,28 @@ export class LiveWaveView
     if (!session || !view?.visible || !this.ready) return;
     const previous = this.posted;
     const update = session.waveUpdate();
+    const revealedSignals = [...this.revealedSignals];
     if (
       previous?.sessionId === session.id &&
       previous.revision === update.revision &&
       previous.state === update.state &&
-      previous.failure === update.failure
+      previous.failure === update.failure &&
+      !revealedSignals.length
     )
       return;
     this.sending = true;
     try {
       if (
         (await view.webview.postMessage({
-          type: "liveWave", ...update, canAddSignals: !!this.addSignals && update.state === "paused",
+          type: "liveWave", ...update, revealedSignals, canAddSignals: !!this.addSignals && update.state === "paused",
           canBrowseDesign: !!this.browseDesign && update.state === "paused",
         })) &&
-        this.view === view &&
+        this.view === view && this.session === session &&
         this.posted === previous
       ) {
         const { sessionId, revision, state, failure } = update;
         this.posted = { sessionId, revision, state, failure };
+        for (const signal of revealedSignals) this.revealedSignals.delete(signal);
       }
     } catch {
       // The next visible webview syncs from retained samples after a disposal.

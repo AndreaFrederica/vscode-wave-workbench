@@ -460,6 +460,10 @@
         "title": "Go to Declaration"
       },
       {
+        "command": "waveWorkbench.vcsCaptureSelectedObject",
+        "title": "Add to Live Waveform…"
+      },
+      {
         "command": "waveWorkbench.vcsToggleInheritedMembers",
         "title": "Wave Workbench: Toggle Inherited Member Grouping"
       },
@@ -807,13 +811,18 @@
       ],
       "debug/variables/context": [
         {
+          "command": "waveWorkbench.vcsCaptureSelectedObject",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcsObject(?:Track|Member)?$/",
+          "group": "2_waveform"
+        },
+        {
           "command": "waveWorkbench.vcsToggleInheritedMembers",
           "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext == waveVcsObject",
           "group": "3_view"
         },
         {
           "command": "waveWorkbench.vcsGoToDeclaration",
-          "when": "debugType == wave-workbench-live && (debugProtocolVariableMenuContext == waveVcsObject || debugProtocolVariableMenuContext == waveVcsDeclaration)",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcs(Object(?:Track|Member)?|Declaration)$/",
           "group": "navigation"
         },
         {
@@ -823,6 +832,11 @@
         }
       ],
       "debug/watch/context": [
+        {
+          "command": "waveWorkbench.vcsCaptureSelectedObject",
+          "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object$|class$|member · )/",
+          "group": "2_waveform"
+        },
         {
           "command": "waveWorkbench.vcsToggleInheritedMembers",
           "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object$|class$|super · )/",
@@ -858,6 +872,10 @@
         },
         {
           "command": "waveWorkbench.vcsGoToDeclaration",
+          "when": "false"
+        },
+        {
+          "command": "waveWorkbench.vcsCaptureSelectedObject",
           "when": "false"
         },
         {

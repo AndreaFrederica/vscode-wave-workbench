@@ -5,6 +5,7 @@ export const unavailableTextSample = "<unavailable>";
 export const liveScopeMime = "application/x-wave-live-scope";
 export const liveScopeSignalsMime = "application/x-wave-live-scope-signals";
 export const waveSignalMime = "application/x-wave-signals";
+export const vcsLiveDragMime = "application/x-wave-workbench-vcs-live";
 export const vcsDesignScope = /^[A-Za-z_$][\w$]*(?:\[-?\d+\]|\.[A-Za-z_$][\w$]*)*$/u;
 export const vcsDesignSignal = /^[A-Za-z_$][\w$]*(?:\[-?\d+\])*(?:\.[A-Za-z_$][\w$]*(?:\[-?\d+\])*)+$/u;
 
@@ -23,6 +24,23 @@ export type LiveWaveSelection = { signals: string[] } | { portsOf: string } |
   { signalsOf: string; depth?: number; categories?: LiveCaptureCategory[] } |
   { browseCollection: string } | { browseObject: string };
 
+export function readVcsLiveDrag(raw: unknown): { sessionId: string; selection: LiveWaveSelection } | undefined {
+  if (typeof raw !== "string" || raw.length > 4096) return;
+  try {
+    const { sessionId, kind, path } = JSON.parse(raw);
+    if (typeof sessionId !== "string" || typeof path !== "string") return;
+    switch (kind) {
+      case "signal": if (vcsDesignSignal.test(path)) return { sessionId, selection: { signals: [path] } }; break;
+      case "object": if (vcsDesignSignal.test(path)) return { sessionId, selection: { browseObject: path } }; break;
+      case "collection": if (vcsDesignSignal.test(path)) return { sessionId, selection: { browseCollection: path } }; break;
+      case "ports": if (vcsDesignScope.test(path)) return { sessionId, selection: { portsOf: path } }; break;
+      case "hierarchy": if (vcsDesignScope.test(path)) return { sessionId, selection: { signalsOf: path } }; break;
+    }
+  } catch {
+    // A drag can originate from a different extension or an external window.
+  }
+}
+
 export interface LiveWaveSample {
   tick: string;
   values: Record<string, string>;
@@ -35,6 +53,7 @@ export interface LiveWaveWindow {
 }
 
 export interface LiveWaveUpdate extends LiveWaveWindow {
+  revealedSignals?: string[];
   sessionId: string;
   state: "paused" | "running" | "stepping" | "exited" | "error";
   scale?: string;

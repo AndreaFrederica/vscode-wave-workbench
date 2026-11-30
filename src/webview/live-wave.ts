@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { localize } from "../shared/localization";
-import { liveScopeMime, liveScopeSignalsMime, waveSignalMime, vcsDesignScope, vcsDesignSignal } from "../shared/live-wave";
+import { liveScopeMime, liveScopeSignalsMime, waveSignalMime, vcsDesignScope, vcsDesignSignal,
+  readVcsLiveDrag, vcsLiveDragMime } from "../shared/live-wave";
 import type {
   LiveDesignScope,
   LiveWaveSample,
@@ -49,14 +50,19 @@ function captureSelection(selection: LiveWaveSelection) {
 
 function renderDesign(design: LiveDesignScope) {
   designOptions.replaceChildren();
-  const button = (label: string, click: () => void, drag?: [string, string]) => {
+  const button = (label: string, click: () => void,
+    drag?: { kind: "signal" | "object" | "collection" | "ports" | "hierarchy"; path: string }) => {
     const control = document.createElement("button");
     control.type = "button";
     control.textContent = label;
     control.onclick = click;
     if (drag) {
       control.draggable = true;
-      control.ondragstart = event => event.dataTransfer?.setData(...drag);
+      control.ondragstart = event => {
+        if (!event.dataTransfer || !sessionId || designPicker.hidden) return;
+        event.dataTransfer.effectAllowed = "copy";
+        event.dataTransfer.setData(vcsLiveDragMime, JSON.stringify({ sessionId, ...drag }));
+      };
     }
     designOptions.append(control);
   };
@@ -65,25 +71,25 @@ function renderDesign(design: LiveDesignScope) {
     const boundary = scopePath.lastIndexOf(".");
     button(localize("上一级实例"), () => requestDesign(boundary < 0 ? undefined : scopePath.slice(0, boundary)));
     if (design.signals.some(signal => signal.port))
-      button(localize("添加实例端口"), () => captureSelection({ portsOf: scopePath }), [liveScopeMime, scopePath]);
+      button(localize("添加实例端口"), () => captureSelection({ portsOf: scopePath }), { kind: "ports", path: scopePath });
     if (design.signals.length || design.scopes.length || design.truncated)
-      button(localize("按层次添加信号…"), () => captureSelection({ signalsOf: scopePath }), [liveScopeSignalsMime, scopePath]);
+      button(localize("按层次添加信号…"), () => captureSelection({ signalsOf: scopePath }), { kind: "hierarchy", path: scopePath });
   }
   for (const scope of design.scopes)
-    button("▸ " + scope.path, () => requestDesign(scope.path), [liveScopeMime, scope.path]);
+    button("▸ " + scope.path, () => requestDesign(scope.path), { kind: "ports", path: scope.path });
   for (const { path, kind } of design.collections ?? []) {
     const label = kind === "ARRAY_DYNAMIC" ? localize("动态数组")
       : kind === "ARRAY_QUEUE" ? localize("队列") : localize("关联数组");
     const relative = scopePath ? path.slice(scopePath.length + 1) : path;
-    button(relative + " · " + label + "…", () => captureSelection({ browseCollection: path }));
+    button(relative + " · " + label + "…", () => captureSelection({ browseCollection: path }), { kind: "collection", path });
   }
   for (const path of design.objects ?? []) {
     const relative = scopePath ? path.slice(scopePath.length + 1) : path;
-    button(relative + " · " + localize("类对象") + "…", () => captureSelection({ browseObject: path }));
+    button(relative + " · " + localize("类对象") + "…", () => captureSelection({ browseObject: path }), { kind: "object", path });
   }
   for (const { path } of design.signals)
     button("+ " + (scopePath ? path.slice(scopePath.length + 1) : path),
-      () => captureSelection({ signals: [path] }), ["text/plain", path]);
+      () => captureSelection({ signals: [path] }), { kind: "signal", path });
   if (design.truncated) designOptions.append(localize("目录已截断，可输入完整信号路径。"));
 }
 
@@ -271,6 +277,11 @@ function receive(update: LiveWaveUpdate) {
       channels.add(name);
       changed = true;
     }
+  }
+  for (const signal of update.revealedSignals ?? []) {
+    if (enabled.has(signal)) continue;
+    enabled.add(signal);
+    changed = true;
   }
   revision = update.revision;
   scale = update.scale ?? "";
@@ -615,7 +626,7 @@ designPicker.ontoggle = () => {
 };
 document.body.addEventListener("dragover", event => {
   if (designPicker.hidden || !event.dataTransfer?.types.some(type =>
-    [liveScopeMime, liveScopeSignalsMime, waveSignalMime, "text/plain"].includes(type))) return;
+    [vcsLiveDragMime, liveScopeMime, liveScopeSignalsMime, waveSignalMime, "text/plain"].includes(type))) return;
   event.preventDefault();
   event.dataTransfer.dropEffect = "copy";
   document.body.classList.add("live-drop");
@@ -628,6 +639,11 @@ document.body.addEventListener("drop", event => {
   const data = event.dataTransfer;
   if (!data || designPicker.hidden) return;
   event.preventDefault();
+  if (data.types.includes(vcsLiveDragMime)) {
+    const drag = readVcsLiveDrag(data.getData(vcsLiveDragMime));
+    if (drag && drag.sessionId === sessionId) captureSelection(drag.selection);
+    return;
+  }
   const signalsScope = data.getData(liveScopeSignalsMime);
   if (vcsDesignScope.test(signalsScope)) return captureSelection({ signalsOf: signalsScope });
   const scope = data.getData(liveScopeMime);

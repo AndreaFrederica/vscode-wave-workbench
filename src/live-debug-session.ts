@@ -276,7 +276,6 @@ export function createLiveDebugSession(
           " at " + catalog.tick + " × " + catalog.scale;
         const coverage = [catalog.inspected + " scopes and objects inspected",
           catalog.arrayElements > 0 && catalog.arrayElements + " array elements inspected",
-          catalog.associativeArrays > 0 && catalog.associativeArrays + " associative arrays need explicit keys",
           catalog.truncated && "scan limit reached", catalog.unavailable && catalog.unavailable + " unavailable"]
           .filter(Boolean).join(" · ");
         const options = { title, matchOnDescription: true, matchOnDetail: true, placeHolder: coverage };
@@ -469,6 +468,19 @@ export function createLiveDebugSession(
       : undefined);
   }
 
+  async function openCaptureEditor(capture: LiveCapture, preserveFocus: boolean) {
+    const groups = vscode.window.tabGroups.all;
+    const waveFiles = (group: vscode.TabGroup) => group.tabs.flatMap(({ input }) =>
+      input instanceof vscode.TabInputCustom && input.viewType === "waveWorkbench.viewer" ? [input.uri.fsPath] : []);
+    const group = groups.find(group => waveFiles(group).includes(capture.filename)) ??
+      groups.find(group => waveFiles(group).some(captureFor));
+    // A debug stop can reveal the HDL source after the waveform opens.
+    await vscode.commands.executeCommand(
+      "vscode.openWith", vscode.Uri.file(capture.filename), "waveWorkbench.viewer",
+      { viewColumn: group?.viewColumn ?? vscode.ViewColumn.Beside, preserveFocus, preview: false },
+    );
+  }
+
   async function openLiveWaveEditor(location?: "editor" | "docked") {
     const source = liveWave.source;
     if (source && "readAfter" in source) return openVcsCaptureEditor(source, location);
@@ -476,14 +488,7 @@ export function createLiveDebugSession(
     if (!session) throw Error("Start a Wave Workbench simulation first.");
     if (liveCapture?.session !== session)
       liveCapture = createLiveCapture(session, location === "docked");
-    await vscode.commands.executeCommand(
-      "vscode.openWith",
-      vscode.Uri.file(liveCapture.filename),
-      "waveWorkbench.viewer",
-      location
-        ? { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true }
-        : undefined,
-    );
+    await openCaptureEditor(liveCapture, location !== undefined);
   }
 
   const captureFor = (filename: string) =>
@@ -498,10 +503,7 @@ export function createLiveDebugSession(
     const entry = vcsWavePasses.get(source);
     if (!entry) throw Error("The VCS waveform pass is unavailable.");
     entry.capture ??= createLiveCapture(source, location === "docked", "Live VCS Signals and Fields - Pass " + source.pass + ".vcd");
-    await vscode.commands.executeCommand(
-      "vscode.openWith", vscode.Uri.file(entry.capture.filename), "waveWorkbench.viewer",
-      location ? { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true } : undefined,
-    );
+    await openCaptureEditor(entry.capture, location !== undefined);
   }
 
   function stopLiveTrace(session: LiveTraceSession) {
@@ -525,6 +527,47 @@ export function createLiveDebugSession(
     return session;
   }
 
+  async function captureVcsObjectTracks(
+    session: vscode.DebugSession,
+    selection: { path?: string; variablesReference?: number; parentReference?: number;
+      memberPath?: string; watchExpression?: string },
+    isCurrent: () => boolean,
+  ) {
+    const { path, member, tracks, pause, truncated, identity, fixedOnly } =
+      await session.customRequest("waveVcsDiscoverObjectTracks", selection) as {
+        path: string; member?: string; tracks: { path: string; kind: string; range?: [number, number] }[];
+        pause: number; truncated: boolean; identity?: string; fixedOnly: boolean;
+      };
+    if (!isCurrent()) return;
+    const picked = member ? [{ path: member, trackType: tracks[0]?.range ? "packed" : "snapshot" }] : await vscode.window.showQuickPick(
+      tracks.flatMap(track => [
+        { label: track.path, path: track.path, description: track.range ? "[" + track.range.join(":") + "]" :
+          track.path === path ? "Object snapshot" : track.kind, trackType: track.range ? "packed" : "snapshot" },
+        ...(track.kind === "CLASS" ? [{ label: track.path + " · Object reference", path: track.path,
+          description: "VCS pointer value", trackType: "reference" }] : []),
+      ]),
+      { canPickMany: true, ignoreFocusOut: true, title: "VCS object waveform tracks",
+        placeHolder: truncated ? "Partial list. Select the tracks to sample." : "Select object snapshots, references, or members." },
+    );
+    if (!picked?.length || !isCurrent()) return;
+    let binding = fixedOnly ? identity : undefined;
+    if (!fixedOnly && identity) {
+      const mode = await vscode.window.showQuickPick([
+        { label: "Follow handle" },
+        { label: "Keep selected object", description: identity, identity },
+      ], { title: "Object waveform binding" });
+      if (!mode || !isCurrent()) return;
+      binding = mode.identity;
+    }
+    const result = await session.customRequest("waveVcsCaptureObjectTracks", {
+      ...selection, pause, identity: binding,
+      elements: picked.filter(item => item.trackType === "snapshot").map(item => item.path),
+      references: picked.filter(item => item.trackType === "reference").map(item => item.path),
+      packed: picked.filter(item => item.trackType === "packed").map(item => item.path),
+    }) as { signals: string[] };
+    return result.signals;
+  }
+
   async function captureVcsWaveSignals(
     panelSource?: VcsSequenceFieldWave, debugSession?: vscode.DebugSession, selection?: LiveWaveSelection,
   ) {
@@ -534,35 +577,8 @@ export function createLiveDebugSession(
         (!panelSource || (liveWave.source === panelSource && !panelSource.closed));
       if (!sameSession()) return;
       if (selection) {
-        if ("browseObject" in selection) {
-          const path = selection.browseObject;
-          const { tracks, pause, truncated, identity } = await session.customRequest("waveVcsDiscoverObjectTracks", { path }) as {
-            tracks: { path: string; kind: string }[]; pause: number; truncated: boolean; identity?: string;
-          };
-          if (!sameSession()) return;
-          const picked = await vscode.window.showQuickPick(
-            tracks.map(track => ({
-              label: track.path,
-              description: track.path === path ? "Object snapshot" : track.kind,
-            })),
-            { canPickMany: true, ignoreFocusOut: true, title: "VCS object waveform tracks",
-              placeHolder: truncated ? "Partial list. Select the tracks to sample." : "Select an object snapshot or individual members." },
-          );
-          if (!picked?.length || !sameSession()) return;
-          let fixed = false;
-          if (identity) {
-            const mode = await vscode.window.showQuickPick([
-              { label: "Follow handle", fixed: false },
-              { label: "Keep selected object", description: identity, fixed: true },
-            ], { title: "Object waveform binding" });
-            if (!mode || !sameSession()) return;
-            fixed = mode.fixed;
-          }
-          const result = await session.customRequest("waveVcsCaptureObjectTracks", {
-            path, pause, elements: picked.map(item => item.label), ...(fixed && { identity }),
-          }) as { signals: string[] };
-          return result.signals;
-        }
+        if ("browseObject" in selection)
+          return await captureVcsObjectTracks(session, { path: selection.browseObject }, sameSession);
         if ("browseCollection" in selection) {
           const picked = await pickVcsCollectionElements(session, selection.browseCollection, sameSession);
           if (!picked?.length || !sameSession()) return;
@@ -864,6 +880,26 @@ export function createLiveDebugSession(
           : { objectPath, variablesReference });
       } catch (error) { report(error); }
     }),
+    vscode.commands.registerCommand("waveWorkbench.vcsCaptureSelectedObject", async (selection?: {
+      sessionId?: string;
+      container?: { variablesReference?: number };
+      variable?: { evaluateName?: string; variablesReference?: number };
+    }) => {
+      try {
+        const session = reverseSession();
+        const variable = selection?.variable;
+        if (!variable || selection?.sessionId !== session.id) return;
+        const current = () => vscode.debug.activeDebugSession === session;
+        const selector = selection.container ? {
+          variablesReference: variable.variablesReference,
+          parentReference: selection.container.variablesReference,
+          memberPath: variable.evaluateName,
+        } : { watchExpression: variable.evaluateName };
+        const signals = await captureVcsObjectTracks(session, selector, current);
+        const wave = liveDebugger?.sequenceFieldWave;
+        if (signals?.length && wave && current()) await liveWave.revealSignals(wave, signals);
+      } catch (error) { report(error); }
+    }),
     vscode.commands.registerCommand("waveWorkbench.vcsGoToDeclaration", async (selection?: {
       sessionId?: string;
       classDeclaration?: boolean;
@@ -926,7 +962,7 @@ export function createLiveDebugSession(
             scope: view.scope, variablesReference: view.reference,
           }) as {
             scopes: { path: string; type: string }[]; objects: Handle[];
-            tick: string; scale: string; pause: number; canReverse: boolean; truncated: boolean;
+            tick: string; scale: string; pause: number; canReverse: boolean; truncated: boolean; unavailable: number;
           };
           if (pause !== result.pause) known.clear();
           pause = result.pause;
@@ -943,7 +979,10 @@ export function createLiveDebugSession(
           ], {
             title: "VCS Objects · " + view.label + " · " + result.tick + " × " + result.scale,
             matchOnDescription: true,
-            placeHolder: result.truncated ? "VCS limited the results. Open a smaller scope to inspect it." : undefined,
+            placeHolder: [
+              result.truncated && "VCS limited the results. Open a smaller scope to inspect it.",
+              result.unavailable > 0 && result.unavailable + " collection lookups unavailable",
+            ].filter(Boolean).join(" · ") || undefined,
           });
           if (!selected || vscode.debug.activeDebugSession !== session) return;
           if ("back" in selected) views.pop();
@@ -962,6 +1001,7 @@ export function createLiveDebugSession(
           ) : [];
           const next = await vscode.window.showQuickPick([
             ...(handle.state === "live" ? [{ label: "Browse Member Handles", members: true }] : []),
+            ...(handle.state === "live" ? [{ label: "Add to Live Waveform…", capture: true }] : []),
             { label: "Go to Declaration", declaration: handle },
             ...aliases.map(alias => ({ label: alias.path, description: "Reference to the same object", declaration: alias })),
             ...(handle.identity ? [{ label: "Find Object References", scan: true }] : []),
@@ -970,6 +1010,13 @@ export function createLiveDebugSession(
           ], { title: handle.path, placeHolder: handle.identity ?? handle.type });
           if (!next || vscode.debug.activeDebugSession !== session) return;
           if ("members" in next) views.push({ label: handle.path, reference: handle.reference });
+          if ("capture" in next) {
+            const current = () => vscode.debug.activeDebugSession === session;
+            const signals = await captureVcsObjectTracks(session, { variablesReference: handle.reference }, current);
+            const wave = liveDebugger?.sequenceFieldWave;
+            if (signals?.length && wave && current()) await liveWave.revealSignals(wave, signals);
+            return;
+          }
           let declaration = "declaration" in next ? next.declaration : undefined;
           if ("scan" in next) {
             const scan = await vscode.window.withProgress({
