@@ -7,11 +7,34 @@ use crate::independent::{
 };
 use std::{collections::HashSet, io};
 
+const VARIABLE_PAGE: usize = 65536;
+
 pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>> {
-    let [snapshot] = file.container.snapshots.as_slice() else {
-        return Err(invalid("Plain FSDB expects a single declaration snapshot"));
-    };
-    let signal_count = snapshot.signal_word;
+    let mut variable_pages = 0;
+    let mut output = Vec::new();
+    let mut seen = HashSet::new();
+    for ordinal in 0..file.container.snapshots.len() {
+        // Group pointers use the file-wide variable page address. Each
+        // snapshot may end on a short page, including an empty first snapshot.
+        let variable_base = variable_pages * VARIABLE_PAGE;
+        variable_pages += file.container.snapshots[ordinal].variables.len();
+        if variable_pages > MAX_BLOCK / VARIABLE_PAGE {
+            return Err(invalid("Plain FSDB variable table exceeds page budget"));
+        }
+        read_snapshot(file, ordinal, variable_base, &mut output, &mut seen)?;
+    }
+    Ok(output)
+}
+
+fn read_snapshot(
+    file: &mut FileReader,
+    ordinal: usize,
+    variable_base: usize,
+    output: &mut Vec<Declaration>,
+    seen: &mut HashSet<(String, String)>,
+) -> io::Result<()> {
+    let snapshot = &file.container.snapshots[ordinal];
+    let signal_count = snapshot.id_offset + snapshot.signal_word;
     if signal_count > 65536 {
         return Err(invalid("Plain FSDB signal ID width exceeds bounds"));
     }
@@ -26,8 +49,22 @@ pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>
         .map(|block| (block.offset, block.stored_bytes))
         .collect::<Vec<_>>();
     let scopes = stream(file, scopes)?;
-    let variables = stream(file, variables)?;
-    if scopes.len() + variables.len() > MAX_BLOCK || variables.first() != Some(&0xbf) {
+    let mut variable_stream = Vec::new();
+    let page_count = variables.len();
+    for (page, (offset, size)) in variables.into_iter().enumerate() {
+        let block = file.block_at(offset, size, Compression::Lzo1x)?;
+        if block.is_empty()
+            || block.len() > VARIABLE_PAGE
+            || (page + 1 < page_count && block.len() != VARIABLE_PAGE)
+        {
+            return Err(invalid("Invalid plain FSDB variable page length"));
+        }
+        variable_stream.extend(block);
+    }
+    let start = usize::from(variable_base == 0);
+    if scopes.len() + variable_stream.len() > MAX_BLOCK
+        || (start == 1 && variable_stream.first() != Some(&0xbf))
+    {
         return Err(invalid("Invalid plain FSDB declaration stream"));
     }
     let mut input = Cursor::new(&scopes);
@@ -35,11 +72,13 @@ pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>
     input.expect(0)?;
     let mut stack = Vec::<(String, u8)>::new();
     let mut groups = Groups {
-        stream: &variables,
+        stream: &variable_stream,
+        variable_base,
+        start,
         signal_count,
         spans: Vec::new(),
-        output: Vec::new(),
-        seen: HashSet::new(),
+        output,
+        seen,
     };
     let mut scopes = 0;
     loop {
@@ -61,7 +100,9 @@ pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>
                 }
                 match input.byte()? {
                     0 => {}
-                    1 => groups.read(&full, input.uint(4)? as usize, false)?,
+                    flag @ (1 | 0x11) => {
+                        groups.read(&full, input.uint(4)? as usize, false, flag == 0x11)?
+                    }
                     _ => return Err(invalid("Invalid plain FSDB variable group flag")),
                 }
                 stack.push((full, kind));
@@ -79,7 +120,7 @@ pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>
                         } else {
                             &scope
                         };
-                        groups.read(owner, input.uint(4)? as usize, true)?;
+                        groups.read(owner, input.uint(4)? as usize, true, false)?;
                     }
                     _ => return Err(invalid("Invalid plain FSDB scope close flag")),
                 }
@@ -93,40 +134,57 @@ pub(super) fn declarations(file: &mut FileReader) -> io::Result<Vec<Declaration>
         }
     }
     groups.spans.sort_unstable();
-    let mut cursor = 1;
+    let mut cursor = start;
     for (start, end) in groups.spans {
         if start != cursor {
             return Err(invalid("Plain FSDB variable groups leave a gap"));
         }
         cursor = end;
     }
-    if cursor != variables.len() {
+    if cursor != variable_stream.len() {
         return Err(invalid("Unexpected bytes after plain FSDB declarations"));
     }
-    Ok(groups.output)
+    Ok(())
 }
 
 struct Groups<'a> {
     stream: &'a [u8],
+    variable_base: usize,
+    start: usize,
     signal_count: u64,
     spans: Vec<(usize, usize)>,
-    output: Vec<Declaration>,
-    seen: HashSet<(String, String)>,
+    output: &'a mut Vec<Declaration>,
+    seen: &'a mut HashSet<(String, String)>,
 }
 
 impl Groups<'_> {
-    fn read(&mut self, scope: &str, start: usize, closing: bool) -> io::Result<()> {
+    fn read(&mut self, scope: &str, address: usize, closing: bool, arrays: bool) -> io::Result<()> {
+        let start = address
+            .checked_sub(self.variable_base)
+            .filter(|&start| start >= self.start)
+            .ok_or_else(|| invalid("Plain FSDB variable group precedes its snapshot"))?;
         let tail = self
             .stream
             .get(start..)
-            .filter(|_| start != 0)
             .ok_or_else(|| invalid("Plain FSDB variable group exceeds stream"))?;
         let mut cursor = Cursor::new(tail);
         let mut remaining_children = Vec::<u64>::new();
+        let mut array_members: Option<u64> = None;
         loop {
             match cursor.byte()? {
-                0xff if remaining_children.is_empty() => break,
-                4 | 15 if remaining_children.is_empty() => self.variable(scope, &mut cursor)?,
+                0xff if remaining_children.is_empty() && array_members.is_none() => break,
+                4 | 15 if remaining_children.is_empty() => {
+                    if let Some(members) = &mut array_members {
+                        *members = members.checked_sub(1)
+                            .ok_or_else(|| invalid("Invalid plain FSDB array arity"))?;
+                    }
+                    self.variable(scope, &mut cursor)?;
+                }
+                0xc0 if arrays && array_members.is_none() => {
+                    array_members = Some(cursor.uint(4)?);
+                    cursor.string()?; // The leaf records already contain the full names.
+                }
+                0xc1 if array_members == Some(0) => array_members = None,
                 // A closing group can also contain a named structure tree.
                 0xc7 if closing && remaining_children.len() < 256 => {
                     cursor.expect(0x0a)?;
@@ -154,13 +212,17 @@ impl Groups<'_> {
             return Err(invalid("Plain FSDB declarations exceed bounds"));
         }
         let name = cursor.string()?;
-        let shape = cursor.byte()?;
+        let flags = cursor.byte()?;
+        let shape = flags & !0x40;
         if shape & 0xf0 != 0x10 {
             return Err(invalid("Invalid plain FSDB wire range"));
         }
         let left = bound(cursor, shape & 3)?;
         let right = bound(cursor, shape >> 2 & 3)?;
         let id = cursor.uint(2)?;
+        if flags & 0x40 != 0 && !matches!(cursor.byte()?, 0x10 | 0x20) {
+            return Err(invalid("Invalid plain FSDB port direction"));
+        }
         let matches_range = shape == 0x10
             || name.ends_with(&format!("[{left}:{right}]"))
             || left == right && name.ends_with(&format!("[{left}]"));
@@ -221,10 +283,12 @@ mod tests {
     fn single_bit_declarations_accept_matching_index_suffix() {
         let mut groups = Groups {
             stream: &[],
+            variable_base: 0,
+            start: 1,
             signal_count: 3,
             spans: Vec::new(),
-            output: Vec::new(),
-            seen: HashSet::new(),
+            output: &mut Vec::new(),
+            seen: &mut HashSet::new(),
         };
         let declaration = b"q[3][7]\x00\x15\x07\x07\x01\x00";
         groups.variable("tb", &mut Cursor::new(declaration)).unwrap();

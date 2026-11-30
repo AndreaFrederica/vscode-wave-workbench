@@ -664,6 +664,10 @@
         "title": "Wave Workbench: Trace X Causes by Declaration at Cursor…"
       },
       {
+        "command": "waveWorkbench.traceEndOfTickXCausesAtCursor",
+        "title": "Wave Workbench: Trace End-of-Tick X Causes at Cursor…"
+      },
+      {
         "command": "waveWorkbench.traceContentionByTimeRange",
         "title": "Wave Workbench: Find Bus Contention by Time Range…"
       },

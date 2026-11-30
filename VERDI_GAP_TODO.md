@@ -6807,3 +6807,89 @@ VNC 使用 Verdi 转换的重叠 FSDB 复现并验收。从 `q[3][7:4]` 的 4 ns
 集中 Node 回归 300 项通过、504 项按夹具配置跳过，包含 OpenTitan 和 Nova 的真实录波。
 
 证据见 `/tmp/ww-x-packed-aggregate-784` 的 `baseline-vide.jsonl`、`final-verdi.jsonl`、`final-independent.jsonl`、`final-vcd.jsonl`、`oracle/out4.rst`、`desktop/trace.md`、`focused.log` 和 `node-final.log`。
+
+### 长期对齐批次 783
+
+- [x] **部分转储中的 Trace X。** 用 `fsdbextract -sigOnly -seq` 从上一批真实 VCS FSDB 分别提取 `out` 与 `data[3][7:4]` 或 `data[2][7:4]`。保留源行时，两种 FSDB 后端在 4 ns 选定变化及 5 ns 保持期间都定位到 `data[3][5]` 在 4 ns 进入 X，源行值为 `00x1`。仅保留另一行时，报告确切的缺录坐标 `(3,5)`。VNC 验证了源位跳转和缺录提示。
+- [x] **跨信号事件顺序。** VCD 回放在 5 ns 用源片段还原相同的结果。选择 4 ns 的具体输出变化时，VCD 缺少可核验的跨信号事件序号，界面显示候选及证据缺口。
+- [x] **裁剪 FSDB 的能力边界。** 默认 `fsdbextract` 保留了两条记录和槽末值，4 ns 原有的三次输出变化缩为一次。VCS 的 `$fsdbDumpvars` 对 packed 部分选择会改为转储整条声明。含完整同 tick 变化的部分转储验收见批次 785。
+
+证据见 `/tmp/ww-x-packed-partial-785` 的 `recorded/baseline-verdi.jsonl`、两个变体下的 `final-verdi.jsonl` 与 `final-vcd.jsonl`、`direct/run.log`、`oracle/recorded/native.log`、`oracle/missing/native.log`、`desktop/trace.md` 和 `desktop-missing/verified.json`。类型检查、构建及两项定向回归通过。
+
+### 长期对齐批次 784
+
+- [x] **独立后端读取裁剪 FSDB。** 支持空的首个声明快照和后续声明快照，按文件内变量页地址解析层次记录，保留端口和 packed 数组成员。两份 Trace X 裁剪文件及另六份现有 DUT 边界裁剪文件均与同机 Verdi SDK 逐条对照，信号路径、宽度、事件及序号一致。独立后端能直接重做批次 783 的源位和缺录检查，VNC 实测可打开实际源位。
+
+集中 Node 回归包含 OpenTitan 和 Nova 的真实录波，301 项通过、0 项失败、504 项按夹具配置跳过。最终三项定向回归通过，其中新增的裁剪录波双后端逐条对照单独运行。Rust 单元回归 12 项通过、1 项忽略。
+
+证据见 `/tmp/ww-x-packed-partial-785` 的 `snapshot.log`、`compare-backends.log`、`focused-both-backends.log`、`native-test.log`、`node-both-backends.log`、`desktop-independent/trace.md` 及两个变体的 `final-independent.jsonl`。
+
+### 长期对齐批次 785
+
+- [x] **保留同 tick 历史的部分转储。** 本机 Verdi FSDB Writer 手册给出了 `FSDB_ENV_MAX_GLITCH_NUM=0`。将它用于 `fsdbextract -sigOnly -seq` 可从真实 VCS FSDB 提取输出及任一 packed 行，同时保留 4 ns 的 `X → 0 → X`。两种 FSDB 后端分别定位第 1、3 次输出变化，读取源行 `00x0` 和 `00x1`。第 2 次变化为 0，缺录源行的两个 X 事件均报告缺失坐标。Verdi 原生 Trace X 可载入两个裁剪文件并生成时序流图，因果命令均返回 0。
+- [x] **从槽末值定位最后一次进入 X。** 标量在目标 tick 进入当前的 X 状态时，使用已核验的跨信号事件顺序在该变化处取样。在 VNC 选择 4 ns 的槽末值并打开源因，独立后端实际跳到 `data[3][5]` 的第 3 次变化。
+- [x] **排除输出进入 X 后才变化的输入。** 真实 VCS 用例 `out = left & right` 在 4 ns 依次记录 `left → X`、`out → X`、`right → X`。两种后端的具体变化选择和槽末追踪都定位至 `left`。
+- [x] **对齐 Verdi 的按时刻报告。** 原生 Trace X 在 4 ns 报告 `left` 与 `right`。控制实验增加 `right` 在同 tick 恢复为 1 的变化，原生报告只列出 `left`。两份录波的输出 X 起点相同，结果差异与槽末输入值一致。实现和对照见批次 786。
+
+类型检查、构建和四项定向测试通过。集中 Node 回归包含 OpenTitan 和 Nova 的真实录波，304 项通过、0 项失败、504 项按夹具配置跳过。
+
+证据见 `/tmp/ww-x-packed-ordered-partial-786` 的 `env.vcd`、`recorded/end-slot-before.jsonl`、两个变体的 `end-slot-verdi.jsonl` 和 `end-slot-independent.jsonl`、`desktop/trace.md`、`late-source/exported.vcd`、`late-source/before.jsonl`、`oracle/late-source/out4.rst`、`oracle/late-source-return/out4.rst`、`focused-final.log` 和 `node-final.log`。
+
+### 长期对齐批次 786
+
+- [x] **按槽末值查询 Trace X。** VS Code 的 **Trace End-of-Tick X Causes at Cursor** 可直接使用光标时刻。普通追踪在同 tick 多次变化时可选择槽末值、最终 X 的进入事件或具体变化。MCP 的 `wave_trace_x_causes` 接受 `sampling: "endOfTick"`，结果可分页并保留各源位进入 X 的位置。默认按变化取样，槽末查询只使用 tick。
+- [x] **原版 Verdi 按时刻对照。** 两份 VCS FSDB 上，Workbench 两种后端的槽末结果分别列出 `left` 和 `right`、仅 `left`，时间均为 4 ns。两个信号的初始块分类与 Verdi T-2022.06-SP2 一致。静态分类允许同一变量另有只写入已知值的语句，要求可能触发该 X 的语句均能归入 initial block。两份 FSDB 的变化取样均只定位 `left`。
+- [x] **部分录波和 VNC。** 槽末查询在缺少跨信号顺序的 VCD 仍可使用各记录的末值。两种 FSDB 后端和 VCD 都明确报告未录到的必需位。VNC 对比了按变化与槽末结果，并通过下一页查看 `right`。
+
+类型检查、构建和五项定向测试通过。集中 Node 回归包含 OpenTitan 和 Nova 的真实录波，305 项通过、0 项失败、504 项按夹具配置跳过。
+
+证据见 `/tmp/ww-x-packed-ordered-partial-786` 的 `oracle/late-source/out4.rst`、`oracle/late-source-return/out4.rst`、两个变体下的 `tick-verdi.jsonl` 和 `tick-independent.jsonl`、`desktop-end-of-tick-final/verified.json`、`desktop-packed-end-of-tick/trace.md`、`end-of-tick-focused-final.log` 和 `end-of-tick-node-final.log`。
+
+### 长期对齐批次 787
+
+- [x] **向量按各位进入 X 的事件取样。** VCS 同一录波上，4 ns 查询 `out[3:1]` 分别定位 `left[3]@4`、`right[2]@4`、`left[1]@3`。各位关联到自己的输出位，源总线快照分别为 `x1x`、`xx1`、`11x`。两种 FSDB 后端的结果一致。VNC 从向量的最终 X 进入事件选择跳到 `left[3]`。
+- [x] **原生 Verdi 的向量声明报告。** 槽末声明视图在 4 ns 报告 `left[3:1]` 与 `right[3:1]`，初始块分类与 Verdi T-2022.06-SP2 一致。已知目标范围内的常量位写入参与 X 来源分类，其他位的静态写入从该位的来源中排除。
+- [x] **回溯范围。** 逐位事件取样依赖可核验的 FSDB 跨信号序号。多片段向量跨 tick 回溯及没有向量变化的 tick 验收见批次 788。
+
+类型检查、构建和七项定向用例通过。集中 Node 回归包含 OpenTitan 和 Nova 的真实录波，306 项通过、0 项失败、504 项按夹具配置跳过。已有掩码、拼接和移位用例复核了结果顺序和默认声明分组。
+
+证据见 `/tmp/ww-x-vector-lane-787` 的 `before.jsonl`、`exported.vcd`、`final-verdi.jsonl`、`final-independent.jsonl`、`oracle/out4.rst`、`desktop/trace.md`、`focused-sorted.log` 和 `node-sorted.log`。
+
+### 长期对齐批次 788
+
+- [x] **稳定区间回溯各位进入 X 的事件。** 两种 FSDB 后端在 5 ns 查询直接录制的 `out[3:1]` 时仍定位 4 ns 的 `left[3]`、`right[2]` 及 3 ns 的 `left[1]`。槽末查询可同时显示 4 ns 稍晚变为 X 的另外两个输入位。
+- [x] **按完整 packed 声明查询分片录波。** 真实 VCS 将二维 `out` 分成两行，按编译后的声明布局组装。两个后端在 4 ns 和 5 ns 查询均定位至 `left[1][1]@4`、`right[1][0]@4`、`left[0][0]@3`。跨 tick 回溯重新确认物理记录和该槽事件顺序，结果保留源位跳转所需的部分选择。VNC 前台 MCP 查询验证了完整声明，并打开 3 ns 的物理源位。
+- [ ] **原版逐位对照。** 原版 Verdi T-2022.06-SP2 在本用例的 5 ns 查询中将完整 `out` 报告为 4 ns 的黑盒输出。部分片段的完整声明查询见批次 789。
+
+类型检查、构建及八项定向用例通过。集中 Node 回归 306 项通过、0 项失败、505 项跳过，覆盖 OpenTitan 和 Nova 真实录波。
+
+证据见 `/tmp/ww-x-vector-history-788` 的 `direct-verdi.jsonl`、`direct-independent.jsonl`、`packed-verdi.jsonl`、`packed-independent.jsonl`、`packed/exported.vcd`、`oracle/out5.rst`、`desktop/verified.json`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 789
+
+- [x] **部分录制的 packed 输出可按完整声明执行 Trace X。** 从真实 VCS FSDB 分别提取 `out` 的上行或下行，并保留输入记录和跨信号顺序。只录上行时，查询定位 `left[1][1]@4` 和 `right[1][0]@4`，提示缺少 `(0,1)`、`(0,0)`。只录下行时，查询 5 ns 仍能追到 `left[0][0]@3`，提示缺少 `(1,1)`、`(1,0)`。
+- [x] **指定变化和槽末取样。** 两种后端的变化序号只计入录到的位。已知位恢复后仍提示缺录坐标。通用 RTL 波形观测将该完整值保留为不可用，Trace X 用录到的位独立归因。
+- [x] **桌面与原版对照。** VNC 前台 MCP 查询返回下行 X 根因和上行缺录坐标，并验证了 3 ns 的物理源位跳转。Verdi 原生工具可打开裁剪录波，5 ns 的完整 `out` 查询未生成 Trace X 报告。
+
+类型检查、构建和九项定向用例通过。集中 Node 回归 307 项通过、0 项失败、505 项跳过，覆盖 OpenTitan 和 Nova 真实录波。
+
+证据见 `/tmp/ww-x-vector-partial-789` 的两种裁剪下的 `exported.vcd`、`verdi.jsonl` 和 `independent.jsonl`，以及 `oracle/native.log`、`desktop/verified.json`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 790
+
+- [x] **输入和输出同时缺录时按位归因。** 在同一份真实 VCS 录波上只保留 `out`、`left`、`right` 的上行。两种 FSDB 后端在 4 ns 和 5 ns 均定位 `left[1][1]@4` 和 `right[1][0]@4`，并报告输出下行缺录。表达式必须能确定目标位所需的全部读取，且所需位均有录波证据，才能继续归因。
+- [x] **缺失必需输入时保留精确坐标。** 将 `right` 的上行替换成下行，两种后端均报告缺少 `right(1,1)` 和 `right(1,0)`，并单独列出输出覆盖缺口。VNC 验证正例返回的物理源位可以跳到 4 ns 的第 1 次进入 X。Verdi 原生工具能打开正例裁剪录波，完整声明的 5 ns Trace X 查询未生成报告。
+
+类型检查、构建和十项定向用例通过。集中 Node 回归 309 项通过、0 项失败、504 项跳过，覆盖 OpenTitan 和 Nova 真实录波。
+
+证据见 `/tmp/ww-x-partial-operands-790` 各变体的 `before.jsonl`、`final-verdi.jsonl`、`final-independent.jsonl` 和 `exported.vcd`，以及 `desktop/verified.json`、`oracle/native.log`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 791
+
+- [x] **多维 packed 动态选择的 Trace X。** 使用真实 VCS FSDB 核对单个位、动态行及 indexed part-select。在 4 ns，下标已知，归因到 `data[1][0]`。在 7 ns，下标位实际进入 X，三个选择均归因到 `sel[1][0]`。在 10 ns，数值下标越界，单个位和 part-select 均给出越界诊断。完整录波和仅保留所需行的裁剪录波在两个 FSDB 后端上一致。
+- [x] **缺失下标位的覆盖说明。** 将裁剪录波的选择器行换成另一行后，三个查询均报告缺录坐标 `sel(1,0)`。VNC 验证了从输出跳到 7 ns 的选择器位。
+- [ ] **原版逐位对照。** 本机 Verdi T-2022.06-SP2 在 4 ns 报告 `data[3:0]` 来自 initial block。在 7 ns 查询标量和 packed 行时，原生 Trace X 命令未给出报告。源位归因使用 VCS 有序录波独立核对。
+
+类型检查、构建和三项定向用例通过。集中 Node 回归 313 项通过、0 项失败、501 项跳过，覆盖 OpenTitan 和 Nova 真实录波。
+
+证据见 `/tmp/ww-x-dynamic-partial-791` 的 `full/exported.vcd`、三种录波下的 `before.jsonl`、裁剪录波的 `final-verdi.jsonl`、`oracle/native.log`、`oracle/out4.rst`、`desktop/verified.json`、`focused.log` 和 `node.log`。

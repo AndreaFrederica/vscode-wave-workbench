@@ -5932,6 +5932,273 @@ test("Trace X samples split packed inputs at the selected FSDB event", {
   assert.deepEqual(unsequenced.gaps, ["The selected X requires transition-level evidence."]);
   assert.ok(unsequenced.causes.every(cause => cause.evidence === "temporalCandidate"));
 });
+const xPartialPackedFixture = process.env.WAVE_TEST_VCS_X_PARTIAL_PACKED;
+test("Trace X distinguishes a sampled packed source bit from an omitted source bit", {
+  skip: !xPartialPackedFixture,
+}, () => {
+  const directory = path.resolve(xPartialPackedFixture);
+  const base = "x_aggregate_event_tb.";
+  const signal = base + "out";
+  const requestedBit = base + "data@[2:3][7:4]{(3,5)}";
+  const missing = requestedBit + ": packed waveform bits are not recorded";
+  const requests = [
+    ["wave_trace_x_causes", { signal, tick: "4", changeOrder: 1 }],
+    ["wave_trace_x_causes", { signal, tick: "5" }],
+    ["wave_trace_x_causes", { signal, tick: "4", sampling: "endOfTick" }],
+  ];
+  for (const [pathName, backend] of [
+    ["run.waveproj", "verdi"], ["run.waveproj", "independent"], ["exported.waveproj", undefined],
+  ]) {
+    for (const variant of ["recorded", "missing"]) {
+      const [, selected, held, endOfTick] = callTraceMcp(path.join(directory, variant), [
+        ["wave_open", { path: pathName, backend }], ...requests,
+      ]);
+      assert.equal(endOfTick.sampling, "endOfTick");
+      if (!backend) {
+        assert.deepEqual(selected.gaps, ["The selected X requires transition-level evidence."]);
+        assert.ok(selected.causes.every(cause => cause.evidence === "temporalCandidate"));
+      }
+      for (const result of backend ? [selected, held, endOfTick] : [held, endOfTick]) {
+        if (variant === "missing") {
+          assert.deepEqual(result.gaps, [missing]);
+          assert.deepEqual(result.causes, []);
+          continue;
+        }
+        assert.deepEqual(result.gaps, []);
+        assert.deepEqual(result.causes.map(cause => [
+          cause.signal, cause.tick, cause.changeOrder, cause.evidence, cause.waveformCoordinate,
+          cause.waveformSelection, cause.declaration?.value,
+        ]), [[base + "data[3][5]", "4", 1, "settledExpression", requestedBit, base + "data[3][5:5]", "00x1"]]);
+      }
+    }
+  }
+});
+const xOrderedPartialPackedFixture = process.env.WAVE_TEST_VCS_X_ORDERED_PARTIAL_PACKED;
+test("Trace X identifies explicit and final same-tick X entries in a partial FSDB", {
+  skip: !xOrderedPartialPackedFixture,
+}, () => {
+  const directory = path.resolve(xOrderedPartialPackedFixture);
+  const base = "x_aggregate_event_tb.";
+  const signal = base + "out";
+  const requestedBit = base + "data@[2:3][7:4]{(3,5)}";
+  const requests = [1, 2, 3, undefined].map(changeOrder => ["wave_trace_x_causes", { signal, tick: "4", changeOrder }]);
+  requests.push(["wave_trace_x_causes", { signal, tick: "4", sampling: "endOfTick" }]);
+  for (const backend of ["verdi", "independent"]) {
+    for (const variant of ["recorded", "missing"]) {
+      const [, first, cleared, third, final, endOfTick] = callTraceMcp(path.join(directory, variant), [
+        ["wave_open", { path: "run.waveproj", backend }], ...requests,
+      ]);
+      assert.deepEqual(cleared.gaps, ["No X is observed at the selected point."]);
+      assert.deepEqual(cleared.causes, []);
+      for (const [result, order, value] of [
+        [first, 1, "00x0"], [third, 3, "00x1"], [final, 3, "00x1"], [endOfTick, 3, "00x1"],
+      ]) {
+        if (variant === "missing") {
+          assert.deepEqual(result.gaps, [requestedBit + ": packed waveform bits are not recorded"]);
+          assert.deepEqual(result.causes, []);
+          continue;
+        }
+        assert.deepEqual(result.gaps, []);
+        assert.deepEqual(result.causes.map(cause => [
+          cause.signal, cause.changeOrder, cause.evidence, cause.declaration?.value,
+        ]), [[base + "data[3][5]", order, "settledExpression", value]]);
+      }
+    }
+  }
+});
+test("Trace X excludes a source that changed after the scalar entered X", {
+  skip: !xOrderedPartialPackedFixture,
+}, () => {
+  const directory = path.resolve(xOrderedPartialPackedFixture, "late-source");
+  const signal = "x_late_source_tb.out";
+  for (const backend of ["verdi", "independent"]) {
+    const [, selected, final] = callTraceMcp(directory, [
+      ["wave_open", { path: "run.waveproj", backend }],
+      ["wave_trace_x_causes", { signal, tick: "4", changeOrder: 1 }],
+      ["wave_trace_x_causes", { signal, tick: "4" }],
+    ]);
+    assert.deepEqual(final.gaps, []);
+    assert.deepEqual(final.causes, selected.causes);
+    assert.deepEqual(final.causes.map(cause => [cause.signal, cause.changeOrder, cause.evidence]),
+      [["x_late_source_tb.left", 1, "settledExpression"]]);
+  }
+});
+test("End-of-tick Trace X matches the Verdi time report for late inputs", {
+  skip: !xOrderedPartialPackedFixture,
+}, () => {
+  const signal = "x_late_source_tb.out";
+  for (const backend of ["verdi", "independent"]) {
+    for (const variant of ["late-source", "late-source-return"]) {
+      const directory = path.resolve(xOrderedPartialPackedFixture, variant);
+      const [, transition, settled] = callTraceMcp(directory, [
+        ["wave_open", { path: "run.waveproj", backend }],
+        ["wave_trace_x_causes", { signal, tick: "4", sampling: "transition" }],
+        ["wave_trace_x_causes", { signal, tick: "4", sampling: "endOfTick", presentation: "declaration" }],
+      ]);
+      assert.deepEqual(transition.gaps, []);
+      assert.deepEqual(settled.gaps, []);
+      assert.equal(settled.sampling, "endOfTick");
+      assert.deepEqual(transition.causes.map(cause => cause.signal), ["x_late_source_tb.left"]);
+      const expected = variant === "late-source"
+        ? ["x_late_source_tb.left", "x_late_source_tb.right"] : ["x_late_source_tb.left"];
+      assert.deepEqual(settled.causes.map(cause => cause.signal), expected);
+      assert.ok(settled.causes.every(cause => cause.reason === "initialBlock"));
+    }
+  }
+});
+const xVectorEntryFixture = process.env.WAVE_TEST_VCS_X_VECTOR_ENTRIES;
+test("Trace X samples a vector at each final bit's own entry", {
+  skip: !xVectorEntryFixture,
+}, () => {
+  const signal = "x_lane_events_tb.out";
+  for (const backend of ["verdi", "independent"]) {
+    const [, entry, held, settled, declaration] = callTraceMcp(path.resolve(xVectorEntryFixture), [
+      ["wave_open", { path: "run.waveproj", backend }],
+      ["wave_trace_x_causes", { signal, tick: "4" }],
+      ["wave_trace_x_causes", { signal, tick: "5" }],
+      ["wave_trace_x_causes", { signal, tick: "4", sampling: "endOfTick" }],
+      ["wave_trace_x_causes", { signal, tick: "4", sampling: "endOfTick", presentation: "declaration" }],
+    ]);
+    assert.deepEqual(entry.gaps, []);
+    assert.deepEqual(held.gaps, []);
+    assert.deepEqual(held.causes, entry.causes);
+    assert.deepEqual(entry.causes.map(cause => [
+      cause.signal, cause.tick, cause.changeOrder, cause.declaration?.value, cause.outputBits,
+    ]), [
+      ["x_lane_events_tb.left[3]", "4", 1, "x1x", [3]],
+      ["x_lane_events_tb.right[2]", "4", 1, "xx1", [2]],
+      ["x_lane_events_tb.left[1]", "3", 1, "11x", [1]],
+    ]);
+    assert.deepEqual(settled.gaps, []);
+    assert.deepEqual(settled.causes.map(cause => cause.signal), [
+      "x_lane_events_tb.left[2]", "x_lane_events_tb.left[3]",
+      "x_lane_events_tb.right[2]", "x_lane_events_tb.right[3]", "x_lane_events_tb.left[1]",
+    ]);
+    assert.deepEqual(declaration.gaps, []);
+    assert.deepEqual(declaration.causes.map(cause => [cause.signal, cause.tick, cause.reason]), [
+      ["x_lane_events_tb.left[3:1]", "4", "initialBlock"],
+      ["x_lane_events_tb.right[3:1]", "4", "initialBlock"],
+    ]);
+  }
+});
+const xPackedLaneHistoryFixture = process.env.WAVE_TEST_VCS_X_PACKED_LANE_HISTORY;
+test("Trace X follows held bits across the physical records of a packed declaration", {
+  skip: !xPackedLaneHistoryFixture,
+}, () => {
+  const base = "x_packed_lane_history_tb.";
+  const signal = base + "out";
+  for (const backend of ["verdi", "independent"]) {
+    const [, entry, held] = callTraceMcp(path.resolve(xPackedLaneHistoryFixture), [
+      ["wave_open", { path: "run.waveproj", backend }],
+      ["wave_trace_x_causes", { signal, tick: "4" }],
+      ["wave_trace_x_causes", { signal, tick: "5" }],
+    ]);
+    assert.deepEqual(entry.gaps, []);
+    assert.deepEqual(held.gaps, []);
+    assert.deepEqual(held.causes, entry.causes);
+    assert.deepEqual(held.causes.map(cause => [
+      cause.signal, cause.tick, cause.changeOrder, cause.declaration?.value, cause.outputBits,
+    ]), [
+      [base + "left[1][1]", "4", 1, "x1", [3]],
+      [base + "right[1][0]", "4", 1, "xx", [2]],
+      [base + "left[0][0]", "3", 1, "1x", [0]],
+    ]);
+  }
+});
+const xPartialOutputFixture = process.env.WAVE_TEST_VCS_X_PARTIAL_OUTPUT;
+test("Trace X reports observed lanes and missing coordinates of a partial packed output", {
+  skip: !xPartialOutputFixture,
+}, () => {
+  const base = "x_packed_lane_history_tb.";
+  const signal = base + "out";
+  for (const backend of ["verdi", "independent"]) {
+    for (const part of ["upper", "lower"]) {
+      const upper = part === "upper";
+      const directory = path.resolve(xPartialOutputFixture, part);
+      const [, entry, held, settled, selected, cleared] = callTraceMcp(directory, [
+        ["wave_open", { path: "run.waveproj", backend }],
+        ["wave_trace_x_causes", { signal, tick: "4" }],
+        ["wave_trace_x_causes", { signal, tick: "5" }],
+        ["wave_trace_x_causes", { signal, tick: "5", sampling: "endOfTick" }],
+        ["wave_trace_x_causes", { signal, tick: upper ? "4" : "3", changeOrder: 1 }],
+        ["wave_trace_x_causes", { signal, tick: "6", changeOrder: 1 }],
+      ]);
+      const missing = upper ? "0" : "1";
+      const coverage = signal + "@[1:0][1:0]{(" + missing + ",1),(" + missing + ",0)}: packed waveform bits are not recorded";
+      for (const response of [entry, held, settled, selected, cleared]) assert.deepEqual(response.gaps, [coverage]);
+      assert.deepEqual(cleared.causes, []);
+      assert.deepEqual(held.causes, entry.causes);
+      assert.deepEqual(held.causes.map(cause => [cause.signal, cause.tick, cause.outputBits]), upper ? [
+        [base + "left[1][1]", "4", [3]], [base + "right[1][0]", "4", [2]],
+      ] : [[base + "left[0][0]", "3", [0]]]);
+      assert.equal(settled.causes.length, upper ? 4 : 1);
+      assert.deepEqual(selected.causes.map(cause => cause.signal), [base + (upper ? "left[1][1]" : "left[0][0]")]);
+    }
+  }
+});
+const xPartialOperandsFixture = process.env.WAVE_TEST_VCS_X_PARTIAL_OPERANDS;
+test("Trace X resolves recorded operand lanes and reports missing required input bits", {
+  skip: !xPartialOperandsFixture,
+}, () => {
+  const base = "x_packed_lane_history_tb.";
+  const signal = base + "out";
+  const coverage = (endpoint, coords) => base + endpoint + "@[1:0][1:0]{" + coords + "}: packed waveform bits are not recorded";
+  const outputGap = coverage("out", "(0,1),(0,0)");
+  for (const backend of ["verdi", "independent"]) {
+    for (const mode of ["both", "missing"]) {
+      const [, entry, held] = callTraceMcp(path.resolve(xPartialOperandsFixture, mode), [
+        ["wave_open", { path: "run.waveproj", backend }],
+        ["wave_trace_x_causes", { signal, tick: "4" }],
+        ["wave_trace_x_causes", { signal, tick: "5" }],
+      ]);
+      assert.deepEqual(held.causes, entry.causes);
+      assert.deepEqual(held.gaps, entry.gaps);
+      if (mode === "missing") {
+        assert.deepEqual(held.causes, []);
+        assert.deepEqual(held.gaps, [coverage("right", "(1,1)"), coverage("right", "(1,0)"), outputGap]);
+      } else {
+        assert.deepEqual(held.gaps, [outputGap]);
+        assert.deepEqual(held.causes.map(cause => [cause.signal, cause.tick, cause.outputBits]), [
+          [base + "left[1][1]", "4", [3]], [base + "right[1][0]", "4", [2]],
+        ]);
+      }
+    }
+  }
+});
+const xPartialDynamicFixture = process.env.WAVE_TEST_VCS_X_PARTIAL_DYNAMIC;
+test("Trace X distinguishes an unknown packed selector from a missing one", {
+  skip: !xPartialDynamicFixture,
+}, () => {
+  const base = "x_packed_dynamic_partial_tb.";
+  const requests = [["out", "4"], ["out", "7"], ["lanes", "7"], ["window", "4"], ["window", "7"], ["out", "10"], ["window", "10"]];
+  for (const backend of ["verdi", "independent"]) {
+    for (const variant of ["full", "recorded", "missing"]) {
+      const [, ...pages] = callTraceMcp(path.join(xPartialDynamicFixture, variant), [
+        ["wave_open", { path: "run.waveproj", backend }],
+        ...requests.map(([signal, tick]) => ["wave_trace_x_causes", { signal: base + signal, tick }]),
+      ]);
+      if (variant === "missing") {
+        for (const page of pages) {
+          assert.deepEqual(page.gaps, [base + "sel@[1:0][1:0]{(1,0)}: packed waveform bits are not recorded"]);
+          assert.deepEqual(page.causes, []);
+        }
+        continue;
+      }
+      const [selected, unknown, lanes, part, unknownPart, outside, outsidePart] = pages;
+      const expected = [[selected, "data[1][0]", "4", undefined], [unknown, "sel[1][0]", "7", undefined],
+        [lanes, "sel[1][0]", "7", [1, 0]], [part, "data[1][0]", "4", [0]], [unknownPart, "sel[1][0]", "7", [1, 0]]];
+      for (const [page, source, tick, bits] of expected) {
+        assert.deepEqual(page.gaps, []);
+        assert.deepEqual(page.causes.map(cause => [cause.signal, cause.tick, cause.outputBits, cause.evidence]),
+          [[base + source, tick, bits, "settledExpression"]]);
+      }
+      for (const page of [outside, outsidePart]) {
+        assert.match(page.gaps[0], /index outside the declared range$/);
+        assert.deepEqual(page.causes, []);
+      }
+    }
+  }
+});
 test("VCS X trace fan-in distinguishes the active mux branch from the structural inputs", {
   skip: !xFaninFixture,
 }, () => {

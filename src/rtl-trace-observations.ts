@@ -20,11 +20,11 @@ export type PackedTraceBinding = {
   struct?: true;
 };
 
-function packedSamples(binding: PackedTraceBinding, blocks: QueryResult) {
+function packedSamples(binding: PackedTraceBinding, blocks: QueryResult, keepMissing = false) {
   const pieces = binding.pieces;
   const truncated = pieces.some(({ signal }) => blocks[signal.id]?.truncated ?? true);
   const full = pieces.reduce((width, { signal }) => width + signal.width, 0) === binding.width;
-  if (!full) return { events: [], truncated };
+  if (!full && !keepMissing) return { events: [], truncated };
   const pending = pieces.flatMap(({ signal }, piece) => {
     const block = blocks[signal.id];
     return (block?.events ?? []).map(([tick, raw], event) => ({
@@ -34,8 +34,18 @@ function packedSamples(binding: PackedTraceBinding, blocks: QueryResult) {
   pending.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
   const values: (string | undefined)[] = Array(pieces.length).fill(undefined);
   const events: CursorSamples["events"] = [];
-  const sample = () => values.every(value => value !== undefined)
-    ? [...values].reverse().join("") : undefined;
+  const sample = () => {
+    if (values.some(value => value === undefined)) return;
+    if (full) return [...values].reverse().join("");
+    const bits = Array<string>(binding.width).fill("?");
+    for (const [index, { offset, signal }] of pieces.entries()) {
+      const value = values[index]!;
+      if (value.length !== signal.width) return;
+      const start = binding.width - offset - signal.width;
+      for (let bit = 0; bit < value.length; bit++) bits[start + bit] = value[bit];
+    }
+    return bits.join("");
+  };
   for (let index = 0; index < pending.length;) {
     const tick = pending[index].tick;
     let end = index + 1;
@@ -246,7 +256,7 @@ export async function readTraceObservations(
   // Earlier readers need a one-tick lookback to seed a boundary transition.
   const orderedStart = metadata.supportsOrderedHistory;
   const includeEventSequence = metadata.supportsEventSequence &&
-    Array.from(packedBindings?.values() ?? []).some(({ pieces }) => pieces.length > 1);
+    Array.from(packedBindings?.entries() ?? []).some(([id, { pieces }]) => pieces.length > 1 || id === root);
   const queryStart = !orderedStart && lower > fileStart ? lower - 1n : lower;
   const cursorStart =
     !orderedStart && position > fileStart ? position - 1n : position;
@@ -356,12 +366,21 @@ export async function readTraceObservations(
   ).filter(({ signal }) => !packedBindings?.has(signal));
   const packedFragments = new Map<number, typeof observations>();
   const packedWaveformCoverage = [];
+  let partialPackedRoot: CursorSamples | undefined;
   for (const [signal, binding] of packedBindings ?? []) {
     const { coveredBits, missingOffsets } = packedBitCoverage(binding.pieces.map(({ offset, signal }) =>
       [offset, offset + signal.width]), binding.width);
     if (missingOffsets.length) packedWaveformCoverage.push({
       signal, dimensions: binding.dimensions, totalBits: binding.width, coveredBits, missingOffsets,
     });
+    if (signal === root && coveredBits && missingOffsets.length) {
+      const partial = packedSamples(binding, cursorBlocks, true);
+      partialPackedRoot = {
+        initial: partial.events.findLast(sample => BigInt(sample.tick) < position),
+        events: partial.events.filter(sample => BigInt(sample.tick) === position),
+        truncated: partial.truncated,
+      };
+    }
     const range: [number, number] = [binding.width - 1, 0];
     const history = packedSamples(binding, blocks);
     const cursor = cursorBlocks === blocks ? history : packedSamples(binding, cursorBlocks);
@@ -404,6 +423,7 @@ export async function readTraceObservations(
     observations,
     ...(packedFragments.size ? { packedFragments } : {}),
     ...(packedWaveformCoverage.length ? { packedWaveformCoverage } : {}),
+    ...(partialPackedRoot ? { partialPackedRoot } : {}),
     ...(wholeRoot ? { wholeRoot } : {}),
   };
 }

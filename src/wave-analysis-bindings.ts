@@ -125,16 +125,20 @@ export function createAnalysisBindings<V extends AnalysisView>(
 
   async function bindTraceObservations(
     viewer: V,
-    result: Pick<WaveTraceResult, "instance" | "design" | "signal"> & {
+    result: Pick<WaveTraceResult, "instance" | "design" | "signal" | "aggregateRoot"> & {
       trace: Pick<VideTrace, "root" | "signals">;
     },
     selected?: ReadonlySet<number>,
     operation?: AbortSignal,
   ) {
-    const { trace, instance, design, signal } = result;
-    const bindings = new Map([[trace.root, signal]]);
+    const { trace, instance, design, signal, aggregateRoot } = result;
+    const bindings = new Map(aggregateRoot ? [] : [[trace.root, signal]]);
     const packedRanges = new Map<number, [number, number]>();
     const packedBindings = new Map<number, PackedTraceBinding>();
+    if (aggregateRoot) {
+      packedBindings.set(trace.root, aggregateRoot);
+      packedRanges.set(trace.root, [aggregateRoot.width - 1, 0]);
+    }
     const dirtyUris = new Set(
       host.workspace.textDocuments
         .filter((document) => document.isDirty)
@@ -390,6 +394,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
     fullname: string,
     direction: TraceDirection,
   ) {
+    if (result.aggregateRoot) return result;
     const { bit, range, projected } = tracePackedSelection(result.signal);
     const match = /\[\s*(-?\d+)\s*:\s*(-?\d+)\s*\]$/.exec(fullname);
     const alias = result.interfaceRange;

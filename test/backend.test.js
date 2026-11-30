@@ -5,6 +5,7 @@
 
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
 const path=require('node:path');
 const {Backend}=require('../dist/backend');
 const binary=path.resolve(__dirname,'../bin/wave-backend');
@@ -340,6 +341,28 @@ const objectReaders = [
     options: { args: ["--independent"], useVerdiLibraries: false },
     fixture: process.env.WAVE_TEST_INDEPENDENT_OBJECT_FSDB, uvm: process.env.WAVE_TEST_INDEPENDENT_UVM_OBJECT_FSDB },
 ];
+
+const extractedFsdb = process.env.WAVE_TEST_PACKED_DUT_BOUNDARY;
+test("Verdi and independent readers agree on extracted packed FSDB snapshots", {
+  skip: !extractedFsdb || !fs.existsSync(path.join(extractedFsdb, "partial-records", "slab.fsdb")),
+}, async t => {
+  const readers = objectReaders.map(({ binary, options }) => new Backend(binary, options));
+  t.after(() => readers.forEach(reader => reader.dispose()));
+  for (const [name, count] of [["slab", 2], ["fullrange", 1], ["candidate", 8], ["trimmed-reference", 6]]) {
+    const file = path.resolve(extractedFsdb, "partial-records", name + ".fsdb");
+    const [verdi, actual] = await Promise.all(readers.map(async reader => {
+      const { signals, start, end } = await reader.request("open", { path: file });
+      assert.equal(signals.length, count, name);
+      const values = await reader.request("query", {
+        signals: signals.map(signal => signal.id), start, end, limit: 512,
+        preserveSameTick: true, includeEventSequence: true,
+      });
+      return Object.fromEntries(signals.map(({ id, name, scope, width }) =>
+        [scope + "." + name, { width, ...values[id] }]));
+    }));
+    assert.deepEqual(actual, verdi, name);
+  }
+});
 
 for (const { name, binary, options, fixture, uvm } of objectReaders) {
   test(`${name} FSDB reads real and shortreal class instance histories at full precision`, {

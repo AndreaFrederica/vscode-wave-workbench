@@ -295,10 +295,10 @@ export function createAnalysisTools<V extends AnalysisView>(
         } : undefined);
     }
     if (name === "wave_trace_x_causes") {
-      const { maxCauses, continuationCursor, presentation, ...traceArgs } = args;
-      return xCausePages(viewer, args, async () => await request(
+      const { maxCauses, continuationCursor, presentation, sampling, ...traceArgs } = args;
+      return xCausePages(viewer, args, async (tick) => await request(
         "wave_trace_context",
-        { ...traceArgs, output: "trace", ...(typeof traceArgs.executionLog === "string" &&
+        { ...traceArgs, ...(tick !== undefined && { tick, historyStart: undefined }), output: "trace", ...(typeof traceArgs.executionLog === "string" &&
           traceArgs.historyStart === undefined ? { historyStart: String(viewer.meta.start) } : {}) },
         operation,
         requestProject,

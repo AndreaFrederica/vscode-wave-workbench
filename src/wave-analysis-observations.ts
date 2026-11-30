@@ -265,7 +265,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
     const rootIndex = trace.signals.find(
       ({ id }) => id === trace.root,
     )?.selectedElement;
-    const rootSignal = result.packedRoot?.declaration ?? declaredSignalName(signal.name);
+    const rootSignal = result.aggregateRoot?.declaration ?? result.packedRoot?.declaration ?? declaredSignalName(signal.name);
     const rootWord: ObservedTraceWord | undefined =
       rootIndex === undefined || live || !(design instanceof KdbSession)
         ? undefined
@@ -1105,19 +1105,38 @@ export function createAnalysisObservations<V extends AnalysisView>(
     const changeOrder = limits?.changeOrder;
     const selectedNode =
       changeOrder === undefined ? undefined : temporalTrace?.nodes[0];
-    if (changeOrder !== undefined && !selectedNode)
+    const partialRoot = waveformEvidence.partialPackedRoot;
+    let partialTransition: { signal: number; tick: string; value: string; orderAtTick: number } | undefined;
+    if (changeOrder !== undefined && !selectedNode && partialRoot && !partialRoot.truncated) {
+      let previous = partialRoot.initial?.value;
+      let order = 0;
+      for (const { value } of partialRoot.events) {
+        if (previous === undefined || value === undefined) break;
+        if (value !== previous && ++order === changeOrder) {
+          partialTransition = { signal: trace.root, tick: evidence.tick, value, orderAtTick: order };
+          break;
+        }
+        previous = value;
+      }
+    }
+    if (changeOrder !== undefined && !selectedNode && !partialTransition)
       throw Error(
         "The selected signal change is unavailable at tick " +
           evidence.tick +
           ".",
       );
-    const selectedTransition = selectedNode && {
+    const selectedTransition = selectedNode ? {
       signal: selectedNode.signal,
       tick: selectedNode.tick,
       value: selectedNode.value,
       orderAtTick: selectedNode.orderAtTick ?? 1,
-    };
+    } : partialTransition;
     const { wholeRoot: _wholeRoot, packedFragments: _packedFragments, ...observations } = waveformEvidence;
+    const partialPackedSamples = (observations.packedWaveformCoverage ?? []).flatMap(({ signal }) => {
+      const fragments = _packedFragments?.get(signal)?.map(({ signal, range, value, recordedSignal,
+        cursorSamples }) => ({ signal, range, value, recordedSignal, cursorSamples }));
+      return fragments?.length ? [[signal, fragments] as const] : [];
+    });
     const recordedFragment = execution && result.packedRoot &&
       (_wholeRoot ?? observations.observations.find(point => point.signal === trace.root && !point.projected));
     const recordedVector = !result.packedRoot && execution?.events.some(event => event.continuousDriverBits) &&
@@ -1206,6 +1225,9 @@ export function createAnalysisObservations<V extends AnalysisView>(
         ...(packedBindings.size > 0 && { waveformFragments: Object.fromEntries(
           [...packedBindings].filter(([, binding]) => binding.pieces.length).map(([id, binding]) => [id, binding.pieces]),
         ) }),
+        ...(partialPackedSamples.length && {
+          partialPackedSamples: Object.fromEntries<(typeof partialPackedSamples)[number][1]>(partialPackedSamples),
+        }),
         ...(waveformStructFields && { waveformStructFields }),
         ...(Object.keys(waveformCoordinates).length ? { waveformCoordinates } : {}),
         unmapped: trace.signals

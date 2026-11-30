@@ -5,22 +5,25 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { declaredSignalName, traceSignalScope, type AssignmentValue, type VideTrace } from "./rtl-trace";
 import { packedDependencies } from "./rtl-trace-bits";
-import { evaluateTraceValue, isTraceArithmetic, partSelectWindow, sliceTraceBits, traceInteger } from "./rtl-trace-values";
+import { evaluateTraceValue, isTraceArithmetic, partSelectWindow, resolvePackedPartSelection,
+  resolvePackedSelection, sliceTraceBits, traceInteger } from "./rtl-trace-values";
 import type { AnalysisView } from "./wave-analysis-types";
 import type { ObservedContext } from "./wave-analysis-observations";
-import { firstUnknown, unknownOnsets, unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
+import { firstUnknown, packedUnknownOnsets, unknownOnsets, unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
 import { findExactSignal, findSignal } from "./signal-lookup";
 import { tracePackedSelection } from "./rtl-trace-observations";
 import { label } from "./shared/signals";
 import { parseWaveTick } from "./shared/wave-tick";
 import { digitalValue, readSignalEvents } from "./wave-compare";
-import { packedCoordinatesAtOffset, packedCoordinateRange } from "./wave-compare-project";
+import { coordinateEndpoint, packedCoordinatesAtOffset, packedCoordinateRange } from "./wave-compare-project";
 import { recordedSwitchStrengths, binarySwitchPathConflicts, type ExecutionEvent, type RecordedContinuousDriver, type RecordedDefiniteContention, type RecordedSwitchHop,
   type readExecutionEvidence } from "./rtl-execution";
 import { codeOnly } from "./rtl-selection";
 
 type Trace = VideTrace & { context?: ObservedContext["context"]; execution?: ObservedContext["execution"] };
 type WaveformObservation = NonNullable<Trace["context"]>["observations"][number];
+type CursorObservation = Pick<WaveformObservation, "signal" | "value" | "recordedSignal" | "cursorSamples"> &
+  Partial<Pick<WaveformObservation, "waveformSignal">>;
 type PackedRange = readonly [number, number];
 type ReportSelection = PackedRange | "declaration";
 const driveStrength = { highz: 0, weak: 1, pull: 2, strong: 3, supply: 4 };
@@ -114,6 +117,7 @@ export type XCausePage = {
   signal: string;
   tick: string;
   changeOrder?: number;
+  sampling?: "transition" | "endOfTick";
   causes: CauseRow[];
   continuationCursor?: string;
   gaps: string[];
@@ -361,13 +365,44 @@ function recordedContentionReason(drivers: readonly RecordedContinuousDriver[], 
 
 async function observationsAtTransition(
   viewer: AnalysisView,
-  { observations, selectedTransition, tick, waveformFragments }: NonNullable<Trace["context"]>,
+  { observations, selectedTransition, tick, waveformFragments, partialPackedSamples }: NonNullable<Trace["context"]>,
+  inferScalarRoot: number | undefined,
   operation: AbortSignal,
 ) {
-  if (!selectedTransition || selectedTransition.tick !== tick || !viewer.meta.supportsEventSequence) return;
+  if (!viewer.meta.supportsEventSequence || selectedTransition && selectedTransition.tick !== tick) return;
+  const selected = observations.find(point => point.signal === (selectedTransition?.signal ?? inferScalarRoot));
+  if (!selected) return;
+  let previous = selected.cursorSamples.initial?.value;
+  const indices = selected.cursorSamples.events.flatMap(({ value }, index) => {
+    const changed = previous !== undefined && value !== undefined && value !== previous;
+    previous = value;
+    return changed ? [index] : [];
+  });
+  let selectedIndex: number | undefined;
+  if (selectedTransition) {
+    selectedIndex = indices[selectedTransition.orderAtTick - 1];
+    if (selectedIndex === undefined ||
+        selected.cursorSamples.events[selectedIndex]?.value !== selectedTransition.value) return;
+  } else {
+    // Attribute a scalar's final X run at its entry, before later operand
+    // changes. A vector can have a separate entry for each bit.
+    if (selected.width !== 1 || selected.value !== "x" ||
+        selected.cursorSamples.initial?.value === undefined ||
+        selected.cursorSamples.events.some(({ value }) => value === undefined)) return;
+    selectedIndex = indices.at(-1);
+    if (selectedIndex === undefined || selected.cursorSamples.events[selectedIndex].value !== "x") return;
+  }
+  const sampleAt = await transitionSampler(viewer, { observations, tick, waveformFragments, partialPackedSamples }, operation);
+  return sampleAt?.(selected, selectedIndex);
+}
+
+async function transitionSampler(viewer: AnalysisView,
+  { observations, tick, waveformFragments, partialPackedSamples }: Pick<NonNullable<Trace["context"]>,
+    "observations" | "tick" | "waveformFragments" | "partialPackedSamples">, operation: AbortSignal) {
   const changing = observations.filter(point => point.cursorSamples.events.length);
-  if (observations.some(point => point.cursorSamples.truncated)) return;
-  const samples = new Map<number, number[]>();
+  const fragments = partialPackedSamples ? Object.values(partialPackedSamples).flat() : [];
+  if ([...observations, ...fragments].some(point => point.cursorSamples.truncated)) return;
+  const samples = new Map<CursorObservation, number[]>();
   const physicalEvents = new Map<number, string>();
   function rememberSequence(sequence: number, id: string) {
     const previous = physicalEvents.get(sequence);
@@ -375,7 +410,10 @@ async function observationsAtTransition(
     physicalEvents.set(sequence, id);
     return true;
   }
-  const direct = changing.filter(point => !waveformFragments?.[point.signal]);
+  const direct: CursorObservation[] = [
+    ...changing.filter(point => !waveformFragments?.[point.signal]),
+    ...fragments.filter(point => point.cursorSamples.events.length),
+  ];
   for (const point of changing) {
     if (!waveformFragments?.[point.signal]) continue;
     const orders: number[] = [];
@@ -385,7 +423,7 @@ async function observationsAtTransition(
           !rememberSequence(recordedEvent.sequence, recordedEvent.id)) return;
       orders.push(recordedEvent.sequence);
     }
-    samples.set(point.signal, orders);
+    samples.set(point, orders);
   }
   for (let offset = 0; offset < direct.length; offset += 64) {
     operation.throwIfAborted();
@@ -422,28 +460,28 @@ async function observationsAtTransition(
         orders.push(sequence);
       }
       if (!valid || orders.length !== point.cursorSamples.events.length) return;
-      samples.set(point.signal, orders);
+      samples.set(point, orders);
     }
   }
   operation.throwIfAborted();
-  const selected = observations.find(point => point.signal === selectedTransition.signal);
-  let previous = selected?.cursorSamples.initial?.value;
-  const indices = selected?.cursorSamples.events.flatMap(({ value }, index) => {
-    const changed = previous !== undefined && value !== undefined && value !== previous;
-    previous = value;
-    return changed ? [index] : [];
-  });
-  const selectedIndex = indices?.[selectedTransition.orderAtTick - 1] ?? -1;
-  const cutoff = samples.get(selectedTransition.signal)?.[selectedIndex];
-  if (cutoff === undefined ||
-      selected?.cursorSamples.events[selectedIndex]?.value !== selectedTransition.value) return;
-  return observations.map(point => {
-    const orders = samples.get(point.signal) ?? [];
-    const events = point.cursorSamples.events.filter((_sample, index) => orders[index] <= cutoff);
-    return { ...point, value: (events.at(-1) ?? point.cursorSamples.initial)?.value,
-      cursorSamples: { ...point.cursorSamples, events } };
-  });
+  return (selected: WaveformObservation, selectedIndex: number) => {
+    const cutoff = samples.get(selected)?.[selectedIndex];
+    if (cutoff === undefined) return;
+    function atCutoff<T extends CursorObservation>(point: T): T {
+      const orders = samples.get(point) ?? [];
+      const events = point.cursorSamples.events.filter((_sample, index) => orders[index] <= cutoff);
+      return { ...point, value: (events.at(-1) ?? point.cursorSamples.initial)?.value,
+        cursorSamples: { ...point.cursorSamples, events } };
+    }
+    return {
+      observations: observations.map(atCutoff),
+      partialPackedSamples: partialPackedSamples && Object.fromEntries(Object.entries(partialPackedSamples)
+        .map(([id, pieces]) => [id, pieces.map(atCutoff)] as const)),
+    };
+  };
 }
+
+type TransitionSamples = NonNullable<Awaited<ReturnType<typeof observationsAtTransition>>>;
 
 function recordedBitSignal(point: WaveformObservation, bit: number | undefined,
   fragments: NonNullable<Trace["context"]>["waveformFragments"]) {
@@ -463,9 +501,9 @@ function recordedBitSignal(point: WaveformObservation, bit: number | undefined,
   return { ...signal, width: 1, sourceWidth: signal.width, bitOffset };
 }
 
-function observedChangeCount(point: WaveformObservation, bit: number | undefined) {
+function observedChangeCount(point: Pick<WaveformObservation, "range" | "cursorSamples">, bit: number | undefined) {
   const project = (value: string | undefined) =>
-    value !== undefined && bit !== undefined && point.bit !== bit
+    value !== undefined && bit !== undefined
       ? sliceTraceBits(value, point.range, bit, bit) : value;
   let previous = project(point.cursorSamples.initial?.value);
   let count = 0;
@@ -477,19 +515,74 @@ function observedChangeCount(point: WaveformObservation, bit: number | undefined
   return count;
 }
 
-async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, operation: AbortSignal, declarationView: boolean) {
+function compareCauses(a: CauseRow, b: CauseRow) {
+  if (a.tick === b.tick)
+    return (b.changeOrder ?? 0) - (a.changeOrder ?? 0) || a.signal.localeCompare(b.signal);
+  return BigInt(a.tick) > BigInt(b.tick) ? -1 : 1;
+}
+
+async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, operation: AbortSignal,
+  declarationView: boolean, endOfTick = false,
+  laneSample?: { samples: TransitionSamples; bits: ReadonlySet<number> }) {
   const context = trace.context;
   const causes = new Map<string, LocatedCause>();
   const gaps = new Set<string>();
   const selectionGaps = new Set<string>();
   const rangeOnly: CauseRow[] = [];
   if (!context) return { causes: [], rangeOnly, gaps: ["Waveform trace evidence is unavailable."] };
-  const selectedSamples = await observationsAtTransition(viewer, context, operation);
-  const observations = new Map((selectedSamples ?? context.observations).map(point => [point.signal, point]));
-  const operand = (id: number) => {
+  const selectedSamples = endOfTick ? undefined : laneSample?.samples ??
+    await observationsAtTransition(viewer, context, trace.execution ? undefined : trace.root, operation);
+  const observations = new Map((selectedSamples?.observations ?? context.observations).map(point => [point.signal, point]));
+  const partialSamples = selectedSamples?.partialPackedSamples ?? context.partialPackedSamples;
+  const coverageBySignal = new Map(context.packedWaveformCoverage?.map(coverage => [coverage.signal, coverage]));
+  const sampleFragment = (id: number, bit: number) =>
+    partialSamples?.[id]?.find(({ range }) => range && bit <= range[0] && bit >= range[1]);
+  function readPartialSlice(id: number, first: number, last: number) {
+    let bits = "";
+    for (let high = first; high >= last;) {
+      const fragment = sampleFragment(id, high);
+      if (!fragment?.range || fragment.value === undefined) return;
+      const low = Math.max(last, fragment.range[1]);
+      const value = sliceTraceBits(fragment.value, fragment.range, high, low);
+      if (value === undefined) return;
+      bits += value;
+      high = low - 1;
+    }
+    return bits || undefined;
+  }
+  function missingPackedBits(id: number, offsets: number[]) {
+    const coverage = coverageBySignal.get(id);
+    const name = observations.get(id)?.waveformSignal;
+    if (!coverage || !name) return;
+    const missing = offsets.filter(offset => coverage.missingOffsets.some(([low, high]) => low <= offset && offset <= high));
+    if (missing.length) {
+      const coordinates = missing.map(offset => packedCoordinatesAtOffset(coverage.dimensions, offset));
+      return `${coordinateEndpoint(name, coverage.dimensions, coordinates)}: packed waveform bits are not recorded`;
+    }
+  }
+  const operandWithCoverage = (id: number, unavailable?: Set<string>) => {
     const point = observations.get(id);
-    return point && { bits: point.value, width: point.width, signed: point.signed, range: point.range };
+    if (!point) return;
+    const coverage = coverageBySignal.get(id);
+    return { bits: point.value, width: point.width, signed: point.signed, range: point.range,
+      readSlice: coverage && ((first: number, last: number) => {
+        const value = readPartialSlice(id, first, last);
+        if (value === undefined && unavailable) {
+          const missing = coverage.missingOffsets.flatMap(([low, high]) => {
+            const start = Math.min(high, first);
+            const end = Math.max(low, last);
+            return Array.from({ length: Math.max(0, start - end + 1) }, (_, index) => start - index);
+          });
+          if (missing.length && point.waveformSignal) {
+            const coordinates = missing.map(offset => packedCoordinatesAtOffset(coverage.dimensions, offset));
+            unavailable.add(`${coordinateEndpoint(point.waveformSignal, coverage.dimensions, coordinates)}: packed waveform bits are not recorded`);
+          }
+        }
+        return value;
+      }),
+    };
   };
+  const operand = (id: number) => operandWithCoverage(id);
   const rangeOf = (id: number): readonly [number, number] | undefined => {
     const point = observations.get(id);
     return point?.range ?? (point ? [point.width - 1, 0] : undefined);
@@ -497,9 +590,43 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   const dependencies = packedDependencies(rangeOf, id => observations.get(id)?.signed);
   const sampledBit = (id: number, bit: number | undefined) => {
     const point = observations.get(id);
-    if (!point?.value || bit === undefined || point.bit === bit) return point?.value;
-    return sliceTraceBits(point.value, rangeOf(id), bit, bit);
+    if (!point || bit === undefined || point.bit === bit) return point?.value;
+    return point.value === undefined ? readPartialSlice(id, bit, bit)
+      : sliceTraceBits(point.value, rangeOf(id), bit, bit);
   };
+  function evaluateRecordedLane(assignment: VideTrace["assignments"][number], width: number, slot: number,
+    observed: Map<AssignmentValue, string>, unavailable: Set<string>) {
+    if (!assignment.value || !assignment.inputs.some(({ signal }) => coverageBySignal.has(signal))) return;
+    // Collect every read that can affect this lane. Selectors are resolved
+    // from waveform evidence before completing any unrelated bits.
+    const reads = dependencies(assignment, slot,
+      selector => evaluateTraceValue(selector, undefined, operand), width, undefined,
+      { visit: () => true, read() {} });
+    if (!reads) return;
+    let allRecorded = true;
+    for (const [id, indices] of reads) {
+      const missing = [...indices].filter(bit => sampledBit(id, bit) === undefined);
+      if (!missing.length) continue;
+      allRecorded = false;
+      const gap = missingPackedBits(id, missing);
+      if (gap) unavailable.add(gap);
+    }
+    if (!allRecorded) return;
+    // The dependency walk established that the remaining missing bits
+    // cannot affect this lane. Use a completion only for expression evaluation.
+    return evaluateTraceValue(assignment.value, width, id => {
+      const read = operand(id);
+      if (!read || read.bits !== undefined || !coverageBySignal.has(id)) return read;
+      const range = rangeOf(id);
+      if (!range) return read;
+      const step = range[0] <= range[1] ? 1 : -1;
+      const bits = Array.from({ length: read.width }, (_, offset) =>
+        sampledBit(id, range[0] + offset * step) ?? "0").join("");
+      return { ...read, bits };
+    }, (expression, bits) => {
+      if (bits !== undefined) observed.set(expression, bits);
+    });
+  }
   const names = new Map(trace.signals.map(signal => [
     signal.id, [traceSignalScope(signal), signal.name].filter(Boolean).join("."),
   ]));
@@ -578,18 +705,31 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         return "busContention";
     }
     const candidates = writers.filter(writer => writer.kind !== "initialization");
-    const [writer] = candidates;
-    if (entrance.tick !== "0" && candidates.length === 1 && writer.kind === "blocking" &&
-        !writer.inputs.length && !writer.guards?.length && !writer.targetIndex && !writer.targetRange &&
-        !writer.targetElementIndex && writer.value && (writer.value.op === "literal" || writer.value.op === "fillUnknown")) {
+    if (entrance.tick === "0" || !candidates.length) return;
+    if (candidates.length > 1 && (!trace.compilation?.complete || trace.frontier.some(item =>
+      item.signal === id && item.reason !== "unresolvedProceduralTiming"))) return;
+    const declarationRange = rangeOf(id);
+    let initialWriter = false;
+    for (const writer of candidates) {
+      const targetRange = writer.targetRange;
+      if (targetRange && bit !== undefined && !writer.targetIndex && !writer.targetElementIndex &&
+          (bit < Math.min(...targetRange) || bit > Math.max(...targetRange))) continue;
+      if (writer.kind !== "blocking" || writer.inputs.length || writer.guards?.length ||
+          writer.targetIndex || writer.targetIndexedPart || writer.targetElementIndex || writer.targetField ||
+          (targetRange && bit === undefined) ||
+          (writer.value?.op !== "literal" && writer.value?.op !== "fillUnknown" && writer.value?.op !== "fillBit")) return;
+      const range = targetRange ?? declarationRange;
+      const width = range ? Math.abs(range[0] - range[1]) + 1 : observations.get(id)?.width;
+      const expected = evaluateTraceValue(writer.value, width, () => undefined)?.bits;
+      const target = bit === undefined || !range ? expected : sliceTraceBits(expected ?? "", range, bit, bit);
+      if (target === undefined) return;
+      if (target !== entrance.value) continue;
       const start = writer.process?.range.start.character;
       const process = (await sourceLine(writer.process))?.slice(start);
-      const width = observations.get(id)?.width;
-      const expected = evaluateTraceValue(writer.value, width, () => undefined)?.bits;
-      const range = rangeOf(id);
-      const target = bit === undefined || !range ? expected : sliceTraceBits(expected ?? "", range, bit, bit);
-      if (process && /^initial\b/.test(process) && target === entrance.value) return "initialBlock";
+      if (!process || !/^initial\b/.test(process)) return;
+      initialWriter = true;
     }
+    if (initialWriter) return "initialBlock";
   };
   const classifications = trace.scope === "elaborated" && trace.compilation?.complete &&
     context.sourceMatch !== "mismatched";
@@ -701,7 +841,8 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     }
   };
   // Slot-end samples can only stand in for the selected event if the slot is unambiguous.
-  const orderedSlot = !selectedSamples && context.observations.some(point =>
+  const partialFragments = partialSamples ? Object.values(partialSamples).flat() : [];
+  const orderedSlot = !endOfTick && !selectedSamples && [...context.observations, ...partialFragments].some(point =>
     point.cursorSamples.events.length > 1 || (context.selectedTransition && point.signal !== trace.root &&
       point.cursorSamples.events.length));
   const root = observations.get(trace.root);
@@ -763,7 +904,10 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     : root?.value;
   const firstBit = root?.bit ?? selectedRange?.[0] ?? rootRange?.[0];
   const selectedBits = firstBit === undefined || !rootRange ? [] : [...(selectedValue ?? "")].flatMap(
-    (value, index) => value === "x" ? [firstBit + Math.sign(rootRange[1] - rootRange[0]) * index] : []);
+    (value, index) => {
+      const bit = firstBit + Math.sign(rootRange[1] - rootRange[0]) * index;
+      return value === "x" && (!laneSample || laneSample.bits.has(bit)) ? [bit] : [];
+    });
   const precedingValue = rootOrder > 1 ? rootTransitions[rootOrder - 2] : fullRoot?.cursorSamples.initial?.value;
   const forceValue = forceAtChange?.value;
   const orderedForce = forceValue && ordinaryValue && rootRange && precedingValue && selectedBits.length &&
@@ -973,7 +1117,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     // All requested X bits have recorded causes.
   } else if (rootCause) {
     causes.set(rootCause.signal, rootCause);
-  } else if (context.selectedTransition && !context.selectedTransition.value.includes("x")) {
+  } else if (context.selectedTransition && !/[x?]/.test(context.selectedTransition.value)) {
     gaps.add("No X is observed at the selected point.");
   } else if ((orderedForce || heldForces.size > 0 && heldForces.size === selectedBits.length) && rootPath && rootRange) {
     // For a selected change, later changes in the same tick belong to other waveform states.
@@ -1019,11 +1163,15 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         recordedOverride: { kind: "force", tick: forceTick, ordinal },
         sameValueForce, declaration, reportRanges: declaration ? [range] : undefined });
     }
-  } else if (selectedValue && !selectedValue.includes("x") && matchingChange) {
+  } else if (selectedValue && !/[x?]/.test(selectedValue)) {
     gaps.add("No X is observed at the selected point.");
   } else if (orderedSlot) {
     await temporalCandidates();
     gaps.add("The selected X requires transition-level evidence.");
+  } else if (endOfTick && selectedValue === undefined) {
+    gaps.add("The end-of-tick value is unavailable.");
+  } else if (selectedValue?.includes("?") && !selectedValue.includes("x")) {
+    // Coverage is reported separately by the full declaration query.
   } else if (!root || !selectedValue?.includes("x")) {
     gaps.add("No X is observed at the selected point.");
   } else {
@@ -1037,10 +1185,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       pending.push(demand);
     };
     if (root.width > 1) {
-      const [left, right] = selectedRange ?? rangeOf(trace.root)!;
-      for (const [offset, value] of Array.from(selectedValue).entries()) {
-        if (value !== "x") continue;
-        const bit = left + Math.sign(right - left) * offset;
+      for (const bit of selectedBits) {
         if (!exactForces.has(bit)) enqueue({ id: trace.root, bit, outputBit: bit });
       }
     } else {
@@ -1050,6 +1195,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     const evaluations = new Map<number, {
       observed: Map<AssignmentValue, string>;
       value: ReturnType<typeof evaluateTraceValue>;
+      unavailable: Set<string>;
     }>();
     for (const { id, bit, outputBit, selection } of pending) {
       operation.throwIfAborted();
@@ -1079,21 +1225,35 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         let evaluation = evaluations.get(id);
         if (!evaluation) {
           const observed = new Map<AssignmentValue, string>();
-          const value = evaluateTraceValue(assignment.value, width, operand, (expression, bits) => {
+          const unavailable = new Set<string>();
+          const value = evaluateTraceValue(assignment.value, width, id => operandWithCoverage(id, unavailable), (expression, bits) => {
             if (bits !== undefined) observed.set(expression, bits);
           });
-          evaluation = { observed, value };
+          evaluation = { observed, value, unavailable };
           evaluations.set(id, evaluation);
         }
-        const { observed, value: evaluated } = evaluation;
         const expression = assignment.value;
         const indexed = expression.op === "bitSelect" || expression.op === "indexedPartSelect" ? expression : undefined;
+        const packed = expression.op === "packedIndexedSelect" || expression.op === "packedPartSelect" ? expression : undefined;
         const arithmetic = expression.op === "binary" && isTraceArithmetic(expression.args[0]) ? expression : undefined;
         const selectsBit = width === 1 && (expression.op === "select" || expression.op === "slice");
-        const slot = bit === undefined ? (indexed || arithmetic || selectsBit ? 0 : undefined) : Math.abs(bit - right);
+        let slot = bit === undefined ? (indexed || packed || arithmetic || selectsBit ? 0 : undefined) : Math.abs(bit - right);
+        let { observed, value: evaluated } = evaluation;
+        let unavailable = evaluation.unavailable;
+        if (!evaluated && (slot !== undefined || width === 1)) {
+          observed = new Map();
+          const laneUnavailable = new Set<string>();
+          evaluated = evaluateRecordedLane(assignment, width, slot ?? 0, observed, laneUnavailable);
+          if (laneUnavailable.size) unavailable = laneUnavailable;
+          if (evaluated) slot ??= 0;
+        }
         const result = slot === undefined ? evaluated?.bits : evaluated?.bits.at(-1 - slot);
         if (!evaluated || result !== value) {
-          gaps.add(name);
+          if (unavailable.size) {
+            for (const gap of unavailable) gaps.add(gap);
+          } else {
+            gaps.add(name);
+          }
           continue;
         }
         if (arithmetic) for (const input of evaluated.inputs) retainDeclaration(input);
@@ -1102,6 +1262,87 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
           zeroDivisor = true;
           selectionGaps.add(`${name}: ${operator === "divide" ? "division" : "remainder"} by zero`);
         };
+        function followUnknownIndex(selector: AssignmentValue, bits: string, samples: Map<AssignmentValue, string>) {
+          let found = false;
+          let incomplete = false;
+          for (let offset = 0; offset < bits.length; offset++) {
+            if (!/[xz]/.test(bits.at(-1 - offset)!)) continue;
+            const reads = dependencies({ ...assignment!, value: selector }, offset,
+              node => evaluateTraceValue(node, undefined, operand), bits.length, undefined, {
+                visit(node, slot, width) {
+                  const value = samples.get(node);
+                  return value?.length !== width || /[xz]/.test(value.at(-1 - slot) ?? "x");
+                },
+                value(node, width) {
+                  const value = samples.get(node);
+                  return value?.length === width ? value : undefined;
+                },
+                zeroDivisor: explainZeroDivisor,
+                read() {},
+              });
+            if (!reads) {
+              incomplete = true;
+              continue;
+            }
+            for (const [input, indices] of reads) {
+              for (const index of indices) {
+                const sample = sampledBit(input, index);
+                if (!/[xz]/.test(sample ?? "")) continue;
+                found = true;
+                if (declarationView && sample === "z") continue;
+                enqueue({ id: input, bit: observations.get(input)?.width === 1 ? undefined : index,
+                  outputBit, selection: "declaration" });
+              }
+            }
+          }
+          return { found, incomplete };
+        }
+        if (packed) {
+          const selectors = packed.op === "packedIndexedSelect" ? packed.args[1] : [...packed.args[1], packed.args[3]];
+          const samples = new Map(selectors.map(selector => {
+            const observed = new Map<AssignmentValue, string>();
+            const value = evaluateTraceValue(selector, undefined, operand, (node, bits) => {
+              if (bits !== undefined) observed.set(node, bits);
+            });
+            return [selector, { value, observed }] as const;
+          }));
+          const read = (selector: AssignmentValue) => samples.get(selector)?.value;
+          const part = packed.op === "packedPartSelect" ? resolvePackedPartSelection(packed, read) : undefined;
+          const coordinate = packed.op === "packedIndexedSelect" ? resolvePackedSelection(packed, read) : undefined;
+          const valid = coordinate?.range || part && !part.empty &&
+            slot! >= part.after && slot! < part.after + Math.abs(part.range[0] - part.range[1]) + 1;
+          if (!valid) {
+            const prefix = packed.args[1];
+            const dimensions = packed.args[2];
+            const outside = dimensions && prefix.some((selector, index) => {
+              const sample = read(selector);
+              const value = sample && traceInteger(sample.bits, sample.signed);
+              const bounds = dimensions[index];
+              return value !== undefined && bounds &&
+                (value < BigInt(Math.min(...bounds)) || value > BigInt(Math.max(...bounds)));
+            });
+            let found = false;
+            let incomplete = false;
+            let unknown = false;
+            if (!outside) {
+              for (const [selector, { value: index, observed }] of samples) {
+                if (!index) {
+                  incomplete = true;
+                  continue;
+                }
+                if (!/[xz]/.test(index.bits)) continue;
+                unknown = true;
+                const result = followUnknownIndex(selector, index.bits, observed);
+                found ||= result.found;
+                incomplete ||= result.incomplete;
+              }
+            }
+            if (incomplete || unknown && !found && !zeroDivisor) selectionGaps.add(`${name}: unresolved index`);
+            else if (!unknown) selectionGaps.add(`${name}: index outside the declared range`);
+            retainDeclaration(packed.args[0]);
+            continue;
+          }
+        }
         if (indexed) {
           const [data, selector] = indexed.args;
           const indexSamples = new Map<AssignmentValue, string>();
@@ -1115,41 +1356,8 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
           const unknownIndex = !!index && /[xz]/.test(index.bits);
           if (!window || window.empty || slot! < window.after || slot! >= part.width - window.before) {
             if (unknownIndex && index) {
-              const indexAssignment = { ...assignment, value: selector };
-              let readsUnknown = false;
-              let incomplete = false;
-              for (let offset = 0; offset < index.bits.length; offset++) {
-                if (!/[xz]/.test(index.bits.at(-1 - offset)!)) continue;
-                const reads = dependencies(indexAssignment, offset,
-                  expression => evaluateTraceValue(expression, undefined, operand),
-                  index.bits.length, undefined, {
-                    visit(expression, slot, width) {
-                      const value = indexSamples.get(expression);
-                      return value?.length !== width || /[xz]/.test(value.at(-1 - slot) ?? "x");
-                    },
-                    value(expression, width) {
-                      const value = indexSamples.get(expression);
-                      return value?.length === width ? value : undefined;
-                    },
-                    zeroDivisor: explainZeroDivisor,
-                    read() {},
-                  });
-                if (!reads) {
-                  incomplete = true;
-                  continue;
-                }
-                for (const [input, bits] of reads) {
-                  for (const bit of bits) {
-                    const sample = sampledBit(input, bit);
-                    if (!/[xz]/.test(sample ?? "")) continue;
-                    readsUnknown = true;
-                    if (declarationView && sample === "z") continue;
-                    enqueue({ id: input, bit: observations.get(input)?.width === 1 ? undefined : bit,
-                      outputBit, selection: "declaration" });
-                  }
-                }
-              }
-              if (incomplete || (!readsUnknown && !zeroDivisor))
+              const { found, incomplete } = followUnknownIndex(selector, index.bits, indexSamples);
+              if (incomplete || (!found && !zeroDivisor))
                 selectionGaps.add(`${name}: unresolved index`);
             } else {
               selectionGaps.add(`${name}: ${!window || unknownIndex ? "unresolved index" : "index outside the declared range"}`);
@@ -1229,6 +1437,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         continue;
       }
       const descriptor = recordedBitSignal(point, bit, context.waveformFragments);
+      const partial = bit === undefined ? undefined : sampleFragment(id, bit);
       const path = descriptor ? descriptor.scope + "." + label(descriptor)
         : bit === undefined || point.bit === bit ? point.waveformSignal
           : `${declaredSignalName(point.waveformSignal)}[${bit}]`;
@@ -1237,7 +1446,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const entranceKey = JSON.stringify([path, descriptor?.id, descriptor?.bitOffset, state]);
       if (!entrances.has(entranceKey)) {
         let entrance: Awaited<ReturnType<typeof firstUnknown>> = null;
-        const limit = selectedSamples ? observedChangeCount(point, bit) : undefined;
+        const limit = selectedSamples ? observedChangeCount(partial ?? point, point.bit === bit ? undefined : bit) : undefined;
         for await (const event of unknownOnsets(viewer, descriptor ?? path, undefined, tick, operation, undefined, state,
           limit !== undefined || point.projected || bit !== undefined)) {
           if (limit !== undefined && event.tick === tick && event.changeOrder !== undefined &&
@@ -1282,8 +1491,13 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         : undefined;
       if (!forced && !local && classifications && writers.some(writer => writer.kind === "force"))
         selectionGaps.add(`${name}: force activation is not established by the recorded evidence`);
+      const dimensions = partial && coverageBySignal.get(id)?.dimensions;
       const waveformCoordinate = descriptor?.sourceWidth && descriptor.sourceWidth > 1
-        ? context.waveformCoordinates?.[id + ":" + (bit ?? point.bit ?? "")] : undefined;
+        ? context.waveformCoordinates?.[id + ":" + (bit ?? point.bit ?? "")] ??
+          (dimensions && bit !== undefined
+            ? coordinateEndpoint(point.waveformSignal, dimensions, [packedCoordinatesAtOffset(dimensions, bit)])
+            : undefined)
+        : undefined;
       const waveformSelection = descriptor?.sourceWidth && descriptor.sourceWidth > 1 && descriptor.bitOffset !== undefined
         ? path.replace(/\[(-?\d+)\]$/, "[$1:$1]") : undefined;
       const cause: LocatedCause = { signal: path, waveformCoordinate, waveformSelection, tick: entrance.tick, value: entrance.value,
@@ -1302,19 +1516,21 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const recordedRange = storage && tracePackedSelection({ ...storage, packedRange: undefined }).range;
       const displayRange = recordedRange ?? sourceRange;
       if (bit !== undefined && sourceRange && displayRange && sourceRange[0] !== sourceRange[1] &&
-          point.cursorSamples && !point.cursorSamples.truncated) {
-        const { events, initial } = point.cursorSamples;
-        const change = (fragment && events.some(sample => sample.recordedEvent)
+          !(partial ?? point).cursorSamples.truncated) {
+        const { events, initial } = (partial ?? point).cursorSamples;
+        const change = (fragment && !partial && events.some(sample => sample.recordedEvent)
           ? events.findLast(sample => sample.recordedEvent?.id === storage?.id) : events.at(-1)) ?? initial;
         if (change?.value !== undefined && BigInt(change.tick) >= BigInt(entrance.tick)) {
           const base = fragment ? [fragment.signal.scope, declaredSignalName(fragment.signal.name)].filter(Boolean).join(".")
             : point.bit === undefined ? declaredSignalName(point.waveformSignal)
             : point.waveformSignal.replace(/\[-?\d+\]$/, "");
+          const value = fragment && !partial
+            ? sliceTraceBits(change.value, point.range, sourceRange[0], sourceRange[1])
+            : point.projected ? undefined : change.value;
           cause.declaration = {
             signal: `${base}[${displayRange.join(":")}]`,
             tick: change.tick,
-            value: fragment ? sliceTraceBits(change.value, point.range, sourceRange[0], sourceRange[1])
-              : point.projected ? undefined : change.value,
+            value,
           };
         }
       }
@@ -1340,8 +1556,8 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       }
       causes.set(key, result);
     }
-    if (gaps.size) await temporalCandidates();
-    if (declarationView && root.width > 1 && selectedValue.length > 1) {
+    if (gaps.size && !laneSample) await temporalCandidates();
+    if (declarationView && !laneSample && root.width > 1 && selectedValue.length > 1) {
       // The native declaration report retains the requested span through
       // lane-aligned vector expressions, even across a masked operand.
       // Only the independent, pruned bit walk supplies source events.
@@ -1410,9 +1626,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   if (!causes.size && !gaps.size) gaps.add("No terminal cause was resolved.");
   return {
     rangeOnly,
-    causes: [...causes.values()].sort((a, b) => a.tick === b.tick
-      ? (b.changeOrder ?? 0) - (a.changeOrder ?? 0) || a.signal.localeCompare(b.signal)
-      : BigInt(a.tick) > BigInt(b.tick) ? -1 : 1),
+    causes: [...causes.values()].sort(compareCauses),
     gaps: [...gaps],
   };
 }
@@ -1429,7 +1643,7 @@ function causesByDeclaration(causes: LocatedCause[], rangeOnly: CauseRow[]): Cau
       rows.push(cause);
       continue;
     }
-    const key = JSON.stringify([declaration.signal, declaration.tick]);
+    const key = JSON.stringify([declaration.signal, declaration.tick, declaration.value]);
     const group = groups.get(key) ?? { declaration, spans: [] };
     for (const [left, right] of reportRanges) {
       group.spans.push({ lo: Math.min(left, right), hi: Math.max(left, right), members: new Set([cause]) });
@@ -1783,11 +1997,154 @@ export async function contentionByTimeRange(
   }
 }
 
+async function traceVectorEntries(viewer: AnalysisView, trace: Trace, operation: AbortSignal,
+  declarationView: boolean, traceAt?: (tick: string) => Promise<Trace>) {
+  const context = trace.context;
+  if (!context || context.selectedTransition || trace.execution || !viewer.meta.supportsEventSequence) return;
+  const root = context.observations.find(point => point.signal === trace.root);
+  if (!root?.value || root.width < 2) return;
+  const fragments = context.waveformFragments?.[trace.root];
+  const range = root.range ?? [root.width - 1, 0] as const;
+  const selection = trace.bitSelection?.range ?? range;
+  const final = sliceTraceBits(root.value, range, ...selection);
+  if (!final?.includes("x")) return;
+  const indexOf = (bit: number) => Math.abs(bit - range[0]);
+  const step = range[0] < range[1] ? 1 : -1;
+  const demanded = new Set([...final].flatMap((value, offset) => value === "x" ? [selection[0] + step * offset] : []));
+  const entries = new Map<number, { tick: string; changeOrder: number }>();
+  let previous = root.cursorSamples.initial?.value;
+  let changeOrder = 0;
+  if (!previous || previous.length !== root.width) return;
+  for (const { value } of root.cursorSamples.events) {
+    if (!value || value.length !== root.width) return;
+    if (value === previous) continue;
+    changeOrder++;
+    for (const bit of demanded) {
+      const index = indexOf(bit);
+      if (value[index] === "x" && previous[index] !== "x") entries.set(bit, { tick: context.tick, changeOrder });
+    }
+    previous = value;
+  }
+  const held = [...demanded].filter(bit => !entries.has(bit));
+  if (held.length && traceAt && (root.recordedSignal || fragments?.length) &&
+      BigInt(context.tick) > BigInt(viewer.meta.start)) {
+    const offsets = new Map(held.map(bit => [indexOf(bit), bit]));
+    const before = String(BigInt(context.tick) - 1n);
+    const onsets = root.recordedSignal
+      ? unknownOnsets(viewer, root.recordedSignal, undefined, before, operation, undefined, "x", true)
+      : packedUnknownOnsets(viewer, root.width, fragments!.map(({ signal, offset }) => ({
+        signal, offset: root.width - offset - signal.width,
+      })), undefined, before, operation);
+    for await (const onset of onsets) {
+      for (const { offset } of onset.enteredBits ?? []) {
+        const bit = offsets.get(offset);
+        if (bit === undefined) continue;
+        if (onset.changeOrder === undefined) entries.delete(bit);
+        else entries.set(bit, { tick: onset.tick, changeOrder: onset.changeOrder });
+      }
+    }
+  }
+  // An initial X has no entry ordinal. Retain startup analysis when there
+  // are no observed changes or entry events for any of the selected lanes.
+  if (!changeOrder && !entries.size) return;
+  const groups = new Map<string, Map<number, Set<number>>>();
+  const gaps = new Set<string>();
+  const causes = new Map<string, LocatedCause>();
+  const rangeOnly: CauseRow[] = [];
+  const target = (bit: number) => `${declaredSignalName(root.waveformSignal)}[${bit}]`;
+  for (const bit of demanded) {
+    const entry = entries.get(bit);
+    if (!entry) {
+      gaps.add(`${target(bit)}: the X entry is outside the available ordered trace`);
+      continue;
+    }
+    const atTick = groups.get(entry.tick) ?? new Map<number, Set<number>>();
+    const bits = atTick.get(entry.changeOrder) ?? new Set<number>();
+    bits.add(bit);
+    atTick.set(entry.changeOrder, bits);
+    groups.set(entry.tick, atTick);
+  }
+  for (const [tick, orders] of groups) {
+    operation.throwIfAborted();
+    let entryTrace: Trace;
+    try {
+      entryTrace = tick === context.tick ? trace : await traceAt!(tick);
+    } catch {
+      operation.throwIfAborted();
+      for (const bits of orders.values())
+        for (const bit of bits) gaps.add(`${target(bit)}: the X entry could not be traced at tick ${tick}`);
+      continue;
+    }
+    const entryContext = entryTrace.context;
+    const point = entryContext?.observations.find(row => row.signal === entryTrace.root);
+    const entryFragments = entryContext?.waveformFragments?.[entryTrace.root];
+    const sameRecord = point && point.recordedSignal?.id === root.recordedSignal?.id &&
+      point.waveformSignal === root.waveformSignal &&
+      entryFragments?.length === fragments?.length && fragments?.every(({ offset, signal }, index) =>
+        entryFragments?.[index].offset === offset && entryFragments[index].signal.id === signal.id) !== false &&
+      (point.range?.[0] ?? point.width - 1) === range[0] && (point.range?.[1] ?? 0) === range[1];
+    const sampleAt = entryContext && sameRecord && await transitionSampler(viewer, entryContext, operation);
+    const indices: number[] = [];
+    if (point) {
+      let previous = point.cursorSamples.initial?.value;
+      for (const [index, { value }] of point.cursorSamples.events.entries()) {
+        if (previous !== undefined && value !== undefined && previous !== value) indices.push(index);
+        previous = value;
+      }
+    }
+    for (const [orderAtTick, bits] of orders) {
+      const index = indices[orderAtTick - 1];
+      const value = point?.cursorSamples.events[index]?.value;
+      const samples = point && sampleAt?.(point, index);
+      if (!entryContext || !point || !samples || !value || value.length !== root.width ||
+          [...bits].some(bit => value[indexOf(bit)] !== "x")) {
+        for (const bit of bits) gaps.add(`${target(bit)}: the X entry requires transition-level evidence`);
+        continue;
+      }
+      const selectedTransition = { signal: point.signal, tick, orderAtTick, value };
+      const result = await locateCauses(viewer, { ...entryTrace, context: { ...entryContext, selectedTransition } },
+        tick, operation, declarationView, false, { samples, bits });
+      for (const gap of result.gaps) gaps.add(gap);
+      rangeOnly.push(...result.rangeOnly);
+      for (const cause of result.causes) {
+        const key = JSON.stringify([cause.signal, cause.tick, cause.changeOrder, cause.declaration?.value]);
+        const prior = causes.get(key);
+        if (prior) prior.outputBits = [...new Set([...(prior.outputBits ?? []), ...(cause.outputBits ?? [])])];
+        else causes.set(key, cause);
+      }
+    }
+  }
+  return { causes: [...causes.values()].sort(compareCauses), gaps: [...gaps], rangeOnly };
+}
+
+function withPartialRoot(trace: Trace): Trace {
+  const context = trace.context;
+  const cursorSamples = context?.partialPackedRoot;
+  if (!context || !cursorSamples) return trace;
+  const value = cursorSamples.truncated ? undefined : (cursorSamples.events.at(-1) ?? cursorSamples.initial)?.value;
+  const observations = context.observations.map(point =>
+    point.signal === trace.root ? { ...point, value, cursorSamples } : point);
+  return { ...trace, context: { ...context, observations } };
+}
+
 export async function reportXCauses(viewer: AnalysisView, trace: Trace, tick: string,
-  operation: AbortSignal, declarationView = false): Promise<Pick<XCausePage, "causes" | "gaps">> {
-  const result = await locateCauses(viewer, trace, tick, operation, declarationView);
+  operation: AbortSignal, declarationView = false,
+  sampling?: XCausePage["sampling"], traceAt?: (tick: string) => Promise<Trace>): Promise<Pick<XCausePage, "causes" | "gaps">> {
+  const byEntry = sampling === "transition" || sampling === undefined && !declarationView;
+  const partial = withPartialRoot(trace);
+  const entries = byEntry ? await traceVectorEntries(viewer, partial, operation, declarationView,
+    traceAt && (async tick => withPartialRoot(await traceAt(tick)))) : undefined;
+  const result = entries ?? await locateCauses(viewer, partial, tick, operation, declarationView, sampling === "endOfTick");
+  const coverage = trace.context?.packedWaveformCoverage?.find(item => item.signal === trace.root);
+  const name = trace.context?.observations.find(point => point.signal === trace.root)?.waveformSignal;
+  const gaps = result.gaps.filter(gap => !coverage || gap !== "No terminal cause was resolved.");
+  if (coverage && name) {
+    const coordinates = coverage.missingOffsets.flatMap(([low, high]) =>
+      Array.from({ length: high - low + 1 }, (_, index) => packedCoordinatesAtOffset(coverage.dimensions, high - index)));
+    gaps.push(`${coordinateEndpoint(name, coverage.dimensions, coordinates)}: packed waveform bits are not recorded`);
+  }
   return {
-    gaps: result.gaps,
+    gaps,
     causes: declarationView ? causesByDeclaration(result.causes, result.rangeOnly)
       : result.causes.map(({ reportRanges, ...cause }) => cause),
   };
@@ -1798,7 +2155,7 @@ export function createXCausePages() {
   return async (
     viewer: AnalysisView,
     args: Record<string, unknown>,
-    trace: () => Promise<Trace>,
+    trace: (tick?: string) => Promise<Trace>,
     operation: AbortSignal,
   ): Promise<XCausePage> => {
     const limit = args.maxCauses ?? 8;
@@ -1820,6 +2177,7 @@ export function createXCausePages() {
       page = prior.page;
     } else {
       const { signal, tick, changeOrder, presentation } = args;
+      const sampling = args.sampling === "transition" || args.sampling === "endOfTick" ? args.sampling : undefined;
       if (typeof signal !== "string" || !signal.trim() || typeof tick !== "string" || !/^\d{1,20}$/.test(tick))
         throw Error("Specify the X signal and observation tick.");
       if (changeOrder !== undefined &&
@@ -1827,10 +2185,14 @@ export function createXCausePages() {
         throw Error("Specify a positive X transition sequence number.");
       if (presentation !== undefined && presentation !== "bit" && presentation !== "declaration")
         throw Error("Choose bit or declaration presentation.");
+      if (args.sampling !== undefined && sampling === undefined)
+        throw Error("Choose transition or end-of-tick sampling.");
+      if (sampling === "endOfTick" && changeOrder !== undefined)
+        throw Error("End-of-tick sampling uses the tick alone.");
       const traceResult = await trace();
-      const result = await reportXCauses(viewer, traceResult, tick, operation, presentation === "declaration");
+      const result = await reportXCauses(viewer, traceResult, tick, operation, presentation === "declaration", sampling, trace);
       page = { signal, tick, changeOrder: changeOrder as number | undefined,
-        ...result };
+        sampling, ...result };
       operation.throwIfAborted();
       id = randomUUID();
       if (page.causes.length > limit) {

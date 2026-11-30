@@ -1938,6 +1938,8 @@ export function registerWaveCommands(
     },
     traceXCausesByDeclarationAtCursor: () =>
       vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration"),
+    traceEndOfTickXCausesAtCursor: () =>
+      vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration", undefined, "endOfTick"),
     traceContentionByTimeRange: async (options?: { from: string; to: string; executionLog?: string }) => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open a waveform first.");
@@ -2085,7 +2087,7 @@ export function registerWaveCommands(
       if (recording)
         await vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration", recording);
     },
-    traceXCausesAtCursor: async (presentation?: "declaration", executionLog?: string) => {
+    traceXCausesAtCursor: async (presentation?: "declaration", executionLog?: string, sampling?: XCausePage["sampling"]) => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open a waveform first.");
       const { cursorA, selected } = (await viewer.ui("clipContext")) as {
@@ -2099,11 +2101,15 @@ export function registerWaveCommands(
       });
       if (!signal || viewer.disposed) return;
       const tick = String(cursorA);
-      const events = await orderedWaveEvents(viewer, signal, tick, AbortSignal.timeout(30000));
+      const events = sampling === "endOfTick" ? undefined
+        : await orderedWaveEvents(viewer, signal, tick, AbortSignal.timeout(30000));
       let changeOrder: number | undefined;
-      if (events.ordered && !events.truncated && events.changes.length > 1) {
-        const event = await vscode.window.showQuickPick([
-          { label: "End-of-tick value · " + (events.stable ?? "unavailable"), order: undefined },
+      if (events?.ordered && !events.truncated && events.changes.length > 1) {
+        const event = await vscode.window.showQuickPick<vscode.QuickPickItem & {
+          order?: number; sampling?: XCausePage["sampling"];
+        }>([
+          { label: "X entry for final value · " + (events.stable ?? "unavailable") },
+          { label: "End-of-tick value · " + (events.stable ?? "unavailable"), sampling: "endOfTick" },
           ...events.changes.map(change => ({
             label: "Change " + change.order + " · " + (change.value ?? "unavailable"),
             order: change.order,
@@ -2111,10 +2117,12 @@ export function registerWaveCommands(
         ], { title: signal + " @ " + tick + " ticks" });
         if (!event || viewer.disposed) return;
         changeOrder = event.order;
+        sampling = event.sampling;
       }
-      let page = await traceXCauses(viewer, { signal, tick, changeOrder, maxCauses: 1, presentation, executionLog },
+      let page = await traceXCauses(viewer, { signal, tick, changeOrder, maxCauses: 1, presentation, executionLog, sampling },
         AbortSignal.timeout(60000));
-      const title = `${signal} · X causes at ${tick}${changeOrder === undefined ? "" : " · change " + changeOrder}`;
+      const title = `${signal} · X causes at ${tick}${changeOrder === undefined
+        ? sampling === "endOfTick" ? " · end of tick" : "" : " · change " + changeOrder}`;
       const rows = [...page.causes];
       const strengthNames: Record<number, string> = { 1: "high-Z", 2: "small", 4: "medium",
         8: "weak", 16: "large", 32: "pull", 64: "strong", 128: "supply" };

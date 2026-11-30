@@ -25,11 +25,12 @@ import {
   type VideTrace,
   type VideTraceProject,
 } from "./rtl-trace";
-import { tracePackedSelection } from "./rtl-trace-observations";
+import { tracePackedSelection, type PackedTraceBinding } from "./rtl-trace-observations";
 import {
   comparisonSelection, coordinateEndpoint, packedCoordinateLayouts, packedCoordinatesAtOffset,
+  packedCoordinateSelectionWidth,
 } from "./wave-compare-project";
-import { findComparisonSignal } from "./wave-compare";
+import { findComparisonSignal, findPackedFragments } from "./wave-compare";
 import {
   expandInstanceTrace,
   seedModportAlias,
@@ -51,6 +52,7 @@ export type ProjectTrace = {
   design: AnalysisView["kdb"];
   interfaceRange: [number, number] | undefined;
   packedRoot?: { name: string; declaration: string; dimensions: [number, number][]; width: number };
+  aggregateRoot?: PackedTraceBinding & { declaration: string };
   analysisProject: VideTraceProject | undefined;
 };
 
@@ -122,7 +124,10 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
     const split = requested.name.lastIndexOf(".");
     if (packedEndpoint && (split < 1 || packedEndpoint.points.length !== 1))
       throw Error("Specify a single packed coordinate on a full signal path.");
-    let signal = packedEndpoint ? undefined : await findSignal(viewer.backend, fullname, ".");
+    let signal = packedEndpoint ? undefined : await findSignal(viewer.backend, fullname, ".").catch(error => {
+      if (fullname !== requested.name || split < 1 || !String(error).includes("Dumped signal not found:")) throw error;
+      return undefined;
+    });
     const singleton = !packedEndpoint && /\[\s*(-?\d+)\s*:\s*\1\s*\]$/.exec(fullname);
     if (singleton && signal && signal.width > 1 && !signal.real && !signal.text) {
       // A one-bit part selection names the parent record, even if the
@@ -136,7 +141,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
     const designScope = (dump: string) => traceDesignScope(host, viewer, dump);
     const scope = designScope(signal?.scope ?? requested.name.slice(0, split));
     const physicalName = signal ? declaredSignalName(signal.name) : "";
-    let name = packedEndpoint ? requested.name.slice(split + 1) : physicalName;
+    let name = signal ? physicalName : requested.name.slice(split + 1);
     let resolveFailure: unknown;
     const resolve = (name: string) => design.resolve(scope + "." + name).catch((error) => {
       resolveFailure = error;
@@ -144,6 +149,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
     });
     let record = await resolve(name);
     let packedRoot: ProjectTrace["packedRoot"];
+    let aggregateRoot: ProjectTrace["aggregateRoot"];
     if (signal && !signal.real && signal.supported) {
       const trailing = /(?:\[\s*-?\d+\s*\])+$/.exec(physicalName);
       const indices = Array.from(trailing?.[0].matchAll(/\[\s*(-?\d+)\s*\]/g) ?? []);
@@ -201,6 +207,8 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         if (member) record = member;
       }
     }
+    if (!signal && !packedEndpoint && (!record?.packedDimensions || record.packedDimensions.length < 2))
+      throw Error("Dumped signal not found: " + fullname);
     if (!record && resolveFailure) throw resolveFailure;
     let declarationName = packedRoot ? name : signal?.name ?? name;
     if (
@@ -626,6 +634,20 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
       packedRoot = {
         name: requested.name, declaration: name, dimensions: layoutDimensions, width: layout.width,
       };
+    } else if (!signal && record.packedDimensions) {
+      const dimensions = record.packedDimensions;
+      const width = packedCoordinateSelectionWidth(dimensions, 0);
+      if (!Number.isSafeInteger(width) || width < 2 || width > 4096)
+        throw Error("The elaborated packed width is unavailable or exceeds the trace limit.");
+      const root = trace.signals.find(({ id }) => id === trace.root);
+      if (root?.packedDimensions && JSON.stringify(root.packedDimensions) !== JSON.stringify(dimensions))
+        throw Error("Packed coordinate dimensions do not match the RTL declaration: " + fullname);
+      const pieces = await findPackedFragments(viewer.backend, fullname, dimensions);
+      if (!pieces.length)
+        throw Error("No compatible waveform fragments for packed declaration: " + fullname);
+      signal = pieces[0].signal;
+      aggregateRoot = { name: fullname, declaration: name, width, dimensions, pieces };
+      if (root) root.packedRange = [width - 1, 0];
     }
     if (packedRoot) {
       const root = trace.signals.find(({ id }) => id === trace.root);
@@ -665,6 +687,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
       design,
       interfaceRange: alias,
       packedRoot,
+      aggregateRoot,
       analysisProject: project,
     };
   }

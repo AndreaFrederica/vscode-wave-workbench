@@ -203,7 +203,7 @@ export function createAnalysisContext<V extends AnalysisView>(
       : undefined;
     operation.throwIfAborted();
     if (live !== getLive()) throw Error("The live simulation session changed.");
-    const rootName = packedRoot?.declaration ?? declaredSignalName(result.signal.name);
+    const rootName = result.aggregateRoot?.declaration ?? packedRoot?.declaration ?? declaredSignalName(result.signal.name);
     const rootPath = livePath(instance, rootName);
     const rootObservation = sampled.wholeRoot ?? sampled.observations.find(({ signal }) => signal === trace.root);
     const statementSites = buildVerification?.status === "matched" && !runtimeMismatches?.length &&

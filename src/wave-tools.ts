@@ -920,7 +920,7 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_x_causes",
-    "List causes of one X event and page through the retained result. Supply signal and tick to start, or continuationCursor for the next page.",
+    "Trace X at a waveform transition or using end-of-tick values. Supply signal and tick to start, or continuationCursor for the next page.",
     {
       ...traceProperties,
       tick: { type: "string" },
@@ -929,6 +929,11 @@ export const toolDefinitions = [
       executionLog: { type: "string" },
       maxCauses: { type: "integer", minimum: 1, maximum: 32 },
       continuationCursor: { type: "string" },
+      sampling: {
+        type: "string",
+        enum: ["transition", "endOfTick"],
+        description: "Transition sampling uses the selected change or the available X entry. End-of-tick sampling evaluates the final recorded values and uses the tick alone.",
+      },
       presentation: {
         type: "string",
         enum: ["bit", "declaration"],
