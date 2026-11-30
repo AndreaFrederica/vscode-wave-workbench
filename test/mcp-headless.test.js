@@ -7148,6 +7148,99 @@ test("native FSDB attribute-only comparison resumes pairing after an insertion i
   assert.deepEqual(end.rows.map(row => row.differences), [[], ["missingReference"], ["payload"], ["end"], [], ["end"], []]);
 });
 
+test("native FSDB attribute comparison keeps same-tick runs aligned when begin time is disabled", {
+  skip: !transactionVerdiTimingFixture,
+}, () => {
+  const stream = "$trans_root.tb.same";
+  const compare = (maxDifferences, compareEnd, swap = false) => ["wave_fsdb_transaction_compare", {
+    reference: { path: (swap ? "cand" : "ref") + "/compare.fsdb", stream },
+    candidate: { path: (swap ? "ref" : "cand") + "/compare.fsdb", stream },
+    fields: ["user_id", "payload"], associationMode: "recordingOrder",
+    timingMode: "verdi", stopMode: "verdi", compareStart: false, compareEnd, maxDifferences,
+  }];
+  const [limited, complete, attributesOnly, reverse] = callTraceMcp(path.resolve(transactionVerdiTimingFixture), [
+    compare(2, true), compare(100, true), compare(100, false), compare(3, true, true),
+  ]);
+  const payload = record => record && Number.parseInt(record.fields.payload[1], 2);
+  const rows = result => result.rows.map(({ reference, candidate }) => [payload(reference), payload(candidate)]);
+  assert.deepEqual(rows(limited), [[100, undefined], [200, 200], [undefined, 990]]);
+  assert.deepEqual(limited.uncompared.reference.map(payload), [400, 500, 600]);
+  assert.deepEqual(limited.uncompared.candidate.map(payload), [100, 401, 500, 600]);
+  assert.deepEqual(rows(complete), [[undefined, 200], [100, 990], [200, 100], [400, 401], [500, 500], [600, 600]]);
+  assert.deepEqual(rows(attributesOnly), [[undefined, 200], [undefined, 990], [100, 100], [200, undefined],
+    [400, 401], [500, 500], [600, 600]]);
+  assert.deepEqual(rows(reverse), [[undefined, 100], [200, 200], [990, undefined], [100, undefined], [401, 400]]);
+  assert.equal(complete.complete, true);
+  assert.equal(limited.complete, false);
+});
+
+test("native FSDB end-and-attribute stopping preserves the scanned window at an insertion", {
+  skip: !transactionVerdiTimingFixture,
+}, () => {
+  const stream = "$trans_root.tb.window";
+  const options = {
+    reference: { path: "ref/compare.fsdb", stream }, candidate: { path: "cand/compare.fsdb", stream },
+    fields: ["user_id", "payload"], associationMode: "recordingOrder", timingMode: "verdi",
+    compareStart: false, compareEnd: true,
+  };
+  const compare = (tolerance, maxDifferences, stopMode = "verdi") => ["wave_fsdb_transaction_compare", {
+    ...options, endToleranceFs: String(tolerance * 1000000), maxDifferences, stopMode,
+  }];
+  const [exactOne, exactTwo, exactThree, narrow, narrowAll, wide, strict] =
+    callTraceMcp(path.resolve(transactionVerdiTimingFixture), [
+      compare(0, 1), compare(0, 2), compare(0, 3), compare(2, 1), compare(2, 2), compare(5, 1),
+      compare(0, 1, "strict"),
+    ]);
+  const starts = result => result.rows.map(({ reference, candidate }) => [reference?.start, candidate?.start]);
+  assert.deepEqual(starts(exactOne), [["10", "9"], ["20", "18"]]);
+  assert.deepEqual(exactOne.rows[1].differences, ["user_id", "payload"]);
+  assert.equal(exactOne.differenceLimit.maximum, 1);
+  assert.deepEqual(exactOne.uncompared.candidate.map(record => record.start), ["21", "29", "39", "55", "60"]);
+  assert.deepEqual(starts(exactTwo), [["10", "9"], [undefined, "18"], ["20", "21"], ["30", "29"], ["40", "39"]]);
+  assert.deepEqual(starts(exactThree), [...starts(exactTwo), ["50", "55"]]);
+  assert.deepEqual(starts(narrow), starts(exactTwo).slice(0, 4));
+  assert.deepEqual(starts(narrowAll), [...starts(exactThree), ["60", "60"]]);
+  assert.equal(narrowAll.complete, true);
+  assert.deepEqual(starts(wide), starts(narrow));
+  assert.deepEqual(wide.rows[3].differences, []);
+  assert.deepEqual(starts(strict), starts(exactOne).slice(0, 1));
+});
+
+test("native FSDB begin-time-only mode keeps exact pairs and orders unmatched start windows", {
+  skip: !transactionVerdiTimingFixture,
+}, () => {
+  const stream = "$trans_root.tb.window";
+  const compare = (limit, tolerance, swap = false, stopMode = "verdi") => ["wave_fsdb_transaction_compare", {
+    reference: { path: (swap ? "cand" : "ref") + "/compare.fsdb", stream },
+    candidate: { path: (swap ? "ref" : "cand") + "/compare.fsdb", stream },
+    fields: [], associationMode: "recordingOrder", timingMode: "verdi", stopMode,
+    compareStart: true, compareEnd: false, startToleranceFs: String(tolerance * 1000000), maxDifferences: limit,
+  }];
+  const [full, wider, one, two, reversed, strict, three, reverseFour] = callTraceMcp(path.resolve(transactionVerdiTimingFixture), [
+    compare(100, 2), compare(100, 5), compare(1, 2), compare(2, 2), compare(1, 2, true),
+    compare(1, 2, false, "strict"), compare(3, 2), compare(4, 3, true),
+  ]);
+  const starts = result => result.rows.map(({ reference, candidate }) => [reference?.start, candidate?.start]);
+  const prefix = [[undefined, "9"], ["10", undefined], [undefined, "18"], [undefined, "21"], ["20", undefined],
+    [undefined, "29"], ["30", undefined], [undefined, "39"], ["40", undefined]];
+  assert.deepEqual(starts(full), [...prefix, ["50", undefined], [undefined, "55"], ["60", "60"]]);
+  assert.deepEqual(starts(wider), [...prefix, [undefined, "55"], ["50", undefined], ["60", "60"]]);
+  assert.deepEqual(starts(one), [["10", undefined], [undefined, "9"], ["20", undefined], [undefined, "18"], [undefined, "21"]]);
+  assert.deepEqual(starts(two), [[undefined, "9"], ["10", undefined], [undefined, "18"], ["20", undefined], [undefined, "21"]]);
+  assert.deepEqual(starts(reversed), [["9", undefined], [undefined, "10"], ["18", undefined], [undefined, "20"]]);
+  assert.deepEqual(starts(strict), [[undefined, "9"]]);
+  assert.deepEqual(starts(three), [[undefined, "9"], ["10", undefined], ["20", undefined],
+    [undefined, "18"], [undefined, "21"], ["30", undefined], [undefined, "29"]]);
+  assert.deepEqual(starts(reverseFour), [[undefined, "10"], ["9", undefined], [undefined, "20"],
+    ["18", undefined], ["21", undefined], [undefined, "30"], ["29", undefined]]);
+  assert.deepEqual(three.uncompared.reference.map(record => record.start), ["40", "50", "60"]);
+  assert.deepEqual(three.uncompared.candidate.map(record => record.start), ["39", "55", "60"]);
+  assert.equal(full.complete, true);
+  assert.equal(one.complete, false);
+  assert.deepEqual(one.uncompared.reference.map(record => record.start), ["30", "40", "50", "60"]);
+  assert.deepEqual(one.uncompared.candidate.map(record => record.start), ["29", "39", "55", "60"]);
+});
+
 test("native FSDB end-time-only mode pairs by end tolerance and retains unmatched records", {
   skip: !transactionVerdiTimingFixture,
 }, () => {
@@ -7158,11 +7251,21 @@ test("native FSDB end-time-only mode pairs by end tolerance and retains unmatche
     compareStart: false, compareEnd: true, fields: [],
   };
   const tool = "wave_fsdb_transaction_compare";
-  const [exact, pairs, all, limited] = callTraceMcp(path.resolve(transactionVerdiTimingFixture), [
+  const [exact, pairs, all, limited, reverse, reverseStrict, tight, nextWindow, reverseTight, reverseAll] =
+    callTraceMcp(path.resolve(transactionVerdiTimingFixture), [
     [tool, { ...options, endToleranceFs: "0", maxDifferences: 1 }],
     [tool, { ...options, endToleranceFs: "2000000", maxDifferences: 100 }],
     [tool, { ...options, endToleranceFs: "5000000", maxDifferences: 1 }],
     [tool, { ...options, endToleranceFs: "5000000", maxDifferences: 1, stopMode: "strict" }],
+    ...["verdi", "strict"].map(stopMode => [tool, {
+      ...options, reference: options.candidate, candidate: options.reference,
+      endToleranceFs: "5000000", maxDifferences: 1, stopMode,
+    }]),
+    ...[1, 4].map(maxDifferences => [tool, { ...options, endToleranceFs: "2000000", maxDifferences }]),
+    ...[3, 5].map(maxDifferences => [tool, {
+      ...options, reference: options.candidate, candidate: options.reference,
+      endToleranceFs: "2000000", maxDifferences,
+    }]),
   ]);
   const starts = result => result.rows.map(({ reference, candidate }) => [reference?.start, candidate?.start]);
   assert.deepEqual(starts(exact), [[undefined, "9"], ["10", undefined], ["20", "18"]]);
@@ -7176,6 +7279,109 @@ test("native FSDB end-time-only mode pairs by end tolerance and retains unmatche
   assert.equal(all.rows[3].endDeltaFs, "-5000000");
   assert.deepEqual(starts(limited), starts(all).slice(0, 2));
   assert.equal(limited.complete, false);
+  assert.deepEqual(starts(reverse), [["9", "10"], ["18", undefined], ["21", "20"], ["29", "30"],
+    ["39", "40"], ["55", "50"], ["60", "60"]]);
+  assert.equal(reverse.complete, true);
+  assert.deepEqual(starts(reverseStrict), starts(reverse).slice(0, 2));
+  assert.equal(reverseStrict.complete, false);
+  assert.deepEqual(starts(tight), [["10", "9"], [undefined, "18"], ["20", "21"],
+    ["30", undefined], [undefined, "29"], ["40", "39"]]);
+  assert.deepEqual(tight.uncompared.reference.map(record => record.start), ["50", "60"]);
+  assert.deepEqual(tight.uncompared.candidate.map(record => record.start), ["55", "60"]);
+  assert.deepEqual(starts(nextWindow), [...starts(tight), ["50", undefined], [undefined, "55"], ["60", "60"]]);
+  assert.equal(nextWindow.complete, true);
+  assert.deepEqual(starts(reverseTight), [["9", "10"], ["18", "20"], [undefined, "30"],
+    ["21", undefined], ["29", undefined], ["39", "40"], [undefined, "50"], ["55", undefined]]);
+  assert.deepEqual(starts(reverseAll), [...starts(reverseTight), ["60", "60"]]);
+  assert.equal(reverseAll.complete, true);
+});
+
+const endBoundariesFixture = process.env.WAVE_TEST_VCS_TRANSACTION_END_BOUNDARIES;
+test("native FSDB exact end-time stopping retains the rows compared before resynchronizing", {
+  skip: !endBoundariesFixture,
+}, () => {
+  const stream = "$trans_root.tb.stopgap";
+  const options = {
+    reference: { path: "ref/compare.fsdb", stream }, candidate: { path: "cand/compare.fsdb", stream },
+    associationMode: "recordingOrder", timingMode: "verdi", stopMode: "verdi",
+    compareStart: false, compareEnd: true, fields: [],
+  };
+  const [limited, resumed, complete, reverse, strict] = callTraceMcp(path.resolve(endBoundariesFixture), [
+    ...[2, 3, 4].map(maxDifferences => ["wave_fsdb_transaction_compare", { ...options, maxDifferences }]),
+    ["wave_fsdb_transaction_compare", {
+      ...options, reference: options.candidate, candidate: options.reference, maxDifferences: 3,
+    }],
+    ["wave_fsdb_transaction_compare", { ...options, stopMode: "strict", maxDifferences: 2 }],
+  ]);
+  const starts = result => result.rows.map(({ reference, candidate }) => [reference?.start, candidate?.start]);
+  assert.deepEqual(starts(limited), [["1", "2"], [undefined, "7"], ["6", undefined]]);
+  assert.deepEqual(limited.uncompared.reference.map(record => record.start), ["8", "30", "42"]);
+  assert.deepEqual(limited.uncompared.candidate.map(record => record.start), ["9", "31", "41"]);
+  assert.deepEqual(starts(resumed), [...starts(limited), [undefined, "9"], ["8", undefined], ["30", "31"]]);
+  assert.deepEqual(resumed.uncompared.reference.map(record => record.start), ["42"]);
+  assert.deepEqual(resumed.uncompared.candidate.map(record => record.start), ["41"]);
+  assert.deepEqual(starts(complete), [["1", "2"], [undefined, "7"], [undefined, "9"],
+    ["6", undefined], ["8", undefined], ["30", "31"], ["42", "41"]]);
+  assert.equal(complete.complete, true);
+  assert.deepEqual(starts(reverse), [["2", "1"], [undefined, "6"], ["7", undefined],
+    [undefined, "8"], ["9", undefined], ["31", "30"]]);
+  assert.deepEqual(starts(strict), starts(complete).slice(0, 3));
+});
+
+test("native FSDB end-time comparison handles nested, repeated and unfinished transactions", {
+  skip: !endBoundariesFixture,
+}, () => {
+  const compare = (name, tolerance, maxDifferences, swap = false, stopMode = "verdi", candidate = "cand") => {
+    const stream = "$trans_root.tb." + name;
+    return ["wave_fsdb_transaction_compare", {
+      reference: { path: (swap ? candidate : "ref") + "/compare.fsdb", stream },
+      candidate: { path: (swap ? "ref" : candidate) + "/compare.fsdb", stream },
+      associationMode: "recordingOrder", timingMode: "verdi", stopMode,
+      compareStart: false, compareEnd: true, fields: [],
+      endToleranceFs: String(tolerance * 1000000), maxDifferences,
+    }];
+  };
+  const [nestedExact, nestedLimited, reordered, swapped, sameEnd, shorter, open, openLimited, oneOpen, strict,
+    differentEnds, longCapture, mixed] =
+    callTraceMcp(path.resolve(endBoundariesFixture), [
+      compare("nested", 0, 100), compare("nested", 1, 1),
+      compare("reordered", 1, 100), compare("reordered", 1, 100, true),
+      compare("sameend", 0, 1), compare("shorter", 0, 1),
+      compare("open", 1, 1), compare("open", 0, 1),
+      compare("openone", 1, 2), compare("sameend", 0, 1, false, "strict"),
+      compare("open", 1, 100, false, "verdi", "long"),
+      compare("open", 10, 100, false, "verdi", "long"),
+      compare("openone", 1, 100, false, "verdi", "mixed"),
+    ]);
+  const starts = result => result.rows.map(({ reference, candidate }) => [reference?.start, candidate?.start]);
+  assert.deepEqual(starts(nestedExact), [[undefined, "6"], [undefined, "11"], [undefined, "22"],
+    ["5", undefined], ["10", undefined], ["20", undefined], ["42", "44"]]);
+  assert.deepEqual(starts(nestedLimited), [["5", "6"], ["10", "11"], [undefined, "22"],
+    ["20", undefined], ["42", "44"]]);
+  assert.deepEqual(starts(reordered), [[undefined, "6"], ["5", "8"], ["10", undefined], ["20", "21"], ["42", "44"]]);
+  assert.deepEqual(starts(swapped), [[undefined, "5"], ["6", "10"], ["8", undefined], ["21", "20"], ["44", "42"]]);
+  assert.deepEqual(starts(sameEnd), [[undefined, "4"], ["8", "7"], ["9", "10"], ["25", "24"], ["42", "41"]]);
+  assert.deepEqual(starts(shorter), [["8", undefined], ["9", "7"], ["10", "11"], ["25", "24"], ["42", "41"]]);
+  assert.deepEqual(starts(open), [["5", "6"], ["10", "11"], ["25", "24"], ["42", "41"]]);
+  assert.equal(open.rows[0].reference.end, null);
+  assert.equal(open.rows[0].candidate.end, null);
+  assert.deepEqual(open.rows[0].differences, []);
+  assert.deepEqual(starts(openLimited), [["5", "6"], [undefined, "11"], ["10", undefined], ["25", "24"]]);
+  assert.deepEqual(openLimited.uncompared.reference.map(record => record.start), ["42"]);
+  assert.deepEqual(openLimited.uncompared.candidate.map(record => record.start), ["41"]);
+  assert.deepEqual(starts(oneOpen), [[undefined, "6"], ["5", undefined], ["10", "11"], ["25", "24"], ["42", "41"]]);
+  assert.deepEqual(starts(strict), [[undefined, "4"]]);
+  assert.deepEqual(starts(differentEnds), [[undefined, "6"], ["5", undefined], ["10", "11"], ["25", "24"], ["42", "41"]]);
+  assert.deepEqual(starts(longCapture), starts(open));
+  assert.equal(longCapture.rows[0].endDeltaFs, "10000000");
+  assert.equal(longCapture.rows[0].candidate.end, null);
+  assert.deepEqual(starts(mixed), starts(open));
+  assert.equal(mixed.rows[0].reference.end, null);
+  assert.equal(mixed.rows[0].candidate.end, "49");
+  assert.equal(mixed.rows[0].endDeltaFs, "-1000000");
+  assert.ok([nestedExact, nestedLimited, reordered, swapped, sameEnd, shorter, open, oneOpen,
+    differentEnds, longCapture, mixed].every(result => result.complete));
+  assert.equal(strict.complete, false);
 });
 
 const sameTickAnchorFixture = process.env.WAVE_TEST_VCS_TRANSACTION_SAME_TICK_ANCHORS;

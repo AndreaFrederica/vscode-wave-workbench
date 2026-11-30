@@ -10,6 +10,7 @@ import {
   type VerificationEvent,
 } from "./verification-events";
 import { compareTransactionRecords } from "./wave-transaction-compare";
+import { femtosecondsPerTick } from "./wave-time";
 
 type Selection = {
   path: string;
@@ -111,6 +112,7 @@ async function readStream(
   operation: AbortSignal,
   target?: { stream: string; names: string[]; rule: RelationIdentity },
   rename: ReadonlyMap<string, string> = new Map(),
+  compareRecordedEnd = false,
 ) {
   const { path, stream, start, end, scale } = selected;
   const read = async (
@@ -136,7 +138,7 @@ async function readStream(
       throw Error("FSDB transaction stream not found: " + stream);
     return result;
   };
-  const before = target && (await stat(path, { bigint: true }));
+  const before = (target || compareRecordedEnd) && (await stat(path, { bigint: true }));
   const primary = read(
     stream,
     start !== undefined && end !== undefined ? { start, end } : undefined,
@@ -328,12 +330,35 @@ async function readStream(
     warnings.push(
       failedLookup.size + " related transaction IDs could not be read.",
     );
+  let recordingEndFs: bigint | undefined;
+  if (before && compareRecordedEnd && recording.coverage?.finalized &&
+      transactions.some(record => record.end === null)) {
+    const reader = backend(path);
+    const dispose = () => reader.dispose();
+    operation.addEventListener("abort", dispose, { once: true });
+    try {
+      operation.throwIfAborted();
+      const meta = await reader.request("open", { path });
+      const after = await stat(path, { bigint: true });
+      if ((["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const).some(key => before[key] !== after[key]))
+        throw Error("The FSDB changed while reading its recording end.");
+      recordingEndFs = BigInt(meta.end) * femtosecondsPerTick(meta.scale);
+    } catch (error) {
+      operation.throwIfAborted();
+      warnings.push(stream + " could not read the recording end for unfinished transactions. " +
+        (error instanceof Error ? error.message : String(error)));
+    } finally {
+      operation.removeEventListener("abort", dispose);
+      dispose();
+    }
+  }
   return {
     transactions,
     unresolved,
     warnings,
     truncated: warnings.length > 0,
     scale: recording.coverage!.scaleFs + "fs",
+    recordingEndFs,
   };
 }
 
@@ -396,6 +421,8 @@ export async function compareFsdbTransactions(
     )
   )
     throw Error("Specify transaction identity attribute names.");
+  const compareRecordedEnd = associationMode === "recordingOrder" && timingMode === "verdi" &&
+    args.compareStart === false && args.compareEnd !== false && Array.isArray(args.fields) && args.fields.length === 0;
   const [left, right] = await Promise.all([
     readStream(
       reference,
@@ -407,6 +434,8 @@ export async function compareFsdbTransactions(
         names: related.attributes,
         rule: related,
       },
+      undefined,
+      compareRecordedEnd,
     ),
     readStream(
       candidate,
@@ -419,6 +448,7 @@ export async function compareFsdbTransactions(
         rule: related,
       },
       rename,
+      compareRecordedEnd,
     ),
   ]);
   const mappedNames = new Set(rename.values());
@@ -506,7 +536,10 @@ export async function compareFsdbTransactions(
     caseSensitive: caseSensitive !== false,
     ...(associationMode !== undefined && { associationMode }),
     ...(timingMode !== undefined && { timingMode }),
-    association: associationMode === "recordingOrder" ? "recording order and aligned begin times" : related
+    association: associationMode === "recordingOrder"
+      ? compareRecordedEnd ? "recording order and aligned end times"
+        : args.compareStart !== false ? "recording order and aligned begin times" : "recording order"
+      : related
       ? "recorded attributes and cross-stream relation endpoints"
       : "recorded attributes and aligned intervals",
     unresolvedRelations: {
