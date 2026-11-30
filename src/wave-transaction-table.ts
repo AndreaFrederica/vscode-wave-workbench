@@ -223,6 +223,10 @@ export function readTransactionComparisonOptions(
     endToleranceFs: tolerance("endTolerance"),
     caseSensitive: data.caseSensitive === "on",
     maxDifferences: maxDifferences ? Number(maxDifferences) : undefined,
+    associationMode: input("associationMode") || configuration.associationMode,
+    identity: data.identity === undefined ? configuration.identity : input("identity").split(",").map(name => name.trim()).filter(Boolean),
+    stopMode: input("stopMode") || configuration.stopMode,
+    timingMode: input("timingMode") || configuration.timingMode,
   };
 }
 
@@ -281,10 +285,29 @@ export function transactionComparisonOptions(
             ${textInput("endTolerance", "End tolerance", String(configuration.endToleranceFs ?? configuration.toleranceFs ?? "0") + " fs")}</div>
         </div>
         <p>Use an explicit unit for tolerances, such as 2 ns, or enter reference ticks.</p>
+        <label>Timing comparison
+          <select name="timingMode">
+            <option value="verdi"${configuration.timingMode !== "tolerance" ? " selected" : ""}>Use tolerances to pair and report all time differences</option>
+            <option value="tolerance"${configuration.timingMode === "tolerance" ? " selected" : ""}>Ignore time differences within tolerance</option>
+          </select>
+        </label>
       </fieldset>
       <fieldset><legend>Comparison behavior</legend>
+        <label>Match transactions by
+          <select name="associationMode">
+            <option value="identity"${configuration.associationMode !== "recordingOrder" ? " selected" : ""}>Recorded identity</option>
+            <option value="recordingOrder"${configuration.associationMode === "recordingOrder" ? " selected" : ""}>Recording order and begin time</option>
+          </select>
+        </label>
+        ${textInput("identity", "Identity attributes (comma-separated)", ((configuration.identity ?? []) as string[]).join(", "))}
         ${checkbox("caseSensitive", "Match text case", configuration.caseSensitive !== false)}
-        ${textInput("maxDifferences", "Stop after this many differing rows", String(configuration.maxDifferences ?? ""))}
+        ${textInput("maxDifferences", "Difference limit", String(configuration.maxDifferences ?? ""))}
+        <label>At the difference limit
+          <select name="stopMode">
+            <option value="verdi"${configuration.stopMode !== "strict" ? " selected" : ""}>Verdi stop behavior</option>
+            <option value="strict"${configuration.stopMode === "strict" ? " selected" : ""}>Stop immediately</option>
+          </select>
+        </label>
         <p>Leave the difference limit blank to compare all rows.</p>
       </fieldset>
       <p>Leave both bounds of a stream empty to compare its full range.</p>
@@ -301,6 +324,8 @@ export function transactionComparisonOptions(
         form.elements.fields.disabled = form.elements.allFields.checked;
         form.elements.startTolerance.disabled = !form.elements.compareStart.checked;
         form.elements.endTolerance.disabled = !form.elements.compareEnd.checked;
+        form.elements.identity.disabled = form.elements.associationMode.value === 'recordingOrder';
+        form.elements.identity.required = !form.elements.identity.disabled && ${!configuration.relationIdentity};
       }
       form.addEventListener('change', sync);
       form.addEventListener('submit', event => {
@@ -340,12 +365,18 @@ export function formatFsdbTransactionComparison(
     "Identity gaps\t" + JSON.stringify(result.gaps),
     "Unresolved relations\t" + JSON.stringify(result.unresolvedRelations),
     "",
-    "Identity\tReference record\tCandidate record\tDifferences",
+    (result.associationMode === "recordingOrder" ? "Row" : "Identity") + "\tReference record\tCandidate record\tDifferences",
   ];
-  for (const { key, reference, candidate, differences } of result.rows) {
+  for (const [index, { key, reference, candidate, differences }] of result.rows.entries()) {
     if (!differences.length) continue;
-    lines.push([key, JSON.stringify(reference ?? null), JSON.stringify(candidate ?? null),
+    lines.push([result.associationMode === "recordingOrder" ? String(index + 1) : key,
+      JSON.stringify(reference ?? null), JSON.stringify(candidate ?? null),
       JSON.stringify(differences)].join("\t"));
+  }
+  if (result.uncompared) {
+    lines.push("", "Uncompared side\tRecorded transaction");
+    for (const side of ["reference", "candidate"] as const)
+      for (const record of result.uncompared[side]) lines.push(side + "\t" + JSON.stringify(record));
   }
   return lines.join("\n") + "\n";
 }
@@ -388,12 +419,16 @@ function transactionDifferenceMap(rows: FsdbComparison["rows"]) {
   </section>` : "";
 }
 
+export const fsdbComparisonPageSize = 200;
+
 export function transactionComparisonTable(
   result: Awaited<ReturnType<typeof compareTransactions | typeof compareFsdbTransactions>>,
   differenceIndex?: number,
-  sync?: { synchronize: boolean; selectedCells: Array<"reference" | "candidate">; matchingRow?: number },
+  sync?: { synchronize: boolean; selectedCells: Array<"reference" | "candidate">; matchingRow?: number;
+    uncomparedPage?: number },
 ) {
   const native = "referenceScale" in result ? result : undefined;
+  const recordedOrder = native?.associationMode === "recordingOrder";
   const title = native ? "FSDB transaction comparison" : "Protocol transaction comparison";
   const excluded = native
     ? native.unresolvedRelations.reference.length + native.unresolvedRelations.candidate.length
@@ -401,7 +436,7 @@ export function transactionComparisonTable(
   const rows = result.rows.flatMap((entry, index) =>
     entry.differences.length ? [{ entry, index }] : [],
   );
-  const rowLimit = native ? 200 : 4000;
+  const rowLimit = native ? fsdbComparisonPageSize : 4000;
   const selected = differenceIndex ?? 0;
   const pageStart = native ? Math.floor(selected / rowLimit) * rowLimit : 0;
   const page = rows.slice(pageStart, pageStart + rowLimit);
@@ -447,6 +482,21 @@ export function transactionComparisonTable(
   const selectedCell = (side: "reference" | "candidate") =>
     sync?.selectedCells.includes(side) ? ' aria-selected="true"' : "";
   const nonce = randomBytes(16).toString("hex");
+  const uncompared = native?.uncompared;
+  const uncomparedPage = sync?.uncomparedPage;
+  const uncomparedStart = (uncomparedPage ?? 0) * rowLimit;
+  const uncomparedPageCount = uncompared && Math.ceil(Math.max(uncompared.reference.length,
+    uncompared.candidate.length) / rowLimit);
+  const uncomparedTable = uncompared && (["reference", "candidate"] as const).map(side => {
+    const records = uncompared[side].slice(uncomparedStart, uncomparedStart + rowLimit);
+    if (!records.length) return "";
+    const label = side === "reference" ? "Reference" : "Candidate";
+    return `<table aria-label="${label} uncompared transactions">
+      <thead><tr><th>${label}</th><th>Native ID</th></tr></thead>
+      <tbody>${records.map((record, index) => `<tr><td><button type="button" data-uncompared="${uncomparedStart + index}"
+        data-side="${side}">${escape(record.start + " · " + record.label)}</button></td>
+        <td>${escape(record.native.id)}</td></tr>`).join("")}</tbody></table>`;
+  }).join("");
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
     <style nonce="${nonce}">
@@ -472,11 +522,10 @@ export function transactionComparisonTable(
     </style></head><body>
     <h2>${title}</h2>
     ${native ? "<p>" + escape(native.reference.stream) + " → " + escape(native.candidate.stream) + "</p>" : ""}
-    <p>${rows.length} differences · ${escape(result.identity.join(", "))} · ${escape(result.association)}</p>
+    <p>${rows.length} differences · ${escape([...result.identity, result.association].join(" · "))}</p>
     ${result.complete ? "" : "<p>Partial comparison · " + result.gaps.length + " identity gaps</p>"}
-    ${native?.differenceLimit ? "<p>Stopped after " + native.differenceLimit.maximum +
-      " differing rows · Compared " + native.differenceLimit.comparedRows +
-      " of " + native.differenceLimit.comparableRows + " rows with identity</p>" : ""}
+    ${native?.differenceLimit ? `<p>Reached difference limit of ${native.differenceLimit.maximum} · Compared
+      ${native.differenceLimit.comparedRows} of ${native.differenceLimit.comparableRows} rows${recordedOrder ? "" : " with identity"}</p>` : ""}
     ${excluded ? "<p>" + excluded + " transactions with unresolved relation identity</p>" : ""}
     ${[...result.warnings.reference, ...result.warnings.candidate].map(message => "<p>" + escape(message) + "</p>").join("")}
     ${native ? `<div class="controls">
@@ -494,14 +543,23 @@ export function transactionComparisonTable(
       <caption>Selected matching transaction</caption><thead><tr><th>Reference</th><th>Candidate</th></tr></thead>
       <tbody><tr><td${selectedCell("reference")}>${cell(matching.reference, matchingRow, "reference")}</td>
       <td${selectedCell("candidate")}>${cell(matching.candidate, matchingRow, "candidate")}</td></tr></tbody></table>` : ""}
-    <table><thead><tr><th>Identity</th><th>Reference</th><th>Candidate</th><th>Differences</th></tr></thead>
+    <table><thead><tr><th>${recordedOrder ? "Row" : "Identity"}</th><th>Reference</th><th>Candidate</th><th>Differences</th></tr></thead>
     <tbody>${page.map(({ entry, index }, offset) =>
-      '<tr data-difference="' + (pageStart + offset) + '"><td title="' + escape(entry.key) + '">' +
-        escape(native ? (JSON.parse(entry.key) as unknown[]).map(nativeValue).join(" · ") : entry.key) +
+      '<tr data-difference="' + (pageStart + offset) + '"><td title="' + escape(recordedOrder ? String(index + 1) : entry.key) + '">' +
+        escape(recordedOrder ? String(index + 1) : native ? (JSON.parse(entry.key) as unknown[]).map(nativeValue).join(" · ") : entry.key) +
         "</td><td" + (pageStart + offset === selected && sync?.selectedCells.includes("reference") ? ' aria-selected="true"' : "") + ">" + cell(entry.reference, index, "reference") +
         "</td><td" + (pageStart + offset === selected && sync?.selectedCells.includes("candidate") ? ' aria-selected="true"' : "") + ">" + cell(entry.candidate, index, "candidate") + "</td><td>" +
         differences(entry) + "</td></tr>",
     ).join("")}</tbody></table>
+    ${uncompared ? `<details${uncomparedPage !== undefined ? " open" : ""}>
+      <summary>Uncompared transactions · ${uncompared.reference.length} reference · ${uncompared.candidate.length} candidate</summary>
+      ${uncomparedPageCount && uncomparedPageCount > 1 ? `<div class="controls">
+        <button type="button" data-uncompared-page="${(uncomparedPage ?? 0) - 1}"${uncomparedStart === 0 ? " disabled" : ""}>Previous uncompared page</button>
+        <output>${(uncomparedPage ?? 0) + 1} / ${uncomparedPageCount}</output>
+        <button type="button" data-uncompared-page="${(uncomparedPage ?? 0) + 1}"${uncomparedPage === uncomparedPageCount - 1 ? " disabled" : ""}>Next uncompared page</button>
+      </div>` : ""}
+      ${uncomparedTable}
+    </details>` : ""}
     <script nonce="${nonce}">
       const host = acquireVsCodeApi();
       const total = ${rows.length};
@@ -545,6 +603,16 @@ export function transactionComparisonTable(
         if (control?.dataset.navigate) {
           const destination = { first: 0, previous: selected - 1, next: selected + 1, last: total - 1 };
           navigate(destination[control.dataset.navigate]);
+          return;
+        }
+        const page = event.target.closest('button[data-uncompared-page]');
+        if (page) {
+          host.postMessage({action:'uncomparedPage', index:Number(page.dataset.uncomparedPage)});
+          return;
+        }
+        const uncompared = event.target.closest('button[data-uncompared]');
+        if (uncompared) {
+          host.postMessage({action:'openUncompared', row:Number(uncompared.dataset.uncompared), side:uncompared.dataset.side});
           return;
         }
         const button = event.target.closest("button[data-row]");

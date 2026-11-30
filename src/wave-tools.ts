@@ -600,11 +600,12 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_fsdb_transaction_compare",
-    "Compare native FSDB transaction streams. Match by recorded attributes and optionally by attributes of an explicitly related record.",
+    "Compare native FSDB transaction streams by recording order, recorded identity attributes, or related records.",
     {
       reference: { type: "object", description: "FSDB path, exact stream, and optional start, end and scale." },
       candidate: { type: "object", description: "FSDB path, exact stream, and optional start, end and scale." },
       identity: { type: "array", items: { type: "string" }, maxItems: 16 },
+      associationMode: { type: "string", enum: ["identity", "recordingOrder"], description: "Recording order applies the begin-time window and compares identity attributes as ordinary fields. Identity mode matches by recorded attribute keys." },
       fields: { type: "array", items: { type: "string" }, maxItems: 64 },
       attributeMap: { type: "object", description: "Map reference attribute names to their names in the candidate." },
       relationIdentity: {
@@ -615,6 +616,8 @@ export const toolDefinitions = [
       compareEnd: { type: "boolean" },
       caseSensitive: { type: "boolean", description: "Compare text values and labels case sensitively. Defaults to true for tool calls." },
       maxDifferences: { type: "integer", minimum: 1, description: "Stop after this many differing rows. Omit to compare all rows." },
+      stopMode: { type: "string", enum: ["strict", "verdi"], description: "Strict stops at the limit. Verdi may finish the next paired row and returns the remaining records by side." },
+      timingMode: { type: "string", enum: ["tolerance", "verdi"], description: "Tolerance mode suppresses time differences within tolerance. Verdi mode applies begin tolerance to pairing and reports all paired time differences." },
       startToleranceFs: { type: "string" },
       endToleranceFs: { type: "string" },
       candidateOffsetFs: { type: "string" },

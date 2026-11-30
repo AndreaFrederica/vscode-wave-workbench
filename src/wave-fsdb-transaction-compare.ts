@@ -345,10 +345,16 @@ export async function compareFsdbTransactions(
 ) {
   const reference = selection(workspace, args.reference);
   const candidate = selection(workspace, args.candidate);
-  const related = relationIdentity(args.relationIdentity);
-  const { caseSensitive, maxDifferences } = args;
+  const { associationMode, caseSensitive, maxDifferences, stopMode, timingMode } = args;
+  if (associationMode !== undefined && associationMode !== "identity" && associationMode !== "recordingOrder")
+    throw Error("The association mode must be identity or recordingOrder.");
+  const related = associationMode === "recordingOrder" ? undefined : relationIdentity(args.relationIdentity);
   if (caseSensitive !== undefined && typeof caseSensitive !== "boolean")
     throw Error("Case sensitivity must be true or false.");
+  if (stopMode !== undefined && stopMode !== "strict" && stopMode !== "verdi")
+    throw Error("The difference stop mode must be strict or verdi.");
+  if (timingMode !== undefined && timingMode !== "tolerance" && timingMode !== "verdi")
+    throw Error("The timing mode must be tolerance or verdi.");
   if (
     maxDifferences !== undefined &&
     (typeof maxDifferences !== "number" ||
@@ -498,7 +504,9 @@ export async function compareFsdbTransactions(
     candidateScale: right.scale,
     relationIdentity: related,
     caseSensitive: caseSensitive !== false,
-    association: related
+    ...(associationMode !== undefined && { associationMode }),
+    ...(timingMode !== undefined && { timingMode }),
+    association: associationMode === "recordingOrder" ? "recording order and aligned begin times" : related
       ? "recorded attributes and cross-stream relation endpoints"
       : "recorded attributes and aligned intervals",
     unresolvedRelations: {

@@ -6893,3 +6893,122 @@ VNC 使用 Verdi 转换的重叠 FSDB 复现并验收。从 `q[3][7:4]` 的 4 ns
 类型检查、构建和三项定向用例通过。集中 Node 回归 313 项通过、0 项失败、501 项跳过，覆盖 OpenTitan 和 Nova 真实录波。
 
 证据见 `/tmp/ww-x-dynamic-partial-791` 的 `full/exported.vcd`、三种录波下的 `before.jsonl`、裁剪录波的 `final-verdi.jsonl`、`oracle/native.log`、`oracle/out4.rst`、`desktop/verified.json`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 792
+
+- [x] **FSDB 事务比较以对齐后的开始时间应用差异上限。** VCS T-2022.06-SP2 夹具在 2 ns 录制同一笔事务，待测侧在 10 ns 多录一笔重试，双方在 30 ns 录制属性不同的事务。修复前，上限为 1 时先返回 30 ns 的差异。修复后，MCP 按时间处理前两行，在 10 ns 的 `missingReference` 停止并标记不完整。上限为 2 时处理完三行。给待测侧施加 21 ns 时移并关闭起止时间字段比较后，30 ns 的属性差异先达到上限。
+- [x] **桌面比较和导出。** 在 VNC 的 VS Code 开发宿主中把上限改为 1，点击差异图进入 10 ns 的候选重试。报告和 JSON 导出均记录已比较 2 行、可比较 3 行，导出保留 2 ns 的匹配行和 10 ns 的新增行。
+- [x] **对照原版停止提示和差异导航。** 对照本机事务手册第 139–140 页，在 Verdi T-2022.06-SP2 的 tTableView 中加载同一对 FSDB。上限为 1 和 2 均弹出对应的停止提示，表格均列出两条差异。两种设置下，`eaCmpJumpToDiff -first` 都选中 10 ns 的候选重试，`-next` 都选中 30 ns 的属性差异。
+- [x] **原版停止后的结果范围。** 长录波导出和桌面实现见批次 793。
+
+集中 Node 回归 316 项通过、0 项失败、499 项按夹具配置跳过，包含 OpenTitan 和 Nova 的现有真实录波。新用例可通过 `WAVE_TEST_VCS_TRANSACTION_STOP_ORDER` 指向含 `ref/compare.fsdb` 和 `cand/compare.fsdb` 的目录运行。
+
+证据见 `/tmp/ww-transaction-stop-order-792` 的 `before.jsonl`、`after.jsonl`、`desktop/verified.json`、`desktop/limited.json`、`native/uncovered1.png`、`native/uncovered2.png`、`native/nav1-first.png`、`native/nav1-next.png`、`focused.log` 和 `node.log`。
+
+### 长期对齐批次 793
+
+- [x] **验证原版差异阈值的处理边界。** Verdi T-2022.06-SP2 对长夹具的上限设为 1、2、15 和 16 时，分别导出 2,400、2,398、1,298、1,203 行。上限为 1 时，确认比较的前缀为匹配、匹配、候选侧新增、匹配。剩余基准 1,197 笔和候选 1,199 笔按原始记录导出。补充矩阵包含连续三条候选侧新增、连续两条属性变化和一条基准侧独有事务。两组共 11 个阈值的输出，逐行核对了顺序、起止时刻、身份和属性值。
+- [x] **桌面支持 Verdi 停止行为与严格停止。** 桌面默认采用 Verdi 行为，在阈值位置符合条件时再完成紧随的一个配对行。已比较部分保留差异导航。剩余记录按两侧查看，可以翻页和打开波形。JSON 与文本报告携带剩余记录，单独标明未比较。MCP 默认严格停止，使用 `stopMode: "verdi"` 可获取同样的结果范围。
+- [ ] **更多停止边界。** 容差窗口的时间差与阈值见批次 794。同 tick 多笔记录和模糊身份的原版配对仍有差异。
+
+新夹具 `test/fixtures/trace/vcs_transaction_verdi_stop_tb.sv` 以 `vcs -full64 -sverilog -debug_access+all -top tb` 编译。分别运行基准和带 `+candidate` 的版本。短矩阵的两次运行额外带 `+matrix`。`WAVE_TEST_VCS_TRANSACTION_VERDI_STOP` 指向包含 `ref/compare.fsdb`、`cand/compare.fsdb` 和 `matrix/` 的目录。
+
+VNC 桌面确认候选侧第二页首笔事务打开后游标 A 落在 612 ns，并验证了切换严格停止。类型检查、构建和五项定向测试通过。集中 Node 回归 320 项通过、0 项失败、496 项按夹具配置跳过，覆盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-stop-order-793` 的各阈值 `.flt`、`crosscheck.log`、`focused.log`、`node.log`、`desktop/verified.json`、`desktop/cursor.png`、`desktop/final-report.json` 和 `desktop/final-report.txt`。
+
+### 长期对齐批次 794
+
+- [x] **将配对容差和时间差显示分别核对。** 本机 Verdi T-2022.06-SP2 的 `tTableView` 在候选起点早或晚 2 ns 时使用 2 ns 起点容差配对，仍将起止时间差展示并计入停止上限。起点容差置零后，同一业务身份的异时记录按基准侧和候选侧分别出现。原版导出和 Workbench 对照矩阵从 8/64 增至 36/64 逐行一致。边界流的四种起止容差组合各四个阈值均一致。
+- [x] **桌面和 MCP 支持时间比较方式。** 桌面默认采用 Verdi 的时间差报告方式，仍可切换为屏蔽容差内时间差。MCP 通过 `timingMode: "verdi"` 使用原版时间规则。VNC 中同一份 FSDB、2 ns 容差和上限 1，原版时间方式在第一对事务显示起点 10 → 8 ns、终点 12 → 10 ns。切换到屏蔽容差内时间差后，第一条差异为 21 ns 的候选侧新增。
+- [ ] **多笔事务与身份规则。** 同 tick 不可区分的重复事务见批次 795，录制顺序模式和剩余阈值边界见批次 796。
+
+新夹具 `test/fixtures/trace/vcs_transaction_verdi_timing_tb.sv` 以 `vcs -full64 -sverilog -debug_access+all -top tb` 编译，运行第二侧时加 `+candidate`。`WAVE_TEST_VCS_TRANSACTION_VERDI_TIMING` 指向包含两侧 FSDB 的目录。
+
+最小夹具重新录制后，16 份原版导出的表格内容与扩展矩阵一致。类型检查、构建和 6 项定向测试通过。集中 Node 回归 321 项通过、0 项失败、496 项按夹具配置跳过，覆盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-tolerance-794` 的 `native/`、`reverse/`、`before.jsonl`、`crosscheck.log`、`after.log`、`fixture/native/repro.log`、`focused.log`、`node.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 795
+
+- [x] **同 tick 不可区分的事务按录制笔数比较。** 业务身份、开始和结束时间、比较属性及可用通道证据一致，且与同业务身份的相邻事务相隔超过起点容差时，两侧按各自录制顺序配对后缀。多录的前缀逐笔列为单侧新增或缺失。在 Verdi 停止方式下，差异达到阈值时完成这一组，再按已有规则处理紧随的配对行。严格停止仍在达到阈值时结束。MCP 验证了两侧多录、同一业务 ID 在后续 tick 变化、以及同 tick 同 ID 的不同属性。
+- [x] **实录对照。** 批次 794 矩阵从 36/64 提升至 44/64。新矩阵以 VCS T-2022.06-SP2 录制，覆盖 1 对 3、2 对 3、2 对 4、等量及交换两侧，起止容差为 0 或 2 ns。56 项原版导出的起止时间、配对状态和行顺序有 48 项逐行一致。
+- [ ] **大量同 tick 差异和业务身份冲突。** 当同 tick 组有两笔差异且阈值为 1 时，原版在候选侧多录的样本中把配对行排在前面，在基准侧多录的样本中从导出中省略整个同 tick 组。Workbench 保留原始事务及多录记录。该边界有 8 项未对齐。不同属性、不同业务身份的顺序配对继续跟踪批次 794。
+
+新夹具 `test/fixtures/trace/vcs_transaction_same_tick_multiplicity_tb.sv` 以 `vcs -full64 -sverilog -debug_access+all -top tb` 编译。在 `ref2`、`ref3`、`cand2`、`cand3`、`cand4` 目录运行，`+count=N` 指定同 tick 笔数，候选侧加 `+candidate`。`cand-distinct` 使用 `+candidate +count=3 +distinguish`。`WAVE_TEST_VCS_TRANSACTION_MULTIPLICITY` 指向这些目录的上一级。
+
+VNC 桌面验收上限为 1 时，差异图可从 10 ns 的候选侧新增跳到 20 ns 的属性差异，30 和 40 ns 的记录在两侧均保留为未比较。类型检查、构建和 7 项定向测试通过。集中 Node 回归 322 项通过、0 项失败、496 项按夹具配置跳过，涵盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-duplicates-795` 的 `native/`、`after.log`、`after.jsonl`、`focused.log`、`node.log` 和 `desktop/verified.json`，及 `/tmp/ww-transaction-tolerance-794/final-oracle.log`。
+
+### 长期对齐批次 796
+
+- [x] **FSDB 事务比较支持按录制顺序和开始时间配对。** 桌面新建比较与 Options 均可选择该模式，MCP 使用 `associationMode: "recordingOrder"`。业务 ID 可作为普通比较字段，其变化会出现在差异行。同起点记录笔数不同时，按各侧录制顺序配对后缀，多出的前缀单独显示。按业务身份和关系配对仍可选。VNC 验证了从业务身份切换至录制顺序、浏览新增和配对差异，再切回原业务身份配置。
+- [x] **原版配对与阈值对照。** 使用 VCS T-2022.06-SP2 的同 tick 混合业务 ID、相同业务 ID 不同属性以及交换两侧录制的样本。Verdi T-2022.06-SP2 的 104 份结果有 92 份按行顺序、起止时间、配对状态和属性值一致。原 64 份中有 52 份一致，交换两侧后，同 tick 及独立容差窗口的 40 份结果均一致。
+- [x] **原矩阵的剩余结果。** 8 份非零容差结果见批次 797，4 份同 tick 结果见批次 798。
+
+VCS 夹具沿用批次 794 的 `vcs_transaction_verdi_timing_tb.sv`，新增 `tb.same` 流。最小夹具重新录制后，24 份原版导出的表格内容与扩展矩阵一致。类型检查、构建和 8 项定向测试通过。集中回归 323 项通过、0 项失败、496 项按夹具配置跳过，覆盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-recording-order-796` 的 `native.log`、`window-reverse/compare.log`、`workbench.jsonl`、`focused.log`、`node.log`、`fixture/native/repro.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 797
+
+- [x] **按剩余差异额度处理非零容差窗口中的配对。** 同一录制顺序窗口有一笔基准、两笔候选，候选分别早于和晚于基准，且只与这笔基准竞争。实测 Verdi 在剩余差异额度小于 2 时配对较早候选并显示较晚独有记录，额度充足时先显示较早独有记录，再配对较晚候选。Workbench 在录制顺序、Verdi 时间与停止方式同时启用时采用此规则，区分已比较前缀和未比较记录。
+- [x] **原版矩阵和实际录波。** 批次 796 剩余的 8 份非零容差结果全部对齐。在 2、4 和 5 ns 容差下，扩充阈值 1–8 和 100，27 份 Verdi T-2022.06-SP2 导出在行顺序、边界时间、同一窗口的配对状态与属性值上均与 Workbench 一致。
+- [ ] **继续核对其他配对规则。** 关闭结束时间比较和仅比较起止时间的实测见批次 800。两侧都有多笔可配对和其余字段组合仍需核查。
+
+VCS 夹具继续使用批次 794 的 `vcs_transaction_verdi_timing_tb.sv`，增加 `tb.window` 流。用新夹具录制后，27 份原版导出的表格内容与扩展矩阵一致。VNC 验证了将阈值从 1 改为 3 时，20 ns 的基准从与 18 ns 候选配对切换为与 21 ns 候选配对。类型检查、构建和 9 项定向测试通过。集中回归 324 项通过、0 项失败、496 项按夹具配置跳过，覆盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-window-budget-797` 的 `native/`、`fixture/native/repro.log`、`crosscheck.log`、`expanded.log`、`workbench.jsonl`、`focused.log`、`node.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 798
+
+- [x] **同 tick 混合属性在剩余一条差异额度时保留相邻精确配对。** 在录制顺序、Verdi 时间和停止模式下，同一 tick 有两笔基准和三笔候选且记录存在差异时，按原版实测顺序检查相邻的时间和属性。先列出单侧记录并保留紧接的精确配对，完成该 tick 后继续已验证的停止规则。原 4 个样本已逐行一致。VNC 验证了阈值从 1 改为 2 时，配对方式发生变化，后续 30 和 40 ns 的两侧记录仍可查阅。
+- [x] **独立扩展样本。** 以 VCS T-2022.06-SP2 录制同 tick 交错、精确匹配在首笔或中间、无精确匹配、等量和三笔对四笔等八种组合，分别带或不带更早的属性差异。五个阈值下，原版 Verdi 导出与 Workbench 的逐行一致数从 41/80 提升到 51/80。
+- [x] **扩展矩阵余项。** 进入同 tick 组前额度已耗尽和额度充足时的配对见批次 799。
+
+原有回归使用批次 794 的 `vcs_transaction_verdi_timing_tb.sv` 中的 `tb.same`。原 104 项矩阵复验逐行一致，含交换两侧后的额外容差结果。类型检查、构建和 9 项定向测试通过。集中回归 324 项通过、0 项失败、496 项按夹具配置跳过，涵盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+扩展矩阵的录制生成脚本和原版导出保存在 `/tmp/ww-transaction-same-tick-limit-798`。见 `generate.py`、`native/`、`crosscheck.log`、`after.log`、`prior-matrix.log`、`reverse.log`、`focused.log`、`node.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 799
+
+- [x] **额度耗尽前后的同 tick 配对。** 当更早的差异已经用尽额度，实测 Verdi 仍会完成同 tick 组中的一笔配对并输出同 tick 的候选侧记录。未继续比较的基准和后续候选保留为原始记录。额度充足时，若同 tick 的两笔基准和三笔候选存在已确认的前部对应关系，则优先保留该对应关系。当前规则在按录制顺序比较且同时启用 Verdi 时间与停止方式时生效。
+- [x] **原版录波与桌面验收。** 批次 798 的扩展矩阵从 51/80 提升至 80/80，按行核对时间、配对状态、业务身份和属性。前期正反向矩阵中的 88 项复验一致。最小夹具重新录制后，20 份原版导出与扩展矩阵中的对应结果一致。VNC 验证了 4 ns 用尽差异额度后仍可看到 10 ns 配对与候选侧记录，并可展开同 tick 尚未继续比较的基准事务。
+- [ ] **尚未覆盖的组合。** 更大同 tick 组、结束时间字段关闭及仅比较时间字段时的完整阈值行为，仍需单独验收。批次 795 记录的多录两笔且阈值为 1 的原版省略行为仍待核查。
+
+新夹具 `test/fixtures/trace/vcs_transaction_same_tick_anchors_tb.sv` 以 `vcs -full64 -sverilog -debug_access+all -top tb` 编译。候选侧用 `+candidate`，带更早属性差异的版本额外用 `+prior`。`WAVE_TEST_VCS_TRANSACTION_SAME_TICK_ANCHORS` 指向含 `ref/`、`cand/` 和 `prior/` 三份 FSDB 的目录。
+
+类型检查、构建和 10 项定向测试通过。集中回归最终通过 325 项，0 项失败，496 项按夹具配置跳过，涵盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-same-tick-limit-799` 的 `expanded.log`、`prior-matrix.log`、`fixture/native/repro.log`、`focused-final.log`、`node-final.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 800
+
+- [x] **仅比较起止时间时，按结束时间容差决定是否配对。** 在录制顺序和 Verdi 时间规则下，VCS 录波的 30–35 ns 基准和 29–30 ns 候选虽然起点在容差内，结束时间超差时仍分列两侧。达到差异阈值前后的记录顺序也与原版一致。Verdi T-2022.06-SP2 对照从 9/12 提升到 12/12。
+- [x] **关闭结束时间比较后，属性仍可参与录制顺序比较。** 容差窗口有两笔候选争用同一基准时，阈值用尽附近可将窗口内记录分别显示为单侧。额度充足时可配对较晚候选。12 份原版结果逐行一致，修改前为 4/12。VNC 中用同一对 FSDB 从仅比较起止时间切换到比较起点及属性，确认 30 ns 与 29 ns 改为同一配对行。
+- [ ] **其余字段组合。** 仅比较属性和结束时间加属性的进展见批次 801。仅比较起点时，实测原版按精确起点配对，非零容差下单侧记录的输出顺序仍有差异。仅比较结束时间以及多笔同起点的纯时间配对仍待核查。
+
+VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分别为 88/88 和 80/80。类型检查、构建和 11 项定向测试通过。集中回归 326 项通过、0 项失败、496 项按夹具配置跳过，覆盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-time-fields-800` 的 `native/`、`before.log`、`final.log`、`prior-matrix.log`、`expanded.log`、`focused.log`、`node.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 801
+
+- [x] **仅比较属性时，在单侧新增记录后重新配对。** 两侧起点各自可区分且笔数不等时，按唯一的属性匹配和录制顺序重新对齐。相邻的单侧新增和同窗口的属性变化按原版实测方式使用差异额度。原矩阵 12/12、交换两侧后 12/12、独立边界流 12/12 与 Verdi T-2022.06-SP2 逐行一致。
+- [x] **结束时间与属性一起比较时应用结束容差。** 关闭起点比较后，结束时间在容差内的配对行保留原始结束时间，差异列表只报告实际超差或属性变化。原矩阵的此组结果从 1/12 提升到 4/12，独立边界流有 8/12 一致。
+- [ ] **其他停止和配对组合。** 仅比较结束时间的进展见批次 802。结束时间与属性一起比较时的阈值停止、同 tick 的属性配对仍待核对。
+
+独立末尾多录流的 24 项全部与原版一致。合并运行原版批处理时曾在该流终止，单独重跑得到全部 24 份导出。VNC 验证了阈值从 1 调到 2 后，18 ns 的候选侧新增和 20/21 ns 的属性差异仍被正确识别，未比较区随扫描完成而消失。类型检查、构建及 12 项定向测试通过。集中回归 327 项通过、0 项失败、496 项按夹具配置跳过，覆盖现有 OpenTitan、Nova 和 Verilator 录波。
+
+证据见 `/tmp/ww-transaction-time-fields-800/final801.log` 及 `/tmp/ww-transaction-attribute-pairing-801` 的 `native/`、`reverse/`、`final.log`、`past-final.log`、`focused.log`、`node.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 802
+
+- [x] **仅比较结束时间时按结束容差配对。** 两侧结束时间按录制顺序递增且结束时间可用时，按照结束时间窗口配对，保留单侧原始记录以及已配对事务的实际时间差。原版 Verdi 模式对配对窗口内仅有候选侧新增的情况继续扫描。严格模式对单侧差异按普通差异计数。
+- [x] **原版矩阵和桌面验收。** 原仅结束时间矩阵由 0/12 提升至 9/12，84 项字段组合累计 65 项逐行一致。VNC 使用同一 VCS 录波切换 2 ns 和 5 ns，确认 29/30 ns 和 50/55 ns 的记录由分列变为容差内配对，18 ns 的单侧记录继续显示。
+- [ ] **扩展矩阵及仿真录制边界。** Verdi T-2022.06-SP2 扩展矩阵包含交换两侧、相同结束时间和不同阈值。214 份非空导出中 90 份逐行一致。正反两个 Verdi 批处理均在同 tick 流终止，后续流未纳入该矩阵。结束时间缺失、录制顺序与结束顺序相反，以及多笔相同结束时间下的选择仍待核对。低阈值和较大缺口的原版停止顺序仍有差异。
+
+类型检查、构建及 13 项事务定向测试通过。集中回归 299 项通过、0 项失败、525 项按本批夹具配置跳过，包含 OpenTitan 和 Nova 仲裁录波及 Verilator 输出矩阵。
+
+证据见 `/tmp/ww-transaction-time-fields-800/final802.log` 及 `/tmp/ww-transaction-end-time-802` 的 `native/`、`reverse/`、`final.log`、`focused.log`、`node.log` 和 `desktop/verified.json`。

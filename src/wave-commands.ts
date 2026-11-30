@@ -50,6 +50,7 @@ import { inspectStateMachine } from "./wave-fsm";
 import { showStateGraph } from "./wave-fsm-view";
 import {
   formatFsdbTransactionComparison,
+  fsdbComparisonPageSize,
   readTransactionComparisonOptions,
   transactionComparisonOptions,
   transactionComparisonTable,
@@ -3132,12 +3133,13 @@ export function registerWaveCommands(
         const candidate = await pickStream("candidate");
         if (!candidate) return;
         const mode = await vscode.window.showQuickPick(
-          ["Recorded attributes", "Recorded attributes and a related record"],
+          ["Recorded attributes", "Recorded attributes and a related record", "Recording order and begin time"],
           { title: "Match transactions by" },
         );
         if (!mode) return;
         const fieldNames = (value: string) => value.split(",").map(name => name.trim()).filter(Boolean);
-        const identity = await vscode.window.showInputBox({
+        const recordedOrder = mode === "Recording order and begin time";
+        const identity = recordedOrder ? "" : await vscode.window.showInputBox({
           title: "Transaction identity attributes",
           placeHolder: "source_id, address",
           validateInput: value => mode === "Recorded attributes" && !fieldNames(value).length
@@ -3149,6 +3151,7 @@ export function registerWaveCommands(
           reference: { path: reference.path, stream: reference.stream },
           candidate: { path: candidate.path, stream: candidate.stream },
           identity: fieldNames(identity),
+          associationMode: recordedOrder ? "recordingOrder" : "identity",
           caseSensitive: false,
           maxDifferences: 500,
         };
@@ -3182,7 +3185,7 @@ export function registerWaveCommands(
         }
       }
       const workspace = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
-      let options = configuration;
+      let options: Record<string, unknown> = { stopMode: "verdi", timingMode: "verdi", ...configuration };
       const run = (options: Record<string, unknown>, signal: AbortSignal) =>
         compareFsdbTransactions(workspace, options, signal, createVerificationBackend);
       let result = interactive ? undefined : await run(options, AbortSignal.timeout(60000));
@@ -3198,6 +3201,7 @@ export function registerWaveCommands(
       let synchronize = true;
       let selectedCells: Array<"reference" | "candidate"> = [];
       let matchingRow: number | undefined;
+      let uncomparedPage: number | undefined;
       const recordingKeys = (comparison: NonNullable<typeof result>) => ({
         reference: transactionRecording(comparison.reference.path),
         candidate: transactionRecording(comparison.candidate.path),
@@ -3206,7 +3210,7 @@ export function registerWaveCommands(
       const render = () => {
         panel.webview.html = editing || !result
           ? transactionComparisonOptions(options, scales, Boolean(result))
-          : transactionComparisonTable(result, selected, { synchronize, selectedCells, matchingRow });
+          : transactionComparisonTable(result, selected, { synchronize, selectedCells, matchingRow, uncomparedPage });
       };
       const sync = transactionSelections.event(({ recording, id, origin: sender }) => {
         if (sender === origin || !synchronize || editing || !result || !recordings ||
@@ -3252,6 +3256,7 @@ export function registerWaveCommands(
               selected = 0;
               selectedCells = [];
               matchingRow = undefined;
+              uncomparedPage = undefined;
               editing = false;
               render();
             } catch (error) {
@@ -3267,6 +3272,14 @@ export function registerWaveCommands(
             return;
           }
           if (!result) return;
+          if (action === "uncomparedPage") {
+            if (result.uncompared && Number.isSafeInteger(index) && index >= 0 &&
+                index * fsdbComparisonPageSize < Math.max(result.uncompared.reference.length, result.uncompared.candidate.length)) {
+              uncomparedPage = index;
+              render();
+            }
+            return;
+          }
           if (action === "synchronize") {
             synchronize = values === true;
             selectedCells = [];
@@ -3301,16 +3314,19 @@ export function registerWaveCommands(
           }
           if (!Number.isSafeInteger(row) || row < 0 ||
               (side !== "reference" && side !== "candidate")) return;
-          const transaction = result.rows[row]?.[side];
+          const unprocessed = action === "openUncompared";
+          const transaction = unprocessed ? result.uncompared?.[side][row] : result.rows[row]?.[side];
           if (!transaction) return;
-          if (result.rows[row].differences.length) {
-            selected = result.rows.slice(0, row).filter(entry => entry.differences.length).length;
-            matchingRow = undefined;
-          } else matchingRow = row;
-          selectedCells = [side];
-          if (synchronize && recordings)
-            selectTransaction(transactionSelections, recordings[side], transaction.native.id, origin);
-          render();
+          if (!unprocessed) {
+            if (result.rows[row].differences.length) {
+              selected = result.rows.slice(0, row).filter(entry => entry.differences.length).length;
+              matchingRow = undefined;
+            } else matchingRow = row;
+            selectedCells = [side];
+            if (synchronize && recordings)
+              selectTransaction(transactionSelections, recordings[side], transaction.native.id, origin);
+            render();
+          }
           if (action === "select") return;
           const viewer = await openWaveform(result[side].path);
           if (!viewer) return;
