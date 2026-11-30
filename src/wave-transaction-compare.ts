@@ -865,10 +865,39 @@ export function compareTransactionRecords<T extends TransactionRecord>(
   const matchedCandidates = new Set(matches.values());
   const occurrenceByKey = new Map<string, number>();
   const maxDifferences = typeof args.maxDifferences === "number" ? args.maxDifferences : Infinity;
+  function* comparisonOrder() {
+    const candidateOnly = Array.from(candidateKeys).filter(([index]) => !matchedCandidates.has(index));
+    let next = 0;
+    for (const [index, key] of referenceKeys) {
+      if (Number.isFinite(maxDifferences)) {
+        const referenceStart = BigInt(a[index].start) * leftUnit;
+        while (next < candidateOnly.length) {
+          const [candidateIndex, candidateKey] = candidateOnly[next];
+          if (BigInt(b[candidateIndex].start) * rightUnit + offset >= referenceStart) break;
+          yield { index: candidateIndex, key: candidateKey, side: "candidate" as const };
+          next++;
+        }
+      }
+      yield { index, key, side: "reference" as const };
+    }
+    for (; next < candidateOnly.length; next++) {
+      const [index, key] = candidateOnly[next];
+      yield { index, key, side: "candidate" as const };
+    }
+  }
   let differenceCount = 0;
-  for (const [index, key] of referenceKeys) {
+  for (const { index, key, side } of comparisonOrder()) {
     operation.throwIfAborted();
     if (differenceCount >= maxDifferences) break;
+    if (side === "candidate") {
+      rows.push({
+        key,
+        candidate: b[index],
+        differences: [ambiguous.candidate.has(index) ? "ambiguousIdentity" : "missingReference"],
+      });
+      differenceCount++;
+      continue;
+    }
     const txn = a[index];
     const occurrence = occurrenceByKey.get(key) ?? 0;
     occurrenceByKey.set(key, occurrence + 1);
@@ -923,21 +952,6 @@ export function compareTransactionRecords<T extends TransactionRecord>(
       endDeltaFs: end === null ? null : String(end),
     });
     if (differences.length) differenceCount++;
-  }
-  for (const [index, key] of candidateKeys) {
-    operation.throwIfAborted();
-    if (differenceCount >= maxDifferences) break;
-    if (matchedCandidates.has(index)) continue;
-    rows.push({
-      key,
-      candidate: b[index],
-      differences: [
-        ambiguous.candidate.has(index)
-          ? "ambiguousIdentity"
-          : "missingReference",
-      ],
-    });
-    differenceCount++;
   }
   const comparableRows = referenceKeys.size + candidateKeys.size - matchedCandidates.size;
   const stoppedAfterDifferences = rows.length < comparableRows;
