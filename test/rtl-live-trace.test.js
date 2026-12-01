@@ -7077,7 +7077,253 @@ test("VCS reads the other SVTB thread and the active caller without changing the
   await assert.rejects(edit(inactive.id, "0"), /active execution frame/);
   assert.equal((await watch(inactive, "obj.data")).result, scalar(9));
   assert.equal((await watch(active, "obj.data")).result, scalar(21));
+  const staticPath = "vcs_svtb_frames_tb.observation";
+  await watch(inactive, staticPath);
+  assert.equal((await body("setExpression", { expression: staticPath, frameId: inactive.id, value: "42" })).value, scalar(42));
+  assert.equal((await watch(active, staticPath)).result, scalar(42));
   assert.equal((await body("waveSimulationPosition")).tick, "1");
+});
+
+test("VCS Watch edits real, string and enum values without losing their native type", {
+  skip: !process.env.WAVE_TEST_VCS_TYPED_WATCH,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-typed-watch-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_TYPED_WATCH });
+  await session.request("configurationDone", {});
+  const run = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const expression = name => "typed_watch_tb." + name;
+  const watch = name => session.request("evaluate", { expression: expression(name), context: "watch" });
+  const edit = (name, value) => session.request("setExpression", { expression: expression(name), value });
+  await run(1);
+  for (const [name, kind, initial, entered, edited] of [
+    ["obj.level", "real", "0.125", "0.375", "0.375"],
+    ["obj.label_text", "string", '"initial"', '"phase B"', '"phase B"'],
+    ["obj.state", "enum", "'b001", "BUSY", "'b101"],
+    ["scalar_real", "real", "1.25", "2.75", "2.75"],
+    ["scalar_string", "string", '"ready"', '"new status"', '"new status"'],
+    ["scalar_state", "enum", "'b001", "BUSY", "'b101"],
+  ]) {
+    assert.deepEqual(await watch(name), { result: initial, type: "VCS " + kind + " value", variablesReference: 0 });
+    assert.deepEqual(await edit(name, entered), { value: edited, variablesReference: 0 });
+    assert.equal((await watch(name)).result, edited);
+  }
+  await assert.rejects(edit("obj.level", "NaN"), /finite real/);
+  await assert.rejects(edit("obj.label_text", "unquoted"), /double-quoted string/);
+  await assert.rejects(edit("obj.state", "MISSING"), /declared enum name/);
+  const { variablesReference } = await watch("obj");
+  assert.ok(variablesReference > 0);
+  const member = async () => (await session.request("variables", { variablesReference })).variables;
+  assert.equal((await member()).find(row => row.name === "level").presentationHint, undefined);
+  assert.equal((await session.request("setVariable", { variablesReference, name: "level", value: "0.5" })).value, "0.5");
+  assert.equal((await session.request("setVariable", { variablesReference, name: "level", value: "0.375" })).value, "0.375");
+  const target = name => session.request("waveVcsHdlForceTarget", { path: expression(name) });
+  const force = ({ path, pause }, mode, value) => session.request("waveVcsForceHdlValue", { path, pause, mode, value });
+  await assert.rejects(target("obj.level"), /class members/);
+  await assert.rejects(target("scalar_string"), /Deposit on strings/);
+  const realTarget = await target("scalar_real");
+  assert.equal(realTarget.kind, "real");
+  await force(realTarget, "freeze", "3.125");
+  assert.equal((await watch("scalar_real")).result, "3.125");
+  const enumTarget = await target("scalar_state");
+  assert.deepEqual(enumTarget.names, ["IDLE", "BUSY"]);
+  await force(enumTarget, "freeze", "IDLE");
+  assert.equal((await watch("scalar_state")).result, "'b001");
+  await run(3);
+  assert.equal((await watch("sampled")).result, "'b" + (50).toString(2).padStart(32, "0"));
+  assert.equal((await watch("scalar_real")).result, "3.125");
+  assert.equal((await watch("scalar_state")).result, "'b001");
+  await assert.rejects(force(realTarget, "release"), /simulation moved/);
+  await force(await target("scalar_real"), "release");
+  await force(await target("scalar_state"), "release");
+});
+
+test("VCS freezes static struct and union members without accepting dynamic collection elements", {
+  skip: !process.env.WAVE_TEST_VCS_AGGREGATE_FORCE,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-aggregate-force-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_AGGREGATE_FORCE });
+  await session.request("configurationDone", {});
+  const run = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const qualified = member => "aggregate_force_tb." + member;
+  const target = member => session.request("waveVcsHdlForceTarget", { path: qualified(member) });
+  const force = ({ path, pause }, mode, value) => session.request("waveVcsForceHdlValue", { path, pause, mode, value });
+  const bits = value => "'b" + value.toString(2).padStart(8, "0");
+  const members = ["u.fields.data", "record.nested.data", "words[1].data"];
+  const read = async () => Promise.all(members.map(async member => (await session.request("evaluate", {
+    expression: qualified(member), context: "watch",
+  })).result));
+  await run(1);
+  assert.deepEqual(await read(), [18, 19, 20].map(bits));
+  const watch = expression => session.request("evaluate", { expression: qualified(expression), context: "watch" });
+  const children = async ({ variablesReference }) => {
+    assert.ok(variablesReference > 0);
+    return (await session.request("variables", { variablesReference })).variables;
+  };
+  const union = await children(await watch("u"));
+  assert.deepEqual(union.map(row => row.name), ["fields", "raw"]);
+  const record = await children(await watch("record"));
+  const words = await children(await watch("words"));
+  const parents = [union[0], record.find(row => row.name === "nested"), words.find(row => row.name === "[1]")];
+  for (const [index, row] of parents.entries()) {
+    const fields = await children(row);
+    const data = fields.find(field => field.name === "data");
+    assert.equal(data.evaluateName, qualified(members[index]));
+    assert.equal(data.value, bits(18 + index));
+    assert.equal(data.type, "VCS HDL member");
+    const selected = await session.request("waveVcsHdlForceTarget", {
+      path: data.evaluateName, parentReference: row.variablesReference,
+    });
+    assert.equal(selected.path, data.evaluateName);
+  }
+  await assert.rejects(session.request("waveVcsHdlForceTarget", {
+    path: qualified(members[1]), parentReference: parents[0].variablesReference,
+  }), /member of the current VCS aggregate/);
+  for (const collection of ["dyn[0].data", "queue[0].data", "assoc[2].data"])
+    await assert.rejects(target(collection), /dynamic array, queue, or associative array elements/);
+  for (const [index, member] of members.entries())
+    await force(await target(member), "freeze", String(97 + index));
+  await run(4);
+  assert.deepEqual(await read(), [97, 98, 99].map(bits));
+  await assert.rejects(session.request("setVariable", {
+    variablesReference: parents[0].variablesReference, name: "data", value: "21",
+  }), /current pause/);
+  for (const member of members) await force(await target(member), "release");
+  assert.deepEqual(await read(), [97, 98, 99].map(bits));
+  await run(7);
+  assert.deepEqual(await read(), [18, 19, 20].map(bits));
+  const [fields] = await children(await watch("u"));
+  assert.equal((await session.request("setVariable", {
+    variablesReference: fields.variablesReference, name: "data", value: "21",
+  })).value, bits(21));
+  assert.equal((await watch("u.raw")).result, "'b000101011");
+  const rootUnion = await watch("u");
+  assert.equal(rootUnion.type, "VCS packed value");
+  assert.equal(rootUnion.result, "'b000101011");
+  const deposit = await session.request("setExpression", {
+    expression: qualified("u"), value: "9'b10xz10111",
+  });
+  assert.equal(deposit.value, "'b10xz10111");
+  assert.ok(deposit.variablesReference > 0);
+  assert.equal((await watch("u.fields.data")).result, "'b10xz1011");
+  assert.equal((await watch("u.raw")).result, "'b10xz10111");
+  const wordsRoot = await watch("words");
+  const packedWord = (await children(wordsRoot)).find(row => row.name === "[1]");
+  assert.equal(packedWord.type, "VCS packed value");
+  assert.equal((await session.request("setVariable", {
+    variablesReference: wordsRoot.variablesReference, name: "[1]", value: "21",
+  })).value, "'b000010101");
+  assert.equal((await watch("words[1].data")).result, bits(10));
+  const recordRoot = await watch("record");
+  assert.equal(recordRoot.type, "VCS aggregate");
+  await assert.rejects(session.request("setExpression", {
+    expression: qualified("record"), value: "21",
+  }), /editable VCS variable/);
+  const nested = (await children(recordRoot)).find(row => row.name === "nested");
+  assert.equal(nested.type, "VCS packed value");
+  await force(await target("record.nested"), "freeze", "9'b110001010");
+  await run(8);
+  assert.equal((await watch("record.nested")).result, "'b110001010");
+  await force(await target("record.nested"), "release");
+  await run(10);
+  assert.equal((await watch("record.nested")).result, "'b101000111");
+});
+
+test("VCS Watch reads packed aggregate arrays in declared HDL order", {
+  skip: !process.env.WAVE_TEST_VCS_PACKED_AGGREGATE_ARRAY,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-packed-aggregate-array-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_PACKED_AGGREGATE_ARRAY });
+  await session.request("configurationDone", {});
+  const run = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const qualify = path => "packed_array_tb." + path;
+  const watch = path => session.request("evaluate", { expression: qualify(path), context: "watch" });
+  const edit = (path, value) => session.request("setExpression", { expression: qualify(path), value });
+  const children = async ({ variablesReference }) => (await session.request("variables", { variablesReference })).variables;
+  await run(1);
+  const union = await watch("payload");
+  assert.equal(union.result, "'b110x0z10111011000100");
+  const [packet, raw] = await children(union);
+  assert.equal(packet.value, union.result);
+  assert.equal(raw.value, union.result);
+  const fields = await children(packet);
+  const lanes = fields.find(field => field.name === "lanes");
+  assert.equal(lanes.value, "'b011101100010");
+  assert.equal(lanes.indexedVariables, 2);
+  const [first, second] = await children(lanes);
+  assert.deepEqual([first.name, second.name], ["[-1]", "[0]"]);
+  const firstLanes = await children(first);
+  const secondLanes = await children(second);
+  assert.deepEqual(firstLanes.map(row => [row.name, row.value]), [["[1]", "'b011"], ["[0]", "'b101"]]);
+  assert.deepEqual(secondLanes.map(row => [row.name, row.value]), [["[1]", "'b100"], ["[0]", "'b010"]]);
+  assert.equal((await watch("payload.packet.lanes")).result, lanes.value);
+  const written = "12'b10xz00110101";
+  assert.equal((await edit("payload.packet.lanes", written)).value, "'b10xz00110101");
+  assert.equal((await watch("payload.raw")).result, "'b110x0z110xz001101010");
+  const target = await session.request("waveVcsHdlForceTarget", { path: qualify("payload.packet") });
+  await session.request("waveVcsForceHdlValue", { ...target, mode: "freeze", value: "20'h699f1" });
+  await run(5);
+  assert.equal((await watch("payload")).result, "'b01101001100111110001");
+});
+
+test("VCS Watch preserves four-state storage across packed union views", {
+  skip: !process.env.WAVE_TEST_VCS_PACKED_UNION_VIEWS,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-packed-union-views-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_PACKED_UNION_VIEWS });
+  await session.request("configurationDone", {});
+  const run = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const expression = "union_views_tb.value";
+  const watch = (suffix = "") => session.request("evaluate", { expression: expression + suffix, context: "watch" });
+  await run(1);
+  const before = await watch();
+  assert.equal(before.type, "VCS packed value");
+  assert.equal(before.result, "'b1xz001zx");
+  assert.equal((await watch(".view")).result, "'b100001zx");
+  const assigned = await session.request("setExpression", { expression, value: "8'bzx100xz1" });
+  assert.equal(assigned.value, "'bzx100xz1");
+  assert.equal((await watch(".bits")).result, "'b00100001");
+  assert.equal((await watch(".flags")).result, "'b00100001");
+  assert.equal((await watch(".view")).result, "'b00100xz1");
+  assert.equal((await watch(".raw")).result, assigned.value);
+  const target = await session.request("waveVcsHdlForceTarget", { path: expression });
+  await session.request("waveVcsForceHdlValue", { path: expression, mode: "freeze", value: "8'b01xz11zx", pause: target.pause });
+  await run(7);
+  assert.equal((await watch()).result, "'b01xz11zx");
+  const current = await session.request("waveVcsHdlForceTarget", { path: expression });
+  await session.request("waveVcsForceHdlValue", { path: expression, mode: "release", pause: current.pause });
+  assert.equal((await watch()).result, "'b01xz11zx");
 });
 
 const svtbArraysDirectory = process.env.WAVE_TEST_VCS_SVTB_ARRAYS;
@@ -7168,6 +7414,46 @@ test("VCS deposits into a selected unpacked array leaf", {
     "'b01001001");
   await run("2001000");
   assert.equal((await evaluate("live_unpacked_tb.a")).result, "'b01001001");
+
+  const selectForce = (path, parentReference, memoryReference) =>
+    session.request("waveVcsHdlForceTarget", { path, parentReference, memoryReference });
+  const force = ({ path, pause }, mode, value) => session.request("waveVcsForceHdlValue", { path, pause, mode, value });
+  await assert.rejects(selectForce(leaf.evaluateName, row.variablesReference), /current pause/);
+  const [currentRow] = await children(await evaluate(watchParent, "watch"));
+  const [currentLeaf] = await children(currentRow);
+  assert.equal(currentLeaf.type, "VCS array element");
+  await assert.rejects(selectForce(watchParent + "[0][3]", undefined, currentLeaf.memoryReference), /individual element/);
+  const selected = await selectForce(currentLeaf.evaluateName, undefined, currentLeaf.memoryReference);
+  await force(selected, "freeze", "165");
+  await run("5000000");
+  assert.equal((await evaluate("live_unpacked_tb.a")).result, "'b10100101");
+  assert.equal((await evaluate("live_unpacked_tb.b")).result, "'b01100001");
+  await force(await selectForce(leaf.evaluateName), "release");
+  await run("7001000");
+  assert.equal((await evaluate("live_unpacked_tb.a")).result, "'b01010110");
+  await assert.rejects(selectForce(currentLeaf.evaluateName, undefined, currentLeaf.memoryReference), /current pause/);
+
+  await session.request("waveReverseToTime", { timeFs: "2000000" });
+  const file = path.resolve(__dirname, "fixtures/trace/live_unpacked_tb.sv");
+  const { breakpoints: [point] } = await session.request("setBreakpoints", {
+    source: { path: file }, breakpoints: [{ line: 11 }],
+  });
+  assert.equal(point.verified, true);
+  await run("5000000");
+  const { threads } = await session.request("threads", {});
+  const frames = (await Promise.all(threads.map(({ id: threadId }) => session.request("stackTrace", { threadId }))))
+    .flatMap(result => result.stackFrames);
+  const frame = frames.find(frame => frame.name === "live_unpacked_tb.dut" && frame.line === 11);
+  assert.ok(frame);
+  const relative = "words[-1][3]";
+  const watched = await session.request("evaluate", { expression: relative, context: "watch", frameId: frame.id });
+  assert.equal(watched.result, "'b00010010");
+  const relativeTarget = await selectForce(relative, undefined, watched.memoryReference);
+  assert.equal(relativeTarget.path, leaf.evaluateName);
+  await force(relativeTarget, "freeze", "51");
+  assert.equal((await evaluate(leaf.evaluateName)).result, "'b00110011");
+  await run("5000000");
+  await assert.rejects(selectForce(relative, undefined, watched.memoryReference), /current pause/);
 });
 
 test("VCS expands unpacked arrays and queues in the selected SVTB frame", {

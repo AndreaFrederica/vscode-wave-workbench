@@ -510,15 +510,18 @@ export class VcsUcliSession {
           command = at ? "force " + path + " -cancel" + at : "release " + path;
           break;
         }
+        const kind = args.kind === undefined ? "integral" : arg("kind", /^(?:real|enum)$/);
+        const pattern = kind === "real" ? vcsDebugReal
+          : kind === "enum" ? new RegExp(vcsForceValue.source + "|^[A-Za-z_$][\\w$]*$", "i") : vcsForceValue;
         const points = args.points ?? [];
         if (!Array.isArray(points) || !points.every(point => point && typeof point.value === "string" &&
-            point.value.length <= 4096 && vcsForceValue.test(point.value) &&
+            point.value.length <= 4096 && pattern.test(point.value) &&
             typeof point.at === "string" && time.test(point.at)))
           throw Error("Invalid UCLI force waveform points.");
         const later = points.map(point => " , " + quote(point.value) + " @" + point.at).join("");
         const repeat = args.repeat === undefined ? "" : " -repeat " + arg("repeat", time);
         const cancel = args.cancel === undefined ? "" : " -cancel @" + arg("cancel", time);
-        command = "force " + path + " " + quote(arg("value", vcsForceValue)) + at + later + repeat + cancel + " -" + mode;
+        command = "force " + path + " " + quote(arg("value", pattern)) + at + later + repeat + cancel + " -" + mode;
         break;
       }
       case "findHdlForces": {
@@ -527,12 +530,54 @@ export class VcsUcliSession {
         command = "find_forces" + scope + level;
         break;
       }
+      case "forceTargetKind": {
+        const path = quote(arg("path", signalPath));
+        command = String.raw`apply {{path} {
+          set prefix {};
+          set inDesign 0;
+          foreach part [split $path .] {
+            set base [lindex [split $part {[}] 0];
+            set root $prefix$base;
+            set selected $prefix$part;
+            set rootFound [expr {![catch {show $root -type -fullname -limit 1} info] &&
+                [lindex $info 2] eq $root}];
+            if {$rootFound &&
+                [lindex $info 1 0] in {ARRAY_DYNAMIC ARRAY_QUEUE ARRAY_ASSOC}} {
+              return "WW_FORCE_TARGET collection"
+            };
+            if {$root ne $selected} {
+              if {[catch {show $selected -type -fullname -limit 1} info] ||
+                  [lindex $info 2] ne $selected} {return "WW_FORCE_TARGET unavailable"}
+            } elseif {!$rootFound} {
+              return "WW_FORCE_TARGET unavailable"
+            };
+            set type [lindex $info 1];
+            set kind [lindex $type 0];
+            if {$kind eq "INSTANCE"} {
+              if {[lindex $type end] ni {module interface program generate genblk package}} {
+                return "WW_FORCE_TARGET unavailable"
+              };
+              set inDesign 1
+            } elseif {!$inDesign} {
+              return "WW_FORCE_TARGET unavailable"
+            } elseif {$kind eq "CLASS"} {
+              return "WW_FORCE_TARGET object"
+            };
+            append prefix $part .;
+          };
+          return [expr {$inDesign ? "WW_FORCE_TARGET static" : "WW_FORCE_TARGET unavailable"}]
+        }} ${path}`.replace(/\n\s*/g, " ");
+        break;
+      }
       case "readDebugValue": {
         const path = quote(arg("path", readPath));
+        // VCS omits the backing type from ENUM descriptions. A zero from an
+        // enum view can be a projection of an X or Z observed through another view.
         command = String.raw`apply {{path} {
           set type [lindex [show $path -type -limit 1] end];
           set kind [lindex $type 0];
           set names {};
+          set dimensions {};
           if {$type in {{BASE {} real} {BASE {} shortreal} {BASE {} realtime}}} {
             set kind real;
             set format [config printrealasdouble];
@@ -552,17 +597,100 @@ export class VcsUcliSession {
             set kind enum;
             foreach element [lindex $type 2] {lappend names [lindex $element 0]};
             set value [get $path -radix binary]
+          } elseif {$kind in {PACKED_STRUCT PACKED_UNION} ||
+              ($kind eq "ARRAY_PACKED" && [lindex $type 3] in {PACKED_STRUCT PACKED_UNION})} {
+            set originalKind $kind;
+            set packedBits {{read path type remaining} {
+              set kind [lindex $type 0];
+              if {$kind eq "ARRAY_PACKED" && [lindex $type 3] in {PACKED_STRUCT PACKED_UNION}} {
+                if {$remaining <= 0} {return {}};
+                set suffixes [list {}];
+                set ranges [lindex $type 2];
+                if {![regexp {^(\{-?\d+ -?\d+\}[ \t]*)+$} $ranges]} {return {}};
+                foreach {range first last} [regexp -all -inline {\{(-?\d+) (-?\d+)\}} $ranges] {
+                  if {(abs($last - $first) + 1) * [llength $suffixes] > 512} {return {}};
+                  set next {};
+                  set step [expr {$first <= $last ? 1 : -1}];
+                  foreach suffix $suffixes {
+                    for {set i $first} {$i != $last + $step} {incr i $step} {
+                      lappend next [format {%s[%s]} $suffix $i]
+                    }
+                  };
+                  set suffixes $next
+                };
+                set bits {};
+                set projection {};
+                foreach suffix $suffixes {
+                  lassign [apply $read $read $path$suffix [lrange $type 3 end] [expr {$remaining - 1}]] part projected;
+                  if {$part eq {}} {return {}};
+                  append bits $part;
+                  append projection $projected
+                };
+                return [list $bits $projection]
+              };
+              if {$kind ni {PACKED_STRUCT PACKED_UNION}} {
+                set value [get $path -radix binary];
+                if {![regexp {^'b([01xXzZ]+)$} $value all bits]} {return {}};
+                set canProject [expr {$kind eq "ENUM" || [lindex $type end] eq "bit"}];
+                return [list [string tolower $bits] [string repeat $canProject [string length $bits]]]
+              };
+              set fields [lindex $type end];
+              if {$remaining <= 0 || [llength $fields] > 512} {return {}};
+              set bits {};
+              set projection {};
+              foreach field $fields {
+                set name [lindex $field 0];
+                if {![regexp {^[A-Za-z_$][A-Za-z0-9_$]*$} $name]} {return {}};
+                set member $path.$name;
+                set memberType [lindex [show $member -type -limit 1] end];
+                lassign [apply $read $read $member $memberType [expr {$remaining - 1}]] part projected;
+                if {$part eq {}} {return {}};
+                if {$kind eq "PACKED_UNION" && $bits ne {}} {
+                  if {[string length $bits] != [string length $part]} {return {}};
+                  set merged {};
+                  set mergedProjection {};
+                  foreach a [split $bits {}] b [split $part {}] aProjected [split $projection {}] bProjected [split $projected {}] {
+                    if {$a eq $b} {
+                      append merged $a;
+                      append mergedProjection [expr {$aProjected && $bProjected}]
+                    } elseif {$a eq "0" && $aProjected && $b in {x z}} {
+                      append merged $b;
+                      append mergedProjection 0
+                    } elseif {$b eq "0" && $bProjected && $a in {x z}} {
+                      append merged $a;
+                      append mergedProjection 0
+                    } else {
+                      return {}
+                    }
+                  };
+                  set bits $merged;
+                  set projection $mergedProjection
+                } else {
+                  append bits $part;
+                  append projection $projected
+                }
+              };
+              return [list $bits $projection]
+            }};
+            if {![catch {apply $packedBits $packedBits $path $type 8} packed] && [lindex $packed 0] ne {}} {
+              set kind packed;
+              if {$originalKind eq "ARRAY_PACKED"} {set dimensions [lindex $type 2]};
+              set value "'b[lindex $packed 0]"
+            } else {
+              set kind integral;
+              set value [get $path -radix binary]
+            }
           } else {
             set kind integral;
             set value [get $path -radix binary]
           };
-          return [format "WW_DEBUG_VALUE %s %s:%s" $kind [binary encode hex [encoding convertto utf-8 $value]] [binary encode hex [encoding convertto utf-8 [join $names \n]]]]
+          return [format "WW_DEBUG_VALUE %s %s:%s:%s" $kind [binary encode hex [encoding convertto utf-8 $value]] [binary encode hex [encoding convertto utf-8 [join $names \n]]] [binary encode hex $dimensions]]
         }} ${path}`.replace(/\n\s*/g, " ");
         break;
       }
       case "depositDebugValue": {
         const path = quote(arg("path", readPath));
-        const kind = arg("kind", /^(?:integral|real|string|enum)$/);
+        const kind = arg("kind", /^(?:integral|real|string|enum|packed)$/);
         const pattern = kind === "string" ? vcsDebugString
           : kind === "real" ? vcsDebugReal : kind === "enum" ? new RegExp(vcsForceValue.source + "|^[A-Za-z_$][\\w$]*$", "i") : vcsForceValue;
         command = "force " + path + " " + quote(arg("value", pattern)) + " -deposit";
@@ -953,13 +1081,20 @@ export class VcsUcliSession {
             set element [format {%s[%s]} $path $index];
             if {[catch {get $element -radix decimal} value]} { set value Unavailable };
             set objectPath {};
+            set kind {};
             if {$value ni {null ()} && [string index $value 0] eq "(" &&
-                ![catch {show $element -type -fullname -limit 1} detail] &&
-                [lindex [lindex $detail 1] 0] eq "CLASS"} {
-              set objectPath [lindex $detail 2]
+                ![catch {show $element -type -fullname -limit 1} detail]} {
+              set kind [lindex $detail 1 0];
+              if {$kind eq "CLASS"} {set objectPath [lindex $detail 2]}
             };
-            set editable [expr {$objectPath eq {} && $value ne "Unavailable" &&
-              ![catch {get $element -radix binary} bits] && $value ne $bits && [regexp {^'b[01xXzZ]+$} $bits]}];
+            if {$kind in {PACKED_STRUCT PACKED_UNION}} {
+              set editable 3
+            } elseif {$kind in {STRUCT UNION}} {
+              set editable 2
+            } else {
+              set editable [expr {$objectPath eq {} && $value ne "Unavailable" &&
+                ![catch {get $element -radix binary} bits] && $value ne $bits && [regexp {^'b[01xXzZ]+$} $bits]}]
+            };
             lappend rows [format {WW_ARRAY %s:%s:%d} \
               [binary encode hex [encoding convertto utf-8 $value]] \
               [binary encode hex [encoding convertto utf-8 $objectPath]] $editable]
@@ -985,6 +1120,27 @@ export class VcsUcliSession {
           };
           return $scopeOnly
         }} ${path} ${scopeOnly}]; format "WW_STATIC_REFERENCE %s" $isStatic`.replaceAll("\n", " ");
+        break;
+      }
+      case "aggregateMembers": {
+        const path = quote(arg("path", readPath));
+        command = `apply {{path} {
+          set type [lindex [show $path -type -limit 1] 1];
+          if {[lindex $type 0] ni {STRUCT UNION PACKED_STRUCT PACKED_UNION}} {return {}};
+          set rows {};
+          foreach field [lrange [lindex $type end] 0 127] {
+            set name [lindex $field 0];
+            if {![regexp {^[A-Za-z_$][A-Za-z0-9_$]*$} $name]} {continue};
+            if {[catch {show $path.$name -value -type -limit 1} detail] ||
+                [llength $detail] != 3} {continue};
+            set fields {};
+            foreach value [list $name [lindex $detail 1] [lindex $detail 2]] {
+              lappend fields [binary encode hex [encoding convertto utf-8 $value]]
+            };
+            lappend rows "WW_AGGREGATE [join $fields :]"
+          };
+          join $rows "\n"
+        }} ${path}`.replace(/\n\s*/g, " ");
         break;
       }
       case "object":

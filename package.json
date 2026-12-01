@@ -453,6 +453,10 @@
         "title": "Wave Workbench: Change Selected HDL Signal Value…"
       },
       {
+        "command": "waveWorkbench.changeVcsSelectedHdlValue",
+        "title": "Force or Release HDL Value…"
+      },
+      {
         "command": "waveWorkbench.findVcsHdlForces",
         "title": "Wave Workbench: Find Active VCS Forces…"
       },
@@ -908,6 +912,11 @@
           "group": "1_modification"
         },
         {
+          "command": "waveWorkbench.changeVcsSelectedHdlValue",
+          "when": "debugType == wave-workbench-live && waveWorkbench.vcsSession && debugState == stopped && debugProtocolVariableMenuContext =~ /^waveVcs(?:EditableMember|IntegralLocal|HdlSignal|HdlMember)$/",
+          "group": "1_modification"
+        },
+        {
           "command": "waveWorkbench.vcsCaptureSelectedObject",
           "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcs(?:Object(?:Track|Member)?|EditableMember)$/",
           "group": "2_waveform"
@@ -929,6 +938,11 @@
         }
       ],
       "debug/watch/context": [
+        {
+          "command": "waveWorkbench.changeVcsSelectedHdlValue",
+          "when": "debugType == wave-workbench-live && waveWorkbench.vcsSession && debugState == stopped && variableType =~ /^VCS (?:(?:integral|enum|real|packed) value|array element|HDL member)$/",
+          "group": "1_modification"
+        },
         {
           "command": "waveWorkbench.vcsCaptureSelectedObject",
           "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object$|class$|(?:editable )?member · )/",
@@ -985,6 +999,10 @@
         },
         {
           "command": "waveWorkbench.changeVcsSourceValue",
+          "when": "false"
+        },
+        {
+          "command": "waveWorkbench.changeVcsSelectedHdlValue",
           "when": "false"
         },
         {

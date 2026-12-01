@@ -7945,3 +7945,69 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **验收范围。** 本批覆盖标准 DAP 已求值的整数对象成员。VCS 相对路径写入沿用活动帧限制。
 
 类型检查、构建及空白检查通过。集中 Node 回归 321 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。VCS 编译的 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了验收。证据见 `/tmp/ww-vcs-watch-frame-binding-915` 的 `before.log`、`focused.log`、`desktop/desktop.json`、`desktop/edited.png`、`oracle/results.txt`、`verdi/results.txt`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 916
+
+- [x] **VCS Watch 的实数、字符串和枚举编辑。** 对照《Verdi SVTB Interactive Simulation Debug User Guide》第 36 页的 Change Value。Workbench 使用 VCS 原生类型读取和显示 Watch 标量，以实数精度显示 `real`，为字符串保留引号，并允许用声明的枚举名写入。Watch 的 Set Value 和 Variables 中可编辑的成员复用已有 Deposit 与回读逻辑。定向测试覆盖模块变量和类成员、非法值及下游取样。
+- [x] **非活动帧中的静态路径。** Watch 已在该帧求值且路径经 VCS 确认为完整静态引用时，可直接写入。SVTB 并发定向测试从非活动帧将模块变量写为 42，活动帧读回 42。线程局部相对路径写入仍要求活动帧。
+- [x] **VNC 与原版对照。** 标准 `launch.json` 在 VS Code 桌面启动 VCS，通过 Watch 的 Set Value 将 `0.125` 改为 `0.375`、`"initial"` 改为 `"phase B"`、`IDLE` 改为 `BUSY`。继续执行后下游取样为 50。原版 Verdi T-2022.06-SP2 交互会话和 VCS UCLI 的六个标量与下游读值逐项一致。
+- [ ] **验收范围。** 本轮使用 Deposit。冻结和释放沿用 HDL Force 的现有工作流，更多自动任务局部类型及其原生写入能力继续核对。
+
+类型检查、构建及空白检查通过。集中 Node 回归 322 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。VCS 编译的 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了验收。证据见 `/tmp/ww-vcs-watch-typed-916` 的 `desktop/desktop.json`、`desktop/edited.png`、`native-final/results.txt`、`verdi-final/results.txt`、`focused-final.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 917
+
+- [x] **从 Watch 和 Variables 冻结及释放 HDL 目标。** 新的 **Force or Release HDL Value** 右键入口复用现有 HDL Force 表单、定时参数及重启重放记录。所选信号必须解析到静态设计作用域内的标量，提交操作时复核暂停编号。VCS 定向测试覆盖模块 `real`、枚举名、二维 unpacked 数组叶元素和过期引用。
+- [x] **VNC、原版 Verdi、VCS UCLI 与 Verilator 对照。** 标准 `launch.json` 在 2 ns 从 Watch 将 `words[-1][3]` 冻结为 `8'ha5`，在 5 ns 从 Variables 释放同一元素。释放后立即回读仍为 `8'ha5`，下一次 RTL 写入后为 `8'h56`。三个下游输出的四组样本与原版 Verdi、VCS UCLI 和 Verilator 5.054 一致。
+- [ ] **能力边界。** 本机 VCS T-2022.06-SP2 对所测类成员的 Freeze 返回 `UCLI-FORCE-ERR-CAP`，模块级 `string` 返回 `VPI-FNSOS`。这些目标仍可走标准 Set Value 的 Deposit 路径。展开 Watch 数组节点后的右键、局部相对 Watch 路径以及更多静态聚合成员继续跟踪。
+
+真实 VCS 定向测试 2 项通过。集中 Node 回归 322 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照、三项优先缺陷回归、类型检查、构建和空白检查通过。证据见 `/tmp/ww-vcs-selected-force-917` 的 `desktop/desktop.json`、`desktop/held.png`、`native/results.txt`、`verdi/results.txt`、`verilator.log`、`probe/probe.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 918
+
+- [x] **展开数组后的 Watch 右键。** 二维数组展开到标量后，可从叶元素执行 Force 或 Release。适配器核对暂停、父数组和下标，拒绝跨行选择及过期引用。
+- [x] **模块帧内的相对 Watch 路径。** 在模块语句断点输入 `words[-1][3]` 时，Watch 可按该帧的静态作用域查值及定位。打开 Force 表单时绑定完整路径。定向测试覆盖停点切换后拒绝旧选择。
+- [x] **VNC 和原版对照。** 标准 `launch.json` 从展开的 Watch 叶元素冻结 `8'ha5`，释放及后续 RTL 覆盖的四组读值与 Verdi、VCS UCLI 和 Verilator 5.054 的周期对照一致。实际模块语句断点以相对 Watch 路径将 `8'h12` 冻结为 `8'h33`，原版 Verdi 和 VCS UCLI 同一语句断点回读一致。
+- [ ] **验收范围。** 相对路径本批覆盖可静态解析的模块帧。SVTB 自动对象的持续强制及更多静态聚合成员继续跟踪。
+
+类型检查、构建和空白检查通过。集中 Node 回归 322 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-vcs-watch-force-918` 的 `desktop/desktop.json`、`desktop/relative.png`、`desktop/held.png`、`native/results.txt`、`verdi/results.txt`、`verilator.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 919
+
+- [x] **VCS Watch 的静态聚合成员 Force 和 Release。** 通过 VCS 的完整路径及类型查询确认存储位置。VNC 使用标准 `launch.json`，从 Watch 对 packed union 内的标量、unpacked struct 内的嵌套标量及固定数组中的 struct 标量执行冻结和释放。初值为 `18/19/20`，冻结和刚释放时为 `97/98/99`，下一次 HDL 更新后回到 `18/19/20`。原版 Verdi 和 VCS UCLI 逐项一致。
+- [x] **区分动态集合。** 在本机 VCS T-2022.06-SP2，动态数组、队列和关联数组的所测元素成员均可读，Freeze 均返回 `VPI-FNSOW`。Watch 现在在解析目标时报告这项限制。类成员沿用原生能力限制。
+- [ ] **Verilator 对照差异和剩余范围。** 同一份 HDL `force` 和 `release` 夹具在 VCS 得到与交互结果相同的值。Verilator 5.054 在冻结期间的 unpacked struct 嵌套成员读到 `163`，其余两项冻结样本及释放和覆盖后的样本一致。整个 packed 聚合值的编辑及聚合树中直接选择成员继续跟踪。
+
+类型检查、构建和空白检查通过。集中 Node 回归 323 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。VCS 辅助索引进程 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了验收。证据见 `/tmp/ww-vcs-aggregate-force-919` 的 `desktop/desktop.json`、`desktop/held.png`、`native/results.txt`、`verdi/results.txt`、`probe/aggregate.log`、`vcs-hdl/run.log`、`verilator/run.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 920
+
+- [x] **VCS 聚合变量树。** Watch 可按 VCS 报告的成员顺序展开 `struct`、`union` 和含聚合元素的数组。叶成员保留四态值和完整路径，可通过标准 Set Value 执行 Deposit，也可对原生支持的 HDL 成员执行 Force 或 Release。定向测试覆盖同名成员的不同父节点、跨父节点选择和旧暂停引用。
+- [x] **VNC 和原版对照。** 标准 `launch.json` 中直接从三棵展开的树冻结和释放成员，三个值依次经过 `18/19/20`、`97/98/99`、`97/98/99`、`18/19/20`。再把 union 的 `fields.data` Deposit 为 21，`raw` 读回 43。原版 Verdi 和 VCS UCLI 的五组样本一致。
+- [ ] **剩余范围。** 整个 packed 聚合值的编辑待实现。VNC 会话推进到新停点后需重新展开内层成员。Verilator 5.054 的同夹具嵌套成员冻结差异见批次 919。
+
+类型检查、构建和空白检查通过。集中 Node 回归 323 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-vcs-aggregate-watch-920` 的 `desktop/desktop.json`、`desktop/edited.png`、`native/results.txt`、`verdi/results.txt`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 921
+
+- [x] **编辑整个 packed struct 和 union。** Workbench 按 VCS 报告的声明顺序拼接 packed struct 的成员位，并在 union 各视图的位值一致时使用共有位串。可从 Watch 使用标准 Set Value 编辑整值，数组中的 packed struct 可从展开节点编辑。整值保留成员树，并可通过原生 HDL Force 和 Release 操作。
+- [x] **VNC、Verdi 与 VCS UCLI。** 标准 `launch.json` 中把九位 union 写成 `10xz10111`，两个别名回读一致。把固定数组中的 packed struct 写成十进制 21，读回 `000010101`。冻结完整嵌套 struct 后读到 `110001010`，释放且发生下一次 RTL 更新后读到 `000100111`。原版 Verdi 与 VCS UCLI 的四组读值一致。
+- [ ] **能力边界。** 读回整值要求当前 VCS 类型报告和各层成员的位串足以确认布局。当前查询最多递归八层，每层最多 512 个字段。整块 unpacked struct 在实测原生 Deposit 时返回 `UCLI-FORCE-ERR-CAP`。Verilator 5.054 的二态 HDL 对照确认 union 和数组项的位序，嵌套 struct 的冻结采样仍出现仿真器差异，VCS 读到 `110001010`，Verilator 读到 `101000111`，释放后读值一致。
+
+类型检查、构建和空白检查通过。集中 Node 回归 323 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-vcs-packed-watch-921` 的 `desktop/desktop.json`、`desktop/held.png`、`native/results.txt`、`verdi/results.txt`、`probe.log`、`verilator/run.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 922
+
+- [x] **packed 聚合数组的声明顺序。** VCS 在此用例的整数组摘要中倒序列出成员。Workbench 读取原生类型的各维边界，按 HDL 声明顺序查询完整坐标并拼接位值。Watch 可展开 `[-1:0][1:0]`，同时对整组执行 Set Value。包含该数组的 struct 和 union 可读回并修改整值。
+- [x] **VNC 和仿真器对照。** VNC 的标准 `launch.json` 会话中，四个元素按 `011`、`101`、`100`、`010` 排列，在展开的数组行写入含 X/Z 的 12 位值后，union 原始视图读到 `110x0z110xz001101010`。原版 Verdi 与 VCS UCLI 的逐坐标和原始位串结果一致。Verilator 5.054 的二态 HDL 对照验证相同位序及整包冻结值 `20'h699f1`。
+- [ ] **能力边界。** 此路径读取每个 packed 数组至多 512 个完整坐标，并沿用现有聚合递归深度。混合类型 union 的整值仍要求各视图读回一致。
+
+类型检查、构建和空白检查通过。集中 Node 回归 324 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷回归通过。VCS 辅助索引进程 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了验收。证据见 `/tmp/ww-vcs-packed-array-watch-922` 的 `desktop/desktop.json`、`desktop/expanded.png`、`native/results.txt`、`verdi/results.txt`、`verilator/run.log`、`probe.log`、`focused-final.log`、`node.log`、`playwright.log` 和 `soc-priority.log`。
+
+### 长期对齐批次 923
+
+- [x] **混合二态和四态视图的 packed union。** 聚合读值逐位合并声明视图。对 VCS 标为 `bit` 的位和只报告枚举成员的视图，接受读回的零作为另一视图实际报告 X/Z 的二态投影。位宽不一致、已知位冲突或 X/Z 相互冲突时，保留成员树供检查。定向测试覆盖整值 Deposit、Freeze、Release 和成员回读。
+- [x] **VNC、原版 Verdi 和 VCS UCLI 对照。** 标准 `launch.json` 在 Watch 显示 `1xz001zx`，通过 Set Value 改写为 `zx100xz1`，`bit` 和枚举视图均读到 `00100001`，混合结构体视图读到 `00100xz1`。同一夹具的原版交互脚本和 UCLI 的初值、写入、跨 HDL 更新冻结及释放结果逐项一致。Verilator 5.054 用相同二态投影核对各字段的位序。
+- [ ] **验收范围。** X/Z 取自原生视图实际返回的位。只有二态投影视图可读时，无法从零值区分原始存储中可能丢失的 X/Z。
+
+类型检查、构建和空白检查通过。最终构建集中 Node 回归 325 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷回归通过。证据见 `/tmp/ww-vcs-union-views-923` 的 `desktop/desktop.json`、`desktop/views.png`、`native/results.txt`、`verdi/results.txt`、`verilator/run.log`、`focused-final.log`、`node-final.log`、`playwright-final.log` 和 `soc-priority.log`。

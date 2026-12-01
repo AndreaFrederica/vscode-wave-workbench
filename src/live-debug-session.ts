@@ -971,20 +971,25 @@ export function createLiveDebugSession(
     if (rebuild) return (await openSimulationTrace(rebuild)).session;
   }
 
-  async function changeVcsHdlValue(useSource = false) {
+  async function changeVcsHdlValue(useSource = false, selection?: {
+    sessionId?: string;
+    container?: { variablesReference?: number };
+    variable?: { evaluateName?: string; name?: string; memoryReference?: string };
+    expression?: string;
+  }) {
     try {
       const session = reverseSession();
       const wave = liveWave.source;
       const editor = vscode.window.activeTextEditor;
       let suggested: string | undefined;
-      if (useSource && editor) {
+      if (!selection && useSource && editor) {
         const range = editor.selection.isEmpty ? editor.document.getWordRangeAtPosition(editor.selection.active) : editor.selection;
         if (range) suggested = editor.document.getText(range).trim();
         if (suggested && !vcsWaveSignalPath(suggested)) {
           const scope = await session.customRequest("waveVcsActiveHdlScope");
           if (scope?.path) suggested = scope.path + "." + suggested;
         }
-      } else if (wave && "readAfter" in wave && !wave.closed) {
+      } else if (!selection && wave && "readAfter" in wave && !wave.closed) {
         const viewer = getCurrent();
         const view = viewer && await viewer.ui("clipContext") as { selected: Signal[] } | undefined;
         const selected = view?.selected[0];
@@ -993,7 +998,15 @@ export function createLiveDebugSession(
           suggested = vcsWaveSignalPath(name) ? name : undefined;
         }
       }
-      const input = await vscode.window.showInputBox({
+      const target = selection && selection.sessionId === session.id
+        ? await session.customRequest("waveVcsHdlForceTarget", {
+            path: selection.variable?.evaluateName ?? selection.expression ?? selection.variable?.name,
+            parentReference: selection.container?.variablesReference,
+            memoryReference: selection.variable?.memoryReference,
+          }) as { path: string; pause: number; kind: string; value: string; names: string[] }
+        : undefined;
+      if (selection && !target) return;
+      const input = target?.path ?? await vscode.window.showInputBox({
         title: "Change VCS HDL Signal Value",
         prompt: "Enter a fully qualified signal path.",
         value: suggested,
@@ -1008,20 +1021,29 @@ export function createLiveDebugSession(
         { label: "Clock", mode: "clock", detail: "Generate a repeating signal with a chosen period and duty cycle." },
         { label: "Timed Waveform", mode: "waveform", detail: "Apply a sequence of values at specific simulation times." },
       ] as const;
-      const choice = await vscode.window.showQuickPick(choices, { title: "Change " + input.trim(), ignoreFocusOut: true });
+      const available = target && target.kind !== "integral" && target.kind !== "packed" ? choices.slice(0, 3) : choices;
+      const choice = await vscode.window.showQuickPick(available, { title: "Change " + input.trim(), ignoreFocusOut: true });
       if (!choice) return;
       if (choice.mode === "clock" || choice.mode === "waveform") {
         const settings = choice.mode === "clock" ? await forceClockSettings() : await forceWaveformSettings();
         if (settings && vscode.debug.activeDebugSession === session)
-          await session.customRequest("waveVcsForceHdlValue", { path: input.trim(), ...settings });
+          await session.customRequest("waveVcsForceHdlValue", { path: input.trim(), pause: target?.pause, ...settings });
         return;
       }
+      const real = target?.kind === "real";
+      const literalPrompt = real ? "Enter a finite real value." : target?.kind === "enum"
+        ? "Enter a Verilog integral literal or a declared enum name." : "Enter a Verilog integral literal.";
       const value = choice.mode === "release" ? undefined : await vscode.window.showInputBox({
         title: choice.label + " Value",
-        prompt: "Enter a Verilog integral literal.",
-        placeHolder: "8'h2a",
+        prompt: literalPrompt, value: target?.value,
+        placeHolder: real ? "0.25" : "8'h2a",
         ignoreFocusOut: true,
-        validateInput: text => vcsForceValue.test(text.trim()) ? undefined : "Enter a Verilog integral literal.",
+        validateInput: text => {
+          const literal = text.trim();
+          const valid = real ? vcsDebugReal.test(literal) && Number.isFinite(Number(literal))
+            : vcsForceValue.test(literal) || target?.names.includes(literal);
+          if (!valid) return literalPrompt;
+        },
       });
       if (choice.mode !== "release" && value === undefined) return;
       const timing = await vscode.window.showInputBox({
@@ -1041,7 +1063,7 @@ export function createLiveDebugSession(
       if (timing === undefined || vscode.debug.activeDebugSession !== session) return;
       const [start, cancel] = timing.split(",").map(time => time.trim());
       await session.customRequest("waveVcsForceHdlValue", {
-        path: input.trim(), mode: choice.mode, value: value?.trim(),
+        path: input.trim(), mode: choice.mode, value: value?.trim(), pause: target?.pause,
         timeFs: start ? parseForceTime(start) : undefined, cancelFs: cancel ? parseForceTime(cancel) : undefined,
       });
     } catch (error) { report(error); }
@@ -1411,13 +1433,14 @@ export function createLiveDebugSession(
         if (!selection) {
           watchExpression = (await vscode.window.showInputBox({
             title: "Deposit VCS Value",
-            prompt: "Enter the full HDL path of an integral signal or array element.",
+            prompt: "Enter the full HDL path of a scalar signal or variable.",
             ignoreFocusOut: true,
             validateInput: text => isVcsLiveSignal(text.trim()) ? undefined : "Enter a full HDL signal or array element path.",
           }))?.trim();
           if (!watchExpression || vscode.debug.activeDebugSession !== session) return;
           const result = await session.customRequest("evaluate", { expression: watchExpression, context: "watch" });
-          if (result.type !== "VCS integral value") throw Error("VCS could not read an integral value at " + watchExpression + ".");
+          if (!/^VCS (?:integral|enum|real|string|packed) value$/.test(result.type))
+            throw Error("VCS could not read an editable scalar value at " + watchExpression + ".");
         }
         const target = parentReference || watchParent ? { parentReference, memberPath, watchParent }
           : { watchExpression };
@@ -1818,6 +1841,8 @@ export function createLiveDebugSession(
     vscode.commands.registerCommand("waveWorkbench.captureVcsSourceSignal", captureVcsSourceSignal),
     vscode.commands.registerCommand("waveWorkbench.changeVcsHdlValue", () => changeVcsHdlValue()),
     vscode.commands.registerCommand("waveWorkbench.changeVcsSourceValue", () => changeVcsHdlValue(true)),
+    vscode.commands.registerCommand("waveWorkbench.changeVcsSelectedHdlValue",
+      selection => { if (selection) return changeVcsHdlValue(false, selection); }),
     vscode.commands.registerCommand("waveWorkbench.findVcsHdlForces", () => findVcsHdlForces()),
     vscode.commands.registerCommand("waveWorkbench.findVcsSourceForces", () => findVcsHdlForces(true)),
     ...(["captureVcsCollectionElements", "browseVcsCollectionElements"] as const).map(command =>
