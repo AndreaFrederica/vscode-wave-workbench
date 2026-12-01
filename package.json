@@ -930,11 +930,6 @@
       ],
       "debug/watch/context": [
         {
-          "command": "waveWorkbench.vcsDepositSelectedValue",
-          "when": "debugType == wave-workbench-live && waveWorkbench.vcsSession",
-          "group": "1_modification"
-        },
-        {
           "command": "waveWorkbench.vcsCaptureSelectedObject",
           "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object$|class$|(?:editable )?member · )/",
           "group": "2_waveform"

@@ -438,7 +438,7 @@ test("VCD projects replay shared and independent zero-period conditions", async 
     "$upscope $end\n$enddefinitions $end\n";
   await Promise.all([
     writeFile(path.join(directory, "reference.vcd"), header +
-      "#0\n0!\n1#\n0%\n0&\nb00 (\n0)\n#2\n1!\n#3\n0!\n#7\nb01 (\nb11 (\nb00 (\n#8\n1!\nb01 (\nb11 (\nb00 (\n#9\n0!\n#26\n1%\n"),
+      "#0\n0!\n1#\n0%\n0&\nb00 (\n0)\n#2\n1!\n#3\n0!\n#7\nb01 (\nb11 (\nb00 (\n#8\n1!\nb01 (\nb11 (\nb00 (\n#9\n0!\n#12\n1!\n#13\n0!\n#26\n1%\n"),
     writeFile(path.join(directory, "candidate.vcd"), header +
       "#0\n0!\n0#\n0%\n0&\nb00 (\n0)\n#5\n1!\n#6\n0!\n1)\n#7\n0)\nb01 (\nb10 (\nb00 (\n#8\n1!\n1&\n0&\nb01 (\nb10 (\nb00 (\n#9\n0!\n#10\n1%\n"),
   ]);
@@ -492,10 +492,96 @@ test("VCD projects replay shared and independent zero-period conditions", async 
   assert.deepEqual(rows(orderedPoint), [["tb.data", "8000000", "6000000", "8000000"]]);
   rules[1] = "cmpSetCmpOption -time (4ns,9ns) -glitch T";
   rules[4] = "cmpSetCmpTrigger SECONDARY -cycle 4ns -delay 0ns -width 0ns";
-  const lateOrderedPoint = await compare(["data"]);
-  assert.equal(lateOrderedPoint.complete, false);
-  assert.match(lateOrderedPoint.issues[0].reason, /multiple periodic strobes requires Verdi nCompare/);
+  const lateOrderedPoint = await compare(["stamp", "data"]);
+  assert.equal(lateOrderedPoint.complete, true);
+  assert.deepEqual(rows(lateOrderedPoint), [["tb.data", "8000000", "4000000", "4000000"]]);
+  assert.deepEqual(lateOrderedPoint.conditionExhaustions.map(row => [
+    lateOrderedPoint.pairs[row.pair].reference, row.side, row.startFs, row.endFs,
+  ]), [["tb.data", "reference", "8000000", "9000000"]]);
+
+  rules[3] = 'cmpSetCmpTrigger GOLDEN -when S: {"tb.clk"}';
+  const inheritedOrderedPoint = await compare(["stamp", "data"], "candidate");
+  assert.equal(inheritedOrderedPoint.complete, true);
+  assert.deepEqual(rows(inheritedOrderedPoint), [
+    ["tb.data", "5000000", "4000000", "4000000"],
+    ["tb.data", "8000000", "4000000", "8000000"],
+  ]);
+  assert.deepEqual(inheritedOrderedPoint.conditionExhaustions, []);
+
+  rules[1] = "cmpSetCmpOption -time (0ns,10ns) -glitch T";
+  const retainedBeforeOpening = await compare(["stamp", "clk", "data"], "candidate");
+  assert.equal(retainedBeforeOpening.complete, true);
+  assert.deepEqual(rows(retainedBeforeOpening), [
+    ["tb.data", "5000000", "0", "0"],
+    ["tb.data", "8000000", "0", "4000000"],
+  ]);
+  assert.deepEqual(retainedBeforeOpening.conditionExhaustions.map(row => [
+    retainedBeforeOpening.pairs[row.pair].reference, row.side, row.startFs, row.endFs,
+  ]), [["tb.data", "reference", "8000000", "10000000"]]);
+
+  rules[1] = "cmpSetCmpOption -time (0ns,8ns) -glitch T";
+  const shiftedOpening = await compare(["stamp -shift 1ns", "data -shift 1ns"], "candidate");
+  assert.equal(shiftedOpening.complete, true);
+  assert.deepEqual(rows(shiftedOpening), [["tb.data", "6000000", "1000000", "0"]]);
+  assert.deepEqual(shiftedOpening.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]), [
+    ["reference", "6000000", "8000000"],
+  ]);
+
+  rules[1] = "cmpSetCmpOption -time (4ns,9ns) -glitch T";
+  rules[3] = 'cmpSetCmpTrigger GOLDEN -when G: {"tb.clk"}';
+  rules.push('cmpSetCmpTrigger SECONDARY -when G: {"tb.clk"}');
+  const declaredPoint = await compare(["stamp", "data", "pulse"]);
+  assert.equal((await readComparisonProject(project)).condition.declaredOnBoth, true);
+  assert.equal(declaredPoint.complete, true);
+  assert.deepEqual(rows(declaredPoint).sort(), [
+    ["tb.data", "8000000", "4000000", "8000000"],
+    ["tb.pulse", "8000000", "4000000", "8000000"],
+  ]);
+  assert.equal(declaredPoint.differences.find(row => declaredPoint.pairs[row.pair].reference === "tb.pulse").candidateValue, "1");
+  assert.deepEqual(declaredPoint.conditionExhaustions, []);
+
+  rules[1] = "cmpSetCmpOption -time (2ns,9ns) -glitch T";
+  const declaredOpening = await compare(["stamp", "data"]);
+  assert.equal(declaredOpening.complete, true);
+  assert.deepEqual(rows(declaredOpening), []);
+  assert.deepEqual(declaredOpening.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]).sort(), [
+    ["candidate", "2000000", "9000000"], ["candidate", "8000000", "9000000"],
+  ]);
+  rules.pop();
+
+  rules[1] = "cmpSetCmpOption -time (6ns,10ns) -glitch T";
+  rules[3] = 'cmpSetCmpTrigger GOLDEN -when S: {"tb.clk"}';
+  const shiftedClose = await compare(["stamp -shift 1ns", "clk -shift 1ns", "data -shift 1ns"], "candidate");
+  assert.equal(shiftedClose.complete, true);
+  assert.deepEqual(rows(shiftedClose).filter(row => row[0] === "tb.data"), [
+    ["tb.data", "6000000", "6000000", "5000000"],
+    ["tb.data", "9000000", "6000000", "9000000"],
+  ]);
+  assert.deepEqual(shiftedClose.conditionExhaustions, []);
+
+  rules[1] = "cmpSetCmpOption -time (2ns,13ns) -glitch T";
+  rules[3] = 'cmpSetCmpTrigger GOLDEN -when {"tb.clk"}';
+  const extendingReference = await compare(["stamp", "clk", "data"]);
+  assert.equal(extendingReference.complete, true);
+  assert.deepEqual(rows(extendingReference).filter(row => row[0] === "tb.data"), [
+    ["tb.data", "2000000", "2000000", "2000000"],
+    ["tb.data", "8000000", "2000000", "6000000"],
+    ["tb.data", "12000000", "2000000", "10000000"],
+  ]);
+  assert.deepEqual(extendingReference.conditionExhaustions, []);
+
+  rules[1] = "cmpSetCmpOption -time (2ns,13ns) -glitch T";
+  rules[2] = "cmpSetCmpTrigger GOLDEN -cycle 4ns -delay 2ns -width 0ns";
+  rules[3] = 'cmpSetCmpTrigger SECONDARY -when {"tb.clk"}';
+  rules[4] = "cmpSetCmpTrigger SECONDARY -cycle 0ns -delay 0ns -width 0ns";
+  const candidateTail = await compare(["data", "clk", "stamp"], "candidate");
+  assert.equal(candidateTail.complete, true);
+  assert.deepEqual(candidateTail.conditionExhaustions.map(row => [
+    candidateTail.pairs[row.pair].reference, row.side, row.startFs, row.endFs,
+  ]), [["tb.data", "candidate", "8000000", "13000000"]]);
+
   rules[1] = "cmpSetCmpOption -time (1ns,9ns) -glitch F";
+  rules[2] = "cmpSetCmpTrigger GOLDEN -cycle 0ns -delay 0ns -width 0ns";
   rules[4] = "cmpSetCmpTrigger SECONDARY -cycle 4ns -delay 2ns -width 0ns";
 
   rules[3] = 'cmpSetCmpTrigger GOLDEN -when {"tb.data"}';

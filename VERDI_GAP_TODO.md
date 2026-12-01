@@ -7857,3 +7857,91 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **能力边界。** 条件晚于第一笔周期采样开启、且在第二笔或更晚的周期采样处再次开启时，Verdi 的区间和耗尽记录仍待对齐，17 条规则标为不完整。双侧声明的同类共享混合周期条件共有 16 条规则，仍需要原版 nCompare。
 
 类型检查、构建和空白检查通过。集中 Node 回归 322 项通过、544 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-zero-ordered-shared-904` 的 `unconditional/`、`verified-647-new-independent.json`、`verified-647-sdk.json`、`desktop/verified.json`、`desktop/comparison.png`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 905
+
+- [x] **本侧条件晚开启和游标耗尽。** 首个信号对已推进条件游标时，后续信号继续配对周期采样点。只有一次开启且恰好落在第二个周期采样点时，首对值相等后，后续产生差异的信号仍可报告该开启处的 `533`。待测录制提前结束、且基准侧下一周期点落在显式选择区间内时，未消解的末次差异保留到选择终点。上一批 102 条零宽规则中，完整匹配从 69 条增至 80 条。两种 FSDB 后端的规范化结果一致，54 条 Verilator VCD 回放全部匹配。
+- [x] **VNC 与 Verdi nCompare 对照。** 以 VCS FSDB 录制验证两条规则。基准侧晚开启例中，`tb.data` 和 `tb.clk` 都报告 8–9 ns 的 `533`。待测录制于 10 ns 结束的例中，`tb.data` 报告 8–13 ns 的 `533`，在末次配对已相等的 `tb.clk` 无耗尽记录。桌面显示与本机 Verdi T-2022.06-SP2 的原生报告一致。
+- [ ] **剩余差距。** 上一批矩阵中仍有 6 条晚开启规则标为不完整，16 条双侧声明规则需要原版 nCompare。使用起止时间、偏移和信号对顺序扩展的 256 条规则全部取得原版报告，其中 111 条完整匹配，57 条标为不完整，64 条需要原版比较，24 条独立结果与原版有差异。后 24 条在批次 904 的实现中也能复现，涉及零周期侧读共享条件、首信号保留游标及条件窗口末尾的区间和耗尽记录。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-zero-ordered-shared-905` 的 `probe/`、`matrix-independent.json`、`matrix-sdk.json`、`vcd-new-independent.json`、`expanded-new-independent.json`、`desktop/verified.json`、`desktop/candidate-tail.png`、`desktop/retained-opening.png`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 906
+
+- [x] **基准侧零周期条件的后续配对。** 首对值相等后，后续信号保留原显示边界，并继续处理已经配对的重新开启和移位后的关闭边沿。在无偏移的显式比较区间内，基准条件可继续推进到待测录制末尾之后，周期侧沿用末值。基准侧条件的耗尽记录取决于末次有效配对是否仍有差异。
+- [x] **Verdi、VNC 和 Verilator 对照。** 扩展矩阵原有 24 条错误结果已全部修复，完整匹配由 111 条增至 136 条。独立和 SDK 两种 FSDB 后端的规范化报告一致。扩展矩阵里单侧声明的 192 条规则使用 Verilator VCD 重放，136 条完整匹配，56 条标为不完整。原有 54 条 VCD 规则全部匹配。本机重新生成三条代表规则的原版报告，VNC 核对了 12 ns 基准配对、8–10 ns 的 `533` 和移位后 9 ns 的负宽度差异。
+- [ ] **剩余差距。** 256 条扩展规则中仍有 56 条标为不完整，64 条双侧声明规则需要原版比较。原有 102 条零宽矩阵有 80 条完整匹配、6 条标为不完整、16 条需要原版比较。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-zero-ordered-shared-906` 的 `matrix-independent.json`、`matrix-sdk.json`、`vcd-new-independent.json`、`fresh/`、`desktop/verified.json`、`desktop/extended.png`、`desktop/exhausted.png`、`desktop/shifted.png`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 907
+
+- [x] **双侧声明的共享零宽条件。** NCR 导入与项目保存保留双侧声明。比较器按共享条件选取周期采样点，包含关闭边沿。按信号对顺序保留开启区间、同 tick 中间值及 `533` 耗尽位置。原有 102 条零宽规则中完整匹配由 80 条增至 96 条，扩展矩阵由 136 条增至 200 条。两个矩阵的双侧声明规则分别为 16/16 和 64/64，与 Verdi T-2022.06-SP2 nCompare 一致。FSDB 独立和 SDK 后端报告一致。
+- [x] **桌面和转储对照。** VNC 核对了 `tb.pulse` 在 8 ns 的槽内中间值、终点为 6 ns 的负宽度差异，以及移位规则下四条 8 ns 零宽 `533`。三条代表规则重新运行了原版 nCompare。用 Verilator VCD 重放两组共 80 条双侧声明规则，38 条完整匹配，42 条差异均限于 `tb.pulse`。该 Verilator VCD 只记录了 `tb.pulse` 的初始化值，VCS FSDB 另记录了同 tick 变化。定向 VCD 测试保留两笔变化并验证了毛刺结果。
+- [ ] **剩余差距。** 两组矩阵分别还有 6 条和 56 条单侧声明规则标为不完整。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-zero-ordered-shared-907` 的 `matrix-independent.json`、`matrix-sdk.json`、`vcd-new-independent.json`、`fresh/`、`desktop/verified.json`、`desktop/pulse.png`、`desktop/exhausted.png`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 908
+
+- [x] **单侧声明的晚开启配对。** 首对值相等时，后续信号可继续处理多个周期采样点，同时保留选择起点作为显示边界。基准侧引用待测条件且存在时间偏移时，已配对的晚开启可在后续周期无可用开启时产生 `533`。原有 102 条有序零宽规则的完整匹配由 96 条增至 101 条，扩展矩阵由 200 条增至 244 条。FSDB 独立和 SDK 后端报告一致。
+- [x] **VNC、Verdi 和 Verilator 对照。** 重新运行三条代表规则的原版 nCompare。VNC 核对 `tb.data` 在 5 ns 和 8 ns 的差异均保留 4 ns 的显示终点，以及移位后 6–8 ns 的 `533`。扩展矩阵中的 192 条单侧声明规则经 Verilator VCD 重放后，180 条完整匹配，12 条标为不完整。另有 54 条原始 VCD 规则全部匹配。
+- [ ] **剩余差距。** 原矩阵保留一条引用基准条件的待测侧移位规则，原版对首信号同时记录周期不稳定与耗尽。扩展矩阵保留 12 条基准侧引用待测条件的规则，涉及未配对周期附近的条件信号值和录制末尾边界。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-zero-ordered-shared-908` 的 `matrix-independent.json`、`matrix-sdk.json`、`vcd-new-independent.json`、`fresh/`、`desktop/verified.json`、`desktop/inherited.png`、`desktop/shifted.png`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 909
+
+- [x] **单侧声明条件的剩余矩阵。** 第二个周期点也早于首次条件开启时，首个配对值相等的信号在该处结束比较，持续不等的信号继续配对。待测侧零周期晚开启与移位条件下，首个信号可同时报告周期不稳定和 `533` 耗尽。原有 102 条零宽规则及扩展的 256 条零宽规则均与 Verdi T-2022.06-SP2 nCompare 完整匹配。独立和 SDK 两种 FSDB 后端的规范化报告一致。
+- [x] **VNC 独立比较和 Verilator 对照。** 为 VNC 使用直接保存触发配置的 `.waveproj`，核实结果页由独立比较器生成。`tb.q` 在 7.2 ns 变化，报告 3–8 ns 的周期不稳定及 7–8 ns 的 `533`。另一条规则只对 `tb.data` 报告两处差异。重新生成三条原版报告并全部对上。Verilator VCD 重放的 192 条单侧扩展规则和 54 条原始规则全部匹配。
+- [ ] **验证边界。** 已验收两组零宽矩阵。其他移位与待测侧晚开启组合仍可能要求原版 nCompare，双侧声明的槽内毛刺覆盖仍取决于转储是否保留变化序列。其余 nCompare 和手册工作流继续按清单跟踪。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-zero-ordered-shared-909` 的 `trial.json`、`matrix-sdk.json`、`vcd-new-independent.json`、`fresh/`、`desktop/portable-verified.log`、`desktop/verified.json`、`desktop/unstable.png`、`desktop/retained.png`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 910
+
+- [x] **VCS Watch 的 Set Value。** `vcs-ucli` 启动后向 VS Code 公布 DAP 写入能力。Watch 展开后的可编辑叶节点经 `setVariable` 写入，已求值的整数 Watch 表达式经 `setExpression` 写入。两条路径复用 VCS Deposit 的定位、校验和回读，拒绝过期数组引用、越界下标、数组中间节点和无法确认绑定的相对路径。Watch 右键的旧自定义 Deposit 项交由 VS Code 的 Set Value 接替。
+- [x] **标准 `launch.json` 的桌面验收。** 在 VNC 用实际鼠标点击 Watch 的 Set Value。展开二维数组后把 `words[-1][3]` 从 `00010010` 写成 `00010111`，与保存的 Verdi/VCS T-2022.06-SP2 对照一致。邻元素保持 `01000111`。在顶层 Watch 表达式再次写入 `00011001`，推进 1 ps 后下游输出回读同值。桌面 DAP 记录分别确认 `setVariable` 和 `setExpression`。
+- [ ] **验收范围。** 本批 VNC 覆盖 VCS 定长数组的整型叶节点。相对路径写入需要活动帧，明确的静态路径可从有效的栈帧写入。Verilator 的 Watch 编辑沿其已有入口处理。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过，最终帧校验修改后定向 VCS 与 VNC 复验通过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-vcs-watch-deposit-910` 的 `desktop.json`、`deposited.png`、`verified-static-vnc.log`、`focused-final.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 911
+
+- [x] **Verilator 接入标准 DAP 写入。** Watch 的 Set Value 和 Variables 的行内编辑复用现有的 Verilator Deposit 请求及反向回放记录。写入使用当前停点的作用域引用，Watch 写入要求当前停点已对目标求值。定向用例覆盖同 tick 切换语句后的旧引用、无效帧和位宽校验。
+- [x] **VNC 标准启动与反向复验。** 在 1 ns 语句入口，从 Watch 将 `local_value` 由 `0000` 改为 `0101`，再从 Variables 将 `TOP.second_q` 由 `0` 改为 `1`。DAP 分别记录 `setExpression` 和 `setVariable`。单步后两个输出为 `11`。反向回到该语句时局部值仍为 `0101`，下一次任务调用初始化为 `0000`。
+- [ ] **仿真器边界。** 本次写入使用 Verilator 驱动开放的二态信号和活动帧局部变量。相同局部变量的原版 Verdi/VCS T-2022.06-SP2 可读，原生 Deposit 返回 `UCLI-FORCE-ERR-CAP`，见批次 864。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-verilator-watch-deposit-911` 的 `steps.json`、`local-deposit.png`、`signal-deposit.png`、`desktop-final.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 912
+
+- [x] **Verilator Watch 写入绑定到当前停点。** 回放到同一 tick、同一语句并刷新 Watch 后，原实现还会接受旧活动帧的 `setExpression`。修复后每次暂停分配新帧编号，旧帧查询和写入在进入驱动前被拒绝。局部变量写入要求当前活动帧，旧读取客户端仍可用帧编号 1 读取当前局部值。
+- [x] **标准 `launch.json` 和 VNC 验收。** 在帧 4 用 Watch 将 `local_value` 改为 `0101`，步进后反向回到原语句得到帧 6。刷新 Watch 后，用帧 4 发送 `0111` 的编辑被拒绝，帧 6 回读仍为 `0101`。定向回归覆盖旧作用域、无帧局部写入和当前帧正常写入。
+- [ ] **验证边界。** 本批覆盖 Verilator 活动调用帧与可编辑信号。探针及原版同类自动任务的写入能力见批次 864、911。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-verilator-watch-frame-912` 的 `before.log`、`focused.log`、`steps.json`、`desktop.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 913
+
+- [x] **VCS 帧与局部作用域引用的生命周期。** 前进到下一次暂停并刷新 Watch 后，旧帧编号原先可能重新指向当前栈帧。VCS 适配器现在跨暂停递增分配帧编号，旧帧的 Watch 写入、求值和作用域查询会被拒绝。局部作用域引用随帧编号更新。
+- [x] **真实 VCS 与 VNC 验收。** 定向测试先复现旧帧写入被接受，再验证修复后同一写入被拒绝。VNC 用标准 `launch.json` 在 2 ns 从 Watch 将 `words[-1][3]` 写为 `00011001`。推进 1 ps 并刷新 Watch 后，帧编号从 2 变为 6，帧 2 的延迟写入被拒绝。数组元素及下游输出均读回 `00011001`。原版 Verdi/VCS 的同夹具 Deposit 对照见批次 910。
+- [ ] **验收范围。** 本批 VNC 使用两个正向停点。真实反向会话中的旧帧交互尚待单独复验。
+
+类型检查、构建和空白检查通过。集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。证据见 `/tmp/ww-vcs-watch-frame-913` 的 `before.log`、`focused.log`、`desktop.json`、`desktop.log`、`deposited.png`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 914
+
+- [x] **VCS 反向会话的旧帧验证。** 使用 `-debug_access+all+reverse` 构建的二维数组夹具，从 5 ns 反向回到 2 ns。标准 `launch.json` 的 VNC 会话由帧 2、6 返回新帧 9。刷新 Watch 后旧帧的写入和作用域查询被拒绝，恢复值仍为 `00010010`。在新帧使用 Set Value 写入 `01001001`，推进 1 ps 后下游输出相同。定向回归加入真实反向用例。
+- [x] **原版 Verdi 和 VCS UCLI 对照。** 两个原版工具在同一夹具核对数组元素和输出。初始值、5 ns 写入后的值、恢复值和分支写入后的值依次为 `00010010`、`00011001`、`00010010`、`00010111`，与 Workbench 的定向对照脚本一致。
+- [x] **保留后续执行的能力边界。** `vcsKeepFuture` 开启时仍拒绝旧帧写入。当前帧写入由原生 VCS 返回 `UCLI-REV-RO`，回到 5.001 ns 时保留原来的 `00011001`。关闭该选项可在恢复位置写入并继续新的分支。
+
+集中 Node 回归 320 项通过、546 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照、三项优先缺陷回归及空白检查通过。VCS 编译的 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了验收。证据见 `/tmp/ww-vcs-watch-reverse-914` 的 `desktop/desktop.json`、`desktop/branched.png`、`branch.log`、`keep-future.log`、`oracle/results.txt`、`verdi-full/results.txt`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 915
+
+- [x] **VCS 同一停点的 Watch 帧绑定。** 两个 SVTB 线程各有一个 `obj.data`，交错求值曾使后一次读取覆盖前一次绑定。标准 DAP `setExpression` 现在使用本次暂停中对应帧的求值绑定。真实 VCS 定向测试覆盖活动帧写入、非活动帧相对路径写入被拒绝，以及两帧分别回读。
+- [x] **原版工具和 VNC 对照。** 原版 Verdi T-2022.06-SP2 和 VCS UCLI 均在 1 ns 读到活动线程为 19、另一线程为 9。活动帧 Deposit 后分别读到 21 和 9。Workbench 使用标准 `launch.json`，交错读取两帧后通过 VS Code Watch 的 Set Value 得到相同结果。
+- [ ] **验收范围。** 本批覆盖标准 DAP 已求值的整数对象成员。VCS 相对路径写入沿用活动帧限制。
+
+类型检查、构建及空白检查通过。集中 Node 回归 321 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照及三项优先缺陷回归通过。VCS 编译的 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了验收。证据见 `/tmp/ww-vcs-watch-frame-binding-915` 的 `before.log`、`focused.log`、`desktop/desktop.json`、`desktop/edited.png`、`oracle/results.txt`、`verdi/results.txt`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。

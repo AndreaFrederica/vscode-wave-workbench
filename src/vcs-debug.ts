@@ -706,9 +706,11 @@ export class VcsDebugSession {
   private moduleFrameReads = false;
   private svtbFrameReads = false;
   private frames: Frame[] = [];
+  private firstFrameId = 1;
   private nativeThreads = new Set<number>();
   private watchedObjects = new Map<string, VcsObjectReference>();
   private watchedIntegralValues = new Map<string, VcsObjectReference>();
+  private watchedFrameValues = new Map<number, Map<string, VcsObjectReference>>();
   private watchedArrays = new Map<string, VcsArrayReference>();
   private objectReferences = new Map<number, VcsObjectReference>();
   private arrayReferences = new Map<number, VcsArrayReference>();
@@ -1287,10 +1289,12 @@ export class VcsDebugSession {
         this.moduleFrameReads = pureVerilog;
       }
     }
+    this.firstFrameId += this.frames.length;
     this.frames = [];
     this.nativeThreads.clear();
     this.watchedObjects.clear();
     this.watchedIntegralValues.clear();
+    this.watchedFrameValues.clear();
     this.watchedArrays.clear();
     this.objectReferences.clear();
     this.arrayReferences.clear();
@@ -1998,7 +2002,7 @@ export class VcsDebugSession {
       top.line = current.line;
       top.column = current.column;
     }
-    const frameBase = this.frames.length + 1;
+    const frameBase = this.firstFrameId + this.frames.length;
     this.frames.push(...found.map((frame, index) => {
       if ((this.moduleFrameReads || this.svtbFrameReads) && top)
         return { ...frame, localsThread: thread, stackTop: top.native };
@@ -2019,6 +2023,10 @@ export class VcsDebugSession {
   private isActiveFrame(frame: Frame) {
     return frame.localsThread === this.currentThread &&
       frame.native >= 0 && frame.native === this.current?.native && frame.name === this.current.name;
+  }
+
+  private frame(id: unknown) {
+    return this.frames[Number(id) - this.firstFrameId];
   }
 
   private selectableFrameThread(frame?: Frame) {
@@ -2057,7 +2065,7 @@ export class VcsDebugSession {
 
   private async expressionPath(expression: string, frameId: unknown) {
     if (frameId === undefined) return expression;
-    const frame = this.frames[Number(frameId) - 1];
+    const frame = this.frame(frameId);
     if (frame && this.isActiveFrame(frame)) {
       await this.selectActiveFrame();
       return expression;
@@ -2072,7 +2080,7 @@ export class VcsDebugSession {
   }
 
   private async evaluateFrameValue(expression: string, frameId: unknown) {
-    const frame = this.frames[Number(frameId) - 1];
+    const frame = this.frame(frameId);
     const thread = this.selectableFrameThread(frame);
     if (frame && thread !== undefined) {
       const result = await this.readSelectedFrame(frame, thread, () => this.call("get", { path: expression }));
@@ -2923,7 +2931,10 @@ export class VcsDebugSession {
     this.watchedObjects.delete(expression);
     this.watchedIntegralValues.delete(expression);
     this.watchedArrays.delete(expression);
-    const frame = this.frames[Number(frameId) - 1];
+    const watchFrameId = Number(frameId ?? 0);
+    const frameValues = this.watchedFrameValues.get(watchFrameId) ?? new Map<string, VcsObjectReference>();
+    frameValues.delete(expression);
+    const frame = this.frame(frameId);
     const thread = this.currentThread;
 
     // VS Code keeps the previous type on errors or when an evaluate response omits it.
@@ -2951,9 +2962,12 @@ export class VcsDebugSession {
     const selectedThread = this.selectableFrameThread(frame);
     const valuePath = resolvedPath ?? expression;
     if (/^'b[01xz]+$/i.test(result) && isVcsReadPath(valuePath)) {
-      this.watchedIntegralValues.set(expression, {
+      const reference = {
         path: valuePath, thread: selectedThread ?? thread, frame: selectedThread === undefined ? undefined : frame,
-      });
+      };
+      this.watchedIntegralValues.set(expression, reference);
+      frameValues.set(expression, reference);
+      this.watchedFrameValues.set(watchFrameId, frameValues);
       return { result, type: "VCS integral value", variablesReference: 0 };
     }
     const readType = () => this.call("valueType", { path: valuePath });
@@ -2988,7 +3002,7 @@ export class VcsDebugSession {
     return { result, type: "Value", variablesReference: 0 };
   }
 
-  private async depositDebugValue(args: Body) {
+  private async depositDebugValue(args: Body, watchFrameId?: number) {
     if (args.pause !== undefined && args.pause !== this.objectBrowsePause)
       throw Error("The simulation moved. Reselect the VCS variable before changing its value.");
     const expression = typeof args.watchExpression === "string" ? args.watchExpression.trim() : undefined;
@@ -2996,11 +3010,12 @@ export class VcsDebugSession {
     const parentReference = Number(args.parentReference);
     const array = expression ? undefined : this.arrayReferences.get(parentReference) ??
       (watchParent ? this.watchedArrays.get(watchParent) : undefined);
-    let reference = expression ? this.watchedIntegralValues.get(expression)
+    const watchValues = watchFrameId === undefined ? this.watchedIntegralValues : this.watchedFrameValues.get(watchFrameId);
+    let reference = expression ? watchValues?.get(expression)
       : array ?? (watchParent ? this.watchedObjects.get(watchParent) : this.objectReferences.get(parentReference));
     let path = expression ? reference?.path : args.memberPath;
     if (!reference && !expression && typeof path === "string" && /^[A-Za-z_$][\w$]*$/.test(path)) {
-      const frame = this.frames[Number(args.parentReference) - 3];
+      const frame = this.frame(Number(args.parentReference) - 2);
       const thread = this.selectableFrameThread(frame);
       if (frame && frame.assertionScope === undefined) {
         if (thread === undefined) path = await this.expressionPath(path, Number(args.parentReference) - 2);
@@ -3069,6 +3084,103 @@ export class VcsDebugSession {
     return perform();
   }
 
+  private async variables(args: Body): Promise<{ variables: Body[] }> {
+    const ref = Number(args.variablesReference);
+    const array = this.arrayReferences.get(ref);
+    if (array) return this.arrayMembers(array, args);
+    if (ref >= firstObjectReference) return this.objectMembers(ref);
+    const frame = this.frame(ref - 2);
+    const variableTypes = new Map<string, { type: string; path: string }>();
+    let selectedThread: number | undefined;
+    let values: [string, string][];
+    if (ref === 1)
+      values = [
+        ["tick", this.tick],
+        ["scale", this.scale],
+      ];
+    else if (ref === 2) {
+      values = [];
+      for (const name of this.defaultSignals)
+        values.push([
+          name,
+          await this.call("get", { path: name }).catch(() => "Unavailable"),
+        ]);
+    } else {
+      if (!frame || frame.assertionScope !== undefined) return { variables: [] };
+      const active = this.isActiveFrame(frame);
+      selectedThread = this.selectableFrameThread(frame);
+      if (active) await this.selectActiveFrame();
+      else if (selectedThread === undefined && !await this.staticReference(frame.name, true)) return {
+        variables: [{ name: "Locals", value: unavailableFrame, variablesReference: 0 }],
+      };
+      const scope = active || selectedThread !== undefined ? {} : { path: frame.name };
+      const read = async () => {
+        const output = await this.call("variables", scope);
+        const types = output ? await this.call("variableObjectPaths", scope).catch(() => "") : "";
+        return { output, types };
+      };
+      const { output, types } = selectedThread === undefined ? await read()
+        : await this.readSelectedFrame(frame, selectedThread, read);
+      values = output.split("\n").flatMap((line) => {
+        const entry = /^(\S+)\s+(.*)$/.exec(line.trim());
+        return entry ? [[entry[1], entry[2]]] : [];
+      });
+      for (const [, name, type, path] of types.matchAll(vcsVariableType)) {
+        variableTypes.set(name, { type, path: selectedThread === undefined ? path : name });
+      }
+    }
+    return {
+      variables: values.map(([name, value]) => {
+        const variable = variableTypes.get(name);
+        const thread = selectedThread ?? this.currentThread;
+        const selection = selectedThread === undefined ? undefined : frame;
+        const dimensions = variable ? vcsArrayDimensions(variable.type) : [];
+        if (variable && dimensions.length) return {
+          name, value, evaluateName: variable.path,
+          ...this.arrayReference({ path: variable.path, dimensions, thread, frame: selection }),
+        };
+        const path = variable?.type.startsWith("CLASS ") ? variable.path : undefined;
+        if (frame && !path && /^[A-Za-z_$][\w$]*$/.test(name) && /^'b[01xz]+$/i.test(value)) return {
+          name, value, evaluateName: name, variablesReference: 0,
+          ...(this.isActiveFrame(frame) && { __vscodeVariableMenuContext: "waveVcsIntegralLocal" }),
+        };
+        return this.objectVariable(name, value, path, thread, selection);
+      }),
+    };
+  }
+
+  private async setVariable(args: Body) {
+    const parentReference = Number(args.variablesReference);
+    const name = args.name;
+    if (typeof name !== "string" || typeof args.value !== "string")
+      throw Error("Select an editable VCS variable and enter a value.");
+    const array = this.arrayReferences.get(parentReference);
+    let variables: Body[];
+    if (array) {
+      const [{ first, last }] = array.dimensions;
+      const index = /^\[(-?\d+)\]$/.exec(name);
+      const subscript = index ? Number(index[1]) : NaN;
+      if (array.dimensions.length !== 1 || !Number.isSafeInteger(subscript) ||
+          subscript < Math.min(first, last) || subscript > Math.max(first, last))
+        throw Error("Select an individual element within this VCS array.");
+      const start = Math.abs(subscript - first);
+      ({ variables } = await this.arrayMembers(array, { start, count: 1 }));
+    } else {
+      ({ variables } = await this.variables({ variablesReference: parentReference }));
+    }
+    const selection = variables.filter(variable => variable.name === name);
+    if (selection.length !== 1 || !this.editableVariable(selection[0]))
+      throw Error("Reselect an editable VCS variable or class member at the current pause.");
+    const { value } = await this.depositDebugValue({ parentReference, memberPath: selection[0].evaluateName,
+      value: args.value.trim(), pause: args.pause });
+    return { value, variablesReference: 0 };
+  }
+
+  private editableVariable(variable: Body) {
+    return variable.__vscodeVariableMenuContext === "waveVcsEditableMember" ||
+      variable.__vscodeVariableMenuContext === "waveVcsIntegralLocal";
+  }
+
   request(command: string, args: Body): Promise<Body | undefined> {
     if (command === "pause" && this.running) {
       if (this.ucli.interrupt()) return Promise.resolve(undefined);
@@ -3078,6 +3190,10 @@ export class VcsDebugSession {
     }
     if (this.running && (command === "waveVcsForceHdlValue" || command === "waveVcsFindHdlForces" || command === "waveVcsDepositDebugValue"))
       return Promise.reject(Error("Pause the VCS simulation before working with signal forces."));
+    if (command === "setVariable" || command === "setExpression") {
+      if (this.running) return Promise.reject(Error("Pause the VCS simulation before changing a variable."));
+      args = { ...args, pause: this.objectBrowsePause };
+    }
     if (this.running && ["waveVcsCaptureWaveSignals", "waveVcsLoadWaveSignalList", "waveVcsResolveWaveWildcards", "waveVcsWaveSignalList", "waveVcsBrowseDesign",
       "waveVcsDiscoverCollectionElements", "waveVcsCaptureCollectionElements",
       "waveVcsDiscoverObjectTracks", "waveVcsCaptureObjectTracks"].includes(command))
@@ -3099,6 +3215,21 @@ export class VcsDebugSession {
         return this.changeHdlForce(args);
       case "waveVcsDepositDebugValue":
         return this.depositDebugValue(args);
+      case "setVariable":
+        return this.setVariable(args);
+      case "setExpression": {
+        if (typeof args.expression !== "string" || typeof args.value !== "string")
+          throw Error("Select an editable VCS Watch expression and enter a value.");
+        if (args.frameId !== undefined) {
+          const frame = this.frame(args.frameId);
+          if (!frame) throw Error("VCS Deposit requires a current execution frame.");
+          if (!this.isActiveFrame(frame) && !await this.staticReference(args.expression.trim()))
+            throw Error("VCS Deposit requires the active execution frame for a relative path.");
+        }
+        const { value } = await this.depositDebugValue({ watchExpression: args.expression,
+          value: args.value.trim(), pause: args.pause }, Number(args.frameId ?? 0));
+        return { value, variablesReference: 0 };
+      }
       case "waveVcsFindHdlForces":
         return this.findHdlForces(args);
       case "waveVcsActiveHdlScope":
@@ -3128,14 +3259,16 @@ export class VcsDebugSession {
         return this.threads();
       case "stackTrace":
         return this.stack(args);
-      case "scopes":
+      case "scopes": {
+        const frame = this.frame(args.frameId);
+        if (!frame) throw Error("Select a current execution frame before browsing variables.");
         return {
           scopes: [
             { name: "Simulation", variablesReference: 1, expensive: false },
             ...(this.defaultSignals.length
               ? [{ name: "Signals", variablesReference: 2, expensive: false }]
               : []),
-            ...(this.frames[Number(args.frameId) - 1] && this.frames[Number(args.frameId) - 1].assertionScope === undefined
+            ...(frame.assertionScope === undefined
               ? [
                   {
                     name: "Locals",
@@ -3146,72 +3279,16 @@ export class VcsDebugSession {
               : []),
           ],
         };
+      }
       case "variables": {
-        const ref = Number(args.variablesReference);
-        const array = this.arrayReferences.get(ref);
-        if (array) return this.arrayMembers(array, args);
-        if (ref >= firstObjectReference) return this.objectMembers(ref);
-        const frame = this.frames[ref - 3];
-        const variableTypes = new Map<string, { type: string; path: string }>();
-        let selectedThread: number | undefined;
-        let values: [string, string][];
-        if (ref === 1)
-          values = [
-            ["tick", this.tick],
-            ["scale", this.scale],
-          ];
-        else if (ref === 2) {
-          values = [];
-          for (const name of this.defaultSignals)
-            values.push([
-              name,
-              await this.call("get", { path: name }).catch(() => "Unavailable"),
-            ]);
-        } else {
-          if (!frame || frame.assertionScope !== undefined) return { variables: [] };
-          const active = this.isActiveFrame(frame);
-          selectedThread = this.selectableFrameThread(frame);
-          if (active) await this.selectActiveFrame();
-          else if (selectedThread === undefined && !await this.staticReference(frame.name, true)) return {
-            variables: [{ name: "Locals", value: unavailableFrame, variablesReference: 0 }],
-          };
-          const scope = active || selectedThread !== undefined ? {} : { path: frame.name };
-          const read = async () => {
-            const output = await this.call("variables", scope);
-            const types = output ? await this.call("variableObjectPaths", scope).catch(() => "") : "";
-            return { output, types };
-          };
-          const { output, types } = selectedThread === undefined ? await read()
-            : await this.readSelectedFrame(frame, selectedThread, read);
-          values = output.split("\n").flatMap((line) => {
-            const entry = /^(\S+)\s+(.*)$/.exec(line.trim());
-            return entry ? [[entry[1], entry[2]]] : [];
-          });
-          for (const [, name, type, path] of types.matchAll(vcsVariableType)) {
-            variableTypes.set(name, { type, path: selectedThread === undefined ? path : name });
-          }
-        }
-        return {
-          variables: values.map(([name, value]) => {
-            const variable = variableTypes.get(name);
-            const thread = selectedThread ?? this.currentThread;
-            const selection = selectedThread === undefined ? undefined : frame;
-            const dimensions = variable ? vcsArrayDimensions(variable.type) : [];
-            if (variable && dimensions.length) return {
-              name, value, evaluateName: variable.path,
-              ...this.arrayReference({ path: variable.path, dimensions, thread, frame: selection }),
-            };
-            const path = variable?.type.startsWith("CLASS ") ? variable.path : undefined;
-            if (frame && !path && /^[A-Za-z_$][\w$]*$/.test(name) && /^'b[01xz]+$/i.test(value)) return {
-              name, value, evaluateName: name, variablesReference: 0,
-              ...(this.isActiveFrame(frame) && { __vscodeVariableMenuContext: "waveVcsIntegralLocal" }),
-            };
-            return this.objectVariable(name, value, path, thread, selection);
-          }),
-        };
+        const result = await this.variables(args);
+        return { variables: result.variables.map((variable: Body) => this.editableVariable(variable) ? variable
+          : { ...variable, presentationHint: { attributes: ["readOnly"] } }) };
       }
       case "evaluate": {
         const expression = String(args.expression ?? "").trim();
+        if (args.frameId !== undefined && !this.frame(args.frameId))
+          throw Error("Select a current execution frame before evaluating an expression.");
         if (args.context === "watch" && expression !== "$tick" && expression !== "$timeFs")
           return this.evaluateWatch(expression, args.frameId);
         const result =
@@ -3587,7 +3664,7 @@ export class VcsDebugSession {
             : undefined;
         if ((reference >= firstObjectReference || typeof args.watchExpression === "string") && !object)
           throw Error("The selected variable is unavailable at the current pause.");
-        const frame = object?.frame ?? this.frames[reference - 3];
+        const frame = object?.frame ?? this.frame(reference - 2);
         const frameThread = this.selectableFrameThread(frame);
         const thread = object?.thread ?? frame?.localsThread;
         if (frameThread === undefined && thread !== undefined && this.nativeThreads.has(thread))

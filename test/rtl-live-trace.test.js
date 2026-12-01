@@ -998,17 +998,23 @@ test("Verilator DAP stops before two statements in the same active evaluation sl
   await request("continue");
   assert.deepEqual(pair(await at(1, "verilator-1")), ["0", "0"]);
   if (!session.status().snapshot.statementDeposits) return;
+  const currentFrame = async () => (await request("stackTrace", {})).body.stackFrames[0].id;
+  const scope = async name => (await request("scopes", { frameId: await currentFrame() })).body.scopes
+    .find(row => row.name === name).variablesReference;
+  const firstSignals = await scope("Signals");
   const deposit = (signal, value, statementOrdinal = session.status().breakEvent.ordinal) =>
     request("waveEditLiveSignal", {
       sessionId: session.id, signal, mode: "deposit", value, statementOrdinal,
       tick: session.status().snapshot.tick, editCount: session.status().capabilities.signalEditCount,
     });
   const firstOrdinal = session.status().breakEvent.ordinal;
-  await deposit("TOP.first_q", "1");
+  assert.equal((await request("setVariable", { variablesReference: firstSignals, name: "TOP.first_q", value: "1" })).body.value, "1");
   assert.deepEqual(pair(await at(1, "verilator-1")), ["1", "0"]);
   assert.equal(session.waveUpdate().lastTick, "0");
   await request("stepIn");
   assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "0"]);
+  await assert.rejects(request("setVariable", { variablesReference: firstSignals, name: "TOP.second_q", value: "1" }),
+    /current pause/);
   await assert.rejects(deposit("TOP.second_q", "1", firstOrdinal), /different statement/);
   await deposit("TOP.second_q", "1");
   assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "1"]);
@@ -1034,13 +1040,26 @@ test("Verilator DAP stops before two statements in the same active evaluation sl
   await assert.rejects(localDeposit({ routine: "other_task" }), /different statement or edit/);
   await assert.rejects(localDeposit({ statementOrdinal: firstOrdinal }), /different statement or edit/);
   await assert.rejects(localDeposit({ value: "01" }), /exactly 4 binary digits/);
-  await localDeposit();
+  const oldFrame = await currentFrame();
+  assert.equal((await request("evaluate", { expression: "local_value", context: "watch", frameId: oldFrame })).body.result, "0000");
+  await assert.rejects(request("setExpression", { expression: "local_value", frameId: 2, value: "0101" }), /editable Verilator/);
+  assert.equal((await request("setExpression", { expression: "local_value", frameId: oldFrame, value: "0101" })).body.value, "0101");
   assert.equal(await readLocal(), "0101");
   await request("next");
   assert.deepEqual(pair(await at(1)), ["0", "1"]);
   await request("stepBack");
   assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "0"]);
   assert.equal(await readLocal(), "0101");
+  const restoredFrame = await currentFrame();
+  const watch = frameId => request("evaluate", { expression: "local_value", context: "watch", frameId });
+  const setWatch = (frameId, value) => request("setExpression", { expression: "local_value", frameId, value });
+  assert.equal((await watch(restoredFrame)).body.result, "0101");
+  await assert.rejects(setWatch(oldFrame, "0111"), /editable Verilator.*current pause/);
+  await assert.rejects(watch(oldFrame), /current pause/);
+  await assert.rejects(request("scopes", { frameId: oldFrame }), /current pause/);
+  await assert.rejects(setWatch(undefined, "0111"), /editable Verilator.*current pause/);
+  assert.equal(await readLocal(), "0101");
+  assert.equal((await setWatch(restoredFrame, "0101")).body.value, "0101");
   await request("next");
   assert.deepEqual(pair(await at(1)), ["0", "1"]);
   await request("continue");
@@ -7051,6 +7070,13 @@ test("VCS reads the other SVTB thread and the active caller without changing the
   }), /active frame/);
   assert.equal((await body("evaluate", { expression: "obj.data" })).result, scalar(19));
   assert.equal((await watch(active, "obj.data")).result, scalar(19));
+  assert.equal((await watch(inactive, "obj.data")).result, scalar(9));
+  const edit = (frameId, value) => body("setExpression", { expression: "obj.data", frameId, value });
+  assert.equal((await edit(active.id, "21")).value, scalar(21));
+  assert.equal((await watch(active, "obj.data")).result, scalar(21));
+  await assert.rejects(edit(inactive.id, "0"), /active execution frame/);
+  assert.equal((await watch(inactive, "obj.data")).result, scalar(9));
+  assert.equal((await watch(active, "obj.data")).result, scalar(21));
   assert.equal((await body("waveSimulationPosition")).tick, "1");
 });
 
@@ -7090,11 +7116,35 @@ test("VCS deposits into a selected unpacked array leaf", {
   await assert.rejects(deposit({ ...selection, memberPath: watchParent + "[0][3]" }), /individual element/);
   const { value, pause, binding } = await deposit(selection);
   assert.equal(value, "'b00010010");
+  const currentFrame = async () => (await session.request("stackTrace", { threadId: 1 })).stackFrames[0].id;
+  const pausedFrame = await currentFrame();
+  const setVariable = (parent, name, value) => session.request("setVariable", {
+    variablesReference: parent.variablesReference, name, value,
+  });
+  await assert.rejects(setVariable(array, "[-1]", "23"), /individual element/);
+  await assert.rejects(setVariable(row, "[4]", "23"), /individual element/);
+  assert.equal((await setVariable(row, leaf.name, "23")).value, "'b00010111");
+  assert.equal((await evaluate(leaf.evaluateName, "watch")).result, "'b00010111");
+  await assert.rejects(session.request("setExpression", { expression: leaf.evaluateName, value: "0", frameId: 999 }),
+    /current execution frame/);
+  assert.equal((await session.request("setExpression", { expression: leaf.evaluateName, value: "25" })).value,
+    "'b00011001");
   assert.equal((await deposit({ ...selection, pause, binding, value: "23" })).value, "'b00010111");
   await run("2001000");
   assert.equal((await evaluate("live_unpacked_tb.a")).result, "'b00010111");
   assert.equal((await evaluate("live_unpacked_tb.b")).result, "'b01000111");
   await assert.rejects(deposit({ ...selection, pause, value: "0" }), /simulation moved/);
+  await assert.rejects(setVariable(row, leaf.name, "0"), /current pause/);
+  await assert.rejects(session.request("setExpression", { expression: leaf.evaluateName, value: "0" }), /current pause/);
+  const resumedFrame = await currentFrame();
+  const watch = frameId => session.request("evaluate", { context: "watch", expression: leaf.evaluateName, frameId });
+  assert.equal((await watch(resumedFrame)).result, "'b00010111");
+  await assert.rejects(session.request("setExpression", { expression: leaf.evaluateName, value: "0", frameId: pausedFrame }),
+    /current execution frame/);
+  await assert.rejects(watch(pausedFrame), /current execution frame/);
+  await assert.rejects(session.request("scopes", { frameId: pausedFrame }), /current execution frame/);
+  assert.equal((await session.request("setExpression", { expression: leaf.evaluateName, value: "23", frameId: resumedFrame })).value,
+    "'b00010111");
   await run("5000000");
   assert.equal((await evaluate("live_unpacked_tb.a")).result, "'b00110100");
   const singles = "live_unpacked_tb.dut.singles";
@@ -7103,6 +7153,21 @@ test("VCS deposits into a selected unpacked array leaf", {
   const bindingInfo = await deposit(watchSelection);
   assert.equal(bindingInfo.value, "'b00110100");
   assert.equal((await deposit({ ...watchSelection, ...bindingInfo, value: "5" })).value, "'b00000101");
+
+  const laterFrame = await currentFrame();
+  const rewind = await session.request("waveReverseToTime", { timeFs: "2000000" });
+  assert.equal(rewind.timeFs, "2000000");
+  const restoredFrame = await currentFrame();
+  assert.equal((await watch(restoredFrame)).result, "'b00010010");
+  for (const frameId of [pausedFrame, resumedFrame, laterFrame]) {
+    await assert.rejects(session.request("setExpression", { expression: leaf.evaluateName, value: "0", frameId }),
+      /current execution frame/);
+  }
+  assert.equal((await evaluate(leaf.evaluateName)).result, "'b00010010");
+  assert.equal((await session.request("setExpression", { expression: leaf.evaluateName, value: "73", frameId: restoredFrame })).value,
+    "'b01001001");
+  await run("2001000");
+  assert.equal((await evaluate("live_unpacked_tb.a")).result, "'b01001001");
 });
 
 test("VCS expands unpacked arrays and queues in the selected SVTB frame", {

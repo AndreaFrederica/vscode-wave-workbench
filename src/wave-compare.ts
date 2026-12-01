@@ -4596,9 +4596,11 @@ async function* planWaveformGroup(
     throw Error("Combining a zero-period strobe with a conditional trigger requires Verdi nCompare.");
   const combined = options.trigger && options.condition;
   const orderedStrobes = Boolean(combined && options.digitalSampling === "ordered");
-  const orderedSharedPoint = orderedStrobes && sharedZeroPeriod && !bothZero && !independentZero &&
-    !options.condition?.declaredOnBoth && [options.trigger!.reference, options.trigger!.candidate]
+  const orderedMixedPoints = orderedStrobes && sharedZeroPeriod && !bothZero && !independentZero &&
+    [options.trigger!.reference, options.trigger!.candidate]
       .every(rule => "periodFs" in rule && BigInt(rule.widthFs ?? "0") === 0n);
+  const orderedSharedPoint = orderedMixedPoints && !options.condition?.declaredOnBoth;
+  const orderedDeclaredPoints = orderedMixedPoints && options.condition?.declaredOnBoth;
   const nativeClockPair = options.nativeMaxErrorsPerSignal !== undefined && options.trigger &&
     "clock" in options.trigger.reference && "clock" in options.trigger.candidate && !combined;
   const nativeTimeComparison = options.nativeMaxErrorsPerSignal !== undefined &&
@@ -4669,8 +4671,11 @@ async function* planWaveformGroup(
     const requestedStart = options.startFs ?? window.startFs;
     const requestedEnd = options.endFs ?? window.endFs;
     // An unshifted explicit nCompare window can hold the candidate's last
-    // value past the recording end when the window starts in the recording.
-    const extendCandidate = nativeTimeComparison && offset === 0n &&
+    // value past the recording end while the reference condition advances.
+    const orderedReferenceCondition = orderedSharedPoint && sharedZeroPeriod.zeroSide === 0 &&
+      sharedZeroPeriod.conditionSide === 0;
+    const extendCandidate = (nativeTimeComparison || orderedReferenceCondition ||
+      orderedDeclaredPoints && sharedZeroPeriod.conditionSide === 0) && offset === 0n &&
       window.endFs !== undefined && start <= candidateEnd;
     const replayCandidate = nativeTimeComparison && offset === 0n &&
       window.endFs !== undefined && start > candidateEnd;
@@ -5547,6 +5552,38 @@ async function* planWaveformGroup(
         allPairsExhausted: explicitInheritedZero && zeroSide === 1,
         inheritedAperture: explicitInheritedZero && zeroSide === 0 ? first : undefined };
     }
+    if (orderedDeclaredPoints) {
+      // Both declarations bind the periodic point to the shared condition.
+      // Count closing edges as part of the aperture when selecting the point.
+      const schedule = periodicSampleTimes(period, origin, start, end, operation);
+      if (schedule.truncated) throw Error("Combined trigger window exceeds 100000 strobes.");
+      const [first] = gates;
+      const last = gates.at(-1);
+      const initialOverlap = first?.start === phase && schedule.times[0] === phase;
+      let overlap: { time: bigint; gate: TimeWindow } | undefined;
+      let gateIndex = 0;
+      for (const time of schedule.times) {
+        while (gates[gateIndex] && gates[gateIndex].end < time) gateIndex++;
+        const gate = gates[gateIndex];
+        if (gate && gate.start <= time) {
+          overlap = { time, gate };
+          break;
+        }
+      }
+      const time = !initialOverlap && overlap && overlap.time <= min(referenceEnd, candidateEnd + offset)
+        ? overlap.time : undefined;
+      const mark = time === undefined ? undefined : { time, read: time, end: phase };
+      const exhausted = time === undefined || overlap?.gate !== first
+        ? strobeExhaustion(periodicSide, last?.start ?? phase, end) : undefined;
+      // At an initial common opening, the first pair advances through the
+      // condition history. Later pairs retain the selection's opening.
+      return { points: mark ? [[mark, mark] as const] : [], phase, exhausted,
+        allPairsExhausted: true, closesOnJoin: Boolean(mark && !exhausted),
+        firstDeclaredPointEnd: mark && exhausted && overlap
+          ? overlap.gate === last ? mark.time : overlap.gate.end : undefined,
+        exhaustedOpening: initialOverlap ? exhausted : undefined,
+        retainedPointExhaustion: initialOverlap ? strobeExhaustion(periodicSide, phase, end) : undefined };
+    }
     const schedule = periodicSampleTimes(period, origin, start, periodicGate ? end : max(end, origin), operation);
     if (schedule.truncated) throw Error("Combined trigger window exceeds 100000 strobes.");
     if (periodicGate) {
@@ -5577,19 +5614,53 @@ async function* planWaveformGroup(
     });
     const lastGate = gates.at(-1);
     const pendingSample = samples[count]?.time;
+    // A gate that opens after the first periodic point can still advance
+    // later signal pairs while retaining the selection's display boundary.
     const lateOrderedOpening = orderedSharedPoint && count > 0 &&
       samples[0].time < gates[0].start && samples[1] !== undefined &&
       gates.some(gate => gate.start >= samples[1].time);
+    const directOrderedCondition = orderedSharedPoint &&
+      options.condition!.reference.source === options.condition!.declaredOn;
+    const inheritedCondition = orderedSharedPoint && !directOrderedCondition;
+    const requestedEnd = options.endFs ?? options.timeWindows?.[window.index]?.endFs;
+    const reportEnd = requestedEnd === undefined ? end : BigInt(requestedEnd);
+    // The reference cycle can still exhaust an already closed candidate
+    // condition after the candidate recording stops.
+    const nativeCandidateTail = directOrderedCondition && zeroSide === 1 && offset === 0n &&
+      lastGate && lastGate.end < candidateEnd && candidateEnd === end &&
+      reportEnd > end && reportEnd <= referenceEnd && origin + BigInt(count) * period <= reportEnd;
     const unbrokenGate = gates.length === 1 && lastGate!.start === start && lastGate!.end === end && final?.active;
+    const referencePoint = orderedSharedPoint && zeroSide === 0;
+    const secondSample = samples[1]?.time;
+    const secondGate = gates[1];
+    // A retained opening keeps the original display boundary. The condition
+    // can still advance to a later opening, or to the interval ending at a
+    // shifted candidate cycle.
+    const advanceRetainedOpening = referencePoint && samples[0]?.time === phase && gates[0]?.start === phase &&
+      secondSample !== undefined && secondGate !== undefined &&
+      (directOrderedCondition ? secondGate.start > secondSample : offset !== 0n && secondGate.end === secondSample);
+    const exhaustsBeforeShiftedOpening = inheritedCondition && lateOrderedOpening && offset !== 0n &&
+      count === 1 && pendingSample !== undefined && lastGate !== undefined && pendingSample < lastGate.start;
     const gateExhausted = pendingSample !== undefined && lastGate &&
-      (pendingSample === end || pendingSample === lastGate.start || pendingSample === lastGate.end || unbrokenGate);
-    const exhausted = !lastGate || gateExhausted
-      ? strobeExhaustion(zeroSide, lastGate?.start ?? phase, end)
+      (pendingSample === end || pendingSample === lastGate.start || pendingSample === lastGate.end || unbrokenGate ||
+        referencePoint && (pendingSample > lastGate.end || exhaustsBeforeShiftedOpening));
+    const exhausted = !lastGate || gateExhausted || nativeCandidateTail
+      ? strobeExhaustion(zeroSide, lastGate?.start ?? phase, nativeCandidateTail ? reportEnd : end)
       : gates.length > samples.length ? strobeExhaustion(periodicSide, samples.at(-1)!.time, end) : undefined;
     const exhaustedOpening = gateExhausted && unbrokenGate ? strobeExhaustion(
       zeroSide, await enable.openingBeforeSelection[zeroSide](), end,
     ) : undefined;
-    return { points, exhausted, exhaustedOpening, phase, lateOrderedOpening };
+    const shiftedCandidateGate = inheritedCondition && lateOrderedOpening && zeroSide === 1 && offset !== 0n;
+    const shiftedCandidateAperture = shiftedCandidateGate && count === 1 && lastGate?.start === secondSample
+      ? lastGate : undefined;
+    // If the next cycle also predates the first gate, an equal opening
+    // consumes the comparison for that signal before the gate advances.
+    const retainBeforeOpening = inheritedCondition && lateOrderedOpening && zeroSide === 0 && offset === 0n &&
+      pendingSample !== undefined && secondSample !== undefined && secondSample < gates[0].start;
+    const ambiguousOrderedOpening = shiftedCandidateGate && !shiftedCandidateAperture || lateOrderedOpening &&
+      reportEnd > end && offset === 0n && !nativeCandidateTail;
+    return { points, exhausted, exhaustedOpening, phase, lateOrderedOpening, retainBeforeOpening,
+      ambiguousOrderedOpening, nativeCandidateTail, advanceRetainedOpening, referencePoint, shiftedCandidateAperture };
   }));
   const strobes = !sharedZeroPeriod && combined && options.trigger && await (async () => {
     const triggers = [options.trigger.reference, options.trigger.candidate] as const;
@@ -6740,8 +6811,11 @@ async function* planWaveformGroup(
           const { points, exhausted, exhaustedOpening, phase, allPairsExhausted, followingOpening, closesOnJoin,
             skipRetainedValue, followingSample, sharesSelectionOpening, orderedReopen, orderedReopenAtClose,
             firstAperture, firstApertureHold, followingAperture, nextCycle, inheritedAperture, periodicSample, pairedGate,
-            earlierGateOpening, lateOrderedOpening } = zeroPeriodStrobes[position];
-          if (lateOrderedOpening) {
+            earlierGateOpening, lateOrderedOpening, ambiguousOrderedOpening,
+            nativeCandidateTail, advanceRetainedOpening, referencePoint, retainBeforeOpening, shiftedCandidateAperture,
+            retainedPointExhaustion, firstDeclaredPointEnd } = zeroPeriodStrobes[position];
+          const retainedOpening = !pairedGate && !periodicGate && pair > 0 && !diagnosedZeroGateWindows.has(position);
+          if (ambiguousOrderedOpening) {
             issues.push({ pair, reason: "A delayed ordered zero-period condition spanning multiple periodic strobes requires Verdi nCompare." });
             break;
           }
@@ -6798,18 +6872,19 @@ async function* planWaveformGroup(
             }
             break;
           }
-          const retainedOpening = !pairedGate && !periodicGate && pair > 0 && !diagnosedZeroGateWindows.has(position);
           const nextMark = followingSample === undefined ? undefined : { time: followingSample, read: followingSample, end };
           let selectedPoints = points;
           if (pair > 0 && sharesSelectionOpening)
             selectedPoints = nextMark ? [[nextMark, nextMark]] : [];
           else if (pair > 0 && nextMark)
             selectedPoints = [...points, [nextMark, nextMark]];
+          const retainsSinglePoint = retainedOpening && !advanceRetainedOpening && !lateOrderedOpening;
           const count = closesOnJoin && pair === 0 || skipRetainedValue && pair > 0
-            ? 0 : retainedOpening ? Math.min(1, selectedPoints.length) : selectedPoints.length;
+            ? 0 : retainsSinglePoint ? Math.min(1, selectedPoints.length) : selectedPoints.length;
           let mismatch = false;
+          let lastSampleMismatch = false;
           let unstable = false;
-          if (periodicGate && !independentZero && !firstAperture && count) {
+          if (periodicGate && !independentZero && !firstAperture && !orderedDeclaredPoints && count) {
             for (const side of [zeroSide, zeroSide === 0 ? 1 : 0] as const) {
               const held = side === zeroSide;
               const sample = held ? { start: phase, end } : periodicSample;
@@ -6830,11 +6905,12 @@ async function* planWaveformGroup(
               }
             }
           }
-          if (inheritedAperture && count && inheritedAperture.start < inheritedAperture.end) {
-            const local = inheritedAperture.start - offset;
+          const candidateAperture = inheritedAperture ?? (pair === 0 ? shiftedCandidateAperture : undefined);
+          if (candidateAperture && count && candidateAperture.start < candidateAperture.end) {
+            const local = candidateAperture.start - offset;
             const clock = { sampleTimes: [local], ticks: [local / candidateScale], truncated: false };
             for await (const rows of sampledStability(candidate, rightSignal, clock, 0, 1, candidateScale,
-              options.trigger!.candidate, { start: local, end: inheritedAperture.end - offset }, operation)) {
+              options.trigger!.candidate, { start: local, end: candidateAperture.end - offset }, operation)) {
               unstable ||= rows.length > 0;
               for (const row of rows) stabilityViolations.push({
                 ...row, pair, ...windowIdentity, side: "candidate",
@@ -6947,6 +7023,7 @@ async function* planWaveformGroup(
                 if (!equal) measured.mismatched++;
               }
               if (equal) {
+                if (retainBeforeOpening && index === 0) break;
                 heldMismatch = undefined;
                 continue;
               }
@@ -6956,6 +7033,7 @@ async function* planWaveformGroup(
                   (sameTickChanges || openingMismatch[0] === referenceValue && openingMismatch[1] === candidateValue)) continue;
               if (index === 0 && index < count) openingMismatch = [referenceValue, candidateValue];
               if (index < count) mismatch = true;
+              if (index === count - 1) lastSampleMismatch = true;
               if (retainHeldMismatch) {
                 const held = zeroSide === 0 ? a.value : b.value;
                 const periodic = zeroSide === 0 ? b.value : a.value;
@@ -6971,6 +7049,7 @@ async function* planWaveformGroup(
               const pulseAtOpening = firstIndependentZeroPair && sameTickChanges &&
                 sameValue(a.value.value, b.value.value, options);
               const retainedEnd = pulseAtOpening ? golden.time
+                : pair === 0 && firstDeclaredPointEnd !== undefined ? firstDeclaredPointEnd
                 : trackOpeningChange && (a.value.changed || b.value.changed) ? followingOpening : undefined;
               differences.push({
                 pair, ...windowIdentity,
@@ -7014,13 +7093,15 @@ async function* planWaveformGroup(
           }
           // A matching first signal leaves the condition cursor at its initial
           // opening. Later signals compare against the retained sample.
-          const remaining = retainedOpening && count
-            ? points.length > count ? strobeExhaustion(zeroSide, points[pair === 1 ? count : 0][zeroSide].time, end)
-              : undefined
-            : pair === 0 ? exhaustedOpening ?? exhausted : retainedExhaustion ?? exhausted;
+          let remaining = pair === 0 ? exhaustedOpening ?? exhausted : retainedPointExhaustion ?? retainedExhaustion ?? exhausted;
+          if (retainsSinglePoint && count && !orderedDeclaredPoints) {
+            if (points.length > count)
+              remaining = strobeExhaustion(zeroSide, points[pair === 1 ? count : 0][zeroSide].time, end);
+            else if (!(referencePoint && lastSampleMismatch)) remaining = undefined;
+          }
           const sharedCursorExhausted = !bothZero || independentZero || explicitInheritedZero ||
             !points.length || diagnosedZeroGateWindows.has(position);
-          if (remaining && sharedCursorExhausted &&
+          if (remaining && sharedCursorExhausted && (!(nativeCandidateTail || referencePoint) || lastSampleMismatch || !count) &&
               (!count || mismatch || unstable || unstableSamples.has(count - 1) || allPairsExhausted || firstAperture)) {
             let record = remaining;
             if (earlierGateOpening !== undefined && (mismatch || pair === 0 && unstableSamples.has(count - 1))) {

@@ -395,9 +395,14 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
             !ruleChecks.some(check => "error" in check))
           throw Error("Specify comparison triggers on both waveforms.");
         execution.nativeOnly ||= Boolean(golden || secondary) && Boolean(referenceCondition || candidateCondition);
+        const bothZeroCycles = cycleTriggers.every(cycle => cycle?.periodFs === "0");
+        const orderedMixedCyclePoints = settings.digitalSampling === "ordered" &&
+          cycleTriggers.some(cycle => cycle?.periodFs === "0") &&
+          cycleTriggers.every(cycle => cycle && BigInt(cycle.widthFs ?? "0") === 0n) &&
+          !clockTriggers.some(Boolean);
         let condition: ComparisonGroup["condition"] = referenceCondition && candidateCondition ? {
           reference: { ...referenceCondition, noCase }, candidate: { ...candidateCondition, noCase },
-          ...(cycleTriggers.every(cycle => cycle?.periodFs === "0") && referenceCondition.source &&
+          ...((bothZeroCycles || orderedMixedCyclePoints) && referenceCondition.source &&
             referenceCondition.source === candidateCondition.source && { declaredOnBoth: true }),
         } : undefined;
         const loneCondition = referenceCondition ?? candidateCondition;

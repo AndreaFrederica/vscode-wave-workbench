@@ -401,6 +401,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
   private disposed = false;
   private ended = false;
   private configured = false;
+  private variableScopeBase = 3;
+  private firstFrameId = 1;
+  private lastFrameId = 1;
+  private readonly editableWatches = new Map<string, "local" | "signal">();
   private stopOnEntry = true;
   private clock?: string;
   private stopReason = "entry";
@@ -573,6 +577,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         supportsConditionalBreakpoints: true,
         supportsHitConditionalBreakpoints: true,
         supportsLogPoints: true,
+        supportsSetVariable: true,
+        supportsSetExpression: true,
       } });
       this.event("initialized");
       return;
@@ -805,8 +811,11 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       throw Error("The selected clock is unavailable or currently not binary.");
     this.detachStop = session.onStop(() => this.onStop());
     this.respond(request);
-    if (this.replayCheckpoint)
-      this.event("capabilities", { capabilities: { supportsStepBack: true } });
+    if (this.replayCheckpoint || session.backend === "harness")
+      this.event("capabilities", { capabilities: {
+        ...(this.replayCheckpoint && { supportsStepBack: true }),
+        ...(session.backend === "harness" && { supportsSetVariable: true, supportsSetExpression: true }),
+      } });
     this.event("initialized");
   }
 
@@ -824,6 +833,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       return;
     }
     if (status.state !== "paused") return;
+    this.variableScopeBase += 3;
+    this.firstFrameId = this.lastFrameId + 1;
+    this.lastFrameId = this.firstFrameId + (status.callStack?.length ?? 0);
+    this.editableWatches.clear();
     const hit = status.debugHit ?? this.entryBreakpoint;
     this.entryBreakpoint = undefined;
     const projectHits = this.projectHits;
@@ -1757,7 +1770,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     const site = this.location(event);
     const frames = [
         {
-          id: 1,
+          id: this.firstFrameId,
           name:
             (frameLocals?.routine ?? callStack?.at(-1)?.callee ?? event?.instance ?? "RTL simulation") +
             " · tick " +
@@ -1771,7 +1784,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         ...(callStack ?? []).toReversed().map((call, index) => {
           const file = this.resolveStatementSource(call.file);
           return {
-            id: index + 2, name: call.caller, line: call.line, column: call.column,
+            id: this.firstFrameId + index + 1, name: call.caller, line: call.line, column: call.column,
             source: { name: path.basename(file), path: file },
           };
         }),
@@ -2030,8 +2043,54 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     }
   }
 
+  private editableValue(status: ReturnType<LiveTraceSession["status"]>, name: string, scope: "local" | "signal") {
+    if (status.state !== "paused" || status.sourceReplay) return false;
+    if (scope === "local") return status.statementPaused && !!status.frameLocals?.editable?.includes(name);
+    return status.signalEditPaused && status.capabilities.depositSignals.includes(name) &&
+      !status.capabilities.forcedSignals.includes(name);
+  }
+
+  private checkFrame(frameId: unknown) {
+    // Frame 1 remains a read alias for clients that used the original top frame ID.
+    if (frameId === undefined || frameId === 1) return;
+    if (typeof frameId !== "number" || !Number.isInteger(frameId) ||
+        frameId < this.firstFrameId || frameId > this.lastFrameId)
+      throw Error("Reselect a frame at the current pause.");
+  }
+
+  private async setValue(request: Request, scopeBase: number) {
+    const args = request.arguments ?? {};
+    const session = this.requireSession();
+    const status = session.status();
+    if (scopeBase !== this.variableScopeBase || status.state !== "paused")
+      throw Error("The simulation moved. Reselect the variable at the current pause.");
+    const expression = request.command === "setExpression";
+    const target = expression ? args.expression : args.name;
+    if (typeof target !== "string" || typeof args.value !== "string")
+      throw Error("Select an editable variable and enter its binary value.");
+    const name = target.trim();
+    const watched = this.editableWatches.get(name);
+    const scope = expression
+      ? (args.frameId === this.firstFrameId || args.frameId === undefined && watched === "signal" ? watched : undefined)
+      : args.variablesReference === scopeBase + 3 ? "local"
+      : args.variablesReference === scopeBase + 1 ? "signal" : undefined;
+    if (!scope || !status.snapshot || !this.editableValue(status, name, scope))
+      throw Error("Reselect an editable Verilator variable at the current pause.");
+    const value = args.value.trim();
+    const { signalEditCount } = status.capabilities;
+    const ordinal = status.statementPaused ? status.breakEvent?.ordinal : undefined;
+    const result = scope === "local"
+      ? (await session.depositLocal(name, value, status.frameLocals!.routine, ordinal,
+          status.snapshot.tick, signalEditCount)).value
+      : (await session.editSignalWithTarget("deposit", name, value, status.snapshot.tick, signalEditCount,
+          undefined, ordinal)).snapshot.values[name];
+    this.event("invalidated", { areas: ["variables"] });
+    this.respond(request, { value: result, variablesReference: 0 });
+  }
+
   private async handle(request: Request) {
     const args = request.arguments ?? {};
+    const scopeBase = this.variableScopeBase;
     try {
       for (let pending = this.session?.waitForCollectionRead(); pending; pending = this.session?.waitForCollectionRead())
         await pending.catch(() => undefined);
@@ -2048,7 +2107,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       }
       if (this.replayOperation && ["continue", "next", "stepIn", "waveSaveCheckpoint", "waveExportLiveOutput",
         "waveScheduleLiveSignalEdit", "waveCancelLiveSignalPlan", "waveDepositLiveLocal", "waveDepositSignal",
-        "waveEditLiveSignal", "setBreakpoints", "setFunctionBreakpoints"].includes(request.command))
+        "waveEditLiveSignal", "setVariable", "setExpression", "setBreakpoints", "setFunctionBreakpoints"].includes(request.command))
         throw Error("Wait for reverse replay to finish.");
       switch (request.command) {
         case "initialize":
@@ -2093,37 +2152,47 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         case "stackTrace":
           this.respond(request, this.stack(args));
           return;
+        case "setVariable":
+        case "setExpression":
+          await this.setValue(request, scopeBase);
+          return;
         case "scopes":
+          this.checkFrame(args.frameId);
           this.respond(request, {
             scopes: [
-              ...(args.frameId === 1 && this.requireSession().status().frameLocals
-                ? [{ name: "Locals", presentationHint: "locals", variablesReference: 3, expensive: false }]
+              ...((args.frameId === this.firstFrameId || args.frameId === 1) && this.requireSession().status().frameLocals
+                ? [{ name: "Locals", presentationHint: "locals", variablesReference: this.variableScopeBase + 3, expensive: false }]
                 : []),
-              { name: "Signals", variablesReference: 1, expensive: false },
-              { name: "Simulation", variablesReference: 2, expensive: false },
+              { name: "Signals", variablesReference: this.variableScopeBase + 1, expensive: false },
+              { name: "Simulation", variablesReference: this.variableScopeBase + 2, expensive: false },
             ],
           });
           return;
         case "variables": {
-          const { snapshot, frameLocals } = this.requireSession().status();
+          const status = this.requireSession().status();
+          const { snapshot, frameLocals } = status;
+          const reference = Number(args.variablesReference);
+          const scope = reference >= 1 && reference <= 3 ? reference : reference - this.variableScopeBase;
           const values =
-            args.variablesReference === 3
+            scope === 3
               ? frameLocals?.values
-              : args.variablesReference === 1
+              : scope === 1
               ? snapshot?.values
-              : args.variablesReference === 2 && snapshot
+              : scope === 2 && snapshot
                 ? { tick: snapshot.tick, scale: snapshot.scale }
                 : {};
           this.respond(request, {
             variables: Object.entries(values ?? {}).map(([name, value]) => {
-              const deposit = args.variablesReference === 1 && snapshot?.depositSignals?.includes(name) &&
+              const deposit = scope === 1 && snapshot?.depositSignals?.includes(name) &&
                 liveDepositElementPresent(snapshot, name);
-              const force = args.variablesReference === 1 && snapshot?.forceSignals?.includes(name);
-              const editableLocal = args.variablesReference === 3 && frameLocals?.editable?.includes(name);
+              const force = scope === 1 && snapshot?.forceSignals?.includes(name);
+              const editableLocal = scope === 3 && frameLocals?.editable?.includes(name);
               return {
                 name,
                 value,
-                ...(args.variablesReference === 3 || deposit || force ? { evaluateName: name } : {}),
+                ...(scope === 3 || deposit || force ? { evaluateName: name } : {}),
+                ...(!(scope === 1 && this.editableValue(status, name, "signal") ||
+                  scope === 3 && this.editableValue(status, name, "local")) && { presentationHint: { attributes: ["readOnly"] } }),
                 ...(deposit || force ? { __vscodeVariableMenuContext: deposit && force
                   ? "waveWorkbenchEditSignal" : deposit ? "waveWorkbenchDepositSignal" : "waveWorkbenchForceSignal" } : {}),
                 ...(editableLocal ? { __vscodeVariableMenuContext: "waveWorkbenchEditableLocal" } : {}),
@@ -2135,9 +2204,15 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         }
         case "evaluate": {
           const session = this.requireSession();
-          const { snapshot, frameLocals } = session.status();
+          this.checkFrame(args.frameId);
+          const status = session.status();
+          const { snapshot, frameLocals } = status;
           const name = String(args.expression ?? "").trim();
-          const frame = args.frameId === undefined || args.frameId === 1 ? frameLocals : undefined;
+          const watch = args.context === "watch" && scopeBase === this.variableScopeBase &&
+            (args.frameId === undefined || args.frameId === this.firstFrameId);
+          if (watch) this.editableWatches.delete(name);
+          const frame = args.frameId === undefined || args.frameId === this.firstFrameId || args.frameId === 1
+            ? frameLocals : undefined;
           const local = frame && Object.hasOwn(frame.values, name) ? frame.values[name] : undefined;
           if (snapshot && name.startsWith("sv:")) {
             if (name.length > 4096) throw Error("Watch expression is too long.");
@@ -2172,6 +2247,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
                 : undefined);
           if (result === undefined)
             throw Error("Enter a local variable, sampled signal, $tick, or an sv: expression.");
+          const scope = local !== undefined ? "local" : "signal";
+          if (watch && displayedString === undefined && (args.frameId !== undefined || scope === "signal") &&
+              this.editableValue(status, name, scope))
+            this.editableWatches.set(name, scope);
           this.respond(request, { result, variablesReference: 0 });
           return;
         }
