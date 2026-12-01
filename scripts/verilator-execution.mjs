@@ -20,6 +20,7 @@ import {
   vcsCaseEntry,
   vcsCaseCaptureSite,
   vcsCaseSelectorOperands,
+  vcsProcessBlockEntry,
   vcsStandaloneWait,
   vcsGuardEntry,
   vcsWaitEntry,
@@ -1311,12 +1312,20 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         continue;
       const begin = offset(lineStarts, body.begin);
       const first = offset(lineStarts, body.first);
-      if (!/^begin\s+$/.test(lexical.slice(begin, first))) continue;
+      const wraps = body.wrapEnd !== undefined;
+      if (wraps) {
+        if (!vcsNba || kind !== "process" || body.wrapEnd?.file !== body.first.file || begin !== first)
+          throw Error("Invalid VCS process body in " + filename);
+        const end = offset(lineStarts, body.wrapEnd);
+        if (end <= first || !/(?:;|\bend)\s*$/.test(lexical.slice(first, end)))
+          throw Error("Cannot wrap the VCS process body in " + filename);
+        edits.push({ start: end, end, replacement: " end" });
+      } else if (vcsProcessBlockEntry(lexical.slice(begin, first)) !== first - begin) continue;
       edits.push({
         start: first,
         end: first,
         replacement:
-          "wave_workbench_probe::wave_workbench_" +
+          (wraps ? "begin " : "") + "wave_workbench_probe::wave_workbench_" +
           kind +
           (liveScale ? "_scoped(" : "(") +
           JSON.stringify(site) +

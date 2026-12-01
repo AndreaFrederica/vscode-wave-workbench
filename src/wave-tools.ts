@@ -165,6 +165,10 @@ export const toolDefinitions = [
             description: "Optional packed coordinates of the destination bit, from outermost to innermost. Use instead of bit.",
           },
           changeOrder: temporalLimits.changeOrder,
+          commitOrdinal: {
+            type: "integer", minimum: 0,
+            description: "Select a destination write from recordedWrites by execution commit ordinal. Requires executionLog. Use in place of changeOrder.",
+          },
           executionLog: { type: "string", description: "Optional matching execution recording." },
           buildManifest: { type: "string", description: "Optional verified build manifest for the execution recording." },
         },
@@ -847,6 +851,10 @@ export const toolDefinitions = [
         type: "boolean",
         description:
           "For VCS, capture local operands at eligible if, else or case entries and wait resumptions for fixed-target or array-word NBAs.",
+      },
+      captureProcessEntries: {
+        type: "boolean",
+        description: "For VCS, record activation ordinals for eligible edge-triggered procedural blocks.",
       },
       captureCalls: {
         type: "boolean",

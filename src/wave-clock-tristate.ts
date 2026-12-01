@@ -11,10 +11,14 @@ type Context = NonNullable<ClockTrace["context"]>;
 type Observation = Context["observations"][number];
 type Graph = NonNullable<Context["temporalTrace"]>;
 type Assignment = VideTrace["assignments"][number];
+type Trigger = Assignment["inputs"][number];
+type CaptureSource = { writer: Assignment; trigger: Trigger };
+type WaveformQualification = { sequence: number; enabled: boolean };
 type OperandSample = typeof stableSample;
 type CaptureEdge = {
   clock: string; edge: "rising" | "falling"; order: number;
   waveformSequence?: { clock: number; destination: number };
+  qualifierWaveform?: (WaveformQualification & { clock: string })[];
 };
 type Drive = { drive: string; strength: readonly [number, number] };
 type ReplayedDrive = NonNullable<ReturnType<typeof replayClockDrive>>["before"];
@@ -198,6 +202,18 @@ function stableCaptureGuard(
   if (!uncertain) return true;
 }
 
+function exclusiveCaptureBranches(a: Assignment, b: Assignment) {
+  return a.process?.uri !== undefined && !!b.process && a.process.uri === b.process.uri &&
+    a.instance === b.instance && a.process.range.start.line === b.process.range.start.line &&
+    a.process.range.start.character === b.process.range.start.character &&
+    (a.guards ?? []).some(left => left.expression && (b.guards ?? []).some(right =>
+      right.expression && left.takenWhenTrue !== right.takenWhenTrue &&
+      left.location.uri === right.location.uri &&
+      left.location.range.start.line === right.location.range.start.line &&
+      left.location.range.start.character === right.location.range.start.character &&
+      JSON.stringify(left.expression) === JSON.stringify(right.expression)));
+}
+
 function orderedCaptureEdge(
   writers: readonly Assignment[], observations: ReadonlyMap<number, Observation>,
   tick: string, captures: Observation["history"], selected: number,
@@ -205,15 +221,26 @@ function orderedCaptureEdge(
   mayWriteBit: (writer: Assignment, sampleOperand?: OperandSample) => boolean | undefined,
 ) {
   if (!writers.length) return;
-  const clocks = new Map<number, Map<CaptureEdge["edge"], Assignment>>();
+  const clocks = new Map<number, Map<CaptureEdge["edge"], CaptureSource[]>>();
+  let hasQualifiers = false;
+  let sharedProcess = false;
   for (const writer of writers) {
     const triggers = writer.inputs.filter(input => input.kind === "trigger");
-    const [trigger] = triggers;
-    if (triggers.length !== 1 || (trigger.edge !== "rising" && trigger.edge !== "falling")) return;
-    const edges = clocks.get(trigger.signal) ?? new Map<CaptureEdge["edge"], Assignment>();
-    if (edges.has(trigger.edge)) return;
-    edges.set(trigger.edge, writer);
-    clocks.set(trigger.signal, edges);
+    if (!triggers.length || writer.triggerResolved === false) return;
+    sharedProcess ||= triggers.length > 1;
+    for (const trigger of triggers) {
+      if (trigger.edge !== "rising" && trigger.edge !== "falling" && trigger.edge !== "either") return;
+      hasQualifiers ||= trigger.triggerQualifier !== undefined;
+      const edges = clocks.get(trigger.signal) ?? new Map<CaptureEdge["edge"], CaptureSource[]>();
+      const directions: CaptureEdge["edge"][] = trigger.edge === "either" ? ["rising", "falling"] : [trigger.edge];
+      for (const edge of directions) {
+        const candidates = edges.get(edge) ?? [];
+        if (candidates.some(candidate => !exclusiveCaptureBranches(candidate.writer, writer))) return;
+        sharedProcess ||= candidates.length > 0;
+        edges.set(edge, [...candidates, { writer, trigger }]);
+      }
+      clocks.set(trigger.signal, edges);
+    }
   }
   const boundary = BigInt(tick);
   type RecordedEvent = Observation["history"][number]["recordedEvent"];
@@ -221,7 +248,7 @@ function orderedCaptureEdge(
     events.every(({ recordedEvent }, index) => recordedEvent &&
       recordedEvent.id === events[0].recordedEvent?.id && recordedEvent.sequence >= 0 &&
       recordedEvent.sequence > (events[index - 1]?.recordedEvent?.sequence ?? -1));
-  const edges: { signal: number; edge: CaptureEdge["edge"]; writer: Assignment; recordedEvent?: RecordedEvent }[] = [];
+  const edges: { signal: number; edge: CaptureEdge["edge"]; sources: CaptureSource[]; recordedEvent?: RecordedEvent }[] = [];
   const recordIds = new Set([captures[0]?.recordedEvent?.id]);
   const recorded = [...captures];
   let globalSequence = ordered(captures);
@@ -240,8 +267,8 @@ function orderedCaptureEdge(
     for (const { value, recordedEvent } of events) {
       if (value !== "0" && value !== "1") return;
       const edge = value === "1" ? "rising" : "falling";
-      const writer = triggerEdges.get(edge);
-      if (value !== prior && writer) edges.push({ signal, edge, writer, recordedEvent });
+      const capture = triggerEdges.get(edge);
+      if (value !== prior && capture) edges.push({ signal, edge, sources: capture, recordedEvent });
       prior = value;
     }
   }
@@ -249,60 +276,98 @@ function orderedCaptureEdge(
   const sequences = recorded.map(event => event.recordedEvent?.sequence);
   if (globalSequence && new Set(sequences).size === sequences.length) {
     edges.sort((left, right) => left.recordedEvent!.sequence - right.recordedEvent!.sequence);
-    const knownSequences = new Set(sequences);
-    const operandSequenceOwners = new Map<number, string>();
+    const sequenceOwners = new Map(recorded.map(({ recordedEvent }) => [recordedEvent!.sequence, recordedEvent!.id]));
     let conflictingOperandSequence = false;
-    const enabledEdges = edges.filter(({ recordedEvent, writer }) => {
-      const sequence = recordedEvent!.sequence;
-      const sampleOperand: OperandSample = observation => {
+    const qualifierWaveform: (WaveformQualification & { signal: number })[] = [];
+    const eligibleAt = (event: typeof edges[number], cutoff: number) => {
+      const sequence = event.recordedEvent!.sequence;
+      const sampleOrdered = (observation: Observation | undefined, atTrigger: boolean) => {
         const stable = stableSample(observation, tick);
         if (stable || !observation || !observation.recordedSignal || observation.recordedSignal.text ||
-            observation.projected || observation.real || observation.historyTruncated)
+            observation.projected || observation.real || observation.historyTruncated ||
+            observation.historyLimitedToTransition)
           return stable;
         const slot = observation.history.filter(event => event.tick === tick);
         const id = slot[0]?.recordedEvent?.id;
-        if (id !== observation.recordedSignal.id || recordIds.has(id) || !ordered(slot)) return;
+        if (id !== observation.recordedSignal.id ||
+            (!sharedProcess && !atTrigger && recordIds.has(id)) || !ordered(slot)) return;
         for (const { recordedEvent } of slot) {
           const order = recordedEvent!.sequence;
-          const owner = operandSequenceOwners.get(order);
-          if (knownSequences.has(order) || (owner !== undefined && owner !== id)) {
+          const owner = sequenceOwners.get(order);
+          if (owner !== undefined && owner !== id) {
             conflictingOperandSequence = true;
             return;
           }
-          operandSequenceOwners.set(order, id);
+          sequenceOwners.set(order, id);
         }
-        const atEdge = slot.findLast(event => event.recordedEvent!.sequence < sequence) ??
+        const atEdge = slot.findLast(sample => sample.recordedEvent!.sequence < sequence ||
+          (atTrigger || sharedProcess) && sample.recordedEvent!.sequence === sequence) ??
           observation.history.findLast(event => BigInt(event.tick) < boundary) ?? observation.initial;
         const bits = atEdge?.value;
         if (!atEdge || !bits || bits.length !== observation.width || !/^[01xz]+$/.test(bits) ||
-            slot.some(event => event.recordedEvent!.sequence > sequence && event.value !== bits)) return;
+            (!atTrigger && slot.some(sample => sample.recordedEvent!.sequence > sequence &&
+              sample.recordedEvent!.sequence < cutoff && sample.value !== bits))) return;
         return { bits, tick: atEdge.tick };
       };
-      // An edge whose operands exclude the write throughout its possible
-      // evaluation window cannot account for a visible change on this bit.
-      const enabled = guards.get(writer) === true || stableCaptureGuard(writer, observations, tick, sampleOperand) !== false;
-      return enabled && mayWriteBit(writer, sampleOperand) !== false;
-    });
+      const sampleOperand: OperandSample = observation => sampleOrdered(observation, false);
+      return event.sources.filter(({ writer, trigger }) => {
+        const qualifier = trigger.triggerQualifier;
+        const qualifies = qualifier && evaluateGuard(qualifier, id => {
+          const observation = observations.get(id);
+          const value = sampleOrdered(observation, true);
+          return observation && value && { bits: value.bits, width: observation.width,
+            range: observation.range, signed: observation.signed };
+        });
+        if (qualifies != null) {
+          if (!qualifierWaveform.some(item => item.sequence === sequence))
+            qualifierWaveform.push({ signal: event.signal, sequence, enabled: qualifies === 1 });
+          if (qualifies !== 1) return false;
+        }
+        const enabled = guards.get(writer) === true || stableCaptureGuard(writer, observations, tick, sampleOperand) !== false;
+        return enabled && mayWriteBit(writer, sampleOperand) !== false;
+      });
+    };
+    const destination = captures[selected].recordedEvent!.sequence;
+    if (sharedProcess) {
+      // An earlier write can consume an edge even when additional branches
+      // become possible before a later write. Count each edge only once.
+      const windows = captures.slice(0, selected + 1).map(({ recordedEvent }) =>
+        edges.flatMap(event => {
+          if (event.recordedEvent!.sequence >= recordedEvent!.sequence) return [];
+          const sources = eligibleAt(event, recordedEvent!.sequence);
+          return sources.length ? [{ event, sources }] : [];
+        }));
+      const prior = new Set(windows[selected - 1]?.map(({ event }) => event));
+      const current = windows[selected];
+      const fresh = current.filter(({ event }) => !prior.has(event));
+      if (conflictingOperandSequence || prior.size !== selected || current.length !== selected + 1 ||
+          windows.slice(0, selected).some((window, index) => window.length < index + 1) ||
+          fresh.length !== 1 || fresh[0].sources.length !== 1) return;
+      const [{ event, sources: [{ writer }] }] = fresh;
+      return { signal: event.signal, edge: event.edge, order: selected + 1, writer,
+        waveformSequence: { clock: event.recordedEvent!.sequence, destination }, qualifierWaveform };
+    }
+    const enabledEdges = edges.filter(event => eligibleAt(event, Number.POSITIVE_INFINITY).length);
     const possibleEdges = conflictingOperandSequence ? edges : enabledEdges;
     const edge = possibleEdges[selected];
     // At most one write can come from each edge. Two saturated prefixes
     // make exactly one new edge available for the selected visible write.
-    const destination = captures[selected].recordedEvent!.sequence;
     const priorCommit = captures[selected - 1]?.recordedEvent?.sequence ?? -1;
     const available = (sequence: number) =>
       possibleEdges.filter(event => event.recordedEvent!.sequence < sequence).length;
-    if (edge && captures.slice(0, selected).every(({ recordedEvent }, index) =>
+    if (!conflictingOperandSequence && edge && captures.slice(0, selected).every(({ recordedEvent }, index) =>
       available(recordedEvent!.sequence) >= index + 1) &&
       available(priorCommit) === selected && available(destination) === selected + 1)
-      return { signal: edge.signal, edge: edge.edge, order: selected + 1, writer: edge.writer,
-        waveformSequence: { clock: edge.recordedEvent!.sequence, destination } };
+      return { signal: edge.signal, edge: edge.edge, order: selected + 1, writer: edge.sources[0].writer,
+        waveformSequence: { clock: edge.recordedEvent!.sequence, destination },
+        qualifierWaveform: qualifierWaveform.filter(qualification => qualification.sequence < destination) };
     if (possibleEdges.length !== captures.length || captures.some(({ recordedEvent }, index) =>
       available(recordedEvent!.sequence) < index + 1)) return;
   }
-  if (clocks.size === 1 && edges.length === captures.length &&
+  if (!hasQualifiers && !sharedProcess && clocks.size === 1 && edges.length === captures.length &&
       writers.every(writer => guards.get(writer) === true && mayWriteBit(writer) === true)) {
     const edge = edges[selected];
-    return { signal: edge.signal, edge: edge.edge, order: selected + 1, writer: edge.writer };
+    return { signal: edge.signal, edge: edge.edge, order: selected + 1, writer: edge.sources[0].writer };
   }
 }
 
@@ -429,8 +494,16 @@ export function clockCaptureWrite(trace: ClockTrace, context: Context, sample: G
   const declaration = trace.signals.find(signal => signal.id === edge.signal);
   const scope = declaration && traceSignalScope(declaration);
   if (!scope || !declaration) return;
+  const qualifierWaveform = edge.qualifierWaveform?.flatMap(({ signal, sequence, enabled }) => {
+    const input = trace.signals.find(signalDecl => signalDecl.id === signal);
+    if (!input) return [];
+    const inputScope = traceSignalScope(input);
+    const name = declaredSignalName(input.name);
+    return [{ clock: inputScope ? inputScope + "." + name : name, sequence, enabled }];
+  });
   const captureEdge: CaptureEdge = { clock: scope + "." + declaredSignalName(declaration.name),
-    edge: edge.edge, order: edge.order, ...(edge.waveformSequence && { waveformSequence: edge.waveformSequence }) };
+    edge: edge.edge, order: edge.order, ...(edge.waveformSequence && { waveformSequence: edge.waveformSequence }),
+    ...(qualifierWaveform?.length && { qualifierWaveform }) };
   return { captureEdge, assignment, location: edge.writer.location };
 }
 
@@ -455,9 +528,10 @@ export function sampleClockTriState(
   const guards = new Map(captureWriters.map(assignment => [assignment,
     orderedFsdb ? stableCaptureGuard(assignment, observations, sample.tick)
       : assignment.guards?.length ? undefined : true]));
+  const knownWriter = capture?.assignment ?? sample.recordedWriter?.assignment;
   const edgeWriters = (edge: Graph["edges"][number]) =>
     [edge.assignment, ...(edge.alsoAssignments ?? [])].filter(id =>
-      capture ? id === capture.assignment : guards.get(trace.assignments[id]) !== false);
+      knownWriter === undefined ? guards.get(trace.assignments[id]) !== false : id === knownWriter);
   const writers = new Set(incoming.flatMap(edgeWriters));
   const [writerId] = writers;
   const bus = clockCaptureBus(trace.assignments[writerId], trace.root);

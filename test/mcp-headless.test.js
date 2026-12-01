@@ -1478,6 +1478,373 @@ test("VCS clock crossing observations distinguish a recorded same-value commit f
   assert.equal(atEdge.observation.crossings.find(crossing =>
     crossing.source === "clock_observation_tb.left_q").witness[0].value, "1");
 });
+
+const recordedClockWrites = process.env.WAVE_TEST_VCS_CLOCK_RECORDED_WRITES;
+test("VCS clock crossing observations select individual same-tick same-value commits", {
+  skip: !recordedClockWrites,
+}, () => {
+  const scope = "clock_recorded_writes_tb.";
+  const destination = scope + "capture_q";
+  const query = options => ["wave_clock_domains", {
+    observation: { destination, tick: "14", executionLog: "sealed.jsonl", ...options },
+  }];
+  const [, automatic, left, right, after, waveformOnly, otherSource] = callTraceMcp(path.resolve(recordedClockWrites), [
+    ["wave_open", { path: "run.waveproj" }],
+    query(), query({ commitOrdinal: 6 }), query({ commitOrdinal: 8 }),
+    query({ tick: "15", commitOrdinal: 6 }), query({ executionLog: undefined }),
+    query({ source: scope + "left_q", commitOrdinal: 8 }),
+  ]).map(result => result.observation);
+  const writes = automatic.recordedWrites.map(write => [
+    write.commitOrdinal, write.evaluationOrdinal, write.location.range.start.line + 1,
+    write.captureClock.clock, write.captureClock.edge,
+  ]);
+  assert.deepEqual(writes, [[6, 5, 12, scope + "capture_a", "rising"], [8, 7, 13, scope + "capture_b", "rising"]]);
+  assert.deepEqual(automatic.recordedWrite, right.recordedWrite);
+  assert.deepEqual(after.destinationPoint, left.destinationPoint);
+  for (const [observation, ordinal, source, clock] of [
+    [left, 6, "left_q", "capture_a"], [right, 8, "right_q", "capture_b"],
+  ]) {
+    const point = observation.destinationPoint;
+    assert.deepEqual([point.tick, point.value, point.sampling, point.commitOrdinal],
+      ["14", "1", "recordedSameValueWrite", ordinal]);
+    assert.equal(observation.recordedWrite.commitOrdinal, ordinal);
+    const observed = observation.crossings.filter(crossing => crossing.status !== "unobserved");
+    assert.equal(observed.length, 1);
+    assert.equal(observed[0].source, scope + source);
+    assert.equal(observed[0].to, scope + clock + ":rising");
+    assert.deepEqual(observed[0].witness.map(node => [node.signal, node.tick, node.value]),
+      [[scope + source, "1", "1"], [destination, "14", "1"]]);
+  }
+  assert.equal(waveformOnly.recordedWrites, undefined);
+  assert.equal(waveformOnly.destinationPoint.tick, "4");
+  assert.ok(otherSource.crossings.every(crossing => crossing.status === "unobserved"));
+});
+
+const mixedRecordedClockWrites = process.env.WAVE_TEST_VCS_CLOCK_MIXED_RECORDED_WRITES;
+test("VCS clock crossing observations select visible and same-value commits in the same tick", {
+  skip: !mixedRecordedClockWrites,
+}, () => {
+  const scope = "clock_mixed_recorded_writes_tb.";
+  const destination = scope + "capture_q";
+  const query = (tick, selection = {}) => ["wave_clock_domains", {
+    observation: { destination, tick, executionLog: "sealed.jsonl", ...selection },
+  }];
+  const [, first, firstChange, firstHeld, firstAfter, explicit, second, secondHeld, secondChange, waveformOnly] =
+    callTraceMcp(path.resolve(mixedRecordedClockWrites), [
+      ["wave_open", { path: "run.waveproj" }],
+      query("14"), query("14", { commitOrdinal: 9 }), query("14", { commitOrdinal: 11 }),
+      query("15", { commitOrdinal: 9 }), query("14", { changeOrder: 1 }),
+      query("24"), query("24", { commitOrdinal: 14 }), query("24", { commitOrdinal: 17 }),
+      query("14", { executionLog: undefined }),
+    ]).map(result => result.observation);
+  const choices = observation => observation.recordedWrites.map(write =>
+    [write.commitOrdinal, write.changeOrder, write.sameValueWrite, write.value]);
+  assert.deepEqual(choices(first), [[9, 1, undefined, "0"], [11, undefined, true, "0"]]);
+  assert.deepEqual(choices(second), [[14, undefined, true, "0"], [17, 1, undefined, "1"]]);
+  assert.deepEqual(first.destinationPoint, firstHeld.destinationPoint);
+  assert.deepEqual(second.destinationPoint, secondChange.destinationPoint);
+  assert.deepEqual(firstAfter.destinationPoint, firstChange.destinationPoint);
+  assert.deepEqual(explicit.destinationPoint, firstChange.destinationPoint);
+  for (const [observation, ordinal, tick, value, sampling, source, clock, line] of [
+    [firstChange, 9, "14", "0", "waveformChange", "left_q", "capture_a", 13],
+    [firstHeld, 11, "14", "0", "recordedSameValueWrite", "right_q", "capture_b", 14],
+    [secondHeld, 14, "24", "0", "recordedSameValueWrite", "left_q", "capture_a", 13],
+    [secondChange, 17, "24", "1", "waveformChange", "right_q", "capture_b", 14],
+  ]) {
+    const point = observation.destinationPoint;
+    assert.deepEqual([point.commitOrdinal, point.tick, point.value, point.sampling], [ordinal, tick, value, sampling]);
+    assert.equal(observation.recordedWrite.location.range.start.line + 1, line);
+    assert.deepEqual(observation.crossings.filter(crossing => crossing.witness)
+      .map(crossing => [crossing.source, crossing.to]), [[scope + source, scope + clock + ":rising"]]);
+  }
+  assert.equal(waveformOnly.destinationPoint.sampling, "waveformChange");
+  assert.equal(waveformOnly.recordedWrites, undefined);
+});
+
+const recordedClockTriggers = process.env.WAVE_TEST_VCS_CLOCK_RECORDED_TRIGGERS;
+test("VCS clock crossing observations distinguish clock and reset callbacks within one tick", {
+  skip: !recordedClockTriggers,
+}, () => {
+  const scope = "clock_recorded_triggers_tb.";
+  const query = (tick, commitOrdinal) => ["wave_clock_domains", { observation: {
+    destination: scope + "capture_q", tick, commitOrdinal, executionLog: "sealed.jsonl",
+  } }];
+  const open = ["wave_open", { path: "run.waveproj" }];
+  const [, clockOnly, clockBeforeReset, competingReset, resetWithoutClock] = callTraceMcp(
+    path.join(recordedClockTriggers, "recording"), [
+      open, query("14", 10), query("24", 18), query("34", 27), query("44", 36),
+    ],
+  ).map(result => result.observation);
+  const edge = (signal, direction, callbackOrdinal) => ({
+    signal: scope + signal, edge: direction, ...(callbackOrdinal !== undefined && { callbackOrdinal }),
+  });
+  for (const [report, ordinal] of [[clockOnly, 7], [clockBeforeReset, 15]]) {
+    assert.equal(report.recordedWrite.triggerEvidence, "orderedCallbacks");
+    assert.deepEqual(report.recordedWrite.selectedTrigger, edge("capture_a", "rising", ordinal));
+    assert.deepEqual(report.recordedWrite.captureClock, { clock: scope + "capture_a", edge: "rising" });
+    assert.deepEqual(report.crossings.filter(crossing => crossing.witness).map(crossing => crossing.to),
+      [scope + "capture_a:rising"]);
+  }
+  assert.deepEqual(competingReset.recordedWrite.triggerCandidates,
+    [edge("capture_a", "rising", 23), edge("reset_n", "falling", 24)]);
+  assert.equal(competingReset.recordedWrite.selectedTrigger, undefined);
+  assert.deepEqual(resetWithoutClock.recordedWrite.selectedTrigger, edge("reset_n", "falling", 33));
+  assert.equal(resetWithoutClock.recordedWrite.captureClock, undefined);
+  assert.ok(resetWithoutClock.crossings.every(crossing => crossing.status === "unobserved"));
+
+  const [, noCallbacks] = callTraceMcp(path.join(recordedClockTriggers, "no-trigger-log"),
+    [open, query("24", 10)]).map(result => result.observation);
+  assert.equal(noCallbacks.recordedWrite.triggerEvidence, "waveformCandidates");
+  assert.deepEqual(noCallbacks.recordedWrite.triggerCandidates,
+    [edge("capture_a", "rising"), edge("reset_n", "falling")]);
+  assert.equal(noCallbacks.recordedWrite.selectedTrigger, undefined);
+});
+
+const recordedClockProcesses = process.env.WAVE_TEST_VCS_CLOCK_RECORDED_PROCESSES;
+test("VCS clock crossing observations bound callbacks to each same-tick process entry", {
+  skip: !recordedClockProcesses,
+}, () => {
+  const instance = "clock_recorded_process_tb";
+  const query = (tick, commitOrdinal) => ["wave_clock_domains", { observation: {
+    destination: instance + ".capture_q", tick, commitOrdinal, executionLog: "sealed.jsonl",
+  } }];
+  const open = ["wave_open", { path: "run.waveproj" }];
+  const [, map] = callTraceMcp(path.join(recordedClockProcesses, "base"), [
+    open, ["wave_execution_map", { instance, signal: "capture_q", captureProcessEntries: true }],
+  ]);
+  assert.deepEqual(map.statements.map(statement => [
+    statement.source.line, statement.processBody.begin.line, statement.processBody.first.line,
+  ]), [[14, 13, 14], [15, 13, 14], [18, 17, 18]]);
+  const [, clockA, clockB, first, second, after, simultaneous] = callTraceMcp(
+    path.join(recordedClockProcesses, "recording"),
+    [open, query("14", 12), query("14", 15), query("24", 22), query("24", 25), query("25", 25), query("34", 33)],
+  ).map(result => result.observation);
+  const candidate = (signal, edge, callbackOrdinal) => ({
+    signal: instance + "." + signal, edge, callbackOrdinal,
+  });
+  for (const [report, processEntry, expected] of [
+    [clockA, 9, candidate("capture_a", "rising", 8)],
+    [clockB, 13, candidate("capture_b", "rising", 11)],
+    [first, 19, candidate("capture_a", "rising", 18)],
+    [second, 23, candidate("reset_n", "falling", 21)],
+  ]) {
+    assert.equal(report.recordedWrite.processEntryOrdinal, processEntry);
+    assert.deepEqual(report.recordedWrite.selectedTrigger, expected);
+    assert.deepEqual(report.recordedWrite.triggerCandidates, [expected]);
+  }
+  assert.equal(second.recordedWrite.captureClock, undefined);
+  assert.deepEqual(after.recordedWrite, second.recordedWrite);
+  assert.equal(simultaneous.recordedWrite.processEntryOrdinal, 30);
+  assert.equal(simultaneous.recordedWrite.selectedTrigger, undefined);
+  assert.deepEqual(simultaneous.recordedWrite.triggerCandidates,
+    [candidate("capture_a", "rising", 28), candidate("reset_n", "falling", 29)]);
+});
+
+const recordedClockWait = process.env.WAVE_TEST_VCS_CLOCK_RECORDED_WAIT;
+test("VCS clock crossing observations separate a suspended process entry from its wait resume", {
+  skip: !recordedClockWait,
+}, () => {
+  const scope = "clock_recorded_wait_tb.";
+  const query = (tick, commitOrdinal) => ["wave_clock_domains", { observation: {
+    destination: scope + "capture_q", tick, commitOrdinal, executionLog: "sealed.jsonl",
+  } }];
+  const [, visible, resumed, independent, after] = callTraceMcp(path.resolve(recordedClockWait), [
+    ["wave_open", { path: "run.waveproj" }],
+    query("4"), query("20", 17), query("20", 20), query("21", 17),
+  ]).map(result => result.observation);
+  assert.equal(visible.destinationPoint.sampling, "waveformChange");
+  assert.equal(visible.recordedWrite.processEntryOrdinal, 3);
+  assert.equal(visible.recordedWrite.waitResumes, undefined);
+  const evidence = resumed.recordedWrite;
+  assert.deepEqual([evidence.processEntryTick, evidence.processEntryOrdinal, evidence.evaluationTick,
+    evidence.evaluationOrdinal, evidence.location.range.start.line + 1], ["12", 10, "20", 15, 17]);
+  assert.deepEqual(evidence.triggerCandidates, [{ signal: scope + "capture_a", edge: "rising", callbackOrdinal: 9 }]);
+  assert.deepEqual(evidence.selectedTrigger, evidence.triggerCandidates[0]);
+  assert.deepEqual(evidence.waitResumes, [{ signal: scope + "ready", tick: "20", callbackOrdinal: 14 }]);
+  assert.deepEqual(resumed.crossings.filter(crossing => crossing.witness).map(crossing => [crossing.source, crossing.to]),
+    [[scope + "left_q", scope + "capture_a:rising"]]);
+  assert.equal(independent.recordedWrite.processEntryTick, "20");
+  assert.equal(independent.recordedWrite.waitResumes, undefined);
+  assert.deepEqual(after.recordedWrite, evidence);
+});
+
+const singleClockProcess = process.env.WAVE_TEST_VCS_SINGLE_CLOCK_PROCESS;
+test("VCS clock crossing observations record unwrapped assignment and if-else process entries", {
+  skip: !singleClockProcess,
+}, () => {
+  const instance = "clock_recorded_triggers_tb";
+  const open = ["wave_open", { path: "run.waveproj" }];
+  const [, map] = callTraceMcp(path.join(singleClockProcess, "base"), [
+    open, ["wave_execution_map", { instance, signal: "capture_q", captureProcessEntries: true }],
+  ]);
+  assert.deepEqual(map.statements.map(statement => [
+    statement.source.line, statement.processBody.first.line, statement.processBody.wrapEnd.line,
+  ]), [[14, 14, 15], [15, 14, 15], [16, 16, 16]]);
+  const query = (tick, commitOrdinal) => ["wave_clock_domains", { observation: {
+    destination: instance + ".capture_q", tick, commitOrdinal, executionLog: "sealed.jsonl",
+  } }];
+  const [, direct, clock, reset, shared] = callTraceMcp(path.join(singleClockProcess, "recording"), [
+    open, query("14", 15), query("24", 22), query("24", 25), query("34", 33),
+  ]).map(result => result.observation?.recordedWrite);
+  const details = write => [write.processEntryOrdinal, write.selectedTrigger.signal, write.selectedTrigger.callbackOrdinal];
+  assert.deepEqual(details(direct), [13, instance + ".capture_b", 11]);
+  assert.deepEqual(details(clock), [19, instance + ".capture_a", 18]);
+  assert.deepEqual(details(reset), [23, instance + ".reset_n", 21]);
+  assert.equal(shared.selectedTrigger, undefined);
+  assert.deepEqual(shared.triggerCandidates.map(trigger => trigger.callbackOrdinal), [28, 29]);
+});
+
+const declaredClockProcess = process.env.WAVE_TEST_VCS_DECLARED_CLOCK_PROCESS;
+test("VCS clock crossing observations handle local declarations, indexed writes and both clock edges", {
+  skip: !declaredClockProcess,
+}, () => {
+  const instance = "clock_declared_process_tb";
+  const open = ["wave_open", { path: "run.waveproj" }];
+  const [, map] = callTraceMcp(path.join(declaredClockProcess, "base"), [
+    open, ["wave_execution_map", { instance, signal: "capture_q", captureProcessEntries: true }],
+  ]);
+  assert.deepEqual(map.statements.map(({ source, processBody }) =>
+    [source.line, processBody.first.line, processBody.wrapEnd?.line]),
+    [[20, 18, undefined], [21, 18, undefined], [23, 23, 23]]);
+  const query = (tick, commitOrdinal) => ["wave_clock_domains", { observation: {
+    destination: instance + ".capture_q", tick, bit: 0, commitOrdinal, executionLog: "sealed.jsonl",
+  } }];
+  const [, rising, falling, clock, reset, shared] = callTraceMcp(path.join(declaredClockProcess, "recording"), [
+    open, query("14", 15), query("15", 20), query("24", 25), query("24", 28), query("34", 36),
+  ]).map(result => result.observation);
+  for (const [observation, entry, name, edge, ordinal] of [
+    [rising, 13, "capture_b", "rising", 11], [falling, 18, "capture_b", "falling", 17],
+    [clock, 22, "capture_a", "rising", 21], [reset, 26, "reset_n", "falling", 24],
+  ]) {
+    assert.equal(observation.destinationPoint.bit, 0);
+    assert.equal(observation.recordedWrite.processEntryOrdinal, entry);
+    assert.deepEqual(observation.recordedWrite.selectedTrigger,
+      { signal: instance + "." + name, edge, callbackOrdinal: ordinal });
+  }
+  for (const observation of [rising, falling])
+    assert.deepEqual(observation.crossings.filter(crossing => crossing.witness).map(crossing => crossing.to),
+      [instance + ".capture_b:either"]);
+  assert.equal(shared.recordedWrite.selectedTrigger, undefined);
+  assert.deepEqual(shared.recordedWrite.triggerCandidates.map(trigger => trigger.callbackOrdinal), [31, 32]);
+});
+
+const qualifiedClockProcess = process.env.WAVE_TEST_VCS_QUALIFIED_CLOCK_PROCESS;
+test("VCS clock crossing observations apply iff at the recorded edge", {
+  skip: !qualifiedClockProcess,
+}, () => {
+  const instance = "clock_iff_process_tb";
+  const open = ["wave_open", { path: "run.waveproj" }];
+  const [, trace] = callTraceMcp(path.join(qualifiedClockProcess, "base"),
+    [open, ["wave_trace_drivers", { signal: instance + ".capture_q" }]]);
+  const writer = trace.assignments.find(assignment => assignment.targets.includes(trace.root) &&
+    assignment.inputs.some(input => input.triggerQualifier));
+  assert.equal(writer.triggerResolved, true);
+  const qualifier = writer.inputs.find(input => input.triggerQualifier).triggerQualifier;
+  const signal = name => ({ op: "signal", args: trace.signals.find(item => item.name === name).id });
+  assert.deepEqual(qualifier, { op: "and", args: [signal("enable"), { op: "not", args: signal("hold") }] });
+  const query = (tick, commitOrdinal) => ["wave_clock_domains", { observation: {
+    destination: instance + ".capture_q", tick, commitOrdinal, executionLog: "sealed.jsonl",
+  } }];
+  const [, enabled, reset, masked] = callTraceMcp(path.join(qualifiedClockProcess, "recording"),
+    [open, query("24", 22), query("24", 25), query("34", 34)]).map(result => result.observation);
+  for (const [report, name, edge, callbackOrdinal] of [
+    [enabled, "capture_a", "rising", 18], [reset, "reset_n", "falling", 21], [masked, "reset_n", "falling", 30],
+  ]) {
+    const expected = { signal: instance + "." + name, edge, callbackOrdinal };
+    assert.deepEqual(report.recordedWrite.selectedTrigger, expected);
+    assert.deepEqual(report.recordedWrite.triggerCandidates, [expected]);
+  }
+  assert.deepEqual(enabled.crossings.filter(crossing => crossing.witness).map(crossing => crossing.to),
+    [instance + ".capture_a:rising"]);
+  assert.ok(masked.crossings.every(crossing => crossing.status === "unobserved"));
+});
+
+const qualifiedClockWaveform = process.env.WAVE_TEST_VCS_QUALIFIED_CLOCK_WAVEFORM;
+test("VCS clock crossing observations use FSDB sequence when iff callbacks are absent", {
+  skip: !qualifiedClockWaveform,
+}, () => {
+  const instance = "clock_iff_process_tb";
+  const open = ["wave_open", { path: "run.waveproj" }];
+  const query = (tick, commitOrdinal) => ["wave_clock_domains", { observation: {
+    destination: instance + ".capture_q", tick, commitOrdinal, executionLog: "sealed.jsonl",
+  } }];
+  const read = mode => callTraceMcp(path.join(qualifiedClockWaveform, mode),
+    [open, query("24", 22), query("34", 33)]).slice(1).map(result => result.observation.recordedWrite);
+  const [enabled, masked] = read("sequence");
+  assert.deepEqual(enabled.qualifierWaveform,
+    [{ signal: instance + ".capture_a", waveformSequence: 2, enabled: true }]);
+  assert.deepEqual(masked.qualifierWaveform,
+    [{ signal: instance + ".capture_a", waveformSequence: 3, enabled: false }]);
+  assert.equal(enabled.selectedTrigger.signal, instance + ".capture_a");
+  assert.equal(masked.selectedTrigger.signal, instance + ".reset_n");
+  const [, ambiguous] = read("no-sequence");
+  assert.equal(ambiguous.selectedTrigger, undefined);
+  assert.equal(ambiguous.qualifierWaveform, undefined);
+  assert.equal(ambiguous.triggerEvidence, "waveformCandidates");
+  assert.deepEqual(ambiguous.triggerCandidates.map(trigger => trigger.signal),
+    [instance + ".capture_a", instance + ".reset_n"]);
+});
+
+const qualifiedWaveOnly = process.env.WAVE_TEST_VCS_CLOCK_QUALIFIED_WAVE_ONLY;
+test("VCS clock crossing observations use iff to match two visible writes without execution probes", {
+  skip: !qualifiedWaveOnly,
+}, () => {
+  const scope = "clock_iff_waveform_tb.";
+  const read = mode => callTraceMcp(path.join(qualifiedWaveOnly, mode), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[1, 2].map(changeOrder => ["wave_clock_domains", {
+      observation: { destination: scope + "sampled_q", tick: "14", changeOrder },
+    }]),
+  ]).slice(1).map(result => result.observation);
+  const sequenced = read("sequence");
+  const unsequenced = read("no-sequence");
+  assert.deepEqual(sequenced.map(result => result.destinationPoint.value), ["11", "10"]);
+  assert.deepEqual(unsequenced.map(result => result.destinationPoint.value), ["11", "10"]);
+  for (const [result, clock, source, waveformSequence, line] of [
+    [sequenced[0], "capture_a", "left_q", { clock: 5, destination: 7 }, 14],
+    [sequenced[1], "capture_b", "right_q", { clock: 9, destination: 11 }, 15],
+  ]) {
+    assert.equal(result.recordedWrite, undefined);
+    assert.equal(result.captureWrite.clock, scope + clock);
+    assert.equal(result.captureWrite.location.range.start.line + 1, line);
+    assert.deepEqual(result.captureWrite.waveformSequence, waveformSequence);
+    assert.deepEqual(result.captureWrite.qualifierWaveform, [{ clock: scope + "capture_skip", sequence: 3, enabled: false }]);
+    assert.deepEqual(result.crossings.filter(crossing => crossing.witness).map(crossing => [crossing.source, crossing.to]),
+      [[scope + source, scope + clock + ":rising"]]);
+  }
+  assert.ok(unsequenced.every(result => !result.captureWrite));
+});
+
+const asyncWaveOnly = process.env.WAVE_TEST_VCS_CLOCK_ASYNC_WAVE_ONLY;
+test("VCS clock crossing observations distinguish visible data and asynchronous reset writes", {
+  skip: !asyncWaveOnly,
+}, () => {
+  const scope = "clock_async_waveform_tb.";
+  const read = mode => callTraceMcp(path.join(asyncWaveOnly, mode), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[["14", 1], ["14", 2], ["14", 3], ["24", 1]].map(([tick, changeOrder]) => [
+      "wave_clock_domains", { observation: { destination: scope + "sampled_q", tick, changeOrder } },
+    ]),
+  ]).slice(1).map(result => result.observation);
+  const sequenced = read("sequence");
+  const unsequenced = read("no-sequence");
+  for (const reports of [sequenced, unsequenced])
+    assert.deepEqual(reports.map(result => result.destinationPoint.value), ["11", "01", "10", "01"]);
+  for (const [result, signal, edge, clock, destination, line, sources] of [
+    [sequenced[0], "capture_a", "rising", 2, 4, 14, [scope + "left_q"]],
+    [sequenced[1], "reset_n", "falling", 6, 8, 13, []],
+    [sequenced[2], "capture_b", "rising", 10, 12, 15, [scope + "right_q"]],
+  ]) {
+    assert.equal(result.captureWrite.clock, scope + signal);
+    assert.equal(result.captureWrite.edge, edge);
+    assert.deepEqual(result.captureWrite.waveformSequence, { clock, destination });
+    assert.equal(result.captureWrite.location.range.start.line + 1, line);
+    assert.deepEqual(result.crossings.filter(crossing => crossing.witness).map(crossing => crossing.source), sources);
+  }
+  assert.equal(sequenced[3].captureWrite, undefined);
+  assert.ok(unsequenced.every(result => result.captureWrite === undefined));
+});
+
 for (const [simulator, fixture, fourState] of [
   ["VCS", process.env.WAVE_TEST_VCS_CLOCK_TRISTATE_OBSERVATION, true],
   ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_TRISTATE_OBSERVATION, false],

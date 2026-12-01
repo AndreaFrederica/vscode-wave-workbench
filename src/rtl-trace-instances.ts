@@ -705,7 +705,8 @@ export async function expandInstanceTrace(
       );
       const inputs = assignment.inputs.flatMap((input) =>
         mapping.has(input.signal)
-          ? [{ ...input, signal: mapping.get(input.signal)! }]
+          ? [{ ...input, signal: mapping.get(input.signal)!,
+              triggerQualifier: input.triggerQualifier ? remap(input.triggerQualifier, mapping) ?? null : input.triggerQualifier }]
           : [],
       );
       if (
@@ -1884,6 +1885,8 @@ async function bindGenerateAssignments(
         inputs: assignment.inputs.map((input) => ({
           ...input,
           signal: ids.get(input.signal)!,
+          triggerQualifier: input.triggerQualifier
+            ? remap(input.triggerQualifier, ids, undefined, indices) ?? null : input.triggerQualifier,
           hierarchicalIndices: input.hierarchicalIndices?.map(
             ([position, index]) => [position, remapValue(index, ids)],
           ),

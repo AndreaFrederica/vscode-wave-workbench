@@ -542,27 +542,32 @@ export function createAnalysisTools<V extends AnalysisView>(
     if (name === "wave_clock_domains" && args.observation !== undefined) {
       const observation = args.observation as
         { destination?: string; source?: string; tick?: string; bit?: number; coordinates?: number[]; changeOrder?: number;
-          executionLog?: string; buildManifest?: string } | null;
+          executionLog?: string; buildManifest?: string; commitOrdinal?: number } | null;
       if (!observation?.destination || typeof observation.destination !== "string" ||
           typeof observation.tick !== "string" || !/^\d{1,20}$/.test(observation.tick)) {
         throw Error("Clock crossing observation requires a destination and a decimal waveform tick.");
       }
-      const { destination, source, tick, bit, coordinates, changeOrder, executionLog, buildManifest } = observation;
+      const { destination, source, tick, bit, coordinates, changeOrder, executionLog, buildManifest, commitOrdinal } = observation;
       if (bit !== undefined && !Number.isSafeInteger(bit))
         throw Error("Clock crossing bit must be a declared integer HDL index.");
       if (coordinates !== undefined && (bit !== undefined || !Array.isArray(coordinates) ||
           coordinates.length < 2 || coordinates.length > 8 || !coordinates.every(Number.isSafeInteger)))
         throw Error("Specify either an HDL bit index or 2–8 integer packed coordinates.");
+      if (commitOrdinal !== undefined && (!Number.isSafeInteger(commitOrdinal) || commitOrdinal < 0 ||
+          changeOrder !== undefined || typeof executionLog !== "string" || !executionLog))
+        throw Error("Clock crossing commitOrdinal requires an execution recording and a nonnegative integer ordinal. Use it by itself in place of changeOrder.");
       const report = await design.queryDesign(workspace, viewer, name, args, operation) as ReturnType<typeof applyClockSdc>;
       if (!report.crossings.some(crossing => crossing.destination === destination &&
-          (source === undefined || crossing.source === source)))
+          (source === undefined || crossing.source === source))) {
+        if (commitOrdinal !== undefined) throw Error("No clock crossing matches the observation destination and source.");
         return { ...report, observation: { destination, observationTick: tick, crossings: [] } };
+      }
       const trace = await request("wave_trace_context", {
         waveform: args.waveform, signal: clockObservationSignal(destination, bit, coordinates),
         tick, changeOrder, executionLog, buildManifest,
         historyStart: "auto", output: "trace", clockSample: destinationClockEdges(report, destination),
       }, operation, requestProject) as UnknownTrace;
-      return { ...report, observation: observeClockCrossings(report, destination, source, trace, operation) };
+      return { ...report, observation: observeClockCrossings(report, destination, source, trace, operation, undefined, commitOrdinal) };
     }
     if (
       name === "wave_source" ||

@@ -170,6 +170,9 @@ export type RecordedCursorWrite = {
   value: string;
   writer: RecordedWriter;
   earlierWriters?: RecordedWriter[];
+} | {
+  tick: string;
+  mixedWrites: { value: string; writer: RecordedWriter; changeOrder?: number }[];
 };
 
 export type RecordedModportComponent = {
@@ -301,6 +304,26 @@ function previousValue(observation: Observation, tick: string) {
   return previous ? previous.value : observation.initial?.value;
 }
 
+function sequencedSlot(observation: Observation, tick: string) {
+  const id = observation.recordedSignal?.id;
+  if (id === undefined || observation.recordedSignal?.text || observation.projected || observation.partialRange ||
+      observation.real || observation.historyTruncated || observation.historyLimitedToTransition) return;
+  const first = firstSampleAtOrAfter(observation.history, tick);
+  const slot = [];
+  let previous = -1;
+  for (let index = first; observation.history[index]?.tick === tick; index++) {
+    const event = observation.history[index];
+    const sequence = event.recordedEvent?.sequence;
+    if (event.recordedEvent?.id !== id || sequence === undefined ||
+        !Number.isSafeInteger(sequence) || sequence <= previous) return;
+    const value = normalizeBits(event.value, observation.width);
+    if (value === undefined) return;
+    slot.push({ id, sequence, value });
+    previous = sequence;
+  }
+  return slot;
+}
+
 function valueAtStableTick(
   observation: Observation | undefined,
   tick: string,
@@ -316,7 +339,7 @@ function valueAtStableTick(
   return before;
 }
 
-function stableOperand(observation: Observation | undefined, tick: string): TraceOperand | undefined {
+export function stableOperand(observation: Observation | undefined, tick: string): TraceOperand | undefined {
   if (!observation || observation.projected || observation.real)
     return undefined;
   const fragments = observation.packedFragments;
@@ -1190,10 +1213,11 @@ function matchesEdge(prior: string, next: string, edge: string | null) {
   return rising || falling;
 }
 
-function observeTrigger(
+export function observeTrigger(
   input: TemporalInput,
   observation: Observation | undefined,
   tick: string,
+  readQualifier?: (signal: number) => TraceOperand | undefined,
 ) {
   const events = observation?.history.filter((event) => event.tick === tick);
   let prior = observation && previousValue(observation, tick);
@@ -1218,6 +1242,10 @@ function observeTrigger(
       if (edge === null) match = null;
       prior = value;
     }
+  }
+  if (match === true && input.triggerQualifier !== undefined) {
+    const qualifies = input.triggerQualifier && readQualifier && evaluateGuard(input.triggerQualifier, readQualifier);
+    match = qualifies == null ? null : qualifies === 1;
   }
   return {
     signal: input.signal,
@@ -1461,7 +1489,7 @@ function evaluateCandidates(
     const triggerEvidence = assignment.inputs
       .filter(({ kind }) => kind === "trigger")
       .map((input) =>
-        observeTrigger(input, observations.get(input.signal), change.tick),
+        observeTrigger(input, observations.get(input.signal), change.tick, id => stableOperand(observations.get(id), change.tick)),
       );
     const guards = (assignment.guards ?? []).map((guard) => {
       const value = guard.expression && evaluateGuard(guard.expression, read);
@@ -1610,7 +1638,7 @@ export type TemporalLimits = {
   edges?: number;
   gaps?: number;
   changeOrder?: number;
-  clockSample?: readonly { clock: string; edge: "rising" | "falling" }[];
+  clockSample?: readonly { clock: string; edge: "rising" | "falling" | "either" }[];
 };
 
 export function matchesObservedClockTrigger(
@@ -1634,6 +1662,7 @@ export function buildTemporalTrace(
     bindingIssues?: ReadonlyMap<number, TraceBindingIssue>;
     externalPliCallbacks?: boolean;
     recordedValueCallbacks?: RecordedValueCallbacks;
+    recordedProcessEntries?: (ordinal: number) => { tick: string; entry: number; previousEntry?: number } | undefined;
   },
   recordedWriters?: ReadonlyMap<
     string,
@@ -1826,6 +1855,11 @@ export function buildTemporalTrace(
     enumConstant?: true;
     packageParameter?: true;
     recordedWriter?: RecordedWriter;
+    recordedTriggerCallbacks?: { signal: number; edge: TemporalInput["edge"]; ordinal: number }[];
+    recordedTriggerQualifications?: { signal: number; waveformSequence: number; enabled: boolean }[];
+    recordedProcessEntry?: number;
+    recordedProcessEntryTick?: string;
+    recordedWaitResumes?: { signal: number; tick: string; callbackOrdinal?: number }[];
     recordedWordWriters?: RecordedWordWriter[];
     recordedWordUnresolved?: [number, number][];
     operandEvaluationOrdinal?: number;
@@ -2103,6 +2137,87 @@ export function buildTemporalTrace(
       return changed ? [{ ordinal, value: bits }] : [];
     });
   }
+  function triggerCallbacks(assignment: VideTrace["assignments"][number], evaluation: NonNullable<RecordedWriter["evaluation"]>) {
+    const triggers = assignment.inputs.filter(input => input.kind === "trigger");
+    const activation = evidence.recordedProcessEntries?.(evaluation.ordinal);
+    if (!triggers.length || (triggers.length < 2 && !activation) || assignment.triggerResolved === false) return;
+    const tick = activation?.tick ?? evaluation.tick;
+    const waitLocations = [...(assignment.waitEntries ?? []), ...(assignment.standaloneWaitEntries ?? [])];
+    if (waitLocations.length) {
+      if (!activation || !waitLocations.every(({ range }) => {
+        const suffix = (range.start.line + 1) + "_" + (range.start.character + 1) + "_";
+        return Object.entries(evaluation.guardEntryTicks ?? {}).some(([key, resumeTick]) =>
+          (key.startsWith("p" + suffix) || key.startsWith("w" + suffix)) &&
+          BigInt(resumeTick) >= BigInt(tick) && BigInt(resumeTick) <= BigInt(evaluation.tick) &&
+          (evaluation.guardEntryNextOrdinals?.[key] ?? -1) > activation.entry &&
+          evaluation.guardEntryNextOrdinals![key] <= evaluation.ordinal);
+      })) return;
+    } else if (tick !== evaluation.tick ||
+        Object.values(evaluation.guardEntryTicks ?? {}).some(entryTick => entryTick !== evaluation.tick)) return;
+    const matches = [];
+    const qualifications = [];
+    for (const { signal, edge, triggerQualifier } of triggers) {
+      const observation = observations.get(signal);
+      if (observation?.width !== 1 || (edge !== "rising" && edge !== "falling" && edge !== "either")) return;
+      const callbacks = callbacksAt(signal, undefined, tick);
+      let prior = observedBits(previousValue(observation, tick), observation);
+      if (!callbacks || prior === undefined) return;
+      for (const [index, { value, ordinal }] of callbacks.entries()) {
+        if (ordinal >= (activation?.entry ?? evaluation.ordinal)) break;
+        const match = matchesEdge(prior, value, edge);
+        if (match === null) return;
+        if (match && ordinal > (activation?.previousEntry ?? -1)) {
+          if (triggerQualifier === null) return;
+          let waveformSequence: number | undefined;
+          let sequenceMismatch = false;
+          let sequenceOwners: Map<number, string> | undefined;
+          const qualifies = triggerQualifier ? evaluateGuard(triggerQualifier, id => {
+            const operand = observations.get(id);
+            if (!operand) return;
+            const changes = callbacksAt(id, undefined, tick);
+            let bits: string | undefined;
+            if (changes) {
+              const sample = changes.findLast(change => change.ordinal <= ordinal);
+              bits = observedBits(sample?.value ?? previousValue(operand, tick), operand);
+            } else {
+              if (!sequenceOwners) {
+                // Pair the callback to the same clock change before comparing sequence numbers across signals.
+                const clock = sequencedSlot(observation, tick);
+                if (!clock || clock.length !== callbacks.length ||
+                    !clock.every((event, i) => event.value === normalizeBits(callbacks[i].value, observation.width))) return;
+                sequenceOwners = new Map(clock.map(event => [event.sequence, event.id]));
+                waveformSequence = clock[index].sequence;
+              }
+              const slot = sequencedSlot(operand, tick);
+              if (!slot) return;
+              for (const event of slot) {
+                const owner = sequenceOwners.get(event.sequence);
+                if (owner !== undefined && owner !== event.id) {
+                  sequenceMismatch = true;
+                  return;
+                }
+                sequenceOwners.set(event.sequence, event.id);
+              }
+              const sample = slot.findLast(event => event.sequence <= waveformSequence!);
+              bits = observedBits(sample?.value ?? previousValue(operand, tick), operand);
+            }
+            return bits === undefined ? undefined : { bits, width: operand.width, signed: operand.signed, range: operand.range };
+          }) : 1;
+          if (qualifies === undefined || sequenceMismatch) return;
+          if (waveformSequence !== undefined)
+            qualifications.push({ signal, waveformSequence, enabled: qualifies === 1 });
+          if (qualifies !== 1) {
+            prior = value;
+            continue;
+          }
+          const observedEdge = edge === "either" ? (matchesEdge(prior, value, "rising") ? "rising" : "falling") : edge;
+          matches.push({ signal, edge: observedEdge, ordinal });
+        }
+        prior = value;
+      }
+    }
+    return { matches: matches.sort((left, right) => left.ordinal - right.ordinal), activation, qualifications };
+  }
   const rootChanges = observed(
     trace.root,
     rootView?.bit,
@@ -2133,6 +2248,7 @@ export function buildTemporalTrace(
   const heldWrite =
     limits?.changeOrder === undefined &&
     cursorWrite &&
+    "writer" in cursorWrite &&
     rootView &&
     evidence.historyStart !== undefined &&
     BigInt(cursorWrite.tick) >= BigInt(evidence.historyStart) &&
@@ -2142,10 +2258,11 @@ export function buildTemporalTrace(
     valueAtStableTick(rootView, cursorWrite.tick) === cursorWrite.value
       ? cursorWrite
       : undefined;
+  const mixed = cursorWrite && "mixedWrites" in cursorWrite ? cursorWrite : undefined;
   // A clock edge, stable operands and a unique eligible writer can explain a
   // sample even when the destination did not generate a waveform transition.
   const cursorSample = limits?.clockSample?.length && limits.changeOrder === undefined &&
-    !heldWrite && rootView && (!rootView.projected || rootView.bit !== undefined) &&
+    !heldWrite && !mixed && rootView && (!rootView.projected || rootView.bit !== undefined) &&
     evidence.historyEnd === evidence.tick && rootChanges.at(-1)?.tick !== evidence.tick
     ? traceCursorWriters(trace, evidence) : undefined;
   const eligible = cursorSample?.candidates.filter(candidate => candidate.status !== "contradictedByObservations");
@@ -2252,6 +2369,10 @@ export function buildTemporalTrace(
       orderAtTick,
       ...(initialSample ? { initialSample } : {}),
       ...(rootView?.bit === undefined ? {} : { bit: rootView.bit }),
+      ...(tick === mixed?.tick && !initialSample && {
+        recordedWriter: mixed.mixedWrites.find(write =>
+          write.changeOrder === (orderAtTick ?? 1) && write.value === value)?.writer,
+      }),
     });
     if (id === undefined) {
       recordGap({
@@ -2266,6 +2387,24 @@ export function buildTemporalTrace(
       continue;
     }
     rootNodes.push(id);
+  }
+  if (mixed && limits?.changeOrder === undefined) {
+    const present = new Set(rootNodes.flatMap(id => {
+      const node = nodes[id];
+      return node.tick === mixed.tick && node.recordedWriter ? [node.recordedWriter.commitOrdinal] : [];
+    }));
+    if (mixed.mixedWrites.every(write => write.changeOrder === undefined || present.has(write.writer.commitOrdinal))) {
+      for (const { value, writer, changeOrder } of mixed.mixedWrites) {
+        if (changeOrder !== undefined) continue;
+        const id = add(trace.root, { tick: mixed.tick, value, bit: rootView?.bit,
+          executionOnly: true, sameValueWrite: true, recordedWriter: writer });
+        if (id === undefined) {
+          recordGap({ signal: trace.root, bit: rootView?.bit, tick: mixed.tick, value, reason: "nodeBudget" });
+          break;
+        }
+        rootNodes.push(id);
+      }
+    }
   }
   for (let target = 0; target < nodes.length; target++) {
     const event = nodes[target];
@@ -2307,6 +2446,17 @@ export function buildTemporalTrace(
       event.recordedWriter = attribution.writer;
     } else if (attribution && "commitOrdinal" in attribution) {
       event.recordedWriter = attribution;
+    }
+    const evaluation = event.recordedWriter?.evaluation;
+    if (limits?.clockSample?.length && event.signal === trace.root && event.recordedWriter && evaluation) {
+      const assignment = trace.assignments[event.recordedWriter.assignment];
+      const triggers = assignment && triggerCallbacks(assignment, evaluation);
+      if (triggers) {
+        event.recordedTriggerCallbacks = triggers.matches;
+        if (triggers.qualifications.length) event.recordedTriggerQualifications = triggers.qualifications;
+        event.recordedProcessEntry = triggers.activation?.entry;
+        event.recordedProcessEntryTick = triggers.activation?.tick;
+      }
     }
     const traceCandidates =
       event.inferredClockSample
@@ -2381,7 +2531,7 @@ export function buildTemporalTrace(
       const tick = BigInt(sampleTick);
       // A recorded branch entry bounds the trigger time even if a procedural
       // delay separates the trigger from the evaluated write.
-      const triggerTick = Object.values<string>(
+      const triggerTick = event.recordedProcessEntryTick ?? Object.values<string>(
         writer?.evaluation?.guardEntryTicks ?? {},
       ).reduce(
         (earliest, entry) =>
@@ -2886,6 +3036,12 @@ export function buildTemporalTrace(
             evidence.recordedValueCallbacks,
           )
         : undefined;
+      if (event.signal === trace.root && limits?.clockSample?.length && writer && waitCauses?.size) {
+        event.recordedWaitResumes = [...waitCauses].flatMap(([signal, resumes]) =>
+          [...resumes].map(([tick, { evidence }]) => ({
+            signal, tick, callbackOrdinal: evidence.waitResumeCallbackOrdinal,
+          })));
+      }
       const guardBits = new Map<TemporalInput, Set<number>>();
       const guardIndexes = new Set<TemporalInput>();
       if (evaluation?.guardEntryValues) {

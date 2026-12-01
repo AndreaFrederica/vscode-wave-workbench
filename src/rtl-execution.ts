@@ -34,6 +34,7 @@ import {
   vcsCaseEntry,
   vcsCaseCaptureSite,
   vcsCaseSelectorOperands,
+  vcsProcessEntry,
   vcsStandaloneWait,
   vcsWaitEntry,
   vcsWaitOperands,
@@ -84,6 +85,7 @@ export async function vcsExecutionStatements(
   captureOperands = false,
   captureGuards = false,
   captureGuardEntry = false,
+  captureProcessEntries = false,
 ) {
   const target = /^([A-Za-z_$][\w$]*)(?:\[(-?(?:0|[1-9]\d*))\])?$/.exec(signal);
   if (!target)
@@ -735,10 +737,29 @@ export async function vcsExecutionStatements(
       column: offset - starts[operatorLine] + 1,
     };
     const position = process.range.start;
+    let processBody: { begin: typeof source; first: typeof source; wrapEnd?: typeof source } | undefined;
+    if (captureProcessEntries && process.uri === location.uri && process.range.end) {
+      const processStart = starts[position.line] + position.character;
+      const end = process.range.end;
+      const body = code.slice(processStart, starts[end.line] + end.character);
+      const qualified = assignment.triggerResolved === true &&
+        assignment.inputs.some(input => input.triggerQualifier);
+      const entry = vcsProcessEntry(body, qualified);
+      if (entry) {
+        const at = (offset: number) => {
+          offset += processStart;
+          const row = starts.findLastIndex(lineStart => lineStart <= offset);
+          return { file, line: row + 1, column: offset - starts[row] + 1, sha256: hash };
+        };
+        processBody = { begin: at(entry.begin), first: at(entry.first),
+          ...(entry.wrapEnd !== undefined && { wrapEnd: at(entry.wrapEnd) }) };
+      }
+    }
     statements.push({
       kind,
       source,
       operator,
+      ...(processBody && { processBody }),
       ...(targetRange ? { targetRange } : {}),
       ...(arrayElement ? { arrayElement } : {}),
       ...(dynamic ? { targetIndex: dynamic[1] } : {}),
@@ -782,6 +803,28 @@ export async function vcsExecutionStatements(
         }
       : statement;
   });
+}
+
+export function recordedProcessEntries(
+  recording: Awaited<ReturnType<typeof readExecutionEvidence>>,
+  links: ReturnType<typeof linkExecutionAssignments>,
+) {
+  if (recording.waveformMatch !== "verified" || recording.coverage.status !== "complete" || recording.truncated)
+    return;
+  const linked = new Set(links.map(({ ordinal }) => ordinal));
+  const processes = new Map<string, { tick: string; entry: number; previousEntry?: number }>();
+  const activations = new Map<number, { tick: string; entry: number; previousEntry?: number }>();
+  for (const { tick, kind, ordinal, processId } of recording.events) {
+    if (!processId) continue;
+    const current = processes.get(processId);
+    if (kind === "process-trigger") {
+      processes.set(processId, { tick, entry: ordinal,
+        ...(current?.tick === tick && { previousEntry: current.entry }) });
+    } else if (kind === "assignment-evaluated" && current && linked.has(ordinal)) {
+      activations.set(ordinal, current);
+    }
+  }
+  return activations.size ? (ordinal: number) => activations.get(ordinal) : undefined;
 }
 type EventKind =
   | "process-trigger"
@@ -6241,6 +6284,7 @@ export function recordedCursorWrite(
   recording: Awaited<ReturnType<typeof readExecutionEvidence>>,
   links: ReturnType<typeof linkExecutionAssignments>,
   dirtySources?: ReadonlySet<string>,
+  includeMixedSlot = false,
 ): RecordedCursorWrite | undefined {
   const latest = recording.cursor?.latestCommit;
   if (
@@ -6273,6 +6317,14 @@ export function recordedCursorWrite(
   const callbacks = recording.events.filter(({ kind, tick }) =>
     kind === "signal-value-changed" && BigInt(tick) >= selectedTick,
   );
+  if (includeMixedSlot && commits.length > 1 && callbacks.length &&
+      callbacks.every(({ tick }) => tick === selected.tick) &&
+      recording.observationCoverage?.status === "complete" &&
+      BigInt(recording.observationCoverage.start) <= selectedTick &&
+      selectedTick <= BigInt(evidence.historyEnd)) {
+    const mixed = mixedCursorWrites(evidence, root, selected.tick, slot, links, dirtySources);
+    if (mixed) return mixed;
+  }
   const multiple = commits.length > 1;
   if (multiple || selected !== latest || callbacks.length) {
     const coverage = recording.observationCoverage;
@@ -6321,6 +6373,72 @@ export function recordedCursorWrite(
     writer,
     ...(earlierWriters.length ? { earlierWriters } : {}),
   };
+}
+
+function mixedCursorWrites(
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  root: (typeof evidence.observations)[number],
+  tick: string,
+  slot: readonly ResolvedEvent[],
+  links: ReturnType<typeof linkExecutionAssignments>,
+  dirtySources?: ReadonlySet<string>,
+): RecordedCursorWrite | undefined {
+  const whole = root.projected ? evidence.wholeRoot : root;
+  if (!whole || whole.historyTruncated || root.historyTruncated || whole.real ||
+      whole.signal !== root.signal || (root.projected && root.bit === undefined)) return;
+  const prior = whole.history.findLast(sample => BigInt(sample.tick) < BigInt(tick)) ?? whole.initial;
+  if (!prior || BigInt(prior.tick) >= BigInt(tick)) return;
+  let previous = normalizeBits(prior.value, whole.width);
+  if (!previous) return;
+
+  const waveformValues: (string | undefined)[] = [];
+  let settled = previous;
+  for (const sample of whole.history) {
+    if (sample.tick !== tick) continue;
+    const value = normalizeBits(sample.value, whole.width);
+    if (!value) return;
+    if (value !== settled) waveformValues.push(value);
+    settled = value;
+  }
+  const callbacks = slot.filter(({ kind }) => kind === "signal-value-changed");
+  if (callbacks.length !== waveformValues.length ||
+      callbacks.some((callback, index) => normalizeBits(callback.value, whole.width) !== waveformValues[index])) return;
+  const evaluations = new Map(slot.filter(({ kind }) => kind === "assignment-evaluated").map(event => [event.ordinal, event]));
+  const assignments = new Map(links.map(({ ordinal, assignment }) => [ordinal, assignment]));
+  const commits = slot.filter(({ kind }) => kind === "assignment-committed");
+  if (slot.some(({ kind }) => kind === "assignment-unobserved") ||
+      !verifiedLiveOperandOutcomes(slot, evaluations, assignments)) return;
+
+  const project = (value: string) => root.bit === undefined ? value :
+    sliceTraceBits(value, whole.range, root.bit, root.bit);
+  let callbackIndex = 0;
+  let changeOrder = 0;
+  const mixedWrites = [];
+  for (const [index, commit] of commits.entries()) {
+    const evaluation = evaluations.get(commit.evaluationOrdinal!);
+    const assignment = assignments.get(commit.ordinal);
+    if (!evaluation || assignment === undefined) return;
+    const value = applyWholeCommit(commit, whole.width, whole.range, previous);
+    if (!value) return;
+    if (value !== previous) {
+      const callback = callbacks[callbackIndex++];
+      const priorCommit = commits[index - 1];
+      const nextCommit = commits[index + 1];
+      if (!callback || normalizeBits(callback.value, whole.width) !== value ||
+          callback.ordinal <= Math.max(evaluation.ordinal, priorCommit?.ordinal ?? -1) ||
+          (nextCommit && callback.ordinal >= nextCommit.ordinal) ||
+          (commit.valueChangeOrdinal !== undefined && commit.valueChangeOrdinal !== callback.ordinal)) return;
+    } else if (commit.valueChangeOrdinal !== undefined) return;
+    const before = project(previous);
+    const after = project(value);
+    if (before === undefined || after === undefined) return;
+    previous = value;
+    if (!unobservedWriteMayAffect(commit.targetRange, root.bit)) continue;
+    mixedWrites.push({ value: after, writer: recordedWriter(assignment, commit.ordinal, commit, evaluation, dirtySources),
+      ...(after !== before && { changeOrder: ++changeOrder }) });
+  }
+  if (callbackIndex === callbacks.length && previous === settled && changeOrder > 0 && changeOrder < mixedWrites.length)
+    return { tick, mixedWrites };
 }
 
 export function recordedOperandHistory(

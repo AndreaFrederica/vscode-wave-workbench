@@ -2597,6 +2597,7 @@ export function registerWaveCommands(
           }
         }
         let changeOrder: number | undefined;
+        const changes: { label: string; order: number }[] = [];
         if (signal?.supported && !signal.real && !signal.text && viewer.meta.supportsOrderedHistory &&
             BigInt(observationTick) > BigInt(viewer.meta.start)) {
           const events = await orderedWaveEvents(viewer, signal, observationTick, AbortSignal.timeout(30000));
@@ -2607,7 +2608,6 @@ export function registerWaveCommands(
             if (viewer.disposed) return;
             let previous = selectBit(digitalValue(prior, { ...signal, bitOffset: undefined }));
             const values = events.changes.map(event => selectBit(event.value));
-            const changes: { label: string; order: number }[] = [];
             if (previous !== undefined && values.every(value => value !== undefined)) {
               for (const value of values) {
                 if (value === previous) continue;
@@ -2616,34 +2616,78 @@ export function registerWaveCommands(
                 previous = value;
               }
             }
-            if (changes.length) {
-              const choice = await vscode.window.showQuickPick<vscode.QuickPickItem & { order?: number }>([
-                { label: "Automatic sample" },
-                ...changes,
-              ], { title: "Clock crossing destination change" });
-              if (!choice || viewer.disposed) return;
-              changeOrder = choice.order;
-            }
           }
         }
-        const observation = await vscode.window.withProgress(
+        const pickChange = () => vscode.window.showQuickPick<vscode.QuickPickItem & { order?: number }>([
+          { label: "Automatic sample" },
+          ...changes,
+        ], { title: "Clock crossing destination change" });
+        if (!executionLog && changes.length) {
+          const choice = await pickChange();
+          if (!choice || viewer.disposed) return;
+          changeOrder = choice.order;
+        }
+        const readTrace = () => vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: "Tracing clock crossing", cancellable: true },
           async (_progress, token) => {
             const controller = new AbortController();
             const subscription = token.onCancellationRequested(() => controller.abort());
             try {
-              const trace = await traceContext(viewer, {
+              return await traceContext(viewer, {
                 signal: clockObservationSignal(destination, bit, coordinates), tick: observationTick, changeOrder,
                 historyStart: "auto", output: "trace", executionLog,
                 clockSample: destinationClockEdges(result, destination),
               }, controller.signal) as ClockTrace;
-              return observeClockCrossings(result, destination, source, trace, controller.signal, target.crossing);
             } finally {
               subscription.dispose();
             }
           },
         );
+        const trace = await readTrace();
         if (viewer.disposed) return;
+        let observation = observeClockCrossings(result, destination, source, trace, AbortSignal.timeout(30000), target.crossing);
+        type RecordedWrite = NonNullable<Extract<typeof observation, { coverage: unknown }>["recordedWrite"]>;
+        const describeTriggers = (write: RecordedWrite) => {
+          const processEntry = write.processEntryOrdinal === undefined ? "" : " · Process entry #" + write.processEntryOrdinal +
+            (write.processEntryTick !== undefined && write.processEntryTick !== write.evaluationTick ? " @" + write.processEntryTick : "");
+          const waitResumes = (write.waitResumes ?? []).map(({ signal, tick, callbackOrdinal }) =>
+            " · Wait resumed on " + signal + " @" + tick + (callbackOrdinal === undefined ? "" : " · Callback #" + callbackOrdinal)).join("");
+          const qualifiers = (write.qualifierWaveform ?? []).map(({ signal, waveformSequence, enabled }) =>
+            " · " + signal + " " + (enabled ? "enabled" : "masked") + " by iff at FSDB sequence #" + waveformSequence).join("");
+          if (write.selectedTrigger) {
+            const { signal, edge, callbackOrdinal } = write.selectedTrigger;
+            return signal + " " + edge + " · Trigger callback #" + callbackOrdinal + processEntry + waitResumes + qualifiers;
+          }
+          if (write.triggerCandidates?.length)
+            return "Possible triggers · " + write.triggerCandidates.map(({ signal, edge }) => signal + " " + edge).join(", ") + processEntry + waitResumes + qualifiers;
+          return (write.captureClock ? write.captureClock.clock + " " + write.captureClock.edge : "") + waitResumes + qualifiers;
+        };
+        if ("recordedWrites" in observation && observation.recordedWrites) {
+          const write = await vscode.window.showQuickPick(observation.recordedWrites.map(recorded => ({
+            label: "Execution commit #" + recorded.commitOrdinal,
+            description: vscode.workspace.asRelativePath(vscode.Uri.parse(recorded.location.uri)) +
+              ":" + (recorded.location.range.start.line + 1),
+            detail: [
+              ("sameValueWrite" in recorded ? "Same-value write" : "Waveform change #" + recorded.changeOrder) +
+                " · " + recorded.value?.toUpperCase(),
+              describeTriggers(recorded),
+            ].filter(Boolean).join(" · "),
+            commitOrdinal: recorded.commitOrdinal,
+          })), { title: "Clock crossing destination write", matchOnDescription: true, matchOnDetail: true });
+          if (!write || viewer.disposed) return;
+          observation = observeClockCrossings(result, destination, undefined, trace, AbortSignal.timeout(30000),
+            undefined, write.commitOrdinal);
+        } else if (executionLog && changes.length) {
+          const choice = await pickChange();
+          if (!choice || viewer.disposed) return;
+          changeOrder = choice.order;
+          if (changeOrder !== undefined) {
+            const selectedTrace = await readTrace();
+            if (viewer.disposed) return;
+            observation = observeClockCrossings(result, destination, source, selectedTrace,
+              AbortSignal.timeout(30000), target.crossing);
+          }
+        }
         const status = {
           consistentWithObservations: "Consistent with waveform observations",
           possible: "Possible path with incomplete evidence",
@@ -2662,11 +2706,14 @@ export function registerWaveCommands(
         const triState = "triState" in observation ? observation.triState : undefined;
         const capture = "captureWrite" in observation ? observation.captureWrite : undefined;
         const recorded = "recordedWrite" in observation ? observation.recordedWrite : undefined;
+        const recordedTriggers = recorded && describeTriggers(recorded);
         observedWrite = recorded?.location ?? capture?.location;
         const strengthNames = ["highz", "weak", "pull", "strong", "supply"];
-        const selected = await vscode.window.showQuickPick(observation.crossings.map(crossing => ({
+        const observedCrossings = observation.crossings.filter(crossing => crossing.status !== "unobserved");
+        const selected = await vscode.window.showQuickPick(
+          (recorded && observedCrossings.length ? observedCrossings : observation.crossings).map(crossing => ({
           label: observation.heldAtClockEdge ? "Destination held at this clock edge" : status[crossing.status],
-          description: source + " → " + destination +
+          description: crossing.source + " → " + destination +
             (coordinates ?? (bit === undefined ? [] : [bit])).map(index => "[" + index + "]").join(""),
           detail: "Cursor " + observationTick +
             (changeOrder === undefined ? "" : " · Change " + changeOrder) +
@@ -2678,8 +2725,11 @@ export function registerWaveCommands(
               : "") +
             (capture ? " · " + capture.clock + " " + capture.edge + " edge #" + capture.order +
               (capture.waveformSequence ? " · FSDB sequence " + capture.waveformSequence.clock +
-                " → " + capture.waveformSequence.destination : "") : "") +
+                " → " + capture.waveformSequence.destination : "") +
+              (capture.qualifierWaveform ?? []).map(({ clock, sequence, enabled }) =>
+                " · " + clock + " " + (enabled ? "enabled" : "masked") + " by iff at FSDB sequence #" + sequence).join("") : "") +
             (recorded ? " · Execution commit #" + recorded.commitOrdinal +
+              (recordedTriggers ? " · " + recordedTriggers : "") +
               (recorded.evaluationOrdinal === undefined ? "" : " · Evaluated @" + recorded.evaluationTick +
                 " #" + recorded.evaluationOrdinal) : "") +
             (triState ? " · " + triStateStatus[triState.state] + " @" + triState.tick + " · " +

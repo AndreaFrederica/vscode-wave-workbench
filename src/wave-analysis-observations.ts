@@ -43,6 +43,7 @@ import {
   readExecutionEvidenceBatch,
   reachedWriteEvents,
   recordedCursorWrite,
+  recordedProcessEntries,
   recordedOperandHistory,
   recordedWriters,
   resolveStatementTargets,
@@ -343,11 +344,17 @@ export function createAnalysisObservations<V extends AnalysisView>(
           )
         : [],
     );
-    if (readRecording && temporalTrace)
-      for (const assignment of trace.assignments)
-        for (const input of assignment.inputs)
-          if (input.kind === "data" && !input.hierarchical)
-            sampled.add(input.signal);
+    if (readRecording && temporalTrace) {
+      for (const assignment of trace.assignments) {
+        const captureTriggers = limits?.clockSample?.length && assignment.targets.includes(trace.root);
+        const captureControls = captureTriggers &&
+          (assignment.waitPredicates?.length || assignment.inputs.some(input => input.triggerQualifier));
+        for (const input of assignment.inputs) {
+          if (!input.hierarchical && (input.kind === "data" || captureTriggers && input.kind === "trigger" ||
+              captureControls && input.kind === "control")) sampled.add(input.signal);
+        }
+      }
+    }
     const selected: {
       id: number;
       instance: string;
@@ -494,6 +501,8 @@ export function createAnalysisObservations<V extends AnalysisView>(
             rootWord,
           )
         : undefined;
+    const processEntries = limits?.clockSample?.length && design instanceof KdbSession &&
+      execution && executionAssignments ? recordedProcessEntries(execution, executionAssignments) : undefined;
     const upstreamRecordings = upstream.flatMap((recording, index) => {
       if (
         !recording.coverage.declared &&
@@ -683,6 +692,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
         !recording ||
         recording.waveformMatch !== "verified" ||
         recording.observationCoverage?.status !== "complete" ||
+        recording.truncated ||
         BigInt(tick) < BigInt(recording.start) ||
         BigInt(tick) > BigInt(recording.end)
       )
@@ -800,13 +810,14 @@ export function createAnalysisObservations<V extends AnalysisView>(
       bit,
     ) => operandHistories.get(id)?.(tick, ordinal, value, bit);
     const cursorWrite =
-      execution && executionAssignments && limits?.changeOrder === undefined
+      execution && executionAssignments && (limits?.changeOrder === undefined || limits?.clockSample?.length)
         ? recordedCursorWrite(
             trace,
             evidence,
             execution,
             executionAssignments,
             dirtySources,
+            !!limits?.clockSample?.length,
           )
         : liveCursorWrite;
     const callbackDriven =
@@ -825,7 +836,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
     )
       temporalTrace = buildObservedTrace(
         trace,
-        { ...evidence, recordedValueCallbacks },
+        { ...evidence, recordedValueCallbacks, recordedProcessEntries: processEntries },
         undefined,
         expandReachable,
         operandHistory,
@@ -905,7 +916,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
           components.set(key, component);
         temporalTrace = buildObservedTrace(
           trace,
-          { ...evidence, recordedValueCallbacks },
+          { ...evidence, recordedValueCallbacks, recordedProcessEntries: processEntries },
           attributed,
           expandReachable,
           operandHistory,

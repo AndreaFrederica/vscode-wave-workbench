@@ -141,6 +141,7 @@ export interface VideTrace {
       signal: number;
       kind: "data" | "control" | "trigger";
       edge: "rising" | "falling" | "either" | "change" | null;
+      triggerQualifier?: GuardExpression | null;
       location: Location;
       hierarchical?: boolean;
       byteColumn?: number;

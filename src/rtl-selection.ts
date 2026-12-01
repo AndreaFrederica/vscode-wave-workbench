@@ -242,6 +242,44 @@ export function vcsGuardEntry(
 
 const caseHeader = /^\s*(?:(?:unique0?|priority)\s+)?case[xz]?\s*\(/;
 
+const processBlock = /^begin\b(?:\s*:\s*[A-Za-z_][\w$]*\b)?\s+/;
+const processDeclaration = /^(?:(?:automatic|static|const|var)\s+)*(?:bit|logic|reg|byte|shortint|int|longint|integer|time)\b[^;]*;\s*/;
+const processStatement = /^(?:(?:if|wait)\s*\(|(?:(?:unique0?|priority)\s+)?case[xz]?\s*\(|[A-Za-z_][\w$]*(?:\s*\[[^;]+?\])*\s*(?:<=|=(?!=)))/;
+
+export function vcsProcessBlockEntry(code: string) {
+  const block = processBlock.exec(code);
+  if (!block) return;
+  let first = block[0].length;
+  for (let declaration = processDeclaration.exec(code.slice(first)); declaration;
+      declaration = processDeclaration.exec(code.slice(first)))
+    first += declaration[0].length;
+  return first;
+}
+
+export function vcsProcessEntry(code: string, qualifiedEvent = false) {
+  const header = /^(?:always|always_ff)\s*@\s*\(/.exec(code);
+  if (!header) return;
+  let depth = 1;
+  let afterEvent = header[0].length;
+  for (; afterEvent < code.length && depth; afterEvent++) {
+    if (code[afterEvent] === "(") depth++;
+    if (code[afterEvent] === ")") depth--;
+  }
+  const event = code.slice(header[0].length, afterEvent - 1).replace(/[()]/g, " ");
+  if (depth || (qualifiedEvent
+    ? !/^\s*(?:posedge|negedge|edge)\s+[A-Za-z_][\w$]*\b[^;@`]*\biff\b/.test(event)
+    : !/^\s*(?:(?:posedge|negedge|edge)\s+[A-Za-z_][\w$]*\s*(?:or\b|,)\s*)*(?:posedge|negedge|edge)\s+[A-Za-z_][\w$]*\s*$/.test(event)))
+    return;
+  const begin = afterEvent + /^\s*/.exec(code.slice(afterEvent))![0].length;
+  const body = code.slice(begin);
+  if (/\b(?:fork|join_none|join_any)\b|`/.test(body)) return;
+  const block = vcsProcessBlockEntry(body);
+  const first = begin + (block ?? 0);
+  if (!processStatement.test(code.slice(first))) return;
+  if (block !== undefined) return { begin, first };
+  if (/(?:;|\bend)\s*$/.test(body)) return { begin, first, wrapEnd: code.trimEnd().length };
+}
+
 export function vcsCaseCaptureSite(
   code: string, selector: number, scope: number, end: number, assignment: number,
   predicates: { from: number; to: number }[] = [],

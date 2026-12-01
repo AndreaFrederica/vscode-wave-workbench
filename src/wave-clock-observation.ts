@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { declaredSignalName, traceSignalScope, type VideTrace } from "./rtl-trace";
-import { matchesObservedClockTrigger } from "./rtl-trace-candidates";
+import { matchesObservedClockTrigger, observeTrigger, stableOperand } from "./rtl-trace-candidates";
 import type { ObservedContext } from "./wave-analysis-observations";
 import type { applyClockSdc } from "./wave-clock-sdc";
 import { clockCaptureWrite, sampleClockTriState } from "./wave-clock-tristate";
@@ -9,6 +9,18 @@ import { comparisonSelection, coordinateEndpoint } from "./wave-compare-project"
 
 type ClockReport = ReturnType<typeof applyClockSdc>;
 export type ClockTrace = VideTrace & Pick<ObservedContext, "context">;
+type ClockEdge = ReturnType<typeof destinationClockEdges>[number];
+type ClockNode = NonNullable<NonNullable<ClockTrace["context"]>["temporalTrace"]>["nodes"][number];
+type ObservedTrigger = { signal: string; edge: ClockEdge["edge"]; callbackOrdinal?: number };
+type RecordedTriggerEvidence = {
+  captureClock?: ClockEdge;
+  selectedTrigger?: ObservedTrigger;
+  triggerEvidence?: "orderedCallbacks" | "waveformCandidates";
+  triggerCandidates?: ObservedTrigger[];
+  processEntryOrdinal?: number;
+  processEntryTick?: string;
+  qualifierWaveform?: { signal: string; waveformSequence: number; enabled: boolean }[];
+};
 
 export function clockObservationSignal(destination: string, bit?: number, coordinates?: number[]) {
   if (coordinates) return coordinateEndpoint(destination, undefined, [coordinates]);
@@ -17,8 +29,60 @@ export function clockObservationSignal(destination: string, bit?: number, coordi
 
 export function destinationClockEdges(report: ClockReport, destination: string) {
   return report.domains.flatMap(({ clock, edge, members }) =>
-    (edge === "rising" || edge === "falling") && members.some(member => member.signal === destination)
+    (edge === "rising" || edge === "falling" || edge === "either") && members.some(member => member.signal === destination)
       ? [{ clock, edge }] : []);
+}
+
+function recordedCaptureTriggers(
+  trace: ClockTrace,
+  assignment: VideTrace["assignments"][number],
+  node: ClockNode,
+  clocks: ClockEdge[],
+): RecordedTriggerEvidence {
+  const inputs = assignment.inputs.filter(input => input.kind === "trigger");
+  const endpoint = (id: number, edge: typeof inputs[number]["edge"]) => {
+    if (edge !== "rising" && edge !== "falling" && edge !== "either") return;
+    const declaration = trace.signals.find(signal => signal.id === id);
+    if (!declaration) return;
+    const scope = traceSignalScope(declaration);
+    const name = declaredSignalName(declaration.name);
+    return { signal: scope ? scope + "." + name : name, edge };
+  };
+  const clockOf = (edge: ReturnType<typeof endpoint>) =>
+    edge && clocks.find(clock => clock.clock === edge.signal &&
+      (clock.edge === edge.edge || clock.edge === "either"));
+  const ordered = node.recordedTriggerCallbacks;
+  if (ordered) {
+    const triggerCandidates = ordered.flatMap(({ signal, edge, ordinal }) => {
+      const event = endpoint(signal, edge);
+      return event ? [{ ...event, callbackOrdinal: ordinal }] : [];
+    });
+    const selectedTrigger = triggerCandidates.length === 1 ? triggerCandidates[0] : undefined;
+    const qualifierWaveform = node.recordedTriggerQualifications?.flatMap(({ signal, waveformSequence, enabled }) => {
+      const event = endpoint(signal, "either");
+      return event ? [{ signal: event.signal, waveformSequence, enabled }] : [];
+    });
+    return { triggerEvidence: "orderedCallbacks" as const, triggerCandidates, selectedTrigger,
+      processEntryOrdinal: node.recordedProcessEntry,
+      processEntryTick: node.recordedProcessEntryTick,
+      ...(qualifierWaveform?.length && { qualifierWaveform }),
+      captureClock: clockOf(selectedTrigger) };
+  }
+  if (inputs.length === 1)
+    return { captureClock: clockOf(endpoint(inputs[0].signal, inputs[0].edge)) };
+
+  const evaluationTick = node.recordedWriter?.evaluation?.tick;
+  if (!evaluationTick || inputs.length < 2 || assignment.triggerResolved === false ||
+      assignment.waitEntries?.length || assignment.standaloneWaitEntries?.length) return {};
+  const triggerCandidates = inputs.flatMap(input => {
+    const sample = trace.context?.observations.find(row => row.signal === input.signal);
+    const event = endpoint(input.signal, input.edge);
+    if (!event || !observeTrigger({ ...input, triggerQualifier: undefined }, sample, evaluationTick).match) return [];
+    const qualifies = observeTrigger(input, sample, evaluationTick, id =>
+      stableOperand(trace.context?.observations.find(row => row.signal === id), evaluationTick)).match;
+    return qualifies === false ? [] : [event];
+  });
+  return triggerCandidates.length ? { triggerEvidence: "waveformCandidates" as const, triggerCandidates } : {};
 }
 
 export function observeClockCrossings(
@@ -28,6 +92,7 @@ export function observeClockCrossings(
   trace: ClockTrace,
   operation: AbortSignal,
   domains?: { from: string; to: string },
+  commitOrdinal?: number,
 ) {
   const crossings = report.crossings.filter(crossing =>
     crossing.destination === destination && (source === undefined || crossing.source === source) &&
@@ -35,10 +100,49 @@ export function observeClockCrossings(
   const context = trace.context;
   const graph = context?.temporalTrace;
   const selection = context?.selectedTransition;
-  const anchor = graph?.nodes.findIndex(node => node.signal === trace.root &&
-    (!selection || node.tick === selection.tick && (node.orderAtTick ?? 1) === selection.orderAtTick)) ?? -1;
-  const cursorWriters = context?.cursorWriters;
   const clocks = destinationClockEdges(report, destination);
+  const defaultAnchor = graph?.nodes.findIndex(node => node.signal === trace.root &&
+    (!selection || node.tick === selection.tick && (node.orderAtTick ?? 1) === selection.orderAtTick)) ?? -1;
+  const defaultSample = graph?.nodes[defaultAnchor];
+  const slot = graph && defaultSample && (graph.rootNodes ?? [defaultAnchor]).filter(index =>
+    graph.nodes[index].tick === defaultSample.tick);
+  const hasExecutionEvidence = slot && graph && slot.some(index => {
+    const node = graph.nodes[index];
+    return node.sameValueWrite || node.recordedProcessEntry !== undefined || node.recordedWaitResumes?.length;
+  });
+  const writes = slot && graph && (hasExecutionEvidence || selection)
+    ? slot.flatMap(index => {
+      const node = graph.nodes[index];
+      const recorded = node.recordedWriter;
+      if (node.sampleOnly || node.initialSample || !recorded) return [];
+      const assignment = trace.assignments[recorded.assignment];
+      if (assignment?.kind !== "nonblocking" && assignment?.kind !== "blocking") return [];
+      const { evaluation } = recorded;
+      return [{ index, assignment: recorded.assignment, details: {
+        commitOrdinal: recorded.commitOrdinal,
+        location: assignment.location,
+        value: node.value,
+        ...(node.sameValueWrite ? { sameValueWrite: true as const } : { changeOrder: node.orderAtTick ?? 1 }),
+        ...recordedCaptureTriggers(trace, assignment, node, clocks),
+        ...(node.recordedWaitResumes?.length && { waitResumes: node.recordedWaitResumes.flatMap(resume => {
+          const declaration = trace.signals.find(signal => signal.id === resume.signal);
+          if (!declaration) return [];
+          const scope = traceSignalScope(declaration);
+          const name = declaredSignalName(declaration.name);
+          return [{ ...resume, signal: scope ? scope + "." + name : name }];
+        }) }),
+        ...(evaluation && { evaluationTick: evaluation.tick, evaluationOrdinal: evaluation.ordinal }),
+      } }];
+    }).sort((a, b) => a.details.commitOrdinal - b.details.commitOrdinal)
+    : [];
+  const selectedWrite = commitOrdinal === undefined
+    ? selection ? writes.find(write => write.index === defaultAnchor) : writes.at(-1)
+    : writes.find(write => write.details.commitOrdinal === commitOrdinal);
+  if (commitOrdinal !== undefined && !selectedWrite)
+    throw Error("No recorded destination write with commit ordinal " + commitOrdinal +
+      " was found for this observation.");
+  const anchor = selectedWrite?.index ?? defaultAnchor;
+  const cursorWriters = context?.cursorWriters;
   const heldAtClockEdge = !selection && graph?.nodes[anchor]?.tick !== context?.tick &&
     cursorWriters?.candidateStatus === "writersExcluded" && cursorWriters.candidates.some(candidate =>
       matchesObservedClockTrigger(trace.signals, candidate.triggers, clocks));
@@ -66,14 +170,7 @@ export function observeClockCrossings(
   const storage = new Set(report.domains.flatMap(domain => domain.members.map(member => member.signal)));
   const observed = graph.nodes[anchor];
   const capture = context && clockCaptureWrite(trace, context, observed);
-  const recorded = observed.executionOnly && observed.sameValueWrite ? observed.recordedWriter : undefined;
-  const recordedAssignment = recorded && trace.assignments[recorded.assignment];
-  const recordedWrite = recorded && recordedAssignment?.kind === "nonblocking" && {
-    commitOrdinal: recorded.commitOrdinal,
-    location: recordedAssignment.location,
-    ...(recorded.evaluation && { evaluationTick: recorded.evaluation.tick, evaluationOrdinal: recorded.evaluation.ordinal }),
-  };
-  const writer = recordedWrite ? recorded!.assignment : capture?.assignment;
+  const writer = selectedWrite?.assignment ?? capture?.assignment;
   const incoming = new Map<number, typeof graph.edges>();
   for (const edge of graph.edges) {
     if (edge.kind === "trigger" || writer !== undefined && edge.target === anchor &&
@@ -106,7 +203,7 @@ export function observeClockCrossings(
   const consistent = walk(false);
   const possible = walk(true);
   const triState = context && sampleClockTriState(trace, context, graph, anchor, operation, capture);
-  const captureEdge = capture?.captureEdge;
+  const captureEdge = selectedWrite?.details.captureClock ?? capture?.captureEdge;
   return {
     destination,
     observationTick: context?.tick,
@@ -122,11 +219,14 @@ export function observeClockCrossings(
     },
     coverage: graph.coverage,
     ...(capture && { captureWrite: { ...capture.captureEdge, location: capture.location } }),
-    ...(recordedWrite && { recordedWrite }),
+    ...(selectedWrite && { recordedWrite: selectedWrite.details }),
+    ...(writes.length > 1 && { recordedWrites: writes.map(write => write.details) }),
     ...(triState && { triState: triState.evidence }),
     crossings: crossings.map(crossing => {
       const domain = captureEdge && report.domains.find(domain => domain.id === crossing.to);
-      if (domain && captureEdge && (domain.clock !== captureEdge.clock || domain.edge !== captureEdge.edge))
+      if ((selectedWrite?.details.selectedTrigger && !selectedWrite.details.captureClock) ||
+          (domain && captureEdge && (domain.clock !== captureEdge.clock ||
+            (domain.edge !== captureEdge.edge && domain.edge !== "either"))))
         return { ...crossing, status: "unobserved" as const };
       const sampledRoute = triState?.route(crossing.path);
       if (sampledRoute) return {

@@ -8450,3 +8450,113 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **剩余覆盖。** 同 tick 内多个同值提交的交互选择及其他执行记录布局仍待核对。
 
 类型检查、构建和 129 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-recorded-write-974` 的 `verified.jsonl`、`desktop/verified-bit-0.json`、`packed/verified-bit-0.json`、`verdi/oracle.log`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 975
+
+- [x] **选择同 tick 内的同值提交。** `wave_clock_domains` 的 `observation.recordedWrites` 按执行序号列出可选提交，重查时传入 `observation.commitOrdinal` 和匹配的执行记录。自动查询沿用最后一次提交。14 ns 的两次写回均为 1。提交 6 追到 `capture_a` 和 `left_q`，提交 8 追到 `capture_b` 和 `right_q`。15 ns 仍可选择 14 ns 的提交。错误序号、超出该观察点的提交，以及同时指定录波变化序号的请求均报错。
+- [x] **VS Code 和仿真器对照。** VNC 实测两条提交分别跳到第 12、13 行。VCS 原始和插探针的 FSDB 在六条 RTL 信号上有相同的逐信号值历史，接收值最后一次变化在 4 ns。Verilator 5.054 的 VCD 同样在 4 ns 录得后续保持的值。Verdi Temporal Flow 的 14 ns 活动扇入同时列出两个捕获时钟和两个数据源，导出的接收游标在 4 ns。14 ns 的逐次提交以 VCS 执行探针为证据。
+- [ ] **剩余覆盖。** 多条赋值落在同一 NBA 调度阶段的对照中，探针记录两次求值、一次未观测赋值和一次确认提交。当前选择器只列出有提交证据的写入。同 tick 内可见变化与同值提交混合的选择，以及带多个触发输入的写入时钟归因仍待验收。
+
+夹具为 `test/fixtures/trace/clock_recorded_writes_tb.sv`。用其原始 KDB 对 `capture_q` 生成带操作数的执行映射，使用 `generate-vcs-nba` 构建探针并覆盖两个写入进程。封存执行记录后，将 `WAVE_TEST_VCS_CLOCK_RECORDED_WRITES` 指向含 `run.waveproj` 和 `sealed.jsonl` 的录制目录。类型检查、构建和 130 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-recorded-writes-975-NSR2kl` 的 `recording/verified.jsonl`、`recording/raw.jsonl`、`coalesced/recording/raw.jsonl`、`waveform-equivalence.log`、`desktop/verified.json`、`verilator/responses.jsonl`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 976
+
+- [x] **同一 tick 内选择可见变化和同值写回。** MCP 和 VS Code 在执行记录与波形一致时，把两类提交按执行序号列在同一处。14 ns 的提交 9 写出可见的 0，提交 11 保持 0。24 ns 的提交 14 保持 0，提交 17 写出可见的 1。自动查询选最后一次提交，显式变化序号仍可直接查录波中的变化。15 ns 和 25 ns 查询也能选择上一 tick 的写入。
+- [x] **桌面对照。** VNC 在 14 ns 和 24 ns 分别选择了两类提交，两次左路写入跳到第 13 行，两次右路写入跳到第 14 行。VCS 原始与插探针的 FSDB 在六条相关 RTL 信号上的值历史一致。Verilator 5.054 VCD 在 4、14、24 ns 记录相同的接收值变化。Verdi Temporal Flow 在 14、24 ns 的活动扇入均列出两个捕获时钟和两个数据源。逐次提交以匹配的 VCS 执行记录验证。
+- [ ] **剩余覆盖。** 混合提交当前要求完整的目标写入及回调记录，并需要可读的槽前值和一致的槽内历史。带多个触发输入的写入时钟归因、记录缺失时的回放以及不同打包布局仍需核对。
+
+夹具为 `test/fixtures/trace/clock_mixed_recorded_writes_tb.sv`，使用批次 975 的探针生成方法覆盖两个 `capture_q` 写入进程。将 `WAVE_TEST_VCS_CLOCK_MIXED_RECORDED_WRITES` 指向含 `run.waveproj` 和 `sealed.jsonl` 的录制目录。类型检查、构建和 131 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-mixed-writes-976-2XibVe` 的 `recording/responses.jsonl`、`waveform-equivalence.log`、`desktop/verified.json`、`desktop-24/verified.json`、`verdi/signals-{14,24}.rc`、`verilator/compare-responses.jsonl` 和 `focused.log`。
+
+### 长期对齐批次 977
+
+- [x] **带异步复位的捕获归因。** MCP 和 VS Code 使用与波形匹配的触发回调及赋值求值序号。14 ns 的提交 10 追到捕获时钟上升沿回调 7。24 ns 的提交 18 在求值 16 之后才出现复位下降沿回调 17，因此归到捕获时钟上升沿回调 15。44 ns 的提交 36 唯一匹配复位下降沿回调 33，结果显示复位触发并保留复位赋值的源码位置。
+- [x] **保留无法唯一归因的边沿。** 34 ns 的时钟与复位边沿均先于同一次求值，输出保留两个有序候选。移除回调采集后的独立 VCS 录制仍返回波形候选。VNC 在 24 ns 验证了回调 15 和后续复位写入的候选提示，分别跳到第 15、14 行。
+- [x] **两种仿真器及 Verdi 对照。** VCS 原始与插探针的 FSDB 在七条相关 RTL 信号上的单路值历史一致，接收值在 4 ns 后保持为 1。Verilator 5.054 VCD 也记录该保持值。Verdi Temporal Flow 的 24、34、44 ns 活动扇入均列出两个捕获时钟和复位信号。逐次触发的顺序以 VCS 执行回调验证。
+- [ ] **剩余覆盖。** 当同一进程在同一 tick 内重复执行时，现有逻辑保留求值前所有符合的边沿。按单次进程激活进一步缩小范围，以及带等待和更复杂触发条件的归因仍待核对。
+
+夹具为 `test/fixtures/trace/clock_recorded_triggers_tb.sv`，探针覆盖三个赋值点所属的两个写入进程。完整录制监视目标、左右源、两个捕获时钟和复位，另用相同二进制录制仅监视目标和数据源的对照。将 `WAVE_TEST_VCS_CLOCK_RECORDED_TRIGGERS` 指向同时包含 `recording` 和 `no-trigger-log` 的目录。证据见 `/tmp/ww-cdc-triggers-977-FFLeKf` 的 `recording/responses.jsonl`、`no-trigger-log/responses.jsonl`、`desktop/verified.json`、`waveform-equivalence.log`、`verdi/signals-{24,34,44}.rc` 和 `verilator/responses.jsonl`。
+
+类型检查、构建和 132 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-triggers-977-FFLeKf/focused.log`。
+
+### 长期对齐批次 978
+
+- [x] **按进程入口区分同 tick 的重复激活。** VCS 执行映射的 `captureProcessEntries` 为可识别的边沿过程块生成入口探针。CDC 查询用同一进程的相邻入口限定触发回调。24 ns 的提交 22 对应时钟回调 18 和入口 19，提交 25 对应复位回调 21 和入口 23。25 ns 查询也能选中此前的复位写入。14 ns 的两个独立进程各保留自己的回调和入口。
+- [x] **同一次激活中的竞争边沿。** 34 ns 的时钟回调 28 和复位回调 29 都先于同一入口 30。Workbench 保留两条候选。VNC 在 24 ns 验证了两条精确触发提示、进程入口序号和对应的 RTL 跳转。
+- [x] **原版和仿真器对照。** VCS 原始与插探针 FSDB 在七条相关 RTL 信号上的逐信号历史一致，接收值从 4 ns 保持为 1。Verilator 5.054 VCD 也记录该保持值。Verdi Temporal Flow 在 24、34 ns 的活动扇入列出捕获时钟和复位。进程入口及其前后的触发顺序由 VCS 探针和信号回调共同验证。
+- [ ] **剩余覆盖。** 入口探针目前覆盖以普通 `begin` 块包围的简单边沿过程，且块首语句可安全插入探针。单语句过程、并行分支、复杂触发和跨等待的激活归因仍待验收。
+
+夹具为 `test/fixtures/trace/clock_recorded_process_tb.sv`。生成执行映射时启用 `captureProcessEntries`，其余步骤同批次 977 的完整录制。将 `WAVE_TEST_VCS_CLOCK_RECORDED_PROCESSES` 指向同时包含 `base` 和 `recording` 的目录。证据见 `/tmp/ww-cdc-process-978-ojY7HR` 的 `base/maps.json`、`recording/raw.jsonl`、`recording/responses.jsonl`、`desktop/verified.json`、`waveform-equivalence.log`、`verdi/signals-{24,34}.rc` 和 `verilator/responses.jsonl`。
+
+类型检查、构建和 133 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-process-978-ojY7HR/focused.log`。
+
+### 长期对齐批次 979
+
+- [x] **追踪跨 tick 的等待。** 20 ns 的提交 17 来自 12 ns 的 `capture_a` 上升沿回调 9 和进程入口 10，并由 20 ns 的 `ready` 回调 14 恢复。15 ns 的额外时钟和复位边沿发生在等待期间。20 ns 的提交 20 属于另一捕获进程，并有独立的入口和时钟回调。4 ns 的可见写入也能查看入口，且当时无需等待条件变化。21 ns 查询仍可查看此前的提交 17。
+- [x] **桌面与仿真器对照。** VNC 核对两条提交、等待恢复提示及第 17、21 行的源码跳转。VCS 原始和探针 FSDB 在八条相关信号上的逐信号值历史一致。Verilator 5.054 VCD 在本例同样于 4 ns 写入 1 并保持。原版 Verdi Temporal Flow 对 12、20 ns 的导出游标在 4 ns，活动扇入未展开。跨 tick 调度结论由 VCS 回调与入口实录核对。
+- [ ] **剩余覆盖。** 跨 tick 的启动边沿需要可核验的进程入口、触发信号历史及对应的等待记录。并行分支、非 `wait` 式暂停和更复杂的事件控制仍待核对。
+
+夹具为 `test/fixtures/trace/clock_recorded_wait_tb.sv`。生成探针时同时启用 `captureProcessEntries`、`captureGuardEntry` 和 `captureOperands`，并监视 `ready` 及两个捕获时钟。将 `WAVE_TEST_VCS_CLOCK_RECORDED_WAIT` 指向含 `run.waveproj` 和 `sealed.jsonl` 的录制目录。证据见 `/tmp/ww-cdc-wait-979-DNDT2r` 的 `recording/raw.jsonl`、`recording/responses.jsonl`、`desktop/verified.json`、`waveform-equivalence.log`、`verilator/responses.jsonl` 和 `verdi/oracle.log`。
+
+类型检查、构建和 138 项定向回归通过，无跳过，含已有 VCS 等待用例、OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-wait-979-DNDT2r/focused.log`。
+
+### 长期对齐批次 980
+
+- [x] **单语句边沿过程入口。** VCS 的 `captureProcessEntries` 可在 `always @(...) q <= d;` 及以 `if/else` 为过程体的 RTL 上生成入口探针。生成器按原始过程范围包住完整语句，保留 `else` 归属和原始赋值位置。14 ns 的直接赋值记录入口 13，24 ns 的时钟与复位写回分别记录入口 19、23。34 ns 的两条边沿仍归在同一次入口之前。
+- [x] **带标签且首条语句为等待的块。** 原有 `standalone_wait_tb` 加探针后在 5 ns 记录入口并于 10 ns 写入。原始与插探针的 VCD 在 `clk`、`ready`、`d`、`q` 上逐信号历史一致。
+- [x] **桌面与原版对照。** VNC 确认提交 22、25 分别跳到原始 RTL 第 15、14 行。插探针的 VCS FSDB 与批次 977 的原始 FSDB 在七条相关信号上的值历史一致，因此本次原版 Verdi 与 Verilator 对照沿用同一原始夹具的录波。逐次入口和回调由本轮 VCS 实录验证。
+- [ ] **剩余覆盖。** 入口生成仍要求可识别的简单边沿过程和安全插入位置。块首局部声明、并行分支及复杂事件控制待核对。
+
+`WAVE_TEST_VCS_SINGLE_CLOCK_PROCESS` 指向同时包含 `base` 和 `recording` 的目录。证据见 `/tmp/ww-cdc-single-process-980-k0jOL8` 的 `base/maps.json`、`recording/raw.jsonl`、`recording/responses.jsonl`、`labeled/raw.jsonl`、`desktop/verified.json` 和 `waveform-equivalence.log`。原版与 Verilator 对照见 `/tmp/ww-cdc-triggers-977-FFLeKf` 的 `verdi/signals-{24,34,44}.rc` 和 `verilator/responses.jsonl`。
+
+类型检查、构建和脚本语法检查通过。集中回归 138 项通过，新用例首次读取 `wave_open` 响应时发生测试代码错误。修正后单独复跑通过，共 139 项获得通过结果。证据见 `/tmp/ww-cdc-single-process-980-k0jOL8/focused.log` 和 `/tmp/ww-cdc-single-process-980-k0jOL8/recheck.log`。
+
+### 长期对齐批次 981
+
+- [x] **局部声明和下标赋值。** VCS 入口探针放在命名块的两条自动局部声明之后和首条下标赋值之前。块外的单条 `capture_q[0]` 赋值也可生成入口探针。VNC 验证目标第 0 位的提交 25 和 28 分别跳到第 21、20 行。
+- [x] **组合事件和双边沿。** 带括号组合的时钟加异步复位由原始 KDB 映射到各自的触发端。14 ns 与 15 ns 的 `edge (capture_b)` 过程分别显示上升沿回调 11 和下降沿回调 17，并保留相同的双边沿时钟域。24 ns 的时钟和复位各有独立入口。34 ns 的两个边沿仍是同一入口的候选。
+- [x] **仿真器对照。** 原始与探针版 VCS FSDB 对照包含局部初始化驱动的 `debug_q`。Verilator 5.054 拒绝事件列表外层的额外分组括号。移去该分组的对照副本可以运行。Verdi Temporal Flow 的 15、24、34 ns 对照导出游标在 4 ns，活动扇入未展开。具体边沿与入口序号由 VCS 实录确定。
+- [ ] **剩余覆盖。** 块首声明目前覆盖内建整型及打包类型。用户自定义类型声明、带 `iff` 的事件与并行分支的归因仍待核查。
+
+夹具为 `test/fixtures/trace/clock_declared_process_tb.sv`。`WAVE_TEST_VCS_DECLARED_CLOCK_PROCESS` 指向同时包含 `base` 与 `recording` 的目录。证据见 `/tmp/ww-cdc-declared-process-981-qqWmdy` 的 `base/maps.json`、`recording/responses.jsonl`、`desktop/verified.json`、`waveform-equivalence.log`、`verilator/{compile.log,trace.vcd}` 和 `verdi/oracle.log`。
+
+类型检查、构建和 140 项定向回归通过，无跳过，含已有 VCS 等待用例、OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-declared-process-981-qqWmdy/focused.log`。
+
+### 长期对齐批次 982
+
+- [x] **按触发边沿求值 `iff`。** VIDE 将可解析的 `iff` 条件绑定到各自的边沿。Workbench 用与波形匹配的回调在边沿处求值 `enable && !hold`，并保留独立的异步复位边沿。24 ns 的提交 22 来自使能的时钟回调 18。34 ns 的 `hold` 回调 28 先于时钟回调 29，提交 34 因此唯一匹配复位回调 30。
+- [x] **桌面和仿真对照。** VNC 核对 34 ns 的复位和另一个捕获时钟各自的提交与 RTL 跳转。VCS 原始与插探针 FSDB 的九条相关信号历史一致。Verilator 5.054 可运行同一夹具，接收值在 4 ns 后保持。Verdi Temporal Flow 成功导出 24、34 ns 的活动扇入，逐次 `iff` 求值与入口匹配以 VCS 回调验证。
+- [ ] **剩余覆盖。** 条件需要 VIDE 能解析表达式，并且执行记录覆盖所需的条件信号。无法匹配时沿用波形候选或保留未确认。更复杂的事件表达式、外部函数和并行调度仍待核查。
+
+`WAVE_TEST_VCS_QUALIFIED_CLOCK_PROCESS` 指向同时包含 `base`、`recording` 的目录。证据见 `/tmp/ww-cdc-iff-982-hIY6EJ` 的 `base/map-responses.jsonl`、`recording/raw.jsonl`、`recording/responses.jsonl`、`desktop/verified.json`、`waveform-equivalence.log` 和 `verdi/signals-{24,34}.rc`。
+
+VIDE Release 构建、Workbench 类型检查和构建通过。141 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-iff-982-hIY6EJ/focused.log`。
+
+### 长期对齐批次 983
+
+- [x] **条件信号缺少执行回调时的归因。** Workbench 先将执行回调与完整的逐时钟 FSDB 变化匹配，再用可核验的全局变化序号读取 `iff` 条件。24 ns 的序号 2 显示时钟使能。34 ns 的序号 3 显示时钟被屏蔽，此次写入唯一匹配复位下降沿。VNC 核对了屏蔽提示和 RTL 跳转。
+- [x] **没有全局序号的对照。** 只录毛刺的 FSDB 与有序 FSDB 来自同一 VCS 二进制，执行记录均未监视两个条件信号。34 ns 条件在槽内变化，缺少全局序号时保留时钟与复位两个波形候选。夹具的 Verdi 和 Verilator 对照沿用批次 982 的同一原始 RTL。
+- [ ] **剩余覆盖。** 当前回退仍需要执行记录中的时钟及写入回调，才能确认逐次提交。信号历史截断、序号冲突或条件无法求值时仍保留不确定性。仅凭波形将多次捕获与写回逐一匹配需进一步验收。
+
+`WAVE_TEST_VCS_QUALIFIED_CLOCK_WAVEFORM` 指向包含 `sequence`、`no-sequence` 的目录。证据见 `/tmp/ww-cdc-iff-fsdb-983-0wnh4c` 的两份 `sim.log`、两份 `responses.jsonl` 和 `desktop/verified.json`。原版与 Verilator 对照见 `/tmp/ww-cdc-iff-982-hIY6EJ` 的 `verdi/signals-{24,34}.rc` 与 `verilator/trace.vcd`。
+
+类型检查、构建和 142 项定向回归通过，无跳过，涵盖 OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-iff-fsdb-983-0wnh4c/focused.log`。
+
+### 长期对齐批次 984
+
+- [x] **只用 FSDB 归因可见写回。** 14 ns 的两次写回依次为 `11` 和 `10`，全局序号分别为 `5→7` 和 `9→11`，对应 `capture_a` 和 `capture_b`。第三个时钟在序号 3 到达时 `iff` 为假。条件随后恢复为真，仍可根据序号排除已经被屏蔽的边沿。VNC 核对了第二次写回及源码跳转。
+- [x] **原版及仿真器对照。** 只录毛刺的 VCS FSDB 同样保留两个接收值，归因仍有多个候选。Verdi Temporal Flow 在 14 ns 的活动扇入列出三个时钟和数据源。Verilator 对照夹具用相邻 tick 替代 VCS 的槽内调度，同 tick 的精确归因依据 VCS FSDB。
+- [ ] **剩余覆盖。** 仅凭录波的确认适用于能唯一匹配的可见写回，同值写回仍依赖执行记录。带多个边沿的同一过程及复杂调度还需补齐。
+
+`WAVE_TEST_VCS_CLOCK_QUALIFIED_WAVE_ONLY` 指向含 `sequence` 和 `no-sequence` 的目录。证据见 `/tmp/ww-cdc-iff-wave-only-984-hrIJ1H` 的两份 `responses.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 与 `verilator/trace.vcd`。
+
+类型检查和构建通过。集中回归中有 32 项遇到构建重写 `dist` 时的模块缺失，构建结束后复跑全部通过。本批 143 项均有通过结果，含 OpenTitan/Nova 和三项优先缺陷。见 `/tmp/ww-cdc-iff-wave-only-984-hrIJ1H/focused.log` 与 `/tmp/ww-cdc-iff-wave-only-984-hrIJ1H/recheck.log`。
+
+### 长期对齐批次 985
+
+- [x] **同一过程的时钟与异步复位归因。** 从有序 FSDB 恢复 14 ns 同一 tick 的 `11 → 01 → 10` 三次可见写回。`capture_a` 上升沿、`reset_n` 下降沿和 `capture_b` 上升沿分别匹配序号 `2→4`、`6→8`、`10→12`。VNC 选择第二次变化，显示复位边沿与 FSDB 序号，并跳到复位赋值第 13 行。
+- [x] **录波对照。** 24 ns 的时钟和复位在一次可见写回前到达，保留归因不确定性。同一 VCS 二进制只录毛刺的 FSDB 保留全部可见写回，缺少全局序号时不确认具体边沿。Verdi T-2022.06-SP2 成功导出两个时点的 Temporal Flow 活动扇入，含涉及时钟与复位。逐次写回的序号来自 VCS。Verilator 5.054 在 14、15、16 ns 三个相邻 tick 录得相同的值序列。
+- [ ] **剩余覆盖。** 仅凭录波确认归因要求完整的有序历史和唯一匹配。更复杂的分支、同槽竞争和同值写回仍需要额外执行证据。
+
+夹具为 `test/fixtures/trace/clock_async_waveform_tb.sv`。`WAVE_TEST_VCS_CLOCK_ASYNC_WAVE_ONLY` 指向含 `sequence` 和 `no-sequence` 的目录。MCP 响应、VNC、Verdi 和 Verilator 证据见 `/tmp/ww-cdc-async-wave-only-985-nMJowj` 的 `{sequence,no-sequence}/responses.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals-{14,24}.rc` 与 `verilator/trace.vcd`。
+
+类型检查、构建和 144 项定向回归通过，无跳过，涵盖 OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-async-wave-only-985-nMJowj/focused.log`。

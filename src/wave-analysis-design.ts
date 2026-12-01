@@ -498,11 +498,14 @@ export function createAnalysisDesign<V extends AnalysisView>(
       const captureOperands = args.captureOperands === true;
       const captureGuards = args.captureGuards === true;
       const captureGuardEntry = args.captureGuardEntry === true;
+      const captureProcessEntries = args.captureProcessEntries === true;
       const captureCalls = args.captureCalls === true;
       const captureLocals = args.captureLocals === true;
       let callSites;
       let statements;
       if (design instanceof VerilatorDesign) {
+        if (captureProcessEntries)
+          throw Error("Verilator execution maps already include eligible process entries.");
         if (captureOperands || captureGuards || captureGuardEntry)
           throw Error(
             "Automatic operand and guard capture in execution maps requires a VCS KDB.",
@@ -539,6 +542,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
             captureOperands,
             captureGuards,
             captureGuardEntry,
+            captureProcessEntries,
           );
         } finally {
           operation.removeEventListener("abort", cancel);
