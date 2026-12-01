@@ -129,6 +129,7 @@ export function configureWaveEditorBackend(
     ...meta,
     backendLabel: plan.label,
     live: actions.live,
+    liveSignalList: actions.orderedLive,
     canSelectBackend:
       !actions.live && ["cadence", "verdi", "independent"].includes(plan.kind),
     title: path.basename(document.uri.fsPath),

@@ -103,8 +103,14 @@ export class LiveWaveView
         void this.code.commands.executeCommand("waveWorkbench.openLiveWaveEditor");
       } else if (message?.type === "addSignals" && this.session?.id === message.sessionId) {
         void this.requestSignals(view, message.selection);
-      } else if (message?.type === "browseDesign" && this.session?.id === message.sessionId) {
-        void this.readDesign(view, message.request, message.scope);
+      } else if (this.browseDesign && this.session?.id === message?.sessionId &&
+          this.session?.status().state === "paused") {
+        if (message.type === "loadSignalList")
+          void this.code.commands.executeCommand("waveWorkbench.loadVcsWaveSignalList");
+        else if (message.type === "saveSignalList")
+          void this.code.commands.executeCommand("waveWorkbench.saveVcsWaveSignalList");
+        else if (message.type === "browseDesign")
+          void this.readDesign(view, message.request, message.scope);
       }
     });
     const visibility = view.onDidChangeVisibility(() => {

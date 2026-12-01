@@ -693,6 +693,8 @@ export const english: Record<string, string> = {
   跟随最新: "Follow latest",
   打开完整波形: "Open full waveform",
   添加采样信号: "Add sampled signals",
+  "加载信号清单…": "Load signal list…",
+  "保存信号清单…": "Save signal list…",
   设计层次: "Design hierarchy",
   设计顶层: "Design roots",
   "正在读取设计层次…": "Reading design hierarchy…",

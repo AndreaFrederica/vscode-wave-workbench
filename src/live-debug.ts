@@ -23,7 +23,7 @@ import { femtosecondsPerTick, matchesDigitalPattern } from "./wave-compare";
 import { parseAssertionExpression } from "./assertion-expression";
 import { evaluateTraceValue, traceInteger, type TraceOperand } from "./rtl-trace-values";
 import { readWaveProject } from "./project";
-import { VcsDebugSession } from "./vcs-debug";
+import { VcsDebugSession, type VcsWaveRestartState } from "./vcs-debug";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 import { VerilatorDesign, verilatorTreeFile } from "./verilator";
 import { readVerilatorLiveBuildManifest, verilatorArtifactMismatches } from "./rtl-build-verification";
@@ -295,6 +295,9 @@ export interface DebugHost {
   showWave?(): void;
   canLaunchNative?(): boolean;
   vcsWaveCaptureChanged?(wave: VcsSequenceFieldWave, reveal: boolean): void;
+  takeVcsRestartState?(): VcsWaveRestartState | undefined;
+  captureVcsRestartLayout?(state: VcsWaveRestartState): Promise<VcsWaveRestartState>;
+  saveVcsRestartState?(state: VcsWaveRestartState | undefined): void;
   release(): void;
 }
 
@@ -429,6 +432,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       throw Error("Use vcsCheckpointDepth when launching the vcs-ucli debugger.");
     if (args.vcsReverseContinueMode !== undefined && (attach || args.backend !== "vcs-ucli"))
       throw Error("Use vcsReverseContinueMode when launching the vcs-ucli debugger.");
+    if (args.vcsWaveSignalList !== undefined && (attach || args.backend !== "vcs-ucli"))
+      throw Error("Use vcsWaveSignalList when launching the vcs-ucli debugger.");
     if (args.vcsSignalBreakpointPause !== undefined &&
         ((!attach && args.backend !== "vcs") ||
           (args.vcsSignalBreakpointPause !== "end-of-slot" && args.vcsSignalBreakpointPause !== "value-change")))
@@ -443,7 +448,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         this.host.vcsWaveCaptureChanged,
       );
       this.native = native;
-      await native.launch(args);
+      await native.launch(args, this.host.takeVcsRestartState?.());
       if (this.disposed) return;
       this.respond(request);
       this.event("capabilities", { capabilities: {
@@ -1688,7 +1693,13 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         case "terminate": {
           let failure: unknown;
           try {
-            if (this.native) await this.native.close();
+            if (this.native) {
+              const state = args.restart === true ? this.native.waveRestartState() : undefined;
+              const restart = state && this.host.captureVcsRestartLayout
+                ? await this.host.captureVcsRestartLayout(state) : state;
+              await this.native.close();
+              this.host.saveVcsRestartState?.(restart);
+            }
           } catch (error) {
             failure = error;
           }

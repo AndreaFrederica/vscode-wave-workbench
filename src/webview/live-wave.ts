@@ -31,6 +31,8 @@ const zoomIn = byId<HTMLButtonElement>("zoom-in");
 const zoomOut = byId<HTMLButtonElement>("zoom-out");
 const openEditor = byId<HTMLButtonElement>("open-editor");
 const addSignals = byId<HTMLButtonElement>("add-signals");
+const loadSignalList = byId<HTMLButtonElement>("load-signal-list");
+const saveSignalList = byId<HTMLButtonElement>("save-signal-list");
 const designPicker = byId<HTMLDetailsElement>("design");
 const designScope = byId("design-scope");
 const designOptions = byId("design-options");
@@ -233,6 +235,7 @@ function display() {
   const active = lastTick !== undefined;
   follow.disabled = !active;
   openEditor.disabled = !active;
+  saveSignalList.disabled = !active;
   fit.disabled = zoomIn.disabled = zoomOut.disabled = !active;
   picker.setAttribute("aria-disabled", String(!active));
   const hasRows = active && enabled.size > 0;
@@ -621,6 +624,8 @@ openEditor.onclick = () => {
 addSignals.onclick = () => {
   if (sessionId) vscode.postMessage({ type: "addSignals", sessionId });
 };
+loadSignalList.onclick = () => vscode.postMessage({ type: "loadSignalList", sessionId });
+saveSignalList.onclick = () => vscode.postMessage({ type: "saveSignalList", sessionId });
 designPicker.ontoggle = () => {
   if (designPicker.open && !designPicker.hidden) requestDesign(currentScope);
 };

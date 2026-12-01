@@ -2,7 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { LiveWaveHistory } from "./live-wave-history";
-import type { LiveWaveSample, LiveWaveUpdate } from "./shared/live-wave";
+import type { LiveSignalLayout, LiveWaveSample, LiveWaveUpdate } from "./shared/live-wave";
 
 export type WaveChannelKind = "digital" | "text" | "real";
 export type WavePackedRange = readonly [number, number];
@@ -10,7 +10,14 @@ export type WavePackedRange = readonly [number, number];
 export class VcsSequenceFieldWave {
   readonly id = randomUUID();
 
-  constructor(readonly pass = 1) {}
+  constructor(readonly pass = 1, private layout?: LiveSignalLayout) {}
+
+  get signalLayout() { return this.layout; }
+
+  setSignalLayout(layout: LiveSignalLayout) {
+    this.layout = layout;
+    for (const listener of this.listeners) listener();
+  }
 
   private values: Record<string, string> = {};
   private samples: LiveWaveSample[] = [];

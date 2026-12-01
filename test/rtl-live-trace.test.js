@@ -8,6 +8,277 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { LiveTraceSession, matchLiveExecution } = require("../dist/rtl-live-trace");
 const { LiveWaveHistory } = require("../dist/live-wave-history");
 const { readExecutionEvidence, readExecutionEvidenceBatch } = require("../dist/rtl-execution");
+const { mergeVcsWaveSignalLayout, readVcsWaveSignalList, writeVcsWaveSignalList } = require("../dist/vcs-wave-signal-list");
+
+test("VCS batch signal lists read native nWave rows in order and round-trip paths", () => {
+  const source = [
+    "Magic 271485",
+    "Revision Verdi_T-2022.06-SP2",
+    'openDirFile -d / "" "/old/workspace/inter.fsdb"',
+    'addGroup "G1"',
+    "addSignal -h 15 /tb/gen[0]/clk",
+    'addSignal -h 15 -UNSIGNED -HEX -holdScope "data[-1:-3]"',
+    "addSignal -h 15 /tb/gen[0]/clk",
+    "addSignal -h 15 -wildcard /tb/gen[*]/*",
+    'activeDirFile "" "/old/other.fsdb"',
+    "addSignal -h 15 -holdScope stale",
+    "addSignal -h 15 /tb/other[1]",
+    "exec /unused/program",
+  ].join("\r\n");
+  const signals = ["tb.gen[0].clk", "tb.gen[0].data[-1:-3]", "tb.other[1]"];
+  const parsed = readVcsWaveSignalList(source);
+  assert.deepEqual(parsed.signals, signals);
+  assert.deepEqual(parsed.skipped, [8, 10]);
+  assert.deepEqual(readVcsWaveSignalList(writeVcsWaveSignalList(signals, parsed.layout)), { ...parsed, skipped: [] });
+  assert.throws(() => readVcsWaveSignalList("[nWave]\nversion=1"), /saved by nWave/);
+});
+
+test("VCS batch signal lists retain nWave subgroups, folded groups, and formats on duplicate rows", () => {
+  const parsed = readVcsWaveSignalList([
+    "Magic 271485",
+    'addGroup "Timers"',
+    "addSignal -h 15 /tb/clk",
+    'addSubGroup "Counters"',
+    "addSignal -h 15 -UNSIGNED -BIN /tb/data[7:0]",
+    "addSignal -h 15 -2COMP -UDEC -holdScope slice[3:0]",
+    'endSubGroup "Counters"',
+    'addGroup "Memory" -e FALSE',
+    "addSignal -h 15 -UNSIGNED -HEX /tb/mem[0][7:0]",
+    "addSignal -h 15 -UNSIGNED -OCT /tb/data[7:0]",
+  ].join("\n"));
+  assert.equal(parsed.signals.length, 4);
+  assert.deepEqual(parsed.layout.groups.map(({ name, parent, collapsed }) => [name, parent, collapsed]), [
+    ["Timers", undefined, false], ["Counters", "Timers", false], ["Memory", undefined, true],
+  ]);
+  assert.deepEqual(parsed.layout.rows.map(({ group, radix }) => [group, radix]), [
+    ["Timers", undefined], ["Counters", "bin"], ["Counters", "signed"], ["Memory", "hex"], ["Memory", "oct"],
+  ]);
+  assert.deepEqual(readVcsWaveSignalList(writeVcsWaveSignalList(parsed.signals, parsed.layout)), parsed);
+  const reimport = readVcsWaveSignalList([
+    "Magic 271485",
+    'addGroup "Memory"',
+    "addSignal -h 15 -UNSIGNED -UDEC /tb/data[7:0]",
+    'addGroup "Timers"',
+  ].join("\n")).layout;
+  const merged = mergeVcsWaveSignalLayout(parsed.layout, reimport);
+  assert.deepEqual(merged.groups.filter(group => !group.parent).map(group => [group.name, group.collapsed]), [
+    ["Memory", false], ["Timers", false],
+  ]);
+  assert.deepEqual(merged.rows.filter(row => row.path === "tb.data[7:0]"), [
+    { path: "tb.data[7:0]", group: "Memory", radix: "unsigned" },
+  ]);
+});
+
+test("VCS signal list export follows the edited viewer and folds native expanded bits into one capture", t => {
+  const { VcsSequenceFieldWave } = require("../dist/vcs-sequence-field-wave");
+  const { createLiveCapture, liveSignalListFromView } = require("../dist/live-wave-editor");
+  const { rowKey } = require("../dist/shared/signals");
+  const wave = new VcsSequenceFieldWave();
+  wave.record("0", "1ns", "tb.clock", "0", "digital");
+  wave.record("0", "1ns", "tb.data", "0010", "digital", [4, 1]);
+  const capture = createLiveCapture(wave);
+  t.after(() => fs.rm(path.dirname(capture.filename), { recursive: true, force: true }));
+  const bus = { id: "1", scope: "tb", name: "data[4:1]", group: "Counters", displayRadix: "bin" };
+  const copy = { ...bus, rowId: "copy", group: "Memory", displayRadix: "signed" };
+  const view = {
+    chosen: [
+      bus,
+      { ...bus, bitOffset: 3, parentBus: rowKey(bus) },
+      { ...bus, bitOffset: 1, parentBus: rowKey(bus), displayRadix: "signed" },
+      copy,
+      { ...copy, bitOffset: 2, rowId: "split", displayRadix: "bin" },
+    ],
+    radix: "hex", groupOrder: ["Replay", "Counters", "Memory"],
+    groupParents: [["Counters", "Replay"]], collapsedGroups: ["Memory"],
+    expandedBuses: [rowKey(bus)],
+  };
+  const saved = liveSignalListFromView(capture, view, ["tb.clock", "tb.data"]);
+  assert.deepEqual(saved.hidden, ["tb.clock"]);
+  const replay = writeVcsWaveSignalList(saved.signals, saved.layout);
+  assert.match(replay, /addSignal -expanded -h 15 -UNSIGNED -BIN \/tb\/data\[4:1\]/);
+  assert.match(replay, /addSignal -h 15 \/tb\/data\[4\]/);
+  assert.match(replay, /addSignal -h 15 -2COMP -UDEC \/tb\/data\[2\]/);
+  assert.doesNotMatch(replay, /data\[1\]/);
+  assert.doesNotMatch(replay, /clock/);
+  const parsed = readVcsWaveSignalList(replay);
+  assert.deepEqual(parsed.signals, ["tb.data[4:1]", "tb.data[3]"]);
+  assert.deepEqual(parsed.layout.rows.map(row => [row.group, row.radix, row.expanded]), [
+    ["Counters", "bin", true], ["Memory", "signed", undefined], ["Memory", "bin", undefined],
+  ]);
+  assert.deepEqual(parsed.layout.rows[0].bits, [{ offset: 3 }, { offset: 1, radix: "signed" }]);
+});
+
+test("VCS batch signal lists sample packed slices and restore them through a checkpoint", {
+  skip: !process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM,
+  timeout: 45000,
+}, async (t) => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-signal-list-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.sequenceFieldWave?.disposeWaveHistory();
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM, waveformView: "panel" });
+  const request = (command, args = {}) => session.request(command, args);
+  const run = ns => request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const capture = signals => request("waveVcsCaptureWaveSignals", { signals });
+  const listed = () => request("waveVcsWaveSignalList");
+  await request("configurationDone");
+  await run(4);
+  const slice = "types_tb.vector_value[3:2]";
+  const reverse = "types_tb.vector_value[2:3]";
+  const whole = "types_tb.vector_value[4:1]";
+  const memory = "types_tb.memory_value[0][3:0]";
+  const bit = "types_tb.vector_value[2]";
+  const memoryBit = "types_tb.memory_value[0][2]";
+  const clock = "types_tb.clk";
+  const patterns = [
+    "types_tb.c?k", "types_tb.*_value", "types_tb.memory_value[*]", "types_tb.C*", "absent_tb.*",
+    "types_tb.vector*[4:1]", "types_tb.vector*[3:2]", "types_tb.vector_value[3:2]",
+    "types_tb.memory_value[*][2:1]", "types_tb.packed_mda[*][3:0]",
+  ];
+  const { matches } = await request("waveVcsResolveWaveWildcards", { patterns: [...patterns, patterns[0]] });
+  assert.deepEqual(matches, [
+    { pattern: patterns[0], paths: ["types_tb.clk"] },
+    { pattern: patterns[1], paths: ["types_tb.vector_value"] },
+    { pattern: patterns[2], paths: ["types_tb.memory_value[-1]", "types_tb.memory_value[0]"] },
+    { pattern: patterns[3], paths: [] },
+    { pattern: patterns[4], paths: [] },
+    { pattern: patterns[5], paths: [whole] },
+    { pattern: patterns[6], paths: [] },
+    { pattern: patterns[7], paths: [slice] },
+    { pattern: patterns[8], paths: ["types_tb.memory_value[-1][3:0]", memory] },
+    { pattern: patterns[9], paths: ["types_tb.packed_mda[0][3:0]", "types_tb.packed_mda[1][3:0]"] },
+  ]);
+  const signals = [slice, reverse, whole, memory, bit, memoryBit, clock];
+  await assert.rejects(capture([clock, "types_tb.vector_value[2:0]"]), /could not resolve the packed range/);
+  assert.deepEqual(await listed(), { signals: [], omitted: 0 });
+  const bare = "types_tb.vector_value";
+  const added = await capture([...signals, slice, bare]);
+  assert.deepEqual(added.signals, signals);
+  assert.deepEqual(added.aliases, { [bare]: whole });
+  assert.equal(added.tick, "4");
+  assert.deepEqual(await listed(), { signals, omitted: 0 });
+  const wave = session.sequenceFieldWave;
+  const layout = readVcsWaveSignalList('Magic 271485\naddGroup "Samples"\naddSignal -h 15 -2COMP -UDEC /types_tb/vector_value[3:2]\n').layout;
+  wave.setSignalLayout(layout);
+  assert.deepEqual(wave.packedRange(slice), [3, 2]);
+  assert.deepEqual(wave.packedRange(reverse), [2, 3]);
+  assert.deepEqual(wave.packedRange(memory), [3, 0]);
+  assert.deepEqual(wave.status().snapshot.values, {
+    [slice]: "01", [reverse]: "10", [whole]: "0010", [memory]: "0100",
+    [bit]: "1", [memoryBit]: "1", [clock]: "1",
+  });
+  const { checkpoint } = await request("waveCheckpoint");
+  await run(8);
+  assert.equal(wave.status().snapshot.values[slice], "10");
+  assert.equal(wave.status().snapshot.values[reverse], "01");
+  assert.equal(wave.status().snapshot.values[whole], "0100");
+  assert.equal(wave.status().snapshot.values[memory], "1000");
+  assert.equal(wave.status().snapshot.values[bit], "0");
+  assert.equal(wave.status().snapshot.values[memoryBit], "0");
+  await request("waveRestoreCheckpoint", { checkpoint });
+  assert.equal(session.sequenceFieldWave.pass, 2);
+  assert.deepEqual(session.sequenceFieldWave.signalLayout, layout);
+  assert.equal(session.sequenceFieldWave.status().snapshot.values[slice], "01");
+  assert.deepEqual((await capture([bare])).aliases, { [bare]: whole });
+  await run(8);
+  assert.deepEqual(session.sequenceFieldWave.status().snapshot.values, wave.status().snapshot.values);
+  const out = path.join(root, "slices.vcd");
+  await require("../dist/live-wave-editor").exportLiveCapture(wave, out, AbortSignal.timeout(5000));
+  const vcd = await fs.readFile(out, "utf8");
+  assert.match(vcd, /\$var wire 2 \d+ vector_value \[3:2\] \$end/);
+  assert.match(vcd, /\$var wire 4 \d+ memory_value\[0\] \[3:0\] \$end/);
+  assert.equal((vcd.match(/\$var wire 4 \d+ vector_value \[4:1\] \$end/g) || []).length, 1);
+});
+
+test("VCS launch applies a workspace-relative nWave list before the automatic run", {
+  skip: !process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM,
+  timeout: 45000,
+}, async (t) => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-startup-list-"));
+  const cwd = path.join(root, "sim");
+  await fs.mkdir(cwd);
+  const file = "startup signals.rc";
+  await fs.writeFile(path.join(root, file), [
+    "Magic 271485",
+    'addGroup "Startup"',
+    "addSignal -h 15 -wildcard /types_tb/vector*[4:1]",
+    "addSignal -h 15 -wildcard /types_tb/absent*",
+  ].join("\n"));
+  const output = [];
+  const reveals = [];
+  const session = new VcsDebugSession(root, (event, body) => {
+    if (event === "output") output.push(body.output);
+  }, () => {}, (wave, reveal) => reveals.push({ wave, reveal }));
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.sequenceFieldWave?.disposeWaveHistory();
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({
+    program: process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM,
+    cwd, stopOnEntry: false, vcsWaveSignalList: file,
+    signals: ["types_tb.clk", "types_tb.vector_value"],
+  });
+  const { wave } = reveals[0];
+  assert.equal(reveals[0].reveal, true);
+  assert.equal(wave.status().snapshot.tick, "0");
+  assert.deepEqual(Object.keys(wave.status().snapshot.values), ["types_tb.vector_value[4:1]", "types_tb.clk"]);
+  assert.equal(wave.signalLayout.rows[0].group, "Startup");
+  assert(output.some(line => line.includes("No VCS signals match types_tb.absent*")));
+  await session.request("configurationDone", {});
+  assert.equal(reveals.length, 1);
+  const transitions = wave.readAfter(0, 64).filter(row => row.values["types_tb.vector_value[4:1]"] !== undefined);
+  assert.equal(transitions[0].tick, "0");
+  assert(transitions.some(row => row.tick === "1" && row.values["types_tb.vector_value[4:1]"] === "0001"));
+});
+
+test("VCS restart begins a new waveform pass with the runtime signal selection", {
+  skip: !process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM,
+  timeout: 45000,
+}, async (t) => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-restart-"));
+  const program = process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM;
+  const first = new VcsDebugSession(root, () => {}, () => {});
+  const second = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    for (const session of [first, second]) {
+      await session.close().catch(() => {});
+      session.sequenceFieldWave?.disposeWaveHistory();
+      session.dispose();
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await first.launch({ program, waveformView: "panel", signals: ["types_tb.clk"] });
+  await first.request("configurationDone", {});
+  await first.request("waveRunToTime", { timeFs: "4000000" });
+  await first.request("waveVcsLoadWaveSignalList", {
+    source: 'Magic 271485\naddGroup "Runtime"\naddSignal -h 15 /types_tb/vector_value[4:1]\n',
+  });
+  const temporaryPath = "types_tb.packet.valid";
+  await first.request("waveVcsCaptureWaveSignals", { signals: [temporaryPath] });
+  const state = first.waveRestartState();
+  assert.deepEqual(state.paths, ["types_tb.clk", "types_tb.vector_value[4:1]", temporaryPath]);
+  assert.equal(state.pass, 1);
+  await first.close();
+  await second.launch({ program, waveformView: "panel", signals: ["types_tb.clk"] }, state);
+  await second.request("configurationDone", {});
+  const wave = second.sequenceFieldWave;
+  assert.equal(wave.pass, 2);
+  assert.equal(wave.status().snapshot.tick, "0");
+  assert.deepEqual(wave.signalLayout, state.layout);
+  assert.deepEqual(Object.keys(wave.status().snapshot.values), state.paths);
+  await second.request("waveRunToTime", { timeFs: "4000000" });
+  assert.equal(wave.status().snapshot.values["types_tb.vector_value[4:1]"], "0010");
+  assert.equal(first.sequenceFieldWave.status().snapshot.tick, "4");
+});
 
 test("Verilator reuses recorded Unix socket replies through replay and resumes new exchanges once", {
   skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE || process.platform === "win32",

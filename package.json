@@ -231,6 +231,10 @@
                 },
                 "description": "Sampled hierarchical paths for VCS."
               },
+              "vcsWaveSignalList": {
+                "type": "string",
+                "description": "nWave .rc signal list for vcs-ucli. A relative path starts at the workspace folder. Workbench restores the signals and layout before running the simulator."
+              },
               "statementScopes": {
                 "type": "array",
                 "items": {
@@ -398,6 +402,14 @@
       {
         "command": "waveWorkbench.captureVcsWaveSignals",
         "title": "Wave Workbench: Add VCS Design Signals to Live Waveform…"
+      },
+      {
+        "command": "waveWorkbench.loadVcsWaveSignalList",
+        "title": "Wave Workbench: Load Live VCS Signal List…"
+      },
+      {
+        "command": "waveWorkbench.saveVcsWaveSignalList",
+        "title": "Wave Workbench: Save Live VCS Signal List…"
       },
       {
         "command": "waveWorkbench.captureVcsSourceSignal",

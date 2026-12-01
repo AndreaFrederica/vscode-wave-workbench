@@ -7,6 +7,9 @@ import { join } from "node:path";
 import type { LiveTraceSession } from "./rtl-live-trace";
 import type { Viewer } from "./viewer";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
+import type { LiveSignalLayout } from "./shared/live-wave";
+import type { WaveState } from "./shared/protocol";
+import { rowKey } from "./shared/signals";
 
 type LiveWaveSource = LiveTraceSession | VcsSequenceFieldWave;
 
@@ -18,7 +21,10 @@ function signalRange(session: LiveWaveSource, path: string) {
 
 export function liveWaveSignalPath(session: LiveWaveSource, path: string, separator = "") {
   const range = signalRange(session, path);
-  return range ? path + separator + "[" + range.join(":") + "]" : path;
+  if (!range) return path;
+  const suffix = "[" + range.join(":") + "]";
+  const base = path.endsWith(suffix) ? path.slice(0, -suffix.length) : path;
+  return base + separator + suffix;
 }
 
 function vcdHeader(
@@ -26,9 +32,9 @@ function vcdHeader(
   session: LiveWaveSource,
 ) {
   const ordered = "readAfter" in session;
-  const channels = Object.entries(snapshot.values).map(([path, value]) => {
+  const channels = Object.entries(snapshot.values).map(([path, value], index) => {
     const kind = ordered ? session.kind(path) : "digital";
-    return { path, width: kind === "digital" ? value.length : 1, kind };
+    return { id: String(index), path, width: kind === "digital" ? value.length : 1, kind };
   });
   const scale = snapshot.scale.replace(/\s+/g, "").toLowerCase();
   if (!channels.length || channels.length > 512)
@@ -76,7 +82,8 @@ export function createLiveCapture(
     title,
   );
   writeFileSync(filename, header + "#0\n", { flag: "wx", mode: 0o600 });
-  return { filename, channels, session, dockOnOpen };
+  const capture = { filename, channels, session, dockOnOpen };
+  return capture as typeof capture & { readSignalListView?: () => Promise<WaveState | undefined> };
 }
 
 export function prepareSequenceFieldCapture(capture: LiveCapture) {
@@ -192,12 +199,86 @@ async function exportVcsCapture(session: VcsSequenceFieldWave, filename: string,
 
 export type LiveCapture = ReturnType<typeof createLiveCapture>;
 
+export function liveSignalListFromView(
+  capture: LiveCapture,
+  view: WaveState,
+  paths: readonly string[],
+): { signals: string[]; layout: LiveSignalLayout; omitted: number; hidden: string[] } {
+  const allowed = new Set(paths);
+  const channels = new Map(capture.channels.map(channel => [channel.id, channel.path]));
+  const importedNames = new Map(("readAfter" in capture.session ? capture.session.signalLayout?.groups ?? [] : [])
+    .map(({ id, name }) => [id, name]));
+  const groups = new Set([...view.groupOrder, ...view.chosen.flatMap(row => row.group ? [row.group] : [])]);
+  const parents = new Map(view.groupParents);
+  const collapsed = new Set(view.collapsedGroups);
+  const expanded = new Set(view.expandedBuses);
+  const expandedChannels = new Set(view.chosen.filter(row => expanded.has(rowKey(row))).map(row => row.id));
+  const children = new Map<string, NonNullable<LiveSignalLayout["rows"][number]["bits"]>>();
+  for (const row of view.chosen) {
+    if (!row.parentBus || row.bitOffset === undefined) continue;
+    const bits = children.get(row.parentBus) ?? [];
+    bits.push({ offset: row.bitOffset, ...(row.displayRadix && row.displayRadix !== "bin" && { radix: row.displayRadix }) });
+    children.set(row.parentBus, bits);
+  }
+  const signals = new Set<string>();
+  const displayedChannels = new Set<string>();
+  let omitted = 0;
+  const rows: LiveSignalLayout["rows"] = [];
+  for (const row of view.chosen) {
+    if (row.parentBus) continue;
+    const capturedPath = channels.get(row.id);
+    if (!capturedPath || !allowed.has(capturedPath) || row.definition) {
+      omitted++;
+      continue;
+    }
+    const range = signalRange(capture.session, capturedPath);
+    let path = range && expandedChannels.has(row.id) ? liveWaveSignalPath(capture.session, capturedPath) : capturedPath;
+    if (row.bitOffset !== undefined) {
+      if (!range || row.bitOffset < 0 || row.bitOffset > Math.abs(range[0] - range[1])) {
+        omitted++;
+        continue;
+      }
+      const bit = range[1] + (range[0] >= range[1] ? 1 : -1) * row.bitOffset;
+      path = liveWaveSignalPath(capture.session, capturedPath).replace(/\[-?\d+:-?\d+\]$/, "[" + bit + "]");
+    } else {
+      displayedChannels.add(capturedPath);
+    }
+    const childBits = children.get(rowKey(row));
+    const open = range && expanded.has(rowKey(row)) && childBits?.length;
+    const bits = open && (childBits.length !== Math.abs(range[0] - range[1]) + 1 || childBits.some(bit => bit.radix))
+      ? [...childBits].sort((a, b) => b.offset - a.offset) : undefined;
+    signals.add(path);
+    rows.push({
+      path,
+      group: row.group,
+      radix: row.displayRadix ?? (view.radix !== "hex" && !row.text && !row.real ? view.radix : undefined),
+      ...(open && { expanded: true }),
+      ...(bits && { bits }),
+    });
+  }
+  return {
+    signals: [...signals],
+    layout: { rows, groups: [...groups].map(id => {
+      const parent = parents.get(id);
+      return { id, name: importedNames.get(id) ?? id, parent: parent && groups.has(parent) ? parent : undefined, collapsed: collapsed.has(id) };
+    }) },
+    omitted,
+    hidden: capture.channels.flatMap(({ path }) => allowed.has(path) && !displayedChannels.has(path) ? [path] : []),
+  };
+}
+
 export function bindLiveCapture(
   viewer: Viewer,
   capture: LiveCapture,
   log: (text: string) => void,
 ) {
   const { session, channels } = capture;
+  const channelIds = new Map(channels.map(({ path, id }) => [path, id]));
+  const { document } = viewer;
+  capture.readSignalListView = async () => viewer.panel.visible
+    ? await viewer.ui("snapshot") as WaveState
+    : document.view;
+  let sentLayout: LiveSignalLayout | undefined;
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let reading = false;
@@ -232,7 +313,8 @@ export function bindLiveCapture(
           { path: liveWaveSignalPath(session, path), live_width: width, ...(kind === "text" && { live_text: true }),
             ...(kind === "real" && { live_real: true }) },
         );
-        channels.push({ path, width, kind });
+        channels.push({ id: signal.id, path, width, kind });
+        channelIds.set(path, signal.id);
         viewer.meta = { ...viewer.meta, total };
         added.push(signal);
       }
@@ -263,8 +345,10 @@ export function bindLiveCapture(
         if (sequenceEnd !== undefined && sampleIndex < sequenceEnd) next = result.end;
         if (next !== undefined) start = BigInt(next);
       } while (next !== undefined);
-      if (!viewer.disposed)
-        await viewer.panel.webview.postMessage({
+      if (!viewer.disposed) {
+        const layout = "readAfter" in session ? session.signalLayout : undefined;
+        const layoutChanged = layout && layout !== sentLayout;
+        const posted = await viewer.panel.webview.postMessage({
           type: "liveSamples",
           end: viewer.meta.end,
           state: status.state,
@@ -272,7 +356,20 @@ export function bindLiveCapture(
           ...("signalChangePaused" in status && status.signalChangePaused ? { signalChangeTick: tick } : {}),
           changed,
           ...(added.length ? { added, total: viewer.meta.total } : {}),
+          ...(layoutChanged && { liveLayout: {
+            groups: layout.groups,
+            hidden: layout.hidden?.flatMap(path => {
+              const id = channelIds.get(path);
+              return id === undefined ? [] : [id];
+            }),
+            rows: layout.rows.flatMap(({ path, ...row }) => {
+              const id = channelIds.get(path);
+              return id === undefined ? [] : [{ id, ...row }];
+            }),
+          } }),
         });
+        if (posted && layoutChanged) sentLayout = layout;
+      }
     } catch (error) {
       if (!abort.signal.aborted && !viewer.disposed) {
         log(String(error) + "\n");
@@ -294,6 +391,7 @@ export function bindLiveCapture(
   const unsubscribe = session.onWaveUpdate(schedule);
   schedule();
   return () => {
+    capture.readSignalListView = async () => document.view;
     abort.abort();
     clearTimeout(timer);
     unsubscribe();

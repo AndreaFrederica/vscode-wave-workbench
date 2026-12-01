@@ -7325,3 +7325,74 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **原生调试视图和跨 Webview 的交付边界。** 在本机 VS Code，Variables 的对象行无拖放，Watch 的表达式行发起文本拖放，但波形 Webview 未收到事件。使用 VNC 鼠标与 Playwright 试验从实时面板拖到另一编辑器的完整波形，目标也未收到拖放事件。Variables 和 Watch 的右键加采仍可使用。
 
 类型检查和构建通过，Chromium 回归 43 项通过、9 项按夹具配置跳过。证据见 `/tmp/ww-live-drop-839` 的 `final/steps.json`、`final/drag.png`、`watch/steps.json`、`drag/cross-events.json` 和 `playwright.log`。
+
+### 长期对齐批次 840
+
+- [x] **批量恢复实时录波信号。** 对照本机 Verdi SVTB 手册第 90 页。暂停 VCS 后，在实时波形的设计层次菜单加载 nWave 保存的 `.rc`，按清单顺序加采。支持生成实例、带整数下标的元素、packed 整段和局部切片，以及 nWave 的 `-holdScope`。同一路径只加采一次，实际 VCS 验证了 128 路和超限报错。若有效语法的路径或范围无法在当前设计解析，本批加采回滚。
+- [x] **在新会话重用清单，并与原版 nWave 互通。** VNC 用标准 `launch.json` 启动 VCS，在 4 ns 加载本机 Verdi 生成的五路清单，继续到 8 ns 后保存，再启动新 VCS 进程加载并打开完整波形。完整查看器和 VCD 每个切片只显示一组范围。定向测试另覆盖反向位序和检查点重放。
+- [x] **验证原版 Verdi 交互批量转储。** 在原版 Verdi GUI 的交互仿真中用 `wvRestoreSignal` 加载 Workbench 保存的同一文件。原版从 4 ns 转储四个物理信号，再保存时保留五个波形行。原版 FSDB 同时转储了数组的其余元素，局部切片按整段的 HDL 位号取值。两边在 4–6 ns 的五路值逐项一致。
+- [ ] **清单的剩余范围。** nWave 分组和常用数字进制见批次 841。对象 ID、按语句或源码位置采样的通道仍需从实时场景选择。虚拟信号和通配符仍待对照恢复。Verilator 的启动采样由 harness 支持的通道决定，批量 `.rc` 入口目前用于 VCS。
+
+类型检查、构建和三项优先缺陷的定向回归通过。集中回归覆盖 VCS、Verilator、OpenTitan 和 Nova，289 项通过、0 项失败、548 项按夹具配置跳过。Chromium 回归 43 项通过、9 项按夹具配置跳过。证据见 `/tmp/ww-live-batch-840` 的 `desktop/steps.json`、`desktop/full.png`、`interactive-restore/verdiLog/sim.log`、`interactive-restore/restored.rc`、`reference/interactive-compared.json`、`wide/final.log`、`priority.log`、`node-final.log` 和 `playwright-final.log`。
+
+### 长期对齐批次 841
+
+- [x] **在完整实时波形恢复 nWave 分组和进制。** 对照本机 Verdi Command Reference 附录 B 第 1922 页和原版重存的 `.rc`。读取主组、子组、折叠状态以及二进制、八进制、十六进制、无符号十进制和二补码十进制。一个 HDL 信号可保留多个显示行，实时采样按信号去重。VS Code 完整波形已打开时，重新载入清单可以更新组顺序和进制。反向检查点切换保留已导入布局。
+- [x] **验证原版 Verdi 往返。** VNC 用标准 `launch.json` 启动 VCS，导入含两级分组和重复行的原版清单，以同一布局保存后在新进程打开。原版 Verdi 读入 Workbench 导出的文件再保存，五路采样对应的六个显示行、三组及其进制和折叠状态逐项一致。
+- [ ] **显示与保存的剩余范围。** 分组和进制目前在完整实时查看器呈现。手动布局编辑的保存见批次 842。nWave 的局部进制、ASCII、枚举和浮点格式，以及虚拟信号和通配符仍待对照。
+
+类型检查和构建通过。集中回归 285 项通过、0 项失败、553 项按夹具配置跳过，含实际 VCS 与 Verilator OpenTitan 仲裁器。OpenTitan 和 Nova 的周期触发定向对照通过。Chromium 回归 43 项通过、9 项按夹具配置跳过。证据见 `/tmp/ww-live-layout-841` 的 `desktop/steps.json`、`desktop/full.png`、`verdi/layout-compared.json`、`node-final.log`、`soc-final.log` 和 `playwright-final.log`。
+
+### 长期对齐批次 842
+
+- [x] **保存完整实时查看器中编辑后的信号清单。** 对照本机 Verdi Tcl Reference 第 518 页的 `wvSaveSignal`。从完整实时查看器的「保存信号清单」导出当前 VCS 波形行和布局，包含主组、子组、顺序、折叠状态、进制及重复显示行。已移除的波形行从导出清单省略。VNC 用标准 `launch.json` 验证了打开完整查看器后动态加采、重命名子组、改进制、移除一条波形，以及在新的 VCS 进程恢复编辑后的清单。
+- [x] **保留 packed 总线展开状态。** 原版 nWave 写入 `-expanded` 与逐位显示行。Workbench 使用相同格式保存，并从总线样本恢复连续的默认位行。VNC 验证 `[4:1]` 展开后的四位、重复总线行和二进制值 `0010`。原版 Verdi 重存同一份清单后，四路采样、五条主显示行、三组与展开状态一致。Verdi 将重复总线的进制统一为最后一行的无符号十进制，并省略标量时钟的二进制标记。
+- [ ] **清单边界。** 独立位行、部分展开与逐位数字进制见批次 843。虚拟信号仍待对照。当前波形清单保存可复用的 HDL 采样路径，运行期对象与源码绑定通道继续使用实时选择。
+
+类型检查和构建通过。集中回归 286 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。Verilator 的 OpenTitan 仲裁器检查点与 OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-save-842` 的 `desktop/steps.json`、`desktop/restored.png`、`verdi/layout-compared.json`、`node.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 843
+
+- [x] **保留总线部分展开、逐位进制和独立位行。** 对照本机 Verdi Tcl Reference 的 `wvExpandBus -range` 和原版生成的 `.rc`。总线下的位行复用总线样本。独立位行按 HDL 坐标生成采样路径，另可与附属位在查看器中同时显示。VNC 用标准 `launch.json` 验证了折叠后重开、保存和新 VCS 进程恢复。原版展开 `[4:1]` 的 `[3]` 和 `[2]`，Workbench 还原相同的两位，附属 `[2]` 的有符号值为 `-1`。
+- [x] **核对原生行为和反向回放。** 原版 Verdi 重存 Workbench 导出的文件时保留子位、独立位和分组，省略了两个单比特行的有符号进制标记。Workbench 往返保留这些标记。VCS 定向测试验证独立向量位与数组元素位在 4 ns 到 8 ns 的值变化，并跨检查点重放。
+- [ ] **剩余显示范围。** 自定义逐位颜色等非进制属性和虚拟信号继续保留在待核查范围。静态 HDL 信号通配符见批次 844。
+
+类型检查和构建通过。集中回归 286 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。Verilator 的 OpenTitan 仲裁器检查点与 OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-bit-843` 的 `desktop/steps.json`、`desktop/restored.png`、`verdi/layout-compared.json`、`node.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 844
+
+- [x] **按实际 VCS 层次展开清单通配符。** 支持精确实例下的信号名 `*`、`?`、`-holdScope`、带整数下标的生成实例和静态数组元素 `[*]`。保存时写入解析后的实际信号。没有匹配的规则会给出提示，同一清单中匹配成功的通道可继续加采。VNC 用标准 `launch.json` 验证了四路加采、原分组和导出。VCS 定向测试另覆盖静态数组的负下标、大小写和不存在的实例。
+- [x] **核对原版 nWave。** 原版从同一夹具的已录 FSDB 恢复同一清单，四路匹配与顺序和 Workbench 一致。原版在尚无信号录制的交互 FSDB 上把通配符传给 VCS `fsdbDumpvars`，本机版本报告参数无效。Workbench 在安装采样前用已展开的设计层次解析路径。
+- [ ] **剩余通配符范围。** 带 packed 范围的向量和数组元素规则见批次 845。已录 FSDB 的聚合行仍待对照。目录截断时报告无法完成匹配。加采总上限沿用 128 路。
+
+类型检查和构建通过。集中回归 286 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-wild-844` 的 `compared.json`、`desktop/steps.json`、`desktop/wildcards.png`、`interactive/verdiLog/sim.log`、`focused-final.log`、`node.log` 和 `playwright.log`。
+
+### 长期对齐批次 845
+
+- [x] **合并同一 packed 向量的完整范围采样。** 裸路径和与原声明完全相同的范围共用现有探针。局部切片和反向位序各自保留。VNC 在已经打开的完整实时查看器中，先按裸路径采集 `vector_value`，再导入两组引用 `[4:1]` 的行。两行共用一份采样并继续更新到 8 ns，局部 `[3:2]` 保留独立值。VCS 定向测试覆盖先加入完整范围的顺序、检查点重放和只导出一次完整 VCD 声明。
+- [x] **解析带 packed 范围的 nWave 规则。** 原版 T-2022.06-SP2 实测 `vector*[4:1]` 匹配声明，`vector*[3:2]` 无匹配，精确名 `vector_value[3:2]` 可选择切片。数组元素规则 `memory_value[*][2:1]` 返回两个元素的实际 `[3:0]` 声明，`packed_mda[*][3:0]` 按元素坐标排序。Workbench 复现这些结果。组合清单的五条显示行与原版逐项一致。
+- [ ] **剩余范围。** 原版允许宽泛范围通配在已录 FSDB 中列出部分聚合行或多维元素。VCS 实时匹配目前使用可直接采集的向量与已枚举的元素，聚合和更宽泛的多维规则仍待对照。
+
+类型检查和构建通过。集中回归 286 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-packed-845` 的 `compared.json`、`desktop/steps.json`、`desktop/packed.png`、`expanded.log`、`node-final.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 846
+
+- [x] **通过启动配置恢复实时采样和布局。** 标准 `launch.json` 的 `vcsWaveSignalList` 接受 nWave `.rc`，相对路径从 VS Code 工作区解析。显式的 `signals` 可以补充清单。初次运行和每次重新启动都在仿真前恢复组、重复显示行和切片。VNC 连续启动两个 VCS 进程，两次在 0 ns 自动打开完整查看器并显示相同六行。定向测试验证 `stopOnEntry: false` 的记录仍包含 0 ns 初值和 1 ns 的第一次变化。
+- [x] **核对本机 Verdi 初始录波。** 对照本机 Verdi SVTB 手册第 90、93 页。原版 Verdi 交互会话在 0 ns 加载匹配的具体信号清单，FSDB 的起始向量为 `0000`，在 1 ns 更新为 `0001`。Workbench 的启动清单实测相同值。手动导入和启动导入共用 VCS 的清单解析、匹配和采样流程。
+- [ ] **重启的其余状态。** 临时 HDL 波形选择见批次 847。HDL force 恢复仍待核对。
+
+类型检查和构建通过。集中回归 287 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 周期触发定向对照通过。桌面第二次仿真结束时 VS Code 尝试刷新调用栈，收到 VCS 会话已关闭的提示，两个启动和采样验证均通过。证据见 `/tmp/ww-live-startup-846` 的 `desktop/steps.json`、`desktop/startup.png`、`desktop/run.log`、`verdi/inter.vcd`、`focused.log`、`node.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 847
+
+- [x] **在标准 VS Code Restart 中保留临时 HDL 加采。** 对照本机 Verdi SVTB 手册第 93 页。Restart 在同一 VS Code 调试会话内将 HDL 采样路径和导入的布局交给新 VCS 进程，发布独立的波形轮次。VNC 用没有 `vcsWaveSignalList` 的标准 `launch.json` 启动，在 4 ns 导入组与切片并单独加入 `types_tb.packet.valid`。Restart 后在 0 ns 恢复相同七行，再运行到 4 ns，两个完整范围行均更新到 `2`。定向测试也确认旧轮次保留原来的 4 ns 样本。
+- [ ] **剩余重启范围。** 完整查看器手动编辑后的布局见批次 848。绑定运行期对象的通道需要在新运行中重新选择。HDL force 恢复仍待核查。Verdi 的交互探针确认临时录波通道，脚本调用 `simReset` 后 VCS 从 8 ns 继续到 12 ns，原版菜单 Restart 的同场景对照仍待验收。
+
+类型检查和构建通过。集中回归 288 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-restart-847` 的 `desktop/steps.json`、`desktop/restart.png`、`verdi/verdiLog/sim.log`、`node-final.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 848
+
+- [x] **Restart 恢复手动编辑后的实时布局。** 标准 VS Code Restart 在结束旧 VCS 进程前读取该轮完整波形的当前布局。新进程恢复组顺序、名称、折叠状态、重复显示行、进制和总线展开。移除的显示行仍在后台录波，重启后可从波形目录重新加入。VNC 在 4 ns 手动改组名和进制、展开总线、折叠数组组并移除一行，再通过 Restart 确认新一轮在 0 ns 恢复编辑结果，继续到 4 ns 后总线以二进制显示 `0010`。
+- [ ] **原版菜单对照。** 本机 Verdi 的交互会话恢复向量录波，`/types_tb/packet/valid` 未在原版 FSDB 单独解析为波形行。原版菜单 Restart 在窗口超时退出前尚未完成验证。
+
+类型检查和构建通过。集中回归 288 项通过、0 项失败、553 项按夹具配置跳过。隐藏行的定向断言通过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-restart-layout-848` 的 `desktop/steps.json`、`desktop/restart.png`、`verdi/menu-before.png`、`node.log`、`focused.log`、`soc.log` 和 `playwright.log`。

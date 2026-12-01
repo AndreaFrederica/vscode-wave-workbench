@@ -298,6 +298,8 @@ function createWaveEditor(
           await actions.selectUvmSequenceTrack?.(viewer, msg.track, msg.id, msg.open === true);
         } else if (msg.type === "showTclConsole") {
           await showTclConsole(viewer);
+        } else if (msg.type === "saveLiveSignalList" && orderedLive && liveCapture) {
+          await vscode.commands.executeCommand("waveWorkbench.saveVcsWaveSignalList", liveCapture.session.id);
         } else if (msg.type === "ready") {
           if (viewer.meta) {
             await initialize(backend, viewer.meta);

@@ -10,6 +10,7 @@ import { LiveWaveView, liveWaveViewId } from "./live-wave-view";
 import {
   createLiveCapture,
   exportLiveCapture,
+  liveSignalListFromView,
   liveWaveSignalPath,
   type LiveCapture,
 } from "./live-wave-editor";
@@ -17,8 +18,9 @@ import { readWaveProject, saveWaveProject, type TraceProjectSelection } from "./
 import { discoverVcsRebuild } from "./vide-project-config";
 import type { VideTraceProject } from "./rtl-trace";
 import { VcsUcliSession } from "./vcs-ucli";
-import type { ThreadBreakpoint } from "./vcs-debug";
+import type { ThreadBreakpoint, VcsWaveRestartState } from "./vcs-debug";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
+import { writeVcsWaveSignalList } from "./vcs-wave-signal-list";
 import { showSolverDistribution, showSolverObjectComparison } from "./vcs-solver-distribution-view";
 import type { VcsSolverObjectComparison } from "./vcs-ucli";
 import type { SolverPackedLayout } from "./vcs-solver-distribution";
@@ -110,6 +112,7 @@ export function createLiveDebugSession(
   let liveTrace: LiveTraceSession | undefined;
   let liveCapture: LiveCapture | undefined;
   const vcsWavePasses = new Map<VcsSequenceFieldWave, { session: string; capture?: LiveCapture }>();
+  let vcsRestart: { sessionId: string; state: VcsWaveRestartState } | undefined;
   let liveDebugger: LiveDebugAdapter | undefined;
   const liveWave = new LiveWaveView(vscode, context);
   const updateVcsSessionContext = (session: vscode.DebugSession | undefined) =>
@@ -648,6 +651,62 @@ export function createLiveDebugSession(
           "Select collection elements or members." },
     );
     return picked?.map(track => track.label);
+  }
+
+  async function vcsWaveSignalList(action: "load" | "save", sourceId?: string) {
+    try {
+      const session = reverseSession();
+      const source = liveDebugger?.sequenceFieldWave;
+      if (sourceId !== undefined && sourceId !== source?.id)
+        throw Error("Open the current VCS waveform pass before saving its signal list.");
+      const isCurrent = () => vscode.debug.activeDebugSession === session &&
+        source === liveDebugger?.sequenceFieldWave && !source?.closed;
+      const filters = { "nWave signal list": ["rc"] };
+      if (action === "save") {
+        const { signals, omitted } = await session.customRequest("waveVcsWaveSignalList") as {
+          signals: string[]; omitted: number;
+        };
+        const capture = source && vcsWavePasses.get(source)?.capture;
+        const view = await capture?.readSignalListView?.();
+        const saved = capture && view
+          ? liveSignalListFromView(capture, view, signals)
+          : { signals, omitted, layout: source?.signalLayout };
+        const data = writeVcsWaveSignalList(saved.signals, saved.layout);
+        if (!isCurrent()) return;
+        const uri = await vscode.window.showSaveDialog({
+          filters, saveLabel: "Save signal list",
+          defaultUri: session.workspaceFolder && vscode.Uri.joinPath(session.workspaceFolder.uri, "signals.rc"),
+        });
+        if (!uri || !isCurrent()) return;
+        await vscode.workspace.fs.writeFile(uri, Buffer.from(data));
+        if (saved.omitted)
+          void vscode.window.showInformationMessage(
+            `Saved ${saved.signals.length} design signal paths. ${saved.omitted} rows or channels require separate selection.`,
+          );
+        return;
+      }
+      const [uri] = (await vscode.window.showOpenDialog({
+        filters, openLabel: "Load signal list", canSelectMany: false,
+      })) ?? [];
+      if (!uri || !isCurrent()) return;
+      const data = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
+      if (!isCurrent()) return;
+      const { signals, skipped, unmatched } = await session.customRequest("waveVcsLoadWaveSignalList", {
+        source: data,
+      }) as { signals: string[]; skipped: number[]; unmatched: string[] };
+      const wave = liveDebugger?.sequenceFieldWave;
+      if (vscode.debug.activeDebugSession === session && wave && !wave.closed) {
+        await liveWave.revealSignals(wave, signals);
+        showLiveWave();
+      }
+      if (skipped.length)
+        void vscode.window.showWarningMessage(
+          `Loaded ${signals.length} signals. Unsupported signal rows at lines ${skipped.slice(0, 12).join(", ")}${skipped.length > 12 ? ", …" : ""}.`,
+        );
+      if (unmatched.length)
+        void vscode.window.showWarningMessage("No VCS signals match " + unmatched.slice(0, 8).join(", ") +
+          (unmatched.length > 8 ? ", …" : "") + ".");
+    } catch (error) { report(error); }
   }
 
   async function captureVcsSourceSignal() {
@@ -1250,6 +1309,9 @@ export function createLiveDebugSession(
       },
     ),
     vscode.commands.registerCommand("waveWorkbench.captureVcsWaveSignals", () => captureVcsWaveSignals()),
+    vscode.commands.registerCommand("waveWorkbench.loadVcsWaveSignalList", () => vcsWaveSignalList("load")),
+    vscode.commands.registerCommand("waveWorkbench.saveVcsWaveSignalList",
+      (sourceId?: string) => vcsWaveSignalList("save", sourceId)),
     vscode.commands.registerCommand("waveWorkbench.captureVcsSourceSignal", captureVcsSourceSignal),
     ...(["captureVcsCollectionElements", "browseVcsCollectionElements"] as const).map(command =>
       vscode.commands.registerCommand("waveWorkbench." + command, async () => {
@@ -1572,12 +1634,37 @@ export function createLiveDebugSession(
           active: () => liveTrace,
           canLaunchNative: () => vscode.workspace.isTrusted &&
             !launchingSimulation && !simulationIsActive(liveTrace),
+          takeVcsRestartState: () => {
+            const pending = vcsRestart;
+            vcsRestart = undefined;
+            if (pending?.sessionId === debugSession.id) return pending.state;
+          },
+          captureVcsRestartLayout: async state => {
+            const wave = adapter.sequenceFieldWave;
+            const capture = wave && vcsWavePasses.get(wave)?.capture;
+            if (!capture) return state;
+            try {
+              const view = await capture.readSignalListView?.();
+              if (!view) return state;
+              const { signals, layout, hidden } = liveSignalListFromView(capture, view, state.paths);
+              return { ...state, paths: [...new Set([...state.paths, ...signals])],
+                layout: { ...layout, hidden }, layoutFromViewer: true };
+            } catch (error) {
+              output.appendLine("VCS restart waveform layout: " + String(error));
+              return state;
+            }
+          },
+          saveVcsRestartState: state => {
+            vcsRestart = state && { sessionId: debugSession.id, state };
+          },
           vcsWaveCaptureChanged: (wave, reveal) => {
             vcsWavePasses.set(wave, { session: debugSession.name });
             liveWave.setSession(wave, selection => captureVcsWaveSignals(wave, debugSession, selection),
               scope => debugSession.customRequest("waveVcsBrowseDesign", { scope }) as Thenable<LiveDesignScope>);
             if (reveal) {
               if (fullEditor && wave.sampleCount) void openVcsCaptureEditor(wave, view).catch(report);
+              else if (wave.signalLayout)
+                void liveWave.revealSignals(wave, Object.keys(wave.status().snapshot.values)).catch(report);
               else showLiveWave();
             }
           },

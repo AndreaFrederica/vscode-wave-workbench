@@ -7,7 +7,7 @@ import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs
 import { isVcsCheckpointDepth, isVcsReadPath, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
 import { readWaveProject } from "./project";
 import { readSimulationBreakpoints, breakpointHitCondition } from "./shared/simulation-breakpoints";
-import { liveCaptureCategories, unavailableTextSample, vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope } from "./shared/live-wave";
+import { liveCaptureCategories, unavailableTextSample, vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveSignalLayout } from "./shared/live-wave";
 import { femtosecondsPerTick } from "./wave-compare";
 import { timeFs as parseTimeFs } from "./wave-time";
 import { waveformHash } from "./rtl-execution";
@@ -16,6 +16,7 @@ import { readSolverDistribution, readSolverRelations, solverExpressionReferences
 import { solverPackedFieldReferences } from "./vcs-solver-source";
 import { saveUvmSequenceThreads } from "./uvm-sequence-thread-recording";
 import { VcsSequenceFieldWave, type WavePackedRange } from "./vcs-sequence-field-wave";
+import { mergeVcsWaveSignalLayout, readVcsWaveSignalList, vcsWaveSignalPath, vcsWaveWildcard } from "./vcs-wave-signal-list";
 import { uvmCommonPhases, uvmPhaseStates, uvmSequenceMethods, uvmSequenceStates, vcsSequenceClass,
   type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog, type UvmSequenceThreadEvent } from "./verification-uvm-history";
 
@@ -138,6 +139,7 @@ function decodeWaveValue(value: string, kind: WaveValueKind, width?: number) {
 type WaveValueTarget = {
   path: string;
   target: string;
+  range?: WavePackedRange;
   objectPath?: string;
   runtimeId?: string;
   identity?: string;
@@ -149,6 +151,25 @@ type WaveValueTarget = {
   classHandle?: string;
   pinnedIdentity?: string;
 };
+type WaveProjection = { start: number; end: number; reverse: boolean };
+export interface VcsWaveRestartState {
+  paths: string[];
+  layout?: LiveSignalLayout;
+  layoutFromViewer?: true;
+  pass: number;
+  omitted: number;
+}
+const isDesignWaveTarget = (target: WaveValueTarget) =>
+  !target.classHandle && !target.objectPath && !target.collectionStatements && !target.sampleAt;
+
+function samePackedRange(left: WavePackedRange | undefined, right: WavePackedRange) {
+  return left?.[0] === right[0] && left[1] === right[1];
+}
+
+function projectWaveValue(value: string, { start, end, reverse }: WaveProjection) {
+  const part = value.slice(start, end);
+  return reverse ? Array.from(part).reverse().join("") : part;
+}
 type VcsArrayRange = { first: number; last: number };
 type WaveDesignCatalog = Omit<LiveDesignScope, "signals"> & {
   signals: (LiveDesignScope["signals"][number] & { declaration: string })[];
@@ -593,6 +614,7 @@ export class VcsDebugSession {
   private configured = false;
   private stopOnEntry = true;
   private defaultSignals: string[] = [];
+  private loadedStartupWaveList = false;
   private tick = "0";
   private scale = "1fs";
   private current?: Frame;
@@ -620,7 +642,10 @@ export class VcsDebugSession {
   private openWaveCapture = false;
   private fieldWavePass = 0;
   private waveTargets = new Map<string, WaveValueTarget>();
-  private fieldProbes = new Map<string, { path: string; ids: string[]; width: number; kind: WaveValueKind }>();
+  private fieldProbes = new Map<string, {
+    path: string; ids: string[]; width: number; kind: WaveValueKind; projection?: WaveProjection;
+    completeRange?: WavePackedRange;
+  }>();
   private nextFieldProbe = 0;
   private recordForwardFields = false;
 
@@ -637,7 +662,7 @@ export class VcsDebugSession {
     this.programDirectory = root;
   }
 
-  async launch(args: Body) {
+  async launch(args: Body, restart?: VcsWaveRestartState) {
     if (typeof args.program !== "string" || !args.program.trim())
       throw Error("Choose the VCS simv executable.");
     if (args.vcsRecordUvmSequenceThreads !== undefined && typeof args.vcsRecordUvmSequenceThreads !== "boolean")
@@ -710,6 +735,12 @@ export class VcsDebugSession {
       this.defaultSignals = [...new Set(args.signals as string[])];
     }
     this.openWaveCapture = args.waveformView === "panel" || args.waveformView === "editor" || args.waveformView === "docked";
+    const listPath = args.vcsWaveSignalList;
+    if (listPath !== undefined && (typeof listPath !== "string" || !listPath.trim()))
+      throw Error("Set vcsWaveSignalList to the path of an nWave signal list.");
+    const initialList = typeof listPath === "string"
+      ? await readFile(resolve(this.root, listPath), "utf8").then(readVcsWaveSignalList)
+      : undefined;
     await this.ucli.invoke(
       {
         action: "open",
@@ -901,6 +932,33 @@ export class VcsDebugSession {
         }
       }
     }
+    if (initialList || restart?.paths.length) {
+      if (restart) this.fieldWavePass = restart.pass;
+      const result = await this.loadWaveSignalList(initialList, true, restart);
+      this.loadedStartupWaveList = true;
+      if (result.skipped.length)
+        this.event("output", { category: "console", output:
+          "Unsupported VCS signal list rows: " + result.skipped.slice(0, 12).join(", ") + "\n" });
+      if (result.unmatched.length)
+        this.event("output", { category: "console", output:
+          "No VCS signals match " + result.unmatched.slice(0, 8).join(", ") + ".\n" });
+    }
+    if (restart?.omitted)
+      this.event("output", { category: "console", output:
+        "Reselect " + restart.omitted + " run-specific waveform channels after VCS restart.\n" });
+  }
+
+  waveRestartState(): VcsWaveRestartState | undefined {
+    if (!this.sequenceFieldWave) return;
+    const paths = this.portableWavePaths();
+    return { paths, layout: this.sequenceFieldWave.signalLayout,
+      pass: this.sequenceFieldWave.pass, omitted: this.waveTargets.size - paths.length };
+  }
+
+  private portableWavePaths() {
+    return [...this.waveTargets.values()]
+      .filter(target => isDesignWaveTarget(target) && vcsWaveSignalPath(target.path))
+      .map(({ path }) => path);
   }
 
   get supportsStepBack() {
@@ -1998,8 +2056,10 @@ export class VcsDebugSession {
     const field = this.fieldProbes.get(key);
     if (!field) return;
     const value = decodeWaveValue(raw, field.kind, field.width);
-    if (value !== undefined && (field.kind !== "bits" || value.length === field.width))
-      this.sequenceFieldWave?.record(tick, scale, field.path, value);
+    if (value !== undefined && (field.kind !== "bits" || value.length === field.width)) {
+      const sample = field.projection ? projectWaveValue(value, field.projection) : value;
+      this.sequenceFieldWave?.record(tick, scale, field.path, sample);
+    }
   }
 
   private async captureSequenceFields(object: VcsObjectReference, identity: string, fields: unknown) {
@@ -2025,6 +2085,13 @@ export class VcsDebugSession {
         await this.call("removeWaveValue", { id }).catch(() => undefined);
     this.fieldProbes.clear();
     this.lifetime.signal.throwIfAborted();
+  }
+
+  private async waveValueDeclaration(path: string) {
+    const [type, left, right] = (await this.call("waveValueKind", { path }).catch(() => "bits"))
+      .split(/\r?\n/).at(-1)!.split(" ");
+    const range = [Number(left), Number(right)] as const;
+    return { type, range: range.every(Number.isSafeInteger) ? range : undefined };
   }
 
   private async installWaveValue(target: WaveValueTarget, reboundHandle = target.classHandle) {
@@ -2057,10 +2124,9 @@ export class VcsDebugSession {
         if (type === "real") kind = "real";
       }
     } else {
-      const [type, left, right] = (await this.call("waveValueKind", { path }).catch(() => "bits"))
-        .split(/\r?\n/).at(-1)!.split(" ");
+      const { type, range } = await this.waveValueDeclaration(path);
       kind = type === "string" || type === "reference" || type === "real" ? type : "bits";
-      if (left !== undefined && right !== undefined) reportedRange = [Number(left), Number(right)];
+      reportedRange = range;
     }
     const key = String(++this.nextFieldProbe);
     const ids: string[] = [];
@@ -2089,8 +2155,17 @@ export class VcsDebugSession {
         throw Error("VCS could not sample " + path + ".");
       }
       const width = objectWidth ?? (kind === "bits" ? value.length : 1);
-      const range = objectRange ?? (kind === "bits" && reportedRange?.every(Number.isSafeInteger) &&
+      const naturalRange = objectRange ?? (kind === "bits" && reportedRange?.every(Number.isSafeInteger) &&
         Math.abs(reportedRange[0] - reportedRange[1]) + 1 === width ? reportedRange : undefined);
+      let projection: WaveProjection | undefined;
+      if (target.range) {
+        if (!naturalRange || target.range.some(bit => bit < Math.min(...naturalRange) ||
+            bit > Math.max(...naturalRange)))
+          throw Error("VCS could not resolve the packed range of " + target.path + ".");
+        const from = Math.abs(naturalRange[0] - target.range[0]);
+        const to = Math.abs(naturalRange[0] - target.range[1]);
+        projection = { start: Math.min(from, to), end: Math.max(from, to) + 1, reverse: from > to };
+      }
       if (!target.collectionStatements) {
         for (const point of target.sampleAt ?? [undefined]) {
           ids.push(await this.call("recordWaveValue", {
@@ -2100,7 +2175,12 @@ export class VcsDebugSession {
         }
       }
       if (kind === "collection-vpi-real") target.collectionReal = true;
-      return { key, ids, path: target.path, value, width, kind, range, sampleAt: target.sampleAt, statementScope };
+      return {
+        key, ids, path: target.path, value: projection ? projectWaveValue(value, projection) : value,
+        width, kind, range: target.range ?? naturalRange, projection, sampleAt: target.sampleAt, statementScope,
+        completeRange: naturalRange && isDesignWaveTarget(target) &&
+          (!target.range || samePackedRange(target.range, naturalRange)) ? naturalRange : undefined,
+      };
     } catch (error) {
       for (const id of ids) await this.call("removeWaveValue", { id }).catch(() => undefined);
       throw error;
@@ -2111,13 +2191,14 @@ export class VcsDebugSession {
     probes: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[],
     reveal = false,
     missingPinned: readonly WaveValueTarget[] = [],
+    layout?: LiveSignalLayout,
   ) {
     if (!probes.length && !missingPinned.length && !this.openWaveCapture) return;
     const newPass = !this.sequenceFieldWave || this.sequenceFieldWave.closed;
-    if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass);
+    if (newPass) this.sequenceFieldWave = new VcsSequenceFieldWave(++this.fieldWavePass, this.sequenceFieldWave?.signalLayout);
     const wave = this.sequenceFieldWave!;
-    for (const { key, ids, path, value, width, kind, range, sampleAt, statementScope } of probes) {
-      this.fieldProbes.set(key, { path, ids, width, kind });
+    for (const { key, ids, path, value, width, kind, range, projection, completeRange, sampleAt, statementScope } of probes) {
+      this.fieldProbes.set(key, { path, ids, width, kind, projection, completeRange });
       if (sampleAt) wave.registerSourceSamples(path, sampleAt);
       if (statementScope) wave.registerStatementSamples(path, statementScope);
       const channel = kind === "real" || kind === "collection-vpi-real" ? "real" :
@@ -2133,6 +2214,7 @@ export class VcsDebugSession {
         wave.record(this.tick, this.scale, path, value, collectionReal ? "real" : "text");
       }
     }
+    if (layout) wave.setSignalLayout(mergeVcsWaveSignalLayout(wave.signalLayout, layout));
     wave.position(this.tick, this.scale, "paused");
     if (newPass) this.captureChanged?.(wave, reveal);
   }
@@ -2289,23 +2371,136 @@ export class VcsDebugSession {
     return { scopes: first.scopes, signals: [...signals.values()], truncated };
   }
 
-  private async captureWaveValues(selected: WaveValueTarget[]) {
+  private async resolveWaveWildcards(patterns: unknown) {
+    if (!Array.isArray(patterns) || patterns.length > 128)
+      throw Error("Choose up to 128 waveform wildcard patterns.");
+    const catalogs = new Map<string, LiveDesignScope>();
+    const ranges = new Map<string, WavePackedRange | undefined>();
+    const matches: { pattern: string; paths: string[] }[] = [];
+    for (const pattern of new Set<unknown>(patterns)) {
+      const matcher = typeof pattern === "string" && vcsWaveWildcard(pattern);
+      if (!matcher || typeof pattern !== "string")
+        throw Error("Use a qualified VCS scope and a wildcard signal name.");
+      const { scope, indexed, range, globName } = matcher;
+      const catalogKey = scope + (indexed ? "[]" : "");
+      let catalog = catalogs.get(catalogKey);
+      if (!catalog) {
+        try {
+          catalog = await this.waveDesignScope(scope, false, 1, indexed ? ["mda"] : []);
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== "VCS could not resolve instance " + scope + ".")
+            throw error;
+          catalog = { scopes: [], signals: [], truncated: false };
+        }
+        if (catalog.truncated) throw Error("VCS could not enumerate all signals under " + scope + ".");
+        catalogs.set(catalogKey, catalog);
+      }
+      const candidates = catalog.signals.map(signal => signal.path).filter(matcher.matches);
+      if (!indexed) candidates.sort();
+      if (!range) {
+        matches.push({ pattern, paths: candidates });
+        continue;
+      }
+      if (indexed) candidates.sort((left, right) => {
+        const [a, ...leftIndices] = left.split("[");
+        const [b, ...rightIndices] = right.split("[");
+        if (a !== b) return a < b ? -1 : 1;
+        for (let i = 0; i < leftIndices.length; i++) {
+          const difference = Number.parseInt(leftIndices[i], 10) - Number.parseInt(rightIndices[i], 10);
+          if (difference) return difference;
+        }
+        return 0;
+      });
+      const paths: string[] = [];
+      for (const candidate of candidates) {
+        if (!ranges.has(candidate)) ranges.set(candidate, (await this.waveValueDeclaration(candidate)).range);
+        const natural = ranges.get(candidate);
+        if (!natural) continue;
+        if (indexed) paths.push(candidate + "[" + natural.join(":") + "]");
+        else if (globName ? samePackedRange(natural, range) :
+          range.every(bit => bit >= Math.min(...natural) && bit <= Math.max(...natural))) {
+          paths.push(candidate + "[" + range.join(":") + "]");
+        }
+      }
+      matches.push({ pattern, paths });
+    }
+    return { matches };
+  }
+
+  private async loadWaveSignalList(
+    list: ReturnType<typeof readVcsWaveSignalList> | undefined,
+    launch = false,
+    restart?: VcsWaveRestartState,
+  ) {
+    const sourceLayout = list?.layout ?? { groups: [], rows: [] };
+    const patterns = sourceLayout.rows.filter(row => row.wildcard).map(row => row.path);
+    const { matches } = await this.resolveWaveWildcards(patterns);
+    const resolved = new Map(matches.map(({ pattern, paths }) => [pattern, paths]));
+    const rows = sourceLayout.rows.flatMap(({ wildcard, path, ...row }) =>
+      (wildcard ? resolved.get(path) ?? [] : [path]).map(path => ({ path, ...row })));
+    const paths = [...new Set(rows.map(row => row.path))];
+    const unmatched = matches.filter(item => !item.paths.length).map(item => item.pattern);
+    if (list && !paths.length)
+      throw Error(unmatched.length ? "No VCS signals match " + unmatched.join(", ") + "." :
+        "The signal list does not contain supported HDL paths.");
+    const targets = new Map(paths.map(path => [path, { path, ...vcsWaveSignalPath(path)! }]));
+    if (launch) {
+      for (const path of this.defaultSignals)
+        if (!targets.has(path)) targets.set(path, { path, target: path });
+    }
+    for (const path of restart?.paths ?? []) {
+      if (targets.has(path)) continue;
+      const selection = vcsWaveSignalPath(path);
+      if (selection) targets.set(path, { path, ...selection });
+    }
+    const loaded = { groups: sourceLayout.groups, rows };
+    const layout = restart?.layoutFromViewer && restart.layout ? restart.layout
+      : restart?.layout ? mergeVcsWaveSignalLayout(loaded, restart.layout) : loaded;
+    await this.selectActiveFrame();
+    const { signals } = await this.captureWaveValues([...targets.values()], { layout, reveal: launch });
+    return { signals, unmatched, skipped: list?.skipped ?? [] };
+  }
+
+  private async captureWaveValues(
+    selected: WaveValueTarget[], options?: { layout: LiveSignalLayout; reveal: boolean },
+  ) {
     if (this.sequenceFieldWave?.closed) {
       await this.removeWaveValueProbes();
     }
     const existing = new Set([...this.fieldProbes.values()].map(probe => probe.path));
-    const fresh = selected.filter(item => !existing.has(item.path));
-    if (new Set([...this.waveTargets.keys(), ...fresh.map(item => item.path)]).size > 128)
-      throw Error("The live VCS waveform holds up to 128 signals and fields.");
-    const installed = [...this.fieldProbes.values()].reduce((count, probe) => count + probe.ids.length, 0);
-    const requested = fresh.reduce((count, target) => count + (target.sampleAt?.length ?? 1), 0);
-    if (installed + requested > 128)
-      throw Error("The live VCS waveform holds up to 128 active probes.");
     if (BigInt(this.tick) > BigInt(Number.MAX_SAFE_INTEGER))
       throw Error("The live waveform time exceeds the viewer's supported integer range.");
-    const pending = [];
+    const knownPaths = new Set(this.waveTargets.keys());
+    const complete = new Map<string, { path: string; range: WavePackedRange }>();
+    let installed = 0;
+    for (const probe of this.fieldProbes.values()) {
+      installed += probe.ids.length;
+      const target = this.waveTargets.get(probe.path);
+      if (target && probe.completeRange) complete.set(target.target, { path: target.path, range: probe.completeRange });
+    }
+    const aliases = new Map<string, string>();
+    const pending: Awaited<ReturnType<VcsDebugSession["installWaveValue"]>>[] = [];
+    const fresh: WaveValueTarget[] = [];
     try {
-      for (const target of fresh) pending.push(await this.installWaveValue(target));
+      for (const target of selected) {
+        if (existing.has(target.path) || aliases.has(target.path)) continue;
+        const full = isDesignWaveTarget(target) && complete.get(target.target);
+        if (full && (!target.range || samePackedRange(target.range, full.range))) {
+          aliases.set(target.path, full.path);
+          continue;
+        }
+        knownPaths.add(target.path);
+        if (knownPaths.size > 128)
+          throw Error("The live VCS waveform holds up to 128 signals and fields.");
+        if (installed + (target.sampleAt?.length ?? 1) > 128)
+          throw Error("The live VCS waveform holds up to 128 active probes.");
+        const probe = await this.installWaveValue(target);
+        pending.push(probe);
+        fresh.push(target);
+        installed += probe.ids.length;
+        existing.add(target.path);
+        if (probe.completeRange) complete.set(target.target, { path: target.path, range: probe.completeRange });
+      }
     } catch (error) {
       for (const probe of pending)
         for (const id of probe.ids)
@@ -2313,8 +2508,19 @@ export class VcsDebugSession {
       throw error;
     }
     for (const target of fresh) this.waveTargets.set(target.path, target);
-    this.appendWaveCapture(pending);
-    return { signals: selected.map(item => item.path), tick: this.tick, scale: this.scale };
+    const layout = options && {
+      groups: options.layout.groups,
+      rows: options.layout.rows.map(row => ({ ...row, path: aliases.get(row.path) ?? row.path })),
+      ...(options.layout.hidden?.length && {
+        hidden: [...new Set(options.layout.hidden.map(path => aliases.get(path) ?? path))],
+      }),
+    };
+    this.appendWaveCapture(pending, options?.reveal, [], layout);
+    return {
+      signals: [...new Set(selected.map(({ path }) => aliases.get(path) ?? path))],
+      tick: this.tick, scale: this.scale,
+      ...(aliases.size && { aliases: Object.fromEntries(aliases) }),
+    };
   }
 
   private async selectedObjectWaveform(args: Body) {
@@ -2488,7 +2694,7 @@ export class VcsDebugSession {
         Error("Wait until VCS is executing the run or step command."),
       );
     }
-    if (this.running && ["waveVcsCaptureWaveSignals", "waveVcsBrowseDesign",
+    if (this.running && ["waveVcsCaptureWaveSignals", "waveVcsLoadWaveSignalList", "waveVcsResolveWaveWildcards", "waveVcsWaveSignalList", "waveVcsBrowseDesign",
       "waveVcsDiscoverCollectionElements", "waveVcsCaptureCollectionElements",
       "waveVcsDiscoverObjectTracks", "waveVcsCaptureObjectTracks"].includes(command))
       return Promise.reject(Error("Pause the VCS simulation before selecting waveform signals."));
@@ -2509,7 +2715,7 @@ export class VcsDebugSession {
         if (this.configured)
           throw Error("The simulation is already configured.");
         this.configured = true;
-        if (this.openWaveCapture) {
+        if (this.openWaveCapture && !this.loadedStartupWaveList) {
           for (const path of this.defaultSignals) this.waveTargets.set(path, { path, target: path });
           try {
             await this.restoreWaveCapture();
@@ -2866,6 +3072,16 @@ export class VcsDebugSession {
           ...[...new Set<string>(packed)].map(target => objectTrack(target, false, packedRanges.get(target))),
         ]);
       }
+      case "waveVcsWaveSignalList": {
+        const signals = this.portableWavePaths();
+        return { signals, omitted: this.waveTargets.size - signals.length };
+      }
+      case "waveVcsResolveWaveWildcards":
+        return this.resolveWaveWildcards(args.patterns);
+      case "waveVcsLoadWaveSignalList":
+        if (typeof args.source !== "string")
+          throw Error("Provide the contents of an nWave signal list.");
+        return this.loadWaveSignalList(readVcsWaveSignalList(args.source));
       case "waveVcsCaptureWaveSignals": {
         const signals = args.signals;
         const portsOnly = args.portsOf !== undefined;
@@ -2890,13 +3106,16 @@ export class VcsDebugSession {
         }
         if (args.depth !== undefined || args.categories !== undefined)
           throw Error("Set capture depth and categories with an instance scope.");
-        if (!Array.isArray(signals) || signals.length < 1 || signals.length > 16 ||
-          signals.some(name => typeof name !== "string" || name.length > 512 ||
-            !vcsDesignSignal.test(name) ||
-            name.startsWith("uvm_sequences.") || name.split(".").includes("$end")))
-          throw Error("Choose 1–16 fully qualified VCS design signals or integer-indexed elements.");
+        if (!Array.isArray(signals) || signals.length < 1 || signals.length > 128)
+          throw Error("Choose 1–128 fully qualified VCS design signals.");
+        const targets = [...new Set<unknown>(signals)].map(path => {
+          const selection = typeof path === "string" && vcsWaveSignalPath(path);
+          if (!selection || typeof path !== "string")
+            throw Error("Choose fully qualified VCS design signals, integer-indexed elements, or packed slices.");
+          return { path, ...selection };
+        });
         await this.selectActiveFrame();
-        return this.captureWaveValues([...new Set<string>(signals)].map(path => ({ path, target: path })));
+        return this.captureWaveValues(targets);
       }
       case "waveVcsUvmSequenceWatch":
       case "waveVcsCaptureSequenceFields":

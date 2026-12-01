@@ -96,7 +96,7 @@ interface WaveRead {
   block: Block;
 }
 
-let meta: Metadata,
+let meta: Metadata & { liveSignalList?: boolean },
   chosen: Signal[] = [],
   data: Record<string, WaveRead> = {},
   active = 0,
@@ -1023,10 +1023,11 @@ function rebuildRows() {
     );
   window.waveWorkflow?.groupsChanged();
 }
-function expandBus(signals = selectedSignals()) {
+function expandBus(signals = selectedSignals(), bitLayouts?: Map<string, import("../shared/live-wave").LiveSignalBit[]>) {
   let remaining = MAX_SIGNALS - chosen.length;
   const fresh = [];
   const existing = new Set(chosen.map(key));
+  const parents = new Set(chosen.flatMap(signal => signal.parentBus ? [signal.parentBus] : []));
   for (const s of signals) {
     if (s.width <= 1 || Number.isInteger(s.bitOffset) || s.supported === false)
       continue;
@@ -1042,14 +1043,24 @@ function expandBus(signals = selectedSignals()) {
       status(localize("Bus 位数超过会话上限"), "warn");
       return;
     }
-    const bits = WaveSignal.bits(s).filter((bit) => !existing.has(key(bit)));
+    const parent = key(s);
+    if (parents.has(parent)) {
+      expandedBuses.add(parent);
+      continue;
+    }
+    const layout = bitLayouts?.get(parent);
+    const projected = WaveSignal.bits(s);
+    const bits = layout ? layout.flatMap(({ offset, radix }) => {
+      const bit = projected[s.width - offset - 1];
+      return bit ? [{ ...bit, displayRadix: radix ?? "bin" }] : [];
+    }) : projected.filter(bit => !existing.has(key(bit)));
     if (bits.length > remaining) {
       status(localize("展开后超过会话信号上限，请减少所选 Bus"), "warn");
       return;
     }
     remaining -= bits.length;
     fresh.push(...bits);
-    expandedBuses.add(key(s));
+    expandedBuses.add(parent);
   }
   chosen.push(...fresh);
   request();
@@ -1547,6 +1558,8 @@ function request() {
   render();
 }
 const liveFollow = $("liveFollow") as HTMLInputElement;
+const saveLiveSignalList = $("saveLiveSignalList") as HTMLButtonElement;
+saveLiveSignalList.onclick = () => vscode.postMessage({ type: "saveLiveSignalList" });
 const liveStateLabels: Record<string, string> = {
   running: "仿真运行中",
   stepping: "仿真单步中",
@@ -1555,6 +1568,8 @@ const liveStateLabels: Record<string, string> = {
   error: "实时波形读取失败",
 };
 function showLiveState(state?: string, timeSlotEntry?: string, signalChangeTick?: string) {
+  saveLiveSignalList.hidden = !meta.liveSignalList;
+  saveLiveSignalList.disabled = state !== "paused";
   $("liveEditorStatus").textContent = state
     ? signalChangeTick !== undefined
       ? `${localize("仿真暂停在信号变化处")} · ${signalChangeTick} × ${meta.scale}`
@@ -2166,6 +2181,65 @@ function updateNameScroll(rows: HTMLElement) {
     signalNames.offsetWidth + overflow + "px";
   applyNameScroll();
 }
+function applyLiveSignalLayout(layout: {
+  groups: import("../shared/live-wave").LiveSignalLayout["groups"];
+  rows: (Omit<import("../shared/live-wave").LiveSignalLayout["rows"][number], "path"> & { id: string })[];
+  hidden?: string[];
+}) {
+  const selected = chosen[active] && key(chosen[active]);
+  const ids = new Set(layout.rows.map(row => row.id));
+  const base = new Map<string, Signal>(meta.signals.filter(signal => ids.has(signal.id)).map(signal => [signal.id, signal]));
+  for (const signal of chosen)
+    if (ids.has(signal.id) && signal.bitOffset === undefined && !signal.rowId) base.set(signal.id, signal);
+  const counts = new Map<string, number>();
+  const imported: Signal[] = [];
+  const open: Signal[] = [];
+  const bitLayouts = new Map<string, import("../shared/live-wave").LiveSignalBit[]>();
+  for (const { id, group, radix, expanded, bits } of layout.rows) {
+    const signal = base.get(id);
+    if (!signal) continue;
+    const occurrence = counts.get(id) ?? 0;
+    counts.set(id, occurrence + 1);
+    const row = { ...signal, group, displayRadix: radix,
+      rowId: occurrence ? "live-signal-list:" + occurrence : undefined };
+    imported.push(row);
+    expandedBuses.delete(key(row));
+    if (expanded) {
+      open.push(row);
+      if (bits) bitLayouts.set(key(row), bits);
+    }
+  }
+  const importedBuses = new Map(imported.map(signal => [key(signal), signal]));
+  const openKeys = new Set(open.map(key));
+  const hidden = new Set(layout.hidden);
+  const remainder = chosen.flatMap(signal => {
+    if (hidden.has(signal.id)) return [];
+    if (!base.has(signal.id)) return [signal];
+    if (signal.bitOffset !== undefined) {
+      const bus = signal.parentBus && importedBuses.get(signal.parentBus);
+      return bus && !openKeys.has(key(bus)) ? [{ ...signal, group: bus.group }] : [];
+    }
+    return signal.rowId && !signal.rowId.startsWith("live-signal-list:") ? [signal] : [];
+  });
+  chosen = [...imported, ...remainder];
+  const incomingGroups = new Set(layout.groups.map(group => group.id));
+  const position = groupOrder.findIndex(id => incomingGroups.has(id));
+  groupOrder = groupOrder.filter(id => !incomingGroups.has(id));
+  groupOrder.splice(position < 0 ? groupOrder.length : position, 0, ...incomingGroups);
+  for (const { id, parent, collapsed } of layout.groups) {
+    if (parent) groupParents.set(id, parent);
+    else groupParents.delete(id);
+    if (collapsed) collapsedGroups.add(id);
+    else collapsedGroups.delete(id);
+  }
+  active = Math.max(0, chosen.findIndex(signal => key(signal) === selected));
+  if (open.length) expandBus(open, bitLayouts);
+  else {
+    rebuildRows();
+    persist();
+  }
+}
+
 function render() {
   updateHeightInput();
   scheduleDecoder();
@@ -3499,6 +3573,7 @@ window.addEventListener("message", async (e) => {
     meta = { ...meta, end: msg.end };
     if (msg.added?.length) {
       meta.total = msg.total;
+      meta.signals = [...meta.signals, ...msg.added];
       catalog.pages.clear();
       catalog.flight = null;
       catalog.revision = ++searchRequest;
@@ -3506,6 +3581,7 @@ window.addEventListener("message", async (e) => {
       renderTree();
       await uiAction("addSignals", { signals: msg.added });
     }
+    if (msg.liveLayout) applyLiveSignalLayout(msg.liveLayout);
     showLiveState(msg.state, msg.timeSlotEntry, msg.signalChangeTick);
     if (msg.changed) {
       for (const [id, read] of Object.entries(data))

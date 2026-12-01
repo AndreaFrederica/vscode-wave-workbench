@@ -1,5 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import type { Radix } from "./protocol";
+
+export interface LiveSignalBit {
+  offset: number;
+  radix?: Radix;
+}
+
+export interface LiveSignalLayout {
+  groups: { id: string; name: string; parent?: string; collapsed?: boolean }[];
+  rows: { path: string; group?: string; radix?: Radix; expanded?: true; bits?: LiveSignalBit[] }[];
+  hidden?: string[];
+}
+
 export const unavailableTextSample = "<unavailable>";
 
 export const liveScopeMime = "application/x-wave-live-scope";
