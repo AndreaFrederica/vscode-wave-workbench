@@ -25,12 +25,15 @@ import {
 } from "./rtl-trace-observations";
 import type { Signal } from "./shared/protocol";
 import { project } from "./shared/signals";
-import { normalizeBits } from "./rtl-trace-values";
+import { evaluateTraceValue, normalizeBits, traceInteger } from "./rtl-trace-values";
+import { parseAssertionExpression } from "./assertion-expression";
+import { packedCoordinateRange } from "./wave-compare-project";
 import type { TraceRuntimeInputs } from "./rtl-build-verification";
 import type { LiveWaveUpdate } from "./shared/live-wave";
 import { scaleSeconds } from "./shared/time";
+import { femtosecondsPerTick } from "./wave-time";
 import { LiveWaveHistory } from "./live-wave-history";
-import { openLiveCheckpoint, saveLiveCheckpoint } from "./live-checkpoint";
+import { nextScheduledSignalEditTick, openLiveCheckpoint, saveLiveCheckpoint } from "./live-checkpoint";
 import { LiveExchanges, readExchange } from "./live-exchanges";
 import { LiveExchangeJournal } from "./live-exchange-journal";
 import { breakpointEdgeMatches } from "./shared/simulation-breakpoints";
@@ -55,6 +58,14 @@ export interface LiveSnapshot {
   dynamicSampling?: boolean;
   sampleCatalogue?: boolean;
   depositSignals?: string[];
+  statementDeposits?: boolean;
+  sampleShapes?: Record<string, LocalOperandShape>;
+  depositRanges?: Record<string, LivePackedRange>;
+  forceSignals?: string[];
+  forcedSignals?: string[];
+  forceRanges?: Record<string, LivePackedRange>;
+  forceMasks?: Record<string, string>;
+  nextEditableTick?: string;
   timeBreakpoints?: boolean;
   timeSlotEntryBreakpoints?: boolean;
   persistentCheckpoints?: boolean;
@@ -63,6 +74,157 @@ export interface LiveSnapshot {
   restoredCheckpoint?: boolean;
   nextEventOrdinal?: number;
   nextExternalOrdinal?: number;
+}
+
+export type LiveSignalEdit = { signal: string; select?: string } & (
+  | { mode: "deposit"; value: string; localRoutine?: string }
+  | { mode: "force"; value: string }
+  | { mode: "release" }
+);
+
+export type ScheduledLiveSignalEdit = LiveSignalEdit & {
+  tick: string;
+  submittedAt: string;
+  repeatTicks?: string;
+  untilTick?: string;
+  planId?: string;
+  planStart?: string;
+  cancelledAt?: string;
+};
+
+export interface PendingLiveSignalPlan {
+  id: string;
+  signal: string;
+  select?: string;
+  edits: ScheduledLiveSignalEdit[];
+  canRelease: boolean;
+}
+
+function signalEditCommand(edit: LiveSignalEdit) {
+  const target = edit.mode === "deposit" && edit.localRoutine
+    ? "@" + edit.localRoutine + "." + edit.signal : edit.signal + (edit.select ?? "");
+  return edit.mode + " " + target + ("value" in edit ? " " + edit.value : "");
+}
+
+type PackedDimension = [number, number];
+export type LivePackedRange = PackedDimension | PackedDimension[];
+
+function packedDimensions(range: LivePackedRange) {
+  return typeof range[0] === "number" ? [range as PackedDimension] : range as PackedDimension[];
+}
+
+function isLivePackedRange(range: unknown, width: number) {
+  if (!Array.isArray(range) || !range.length) return false;
+  const dimensions = Array.isArray(range[0]) ? range : [range];
+  return dimensions.length <= 8 && dimensions.every(dimension =>
+    Array.isArray(dimension) && dimension.length === 2 && dimension.every(Number.isSafeInteger)) &&
+    dimensions.reduce((size, [left, right]) => size * (Math.abs(left - right) + 1), 1) === width;
+}
+
+export function livePackedSelection(range: LivePackedRange | undefined, select: unknown) {
+  if (!range || typeof select !== "string") return;
+  const parts = [...select.matchAll(/\[(-?\d+)(?::(-?\d+))?\]/g)];
+  const dimensions = packedDimensions(range);
+  if (!parts.length || parts.length > dimensions.length || parts.map(part => part[0]).join("") !== select ||
+      parts.slice(0, -1).some(part => part[2] !== undefined)) return;
+  const prefix = parts.slice(0, -1).map(part => Number(part[1]));
+  const last = parts.at(-1)!;
+  const first = Number(last[1]);
+  const end = Number(last[2] ?? last[1]);
+  if (![...prefix, first, end].every(Number.isSafeInteger)) return;
+  const startRange = packedCoordinateRange(dimensions, [...prefix, first]);
+  const endRange = packedCoordinateRange(dimensions, [...prefix, end]);
+  if (!startRange || !endRange || startRange[0] < endRange[0]) return;
+  const width = dimensions.reduce((size, [left, right]) => size * (Math.abs(left - right) + 1), 1);
+  const suffix = prefix.map(index => `[${index}]`).join("") + (first === end ? `[${first}]` : `[${first}:${end}]`);
+  return { start: width - startRange[0] - 1, end: width - endRange[1], suffix };
+}
+
+function resolveLiveIndex(body: string, snapshot: LiveSnapshot, locals?: LiveFrameLocals) {
+  const shapeFor = (name: string) => locals && Object.hasOwn(locals.values, name)
+    ? locals.shapes?.[name] : snapshot.sampleShapes?.[name];
+  const parsed = parseAssertionExpression(body, undefined, {
+    packedDimensions: name => shapeFor(name)?.dimensions,
+    constantInteger: value => {
+      const result = evaluateTraceValue(value, undefined, () => undefined);
+      const integer = result && traceInteger(result.bits, result.signed);
+      if (integer !== undefined && Number.isSafeInteger(Number(integer))) return Number(integer);
+    },
+  });
+  if (!parsed || parsed.sampledCalls.size) return;
+  const operands = parsed.operands.map(name => {
+    const local = locals && Object.hasOwn(locals.values, name);
+    const shape = shapeFor(name);
+    const editRange = local ? undefined : snapshot.forceRanges?.[name] ?? snapshot.depositRanges?.[name];
+    const packedRange = shape?.range ?? (editRange && typeof editRange[0] === "number" ? editRange as PackedDimension : undefined);
+    if (name === "$tick" && !local)
+      return { bits: BigInt(snapshot.tick).toString(2).padStart(64, "0"), width: 64, signed: false, range: [63, 0] as [number, number] };
+    if (!local && !Object.hasOwn(snapshot.values, name))
+      throw Error("Index signal is not sampled: " + name);
+    const bits = local ? locals.values[name] : snapshot.values[name];
+    const range: PackedDimension | undefined = shape?.dimensions ? [bits.length - 1, 0] : packedRange;
+    return { bits, width: bits.length, signed: shape?.signed ?? false, range };
+  });
+  for (const { value } of parsed.operations) {
+    if (value.op !== "bitSelect" && value.op !== "indexedPartSelect") continue;
+    if (!operands[value.args[0]].range)
+      throw Error("Index operand selections require an advertised packed range for " + parsed.operands[value.args[0]] + ".");
+  }
+  const result = evaluateTraceValue(parsed.result, undefined, id => operands[id]);
+  const index = result && traceInteger(result.bits, result.signed);
+  if (index === undefined) throw Error("Use a known integral index in the paused snapshot.");
+  const base = Number(index);
+  if (!Number.isSafeInteger(base)) return;
+  return base;
+}
+
+/** Resolve integral selectors from the paused snapshot before editing or scheduling. */
+export function resolveLivePackedSelection(range: LivePackedRange | undefined, input: unknown, snapshot: LiveSnapshot,
+  locals?: LiveFrameLocals) {
+  const fixed = livePackedSelection(range, input);
+  if (fixed || !range || typeof input !== "string" || input.length > 4096) return fixed;
+  const dimensions = packedDimensions(range);
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < input.length; index++) {
+    const char = input[index];
+    if (char === "[") {
+      if (depth++ === 0) start = index + 1;
+    } else if (char === "]") {
+      if (depth === 0) return;
+      if (--depth === 0) parts.push(input.slice(start, index).trim());
+    } else if (depth === 0 && !/\s/.test(char)) return;
+  }
+  if (depth || !parts.length || parts.length > dimensions.length) return;
+  const coordinates: string[] = [];
+  for (const [axis, body] of parts.entries()) {
+    const fixedPart = /^-?\d+(?::-?\d+)?$/.test(body);
+    if (fixedPart) {
+      coordinates.push("[" + body + "]");
+      continue;
+    }
+    const indexed = /^(.*?)\s*([+-]):\s*(\d+)\s*$/.exec(body);
+    const base = resolveLiveIndex(indexed ? indexed[1] : body, snapshot, locals);
+    if (base === undefined) return;
+    if (!indexed) {
+      coordinates.push(`[${base}]`);
+      continue;
+    }
+    const width = Number(indexed[3]);
+    const [left, right] = dimensions[axis];
+    if (!Number.isSafeInteger(width) || width < 1 || width > Math.abs(left - right) + 1) return;
+    const end = base + (indexed[2] === "+" ? width - 1 : 1 - width);
+    const low = Math.min(base, end);
+    const high = Math.max(base, end);
+    coordinates.push(left <= right ? `[${low}:${high}]` : `[${high}:${low}]`);
+  }
+  return livePackedSelection(range, coordinates.join(""));
+}
+
+function liveForceMask(snapshot: LiveSnapshot, signal: string) {
+  return snapshot.forceMasks?.[signal] ??
+    (snapshot.forcedSignals?.includes(signal) ? "1" : "0").repeat(snapshot.values[signal].length);
 }
 
 interface LiveCallFrame {
@@ -75,6 +237,8 @@ interface LiveCallFrame {
 
 interface LiveFrameLocals {
   routine: string;
+  editable?: string[];
+  shapes?: Record<string, LocalOperandShape>;
   values: Record<string, string>;
 }
 
@@ -82,7 +246,7 @@ function parseFrameLocals(raw: unknown): LiveFrameLocals | undefined {
   if (raw === undefined) return;
   if (!raw || typeof raw !== "object")
     throw Error("Invalid Verilator local variable sample.");
-  const { routine, values } = raw as Record<string, unknown>;
+  const { routine, values, editable, shapes } = raw as Record<string, unknown>;
   if (typeof routine !== "string" || !/^[A-Za-z_$][\w$]{0,127}$/.test(routine) ||
       typeof values !== "string" || values.length > 64 * (129 + 4096))
     throw Error("Invalid Verilator local variable sample.");
@@ -95,7 +259,15 @@ function parseFrameLocals(raw: unknown): LiveFrameLocals | undefined {
       throw Error("Invalid Verilator local variable sample.");
     locals[match[1]] = match[2].toLowerCase();
   }
-  return { routine, values: locals };
+  if (editable !== undefined && (!Array.isArray(editable) || editable.length > 64 ||
+      new Set(editable).size !== editable.length ||
+      editable.some(name => typeof name !== "string" || !Object.hasOwn(locals, name))))
+    throw Error("Invalid editable Verilator local variables.");
+  if (shapes !== undefined && !isLocalOperandShapes(shapes,
+      Object.fromEntries(Object.entries(locals).map(([name, bits]) => [name, bits.length]))))
+    throw Error("Invalid Verilator local variable declarations.");
+  return { routine, values: locals, ...(editable === undefined ? {} : { editable: editable as string[] }),
+    ...(shapes === undefined ? {} : { shapes: shapes as Record<string, LocalOperandShape> }) };
 }
 
 interface VcsLiveOptions {
@@ -267,6 +439,8 @@ export class LiveTraceSession {
     resolve: (snapshot: LiveSnapshot) => void;
     catalogue?: (names: string[]) => void;
     fileReply?: { tick: string; operation: "checkpoint" | "output" };
+    signalEdit?: LiveSignalEdit;
+    scheduledEdits?: ScheduledLiveSignalEdit[];
     reject: (error: Error) => void;
   };
   private events: ExecutionEvent[] = [];
@@ -285,6 +459,8 @@ export class LiveTraceSession {
   }
   private readonly statementSamples = new Map<number, {
     values: LiveSnapshot["values"];
+    beforeDeposit?: LiveSnapshot["values"];
+    beforeDepositLocals?: LiveFrameLocals;
     callStack?: LiveCallFrame[];
     frameLocals?: LiveFrameLocals;
   }>();
@@ -330,8 +506,9 @@ export class LiveTraceSession {
   private run?: Promise<void>;
   private replaying = false;
   private repeatedTick = false;
-  private depositBase = 0;
-  private deposits: { tick: string; signal: string; value: string }[] = [];
+  private signalEditBase = 0;
+  private scheduledEdits: ScheduledLiveSignalEdit[] = [];
+  private signalEdits: (LiveSignalEdit & { tick: string; statementOrdinal?: number })[] = [];
   private nextExternalOrdinal = 0;
   private exchanging = false;
   private replayExternal: boolean;
@@ -415,8 +592,13 @@ export class LiveTraceSession {
           this.waiting?.reject(Error(frame.sampleError));
           return;
         }
-        if (!vcs && this.waiting?.command.startsWith("deposit ") && typeof frame.depositError === "string") {
-          this.waiting.reject(Error(frame.depositError));
+        const signalEdit = this.waiting?.signalEdit;
+        const scheduledEdits = this.waiting?.scheduledEdits;
+        if (scheduledEdits && typeof frame.scheduledEditError === "string")
+          throw Error(frame.scheduledEditError);
+        const editError = signalEdit?.mode === "deposit" ? frame.depositError : frame.forceError;
+        if (!vcs && signalEdit && typeof editError === "string") {
+          this.waiting?.reject(Error(editError));
           return;
         }
         if (!vcs && this.waiting?.fileReply) {
@@ -601,6 +783,22 @@ export class LiveTraceSession {
           throw Error("The next execution event ordinal does not match the live stream.");
         if (this.exchanging || snapshot.nextExternalOrdinal !== (exchanges ? this.nextExternalOrdinal : undefined))
           throw Error("The next external exchange ordinal does not match the live stream.");
+        if (this.waiting?.command === "advance" && this.snapshot?.nextEditableTick !== undefined &&
+            snapshot.tick !== this.snapshot.nextEditableTick)
+          throw Error("The harness advanced to a tick different from its timed-edit lookahead.");
+        if (scheduledEdits && (snapshot.tick !== scheduledEdits[0].tick ||
+            frame.statementPause !== undefined || frame.timeSlotEntry !== undefined || frame.signalChangePause !== undefined))
+          throw Error("The harness did not complete the scheduled signal edits at the requested tick.");
+        if (scheduledEdits && !isDeepStrictEqual(frame.scheduledEditDeposits,
+          scheduledEdits.flatMap(edit => edit.mode === "deposit" ? [edit.value] : [])))
+          throw Error("The harness did not confirm the scheduled Deposit values.");
+        if (!vcs && snapshot.sampleShapes !== undefined && !isLocalOperandShapes(snapshot.sampleShapes,
+          Object.fromEntries(Object.entries(snapshot.values).map(([name, bits]) => [name, bits.length]))))
+          throw Error("Invalid Verilator sample declaration metadata.");
+        if (signalEdit && this.statementSnapshot) {
+          this.acceptStatementDeposit(signalEdit, frame.statementPause, snapshot, frame.frameLocals);
+          return;
+        }
         if (frame.statementPause !== undefined) {
           this.handleStatementPause(frame.statementPause, snapshot, frame.callStack, frame.frameLocals);
           return;
@@ -608,19 +806,9 @@ export class LiveTraceSession {
         exchanges?.checkCursor(snapshot.tick, this.nextExternalOrdinal);
         scaleSeconds(snapshot.scale);
         const observed = this.pausedSnapshot;
-        const deposits = snapshot.depositSignals;
-        if (deposits !== undefined && (vcs || !Array.isArray(deposits) ||
-            new Set(deposits).size !== deposits.length || deposits.some(name => typeof name !== "string" ||
-              !isVcsLiveSignal(name) || !Object.hasOwn(snapshot.values, name))))
-          throw Error("Invalid live deposit signal catalogue.");
-        if (observed && !isDeepStrictEqual(deposits, observed.depositSignals))
-          throw Error("Live deposit signal catalogue changed during the session.");
-        if (this.waiting?.command.startsWith("deposit ")) {
-          const [, signal, value] = this.waiting.command.split(" ");
-          if (!observed || snapshot.tick !== observed.tick || snapshot.done || snapshot.values[signal] !== value ||
-              frame.statementPause !== undefined || frame.timeSlotEntry !== undefined || frame.signalChangePause !== undefined)
-            throw Error("The live deposit did not return the requested value at the paused tick.");
-        }
+        if (signalEdit && (snapshot.tick !== this.snapshot?.tick || snapshot.done ||
+            frame.timeSlotEntry !== undefined || frame.signalChangePause !== undefined))
+          throw Error("The live signal edit did not return an end-of-slot snapshot at the paused tick.");
         if (
           observed &&
           snapshot.schemaVersion !== observed.schemaVersion
@@ -639,9 +827,9 @@ export class LiveTraceSession {
           throw Error("Simulation time moved backwards.");
         const { tick, values } = snapshot;
         const shapes: unknown = frame.snapshot.sampleShapes;
-        if (shapes !== undefined) {
+        if (vcs && shapes !== undefined) {
           const widths = Object.fromEntries(Object.entries(values).map(([name, bits]) => [name, bits.length]));
-          if (!this.vcs || !isLocalOperandShapes(shapes, widths) ||
+          if (!isLocalOperandShapes(shapes, widths) ||
               Object.keys(shapes).some(name => this.sampleStarts.has(name)))
             throw Error("Invalid VCS sample declaration metadata.");
           for (const [name, shape] of Object.entries(shapes)) this.sampleShapes.set(name, shape);
@@ -684,6 +872,9 @@ export class LiveTraceSession {
           this.waiting.resolve(snapshot);
           return;
         }
+        this.verifySignalEditSnapshot(snapshot, scheduledEdits?.filter(edit => edit.mode !== "deposit") ??
+          (signalEdit ? [signalEdit] : []));
+        if (signalEdit) this.signalEdits.push({ ...signalEdit, tick });
         this.timeEntrySnapshot = undefined;
         this.signalChangePause = undefined;
         this.statementSnapshot = undefined;
@@ -708,6 +899,112 @@ export class LiveTraceSession {
     });
   }
 
+  private verifySignalEditSnapshot(snapshot: LiveSnapshot, edits: readonly LiveSignalEdit[]) {
+    const { depositSignals, depositRanges, forceSignals, forcedSignals, forceRanges, forceMasks, values } = snapshot;
+    const prior = this.snapshot;
+    for (const catalogue of [depositSignals, forceSignals]) {
+      if (catalogue !== undefined && (this.vcs || !Array.isArray(catalogue) ||
+          new Set(catalogue).size !== catalogue.length || catalogue.some(name => typeof name !== "string" ||
+            !isVcsLiveSignal(name) || !Object.hasOwn(values, name))))
+        throw Error("Invalid live editable signal catalogue.");
+    }
+    if (prior && (!isDeepStrictEqual(depositSignals, prior.depositSignals) ||
+        !isDeepStrictEqual(depositRanges, prior.depositRanges) ||
+        !isDeepStrictEqual(forceSignals, prior.forceSignals) ||
+        !isDeepStrictEqual(forceRanges, prior.forceRanges)))
+      throw Error("The editable signal catalogue changed during the session.");
+    if (forceSignals === undefined ? forcedSignals !== undefined
+        : !Array.isArray(forcedSignals) || new Set(forcedSignals).size !== forcedSignals.length ||
+          forcedSignals.some(name => !forceSignals.includes(name)))
+      throw Error("Invalid active live forces.");
+    for (const [catalogue, ranges] of [[depositSignals, depositRanges], [forceSignals, forceRanges]] as const) {
+      if (ranges === undefined) continue;
+      if (!ranges || typeof ranges !== "object" || Array.isArray(ranges) ||
+          Object.entries(ranges).some(([name, range]) => !catalogue?.includes(name) ||
+            !isLivePackedRange(range, values[name].length)))
+        throw Error("Invalid packed live edit ranges.");
+    }
+    if (depositRanges && forceRanges && Object.entries(depositRanges).some(([name, range]) =>
+      Object.hasOwn(forceRanges, name) && !isDeepStrictEqual(range, forceRanges[name])))
+      throw Error("The live Deposit and Force ranges disagree.");
+    if (forceRanges !== undefined || forceMasks !== undefined) {
+      if (!forceRanges || !forceMasks || typeof forceMasks !== "object" || Array.isArray(forceMasks) ||
+          Object.keys(forceMasks).length !== Object.keys(forceRanges).length)
+        throw Error("Invalid packed live force metadata.");
+      for (const name of Object.keys(forceRanges)) {
+        const mask = forceMasks[name];
+        if (!Object.hasOwn(forceMasks, name) || typeof mask !== "string" ||
+            mask.length !== values[name].length || !/^[01]+$/.test(mask) ||
+            mask.includes("1") !== forcedSignals!.includes(name))
+          throw Error("Invalid packed live force metadata.");
+      }
+    }
+    if (snapshot.nextEditableTick !== undefined && (this.vcs || snapshot.done ||
+        typeof snapshot.nextEditableTick !== "string" || !/^(?:0|[1-9]\d{0,19})$/.test(snapshot.nextEditableTick) ||
+        BigInt(snapshot.nextEditableTick) <= BigInt(snapshot.tick) ||
+        BigInt(snapshot.nextEditableTick) > 0xffffffffffffffffn))
+      throw Error("Invalid next timed-edit tick.");
+    if (prior && !snapshot.done && (prior.nextEditableTick !== undefined) !== (snapshot.nextEditableTick !== undefined))
+      throw Error("The harness changed its timed signal edit capability.");
+    if (!prior) return;
+    if (prior.tick === snapshot.tick && prior.nextEditableTick !== snapshot.nextEditableTick)
+      throw Error("The next timed-edit tick changed while paused.");
+    const affected = new Set([...(forceSignals ?? []), ...edits.map(edit => edit.signal)]);
+    for (const signal of affected) {
+      const mask = Array.from(liveForceMask(prior, signal));
+      const expected = mask.map((enabled, index) => enabled === "1" ? prior.values[signal][index] : undefined);
+      for (const edit of edits) {
+        if (edit.signal !== signal) continue;
+        const ranges = edit.mode === "deposit" ? depositRanges : forceRanges;
+        const select = edit.select && livePackedSelection(ranges?.[signal], edit.select);
+        const start = select ? select.start : 0;
+        const end = select ? select.end : mask.length;
+        for (let bit = start; bit < end; bit++) {
+          if (edit.mode === "force") mask[bit] = "1";
+          if (edit.mode === "release") mask[bit] = "0";
+          expected[bit] = "value" in edit ? edit.value[bit - start] : undefined;
+        }
+      }
+      if (mask.join("") !== liveForceMask(snapshot, signal))
+        throw Error("The live harness reported unexpected active force bits.");
+      if (expected.some((bit, index) => bit !== undefined && bit !== values[signal][index]))
+        throw Error("The live signal edit did not return the expected value.");
+    }
+  }
+
+  private acceptStatementDeposit(edit: LiveSignalEdit, ordinal: unknown, snapshot: LiveSnapshot, rawLocals: unknown) {
+    const previous = this.statementSnapshot!;
+    const event = this.breakEvent;
+    if (!event || ordinal !== event.ordinal || edit.mode !== "deposit" ||
+        snapshot.tick !== previous.tick || snapshot.scale !== previous.scale || snapshot.done ||
+        snapshot.schemaVersion !== previous.schemaVersion || snapshot.statementDeposits !== previous.statementDeposits ||
+        !isDeepStrictEqual(snapshot.depositSignals, previous.depositSignals) ||
+        !isDeepStrictEqual(snapshot.depositRanges, previous.depositRanges) ||
+        !isDeepStrictEqual(snapshot.sampleShapes, previous.sampleShapes))
+      throw Error("The harness did not confirm the Deposit at the paused statement.");
+    const sample = this.statementSamples.get(event.ordinal)!;
+    const locals = parseFrameLocals(rawLocals);
+    if (locals?.routine !== sample.frameLocals?.routine ||
+        !isDeepStrictEqual(locals?.editable, sample.frameLocals?.editable) ||
+        !isDeepStrictEqual(locals?.shapes, sample.frameLocals?.shapes))
+      throw Error("The harness changed the local variable binding during Deposit.");
+    const value = edit.localRoutine ? locals?.values[edit.signal] : snapshot.values[edit.signal];
+    const previousValue = edit.localRoutine ? sample.frameLocals?.values[edit.signal] : previous.values[edit.signal];
+    const selection = livePackedSelection(snapshot.depositRanges?.[edit.signal], edit.select);
+    if (value === undefined || value.length !== previousValue?.length ||
+        (selection ? value.slice(selection.start, selection.end) : value) !== edit.value ||
+        (edit.localRoutine === undefined && snapshot.statementDeposits !== true))
+      throw Error("The live statement Deposit did not return the expected value.");
+    this.statementSamples.set(event.ordinal, {
+      ...sample, beforeDeposit: sample.beforeDeposit ?? previous.values,
+      beforeDepositLocals: sample.beforeDepositLocals ?? sample.frameLocals,
+      values: snapshot.values, frameLocals: locals,
+    });
+    this.signalEdits.push({ ...edit, tick: snapshot.tick, statementOrdinal: event.ordinal });
+    this.statementSnapshot = snapshot;
+    this.waiting?.resolve(snapshot);
+  }
+
   private handleStatementPause(ordinal: unknown, snapshot: LiveSnapshot, callStack: unknown, rawLocals: unknown) {
     const event = this.events.at(-1);
     const request = this.waiting;
@@ -718,6 +1015,16 @@ export class LiveTraceSession {
         ordinal === this.lastStatementPause ||
         snapshot.nextEventOrdinal !== this.nextEventOrdinal || BigInt(snapshot.tick) <= BigInt(this.snapshot.tick))
       throw Error("Invalid interactive statement pause.");
+    if (snapshot.statementDeposits !== undefined && typeof snapshot.statementDeposits !== "boolean")
+      throw Error("Invalid statement Deposit capability.");
+    if (snapshot.statementDeposits && (!Array.isArray(snapshot.depositSignals) ||
+        new Set(snapshot.depositSignals).size !== snapshot.depositSignals.length ||
+        snapshot.depositSignals.some(name => typeof name !== "string" || !isVcsLiveSignal(name) ||
+          !Object.hasOwn(snapshot.values, name)) ||
+        (snapshot.depositRanges !== undefined && (!snapshot.depositRanges ||
+          Object.entries(snapshot.depositRanges).some(([name, range]) => !snapshot.depositSignals!.includes(name) ||
+            !isLivePackedRange(range, snapshot.values[name].length))))))
+      throw Error("Invalid statement Deposit catalogue.");
     if (callStack !== undefined && (!Array.isArray(callStack) || callStack.length > 64 ||
         !callStack.every((frame, index) => frame &&
           [frame.caller, frame.callee, frame.file].every(value =>
@@ -839,11 +1146,32 @@ export class LiveTraceSession {
     );
     try {
       const initial = await session.request("current");
-      session.depositBase = (checkpoint && checkpoint.depositCount) || 0;
+      session.signalEditBase = (checkpoint && checkpoint.signalEditCount) || 0;
+      if (checkpoint && checkpoint.scheduledEdits?.length) {
+        if (!initial.nextEditableTick) throw Error("The harness cannot restore scheduled signal edits.");
+        for (const edit of checkpoint.scheduledEdits) {
+          const resolved = session.prepareSignalEdit(initial, edit.mode, edit.signal,
+            "value" in edit ? edit.value : undefined, edit.select);
+          if (resolved.select !== edit.select)
+            throw Error("The checkpoint needs a resolved bit or slice for each scheduled edit.");
+        }
+        session.scheduledEdits = checkpoint.scheduledEdits.map((edit, index) => edit.planId
+          ? edit : { ...edit, planId: `00000000-0000-0000-0000-${index.toString(16).padStart(12, "0")}` });
+        const identities = new Map<string, ScheduledLiveSignalEdit>();
+        for (const edit of session.scheduledEdits) {
+          const prior = identities.get(edit.planId!);
+          if (prior && (prior.signal !== edit.signal || prior.select !== edit.select ||
+              prior.submittedAt !== edit.submittedAt || prior.planStart !== edit.planStart))
+            throw Error("The checkpoint contains inconsistent live signal plan targets.");
+          identities.set(edit.planId!, edit);
+        }
+      }
       if (vcs?.signalChangeBreakpoints?.length && !initial.signalChangeBreakpoints)
         throw Error("Rebuild simv with the current Wave Workbench VPI probe for signal-change pauses.");
       if (checkpoint && (!initial.persistentCheckpoints || !initial.restoredCheckpoint ||
           initial.tick !== checkpoint.tick || initial.scale !== checkpoint.scale ||
+          !isDeepStrictEqual(new Set(initial.forcedSignals), new Set(checkpoint.forcedSignals)) ||
+          !isDeepStrictEqual(initial.forceMasks, checkpoint.forceMasks) ||
           Boolean(initial.chunkedOutput) !== checkpoint.chunkedOutput ||
           (checkpoint.nextEventOrdinal !== undefined &&
             (initial.nextEventOrdinal !== checkpoint.nextEventOrdinal || session.events.length > 0))))
@@ -912,6 +1240,8 @@ export class LiveTraceSession {
       liveSessionId: this.id,
       snapshot,
       statementPaused: this.statementSnapshot !== undefined,
+      signalEditPaused: !this.vcs && snapshot !== undefined && this.sourceReplayCursor === undefined &&
+        (snapshot === this.snapshot || (snapshot === this.statementSnapshot && snapshot.statementDeposits === true)),
       signalChangePaused: this.signalChangePause !== undefined && this.state === "paused",
       timeSlotPaused: this.timeEntrySnapshot !== undefined && this.state === "paused",
       callStack: statementSample?.callStack,
@@ -941,6 +1271,17 @@ export class LiveTraceSession {
         dynamicSampling: Boolean(this.vcs && snapshot?.dynamicSampling),
         sampleCatalogue: Boolean(this.vcs && snapshot?.sampleCatalogue),
         depositSignals: snapshot?.depositSignals ?? [],
+        depositRanges: snapshot?.depositRanges ?? {},
+        forceSignals: this.statementSnapshot ? [] : this.snapshot?.forceSignals ?? [],
+        forcedSignals: this.snapshot?.forcedSignals ?? [],
+        forceRanges: this.snapshot?.forceRanges ?? {},
+        forceMasks: this.snapshot?.forceMasks ?? {},
+        signalEditCount: this.signalEditBase + this.signalEdits.length,
+        timedSignalEdits: !this.statementSnapshot && this.snapshot?.nextEditableTick !== undefined,
+        pendingSignalEdits: this.scheduledEdits.flatMap(edit => {
+          const tick = nextScheduledSignalEditTick(edit, BigInt(this.snapshot?.tick ?? "0"));
+          return tick === undefined ? [] : [{ ...edit, tick: String(tick) }];
+        }),
         persistentCheckpoints: this.supportsPersistentCheckpoints(),
         bufferedOutput: !this.vcs && this.snapshot?.bufferedOutput === true,
       },
@@ -982,7 +1323,7 @@ export class LiveTraceSession {
   private async externalExchange(value: unknown) {
     const request = this.waiting;
     if (!this.exchanges || !request || this.exchanging ||
-        (request.command !== "advance" && request.command !== "resume-statement" &&
+        (request.command !== "advance" && request.command !== "resume-statement" && !request.scheduledEdits &&
           (request.command !== "current" || this.restoringCheckpoint)))
       throw Error("Unexpected external exchange outside a live advance.");
     const entry = readExchange(value);
@@ -1029,11 +1370,16 @@ export class LiveTraceSession {
       throw Error("The live harness does not provide verified persistent checkpoints.");
     const absolute = path.resolve(this.runInputs.workingDirectory, directory);
     if (/[\r\n\0]/.test(absolute)) throw Error("Invalid checkpoint path.");
+    const schedule = this.scheduledEdits;
+    const pending = schedule.filter(edit => nextScheduledSignalEditTick(edit, BigInt(snapshot.tick)) !== undefined);
     return saveLiveCheckpoint(absolute, {
       executableSha256: this.harnessSha256,
       tick: snapshot.tick,
       scale: snapshot.scale,
-      depositCount: this.depositBase + this.deposits.length || undefined,
+      signalEditCount: this.signalEditBase + this.signalEdits.length || undefined,
+      forcedSignals: snapshot.forcedSignals,
+      forceMasks: snapshot.forceMasks,
+      scheduledEdits: pending.length ? pending : undefined,
       nextEventOrdinal: snapshot.nextEventOrdinal,
       nextExternalOrdinal: snapshot.nextExternalOrdinal,
       externalJournal: snapshot.nextExternalOrdinal === undefined
@@ -1044,7 +1390,8 @@ export class LiveTraceSession {
         throw Error("Declared simulation stimulus changed during the live session.");
       checkPaused?.();
       if (["exited", "error"].includes(this.state)) throw Error("The simulation stopped before saving the checkpoint.");
-      if (snapshot !== this.snapshot) throw Error("The live simulation moved before saving the checkpoint.");
+      if (snapshot !== this.snapshot || schedule !== this.scheduledEdits)
+        throw Error("The live simulation or scheduled edits changed before saving the checkpoint.");
       await this.request(`checkpoint ${statePath}`, { tick: snapshot.tick, operation: "checkpoint" });
     }, snapshot.chunkedOutput ? { share: shareOutput } : undefined);
   }
@@ -1169,12 +1516,29 @@ export class LiveTraceSession {
         }, true, this.exchanges);
       operation.throwIfAborted();
       const first = candidate.snapshot!;
-      let depositIndex = candidate.depositBase - this.depositBase;
-      if (depositIndex < 0 || depositIndex > this.deposits.length ||
-          (this.deposits[depositIndex] && BigInt(this.deposits[depositIndex].tick) < BigInt(first.tick)))
-        throw Error("The checkpoint does not match the live deposit history.");
+      let editIndex = candidate.signalEditBase - this.signalEditBase;
+      if (editIndex < 0 || editIndex > this.signalEdits.length ||
+          (this.signalEdits[editIndex] && BigInt(this.signalEdits[editIndex].tick) < BigInt(first.tick)) ||
+          (editIndex > 0 && BigInt(this.signalEdits[editIndex - 1].tick) > BigInt(first.tick)))
+        throw Error("The checkpoint does not match the live signal edit history.");
       if (BigInt(first.tick) > target || (statement && BigInt(first.tick) === target))
         throw Error("The requested time is before the replay checkpoint.");
+      const firstTick = BigInt(first.tick);
+      let pendingIndex = 0;
+      for (const { cancelledAt, ...edit } of this.scheduledEdits) {
+        if (BigInt(edit.submittedAt) > firstTick || (cancelledAt && BigInt(cancelledAt) < firstTick) ||
+            nextScheduledSignalEditTick(edit, firstTick) === undefined) continue;
+        if (isDeepStrictEqual(edit, candidate.scheduledEdits[pendingIndex])) {
+          pendingIndex++;
+        } else if (edit.submittedAt !== first.tick && cancelledAt !== first.tick) {
+          throw Error("The checkpoint is missing a scheduled signal edit.");
+        }
+      }
+      if (pendingIndex !== candidate.scheduledEdits.length)
+        throw Error("The checkpoint does not match the scheduled signal edit history.");
+      candidate.scheduledEdits = this.scheduledEdits.filter(edit => BigInt(edit.submittedAt) <= target)
+        .map(({ cancelledAt, ...edit }) => cancelledAt && BigInt(cancelledAt) <= target
+          ? { ...edit, cancelledAt } : edit);
       let start: string | undefined = first.tick;
       let observed = first;
       let verifiedTick: bigint | undefined;
@@ -1193,6 +1557,35 @@ export class LiveTraceSession {
           expectedByTick.set(event.tick, atTick);
         }
       }
+      const replayStatementDeposits = async (tick: string, lastOrdinal = Infinity) => {
+        let verifiedOrdinal: number | undefined;
+        while (this.signalEdits[editIndex]?.tick === tick) {
+          const edit = this.signalEdits[editIndex];
+          const ordinal = edit.statementOrdinal;
+          if (ordinal === undefined || ordinal > lastOrdinal) break;
+          operation.throwIfAborted();
+          if (candidate!.breakEvent?.ordinal !== ordinal || !candidate!.statementSnapshot) {
+            candidate!.replayStatement = ordinal;
+            await candidate!.advance();
+            candidate!.replayStatement = undefined;
+          }
+          if (!candidate!.statementSnapshot || candidate!.breakEvent?.ordinal !== ordinal || !("value" in edit))
+            throw Error("Replay did not reach the recorded Deposit statement at tick " + tick + ".");
+          if (ordinal !== verifiedOrdinal) {
+            const source = this.statementSamples.get(ordinal);
+            const replay = candidate!.statementSamples.get(ordinal);
+            if (!isDeepStrictEqual(source?.beforeDeposit, candidate!.statementSnapshot.values) ||
+                !isDeepStrictEqual(source?.beforeDepositLocals, replay?.frameLocals))
+              throw Error("Replay diverged before the recorded statement Deposit at tick " + tick + ".");
+            verifiedOrdinal = ordinal;
+          }
+          if (edit.mode === "deposit" && edit.localRoutine)
+            await candidate!.depositLocal(edit.signal, edit.value, edit.localRoutine, ordinal);
+          else
+            await candidate!.editSignal(edit.mode, edit.signal, edit.value, undefined, undefined, edit.select);
+          editIndex++;
+        }
+      };
       const committedLimit = statement ? target - 1n : target;
       while (start !== undefined) {
         const page = await this.readWavePage(BigInt(start), committedLimit, 128, operation);
@@ -1202,6 +1595,7 @@ export class LiveTraceSession {
           if (verifiedTick === undefined && expected.tick !== first.tick)
             throw Error("The original run has no matching checkpoint sample.");
           if (tick > BigInt(observed.tick)) {
+            await replayStatementDeposits(expected.tick);
             observed = await candidate.advance();
             if (ordered) {
               const retained = this.discardedThrough === undefined || tick > BigInt(this.discardedThrough);
@@ -1210,9 +1604,10 @@ export class LiveTraceSession {
                 throw Error("Source replay diverged from the recorded statement sequence at tick " + expected.tick + ".");
             }
           }
-          while (this.deposits[depositIndex]?.tick === expected.tick) {
-            const { signal, value } = this.deposits[depositIndex++];
-            observed = await candidate.depositSignal(signal, value);
+          while (this.signalEdits[editIndex]?.tick === expected.tick) {
+            const edit = this.signalEdits[editIndex++];
+            observed = await candidate.editSignal(edit.mode, edit.signal, "value" in edit ? edit.value : undefined,
+              undefined, undefined, edit.select);
           }
           if (expected.tick !== observed.tick || original.scale !== observed.scale ||
               !isDeepStrictEqual(expected.values, observed.values) ||
@@ -1226,9 +1621,12 @@ export class LiveTraceSession {
         throw Error("The requested time has no recorded end-of-slot sample.");
       if (statement) {
         operation.throwIfAborted();
-        candidate.replayStatement = statement.ordinal;
-        await candidate.advance();
-        candidate.replayStatement = undefined;
+        await replayStatementDeposits(statement.tick, statement.ordinal);
+        if (!candidate.statementSnapshot || candidate.breakEvent?.ordinal !== statement.ordinal) {
+          candidate.replayStatement = statement.ordinal;
+          await candidate.advance();
+          candidate.replayStatement = undefined;
+        }
         const expected = this.sourceSlot(statement.tick).filter(event => event.ordinal <= statement.ordinal);
         const actual = candidate.sourceSlot(statement.tick);
         if (!candidate.statementSnapshot || candidate.breakEvent?.ordinal !== statement.ordinal ||
@@ -1281,8 +1679,8 @@ export class LiveTraceSession {
         throw Error("The original simulation moved during replay.");
       candidate.breakpoint = this.breakpoint;
       candidate.checkpointWriter = this.checkpointWriter;
-      candidate.depositBase = this.depositBase;
-      candidate.deposits = this.deposits.slice(0, depositIndex);
+      candidate.signalEditBase = this.signalEditBase;
+      candidate.signalEdits = this.signalEdits.slice(0, editIndex);
       transferred = true;
       return candidate;
     } finally {
@@ -1813,7 +2211,21 @@ export class LiveTraceSession {
           this.signalChangeStopSignals.clear();
         }
       }
-      let next = await this.request(this.statementSnapshot ? "resume-statement" : "advance");
+      const upcoming = previous?.nextEditableTick;
+      const due: ScheduledLiveSignalEdit[] = [];
+      if (upcoming && previous) {
+        const next = BigInt(upcoming);
+        const after = BigInt(previous.tick);
+        for (const edit of this.scheduledEdits) {
+          const tick = nextScheduledSignalEditTick(edit, after);
+          if (tick !== undefined && tick < next)
+            throw Error("The harness has no simulation slot at a scheduled signal edit time.");
+          if (tick === next) due.push({ ...edit, tick: upcoming });
+        }
+      }
+      const command: "advance" | "resume-statement" | `advance-edits ${string}` = due.length ? `advance-edits ${upcoming}\t${due.map(signalEditCommand).join("\t")}`
+        : this.statementSnapshot ? "resume-statement" : "advance";
+      let next = await this.request(command, undefined, undefined, due.length ? due : undefined);
       if (this.statementSnapshot) return next;
       while (this.timeEntrySnapshot || this.signalChangePause) {
         let hit: number | undefined;
@@ -1922,27 +2334,216 @@ export class LiveTraceSession {
     return this.status();
   }
 
-  async depositSignal(name: unknown, bits: unknown, tick?: unknown) {
+  async depositSignal(name: unknown, bits: unknown, tick?: unknown, editCount?: unknown) {
+    return this.editSignal("deposit", name, bits, tick, editCount);
+  }
+
+  async editSignal(mode: unknown, name: unknown, bits?: unknown, tick?: unknown, editCount?: unknown,
+    select?: unknown, statementOrdinal?: unknown) {
+    const snapshot = this.signalEditPause(tick, editCount, mode === "deposit");
+    if (statementOrdinal !== undefined && (!this.statementSnapshot || statementOrdinal !== this.breakEvent?.ordinal))
+      throw Error("The simulation moved to a different statement. Reselect the signal.");
+    const locals = this.statementSnapshot && this.breakEvent
+      ? this.statementSamples.get(this.breakEvent.ordinal)?.frameLocals : undefined;
+    const edit = this.prepareSignalEdit(snapshot, mode, name, bits, select, locals);
+    const selection = edit.select && livePackedSelection(
+      (edit.mode === "deposit" ? snapshot.depositRanges : snapshot.forceRanges)?.[edit.signal], edit.select);
+    const active = snapshot.forcedSignals?.includes(edit.signal) &&
+      (!selection || liveForceMask(snapshot, edit.signal).slice(selection.start, selection.end).includes("1"));
+    if (edit.mode === "release" && !active) throw Error("This selection has no active live force.");
+    if (edit.mode === "deposit" && active) throw Error("Release the signal or selected bits before depositing a value.");
+    return this.request(signalEditCommand(edit) as `${LiveSignalEdit["mode"]} ${string}`, undefined, edit);
+  }
+
+  async depositLocal(name: unknown, value: unknown, routine: unknown, ordinal: unknown, tick?: unknown, editCount?: unknown) {
     this.requirePaused();
+    const snapshot = this.statementSnapshot;
+    const event = this.breakEvent;
+    const locals = event && this.statementSamples.get(event.ordinal)?.frameLocals;
+    if (!snapshot || !event || ordinal !== event.ordinal || routine !== locals?.routine ||
+        (tick !== undefined && tick !== snapshot.tick) ||
+        (editCount !== undefined && editCount !== this.signalEditBase + this.signalEdits.length))
+      throw Error("The simulation moved to a different statement or edit. Reselect the local variable.");
+    if (typeof name !== "string" || !locals?.editable?.includes(name))
+      throw Error("The paused frame does not expose this local variable for Deposit.");
+    const width = locals.values[name].length;
+    if (typeof value !== "string" || value.length !== width || !/^[01]+$/.test(value))
+      throw Error("Enter exactly " + width + " binary digits for this local variable.");
+    const edit = { mode: "deposit" as const, signal: name, value, localRoutine: locals.routine };
+    await this.request(signalEditCommand(edit) as `deposit ${string}`, undefined, edit);
+    return { tick: snapshot.tick, value };
+  }
+
+  scheduleSignalEdit(mode: unknown, name: unknown, bits: unknown, select: unknown,
+    atFs: unknown, releaseFs: unknown, tick?: unknown, editCount?: unknown,
+    waveform?: { points?: unknown; repeatFs?: unknown; clock?: unknown }) {
+    const snapshot = this.signalEditPause(tick, editCount);
+    if (!snapshot.nextEditableTick) throw Error("The live harness does not advertise timed signal edits.");
+    const earliest = BigInt(snapshot.nextEditableTick);
+    const scale = femtosecondsPerTick(snapshot.scale);
+    const now = BigInt(snapshot.tick);
+    const ticks = (time: unknown, relative: boolean) => {
+      const format = relative ? /^\+?\d{1,40}$/ : /^\d{1,40}$/;
+      if (typeof time !== "string" || !format.test(time))
+        throw Error("Enter a simulation time or relative delay in femtoseconds.");
+      const fs = BigInt(time);
+      if (fs % scale) throw Error("The requested time is between simulation ticks.");
+      return fs / scale;
+    };
+    const resolveTick = (time: unknown) => {
+      const target = ticks(time, true) + (typeof time === "string" && time.startsWith("+") ? now : 0n);
+      if (target < earliest || target > 0xffffffffffffffffn)
+        throw Error("Choose a future simulation tick supported by the harness.");
+      return target;
+    };
+
+    const at = resolveTick(atFs);
+    const edits: ScheduledLiveSignalEdit[] = [];
+    let repeat = waveform?.repeatFs === undefined ? undefined : ticks(waveform.repeatFs, false);
+    const add = (value: unknown, target: bigint) => {
+      const prior = edits.at(-1);
+      if (target > 0xffffffffffffffffn || (prior && target <= BigInt(prior.tick)))
+        throw Error("Waveform times must increase and fit the simulation tick range.");
+      const edit = this.prepareSignalEdit(snapshot, mode, name, value, select);
+      edits.push({ ...edit, tick: String(target), submittedAt: snapshot.tick });
+    };
+
+    if (waveform?.clock !== undefined) {
+      const clock = waveform.clock as { periodFs?: unknown; highFs?: unknown; startValue?: unknown } | null;
+      if (!clock || mode !== "force" || waveform.points !== undefined || repeat !== undefined ||
+          (clock.startValue !== "0" && clock.startValue !== "1"))
+        throw Error("Choose a valid periodic Force clock.");
+      repeat = ticks(clock.periodFs, false);
+      const high = ticks(clock.highFs, false);
+      if (high <= 0n || high >= repeat) throw Error("The clock high time must be within its period.");
+      if (typeof name !== "string" || !Object.hasOwn(snapshot.values, name))
+        throw Error("Choose an editable clock signal.");
+      const selection = resolveLivePackedSelection(snapshot.forceRanges?.[name], select, snapshot);
+      const width = selection ? selection.end - selection.start : snapshot.values[name].length;
+      const level = (high: boolean) => (high ? "1" : "0").repeat(width);
+      const startsHigh = clock.startValue === "1";
+      add(level(startsHigh), at);
+      add(level(!startsHigh), at + (startsHigh ? high : repeat - high));
+    } else {
+      add(bits, at);
+      if (waveform?.points !== undefined) {
+        if (mode === "release" || !Array.isArray(waveform.points) || waveform.points.length > 256)
+          throw Error("Provide up to 256 ordered Force or Deposit waveform points.");
+        for (const point of waveform.points) {
+          if (!point || typeof point !== "object") throw Error("Invalid timed waveform point.");
+          add(point.value, resolveTick(point.timeFs));
+        }
+      }
+    }
+
+    if (repeat !== undefined && (mode === "release" || repeat <= BigInt(edits.at(-1)!.tick) - at ||
+        repeat > 0xffffffffffffffffn))
+      throw Error("The repeat period must exceed the span of the waveform.");
+    const release = releaseFs === undefined ? undefined : resolveTick(releaseFs);
+    if (release !== undefined && (mode === "release" || (mode === "deposit" && repeat === undefined)))
+      throw Error("Specify a release for Force or a stop time for repeating Deposit.");
+    if (release !== undefined && release <= at) throw Error("Schedule Release after Force or Deposit starts.");
+    const planId = randomUUID();
+    const scheduled: ScheduledLiveSignalEdit[] = edits.filter(edit => release === undefined || BigInt(edit.tick) < release).map(edit => ({
+      ...edit,
+      planId,
+      planStart: String(at),
+      ...(repeat !== undefined && { repeatTicks: String(repeat) }),
+      ...(release !== undefined && { untilTick: String(release) }),
+    }));
+    if (release !== undefined && mode === "force") {
+      const { signal, select } = scheduled[0];
+      scheduled.push({ mode: "release", signal, ...(select && { select }), tick: String(release), submittedAt: snapshot.tick,
+        planId, planStart: String(at) });
+    }
+    const schedule = [...this.scheduledEdits, ...scheduled];
+    if (Buffer.byteLength(JSON.stringify(schedule)) > 512 * 1024)
+      throw Error("The scheduled signal edit history is full.");
+    this.scheduledEdits = schedule;
+    return scheduled;
+  }
+
+  pendingSignalPlans(): PendingLiveSignalPlan[] {
     const snapshot = this.snapshot;
-    if (this.statementSnapshot || this.sourceReplayCursor || !snapshot)
-      throw Error("Pause at the end of a time slot before depositing a signal.");
-    if (tick !== undefined && tick !== snapshot.tick) throw Error("The simulation moved. Reselect the signal before depositing a value.");
-    if (typeof name !== "string" || !snapshot.depositSignals?.includes(name))
-      throw Error("The live harness does not expose this signal for Deposit.");
-    if (typeof bits !== "string" || bits.length !== snapshot.values[name].length || !/^[01]+$/.test(bits))
-      throw Error("Enter exactly " + snapshot.values[name].length + " binary digits for this signal.");
-    const after = await this.request(`deposit ${name} ${bits}`);
-    this.deposits.push({ tick: snapshot.tick, signal: name, value: bits });
-    return after;
+    if (!snapshot?.nextEditableTick) return [];
+    const now = BigInt(snapshot.tick);
+    const plans = new Map<string, PendingLiveSignalPlan>();
+    for (const edit of this.scheduledEdits) {
+      const next = nextScheduledSignalEditTick(edit, now);
+      if (next === undefined || !edit.planId) continue;
+      const plan = plans.get(edit.planId) ?? {
+        id: edit.planId, signal: edit.signal, ...(edit.select && { select: edit.select }),
+        edits: [], canRelease: false,
+      };
+      plan.edits.push({ ...edit, tick: String(next) });
+      if (edit.mode === "release" || (edit.mode === "force" && BigInt(edit.planStart ?? edit.tick) <= now)) {
+        const selection = livePackedSelection(snapshot.forceRanges?.[edit.signal], edit.select);
+        const mask = liveForceMask(snapshot, edit.signal);
+        plan.canRelease ||= (selection ? mask.slice(selection.start, selection.end) : mask).includes("1");
+      }
+      plans.set(plan.id, plan);
+    }
+    const ordered = (a: ScheduledLiveSignalEdit, b: ScheduledLiveSignalEdit) =>
+      BigInt(a.tick) < BigInt(b.tick) ? -1 : BigInt(a.tick) > BigInt(b.tick) ? 1 : 0;
+    for (const plan of plans.values()) plan.edits.sort(ordered);
+    return [...plans.values()].sort((a, b) => ordered(a.edits[0], b.edits[0]));
+  }
+
+  async cancelSignalPlan(id: unknown, release: unknown, tick: unknown, editCount: unknown) {
+    const snapshot = this.signalEditPause(tick, editCount);
+    const plan = this.pendingSignalPlans().find(plan => plan.id === id);
+    if (!plan) throw Error("The selected signal plan has no pending edits.");
+    if (release !== undefined && typeof release !== "boolean")
+      throw Error("Choose whether to release the selected HDL bits.");
+    if (release) {
+      if (!plan.canRelease) throw Error("The selected signal plan has no active force to release.");
+      await this.editSignal("release", plan.signal, undefined, tick, editCount, plan.select);
+    }
+    this.scheduledEdits = this.scheduledEdits.map(edit => edit.planId === plan.id
+      ? { ...edit, cancelledAt: snapshot.tick } : edit);
+    return { tick: snapshot.tick, released: release === true };
+  }
+
+  private signalEditPause(tick: unknown, editCount: unknown, permitStatement = false) {
+    this.requirePaused();
+    const snapshot = this.pausedSnapshot;
+    const editableStatement = permitStatement && snapshot === this.statementSnapshot && snapshot?.statementDeposits === true;
+    if (!snapshot || (snapshot !== this.snapshot && !editableStatement) || this.sourceReplayCursor)
+      throw Error("Pause at an editable signal or at the end of a time slot.");
+    if ((tick !== undefined && tick !== snapshot.tick) ||
+        (editCount !== undefined && editCount !== this.signalEditBase + this.signalEdits.length))
+      throw Error("The simulation moved or a signal was edited. Reselect the signal.");
+    return snapshot;
+  }
+
+  private prepareSignalEdit(snapshot: LiveSnapshot, mode: unknown, name: unknown, bits: unknown, select: unknown,
+    locals?: LiveFrameLocals): LiveSignalEdit {
+    if (mode !== "deposit" && mode !== "force" && mode !== "release")
+      throw Error("Select a supported live signal edit.");
+    const catalogue = mode === "deposit" ? snapshot.depositSignals : snapshot.forceSignals;
+    if (typeof name !== "string" || !catalogue?.includes(name))
+      throw Error("The live harness does not expose this signal for " + mode + ".");
+    const ranges = mode === "deposit" ? snapshot.depositRanges : snapshot.forceRanges;
+    const selection = resolveLivePackedSelection(ranges?.[name], select, snapshot, locals);
+    if (select !== undefined && !selection)
+      throw Error("Choose a bit or slice within the declared range and in declaration order.");
+    const target = { signal: name, ...(selection && { select: selection.suffix }) };
+    if (mode === "release") return { ...target, mode };
+    const width = selection ? selection.end - selection.start : snapshot.values[name].length;
+    if (typeof bits !== "string" || bits.length !== width || !/^[01]+$/.test(bits))
+      throw Error("Enter exactly " + width + " binary digits for this selection.");
+    return { ...target, mode, value: bits };
   }
 
   private request(command: `signals ${string}`): Promise<string[]>;
   private request(
-    command: "current" | "advance" | "resume-statement" | `sample ${string}` | `deposit ${string}` | `watch-change ${number}` | `condition-mask ${string}` | `break-mask ${string}` | `schedule ${bigint}` | `schedule-entry ${bigint}` | `checkpoint ${string}` | `export-output ${string}`,
+    command: "current" | "advance" | `advance-edits ${string}` | "resume-statement" | `sample ${string}` | `${LiveSignalEdit["mode"]} ${string}` | `watch-change ${number}` | `condition-mask ${string}` | `break-mask ${string}` | `schedule ${bigint}` | `schedule-entry ${bigint}` | `checkpoint ${string}` | `export-output ${string}`,
     fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"],
+    signalEdit?: LiveSignalEdit,
+    scheduledEdits?: ScheduledLiveSignalEdit[],
   ): Promise<LiveSnapshot>;
-  private request(command: string, fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"]): Promise<LiveSnapshot | string[]> {
+  private request(command: string, fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"],
+    signalEdit?: LiveSignalEdit, scheduledEdits?: ScheduledLiveSignalEdit[]): Promise<LiveSnapshot | string[]> {
     if (this.waiting)
       return Promise.reject(Error("A live simulation request is pending."));
     return new Promise((resolve, reject) => {
@@ -1958,6 +2559,8 @@ export class LiveTraceSession {
         command,
         refreshTimeout: () => timeout.refresh(),
         fileReply,
+        signalEdit,
+        scheduledEdits,
         resolve: (value) => {
           settle();
           resolve(value);

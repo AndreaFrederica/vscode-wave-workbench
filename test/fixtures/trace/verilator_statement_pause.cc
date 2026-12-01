@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "Vverilator_statement_pause_tb.h"
 #include "verilator_checkpoint.h"
+#include "verilator_deposit.h"
 #include "verilator_statement_pause.h"
 #include "svdpi.h"
+#include <bitset>
 #include <fstream>
 #include <sstream>
 
@@ -11,26 +13,68 @@ std::uint32_t tick = 0, ordinal = 0;
 bool restored = false;
 bool alterSample = false;
 
-std::string snapshot(unsigned clk, unsigned first, unsigned second) {
+std::string snapshot(unsigned clk, unsigned first, unsigned second, unsigned indexed, unsigned matrix, bool editable = false) {
   std::ostringstream out;
   out << "{\"schemaVersion\":1,\"persistentCheckpoints\":true,\"executionEvents\":true,"
-      << "\"statementEntryEvents\":true,\"interactiveStatements\":true,"
-      << "\"restoredCheckpoint\":" << (restored ? "true" : "false")
+      << "\"statementEntryEvents\":true,\"interactiveStatements\":true,";
+  if (editable) {
+    out << "\"statementDeposits\":true,\"depositSignals\":[\"TOP.first_q\",\"TOP.second_q\",\"TOP.indexed_q\",\"TOP.matrix_q\"],"
+        << "\"depositRanges\":{\"TOP.indexed_q\":[3,0],\"TOP.matrix_q\":[[1,0],[-1,0]]},"
+        << "\"sampleShapes\":{\"TOP.matrix_q\":{\"signed\":false,\"dimensions\":[[1,0],[-1,0]]}},";
+  }
+  out << "\"restoredCheckpoint\":" << (restored ? "true" : "false")
       << ",\"nextEventOrdinal\":" << ordinal << ",\"tick\":\"" << tick
       << "\",\"scale\":\"1ns\",\"done\":" << (tick == 12 ? "true" : "false")
       << ",\"values\":{\"TOP.clk\":\"" << clk << "\",\"TOP.first_q\":\"" << first
-      << "\",\"TOP.second_q\":\"" << second << "\"}}";
+      << "\",\"TOP.second_q\":\"" << second
+      << "\",\"TOP.indexed_q\":\"" << std::bitset<4>(indexed)
+      << "\",\"TOP.matrix_q\":\"" << std::bitset<4>(matrix) << "\"}}";
   return out.str();
 }
 }
 
-extern "C" void enter_statement(int site, int line, svBit first, svBit second) {
+extern "C" void enter_statement(int site, int line, svBit* first, svBit* second, svBitVecVal* local_value,
+                                const svBitVecVal* local_index, svBitVecVal* indexed, svBitVecVal* matrix) {
   const auto entry = ordinal++;
   std::cout << "{\"execution\":{\"tick\":\"" << tick << "\",\"ordinal\":" << entry
             << ",\"instance\":\"TOP.verilator_statement_pause_tb\",\"writeKind\":\"blocking\","
             << "\"kind\":\"assignment-entered\",\"statementId\":\"verilator-" << site
             << "\",\"statementSite\":{\"file\":\"verilator_statement_pause_tb.sv\",\"line\":" << line << "}}}\n";
-  wave_workbench::statement_pause(entry, snapshot(tick & 1, first, second ^ alterSample));
+  wave_workbench::editable_statement_pause(entry,
+    [&] { return snapshot(tick & 1, *first, *second ^ alterSample, *indexed, *matrix, true); },
+    [&](std::string_view command) {
+      return wave_workbench::deposit_command(command, [&](std::string_view name, std::string_view bits) {
+        if (name == "@update_cycle.local_value" && bits.size() == 4) {
+          *local_value = std::bitset<4>{std::string{bits}}.to_ulong();
+          return true;
+        }
+        if (const auto selection = wave_workbench::packed_signal_selection(name, "TOP.indexed_q", 3, 0)) {
+          if (bits.size() != selection->width) return false;
+          const auto value = std::bitset<4>{std::string{bits}}.to_ulong();
+          *indexed = (*indexed & ~selection->mask()) | (value << selection->shift);
+          return true;
+        }
+        if (const auto selection = wave_workbench::packed_signal_selection(name, "TOP.matrix_q", {{1, 0}, {-1, 0}})) {
+          if (bits.size() != selection->width) return false;
+          const auto value = std::bitset<4>{std::string{bits}}.to_ulong();
+          *matrix = (*matrix & ~selection->mask()) | (value << selection->shift);
+          return true;
+        }
+        if (bits.size() != 1) return false;
+        if (name == "TOP.first_q") *first = bits[0] - '0';
+        else if (name == "TOP.second_q") *second = bits[0] - '0';
+        else return false;
+        return true;
+      });
+    },
+    [&] {
+      std::ostringstream out;
+      out << "{\"routine\":\"update_cycle\",\"editable\":[\"local_value\"],"
+          << "\"shapes\":{\"local_index\":{\"signed\":true,\"range\":[3,0]}},"
+          << "\"values\":\"local_value=" << std::bitset<4>(*local_value)
+          << ",local_index=" << std::bitset<4>(*local_index) << "\"}";
+      return out.str();
+    });
 }
 
 int main(int argc, char** argv) {
@@ -53,7 +97,7 @@ int main(int argc, char** argv) {
     } else if (command != "current" && command != "advance") {
       return 2;
     }
-    std::cout << "{\"snapshot\":" << snapshot(model.clk, model.first_q, model.second_q)
+    std::cout << "{\"snapshot\":" << snapshot(model.clk, model.first_q, model.second_q, model.indexed_q, model.matrix_q)
               << '}' << std::endl;
   }
   model.final();

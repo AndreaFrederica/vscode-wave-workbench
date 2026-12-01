@@ -572,6 +572,24 @@ Verilator 的 `harness` 后端可以保存暂停时的检查点，并在新的 V
 
 槽末暂停时可以用 **Wave Workbench: Deposit Verilator Signal…** 或 Variables 的右键菜单写入二态值。驱动在 snapshot 的 `depositSignals` 数组中声明允许写入的采样路径，并用 [verilator_deposit.h](native/verilator_deposit.h) 处理 `deposit <path> <bits>`。回调校验路径和位宽，更新模型后回传同一 tick 的完整 snapshot。后续 RTL 或驱动赋值可以覆盖该值。反向重放按原顺序补发检查点之后的 Deposit，同 tick 的检查点记录已经执行的次数。仲裁示例公开 `TOP.req_i` 并在同一 tick 重新求值。 [Verilator 驱动示例](test/fixtures/trace/verilator_checkpoint.cc)
 
+harness 可在 `depositRanges` 为允许部分写入的路径声明 packed 左右边界。选择信号后可输入 `[3]` 或 `[3:2]`，留空时写入整条信号。Workbench 核对选中位的回读。存在部分 Force 时，可对范围内未被强制的位 Deposit。示例中的 OpenTitan 输入网由单个向量值驱动，同值驱动保持 Deposit，驱动值变化时更新整个向量。对过程变量直接写入后，下一次实际 RTL 赋值接管该变量。 [驱动接口](native/verilator_deposit.h) · [Verilator 模型求值文档](https://verilator.org/guide/latest/connecting.html)
+
+槽末暂停时可通过 **Wave Workbench: Force or Release Verilator Signal…** 或 Variables 右键持续强制二态值。列表显示哪些信号正在强制，可改强制值或释放。harness 在槽末 snapshot 中用 `forceSignals` 声明目标，用 `forcedSignals` 报告当前活动路径，并用 [verilator_force.h](native/verilator_force.h) 处理 `force <path> <bits>` 和 `release <path>`。回调应用模型的原生强制和释放语义，再求值并回传同一 tick 的有效值。 [forceable 模型配置示例](test/fixtures/trace/verilator_arbiter_force.vlt)
+
+模型支持持久检查点时，harness 保存和恢复强制状态。Workbench 核对活动路径并按原顺序补发检查点之后的 Deposit、Force 和 Release。OpenTitan 仲裁器用 Verilator 5.040 验证了完整流程。5.054 的同一模型可在线操作，加 `--savable` 后生成的 `VlForceVec` 缺少序列化运算符，示例以 `WW_ARB_NO_CHECKPOINT` 构建在线版本。当前验收覆盖槽末的整个 packed 信号、单个位和静态切片。 [Verilator 驱动示例](test/fixtures/trace/verilator_checkpoint.cc)
+
+harness 可在槽末 snapshot 中用 `forceRanges` 为部分信号声明 HDL 左右边界，用同名 `forceMasks` 报告逐位掩码。掩码和有效值都按声明从左到右排列。选择信号后，输入 `[3]` 或 `[3:2]` 可只操作对应位，留空则操作整条信号。重叠 Force 更新交集中的位，Release 清除选中的强制位，其他位仍按各自的驱动或强制状态求值。反向调试同时核对检查点的掩码和有效值。示例驱动的 C++ 掩码辅助函数支持最多 64 位。 [掩码辅助函数](native/verilator_deposit.h) · [Verilator forceable 文档](https://verilator.org/guide/latest/extensions.html)
+
+支持定时编辑的 harness 在每个槽末 snapshot 报告 `nextEditableTick`。从 Verilator 的信号编辑命令输入绝对时间或带 `+` 的延时，例如在 1 ns 暂停时输入 `+2 ns, 5 ns`，在 3 ns 执行 Force，5 ns 释放。只填一个时间即可定时 Deposit 或 Release。时间栏留空时立即操作。目标信号可以是整条信号、位或静态切片。
+
+槽末推进至指定 tick 时，Workbench 发送 `advance-edits <tick>` 和以制表符分隔的编辑命令。同 tick 的任务按提交顺序交给 harness。OpenTitan 示例先应用编辑，再施加普通驱动并求值。定时 Deposit 在同槽可被驱动覆盖，harness 用 `scheduledEditDeposits` 报告每次 Deposit 当时的回读，另返回槽末 snapshot。检查点保留待执行任务。反向移动到过去后，保留该时刻已经提交的任务，后续期间提交的任务从新分支移除。 [定时编辑驱动示例](test/fixtures/trace/verilator_checkpoint.cc)
+
+在 **Schedule Clock** 中可输入周期或频率、占空比和初始电平，并可指定开始及释放时间。留空的开始时间使用 harness 报告的下一槽。**Schedule Waveform** 接受逗号分隔的 `值 @ 时间`，例如 `00 @ +2 ns, 10 @ 4 ns`，随后可指定重复周期与停止时间。所有边沿都须落在仿真 tick 上。重复计划在检查点保存周期和相位。到达停止 tick 后，计划中的重复边沿停止，Force 同时释放，Deposit 已写入的值仍按原信号驱动规则更新。 [对照与范围](VERDI_GAP_TODO.md#长期对齐批次-860)
+
+在槽末暂停时执行 **Wave Workbench: Manage Scheduled Verilator Signal Edits…**。列表按下一次执行时刻列出信号和切片，打开计划可查看各待执行点、重复周期和停止时刻。选择 **Cancel Future Edits** 会停止该计划后续的写入和自动释放，当前强制值继续保持。若目标切片已有活动 Force，可选择 **Cancel and Release Selected Bits** 同时立即释放该切片。释放按实际 HDL 位范围执行。保存检查点保留当时的待执行计划。反向回到取消之前，会恢复计划和当时的相位。
+
+Verilator 信号编辑还可使用暂停采样值作为下标。比如 `[TOP.cycle]` 选择一位，`[TOP.cycle - 1 +: 2]` 选择两个升序坐标覆盖的位。Workbench 在当前暂停处求值并显示解析后的 HDL 路径。定时或循环操作沿用这次解析的位号，检查点和反向回放也保留该位号。表达式使用已采样信号和 `$tick`。如果 harness 在 `sampleShapes` 中提供类型，Workbench 按声明的有符号性解释样本。缺少类型描述时，按无符号整数解释。表达式结果须为已知整数，所选位须在声明范围内。
+
 单线程 Verilator 5.054 模型可在同一个求值线程上使用 `VerilatorThreadRandomState{model}`。保存时把它传给 `checkpoint_command`，恢复时按同一顺序传给 `restore_checkpoint`。经过验证的场景包括线程级 `$urandom` 和 `$urandom_range`。C++ 驱动有自己的随机数生成器时，可把生成器状态编码成字符串并作为驱动字段保存。示例同时恢复 `std::mt19937` 和 RTL 线程随机状态。[随机状态接口](native/verilator_random_checkpoint.h) · [驱动示例](test/fixtures/trace/verilator_random_replay.cc)
 
 通过 DPI 读取只读二进制输入时，可将 `CheckpointInputFile` 作为驱动字段传给保存和恢复接口，并在 `stimulusFiles` 声明对应文件。恢复进程打开该文件并定位到已保存的字节偏移。Workbench 以文件内容摘要核对输入。若 DPI 调用把结果留到下一拍消费，驱动还需保存待消费值及其有效状态。示例覆盖待消费字节、跳过请求和 EOF。[文件游标接口](native/verilator_file_checkpoint.h) · [DPI 驱动示例](test/fixtures/trace/verilator_dpi_replay.cc)
@@ -597,6 +615,14 @@ Workbench 在调试进程外保留交换记录。验证候选进程和重复经�
 Verilator harness 可在选定赋值之前调用 DPI 探针。探针先发出有序的 `assignment-entered` 事件，再调用 `statement_pause` 提供该位置的信号快照。harness 在初始快照声明 `statementEntryEvents: true` 和 `interactiveStatements: true`。使用匹配的 `executionLog` 可以绑定 VS Code 源码断点，条件读取赋值前的信号值。**Step Into** 推进到下一处带探针的赋值，**Step Over** 推进到当前槽结束或后续启用的断点。暂停期间 Variables 显示探针采样，实时波形保留到最近一次已提交槽。完成当前槽后可保存检查点。[暂停接口](native/verilator_statement_pause.h) · [驱动示例](test/fixtures/trace/verilator_statement_pause.cc)
 
 开启 `reverseReplay` 后，从源码执行 **Reverse Simulation to Source Line** 可回到较早的探针，也可在当前 tick 从后一个探针回到前一个。Workbench 从早于目标槽的已提交检查点启动候选进程，核对之前的槽末样本以及目标槽到赋值入口为止的执行序列和探针采样。校验成功后，候选进程停在赋值之前，可从该处继续单步。DAP 返回 `pauseTiming: "statement-entry"`。
+
+使用 `editable_statement_pause` 的 Verilator harness 可以在赋值入口开放即时 Deposit。探针在暂停快照中报告 `statementDeposits: true` 和允许写入的路径。继续使用 **Deposit Verilator Signal** 或 Variables 右键操作，改值会在同一语句停点回读，并在恢复执行后由该槽的 RTL 消费。Workbench 按语句事件序号重放写入。实时波形在该槽执行完毕后提交样本，持久检查点在槽末保存。 [探针接口](native/verilator_statement_pause.h) · [语句停点示例](test/fixtures/trace/verilator_statement_pause.cc)
+
+探针也可在 `frameLocals.editable` 中列出可写的自动任务局部变量。在 Variables 的 Locals 中使用 **Deposit Verilator Local**，按变量位宽输入二进制值。命令绑定当前任务与语句序号，同名变量处在另一个调用或语句时需要重新选择。反向执行会在活动调用中恢复原先的写入。 [自动任务夹具](test/fixtures/trace/verilator_statement_pause_tb.sv)
+
+槽内 Deposit 的下标也可引用当前任务的局部变量。探针在 `frameLocals.shapes` 中提供其类型及 packed 边界。例如四位有符号 `local_index = -1` 时，`[local_index + 2]` 解析到目标位 `[1]`。反向恢复沿用写入时解析的位号。
+
+多维 packed 目标在 `depositRanges` 或 `forceRanges` 中按 HDL 声明顺序列出各维边界，例如 `[[1,0],[-1,0]]`。对该信号输入 `[1]` 选中外层元素，输入 `[1][-1]` 选中单个位，输入 `[1][-1:0]` 选中内层切片。坐标可以引用采样位和当前任务的局部变量。Workbench 按声明位序核对回读，反向回放使用已解析的 HDL 路径。 [驱动示例](test/fixtures/trace/verilator_statement_pause.cc)
 
 在具备槽内探针和匹配 `executionLog` 的会话中，**Step Back** 按执行顺序回到上一个已记录的赋值入口，可跨越没有探针的时间槽。到达最早的赋值入口后，下一次 **Step Back** 回到前一个已提交时间槽。配置 `clock` 时，**Step Back** 使用采样的时钟上升沿。
 

@@ -5,6 +5,7 @@ native/**
 !native/verilator_execution.h
 !native/verilator_checkpoint.h
 !native/verilator_deposit.h
+!native/verilator_force.h
 !native/verilator_statement_pause.h
 !native/verilator_external_exchange.h
 !native/verilator_random_checkpoint.h

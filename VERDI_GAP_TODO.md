@@ -7443,7 +7443,7 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 
 - [x] **验收展开 Watch 成员的菜单操作。** VS Code 桌面用右键打开展开成员的菜单，通过 Enter 激活 Deposit，将类成员从 `1001` 改为 `x01z` 并回读。用最终构建复验通过。桌面试验中鼠标单击菜单项未稳定触发操作，证据记录了实际使用的输入序列。
 - [x] **提交改值时核对变量绑定。** 输入框打开时记录目标路径、线程和栈帧。若同一次暂停内 Watch 的解析目标已变，提交返回重新选择提示。定向测试校验绑定不匹配时原值保留，正确绑定可写入。
-- [ ] **Verilator 写值能力。** 本机 Verilator 4.228 的 `--vpi --public-flat-rw` 夹具确认 `vpiNoDelay` 写入 `9` 后被下一次 RTL 赋值改为 `5`。以 `vpiForceFlag` 写入 `11` 后也被 RTL 赋值改为 `7`。该版本的实现忽略 flag。Workbench 的 Verilator Deposit 与重放见批次 855。其他版本的 force/release 待核查。
+- [ ] **Verilator 写值能力。** 本机 Verilator 4.228 的 `--vpi --public-flat-rw` 夹具确认 `vpiNoDelay` 写入 `9` 后被下一次 RTL 赋值改为 `5`。以 `vpiForceFlag` 写入 `11` 后也被 RTL 赋值改为 `7`。该版本的实现忽略 flag。Workbench 的 Verilator Deposit 与重放见批次 855。5.040 与 5.054 的 Force/Release 见批次 856。
 
 类型检查和构建通过。集中 Node 回归 291 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-854` 的 `final-steps.json`、`deposited.png`、`events.json`、`verilator/run-final.log`、`node.log`、`playwright.log` 和 `soc-final.log`。
 
@@ -7451,6 +7451,107 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 
 - [x] **在 Verilator 槽末暂停时执行二态 Deposit。** 由 harness 声明可写的采样路径，调试适配器校验会话、暂停时刻和位宽，收到同一 tick 的仿真器回读后更新实时波形。标准 VS Code 启动配置的 VNC 验证显示 `TOP.req_i` 在 tick 0 写为 `1001`，下一槽回到驱动值，反向返回 tick 0 时恢复 `1001`。
 - [x] **按顺序重放 Deposit。** 用 Verilator 5.054 实际编译 OpenTitan 仲裁器，验证同 tick 连续写入 `1001` 和 `0110`，从第一次写入前、两次写入之间和第二次写入后的检查点均能回到最终值。原版 Verdi/VCS 在同一仲裁器上确认两次即时回读及后续驱动值 `1111`。
-- [ ] **剩余范围。** Verilator 写入目前需 harness 声明路径并处于槽末暂停。持续 Force/Release、其他 Verilator 版本和语句停点内写入仍待对照。
+- [ ] **剩余范围。** Verilator 写入目前需 harness 声明路径并处于槽末暂停。持续 Force/Release 见批次 856，语句停点内写入仍待对照。
 
 类型检查和构建通过。集中 Node 回归 291 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-855` 的 `focused.log`、`desktop/steps.json`、`desktop/deposit.png`、`verdi/run/oracle.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 856
+
+- [x] **Verilator 持续 Force、改强制值和 Release。** 命令面板与 Variables 菜单使用 harness 声明的槽末采样路径。信号为强制状态时显示 Release 和改值选项。适配器核对会话、暂停位置、编辑序号及二态位宽，再用仿真器同 tick 的有效值更新实时波形。
+- [x] **验证真正的 HDL 强制与释放。** 用原始 OpenTitan 仲裁器的 `req_i` 生成 Verilator forceable 控制。5.040、5.054 与本机 Verdi/VCS T-2022.06-SP2 对同一输入网的五次回读一致，依次为 `1000 → 1000 → 0100 → 0100 → 1111`。强制覆盖后续驱动，释放立即回到驱动值。VNC 用标准 `launch.json` 验证强制后下游 grant 改变、跨驱动更新保持、释放和反向恢复。
+- [x] **保持活动强制及同 tick 的编辑顺序。** 5.040 用 `--no-timing --savable` 保存带活动强制的模型，新进程恢复后仍保持强制。反向回放从强制前、同 tick 两次操作之间、释放后检查点恢复正确值，覆盖 Force、Release 与 Deposit 混合序列。旧版 Deposit 检查点仍可读。
+- [ ] **版本与操作范围。** 5.054 可在线强制和释放。该版本生成的 `VlForceVec` 缺少检查点序列化运算符，同一 forceable 模型加 `--savable` 的 C++ 编译失败。部分位和静态切片见批次 857。动态路径、定时强制、语句停点写入与其他 Verilator 版本留待对照。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-856` 的 `desktop/steps.json`、`desktop/active-force.png`、`focused.log`、`workbench-oracle.log`、`verdi/final-gui/oracle.log`、`verdi/final-vcs/oracle.log`、`model/model-5040.log`、`model/build-5054-savable.log`、`node-final.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 857
+
+- [x] **按 HDL 坐标 Force 和 Release 总线位与静态切片。** 对照 Verdi SVTB 交互调试手册的 Force Values 功能和本机 Verdi/VCS。harness 可声明 packed 边界与逐位掩码。调试端校验位序、边界和位宽，逐位验证仿真器回读，旧 harness 继续提供整信号操作。
+- [x] **重叠强制、部分释放和实际驱动。** 同一 OpenTitan 仲裁器上，5.040、5.054 与本机 Verdi/VCS T-2022.06-SP2 六次回读相同，依次为 `1000 → 1011 → 1001 → 1101 → 1111 → 1111`。其中两次 `1111` 的强制掩码分别为 `1000` 和 `0000`。VNC 用标准 `launch.json` 验证了切片输入、覆盖、单个位释放与反向恢复。
+- [x] **核对部分强制的检查点。** 5.040 恢复独立进程中的部分掩码。工作台从同 tick 较早检查点重放后续切片编辑，并核对最终实际值和掩码。升序、降序和负下标通过坐标映射检查，原始 OpenTitan RTL 的真实模型为降序正下标。
+- [ ] **剩余范围。** 部分 Deposit 见批次 858。定时编辑见批次 859。变量下标和槽内停点仍待对照。本机 Verdi/VCS 的输入网位 Deposit 在下一次同值驱动后仍保留，本批驱动示例的 Deposit 在下一槽会被驱动赋值覆盖。5.054 检查点编译限制见批次 856。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-857` 的 `compared.log`、`verdi/final-verdi/oracle.log`、`verdi/final-vcs/oracle.log`、`desktop/steps.json`、`desktop/release-bit.png`、`focused.log`、`legacy.log`、`bounds.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 858
+
+- [x] **Verilator 总线位与静态切片 Deposit。** 支持 harness 声明的左右边界、选中位宽校验和槽末回读。若部分信号正在被 Force，仍可 Deposit 到未强制的位。VNC 在标准 `launch.json` 中写入 `TOP.req_i[2:1]` 并反向回到该写入仍生效的时刻。
+- [x] **核对输入网及过程变量覆盖时机。** 同一 OpenTitan 仲裁器上，原版 Verdi/VCS 与 Verilator 5.040、5.054 在部分写入、同值驱动和向量改变后三次回读一致，依次为 `1001 → 1001 → 1011`。Verdi/VCS 的过程变量夹具在下一次同值赋值时覆盖 Deposit。5.054 的独立 RTL 夹具验证了写入经 `eval()` 传播，未执行赋值时保持，执行同值非阻塞赋值时覆盖。
+- [x] **在检查点和反向分支重放部分写入。** 测试覆盖从切片写入前、两次同 tick 写入之间恢复，以及选中位与活动 Force 互不重叠。5.054 的 Deposit-only 模型和 5.040 的 Force/Deposit 模型均通过持久检查点测试，旧 harness 通过整信号兼容测试。
+- [ ] **剩余范围。** 定时操作见批次 859。变量下标、槽内停点和多驱动网仍待对照。5.054 的 forceable 模型配合 `--savable` 仍受批次 856 所述的编译限制。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-deposit-858` 的 `compared.log`、`verdi/oracle.log`、`vcs/oracle.log`、`variable/probe.log`、`desktop/steps.json`、`focused.log`、`legacy.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 859
+
+- [x] **定时执行 Verilator Force、Deposit 和 Release。** 按本机 Verdi SVTB 手册第 37–38 页的时间及自动释放选项，支持绝对时间、相对延时和一次 Force 的自动 Release。时间必须落在仿真 tick 上。同 tick 的操作按提交顺序交给已声明目标 tick 的 harness。
+- [x] **核对同槽驱动覆盖和下游结果。** 在原始 OpenTitan 仲裁器上，3 ns 强制 `req_i[3]`，4 ns Deposit `req_i[2:1]`，5 ns 自动释放。Verilator 5.040、5.054 与原版 Verdi/VCS 的三个关键槽末值均为 `0111 → 0011 → 1010`，相应 grant 均为 `0010 → 0010 → 1000`。4 ns 的 Deposit 确认写入后被同槽驱动覆盖。
+- [x] **保存和恢复待执行任务。** 检查点重启保留待执行编辑，反向分支保留回到的时刻已提交的任务。VNC 用标准 `launch.json` 验证绝对、相对时间输入，反向回到活动 Force 后自动 Release 再次生效。定向测试覆盖检查点创建前后以及丢弃未来提交的任务。
+- [ ] **剩余范围。** 周期时钟和多段循环见批次 860。独立的待执行任务管理、槽内停点和变量下标仍待对照。定时执行需 harness 提供精确的下一槽 tick。5.054 的 forceable 模型持久检查点编译限制见批次 856。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-timed-859` 的 `compared.log`、`verdi/oracle.log`、`vcs/oracle.log`、`desktop/steps.json`、`desktop/force-time.png`、`focused.log`、`legacy.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 860
+
+- [x] **配置 Verilator 周期时钟和多段信号编辑。** 对照本机 Verdi SVTB 手册第 38–39 页。时钟接受周期或频率、占空比、初始电平和自动释放。多段 Force 或 Deposit 接受绝对时间与相对延时混排、重复周期和可选停止时间。检查点保存计划的原始相位。定向测试覆盖停止 tick 与计划边沿相同、从活动周期恢复、反向回到活动相位以及自动释放。
+- [x] **核对独立运行的两类计划。** 用 VCS 以 1 ps 精度重新编译同一 OpenTitan 仲裁器。周期 Force 单独运行和多段 Deposit 单独运行时，Verilator 5.040、5.054 与本机原版 Verdi/VCS 的请求和 grant 各 9 个槽末采样逐项一致。VNC 用标准 `launch.json` 验证 250 MHz、25% 占空比、自动释放、反向恢复以及带重复周期的多段 Deposit。
+- [ ] **组合语义与入口边界。** 在同一输入网的两个不相交切片同时运行周期 Force 和周期 Deposit 时，Workbench 逐位应用两套计划。原版在部分槽末返回不同值，例如 3.5 ns 的输入为 `1111`，Workbench 对应槽末为 `1001`。单独运行各自一致，组合的原生语义仍待对照。Workbench 时钟留空起始时间时采用下一槽，原版表单默认当前时刻。任务管理见批次 861。槽内停点和变量下标仍待实现或核查。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-cycle-860` 的 `compared.log`、`precise/gui-clock/oracle.log`、`precise/gui-wave/oracle.log`、`precise/verdi/oracle.log`、`desktop/steps.json`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 861
+
+- [x] **查看和取消 Verilator 待执行信号编辑。** 计划列表按下一次执行时刻排序，显示目标路径、切片、计划值、周期及停止时刻。可停止选中计划的未来操作，或同时立即释放该切片的活动 Force。VNC 使用标准 `launch.json` 验证了两种取消方式。
+- [x] **保存计划标识及取消历史。** 检查点恢复保留待执行计划的标识。反向回到取消前恢复原计划相位，回放取消后的时间仍核对活动掩码及即时 Release。定向测试覆盖取消前后同 tick 的两个检查点、暂停过期和同一信号不同切片的独立计划。
+- [x] **核对原版活动 Force 的释放。** 在 OpenTitan 仲裁器的同一输入位上，原版 Verdi/VCS 的原生 Release 停止后续周期强制。Workbench 的取消并释放在 Verilator 5.040、5.054 上与原版两次即时回读和七个后续请求及 grant 样本逐项一致。
+- [ ] **管理范围。** UI 可取消而后重新安排计划。旧检查点中的早期计划没有分组标识，恢复后按待执行点显示。组合信号语义仍见批次 860。暂停采样变量下标见批次 862。语句停点 Deposit 见批次 863。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-manage-861` 的 `compared.log`、`verdi/oracle.log`、`vcs/oracle.log`、`desktop/steps.json`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 862
+
+- [x] **以暂停采样表达式定位总线位和固定宽度切片。** 支持整型下标算术、`[base +: width]` 与 `[base -: width]`。适配器按 HDL 声明方向归一化位号，拒绝缺失采样、未知结果和越界坐标。VNC 用标准 `launch.json` 验证索引切片 Deposit、定时 Force、Release 和反向恢复。
+- [x] **核对原版动态路径和冻结时机。** 本机 Verdi/VCS 直接接收 `tb.dut.req_i[tb.cycle]`、算术下标时返回目标不存在。读取 `tb.cycle=2` 后提交固定 `req_i[2]`，原版与 Verilator 5.040、5.054 在 3–6 ns 的请求和 grant 逐项一致。下标信号变化后，计划仍针对原位，检查点恢复同一位号。
+- [ ] **范围。** 下标取自槽末暂停快照，采样位串按无符号读取。槽内语句停点 Deposit 见批次 863。源码局部索引和带符号采样类型见批次 865。执行时重新绑定仍待核查。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-index-862` 的 `resolved-verdi/oracle.log`、`resolved-vcs/oracle.log`、`compared.log`、`desktop/steps.json`、`desktop/resolved-slice.png`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 863
+
+- [x] **Verilator 槽内语句停点 Deposit。** 支持具备写入能力的 DPI 探针，在同 tick 的两个赋值入口分别写入允许的 HDL 信号并立即回读。恢复执行后，原来的 RTL 继续消费调整后的值。适配器用语句序号拒绝从同 tick 另一停点留下的输入。实时波形在槽末提交。
+- [x] **核对同 tick 反向恢复和原版读值。** 5.054 的 `--savable` Verilator 夹具从槽末检查点回放到编辑过的语句，核对写入前的采样并恢复同一条语句的 Deposit。VNC 用标准 `launch.json` 验证命令入口和反向恢复。Verilator 与原版 Verdi/VCS 的五次二位回读均为 `00 → 10 → 00 → 01 → 01`。旧 harness 的语句单步与反向兼容测试通过。
+- [ ] **槽内剩余范围。** 当前验收覆盖显式暴露的二态信号与即时 Deposit。局部变量写入见批次 864。通用自动探针写入、Force/Release、定时编辑和直接保存槽内检查点仍待对照。
+
+类型检查和构建通过。集中 Node 回归 292 项通过、552 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。最终构建复验语句序号校验及 VNC。证据见 `/tmp/ww-live-statement-edit-863` 的 `compared.log`、`verdi/oracle.log`、`vcs/run/oracle.log`、`desktop/steps.json`、`focused.log`、`legacy.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 864
+
+- [x] **Verilator 自动任务局部变量 Deposit。** 在探针开放的活动帧中写入二态局部变量，按语句事件序号、任务和位宽校验目标，更新 Variables 和求值结果。源码继续执行时使用新值。反向回到原语句恢复写入，下次调用重新初始化局部值。
+- [x] **桌面与适配器验收。** VNC 用标准 `launch.json` 验证 `local_value` 从 `0000` 写成 `0101`，恢复执行影响下游信号。反向同一语句读到 `0101`，下一次自动任务调用读到 `0000`。DAP 定向测试覆盖同 tick 误选语句、错误任务和位宽。
+- [ ] **原版能力边界。** 本机 Verdi/VCS T-2022.06-SP2 对同一四位 `bit` 自动任务局部变量，在附着活动帧后可读到 `0000`，`force -deposit` 返回 `UCLI-FORCE-ERR-CAP`。其他 VCS 局部类型与探针自动生成仍按各自能力验证。
+
+类型检查和构建通过。集中 Node 回归 292 项通过、552 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。最终构建复验局部变量定向用例。证据见 `/tmp/ww-live-locals-edit-864` 的 `desktop/steps.json`、`desktop/local-deposit.png`、`verdi/oracle.log`、`vcs/run/oracle.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 865
+
+- [x] **按声明解释有符号下标，并读取当前任务的局部下标。** 复用调试端的 HDL 操作数类型校验。槽末定时计划可从有符号采样值绑定目标位。槽内 Deposit 可从活动任务的局部变量选择目标位或定宽切片，并按语句序号重放解析后的目标。
+- [x] **原版与桌面验收。** 自动任务停点上，四位有符号下标 `1111` 表示 `-1`，表达式 `local_index + 2` 选中位 `[1]`。标准 `launch.json` 的 VNC 操作和本机 Verdi/VCS 回读一致，总线从 `0000` 变为 `0010`，继续执行得到相同下游值。反向回到该语句恢复 `0010`。OpenTitan 定时 Force 的有符号下标和此前固定坐标对照在 3–6 ns 逐点一致。
+- [ ] **范围。** 缺少声明的采样位串按无符号整数读取。多维 packed 坐标见批次 866。执行时重新绑定和跨帧局部仍待核查。
+
+类型检查和构建通过。集中 Node 回归 292 项通过、552 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-signed-index-865` 的 `compared.log`、`timed-compared.log`、`verdi/oracle.log`、`vcs/run/oracle.log`、`desktop/steps.json`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 866
+
+- [x] **使用多维 HDL 坐标编辑 packed 信号。** 声明各维边界后支持选择外层元素、内层位和切片，处理升降序、负下标以及从采样信号或局部变量计算的下标。反向回放保留解析后的路径。定向测试核对超界、逆序、在表达式中读取多维 packed 位和回放。
+- [x] **对照真实仿真器和桌面。** 原版 Verdi/VCS 与 Verilator 5.054 对 `[1:0][-1:0]` 夹具执行同一组 Deposit，回读均为 `0000 → 1000 → 1100 → 1101 → 1001`，槽末下游值相同。VNC 以标准 `launch.json` 执行四次写入，并验证反向回到原语句仍为 `1001`。
+- [ ] **剩余验收。** 本批真实仿真器对照覆盖槽内 Deposit。多维 Force/Release 的仿真器对照见批次 867。unpacked 数组编辑和执行时重新绑定仍待验收。
+
+类型检查和构建通过。集中 Node 回归 292 项通过、552 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-mda-edit-866` 的 `compared.log`、`verdi/oracle.log`、`vcs/run/oracle.log`、`desktop/steps.json`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 867
+
+- [x] **多维 packed Force/Release 仿真器对照。** 用声明为 `[1:0][-1:0]` 的端口驱动原始 OpenTitan 仲裁器。Verilator 5.040、5.054 和原版 Verdi/VCS T-2022.06-SP2 的八组请求与 grant 回读一致。对照覆盖外层元素、由有符号采样下标选中的内层位、跨槽保持、单个位释放及整行释放。原版在 Release 后推进 1 ps 再采样下游 grant，给组合逻辑留出重新求值时间。
+- [x] **定向验证部分强制和反向恢复。** DAP 测试覆盖未强制位的 Deposit、定时 Release，以及 Verilator 5.040 在活动强制下的检查点恢复和反向回放。5.054 的在线夹具通过，持久检查点受批次 856 所述编译限制。
+- [ ] **剩余验收。** 本批的 VNC 标准启动配置复验和集中回归待做。
+
+证据见 `/tmp/ww-live-packed-force-867` 的 `compared.log`、`verdi/oracle.log`、`vcs/run/oracle.log` 和 `focused.log`。

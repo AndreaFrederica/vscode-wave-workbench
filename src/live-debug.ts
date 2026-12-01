@@ -1618,14 +1618,20 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
                 ? { tick: snapshot.tick, scale: snapshot.scale }
                 : {};
           this.respond(request, {
-            variables: Object.entries(values ?? {}).map(([name, value]) => ({
-              name,
-              value,
-              ...(args.variablesReference === 3 ? { evaluateName: name } : {}),
-              ...(args.variablesReference === 1 && snapshot?.depositSignals?.includes(name) ?
-                { evaluateName: name, __vscodeVariableMenuContext: "waveWorkbenchDepositSignal" } : {}),
-              variablesReference: 0,
-            })),
+            variables: Object.entries(values ?? {}).map(([name, value]) => {
+              const deposit = args.variablesReference === 1 && snapshot?.depositSignals?.includes(name);
+              const force = args.variablesReference === 1 && snapshot?.forceSignals?.includes(name);
+              const editableLocal = args.variablesReference === 3 && frameLocals?.editable?.includes(name);
+              return {
+                name,
+                value,
+                ...(args.variablesReference === 3 || deposit || force ? { evaluateName: name } : {}),
+                ...(deposit || force ? { __vscodeVariableMenuContext: deposit && force
+                  ? "waveWorkbenchEditSignal" : deposit ? "waveWorkbenchDepositSignal" : "waveWorkbenchForceSignal" } : {}),
+                ...(editableLocal ? { __vscodeVariableMenuContext: "waveWorkbenchEditableLocal" } : {}),
+                variablesReference: 0,
+              };
+            }),
           });
           return;
         }
@@ -1645,12 +1651,51 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
           this.respond(request, { result, variablesReference: 0 });
           return;
         }
-        case "waveDepositSignal": {
+        case "waveListLiveSignalPlans": {
           const session = this.requireSession();
-          if (args.sessionId !== session.id) throw Error("The live simulation changed. Reselect the signal before depositing a value.");
-          const snapshot = await session.depositSignal(args.signal, args.value, args.tick);
+          const { snapshot, capabilities } = session.status();
+          this.respond(request, { sessionId: session.id, tick: snapshot?.tick,
+            editCount: capabilities.signalEditCount, plans: session.pendingSignalPlans() });
+          return;
+        }
+        case "waveCancelLiveSignalPlan": {
+          const session = this.requireSession();
+          if (args.sessionId !== session.id) throw Error("The live simulation changed. Reselect the signal plan.");
+          const result = await session.cancelSignalPlan(args.id, args.release, args.tick, args.editCount);
+          if (result.released) this.event("invalidated", { areas: ["variables"] });
+          this.respond(request, result);
+          return;
+        }
+        case "waveScheduleLiveSignalEdit": {
+          const session = this.requireSession();
+          if (args.sessionId !== session.id) throw Error("The live simulation changed. Reselect the signal before editing.");
+          this.respond(request, { edits: session.scheduleSignalEdit(args.mode, args.signal, args.value, args.select,
+            args.timeFs, args.releaseFs, args.tick, args.editCount,
+            { points: args.points, repeatFs: args.repeatFs, clock: args.clock }) });
+          return;
+        }
+        case "waveDepositLiveLocal": {
+          const session = this.requireSession();
+          if (args.sessionId !== session.id) throw Error("The live simulation changed. Reselect the local variable.");
+          const result = await session.depositLocal(args.name, args.value, args.routine,
+            args.statementOrdinal, args.tick, args.editCount);
           this.event("invalidated", { areas: ["variables"] });
-          this.respond(request, { tick: snapshot.tick, value: snapshot.values[String(args.signal)] });
+          this.respond(request, result);
+          return;
+        }
+        case "waveDepositSignal":
+        case "waveEditLiveSignal": {
+          const session = this.requireSession();
+          if (args.sessionId !== session.id) throw Error("The live simulation changed. Reselect the signal before editing.");
+          const legacy = request.command === "waveDepositSignal";
+          const snapshot = legacy
+            ? await session.depositSignal(args.signal, args.value, args.tick, args.editCount)
+            : await session.editSignal(args.mode, args.signal, args.value, args.tick, args.editCount, args.select,
+              args.statementOrdinal);
+          const signal = String(args.signal);
+          this.event("invalidated", { areas: ["variables"] });
+          this.respond(request, { tick: snapshot.tick, value: snapshot.values[signal],
+            ...(legacy ? {} : { forced: snapshot.forcedSignals?.includes(signal) ?? false }) });
           return;
         }
         case "waveSaveCheckpoint":

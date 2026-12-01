@@ -1,0 +1,2 @@
+`verilator_config
+forceable -module "prim_arbiter_ppc" -var "req_i"

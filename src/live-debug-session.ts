@@ -52,9 +52,11 @@ import {
 
 import {
   isVcsLiveSignal,
+  resolveLivePackedSelection,
   LiveTraceSession,
   parseLiveLaunch,
   type LiveLaunchOptions,
+  type PendingLiveSignalPlan,
 } from "./rtl-live-trace";
 
 import type { GetViewer, ReportError, TrackTask } from "./wave-extension-types";
@@ -119,34 +121,199 @@ export function createLiveDebugSession(
   const updateVcsSessionContext = (session: vscode.DebugSession | undefined) =>
     vscode.commands.executeCommand("setContext", "waveWorkbench.vcsSession",
       session?.type === liveDebugType && session.configuration.backend === "vcs-ucli");
+  type LiveSignalSelection = { sessionId?: string; variable?: { evaluateName?: string } };
+  const editVerilatorSignal = async (kind: "deposit" | "force", selection?: LiveSignalSelection) => {
+    try {
+      const debug = vscode.debug.activeDebugSession;
+      const session = liveTrace;
+      const status = session?.status();
+      if (debug?.type !== liveDebugType || !status?.snapshot || status.state !== "paused" ||
+          !status.signalEditPaused)
+        throw Error("Pause at an editable Verilator signal.");
+      if (selection && selection.sessionId !== debug.id) return;
+      const { depositSignals, depositRanges, forceSignals, forcedSignals, forceRanges, forceMasks,
+        signalEditCount, timedSignalEdits } = status.capabilities;
+      const signals = kind === "deposit" ? depositSignals : forceSignals;
+      if (!signals.length) throw Error("The live harness does not advertise any signals for this operation.");
+      const title = kind === "deposit" ? "Deposit Verilator Signal" : "Force or Release Verilator Signal";
+      const items = signals.map(label => ({ label, description: forcedSignals.includes(label) ? "Forced" : undefined }));
+      const signal = selection?.variable?.evaluateName ?? (await vscode.window.showQuickPick(items, { title }))?.label;
+      if (!signal || !signals.includes(signal)) return;
+      const range = (kind === "deposit" ? depositRanges : forceRanges)[signal];
+      const snapshot = status.snapshot;
+      const dimensions = range && (typeof range[0] === "number" ? [range] : range);
+      const bounds = dimensions?.map(dimension => "[" + (dimension as number[]).join(":") + "]").join("");
+      const select = range ? await vscode.window.showInputBox({
+        title: (kind === "deposit" ? "Select Verilator Deposit Bits" : "Select Verilator Force Bits") + " · " + signal,
+        prompt: "Enter a bit, slice, or sampled index within " + bounds + ". Leave blank for the entire signal.",
+        validateInput: text => {
+          try {
+            return !text || resolveLivePackedSelection(range, text, snapshot, status.frameLocals)
+              ? undefined : "Choose a bit or slice in the declared HDL range.";
+          } catch (error) { return (error as Error).message; }
+        },
+      }) : "";
+      if (select === undefined) return;
+      const slice = select ? resolveLivePackedSelection(range, select, snapshot, status.frameLocals) : undefined;
+      if (select && !slice) return;
+      const target = signal + (slice?.suffix ?? "");
+      const dynamicSelection = slice && select !== slice.suffix ? "Resolved " + select + " to " + target + ". " : "";
+      const mask = forceMasks[signal];
+      const active = slice && mask ? mask.slice(slice.start, slice.end).includes("1") : forcedSignals.includes(signal);
+      const actions: { label: string; mode: "deposit" | "force" | "release" | "clock" | "waveform" }[] = [
+        { label: kind === "deposit" ? "Deposit" : active ? "Change Forced Value" : "Force", mode: kind },
+      ];
+      if (kind === "force" && active) actions.push({ label: "Release", mode: "release" });
+      if (timedSignalEdits) {
+        actions.push({ label: "Schedule Waveform", mode: "waveform" });
+        if (kind === "force") actions.push({ label: "Schedule Clock", mode: "clock" });
+      }
+      const action = actions.length > 1
+        ? await vscode.window.showQuickPick(actions, { title: title + " · " + target }) : actions[0];
+      if (!action) return;
+      const args = { signal, select: slice?.suffix, tick: status.snapshot.tick,
+        editCount: signalEditCount, sessionId: status.liveSessionId,
+        statementOrdinal: status.statementPaused ? status.breakEvent?.ordinal : undefined };
+      const submitSchedule = async (settings: {
+        mode: string; timeFs?: string; releaseFs?: string; value?: string;
+        clock?: unknown; points?: unknown; repeatFs?: string;
+      }) => {
+        if (vscode.debug.activeDebugSession !== debug || liveTrace !== session) return;
+        const result = await debug.customRequest("waveScheduleLiveSignalEdit", { ...args, ...settings }) as {
+          edits: { tick: string; mode: string }[];
+        };
+        const release = result.edits.find(edit => edit.mode === "release" && edit !== result.edits[0]);
+        void vscode.window.showInformationMessage(target + " edit scheduled at tick " + result.edits[0].tick +
+          (release ? ", release at tick " + release.tick + "." : "."));
+      };
+      if (action.mode === "clock") {
+        const clock = await forceClockSettings("Verilator");
+        if (clock) await submitSchedule({ mode: "force", clock: clock.clock,
+          timeFs: clock.timeFs ?? String(BigInt(status.snapshot.nextEditableTick!) * femtosecondsPerTick(status.snapshot.scale)),
+          releaseFs: clock.cancelFs });
+        return;
+      }
+      if (action.mode === "waveform") {
+        const waveform = await forceWaveformSettings("Verilator", kind);
+        if (waveform) await submitSchedule({ ...waveform, mode: kind, releaseFs: waveform.cancelFs });
+        return;
+      }
+      const sample = status.snapshot.values[signal];
+      const previous = slice ? sample.slice(slice.start, slice.end) : sample;
+      const value = action.mode === "release" ? undefined : await vscode.window.showInputBox({
+        title: (action.mode === "force" ? "Force Verilator Signal" : title) + " · " + target,
+        prompt: dynamicSelection + "Enter exactly " + previous.length + " binary digits.", value: previous,
+        validateInput: text => text.length === previous.length && /^[01]+$/.test(text) ? undefined : "Enter a binary value of the displayed width.",
+      });
+      if (value === undefined && action.mode !== "release") return;
+      const timing = timedSignalEdits ? await vscode.window.showInputBox({
+        title: "Set Verilator Edit Time · " + target,
+        prompt: action.mode === "force"
+          ? "Leave blank for now. Enter a future time or delay, optionally followed by a comma and release time."
+          : "Leave blank for now, or enter a future time or delay.",
+        placeHolder: action.mode === "force" ? "+4 ns, +6 ns" : "+4 ns",
+        validateInput: text => {
+          const times = text.split(",").map(time => time.trim());
+          if (times.length > (action.mode === "force" ? 2 : 1) || (times.length > 1 && times.some(time => !time)))
+            return "Enter a start time and, for Force, an optional release time.";
+          try {
+            for (const time of times) if (time) parseForceTime(time);
+          } catch (error) { return (error as Error).message; }
+          return undefined;
+        },
+      }) : "";
+      if (timing === undefined || vscode.debug.activeDebugSession !== debug || liveTrace !== session) return;
+      const [at, release] = timing.split(",").map(time => time.trim());
+      if (at) {
+        await submitSchedule({ mode: action.mode, value, timeFs: parseForceTime(at),
+          releaseFs: release ? parseForceTime(release) : undefined });
+      } else {
+        await debug.customRequest("waveEditLiveSignal", { ...args, mode: action.mode, value });
+      }
+    } catch (error) { report(error); }
+  };
+  const manageVerilatorSignalPlans = async () => {
+    try {
+      const debug = vscode.debug.activeDebugSession;
+      const session = liveTrace;
+      if (debug?.type !== liveDebugType || !session?.status().signalEditPaused)
+        throw Error("Pause the live Verilator simulation at the end of a time slot.");
+      const { plans, ...pause } = await debug.customRequest("waveListLiveSignalPlans") as {
+        plans: PendingLiveSignalPlan[]; sessionId: string; tick: string; editCount: number;
+      };
+      if (!plans.length) {
+        void vscode.window.showInformationMessage("No scheduled Verilator signal edits.");
+        return;
+      }
+      const selected = await vscode.window.showQuickPick(plans.map(plan => {
+        const count = plan.edits.length;
+        const first = plan.edits[0];
+        const modes = Array.from(new Set(plan.edits.map(edit => ({
+          force: "Force", deposit: "Deposit", release: "Release",
+        })[edit.mode]))).join(", ");
+        return {
+          label: plan.signal + (plan.select ?? ""),
+          description: modes + " · next tick " + first.tick,
+          detail: count + (count === 1 ? " pending point" : " pending points") +
+            (first.repeatTicks ? " · every " + first.repeatTicks + " ticks" : ""),
+          plan,
+        };
+      }), { title: "Scheduled Verilator Signal Edits", matchOnDescription: true, matchOnDetail: true });
+      if (!selected) return;
+      const { plan } = selected;
+      const details = plan.edits.map(edit => {
+        const label = ({ force: "Force", deposit: "Deposit", release: "Release" })[edit.mode] +
+          ("value" in edit ? " " + edit.value : "");
+        return { label, description: "Tick " + edit.tick,
+          detail: edit.repeatTicks ? "Repeats every " + edit.repeatTicks + " ticks" +
+            (edit.untilTick ? " until tick " + edit.untilTick : "") : undefined };
+      });
+      const cancel = { label: "Cancel Future Edits", release: false };
+      const release = { label: "Cancel and Release Selected Bits", release: true };
+      const actions = plan.canRelease ? [cancel, release] : [cancel];
+      const choice = await vscode.window.showQuickPick([
+        ...actions, { label: "Pending Points", kind: vscode.QuickPickItemKind.Separator }, ...details,
+      ], { title: selected.label + " · Scheduled Edits" });
+      if (!choice || !("release" in choice) || vscode.debug.activeDebugSession !== debug || liveTrace !== session) return;
+      await debug.customRequest("waveCancelLiveSignalPlan", { ...pause, id: plan.id, release: choice.release });
+    } catch (error) { report(error); }
+  };
   void updateVcsSessionContext(vscode.debug.activeDebugSession);
   context.subscriptions.push(
     vscode.debug.onDidChangeActiveDebugSession(updateVcsSessionContext),
-    vscode.commands.registerCommand("waveWorkbench.depositLiveSignal", async (selection?: {
-      sessionId?: string;
-      variable?: { evaluateName?: string };
-    }) => {
+    vscode.commands.registerCommand("waveWorkbench.depositLiveSignal",
+      (selection?: LiveSignalSelection) => editVerilatorSignal("deposit", selection)),
+    vscode.commands.registerCommand("waveWorkbench.depositLiveLocal", async (selection?: LiveSignalSelection) => {
       try {
         const debug = vscode.debug.activeDebugSession;
         const session = liveTrace;
         const status = session?.status();
-        if (debug?.type !== liveDebugType || !status?.snapshot || status.state !== "paused" || status.statementPaused)
-          throw Error("Pause the live Verilator simulation at the end of a time slot.");
+        const locals = status?.frameLocals;
+        if (debug?.type !== liveDebugType || !status?.snapshot || status.state !== "paused" ||
+            !status.statementPaused || !status.breakEvent || !locals?.editable?.length)
+          throw Error("Pause at a Verilator statement that exposes editable locals.");
         if (selection && selection.sessionId !== debug.id) return;
-        const signals = status.capabilities.depositSignals;
-        if (!signals.length) throw Error("The live harness does not advertise any Deposit signals.");
-        const signal = selection?.variable?.evaluateName ?? await vscode.window.showQuickPick(signals, { title: "Deposit Verilator Signal" });
-        if (!signal || !signals.includes(signal)) return;
-        const previous = status.snapshot.values[signal];
-        const value = await vscode.window.showInputBox({
-          title: "Deposit Verilator Signal · " + signal,
-          prompt: "Enter exactly " + previous.length + " binary digits.", value: previous,
-          validateInput: text => text.length === previous.length && /^[01]+$/.test(text) ? undefined : "Enter a binary value of the displayed width.",
+        const name = selection?.variable?.evaluateName ?? await vscode.window.showQuickPick(locals.editable, {
+          title: "Deposit Verilator Local · " + locals.routine,
         });
-        if (value !== undefined && vscode.debug.activeDebugSession === debug && liveTrace === session)
-          await debug.customRequest("waveDepositSignal", { signal, value, tick: status.snapshot.tick, sessionId: status.liveSessionId });
+        if (!name || !locals.editable.includes(name)) return;
+        const previous = locals.values[name];
+        const value = await vscode.window.showInputBox({
+          title: "Deposit Verilator Local · " + name,
+          prompt: "Enter exactly " + previous.length + " binary digits.",
+          value: previous,
+          validateInput: text => text.length === previous.length && /^[01]+$/.test(text)
+            ? undefined : "Enter a binary value of the displayed width.",
+        });
+        if (value === undefined || vscode.debug.activeDebugSession !== debug || liveTrace !== session) return;
+        await debug.customRequest("waveDepositLiveLocal", { name, value, routine: locals.routine,
+          statementOrdinal: status.breakEvent.ordinal, tick: status.snapshot.tick,
+          editCount: status.capabilities.signalEditCount, sessionId: status.liveSessionId });
       } catch (error) { report(error); }
     }),
+    vscode.commands.registerCommand("waveWorkbench.forceLiveSignal",
+      (selection?: LiveSignalSelection) => editVerilatorSignal("force", selection)),
+    vscode.commands.registerCommand("waveWorkbench.manageLiveSignalPlans", manageVerilatorSignalPlans),
     vscode.commands.registerCommand("waveWorkbench.vcsStepIntoThread", async (
       target?: number | CallStackThread,
       selection?: CallStackThread,
@@ -872,7 +1039,7 @@ export function createLiveDebugSession(
     return text.startsWith("+") ? "+" + fs : fs;
   }
 
-  async function forceClockSettings() {
+  async function forceClockSettings(provider = "VCS") {
     const read = (text: string) => {
       const [cycle, dutyText, startValue, start, cancel, ...extra] = text.split(",").map(part => part.trim());
       const duty = /^(\d{1,3})(?:\.(\d{1,6}))?%$/.exec(dutyText ?? "");
@@ -898,7 +1065,7 @@ export function createLiveDebugSession(
         timeFs: start ? parseForceTime(start) : undefined, cancelFs: cancel ? parseForceTime(cancel) : undefined };
     };
     const input = await vscode.window.showInputBox({
-      title: "VCS Clock Force", prompt: "Enter period or frequency, duty cycle, initial level, and optional start and release times. Prefix times with + for delays.",
+      title: provider + " Clock Force", prompt: "Enter period or frequency, duty cycle, initial level, and optional start and release times. Prefix times with + for delays.",
       placeHolder: "250 MHz, 25%, 0, +2 ns, +18 ns", ignoreFocusOut: true,
       validateInput: value => {
         try { read(value); } catch (error) { return (error as Error).message; }
@@ -907,26 +1074,30 @@ export function createLiveDebugSession(
     if (input !== undefined) return read(input);
   }
 
-  async function forceWaveformSettings() {
+  async function forceWaveformSettings(provider = "VCS", modeOverride?: "deposit" | "force") {
     const read = (text: string) => text.split(",").map(entry => {
       const match = /^\s*(\S+)\s*@\s*(.+?)\s*$/.exec(entry);
-      if (!match || !vcsForceValue.test(match[1])) throw Error("Enter each value followed by @ and a time, such as 1 @ +2 ns.");
+      if (!match || !(modeOverride ? /^[01]+$/ : vcsForceValue).test(match[1]))
+        throw Error("Enter each value followed by @ and a time, such as 1 @ +2 ns.");
       return { value: match[1], timeFs: parseForceTime(match[2]) };
     });
     const input = await vscode.window.showInputBox({
-      title: "VCS Force Waveform Values", prompt: "Enter comma-separated values and times. Prefix a time with + for a delay from this pause.",
-      placeHolder: "4'b1010 @ +2 ns, 4'b0011 @ +4 ns", ignoreFocusOut: true,
+      title: provider + " Force Waveform Values", prompt: "Enter comma-separated values and times. Prefix a time with + for a delay from this pause.",
+      placeHolder: modeOverride ? "1010 @ +2 ns, 0011 @ +4 ns" : "4'b1010 @ +2 ns, 4'b0011 @ +4 ns",
+      ignoreFocusOut: true,
       validateInput: value => {
         try { read(value); } catch (error) { return (error as Error).message; }
       },
     });
     if (input === undefined) return;
     const [first, ...points] = read(input);
-    const mode = await vscode.window.showQuickPick(["Freeze", "Deposit"], { title: "VCS Force Waveform Mode", ignoreFocusOut: true });
+    const mode = modeOverride ?? await vscode.window.showQuickPick(["Freeze", "Deposit"],
+      { title: "VCS Force Waveform Mode", ignoreFocusOut: true });
     if (!mode) return;
     const timing = await vscode.window.showInputBox({
-      title: "VCS Force Waveform Repeat and Release",
-      prompt: "Enter an optional repeat period and release time separated by a comma. Prefix the release time with + for a delay.",
+      title: provider + " Force Waveform Repeat and Release",
+      prompt: modeOverride === "deposit" ? "Enter an optional repeat period and stop time separated by a comma."
+        : "Enter an optional repeat period and release time separated by a comma. Prefix the release time with + for a delay.",
       placeHolder: "6 ns, +13 ns", ignoreFocusOut: true,
       validateInput: value => {
         const times = value.split(",").map(part => part.trim());

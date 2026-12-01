@@ -8,8 +8,44 @@ import { isDeepStrictEqual } from "node:util";
 import { waveformHash } from "./rtl-execution";
 import type { TraceRuntimeInputs } from "./rtl-build-verification";
 import type { ExchangeJournalReference } from "./live-exchange-journal";
+import type { ScheduledLiveSignalEdit } from "./rtl-live-trace";
 
 const digestPattern = /^[a-f0-9]{64}$/;
+
+const tickPattern = /^(?:0|[1-9]\d{0,19})$/;
+const maxScheduledTick = 0xffffffffffffffffn;
+
+export function nextScheduledSignalEditTick(edit: ScheduledLiveSignalEdit, after: bigint) {
+  let tick = BigInt(edit.tick);
+  if (tick <= after) {
+    if (!edit.repeatTicks) return;
+    const period = BigInt(edit.repeatTicks);
+    tick += ((after - tick) / period + 1n) * period;
+  }
+  if (tick > maxScheduledTick || (edit.untilTick && tick >= BigInt(edit.untilTick)) ||
+      (edit.cancelledAt && tick > BigInt(edit.cancelledAt))) return;
+  return tick;
+}
+
+function validScheduledEdits(value: unknown, checkpoint: bigint): value is ScheduledLiveSignalEdit[] {
+  return Array.isArray(value) && value.every(edit => edit &&
+    typeof edit.tick === "string" && tickPattern.test(edit.tick) && BigInt(edit.tick) <= maxScheduledTick &&
+    typeof edit.submittedAt === "string" && tickPattern.test(edit.submittedAt) &&
+    BigInt(edit.submittedAt) <= checkpoint && BigInt(edit.submittedAt) < BigInt(edit.tick) &&
+    typeof edit.signal === "string" && (edit.select === undefined || typeof edit.select === "string") &&
+    edit.cancelledAt === undefined && edit.localRoutine === undefined &&
+    (edit.planId === undefined || (typeof edit.planId === "string" &&
+      /^[a-f0-9-]{36}$/.test(edit.planId))) &&
+    (edit.planStart === undefined || (typeof edit.planStart === "string" && tickPattern.test(edit.planStart) &&
+      BigInt(edit.planStart) > BigInt(edit.submittedAt) && BigInt(edit.planStart) <= BigInt(edit.tick))) &&
+    (edit.repeatTicks === undefined || (edit.mode !== "release" && typeof edit.repeatTicks === "string" &&
+      tickPattern.test(edit.repeatTicks) && BigInt(edit.repeatTicks) > 0n && BigInt(edit.repeatTicks) <= maxScheduledTick)) &&
+    (edit.untilTick === undefined || (typeof edit.untilTick === "string" && tickPattern.test(edit.untilTick) &&
+      BigInt(edit.untilTick) > BigInt(edit.tick) && BigInt(edit.untilTick) <= maxScheduledTick)) &&
+    (edit.mode === "release" ? edit.value === undefined
+      : (edit.mode === "force" || edit.mode === "deposit") && typeof edit.value === "string") &&
+    nextScheduledSignalEditTick(edit, checkpoint) !== undefined);
+}
 
 async function hashCheckpointOutput(directory: string, copy: boolean) {
   const output = path.join(directory, "output");
@@ -46,6 +82,15 @@ export async function openLiveCheckpoint(
       typeof manifest.scale !== "string" ||
       (manifest.depositCount !== undefined &&
         (!Number.isSafeInteger(manifest.depositCount) || manifest.depositCount < 0)) ||
+      (manifest.signalEditCount !== undefined &&
+        (!Number.isSafeInteger(manifest.signalEditCount) || manifest.signalEditCount < 0)) ||
+      (manifest.forcedSignals !== undefined &&
+        (!Array.isArray(manifest.forcedSignals) || new Set(manifest.forcedSignals).size !== manifest.forcedSignals.length ||
+          manifest.forcedSignals.some((name: unknown) => typeof name !== "string"))) ||
+      (manifest.forceMasks !== undefined &&
+        (!manifest.forceMasks || typeof manifest.forceMasks !== "object" || Array.isArray(manifest.forceMasks) ||
+          Object.values(manifest.forceMasks).some(value => typeof value !== "string" || !/^[01]+$/.test(value)))) ||
+      (manifest.scheduledEdits !== undefined && !validScheduledEdits(manifest.scheduledEdits, BigInt(manifest.tick))) ||
       (manifest.nextEventOrdinal !== undefined &&
         (!Number.isSafeInteger(manifest.nextEventOrdinal) || manifest.nextEventOrdinal < 0)) ||
       (manifest.nextExternalOrdinal !== undefined &&
@@ -71,7 +116,10 @@ export async function openLiveCheckpoint(
       throw Error("The checkpoint output chunks are missing or differ from the manifest.");
   }
   return { statePath, tick: String(manifest.tick), scale: String(manifest.scale),
-    depositCount: manifest.depositCount as number | undefined,
+    signalEditCount: (manifest.signalEditCount ?? manifest.depositCount) as number | undefined,
+    forcedSignals: manifest.forcedSignals as string[] | undefined,
+    forceMasks: manifest.forceMasks as Record<string, string> | undefined,
+    scheduledEdits: manifest.scheduledEdits as ScheduledLiveSignalEdit[] | undefined,
     nextEventOrdinal: manifest.nextEventOrdinal as number | undefined,
     nextExternalOrdinal: manifest.nextExternalOrdinal as number | undefined,
     externalJournal: manifest.externalJournal as ExchangeJournalReference | undefined,
@@ -85,7 +133,10 @@ export async function saveLiveCheckpoint(
     runtime: TraceRuntimeInputs;
     tick: string;
     scale: string;
-    depositCount?: number;
+    signalEditCount?: number;
+    forcedSignals?: string[];
+    forceMasks?: Record<string, string>;
+    scheduledEdits?: ScheduledLiveSignalEdit[];
     nextEventOrdinal?: number;
     nextExternalOrdinal?: number;
     externalJournal?: ExchangeJournalReference;

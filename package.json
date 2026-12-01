@@ -505,6 +505,18 @@
         "title": "Wave Workbench: Deposit Verilator Signal…"
       },
       {
+        "command": "waveWorkbench.depositLiveLocal",
+        "title": "Wave Workbench: Deposit Verilator Local…"
+      },
+      {
+        "command": "waveWorkbench.forceLiveSignal",
+        "title": "Wave Workbench: Force or Release Verilator Signal…"
+      },
+      {
+        "command": "waveWorkbench.manageLiveSignalPlans",
+        "title": "Wave Workbench: Manage Scheduled Verilator Signal Edits…"
+      },
+      {
         "command": "waveWorkbench.vcsCaptureSelectedObject",
         "title": "Add to Live Waveform…"
       },
@@ -857,7 +869,17 @@
       "debug/variables/context": [
         {
           "command": "waveWorkbench.depositLiveSignal",
-          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext == waveWorkbenchDepositSignal",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveWorkbench(?:Deposit|Edit)Signal$/",
+          "group": "1_modification"
+        },
+        {
+          "command": "waveWorkbench.depositLiveLocal",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext == waveWorkbenchEditableLocal",
+          "group": "1_modification"
+        },
+        {
+          "command": "waveWorkbench.forceLiveSignal",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveWorkbench(?:Force|Edit)Signal$/",
           "group": "1_modification"
         },
         {
@@ -916,6 +938,18 @@
       "commandPalette": [
         {
           "command": "waveWorkbench.depositLiveSignal",
+          "when": "debugType == wave-workbench-live && debugState == stopped && !waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.depositLiveLocal",
+          "when": "debugType == wave-workbench-live && debugState == stopped && !waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.forceLiveSignal",
+          "when": "debugType == wave-workbench-live && debugState == stopped && !waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.manageLiveSignalPlans",
           "when": "debugType == wave-workbench-live && debugState == stopped && !waveWorkbench.vcsSession"
         },
         {

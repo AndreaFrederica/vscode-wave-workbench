@@ -873,6 +873,90 @@ test("Verilator DAP stops before two statements in the same active evaluation sl
   assert.deepEqual(pair(await at(1, "verilator-1")), ["0", "0"]);
   await request("stepBack");
   assert.deepEqual(pair(await at(0)), ["0", "0"]);
+  await request("setBreakpoints", { source: sourceLocation, breakpoints: [{ line: firstLine }] });
+  await request("continue");
+  assert.deepEqual(pair(await at(1, "verilator-1")), ["0", "0"]);
+  if (!session.status().snapshot.statementDeposits) return;
+  const deposit = (signal, value, statementOrdinal = session.status().breakEvent.ordinal) =>
+    request("waveEditLiveSignal", {
+      sessionId: session.id, signal, mode: "deposit", value, statementOrdinal,
+      tick: session.status().snapshot.tick, editCount: session.status().capabilities.signalEditCount,
+    });
+  const firstOrdinal = session.status().breakEvent.ordinal;
+  await deposit("TOP.first_q", "1");
+  assert.deepEqual(pair(await at(1, "verilator-1")), ["1", "0"]);
+  assert.equal(session.waveUpdate().lastTick, "0");
+  await request("stepIn");
+  assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "0"]);
+  await assert.rejects(deposit("TOP.second_q", "1", firstOrdinal), /different statement/);
+  await deposit("TOP.second_q", "1");
+  assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "1"]);
+  await request("next");
+  assert.deepEqual(pair(await at(1)), ["0", "1"]);
+  assert.equal(session.waveUpdate().lastTick, "1");
+  await request("stepBack");
+  assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "1"]);
+  await request("stepBack");
+  assert.deepEqual(pair(await at(1, "verilator-1")), ["1", "0"]);
+  await request("stepIn");
+  assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "0"]);
+  if (!session.status().frameLocals?.editable?.includes("local_value")) return;
+  const rows = (await request("variables", { variablesReference: 3 })).body.variables;
+  assert.equal(rows.find(row => row.name === "local_value").__vscodeVariableMenuContext, "waveWorkbenchEditableLocal");
+  const readLocal = async () => (await request("evaluate", { expression: "local_value" })).body.result;
+  const localDeposit = (args = {}) => request("waveDepositLiveLocal", {
+    sessionId: session.id, name: "local_value", value: "0101", routine: "update_cycle",
+    statementOrdinal: session.status().breakEvent.ordinal, tick: session.status().snapshot.tick,
+    editCount: session.status().capabilities.signalEditCount, ...args,
+  });
+  assert.equal(await readLocal(), "0000");
+  await assert.rejects(localDeposit({ routine: "other_task" }), /different statement or edit/);
+  await assert.rejects(localDeposit({ statementOrdinal: firstOrdinal }), /different statement or edit/);
+  await assert.rejects(localDeposit({ value: "01" }), /exactly 4 binary digits/);
+  await localDeposit();
+  assert.equal(await readLocal(), "0101");
+  await request("next");
+  assert.deepEqual(pair(await at(1)), ["0", "1"]);
+  await request("stepBack");
+  assert.deepEqual(pair(await at(1, "verilator-2")), ["0", "0"]);
+  assert.equal(await readLocal(), "0101");
+  await request("next");
+  assert.deepEqual(pair(await at(1)), ["0", "1"]);
+  await request("continue");
+  await at(3, "verilator-1");
+  assert.equal(await readLocal(), "0000");
+  if (!session.status().frameLocals?.shapes?.local_index?.signed) return;
+  await request("stepIn");
+  await at(3, "verilator-2");
+  assert.equal((await request("evaluate", { expression: "local_index" })).body.result, "1111");
+  const indexedDeposit = (select, value) => request("waveEditLiveSignal", {
+    sessionId: session.id, signal: "TOP.indexed_q", mode: "deposit", select, value,
+    tick: session.status().snapshot.tick, statementOrdinal: session.status().breakEvent.ordinal,
+    editCount: session.status().capabilities.signalEditCount,
+  });
+  await assert.rejects(indexedDeposit("[local_index]", "1"), /declared range/);
+  assert.equal((await indexedDeposit("[local_index + 2]", "1")).body.value, "0010");
+  assert.equal((await indexedDeposit("[local_index + 1 +: 2]", "10")).body.value, "0010");
+  await request("next");
+  assert.deepEqual(pair(await at(3)), ["1", "1"]);
+  await request("stepBack");
+  assert.equal((await at(3, "verilator-2"))["TOP.indexed_q"], "0010");
+  if (!session.status().capabilities.depositRanges["TOP.matrix_q"]) return;
+  const matrixDeposit = (select, value) => request("waveEditLiveSignal", {
+    sessionId: session.id, signal: "TOP.matrix_q", mode: "deposit", select, value,
+    tick: session.status().snapshot.tick, statementOrdinal: session.status().breakEvent.ordinal,
+    editCount: session.status().capabilities.signalEditCount,
+  });
+  await assert.rejects(matrixDeposit("[1][0:-1]", "11"), /declared range/);
+  await assert.rejects(matrixDeposit("[2][0]", "1"), /declared range/);
+  assert.equal((await matrixDeposit("[1][local_index]", "1")).body.value, "1000");
+  assert.equal((await matrixDeposit("[1][-1:0]", "11")).body.value, "1100");
+  assert.equal((await matrixDeposit("[0][TOP.matrix_q[1][-1] - 1]", "1")).body.value, "1101");
+  assert.equal((await matrixDeposit("[1]", "10")).body.value, "1001");
+  await request("next");
+  assert.equal((await at(3))["TOP.matrix_q"], "1001");
+  await request("stepBack");
+  assert.equal((await at(3, "verilator-2"))["TOP.matrix_q"], "1001");
 });
 
 const localBreakpointFixture = process.env.WAVE_TEST_VERILATOR_LOCAL_BREAKPOINT;
@@ -1178,10 +1262,483 @@ test("Verilator DAP restores an OpenTitan arbiter checkpoint in a new process", 
         candidate.disposeWaveHistory();
       }
     }
+    const manifestPath = path.join(after, "checkpoint.json");
+    const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    manifest.depositCount = manifest.signalEditCount;
+    delete manifest.signalEditCount;
+    await fs.writeFile(manifestPath, JSON.stringify(manifest));
     await edit.request("disconnect");
     const restored = await open({ ...launch, checkpointPath: after });
     assert.equal((await restored.request("evaluate", { expression: signal })).result, "0110");
+    assert.equal(restored.session.status().capabilities.signalEditCount, 2);
     await restored.request("disconnect");
+  }
+
+  const forcePrograms = [process.env.WAVE_TEST_VERILATOR_FORCE, process.env.WAVE_TEST_VERILATOR_FORCE_CHECKPOINT];
+  for (const [index, program] of forcePrograms.entries()) {
+    if (!program) continue;
+    const edit = await open({ ...launch, program });
+    const signal = "TOP.req_i";
+    const canSave = index === 1;
+    assert.equal(edit.session.status().capabilities.persistentCheckpoints, canSave);
+    assert.deepEqual(edit.session.status().capabilities.forceSignals, [signal]);
+    const apply = (mode, value, extra, expectedError) => edit.request("waveEditLiveSignal", {
+      sessionId: edit.session.id, signal, mode, value, ...extra,
+    }, expectedError);
+    const save = async label => {
+      if (!canSave) return;
+      const checkpoint = path.join(root, label + ".wwcheckpoint");
+      await edit.request("waveSaveCheckpoint", { path: checkpoint });
+      return checkpoint;
+    };
+    const before = await save("before force");
+    await edit.stepTo("1");
+    assert.deepEqual(await apply("force", "1000", { tick: "1", editCount: 0 }), {
+      tick: "1", value: "1000", forced: true,
+    });
+    assert.deepEqual(edit.session.status().capabilities.forcedSignals, [signal]);
+    assert.equal((await edit.stepTo("2"))[signal], "1000");
+    const active = await save("active force");
+    await apply("force", "0100", { tick: "2", editCount: 0 }, /signal was edited/);
+    await apply("deposit", "1010", {}, /Release the signal/);
+    await apply("force", "z100", {}, /binary digits/);
+    assert.equal(edit.session.status().snapshot.values[signal], "1000");
+    assert.deepEqual(await apply("force", "0100", { tick: "2", editCount: 1 }), {
+      tick: "2", value: "0100", forced: true,
+    });
+    assert.equal((await edit.stepTo("3"))[signal], "0100");
+    assert.deepEqual(await apply("release", undefined, { tick: "3", editCount: 2 }), {
+      tick: "3", value: "1111", forced: false,
+    });
+    await apply("release", undefined, {}, /no active live force/);
+    await apply("deposit", "0010", { tick: "3", editCount: 3 });
+    const last = await save("after force and deposit");
+    const retainsNetDeposit = edit.session.status().capabilities.depositRanges[signal] !== undefined;
+    assert.equal((await edit.stepTo("4"))[signal], retainsNetDeposit ? "0010" : "1111");
+    if (canSave) {
+      for (const [checkpoint, tick, value, expectedActive] of [
+        [before, 2n, "0100", [signal]], [active, 2n, "0100", [signal]],
+        [active, 3n, "0010", []], [last, 3n, "0010", []],
+      ]) {
+        const candidate = await edit.session.replayFrom(checkpoint, tick, AbortSignal.timeout(5000));
+        try {
+          const { snapshot, capabilities } = candidate.status();
+          assert.equal(snapshot.values[signal], value);
+          assert.deepEqual(capabilities.forcedSignals, expectedActive);
+        } finally {
+          candidate.dispose();
+          candidate.disposeWaveHistory();
+        }
+      }
+      const restored = await open({ ...launch, program, checkpointPath: active });
+      assert.equal(restored.session.status().snapshot.values[signal], "1000");
+      assert.deepEqual(restored.session.status().capabilities.forcedSignals, [signal]);
+      assert.equal((await restored.stepTo("3"))[signal], "1000");
+      await restored.request("disconnect");
+    }
+    await edit.request("disconnect");
+
+    const slices = await open({ ...launch, program });
+    if (!slices.session.status().capabilities.forceRanges[signal]) {
+      await slices.request("disconnect");
+      continue;
+    }
+    assert.deepEqual(slices.session.status().capabilities.forceRanges, { [signal]: [3, 0] });
+    const select = (mode, selection, value, expectedError) => slices.request("waveEditLiveSignal", {
+      sessionId: slices.session.id, signal, mode, select: selection, value,
+    }, expectedError);
+    const forceMask = () => slices.session.status().capabilities.forceMasks[signal];
+    await slices.stepTo("1");
+    await select("force", "[2:3]", "10", /declaration order/);
+    await select("force", "[4]", "1", /declared range/);
+    await select("force", "[3:2]", "1", /binary digits/);
+    assert.equal(forceMask(), "0000");
+    assert.deepEqual(await select("force", "[3:2]", "10"), {
+      tick: "1", value: "1000", forced: true,
+    });
+    assert.equal(forceMask(), "1100");
+    assert.equal((await slices.stepTo("2"))[signal], "1011");
+    const partial = path.join(root, "partially forced.wwcheckpoint");
+    if (canSave) await slices.request("waveSaveCheckpoint", { path: partial });
+    assert.equal((await select("force", "[2:1]", "00")).value, "1001");
+    assert.equal(forceMask(), "1110");
+    assert.equal((await select("release", "[2]")).value, "1101");
+    assert.equal(forceMask(), "1010");
+    await select("release", "[2]", undefined, /no active live force/);
+    assert.deepEqual(await select("release", "[2:1]"), {
+      tick: "2", value: "1111", forced: true,
+    });
+    assert.equal(forceMask(), "1000");
+    assert.equal((await slices.stepTo("3"))[signal], "1111");
+    if (canSave) {
+      const candidate = await slices.session.replayFrom(partial, 2n, AbortSignal.timeout(5000));
+      try {
+        assert.equal(candidate.status().snapshot.values[signal], "1111");
+        assert.equal(candidate.status().capabilities.forceMasks[signal], "1000");
+      } finally {
+        candidate.dispose();
+        candidate.disposeWaveHistory();
+      }
+      const restored = await open({ ...launch, program, checkpointPath: partial });
+      assert.equal(restored.session.status().capabilities.forceMasks[signal], "1100");
+      assert.equal((await restored.stepTo("3"))[signal], "1011");
+      await restored.request("disconnect");
+    }
+    assert.deepEqual(await select("release"), { tick: "3", value: "1111", forced: false });
+    assert.equal(forceMask(), "0000");
+    await slices.request("disconnect");
+  }
+
+  const netRun = path.join(root, "net driver");
+  await fs.mkdir(netRun);
+  await fs.writeFile(path.join(netRun, "requests.txt"), "0 0 15 15 11 10 10 8 7 7 15 15 15 15\n");
+  for (const [index, program] of [executable, ...forcePrograms].entries()) {
+    if (!program) continue;
+    const net = await open({ ...launch, cwd: netRun, program });
+    const signal = "TOP.req_i";
+    const { depositRanges, persistentCheckpoints, forceSignals } = net.session.status().capabilities;
+    if (!depositRanges[signal]) {
+      await net.request("disconnect");
+      continue;
+    }
+    assert.deepEqual(depositRanges[signal], [3, 0]);
+    const edit = (mode, select, value, expectedError) => net.request("waveEditLiveSignal", {
+      sessionId: net.session.id, signal, mode, select, value,
+    }, expectedError);
+    const before = path.join(root, "before slice deposit " + index);
+    const between = path.join(root, "between slice deposits " + index);
+    if (persistentCheckpoints) await net.request("waveSaveCheckpoint", { path: before });
+    await net.stepTo("1");
+    assert.equal((await net.stepTo("2"))[signal], "1111");
+    if (forceSignals.includes(signal)) {
+      await edit("force", "[3]", "1");
+      await edit("deposit", "[3:2]", "00", /Release the signal or selected bits/);
+    }
+    await edit("deposit", "[1:2]", "00", /declaration order/);
+    await edit("deposit", "[2:1]", "0", /binary digits/);
+    assert.equal((await edit("deposit", "[2:1]", "00")).value, "1001");
+    if (persistentCheckpoints) await net.request("waveSaveCheckpoint", { path: between });
+    assert.equal((await edit("deposit", "[0]", "0")).value, "1000");
+    assert.equal((await net.stepTo("3"))[signal], "1000");
+    assert.equal((await net.stepTo("4"))[signal], "1011");
+    if (persistentCheckpoints) {
+      for (const point of [before, between]) {
+        const candidate = await net.session.replayFrom(point, 3n, AbortSignal.timeout(5000));
+        try {
+          assert.equal(candidate.status().snapshot.values[signal], "1000");
+          if (forceSignals.includes(signal)) assert.equal(candidate.status().capabilities.forceMasks[signal], "1000");
+        } finally {
+          candidate.dispose();
+          candidate.disposeWaveHistory();
+        }
+      }
+      const restored = await open({ ...launch, cwd: netRun, program, checkpointPath: between });
+      assert.equal(restored.session.status().snapshot.values[signal], "1001");
+      assert.equal((await restored.stepTo("3"))[signal], "1001");
+      assert.equal((await restored.stepTo("4"))[signal], "1011");
+      await restored.request("disconnect");
+    }
+    await net.request("disconnect");
+  }
+
+  for (const [index, program] of forcePrograms.entries()) {
+    if (!program) continue;
+    const timed = await open({ ...launch, cwd: netRun, program });
+    if (!timed.session.status().capabilities.timedSignalEdits) {
+      await timed.request("disconnect");
+      continue;
+    }
+    const signal = "TOP.req_i";
+    const schedule = (args, expectedError) => timed.request("waveScheduleLiveSignalEdit", {
+      sessionId: timed.session.id, signal, ...args,
+    }, expectedError);
+    const save = timed.session.status().capabilities.persistentCheckpoints;
+    const initial = path.join(root, "before timed force " + index);
+    const armed = path.join(root, "after scheduling " + index);
+    if (save) await timed.request("waveSaveCheckpoint", { path: initial });
+    await timed.stepTo("1");
+    await schedule({ mode: "force", value: "0", select: "[3]", timeFs: "3000001" }, /between simulation ticks/);
+    await schedule({ mode: "force", value: "0", select: "[3]", timeFs: "1000000" }, /future simulation tick/);
+    await schedule({ mode: "force", value: "0", select: "[3]", timeFs: "4000000", releaseFs: "3000000" },
+      /Release after Force/);
+    const { edits } = await schedule({ mode: "force", value: "0", select: "[3]", timeFs: "+2000000", releaseFs: "5000000" });
+    assert.deepEqual(edits.map(({ mode, tick }) => [mode, tick]), [["force", "3"], ["release", "5"]]);
+    await schedule({ mode: "deposit", value: "00", select: "[2:1]", timeFs: "4000000" });
+    if (save) await timed.request("waveSaveCheckpoint", { path: armed });
+    const samples = [];
+    for (let tick = 2; tick <= 6; tick++) {
+      const values = await timed.stepTo(String(tick));
+      samples.push([values[signal], values["TOP.gnt_o"]]);
+      if (tick === 5) await schedule({ mode: "force", value: "0", select: "[3]", timeFs: "7000000" });
+    }
+    assert.deepEqual(samples, [
+      ["1111", "0001"], ["0111", "0010"], ["0011", "0010"], ["1010", "1000"], ["1010", "0000"],
+    ]);
+    if (save) {
+      for (const point of [initial, armed]) {
+        const branch = await timed.session.replayFrom(point, 4n, AbortSignal.timeout(5000));
+        try {
+          assert.equal(branch.status().snapshot.values[signal], "0011");
+          assert.equal(branch.status().capabilities.forceMasks[signal], "1000");
+          assert.deepEqual(branch.status().capabilities.pendingSignalEdits.map(edit => edit.tick), ["5"]);
+          assert.equal((await branch.stepSlot()).snapshot.values[signal], "1010");
+          assert.equal(branch.status().capabilities.forceMasks[signal], "0000");
+        } finally {
+          branch.dispose();
+          branch.disposeWaveHistory();
+        }
+      }
+      const resumed = await open({ ...launch, cwd: netRun, program, checkpointPath: armed });
+      for (let tick = 2; tick <= 6; tick++) {
+        const values = await resumed.stepTo(String(tick));
+        assert.deepEqual([values[signal], values["TOP.gnt_o"]], samples[tick - 2]);
+      }
+      await resumed.request("disconnect");
+    }
+    await timed.request("disconnect");
+  }
+
+  for (const [index, program] of forcePrograms.entries()) {
+    if (!program) continue;
+    const clock = await open({ ...launch, cwd: netRun, program });
+    if (!clock.session.status().capabilities.timedSignalEdits) {
+      await clock.request("disconnect");
+      continue;
+    }
+    const schedule = (args, expectedError) => clock.request("waveScheduleLiveSignalEdit", {
+      signal: "TOP.req_i", sessionId: clock.session.id, ...args,
+    }, expectedError);
+    await clock.stepTo("1");
+    const clk = { periodFs: "3000000", highFs: "2000000", startValue: "0" };
+    await schedule({ mode: "force", select: "[3]", timeFs: "2000000",
+      clock: { ...clk, highFs: "3000001" } }, /between simulation ticks/);
+    await schedule({ mode: "deposit", select: "[2:1]", timeFs: "3000000", value: "00",
+      points: [{ timeFs: "4000000", value: "10" }], repeatFs: "1000000" }, /repeat period/);
+    const { edits } = await schedule({ mode: "force", select: "[3]", timeFs: "+1000000", releaseFs: "9000000", clock: clk });
+    assert.deepEqual(edits.map(({ tick, mode, repeatTicks }) => [tick, mode, repeatTicks]), [
+      ["2", "force", "3"], ["3", "force", "3"], ["9", "release", undefined],
+    ]);
+    const seen = [];
+    const pathToState = path.join(root, "active repeated clock " + index);
+    const canSave = clock.session.status().capabilities.persistentCheckpoints;
+    for (let tick = 2; tick <= 10; tick++) {
+      const s = await clock.stepTo(String(tick));
+      seen.push([s["TOP.req_i"], s["TOP.gnt_o"]]);
+      if (tick === 6 && canSave) await clock.request("waveSaveCheckpoint", { path: pathToState });
+    }
+    assert.deepEqual(seen, [
+      ["0111", "0001"], ["1111", "0010"], ["1011", "0010"], ["0010", "0010"], ["1010", "0000"],
+      ["1000", "1000"], ["0111", "0001"], ["0111", "0010"], ["1111", "0010"],
+    ]);
+    if (canSave) {
+      const resume = await open({ ...launch, cwd: netRun, program, checkpointPath: pathToState });
+      assert.deepEqual(resume.session.status().capabilities.pendingSignalEdits.map(edit => edit.tick), ["8", "9"]);
+      const candidate = await clock.session.replayFrom(pathToState, 8n, AbortSignal.timeout(5000));
+      try {
+        assert.equal(candidate.status().snapshot.values["TOP.req_i"], "0111");
+        assert.equal(candidate.status().capabilities.forceMasks["TOP.req_i"], "1000");
+        await candidate.stepSlot();
+        assert.equal(candidate.status().capabilities.forceMasks["TOP.req_i"], "0000");
+      } finally {
+        candidate.dispose();
+        candidate.disposeWaveHistory();
+      }
+      for (let tick = 7; tick <= 10; tick++) {
+        const s = await resume.stepTo(String(tick));
+        assert.deepEqual([s["TOP.req_i"], s["TOP.gnt_o"]], seen[tick - 2]);
+      }
+      await resume.request("disconnect");
+    }
+    await clock.request("disconnect");
+
+    const wave = await open({ ...launch, cwd: netRun, program });
+    await wave.stepTo("1");
+    await wave.request("waveScheduleLiveSignalEdit", {
+      sessionId: wave.session.id, signal: "TOP.req_i", mode: "deposit", select: "[2:1]",
+      timeFs: "+2000000", value: "00", points: [{ value: "10", timeFs: "4000000" }],
+      repeatFs: "3000000", releaseFs: "9000000",
+    });
+    for (const [offset, expected] of ["1111", "1001", "1011", "1010", "1000", "1000", "0111", "0111", "1111"].entries())
+      assert.equal((await wave.stepTo(String(offset + 2)))["TOP.req_i"], expected);
+    await wave.request("disconnect");
+  }
+
+  for (const [index, program] of forcePrograms.entries()) {
+    if (!program) continue;
+    const run = await open({ ...launch, cwd: netRun, program });
+    if (!run.session.status().capabilities.timedSignalEdits) {
+      await run.request("disconnect");
+      continue;
+    }
+    const signal = "TOP.req_i";
+    const canSave = run.session.status().capabilities.persistentCheckpoints;
+    const initial = path.join(root, "after scheduling plans " + index);
+    const old = path.join(root, "before plan cancellation " + index);
+    const after = path.join(root, "after plan cancellation " + index);
+    const list = () => run.request("waveListLiveSignalPlans");
+    const schedule = args => run.request("waveScheduleLiveSignalEdit", { sessionId: run.session.id, signal, ...args });
+    const cancel = async (pause, id, release, error) => run.request("waveCancelLiveSignalPlan", {
+      sessionId: pause.sessionId, tick: pause.tick, editCount: pause.editCount, id, release,
+    }, error);
+    await run.stepTo("1");
+    await schedule({ mode: "force", select: "[3]", timeFs: "2000000", releaseFs: "9000000",
+      clock: { periodFs: "3000000", highFs: "2000000", startValue: "0" } });
+    await schedule({ mode: "deposit", select: "[1]", timeFs: "6000000", value: "0" });
+    const armed = await list();
+    const [clock, deposit] = armed.plans;
+    if (canSave) await run.request("waveSaveCheckpoint", { path: initial });
+    assert.deepEqual(armed.plans.map(plan => plan.edits[0].tick), ["2", "6"]);
+    assert.equal(clock.edits.length, 3);
+    assert.equal(clock.canRelease, false);
+    await cancel(armed, clock.id, true, /no active force/);
+    await run.stepTo("2");
+    await cancel(armed, clock.id, false, /simulation moved/);
+    await run.stepTo("3");
+    if (canSave) await run.request("waveSaveCheckpoint", { path: old });
+    const paused = await list();
+    assert.equal(paused.plans[0].canRelease, true);
+    assert.deepEqual(await cancel(paused, clock.id, true), { tick: "3", released: true });
+    assert.deepEqual((await list()).plans.map(plan => plan.id), [deposit.id]);
+    assert.equal(run.session.status().capabilities.forceMasks[signal], "0000");
+    await cancel(await list(), clock.id, false, /no pending edits/);
+    if (canSave) await run.request("waveSaveCheckpoint", { path: after });
+    for (const [offset, expected] of ["1011", "1010", "1000", "1000"].entries())
+      assert.equal((await run.stepTo(String(offset + 4)))[signal], expected);
+    if (canSave) {
+      const earlier = await run.session.replayFrom(initial, 2n, AbortSignal.timeout(5000));
+      try {
+        assert.deepEqual(earlier.pendingSignalPlans().map(plan => plan.id), [clock.id, deposit.id]);
+        await earlier.stepSlot();
+        assert.equal(earlier.status().capabilities.forceMasks[signal], "1000");
+      } finally {
+        earlier.dispose();
+        earlier.disposeWaveHistory();
+      }
+      for (const checkpoint of [old, after]) {
+        const candidate = await run.session.replayFrom(checkpoint, 4n, AbortSignal.timeout(5000));
+        try {
+          assert.deepEqual(candidate.pendingSignalPlans().map(plan => plan.id), [deposit.id]);
+          assert.equal(candidate.status().capabilities.forceMasks[signal], "0000");
+        } finally {
+          candidate.dispose();
+          candidate.disposeWaveHistory();
+        }
+      }
+      const restored = await open({ ...launch, cwd: netRun, program, checkpointPath: old });
+      assert.deepEqual(restored.session.pendingSignalPlans().map(plan => plan.id), [clock.id, deposit.id]);
+      assert.equal(restored.session.status().capabilities.forceMasks[signal], "1000");
+      const pause = await restored.request("waveListLiveSignalPlans");
+      assert.deepEqual(await restored.request("waveCancelLiveSignalPlan", { ...pause, id: clock.id, release: false }),
+        { tick: "3", released: false });
+      assert.equal(restored.session.status().capabilities.forceMasks[signal], "1000");
+      await restored.stepTo("4");
+      assert.equal((await restored.stepTo("5"))[signal], "1010");
+      assert.equal(restored.session.status().capabilities.forceMasks[signal], "1000");
+      await restored.request("disconnect");
+      const cancelled = await open({ ...launch, cwd: netRun, program, checkpointPath: after });
+      assert.deepEqual(cancelled.session.pendingSignalPlans().map(plan => plan.id), [deposit.id]);
+      await cancelled.request("disconnect");
+    }
+    await run.request("disconnect");
+  }
+
+  for (const [index, program] of forcePrograms.entries()) {
+    if (!program) continue;
+    const run = await open({ ...launch, cwd: netRun, program });
+    if (!Object.hasOwn(run.session.status().snapshot.values, "TOP.cycle")) {
+      await run.request("disconnect");
+      continue;
+    }
+    const signal = "TOP.req_i";
+    const requestEdit = (mode, select, value, expectedError) => run.request("waveEditLiveSignal", {
+      sessionId: run.session.id, signal, mode, select, value,
+    }, expectedError);
+    await run.stepTo("1");
+    await run.stepTo("2");
+    await requestEdit("force", "[TOP.missing]", "0", /not sampled/);
+    await requestEdit("force", "[TOP.cycle + 2]", "0", /declared range/);
+    await requestEdit("force", "[TOP.cycle +: 3]", "000", /declared range/);
+    assert.equal((await requestEdit("deposit", "[TOP.cycle - 1 +: 2]", "00")).value, "1001");
+    assert.equal((await requestEdit("deposit", "[TOP.cycle -: 2]", "11")).value, "1111");
+    const { edits } = await run.request("waveScheduleLiveSignalEdit", {
+      sessionId: run.session.id, signal, mode: "force",
+      select: run.session.status().snapshot.sampleShapes?.["TOP.relative_index"] ? "[TOP.relative_index + 3]" : "[TOP.cycle]",
+      value: "0", timeFs: "+1000000", releaseFs: "5000000",
+    });
+    assert.deepEqual(edits.map(({ select, tick }) => [select, tick]), [["[2]", "3"], ["[2]", "5"]]);
+    const saved = path.join(root, "sampled index schedule " + index);
+    const canSave = run.session.status().capabilities.persistentCheckpoints;
+    if (canSave) await run.request("waveSaveCheckpoint", { path: saved });
+    for (const [offset, value] of ["1011", "1011", "1010", "1010"].entries())
+      assert.equal((await run.stepTo(String(offset + 3)))[signal], value);
+    if (canSave) {
+      const branch = await run.session.replayFrom(saved, 4n, AbortSignal.timeout(5000));
+      try {
+        assert.equal(branch.status().capabilities.forceMasks[signal], "0100");
+        assert.equal(branch.pendingSignalPlans()[0].select, "[2]");
+        await branch.stepSlot();
+        assert.equal(branch.status().capabilities.forceMasks[signal], "0000");
+      } finally {
+        branch.dispose();
+        branch.disposeWaveHistory();
+      }
+    }
+    await run.request("disconnect");
+  }
+
+  const packedPrograms = [
+    process.env.WAVE_TEST_VERILATOR_PACKED_FORCE, process.env.WAVE_TEST_VERILATOR_PACKED_FORCE_CHECKPOINT,
+  ];
+  for (const [index, program] of packedPrograms.entries()) {
+    if (!program) continue;
+    const run = await open({ ...launch, cwd: netRun, program });
+    const signal = "TOP.req_i";
+    const edit = (mode, select, value, expectedError) => run.request("waveEditLiveSignal", {
+      sessionId: run.session.id, mode, signal, select, value,
+    }, expectedError);
+    const mask = () => run.session.status().capabilities.forceMasks[signal];
+    assert.deepEqual(run.session.status().capabilities.forceRanges[signal], [[1, 0], [-1, 0]]);
+    const checkpoint = path.join(root, "active multidimensional force " + index);
+    const canSave = run.session.status().capabilities.persistentCheckpoints;
+    await run.stepTo("1");
+    await run.stepTo("2");
+    await edit("force", "[0][0:-1]", "00", /declared range/);
+    await edit("force", "[2][-1]", "0", /declared range/);
+    assert.equal((await edit("force", "[1]", "00")).value, "0011");
+    assert.equal(mask(), "1100");
+    assert.equal((await edit("force", "[0][TOP.relative_index]", "0")).value, "0001");
+    assert.equal(mask(), "1110");
+    if (canSave) await run.request("waveSaveCheckpoint", { path: checkpoint });
+    assert.equal((await run.stepTo("3"))[signal], "0001");
+    assert.equal((await edit("release", "[1][-1]")).value, "1001");
+    assert.equal(mask(), "0110");
+    assert.equal((await edit("deposit", "[0][0]", "0")).value, "1000");
+    assert.equal(mask(), "0110");
+    await edit("deposit", "[0][-1]", "1", /Release the signal or selected bits/);
+    assert.equal((await run.stepTo("4"))[signal], "1001");
+    assert.equal((await edit("release", "[0]")).value, "1011");
+    assert.equal(mask(), "0100");
+    const plan = await run.request("waveScheduleLiveSignalEdit", {
+      sessionId: run.session.id, mode: "release", signal, select: "[1]", timeFs: "5000000",
+    });
+    assert.equal(plan.edits[0].select, "[1]");
+    await run.stepTo("5");
+    assert.equal(mask(), "0000");
+    if (canSave) {
+      const restored = await open({ ...launch, cwd: netRun, program, checkpointPath: checkpoint });
+      assert.equal(restored.session.status().capabilities.forceMasks[signal], "1110");
+      assert.equal((await restored.stepTo("3"))[signal], "0001");
+      await restored.request("disconnect");
+      const branch = await run.session.replayFrom(checkpoint, 3n, AbortSignal.timeout(5000));
+      try {
+        assert.equal(branch.status().snapshot.values[signal], "1000");
+        assert.equal(branch.status().capabilities.forceMasks[signal], "0110");
+      } finally {
+        branch.dispose();
+        branch.disposeWaveHistory();
+      }
+    }
+    await run.request("disconnect");
   }
 
   await fs.appendFile(path.join(checkpoint, "state.bin"), "changed");
