@@ -92,6 +92,7 @@ export function createWaveDocuments(
       await viewer.panel.webview.postMessage({
         type: "projectSaved",
         view: document.savedView,
+        editRevision: document.savedEditRevision,
       });
     },
     async saveCustomDocumentAs(document, destination, cancellation) {
@@ -110,6 +111,7 @@ export function createWaveDocuments(
       await viewer.panel.webview.postMessage({
         type: "projectSaved",
         view: document.savedView,
+        editRevision: document.savedEditRevision,
       });
     },
     async revertCustomDocument(document) {

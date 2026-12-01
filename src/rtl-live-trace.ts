@@ -438,6 +438,7 @@ export interface LiveLaunchOptions {
   plusargs?: readonly string[];
   stimulusFiles?: readonly string[];
   checkpointPath?: string;
+  relocateCheckpoint?: boolean;
   externalServiceSocket?: string;
   externalExchangeJournal?: string;
   externalExchangeLookup?: boolean;
@@ -450,7 +451,7 @@ const vcsControlArg =
 export function parseLiveLaunch(value: unknown): LiveLaunchOptions {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw Error("Use a JSON object for the simulation launch options.");
-  const { workingDirectory, plusargs, stimulusFiles, checkpointPath, externalServiceSocket, externalExchangeJournal,
+  const { workingDirectory, plusargs, stimulusFiles, checkpointPath, relocateCheckpoint, externalServiceSocket, externalExchangeJournal,
     externalExchangeLookup, externalPushResume } =
     value as LiveLaunchOptions;
   const validPaths = (entry: unknown) =>
@@ -459,11 +460,12 @@ export function parseLiveLaunch(value: unknown): LiveLaunchOptions {
     !entry.includes("\0");
   if (
     Object.keys(value).some(
-      (key) => !["workingDirectory", "plusargs", "stimulusFiles", "checkpointPath", "externalServiceSocket",
+      (key) => !["workingDirectory", "plusargs", "stimulusFiles", "checkpointPath", "relocateCheckpoint", "externalServiceSocket",
         "externalExchangeJournal", "externalExchangeLookup", "externalPushResume"].includes(key),
     ) ||
     (workingDirectory !== undefined && !validPaths(workingDirectory)) ||
     (checkpointPath !== undefined && !validPaths(checkpointPath)) ||
+    (relocateCheckpoint !== undefined && (typeof relocateCheckpoint !== "boolean" || (relocateCheckpoint && !checkpointPath))) ||
     (externalServiceSocket !== undefined && !validPaths(externalServiceSocket)) ||
     (externalExchangeJournal !== undefined && (!validPaths(externalExchangeJournal) || externalServiceSocket === undefined)) ||
     (externalExchangeLookup !== undefined && (typeof externalExchangeLookup !== "boolean" ||
@@ -482,6 +484,7 @@ export function parseLiveLaunch(value: unknown): LiveLaunchOptions {
       "Use paths for workingDirectory, checkpointPath, and external service settings. External recovery requires a journal.",
     );
   return { workingDirectory, plusargs, stimulusFiles, ...(checkpointPath === undefined ? {} : { checkpointPath }),
+    ...(relocateCheckpoint === undefined ? {} : { relocateCheckpoint }),
     ...(externalServiceSocket === undefined ? {} : { externalServiceSocket }),
     ...(externalExchangeJournal === undefined ? {} : { externalExchangeJournal }),
     ...(externalExchangeLookup === undefined ? {} : { externalExchangeLookup }),
@@ -1572,6 +1575,7 @@ export class LiveTraceSession {
       path.resolve(runDirectory, settings.checkpointPath), before,
       { workingDirectory: runDirectory, plusargs, files },
       expectedReplay,
+      settings.relocateCheckpoint,
     );
     let exchanges = replayExchanges;
     if (settings.externalServiceSocket) {
@@ -1586,6 +1590,13 @@ export class LiveTraceSession {
         settings.externalPushResume,
       ) : undefined;
       exchanges = new LiveExchanges(socket, journal, settings.externalExchangeLookup);
+    } else if (!exchanges && checkpoint && checkpoint.externalJournalArchive &&
+        checkpoint.externalJournal && checkpoint.nextExternalOrdinal !== undefined) {
+      const { filename, throughOrdinal, prefixSha256 } = checkpoint.externalJournalArchive;
+      const journal = await LiveExchangeJournal.openArchive(
+        filename, { id: checkpoint.externalJournal.id, prefixSha256 }, throughOrdinal);
+      journal.verify(checkpoint.externalJournal, checkpoint.nextExternalOrdinal);
+      exchanges = new LiveExchanges(undefined, journal);
     }
     if (checkpoint && Boolean(exchanges) !== (checkpoint.nextExternalOrdinal !== undefined))
       throw Error("This checkpoint requires the original external service history.");
@@ -1607,6 +1618,7 @@ export class LiveTraceSession {
       exchanges || undefined,
       checkpoint ? checkpoint.nextExternalOrdinal : undefined,
     );
+    session.sourceWorkingDirectory = checkpoint ? checkpoint.sourceWorkingDirectory : undefined;
     if (!vcs && (retainExecutionHistory || checkpoint && checkpoint.replayHistory))
       session.executionHistory = new LiveExecutionHistory();
     try {
@@ -1687,6 +1699,8 @@ export class LiveTraceSession {
   runtimeInputs(): TraceRuntimeInputs {
     return this.runInputs;
   }
+
+  sourceWorkingDirectory?: string;
 
   async runtimeDifferences(reference: TraceRuntimeInputs) {
     const differences: string[] = [];
@@ -1915,6 +1929,15 @@ export class LiveTraceSession {
     if (/[\r\n\0]/.test(absolute)) throw Error("Invalid checkpoint path.");
     const schedule = this.scheduledEdits;
     const pending = schedule.filter(edit => nextScheduledSignalEditTick(edit, BigInt(snapshot.tick)) !== undefined);
+    const journal = this.exchanges?.journal;
+    const externalOrdinal = snapshot.nextExternalOrdinal;
+    // A rewound session can still replay exchanges that were recorded after this pause.
+    const throughOrdinal = journal?.records.length ?? 0;
+    const archiveExchanges = !shareOutput && journal && externalOrdinal !== undefined ? {
+      throughOrdinal,
+      prefixSha256: journal.reference(throughOrdinal).prefixSha256,
+      write: (filename: string) => journal.writeArchive(filename, throughOrdinal),
+    } : undefined;
     return saveLiveCheckpoint(absolute, {
       executableSha256: this.harnessSha256,
       tick: snapshot.tick,
@@ -1927,10 +1950,10 @@ export class LiveTraceSession {
       timeSlotEntry: entry && !shareOutput ? { tick: entry.tick, sampleSha256: timeEntrySampleSha256(entry) } : undefined,
       statement,
       nextEventOrdinal: snapshot.nextEventOrdinal,
-      nextExternalOrdinal: snapshot.nextExternalOrdinal,
-      externalJournal: snapshot.nextExternalOrdinal === undefined
-        ? undefined : this.exchanges?.journal?.reference(snapshot.nextExternalOrdinal),
+      nextExternalOrdinal: externalOrdinal,
+      externalJournal: externalOrdinal === undefined ? undefined : journal?.reference(externalOrdinal),
       runtime: this.runInputs,
+      sourceWorkingDirectory: this.sourceWorkingDirectory,
     }, async statePath => {
       if ((await this.runtimeDifferences(this.runInputs)).length)
         throw Error("Declared simulation stimulus changed during the live session.");
@@ -1940,7 +1963,7 @@ export class LiveTraceSession {
         throw Error("The live simulation or scheduled edits changed before saving the checkpoint.");
       await this.request(entry ? `checkpoint-entry ${statePath}` : `checkpoint ${statePath}`,
         { tick: snapshot.tick, operation: "checkpoint" });
-    }, snapshot.chunkedOutput ? { share: shareOutput } : undefined, replay);
+    }, snapshot.chunkedOutput ? { share: shareOutput } : undefined, replay, archiveExchanges);
   }
 
   setReplayCheckpointWriter(writer?: LiveTraceSession["checkpointWriter"]) {
@@ -2107,6 +2130,7 @@ export class LiveTraceSession {
           plusargs,
           stimulusFiles: files?.map(file => file.path),
           checkpointPath: typeof checkpoint === "string" ? checkpoint : checkpoint.directory,
+          relocateCheckpoint: this.sourceWorkingDirectory !== undefined,
         }, true, this.exchanges, typeof checkpoint === "string" ? undefined : checkpoint, !!this.executionHistory);
       operation.throwIfAborted();
       const first = candidate.snapshot!;

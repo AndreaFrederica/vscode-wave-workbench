@@ -6,6 +6,73 @@
 async function clickTool(page,selector){const target=page.locator(selector),parent=target.locator('xpath=ancestor::details[contains(@class,"toolMenu")]');if(await parent.count()&&!await parent.evaluate(e=>e.open)){await parent.locator('summary').click();}await target.click();}
 const {test,expect}=require('@playwright/test');
 const fs=require('node:fs');const path=require('node:path');const {Backend}=require('../dist/backend');
+test("live samples publish the current view without marking it as a project edit", async ({ page }) => {
+  const original = { id: "1", scope: "tb", name: "clk", width: 1, supported: true };
+  const later = { id: "2", scope: "tb", name: "data", width: 4, supported: true };
+  await page.addInitScript(() => {
+    window.projectStates = [];
+    window.acquireVsCodeApi = () => ({
+      getState: () => null,
+      setState() {},
+      postMessage(message) {
+        if (message.type === "projectState") window.projectStates.push(structuredClone(message));
+      },
+    });
+  });
+  await page.route("http://wave.test/**", async route => {
+    const name = new URL(route.request().url()).pathname.slice(1) || "index.html";
+    const contentType = { "index.html": "text/html", "wave.js": "text/javascript", "wave.css": "text/css" }[name];
+    if (!contentType) return route.abort();
+    let body = fs.readFileSync(path.resolve(__dirname, name.endsWith(".js") ? "../dist/webview" : "../media", name), "utf8");
+    if (name === "index.html") body = body.replaceAll("{{csp}}", "http://wave.test").replaceAll("{{nonce}}", "testnonce")
+      .replace("{{css}}", "/wave.css").replace("{{script}}", "/wave.js");
+    await route.fulfill({ body, contentType });
+  });
+  const send = data => page.evaluate(data => window.dispatchEvent(new MessageEvent("message", { data })), data);
+  const states = () => page.evaluate(() => window.projectStates);
+  await page.goto("http://wave.test/");
+  await send({
+    type: "metadata", start: "0", end: "0", scale: "1 ns", total: 1,
+    title: "Live Simulation.vcd", backend: "rust-vcd", live: true, signals: [original],
+  });
+  await send({
+    type: "liveSamples", end: "10", changed: true, state: "paused", total: 2, added: [later],
+    liveLayout: { groups: [{ id: "capture" }], rows: [{ id: later.id, group: "capture", expanded: true }] },
+  });
+  const live = (await states()).at(-1);
+  expect(live).toMatchObject({ transient: true, view: { cursorA: 10, groupOrder: ["capture"] } });
+  expect(live.view.chosen.map(signal => [signal.name, signal.bitOffset])).toEqual([
+    ["data", undefined], ["clk", undefined], ["data", 3], ["data", 2], ["data", 1], ["data", 0],
+  ]);
+  await send({ type: "liveSamples", end: "15", changed: true, state: "paused" });
+  await expect(page.locator("#cursorAInput")).toHaveValue("15");
+  expect((await states()).at(-1)).toMatchObject({ transient: true, view: { cursorA: 15, end: 15 } });
+  expect((await states()).filter(message => !message.baseline && !message.transient)).toEqual([]);
+
+  // A real edit and a second edit waiting on the debounce must both reach the host.
+  await page.locator("#radix").selectOption("bin");
+  await page.evaluate(() => {
+    const radix = document.querySelector("#radix");
+    radix.value = "unsigned";
+    radix.dispatchEvent(new Event("change"));
+    window.dispatchEvent(new MessageEvent("message", { data: {
+      type: "liveSamples", end: "20", changed: true, state: "paused",
+    } }));
+  });
+  const updates = (await states()).slice(-3);
+  expect(updates).toMatchObject([
+    { transient: false, editRevision: 1, view: { radix: "bin", cursorA: 15 } },
+    { transient: false, editRevision: 2, view: { radix: "unsigned", cursorA: 15 } },
+    { transient: true, editRevision: 2, view: { radix: "unsigned", cursorA: 20 } },
+  ]);
+  await send({ type: "projectSaved", view: updates[1].view, editRevision: updates[1].editRevision });
+  expect((await states()).at(-1)).toEqual(updates[2]);
+  await page.locator("#radix").selectOption("hex");
+  expect((await states()).at(-1)).toMatchObject({
+    transient: false, editRevision: 3, view: { radix: "hex", cursorA: 20 },
+  });
+});
+
 test("large Verilator FST webview seeks and adds signals outside the initial preview", async ({ page }) => {
   const fixture = process.env.WAVE_TEST_VERILATOR_LARGE;
   test.skip(!fixture, "Set WAVE_TEST_VERILATOR_LARGE for the real FST webview");

@@ -12,6 +12,8 @@ import { femtosecondsPerTick } from "./wave-compare";
 import { timeFs as parseTimeFs } from "./wave-time";
 import { waveformHash } from "./rtl-execution";
 import { parseLiveLaunch } from "./rtl-live-trace";
+import { relocateLivePath } from "./live-checkpoint";
+import { mapRegressionSource } from "./regression-source-changes";
 import { readSolverDistribution, readSolverRelations, solverExpressionReferences, type readTemporarySolverConstraints, type SolverPackedMember } from "./vcs-solver-distribution";
 import { solverPackedFieldReferences } from "./vcs-solver-source";
 import { saveUvmSequenceThreads } from "./uvm-sequence-thread-recording";
@@ -320,7 +322,10 @@ type Archive = {
   checkpointDepth?: number;
   programHash: string;
   buildLibraries?: [string, string][];
-  runtime?: VcsRuntimeIdentity;
+  buildDirectory?: string;
+  sourceDirectories?: { compiled: string; local: string };
+  sourcePathMappings?: Record<string, string>;
+  runtime?: Omit<VcsRuntimeIdentity, "workingDirectory"> & { workingDirectory?: string };
   mappedLibraries?: LibraryDigests;
   startupLibraries?: LibraryDigests;
   tick: string;
@@ -372,9 +377,35 @@ function validLibraryDigests(value: unknown): value is LibraryDigests {
   ) && new Set(value.map(([path]) => path)).size === value.length;
 }
 
-type VcsRuntimeIdentity = { plusargs: readonly string[]; files: [string, string][] };
+type VcsRuntimeIdentity = { workingDirectory: string; plusargs: readonly string[]; files: [string, string][] };
 
-async function vcsRuntimeIdentity(plusargs: readonly string[], files: readonly string[]): Promise<VcsRuntimeIdentity> {
+function readSourcePathMappings(value: unknown, root?: string) {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw Error("Set sourcePathMappings to an object of compiled and local directory paths.");
+  const mappings = new Map<string, string>();
+  for (const [from, to] of Object.entries(value)) {
+    if (!isAbsolute(from) || /[\0\r\n]/.test(from) ||
+        typeof to !== "string" || !to.trim() || /[\0\r\n]/.test(to) ||
+        (root === undefined && !isAbsolute(to)))
+      throw Error("Source path mappings need absolute compiled directories and valid local directories.");
+    const compiled = resolve(from);
+    if (mappings.has(compiled)) throw Error("A compiled source directory is mapped twice: " + compiled);
+    mappings.set(compiled, resolve(root ?? ".", to));
+  }
+  return Object.fromEntries(mappings);
+}
+
+function reverseSourcePathMappings(mappings: Record<string, string>) {
+  const reversed = new Map<string, string>();
+  for (const [compiled, local] of Object.entries(mappings)) {
+    if (reversed.has(local)) throw Error("More than one compiled directory maps to " + local);
+    reversed.set(local, compiled);
+  }
+  return Object.fromEntries(reversed);
+}
+
+async function vcsRuntimeIdentity(workingDirectory: string, plusargs: readonly string[], files: readonly string[]): Promise<VcsRuntimeIdentity> {
   const hashes: VcsRuntimeIdentity["files"] = [];
   for (const file of files) {
     try {
@@ -383,7 +414,7 @@ async function vcsRuntimeIdentity(plusargs: readonly string[], files: readonly s
       throw new Error("Cannot verify the VCS checkpoint dependency " + file + ".", { cause: error });
     }
   }
-  return { plusargs, files: hashes };
+  return { workingDirectory, plusargs, files: hashes };
 }
 
 async function vcsBuildIdentity(program: string) {
@@ -401,7 +432,7 @@ async function vcsBuildIdentity(program: string) {
   const buildLibraries: [string, string][] = [];
   for (const library of libraries)
     buildLibraries.push([relative(directory, library), await waveformHash(library)]);
-  return { programHash, buildLibraries };
+  return { programHash, buildLibraries, buildDirectory: directory };
 }
 
 function validArchivedTicks(value: unknown, counts: ReadonlyMap<string, string | null>, end?: bigint) {
@@ -423,6 +454,8 @@ async function readArchive(
   path: string,
   build: Awaited<ReturnType<typeof vcsBuildIdentity>>,
   runtime: VcsRuntimeIdentity,
+  relocate: boolean,
+  configuredSources: Record<string, string>,
 ): Promise<Archive> {
   const archive = JSON.parse(await readFile(resolve(path, "manifest.json"), "utf8"));
   if (archive?.format !== archiveFormat || archive.version !== 1 ||
@@ -544,21 +577,56 @@ async function readArchive(
   if (archive.buildLibraries !== undefined &&
       JSON.stringify(archive.buildLibraries) !== JSON.stringify(build.buildLibraries))
     throw Error("The VCS checkpoint was saved with different simulation libraries in the .daidir directory.");
+  if (archive.buildDirectory !== undefined &&
+      (typeof archive.buildDirectory !== "string" || !isAbsolute(archive.buildDirectory)))
+    throw Error("Invalid VCS checkpoint build directory.");
+  if (archive.sourceDirectories !== undefined &&
+      (!archive.sourceDirectories || ![archive.sourceDirectories.compiled, archive.sourceDirectories.local]
+        .every(directory => typeof directory === "string" && isAbsolute(directory))))
+    throw Error("Invalid VCS checkpoint source directories.");
+  const archivedSources = readSourcePathMappings(archive.sourcePathMappings);
+  const reverseArchivedSources = reverseSourcePathMappings(archivedSources);
+  const currentSources = { ...archivedSources, ...configuredSources };
+  reverseSourcePathMappings(currentSources);
+  archive.sourcePathMappings = currentSources;
   if (archive.runtime !== undefined) {
     if (JSON.stringify(archive.runtime?.plusargs) !== JSON.stringify(runtime.plusargs))
       throw Error("The VCS checkpoint was saved with different simulation plusargs.");
-    if (JSON.stringify(archive.runtime?.files) !== JSON.stringify(runtime.files))
+    const origin = archive.runtime.workingDirectory;
+    if (origin !== undefined && (typeof origin !== "string" || !isAbsolute(origin)))
+      throw Error("Invalid VCS checkpoint working directory.");
+    const savedFiles = archive.runtime.files;
+    if (!validLibraryDigests(savedFiles))
+      throw Error("Invalid VCS checkpoint stimulusFiles records.");
+    const files = new Map(savedFiles.map(([file, sha]) => {
+      const compiled = mapRegressionSource(file, reverseArchivedSources);
+      const mapped = mapRegressionSource(compiled, currentSources);
+      return [compiled !== file || mapped !== compiled ? mapped
+        : relocate && origin ? relocateLivePath(file, origin, runtime.workingDirectory) : file, sha];
+    }));
+    if (savedFiles.length !== runtime.files.length || files.size !== savedFiles.length ||
+        runtime.files.some(([file, sha]) => files.get(file) !== sha))
       throw Error("The VCS checkpoint was saved with different stimulusFiles dependencies.");
   }
   if (archive.mappedLibraries !== undefined) {
     if (!validLibraryDigests(archive.mappedLibraries))
       throw Error("Invalid VCS checkpoint mapped-library records.");
+  }
+  const relocatedLibrary = (file: string) => relocate && archive.buildDirectory
+    ? relocateLivePath(file, archive.buildDirectory, build.buildDirectory) : file;
+  if (archive.mappedLibraries) {
+    archive.mappedLibraries = archive.mappedLibraries.map(([file, sha]: [string, string]) => [relocatedLibrary(file), sha]);
+    if (!validLibraryDigests(archive.mappedLibraries))
+      throw Error("The VCS checkpoint has overlapping mapped library paths after relocation.");
     for (const [file, digest] of archive.mappedLibraries) {
       if (await waveformHash(file).catch(() => undefined) !== digest)
         throw Error("A shared library mapped by the saved VCS simulation changed or is missing: " + file);
     }
   }
   if (archive.startupLibraries !== undefined) {
+    if (!validLibraryDigests(archive.startupLibraries))
+      throw Error("Invalid VCS checkpoint startup-library records.");
+    archive.startupLibraries = archive.startupLibraries.map(([file, sha]: [string, string]) => [relocatedLibrary(file), sha]);
     const savedLibraries = new Map(archive.mappedLibraries);
     if (!validLibraryDigests(archive.startupLibraries) ||
         archive.startupLibraries.some(([file, digest]: [string, string]) => savedLibraries.get(file) !== digest))
@@ -620,6 +688,9 @@ export class VcsDebugSession {
   private startupLibraries?: LibraryDigests;
   private archiveLibraries?: LibraryDigests;
   private programDirectory: string;
+  private sourceDirectories?: Archive["sourceDirectories"];
+  private sourcePathMappings: Record<string, string> = {};
+  private nativeSourcePathMappings: Record<string, string> = {};
   private running = false;
   private requests: Promise<unknown> = Promise.resolve();
   private configured = false;
@@ -706,6 +777,9 @@ export class VcsDebugSession {
     this.program = resolve(this.root, args.program);
     const archivePath = typeof checkpoint === "string" ? resolve(this.root, checkpoint) : undefined;
     const isArchive = archivePath !== undefined && (await stat(archivePath)).isDirectory();
+    if (args.relocateCheckpoint !== undefined &&
+        (typeof args.relocateCheckpoint !== "boolean" || (args.relocateCheckpoint && !isArchive)))
+      throw Error("Set relocateCheckpoint with a Wave Workbench VCS checkpoint archive.");
     const settings = parseLiveLaunch({
       workingDirectory: args.cwd, plusargs: args.plusargs, stimulusFiles: args.stimulusFiles,
     });
@@ -720,8 +794,10 @@ export class VcsDebugSession {
     const files = [...new Set(settings.stimulusFiles?.map(file => resolve(cwd, file)))].sort();
     const build = isArchive || checkpoint === undefined ? await vcsBuildIdentity(this.program) : undefined;
     const runtimeArgs = forceList ? ["-force_list", ...(settings.plusargs ?? [])] : settings.plusargs ?? [];
-    const runtime = build ? await vcsRuntimeIdentity(runtimeArgs, files) : undefined;
-    const archive = isArchive && build && runtime ? await readArchive(archivePath, build, runtime) : undefined;
+    const runtime = build ? await vcsRuntimeIdentity(cwd, runtimeArgs, files) : undefined;
+    const configuredSources = readSourcePathMappings(args.sourcePathMappings, this.root);
+    const archive = isArchive && build && runtime
+      ? await readArchive(archivePath, build, runtime, args.relocateCheckpoint === true, configuredSources) : undefined;
     const invocationPoints = configuredInvocations ?? archive?.invocationBreakpoints ?? [];
     const project = typeof args.breakpointProject === "string"
       ? await readWaveProject(resolve(this.root, args.breakpointProject)) : undefined;
@@ -742,6 +818,17 @@ export class VcsDebugSession {
       typeof args.sourceDirectory === "string"
         ? resolve(this.root, args.sourceDirectory)
         : dirname(resolve(this.root, args.program));
+    const localSource = typeof args.sourceDirectory === "string" ? this.programDirectory : cwd;
+    const savedSources = archive?.sourceDirectories;
+    const compiledSource = args.relocateCheckpoint === true
+      ? savedSources?.compiled ?? archive?.runtime?.workingDirectory ?? localSource
+      : savedSources?.local === localSource ? savedSources.compiled : localSource;
+    this.sourceDirectories = { compiled: compiledSource, local: localSource };
+    const explicitSources = archive?.sourcePathMappings ?? configuredSources;
+    this.sourcePathMappings = {
+      ...(compiledSource !== localSource && { [compiledSource]: localSource }), ...explicitSources,
+    };
+    this.nativeSourcePathMappings = reverseSourcePathMappings(this.sourcePathMappings);
     this.stopOnEntry = args.stopOnEntry !== false;
     const assertions = readAssertionBreakpoints(args.vcsAssertionBreakpoints ?? archive?.assertionBreakpoints ?? []);
     const solvers = readSolverBreakpoints(args.vcsSolverBreakpoints ?? archive?.solverBreakpoints ?? []);
@@ -847,7 +934,11 @@ export class VcsDebugSession {
       const restored = await this.setThreadBreakpoint(point, true);
       await this.bindArchivedBreakpoint(threadBreakpointKey(point), String(restored.id));
     }
-    for (const [key, point] of new Map(invocationPoints.map(point => [invocationBreakpointKey(point), point]))) {
+    const nativeInvocations = invocationPoints.map(point => ({
+      ...point, file: this.nativeSourceFile(point.file),
+      ...(point.entry && { entry: { ...point.entry, file: this.nativeSourceFile(point.entry.file) } }),
+    }));
+    for (const [key, point] of new Map(nativeInvocations.map(point => [invocationBreakpointKey(point), point]))) {
       const id = point.entry
         ? await this.call("atSource", { path: point.entry.file, line: String(point.entry.line) })
         : await this.call("atTask", { path: point.routine });
@@ -891,8 +982,9 @@ export class VcsDebugSession {
           const runtimeFile = resolve(cwd, item.file);
           const file = args.sourceDirectory === undefined && existsSync(runtimeFile)
             ? runtimeFile : this.file(item.file);
+          const nativeFile = await this.verifySourceFile(file);
           const id = await this.call("atSource", {
-            path: file, line: String(item.line),
+            path: nativeFile, line: String(item.line),
             instance: item.instance, condition: item.condition, hitCondition,
             objectPath: item.objectPath, objectId: item.objectId,
             ...(item.columns ? { startColumn: String(item.columns[0]), endColumn: String(item.columns[1]) } : {}),
@@ -901,7 +993,8 @@ export class VcsDebugSession {
           });
           if (!nativeId.test(id)) throw Error("VCS did not bind source breakpoint " + file + ":" + item.line);
           this.projectBreakpoints.add(id);
-          const key = JSON.stringify(["project-source", item]);
+          const key = JSON.stringify(["project-source", isAbsolute(item.file)
+            ? { ...item, file: this.nativeSourceFile(item.file) } : item]);
           this.projectBreakpointKeys.set(id, key);
           await this.bindArchivedBreakpoint(key, id);
         } else if (item.kind === "signal") {
@@ -1205,7 +1298,24 @@ export class VcsDebugSession {
   }
 
   private file(file: string) {
-    return resolve(this.programDirectory, file);
+    return isAbsolute(file) ? mapRegressionSource(resolve(file), this.sourcePathMappings)
+      : resolve(this.programDirectory, file);
+  }
+
+  private nativeSourceFile(file: string) {
+    return mapRegressionSource(file, this.nativeSourcePathMappings);
+  }
+
+  private async verifySourceFile(file: string) {
+    const native = this.nativeSourceFile(file);
+    if (native !== file) {
+      if (this.file(native) !== file)
+        throw Error("This local source is shadowed by another VCS source path mapping: " + file);
+      const digest = this.runtimeIdentity?.files.find(([entry]) => file === entry)?.[1];
+      if (digest && digest !== await waveformHash(file).catch(() => undefined))
+        throw Error("The relocated VCS source differs from the saved stimulusFiles contents.");
+    }
+    return native;
   }
 
   private parseStack(output: string): Frame[] {
@@ -1218,7 +1328,7 @@ export class VcsDebugSession {
 
   private isSourceEntry(point: InvocationBreakpoint, position?: Frame) {
     return point.entry && position?.name === point.routine &&
-      position.file === point.entry.file && position.line === point.entry.line;
+      this.nativeSourceFile(position.file) === point.entry.file && position.line === point.entry.line;
   }
 
   private async currentNativeThread() {
@@ -1254,7 +1364,8 @@ export class VcsDebugSession {
       const [routine, caller] = stack;
       const remaining = ids.filter(id => {
         const point = this.invocationBreakpoints.get(id);
-        return !point || (routine?.name === point.routine && caller?.file === point.file && caller.line === point.line);
+        return !point || (routine?.name === point.routine && caller &&
+          this.nativeSourceFile(caller.file) === point.file && caller.line === point.line);
       });
       // Only continue uninterrupted run operations. A statement step can pause
       // at the same position even when the invocation breakpoint did not match.
@@ -1719,7 +1830,8 @@ export class VcsDebugSession {
   private async setBreakpoints(args: Body) {
     const file = (args.source as { path?: unknown } | undefined)?.path;
     if (typeof file !== "string") return { breakpoints: [] };
-    const key = this.file(file);
+    const localFile = resolve(this.programDirectory, file);
+    const key = this.nativeSourceFile(localFile);
     const retained = this.breakpoints.get(key) ?? new Map<string, string>();
     this.breakpoints.set(key, retained);
     const points = Array.isArray(args.breakpoints)
@@ -1754,7 +1866,17 @@ export class VcsDebugSession {
         return { line, verified: false, message: String(error) };
       }
     });
-    const identities = new Set(requested.map(point => point.identity));
+    let sourceError: string | undefined;
+    if (requested.length && key !== localFile) {
+      try {
+        if (args.sourceModified === true)
+          throw Error("Save the relocated VCS source before setting a breakpoint.");
+        await this.verifySourceFile(localFile);
+      } catch (error) {
+        sourceError = String(error);
+      }
+    }
+    const identities = new Set(sourceError ? [] : requested.map(point => point.identity));
     for (const [identity, breakpoint] of retained) {
       if (identities.has(identity)) continue;
       try {
@@ -1772,6 +1894,10 @@ export class VcsDebugSession {
         continue;
       }
       const { line, condition, hitCondition, logMessage, objectPath, identity } = point;
+      if (sourceError) {
+        breakpoints.push({ line, verified: false, message: sourceError });
+        continue;
+      }
       try {
         let id = retained.get(identity);
         if (id === undefined) {
@@ -2333,7 +2459,7 @@ export class VcsDebugSession {
         for (const point of target.sampleAt ?? [undefined]) {
           ids.push(await this.call("recordWaveValue", {
             path, objectPath: target.objectPath, runtimeId: target.runtimeId, key, kind, width: String(width),
-            ...(point && { file: point.file, line: String(point.line) }),
+            ...(point && { file: await this.verifySourceFile(point.file), line: String(point.line) }),
           }));
         }
       }
@@ -3141,9 +3267,10 @@ export class VcsDebugSession {
           "breakpoint",
         );
       case "waveReverseToSource":
+        if (typeof args.path !== "string") throw Error("Choose a VCS source path.");
         return this.move(
           "reverseToSource",
-          { line: String(args.line), path: args.path },
+          { line: String(args.line), path: await this.verifySourceFile(args.path) },
           "goto",
         );
       case "waveVcsToggleInheritedMembers":
@@ -3848,7 +3975,7 @@ export class VcsDebugSession {
       throw Error("The VCS simulation build changed after launch. Start a new session before saving a checkpoint.");
     const runtime = this.runtimeIdentity;
     if (!runtime) throw Error("A reverse-enabled VCS session is required to save a checkpoint.");
-    const currentRuntime = await vcsRuntimeIdentity(runtime.plusargs, runtime.files.map(([file]) => file));
+    const currentRuntime = await vcsRuntimeIdentity(runtime.workingDirectory, runtime.plusargs, runtime.files.map(([file]) => file));
     if (JSON.stringify(currentRuntime.files) !== JSON.stringify(runtime.files))
       throw Error("A VCS stimulusFiles dependency changed after launch. Start a new session before saving.");
     const mappedLibraries = new Map(await vcsMappedLibraries(this.simulatorPid));
@@ -3915,6 +4042,9 @@ export class VcsDebugSession {
       if (this.manualSolverPosition) manualSolverPositions.set(checkpoint, this.manualSolverPosition);
       const archive: Archive = {
         format: archiveFormat, version: 1, checkpoint, ...build, runtime, tick: this.tick, scale: this.scale,
+        sourceDirectories: this.sourceDirectories,
+        sourcePathMappings: Object.fromEntries(Object.entries(this.sourcePathMappings).filter(([from, to]) =>
+          this.sourceDirectories?.compiled !== from || this.sourceDirectories?.local !== to)),
         ...(depth !== undefined ? { checkpointDepth: depth } : {}),
         ...(mappedLibraries.size ? { mappedLibraries: [...mappedLibraries] } : {}),
         ...(this.startupLibraries ? { startupLibraries: this.startupLibraries } : {}),

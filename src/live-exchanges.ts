@@ -54,7 +54,7 @@ export class LiveExchanges {
   private pushBytes = 0;
   private pushThrough: number;
 
-  constructor(private readonly socketPath: string, readonly journal?: LiveExchangeJournal,
+  constructor(private readonly socketPath: string | undefined, readonly journal?: LiveExchangeJournal,
               private readonly lookup = false) {
     this.history = journal?.records ?? [];
     this.pushThrough = this.history.findLast(record => record.pushThrough !== undefined)?.pushThrough ?? 0;
@@ -87,6 +87,9 @@ export class LiveExchanges {
     }
     if (replayOnly || entry.ordinal !== this.history.length)
       throw Error("No recorded external exchange at tick " + entry.tick + ".");
+    if (!this.socketPath)
+      throw Error("The archived external exchange history ends before tick " + entry.tick +
+        ". Restore with the original service and journal to continue.");
     const previous = this.history.at(-1);
     if (previous && BigInt(entry.tick) < BigInt(previous.tick))
       throw Error("The external exchange tick moved backwards.");
@@ -220,6 +223,7 @@ export class LiveExchanges {
   }
 
   private connect() {
+    if (!this.socketPath) throw Error("The external exchange archive is read-only.");
     const socket = createConnection(this.socketPath);
     this.socket = socket;
     let buffer = "";

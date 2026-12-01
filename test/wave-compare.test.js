@@ -486,6 +486,18 @@ test("VCD projects replay shared and independent zero-period conditions", async 
   const trace = await runner.traceInput(project, { difference: 1 }, operation());
   assert.deepEqual(rows(trace.result), rows(reordered));
 
+  rules[1] = "cmpSetCmpOption -time (6ns,8ns) -glitch T";
+  const orderedPoint = await compare(["pulse", "data"]);
+  assert.equal(orderedPoint.complete, true);
+  assert.deepEqual(rows(orderedPoint), [["tb.data", "8000000", "6000000", "8000000"]]);
+  rules[1] = "cmpSetCmpOption -time (4ns,9ns) -glitch T";
+  rules[4] = "cmpSetCmpTrigger SECONDARY -cycle 4ns -delay 0ns -width 0ns";
+  const lateOrderedPoint = await compare(["data"]);
+  assert.equal(lateOrderedPoint.complete, false);
+  assert.match(lateOrderedPoint.issues[0].reason, /multiple periodic strobes requires Verdi nCompare/);
+  rules[1] = "cmpSetCmpOption -time (1ns,9ns) -glitch F";
+  rules[4] = "cmpSetCmpTrigger SECONDARY -cycle 4ns -delay 2ns -width 0ns";
+
   rules[3] = 'cmpSetCmpTrigger GOLDEN -when {"tb.data"}';
   const unbroken = await compare(["data", "clk", "stamp"]);
   assert.deepEqual(unbroken.conditionExhaustions.map(row => [

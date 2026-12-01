@@ -36,11 +36,14 @@ type ViewOptions = {
   query: string;
   allTabs: boolean;
   findings: Finding[];
+  findingPage: number;
+  searchStatus?: string;
   selected?: string;
   synchronize: boolean;
 };
 
 const relationKey = (link: Link) => link.role + " · " + link.relation;
+const findingsPerPage = 100;
 
 export const transactionStreamRelations = ["Parent", "Child", "Predecessor", "Successor"] as const;
 export const transactionRelationHighlights = [
@@ -61,26 +64,22 @@ export function recordedRelationHighlights(names: string[]): TransactionRelation
     .flatMap(name => [`From ${name}` as const, `To ${name}` as const]);
 }
 
-export function linksFor(id: string, relations: Relation[]): Link[] {
-  return relations.flatMap(({ name, master, slave }) => {
-    if (master !== id && slave !== id) return [];
-    const outgoing = master === id;
+export function transactionLinkIndex(relations: Relation[]) {
+  const index = new Map<string, Link[]>();
+  const add = (id: string, link: Link) => {
+    const links = index.get(id);
+    if (links) links.push(link);
+    else index.set(id, [link]);
+  };
+  for (const { name, master, slave } of relations) {
     const relation = name.replaceAll("_", "-");
-    const hierarchical =
-      outgoing &&
-      ["parent-child", "belong-to", "annotate-to"].includes(relation);
-    return [
-      {
-        id: outgoing ? slave : master,
-        relation,
-        name,
-        role:
-          relationRoles.get(relation)?.[outgoing ? 0 : 1] ??
-          (outgoing ? "Slave" : "Master"),
-        hierarchical,
-      },
-    ];
-  });
+    const roles = relationRoles.get(relation);
+    add(master, { id: slave, name, relation, role: roles?.[0] ?? "Slave",
+      hierarchical: ["parent-child", "belong-to", "annotate-to"].includes(relation) });
+    if (master !== slave)
+      add(slave, { id: master, name, relation, role: roles?.[1] ?? "Master", hierarchical: false });
+  }
+  return index;
 }
 
 export async function showTransactionRelations(
@@ -101,7 +100,7 @@ export async function showTransactionRelations(
   const unavailable = new Set<string>();
   const incomplete = new Set<string>();
   const controller = new AbortController();
-  const read = (ids: string[]) =>
+  const read = (ids: string[], operation: AbortSignal) =>
     readVerificationEvents(
       file,
       {
@@ -111,28 +110,28 @@ export async function showTransactionRelations(
         limit: ids.length,
         transactionQuery: ids.length === 1 ? { id: ids[0] } : { ids },
       },
-      AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+      AbortSignal.any([operation, AbortSignal.timeout(30000)]),
     );
 
-  async function load(ids: string[]) {
+  async function load(ids: string[], operation = controller.signal) {
     const pending = [...new Set(ids)].filter(
       (id) => !records.has(id) && !unavailable.has(id),
     );
     for (let start = 0; start < pending.length; start += 512) {
       const batch = pending.slice(start, start + 512);
-      const result = await read(batch);
+      const result = await read(batch, operation).catch(error => {
+        operation.throwIfAborted();
+        if (batch.length !== 1 || !(error instanceof Error) ||
+            !error.message.startsWith("FSDB transaction ID not found or unreadable:")) throw error;
+        unavailable.add(batch[0]);
+      });
+      if (!result) continue;
+      operation.throwIfAborted();
       if (
         batch.length > 1 &&
         !("idBatchApplied" in result && result.idBatchApplied)
       ) {
-        for (const id of batch) {
-          try {
-            await load([id]);
-          } catch (error) {
-            if (controller.signal.aborted) throw error;
-            unavailable.add(id);
-          }
-        }
+        for (const id of batch) await load([id], operation);
         continue;
       }
       const latest = await stat(file, { bigint: true });
@@ -146,6 +145,7 @@ export async function showTransactionRelations(
         throw Error(
           "The FSDB changed. Reopen the relationship navigator to read the new recording.",
         );
+      const links = transactionLinkIndex("relations" in result ? result.relations ?? [] : []);
       for (const event of result.events) {
         if (!event.nativeTransaction) continue;
         const id = event.nativeTransaction.id;
@@ -153,10 +153,7 @@ export async function showTransactionRelations(
           ...event,
           nativeTransaction: event.nativeTransaction,
         });
-        edges.set(
-          id,
-          linksFor(id, "relations" in result ? (result.relations ?? []) : []),
-        );
+        edges.set(id, links.get(id) ?? []);
         if (
           result.truncated ||
           result.invalid ||
@@ -188,10 +185,12 @@ export async function showTransactionRelations(
     query: "",
     allTabs: false,
     findings: [],
+    findingPage: 0,
     synchronize: true,
   };
   let active = 0;
   let busy = false;
+  let search: AbortController | undefined;
   let pendingSelection: string | undefined;
   const tabRoot = (index: number) => tabs[index].history[tabs[index].position];
   const visible = (id: string) =>
@@ -219,19 +218,22 @@ export async function showTransactionRelations(
     for (const id of frontier) current.expanded.add(id);
   }
 
-  async function find(query: string, allTabs: boolean) {
+  async function find(query: string, allTabs: boolean, operation: AbortSignal) {
     const match = query.trim().toLowerCase();
     const findings: Finding[] = [];
-    if (!match) return findings;
+    let partial = false;
+    if (!match) return { findings, partial };
     for (const tab of allTabs ? tabs.map((_, index) => index) : [active]) {
       const root = tabRoot(tab);
       const visited = new Set([root]);
       let layer = [{ id: root, parents: [] as string[], relation: "" }];
       while (layer.length) {
-        await load(layer.map(({ id }) => id));
+        await load(layer.map(({ id }) => id), operation);
+        operation.throwIfAborted();
         const next: typeof layer = [];
         for (const { id, parents, relation } of layer) {
           const record = records.get(id)?.nativeTransaction;
+          partial ||= !record || incomplete.has(id);
           if (!record) continue;
           const values = [
             id,
@@ -257,7 +259,7 @@ export async function showTransactionRelations(
         layer = next;
       }
     }
-    return findings;
+    return { findings, partial };
   }
 
   const render = () => {
@@ -327,6 +329,10 @@ export async function showTransactionRelations(
     },
   );
   const subscription = panel.webview.onDidReceiveMessage(async (message) => {
+    if (message.action === "cancelFind") {
+      search?.abort();
+      return;
+    }
     if (busy || controller.signal.aborted) return;
     const current = tabs[active];
     const { action, id, index } = message;
@@ -338,13 +344,21 @@ export async function showTransactionRelations(
       } else if (action === "find" && typeof message.query === "string") {
         const query = message.query;
         const allTabs = message.allTabs === true;
-        const findings = await find(query, allTabs);
-        Object.assign(options, {
-          query,
-          allTabs,
-          findings,
-          selected: undefined,
-        });
+        const operation = search = new AbortController();
+        try {
+          const { findings, partial } = await find(query, allTabs,
+            AbortSignal.any([controller.signal, operation.signal]));
+          Object.assign(options, { query, allTabs, findings, findingPage: 0, selected: undefined,
+            searchStatus: partial ? "Some related records could not be searched." : undefined });
+        } catch (error) {
+          if (!operation.signal.aborted) throw error;
+          options.searchStatus = "Search canceled.";
+        } finally {
+          search = undefined;
+        }
+      } else if (action === "findPage" && Number.isInteger(index) && index >= 0 &&
+          index * findingsPerPage < options.findings.length) {
+        options.findingPage = index;
       } else if (
         action === "finding" &&
         Number.isInteger(index) &&
@@ -372,6 +386,7 @@ export async function showTransactionRelations(
         options.showOther = message.showOther === true;
         options.query = "";
         options.findings = [];
+        options.searchStatus = undefined;
         options.selected = undefined;
       } else if (action === "expandLevel") await expandLevel();
       else if (action === "switch" && Number.isInteger(index) && tabs[index])
@@ -435,6 +450,7 @@ export async function showTransactionRelations(
         options.findings = [];
         options.query = "";
         options.selected = undefined;
+        options.searchStatus = undefined;
       }
       if (
         ["root", "tab", "switch", "back", "forward"].includes(action) &&
@@ -504,6 +520,8 @@ function relationView(
     ...new Set([...edges.values()].flatMap((links) => links.map(relationKey))),
   ].sort();
   const columnNames = [...options.columns];
+  const firstFinding = options.findingPage * findingsPerPage;
+  const lastFinding = Math.min(firstFinding + findingsPerPage, options.findings.length);
   function renderNode(id: string, link?: Link): string {
     const event = records.get(id);
     const title = escape(label(id) + " · #" + id);
@@ -618,15 +636,23 @@ function relationView(
       <input name="query" type="search" aria-label="Find transaction or attribute" placeholder="Find transaction or attribute" value="${escape(options.query)}">
       ${check("allTabs", "yes", options.allTabs, "All tabs")}
       <button type="submit">Find</button>
+      <button type="button" id="cancelFind" hidden>Cancel search</button>
     </form>
+    ${options.searchStatus ? `<p role="status">${options.searchStatus}</p>` : ""}
     ${
       options.query.trim()
         ? `<section class="findings" aria-label="Search results">
       <p>${options.findings.length ? options.findings.length + " matches" : "No matches"}</p>
+      ${options.findings.length > findingsPerPage ? `<nav aria-label="Search pages">
+        <button type="button" data-action="findPage" data-index="${options.findingPage - 1}" ${firstFinding === 0 ? "disabled" : ""}>Previous matches</button>
+        <span>${firstFinding + 1}–${lastFinding}</span>
+        <button type="button" data-action="findPage" data-index="${options.findingPage + 1}" ${lastFinding === options.findings.length ? "disabled" : ""}>Next matches</button>
+      </nav>` : ""}
       ${options.findings
+        .slice(firstFinding, lastFinding)
         .map(
           ({ id, tab }, index) => `<button type="button" data-action="finding"
-        data-index="${index}">${escape(label(id) + " · #" + id + " · " + label(tabs[tab]))}</button>`,
+        data-index="${firstFinding + index}">${escape(label(id) + " · #" + id + " · " + label(tabs[tab]))}</button>`,
         )
         .join("")}
     </section>`
@@ -658,6 +684,7 @@ function relationView(
     }
     <script nonce="${nonce}">
       const host = acquireVsCodeApi();
+      const cancelFind = document.getElementById('cancelFind');
       let busy = false;
       function send(message) {
         if (busy) return;
@@ -672,8 +699,15 @@ function relationView(
         send({ action:'synchronize', enabled:event.target.checked }));
       document.getElementById('find').addEventListener('submit', event => {
         event.preventDefault();
+        if (busy) return;
         const data = new FormData(event.target);
+        cancelFind.hidden = false;
+        cancelFind.disabled = false;
         send({ action:'find', query:data.get('query'), allTabs:data.has('allTabs') });
+      });
+      cancelFind.addEventListener('click', () => {
+        cancelFind.disabled = true;
+        host.postMessage({ action:'cancelFind' });
       });
       document.getElementById('visibility').addEventListener('submit', event => {
         event.preventDefault();
@@ -682,6 +716,11 @@ function relationView(
         send({ action:'visibility', hiddenRelations, columns:data.getAll('column'), showOther:data.has('showOther') });
       });
       document.querySelector('[aria-current=true]')?.scrollIntoView({ block:'nearest' });
-      addEventListener('message', event => { if (event.data.ready) busy = false; });
+      addEventListener('message', event => {
+        if (event.data.ready) {
+          busy = false;
+          cancelFind.hidden = true;
+        }
+      });
     </script></body></html>`;
 }

@@ -96,7 +96,7 @@ interface WaveRead {
   block: Block;
 }
 
-let meta: Metadata & { liveSignalList?: boolean },
+let meta: Metadata & { live?: boolean; liveSignalList?: boolean },
   chosen: Signal[] = [],
   data: Record<string, WaveRead> = {},
   active = 0,
@@ -661,23 +661,30 @@ function publishRtlCursor() {
 let projectSignature: string | undefined;
 let projectDirty = false;
 let projectTimer: number | undefined;
+let liveEditRevision = 0;
 const signatureOf = (view: WaveState) =>
   JSON.stringify({ ...view, scrollTop: undefined });
-function publishProjectState(baseline = false) {
+function publishProjectState(baseline = false, transient = false) {
   if (projectTimer !== undefined) clearTimeout(projectTimer);
   projectTimer = undefined;
   const view = snapshot();
   const signature = signatureOf(view);
   if (!baseline && signature === projectSignature) return;
   projectSignature = signature;
-  projectDirty = !baseline;
-  vscode.postMessage({ type: "projectState", view, baseline });
+  if (!transient) {
+    projectDirty = !baseline;
+    if (meta?.live && !baseline) liveEditRevision++;
+  }
+  vscode.postMessage({
+    type: "projectState", view, baseline, transient,
+    editRevision: meta?.live ? liveEditRevision : undefined,
+  });
 }
 let cursorValues = {},
   cursorFlight = null,
   cursorSequence = 0;
 let dockSelectionSignature = "";
-function persist() {
+function persist(transient = false) {
   publishRtlCursor();
   const selection = {
     active: chosen[active] ? key(chosen[active]) : undefined,
@@ -690,7 +697,8 @@ function persist() {
     vscode.postMessage({ type: "dockSelection", ...selection });
   }
   if (projectSignature !== undefined) {
-    if (!projectDirty || document.body.dataset.dock) publishProjectState();
+    if (transient) publishProjectState(false, true);
+    else if (!projectDirty || document.body.dataset.dock) publishProjectState();
     else projectTimer ??= window.setTimeout(publishProjectState, 100);
   }
   clearTimeout(persistTimer);
@@ -1023,7 +1031,11 @@ function rebuildRows() {
     );
   window.waveWorkflow?.groupsChanged();
 }
-function expandBus(signals = selectedSignals(), bitLayouts?: Map<string, import("../shared/live-wave").LiveSignalBit[]>) {
+function expandBus(
+  signals = selectedSignals(),
+  bitLayouts?: Map<string, import("../shared/live-wave").LiveSignalBit[]>,
+  refresh = true,
+) {
   let remaining = MAX_SIGNALS - chosen.length;
   const fresh = [];
   const existing = new Set(chosen.map(key));
@@ -1063,7 +1075,7 @@ function expandBus(signals = selectedSignals(), bitLayouts?: Map<string, import(
     expandedBuses.add(parent);
   }
   chosen.push(...fresh);
-  request();
+  if (refresh) request();
 }
 function collapseBus(signals = selectedSignals()) {
   for (const s of signals) {
@@ -1579,18 +1591,21 @@ function showLiveState(state?: string, timeSlotEntry?: string, signalChangeTick?
     : "";
 }
 function followLiveEnd(previous: bigint) {
-  if (!liveFollow.checked) return;
+  if (!liveFollow.checked) return false;
   const latest = BigInt(meta.end);
   const first = BigInt(meta.start);
+  const [oldStart, oldEnd, oldCursor] = [windowStart, windowEnd, cursorA];
   const width = windowEnd - windowStart;
   const wasFullRange = windowStart === first && windowEnd >= previous;
   cursorA = waveTick(latest);
   setAbsoluteWindow(wasFullRange ? first : latest - width, latest, false, false);
   publishRtlCursor();
+  return oldStart !== windowStart || oldEnd !== windowEnd || oldCursor !== cursorA;
 }
 liveFollow.onchange = () => {
   if (!meta) return;
-  followLiveEnd(BigInt(meta.end));
+  if (projectTimer !== undefined) publishProjectState();
+  if (followLiveEnd(BigInt(meta.end))) persist(true);
   render();
 };
 let viewportReadTimer = 0;
@@ -2233,11 +2248,7 @@ function applyLiveSignalLayout(layout: {
     else collapsedGroups.delete(id);
   }
   active = Math.max(0, chosen.findIndex(signal => key(signal) === selected));
-  if (open.length) expandBus(open, bitLayouts);
-  else {
-    rebuildRows();
-    persist();
-  }
+  if (open.length) expandBus(open, bitLayouts, false);
 }
 
 function render() {
@@ -3570,6 +3581,8 @@ window.addEventListener("message", async (e) => {
     const previous = BigInt(meta.end);
     const latest = parseWaveTick(msg.end);
     if (latest === undefined || latest < previous) return;
+    // Deliver pending user edits before applying simulation-driven view changes.
+    if (projectTimer !== undefined) publishProjectState();
     meta = { ...meta, end: msg.end };
     if (msg.added?.length) {
       meta.total = msg.total;
@@ -3579,9 +3592,10 @@ window.addEventListener("message", async (e) => {
       catalog.revision = ++searchRequest;
       catalog.total = catalog.query ? 0 : meta.total;
       renderTree();
-      await uiAction("addSignals", { signals: msg.added });
+      addSignals(msg.added);
     }
     if (msg.liveLayout) applyLiveSignalLayout(msg.liveLayout);
+    if (msg.added?.length || msg.liveLayout) rebuildRows();
     showLiveState(msg.state, msg.timeSlotEntry, msg.signalChangeTick);
     if (msg.changed) {
       for (const [id, read] of Object.entries(data))
@@ -3605,7 +3619,8 @@ window.addEventListener("message", async (e) => {
         }
       }
     }
-    followLiveEnd(previous);
+    const followed = followLiveEnd(previous);
+    if (followed || latest !== previous || msg.added?.length || msg.liveLayout) persist(true);
     render();
   } else if (msg.type === "dockVisibility") {
     document.body.classList.toggle("wave-docked", msg.docked);
@@ -3647,7 +3662,7 @@ window.addEventListener("message", async (e) => {
           : msg.view,
       );
     if (msg.live) {
-      followLiveEnd(BigInt(meta.end));
+      if (followLiveEnd(BigInt(meta.end))) persist(true);
       render();
     }
   } else if (msg.type === "ui") {
@@ -3758,8 +3773,12 @@ window.addEventListener("message", async (e) => {
     $("tracks").scrollTop = saved.scrollTop || 0;
     scheduleViewport();
   } else if (msg.type === "projectSaved") {
-    if (signatureOf(snapshot()) === signatureOf(msg.view)) {
+    const current = signatureOf(snapshot());
+    if (current === signatureOf(msg.view)) {
       publishProjectState(true);
+    } else if (meta?.live && msg.editRevision === liveEditRevision && current === projectSignature) {
+      // Only automatic updates have arrived since the saved snapshot.
+      projectDirty = false;
     } else {
       projectSignature = signatureOf(msg.view);
       projectTimer ??= window.setTimeout(publishProjectState, 100);
@@ -3865,6 +3884,34 @@ function viewportTick(value: number) {
   return waveTick(tick < first ? first : tick > last ? last : tick);
 }
 
+function addSignals(signals: Signal[], clear = false) {
+  if (clear) {
+    expandedBuses.clear();
+    groupParents.clear();
+    groupOrder = [];
+    activeGroup = "";
+    collapsedGroups.clear();
+  }
+  const next = clear ? [] : [...chosen];
+  const keys = new Set(next.map(key));
+  let lastAdded: number | undefined;
+  for (const signal of signals) {
+    const signalKey = key(signal);
+    if (keys.has(signalKey)) continue;
+    lastAdded = next.length;
+    next.push({ ...signal, group: signal.group ?? (activeGroup || undefined) });
+    keys.add(signalKey);
+  }
+  if (next.length > MAX_SIGNALS)
+    throw new Error(localize("已达到 100000 个已添加信号的会话上限"));
+  chosen = next;
+  if (lastAdded !== undefined || clear) {
+    active = lastAdded ?? 0;
+    selectedKeys = new Set(chosen[active] ? [key(chosen[active])] : []);
+    activateSignalGroup(chosen[active]);
+  }
+}
+
 function snapshot(): WaveState & { chosen: Signal[] } {
   return {
     virtualDefinitions,
@@ -3902,6 +3949,10 @@ function snapshot(): WaveState & { chosen: Signal[] } {
 }
 async function uiAction(name, p) {
   if (name === "snapshot") return snapshot();
+  if (name === "projectSnapshot") {
+    if (projectTimer !== undefined) publishProjectState();
+    return { view: snapshot(), editRevision: meta?.live ? liveEditRevision : undefined };
+  }
   if (name === "addUvmSequenceTracks") {
     uvmSequenceTracks = mergeUvmSequenceTracks(uvmSequenceTracks, readUvmSequenceTracks(p.tracks));
     publishProjectState();
@@ -4102,37 +4153,7 @@ async function uiAction(name, p) {
     return 1;
   }
   if (name === "addSignals") {
-    if (p.clear) {
-      expandedBuses.clear();
-      groupParents.clear();
-      groupOrder = [];
-      activeGroup = "";
-      collapsedGroups.clear();
-    }
-    const next = p.clear ? [] : [...chosen],
-      indices = new Map(next.map((signal, index) => [key(signal), index]));
-    let lastAdded: number | undefined;
-    const targetGroup = activeGroup;
-    for (const signal of p.signals) {
-      const index = indices.get(key(signal));
-      if (index === undefined) {
-        const entry = {
-          ...signal,
-          group: signal.group ?? (targetGroup || undefined),
-        };
-        lastAdded = next.length;
-        next.push(entry);
-        indices.set(key(entry), lastAdded);
-      }
-    }
-    if (next.length > MAX_SIGNALS)
-      throw new Error(localize("已达到 100000 个已添加信号的会话上限"));
-    chosen = next;
-    if (lastAdded !== undefined || p.clear) {
-      active = lastAdded ?? 0;
-      selectedKeys = new Set(chosen[active] ? [key(chosen[active])] : []);
-      activateSignalGroup(chosen[active]);
-    }
+    addSignals(p.signals, p.clear);
     request();
     return 1;
   }

@@ -351,6 +351,7 @@ function createWaveEditor(
           }
         } else if (msg.type === "projectState" && msg.view) {
           document.view = msg.view;
+          if (liveCapture) document.editRevision = msg.editRevision;
           viewer.transactionTimeListeners?.forEach(listener => listener());
           actions.syncProtocolBindings?.(viewer, msg.view);
           if (!msg.baseline)
@@ -362,7 +363,7 @@ function createWaveEditor(
           updateSidebarTags(viewer, document.view);
           if (msg.baseline) {
             if (!document.dirty) document.savedView = document.view;
-          } else {
+          } else if (!liveCapture || !msg.transient) {
             document.dirty = true;
             projectChanges.fire({ document });
           }

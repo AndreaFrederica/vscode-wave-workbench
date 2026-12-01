@@ -511,6 +511,12 @@ C 代码通过 VPI 立即修改集合时，可在每次写入成功后调用 `wa
 
 在标准 `launch.json` 中使用 `"type": "wave-workbench-live"`、`"request": "launch"` 和 `"backend": "vcs-ucli"`，将 `program` 指向带反向调试选项的 `simv`。启动后可用 VS Code 的反向单步和反向继续，用 **VCS Simulation Checkpoints** 创建、查看及恢复检查点，也可从 RTL 源码位置执行 **Reverse Simulation to Source Line**。
 
+迁移 VCS Workbench 检查点时，带上 `.wwvcscheckpoint` 完整目录、`simv`、`simv.daidir` 及声明的输入。恢复配置设置新的 `program`、`cwd`、`checkpointPath` 和 `"relocateCheckpoint": true`。新归档按原相对路径校验 `cwd` 内的输入和 `simv.daidir` 内的共享库，目录外的依赖仍按原绝对路径校验。新旧目录使用相同的 VCS 版本和仿真参数。旧归档缺少迁移元数据时，其依赖按记录的原路径校验。 [迁移验收](VERDI_GAP_TODO.md#长期对齐批次-900)
+
+如在单独目录保存 RTL，迁移时在保存和恢复配置里分别声明对应的 `sourceDirectory`。该路径默认为仿真 `cwd`。迁移会按相对路径把调用栈、源码断点和反向源码定位对应到新目录，同时向 VCS 发送原编译路径。断点计数沿用归档中的编译位置。把需要校验内容的 RTL 加入 `stimulusFiles`，Workbench 会在恢复时以及绑定迁移后断点时核对文件。 [源码迁移验收](VERDI_GAP_TODO.md#长期对齐批次-901)
+
+RTL、TB 和库位于不同目录时，`vcs-ucli` 的 `sourcePathMappings` 可同时声明多个原编译目录及其本地对应目录。键使用绝对编译路径，值可以相对于 VS Code 工作区。Workbench 匹配最具体的目录，使用映射后的路径核对已声明的源码输入，并拒绝指向同一目标目录的多条反向映射。再次保存检查点会保存当前映射，恢复配置可以按原编译目录覆盖映射。 [多目录验收](VERDI_GAP_TODO.md#长期对齐批次-902)
+
 在 VCS 启动配置中启用 `"vcsUndoHistory": true` 后，从命令面板调用 **Undo Last Simulation Command** 和 **Redo Last Simulation Command**。Workbench 用 VCS 原生检查点保留当前会话最近八次移动及对应断点状态，同一 tick 内也能回到已保存的不同位置。开启此功能会保留可前向恢复的 VCS 检查点。撤销后执行新的仿真移动，会从当前位置记录新分支。正向运行可能先停在 VCS 报告的旧 active point。 保存仿真检查点时会同时保存撤销和重做位置。恢复配置继续启用 `vcsUndoHistory`，即可从保存时的位置使用两侧仍可恢复的记录。
 
 从实时求解器继续、回退或恢复检查点时，VCS 会为退出求解器自动保存内部检查点。接近原生容量时，Workbench 临时留出一个位置，并在操作完成后释放本次退出求解器生成的内部检查点。VCS 的 active point 仍可在检查点列表中恢复。接近容量时存盘也会暂时留出一个位置，供原生归档生成恢复锚点。归档写入后会释放锚点占用的实时位置。
@@ -632,11 +638,13 @@ Verilator harness 同时声明 `timeSlotEntryBreakpoints: true` 时，项目中�
 
 启用 `reverseReplay` 的 Verilator 会话也可以在活动语句入口保存。Workbench 从保留的槽末检查点重放到前一已完成槽，将模型、语句序号和本槽的 Deposit 一起写入档案。用 `checkpointPath` 重开时，Workbench 按原顺序重建语句事件和 Deposit，并核对执行序列、采样、调用栈和局部变量。重开后的反向调试从已存的语句开始，运行期间需要保留检查点目录。 [语句检查点验收](VERDI_GAP_TODO.md#长期对齐批次-892)
 
-在启用 `reverseReplay` 的 Verilator 启动配置中设置 `"persistReplayHistory": true`，保存检查点时会同时保存已有的波形、语句记录、编辑和断点历史。用 `checkpointPath` 和 `reverseReplay` 重开后，可反向越过保存点，回到档案中的会话起点。源码和函数断点在启动时重新绑定同一定义后恢复历史命中。归档应保留完整目录，包含 `replay.jsonl.gz` 和 `replay-anchor`，早期档案中的 `replay.jsonl` 也可读取。外部服务会话恢复时仍使用原来的交换日志及套接字配置。 [反向历史验收](VERDI_GAP_TODO.md#长期对齐批次-893) · [压缩和服务验收](VERDI_GAP_TODO.md#长期对齐批次-894)
+在启用 `reverseReplay` 的 Verilator 启动配置中设置 `"persistReplayHistory": true`，保存检查点时会同时保存已有的波形、语句记录、编辑和断点历史。用 `checkpointPath` 和 `reverseReplay` 重开后，可反向越过保存点，回到档案中的会话起点。源码和函数断点在启动时重新绑定同一定义后恢复历史命中。归档应保留完整目录，包含 `replay.jsonl.gz` 和 `replay-anchor`，早期档案中的 `replay.jsonl` 也可读取。 [反向历史验收](VERDI_GAP_TODO.md#长期对齐批次-893) · [压缩和服务验收](VERDI_GAP_TODO.md#长期对齐批次-894)
 
 启用历史归档后，保存时还会将当前保留的最多八个中间检查点写入 `replay-checkpoints`。这些检查点按 `replayCheckpointInterval` 生成。重开后，反向调试从能复核目标的最近检查点开始。有更早的断点条件证据需要核对时，会选择该证据之前的检查点。反向后另存分支，新档案包含分支仍可到达的检查点。 [中间检查点验收](VERDI_GAP_TODO.md#长期对齐批次-895)
 
 启用历史归档的 Verilator 调试会将超出 2,048 条内存事件缓冲的执行记录和语句采样分块写入磁盘。保存时，这些记录随压缩档案保存。重开后可从早期源码断点恢复语句位置及相关 Deposit。旧档案仍按原有的事件覆盖范围回放。 [长语句记录验收](VERDI_GAP_TODO.md#长期对齐批次-896)
+
+将 Verilator 工程移到新目录后，可在标准 `launch.json` 设置新的 `cwd`、`program`、`checkpointPath` 和 `"relocateCheckpoint": true`。同一可执行文件可以位于新路径。原 `cwd` 下的 `stimulusFiles` 按原相对位置核对内容，目录外的文件继续按原绝对路径核对。所有 plusargs 仍须一致，因此要随工程迁移的文件应使用相对参数。原目录下的源码位置会映射到新 `cwd`，源码断点仍校验执行记录里的摘要。此选项适用于能通过相对路径重新打开依赖的检查点驱动。 [工程迁移验收](VERDI_GAP_TODO.md#长期对齐批次-899)
 
 关联数组使用 `depositAssociative` 将各叶路径映射到其一位只读存在采样。暂停时选择数组后可输入 `[-3]` 或 `["a.b x]"][3:0]`。harness 登记字符串路径时使用 JSON 字符串转义，并将空白、点号、方括号和非 ASCII 字符写成小写的 `\uXXXX` 转义，方便命令和波形记录保留同一个键。定时操作沿用提交时解析的键，在该槽开始时按存在位检查键是否可写。 [关联数组验收](VERDI_GAP_TODO.md#长期对齐批次-873)
 
@@ -666,7 +674,9 @@ harness 在槽末的 `stringKeySamples` 中将 HDL 字符串路径映射到 `val
 
 Workbench 在调试进程外保留交换记录。验证候选进程和重复经过已执行时间槽时，按 tick、序号和请求内容复用回复。继续到第一条新请求时才向服务发送下一笔交换。空闲连接关闭后，新请求会建立连接。若服务在发送请求后断开，或 4 秒内没有返回完整回复，会以结果未知结束该运行。该接口覆盖经驱动接入的同步请求和回复。[交换接口](native/verilator_external_exchange.h) · [DPI 驱动示例](test/fixtures/trace/verilator_external_replay.cc)
 
-要跨 VS Code 会话恢复，请在首次启动时配置 `"externalExchangeJournal": "exchange-log"`，路径相对于 `cwd` 并指向一个新目录。用 **Wave Workbench: Save Simulation Checkpoint** 保存暂停点。恢复时在启动项中加入 `checkpointPath`，并使用原来的套接字和交换日志。即使原会话在保存后继续运行，恢复进程也能复用日志中后来写入的回复。Workbench 在发送前为序号创建独占占位记录，并在回复交给仿真前持久化请求和回复。服务端可从每笔新增请求读取稳定的 `journalId` 与 `ordinal`。若宿主重启时只找到占位记录，恢复进程仍可回放已完成的前缀，到该笔请求时以结果未知停止。未配置日志的会话使用内存记录和自动检查点。
+要跨 VS Code 会话恢复，请在首次启动时配置 `"externalExchangeJournal": "exchange-log"`，路径相对于 `cwd` 并指向一个新目录。用 **Wave Workbench: Save Simulation Checkpoint** 保存暂停点。带持久交换日志的检查点包含 `external-exchanges.jsonl.gz`，其中保存当前会话已知的完整请求、回复和推送批次。离线恢复时设置 `checkpointPath`，省略套接字与交换日志选项。更换仿真 `cwd` 时可使用 `relocateCheckpoint` 校验移后的输入。启用历史归档时，可反向回放到原会话起点。仿真到达归档边界后的第一笔交换时会提示需要原服务和日志。
+
+要在线继续或读取保存之后才写入的回复，请使用原来的套接字和交换日志。旧检查点也使用此方式。Workbench 在发送前为序号创建独占占位记录，并在回复交给仿真前持久化请求和回复。服务端可从每笔新增请求读取稳定的 `journalId` 与 `ordinal`。若宿主重启时只找到占位记录，恢复进程仍可回放已完成的前缀，到该笔请求时以结果未知停止。未配置日志的会话使用内存记录和自动检查点。 [离线恢复验收](VERDI_GAP_TODO.md#长期对齐批次-898)
 
 服务端支持按 `journalId` 和 `ordinal` 读取已完成交换时，可在启动项设置 `"externalExchangeLookup": true`。Workbench 遇到有占位记录的序号，会发送仅含 `lookup: true`、`journalId` 和 `ordinal` 的只读查询。服务端已持久保存原交易时，返回 `lookup: "completed"`，原始 `journalId`、`ordinal`、`tick`、`request` 和 `response`。若尚无已完成记录，返回 `lookup: "unknown"` 及原查询标识。Workbench 校验标识、tick 和请求字节，持久化回复后继续仿真。服务报告未知、回复不匹配或超时时，仿真保留交换记录并停在该请求处。已完成的本地记录可直接用于后续回放。
 

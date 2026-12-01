@@ -94,6 +94,11 @@
                 "type": "string",
                 "description": "Restore a Workbench checkpoint directory or, with vcs-ucli, a standalone VCS UCLI state file."
               },
+              "relocateCheckpoint": {
+                "type": "boolean",
+                "default": false,
+                "description": "Restore a Wave Workbench Verilator or VCS UCLI checkpoint archive in a relocated cwd with verified executable and stimulus contents."
+              },
               "vcsKeepFuture": {
                 "type": "boolean",
                 "default": false,
@@ -189,7 +194,7 @@
               },
               "externalExchangeJournal": {
                 "type": "string",
-                "description": "Directory for durable external exchanges. Choose a new directory for the first launch and reuse it with checkpointPath."
+                "description": "Directory for durable external exchanges. Choose a new directory for the first launch and reuse it for online recovery. For offline recovery of a bundled checkpoint, omit the service and journal settings."
               },
               "externalExchangeLookup": {
                 "type": "boolean",
@@ -268,6 +273,11 @@
               "sourceDirectory": {
                 "type": "string",
                 "description": "Simulator build directory for relative statement source paths."
+              },
+              "sourcePathMappings": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "VCS UCLI mappings from absolute compiled source directories to local directories. The most specific directory applies."
               },
               "verilatorTree": {
                 "type": "string",

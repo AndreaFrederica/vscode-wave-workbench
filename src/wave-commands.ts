@@ -58,7 +58,7 @@ import {
 } from "./wave-transaction-table";
 import { compareTransactions } from "./wave-transaction-compare";
 import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
-import { linksFor, showTransactionRelations } from "./wave-transaction-relations";
+import { showTransactionRelations, transactionLinkIndex } from "./wave-transaction-relations";
 import { onTransactionSelected, resolveProtocolSelection, selectTransaction, transactionRecording, type ProtocolSelection, type TransactionSelection } from "./wave-transaction-selection";
 import {
   prepareVirtualStream, showTransactionTimeline, virtualStreamClock, virtualStreamScope,
@@ -1454,7 +1454,7 @@ export function registerWaveCommands(
           assertCurrent();
           const operation = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
           const records = new Map<string, VerificationEvent>();
-          const links = new Map<string, ReturnType<typeof linksFor>>();
+          const links: ReturnType<typeof transactionLinkIndex> = new Map();
           const attempted = new Set<string>();
           let incomplete = false;
           const read = (ids: string[]) => readVerificationEvents(filename, {
@@ -1464,12 +1464,12 @@ export function registerWaveCommands(
           const collect = (result: Awaited<ReturnType<typeof read>>, requested: string[]) => {
             incomplete ||= Boolean(result.truncated || result.invalid || result.coverage?.finalized === false);
             const expected = new Set(requested);
-            const relations = "relations" in result ? result.relations ?? [] : [];
+            const batchLinks = transactionLinkIndex("relations" in result ? result.relations ?? [] : []);
             for (const event of result.events) {
               const native = event.nativeTransaction;
               if (!native?.stream || !expected.delete(native.id)) continue;
               records.set(native.id, event);
-              links.set(native.id, linksFor(native.id, relations));
+              links.set(native.id, batchLinks.get(native.id) ?? []);
             }
             incomplete ||= expected.size > 0;
           };

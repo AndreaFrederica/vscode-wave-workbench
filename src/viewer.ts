@@ -22,6 +22,8 @@ import type { ProtocolSelection } from "./wave-transaction-selection";
 export interface WaveDocument extends vscode.CustomDocument {
   view?: WaveState;
   savedView?: WaveState;
+  editRevision?: number;
+  savedEditRevision?: number;
   projectPath?: string;
   savedKdb?: string;
   savedDesignView?: DesignView;

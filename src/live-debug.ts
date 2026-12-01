@@ -26,7 +26,7 @@ import { parseAssertionExpression } from "./assertion-expression";
 import { evaluateTraceValue, type TraceOperand } from "./rtl-trace-values";
 import { canonicalStringKey, constantLiveInteger, decodeLiveStringSample, liveUnpackedOperands, type LiveCollectionSamples } from "./live-unpacked-operands";
 import { readWaveProject } from "./project";
-import { replayHistoryFilename, type ReplayCheckpointIdentity } from "./live-checkpoint";
+import { relocateLivePath, replayHistoryFilename, type ReplayCheckpointIdentity } from "./live-checkpoint";
 import { VcsDebugSession, type VcsWaveRestartState } from "./vcs-debug";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 import { VerilatorDesign, verilatorTreeFile } from "./verilator";
@@ -520,6 +520,13 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         args.externalExchangeLookup !== undefined || args.externalPushResume !== undefined) &&
         (attach || (args.backend && args.backend !== "harness")))
       throw Error("Configure externalServiceSocket when launching a Verilator harness.");
+    if (args.relocateCheckpoint !== undefined &&
+        (typeof args.relocateCheckpoint !== "boolean" ||
+          (args.relocateCheckpoint && (attach || !args.checkpointPath ||
+            (args.backend && args.backend !== "harness" && args.backend !== "vcs-ucli")))))
+      throw Error("Set relocateCheckpoint with checkpointPath when launching a Verilator harness or VCS UCLI.");
+    if (args.sourcePathMappings !== undefined && (attach || args.backend !== "vcs-ucli"))
+      throw Error("Set sourcePathMappings when launching VCS UCLI.");
     if (args.reverseReplay !== undefined && typeof args.reverseReplay !== "boolean")
       throw Error("Set reverseReplay to true or false.");
     if (args.breakpointCollectionReads !== undefined && (typeof args.breakpointCollectionReads !== "boolean" ||
@@ -623,6 +630,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
             : this.resolve(args.cwd, "cwd"),
         plusargs: args.plusargs,
         stimulusFiles: args.stimulusFiles,
+        relocateCheckpoint: args.relocateCheckpoint,
         externalServiceSocket: args.externalServiceSocket,
         externalExchangeJournal: args.externalExchangeJournal,
         externalExchangeLookup: args.externalExchangeLookup,
@@ -703,6 +711,13 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       return;
     }
     this.session = session;
+    if (session.sourceWorkingDirectory && this.source) {
+      const cwd = session.runtimeInputs().workingDirectory;
+      for (const [id, site] of this.source) {
+        const file = relocateLivePath(site.file, session.sourceWorkingDirectory, cwd);
+        if (file !== site.file) this.source.set(id, { ...site, file });
+      }
+    }
     if (session.restoredBreakpoints?.breakpointCounts) {
       const status = session.status();
       this.restoredBreakpointCounts = {
@@ -1270,7 +1285,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
   }
 
   private async bindProjectSourceBreakpoint(session: LiveTraceSession, point: SourceSimulationBreakpoint, id: number) {
-    const filename = this.resolveStatementSource(point.file);
+    const filename = this.resolveStatementSource(point.file, false);
     const resolved = await realpath(filename).catch(() => filename);
     const label = filename + ":" + point.line;
     if (point.macro) throw Error("Macro-position breakpoints require the VCS UCLI backend at " + label);
@@ -1309,7 +1324,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     const digest = session.backend === "harness"
       ? await waveformHash(resolved).catch(() => undefined) : undefined;
     const counter = this.breakpointCounter(hitCondition, digest
-      ? ["project-source", { ...point, file: resolved }, digest, kind, interactive, sites.map(site => site.id).sort()]
+      ? ["project-source", { ...point, file: this.sourceBreakpointIdentity(resolved) },
+        digest, kind, interactive, sites.map(site => site.id).sort()]
       : undefined);
     const binding: DebugBinding = { id, ...counter, matches: (snapshot, event, locals, readMissing) => {
       if (point.instance && event?.instance !== point.instance) return false;
@@ -1438,12 +1454,18 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     return hit;
   }
 
-  private resolveStatementSource(filename: string) {
-    if (path.isAbsolute(filename)) return path.normalize(filename);
+  private resolveStatementSource(filename: string, recorded = true) {
+    const session = this.session;
+    if (path.isAbsolute(filename)) {
+      const original = session?.sourceWorkingDirectory;
+      return recorded && original
+        ? relocateLivePath(filename, original, session.runtimeInputs().workingDirectory)
+        : path.normalize(filename);
+    }
     const cached = this.resolvedSources.get(filename);
     if (cached) return cached;
     const cwd =
-      this.session?.runtimeInputs().workingDirectory ?? this.host.root;
+      session?.runtimeInputs().workingDirectory ?? this.host.root;
     const runtime = path.resolve(cwd, filename);
     const executable =
       this.executableDirectory &&
@@ -1455,6 +1477,13 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         : executable;
     this.resolvedSources.set(filename, result);
     return result;
+  }
+
+  private sourceBreakpointIdentity(filename: string) {
+    const session = this.session;
+    return session?.sourceWorkingDirectory
+      ? relocateLivePath(filename, session.runtimeInputs().workingDirectory, session.sourceWorkingDirectory)
+      : filename;
   }
 
   private evaluateBreakpoint(
@@ -1618,7 +1647,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
             : undefined;
           const fallback = predicates ? undefined : compile();
           const counter = this.breakpointCounter(hitCondition, digest
-            ? ["source", resolved, digest, kind, interactive, sites?.toSorted(), line, column, condition, hitCondition, logMessage]
+            ? ["source", this.sourceBreakpointIdentity(resolved), digest, kind, interactive,
+              sites?.toSorted(), line, column, condition, hitCondition, logMessage]
             : undefined);
           binding = { id, logMessage, ...counter,
             matches: (snapshot, event, locals, readMissing) => {

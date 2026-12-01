@@ -649,7 +649,7 @@ test("Verilator reopens a reverse archive with a durable external exchange journ
     await fs.rm(root, { recursive: true, force: true });
   });
   const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
-  async function open(checkpointPath) {
+  async function open(checkpointPath, online = true, cwd = root) {
     close();
     debug = new AutomationDebugger({
       root, active: () => session,
@@ -658,8 +658,9 @@ test("Verilator reopens a reverse archive with a durable external exchange journ
       stop: value => value.dispose(),
     });
     await request("launch", {
-      program, cwd: root, externalServiceSocket: "live.sock", externalExchangeJournal: "journal",
-      checkpointPath, reverseReplay: true, persistReplayHistory: true, replayCheckpointInterval: 4,
+      program, cwd, ...(online && { externalServiceSocket: "live.sock", externalExchangeJournal: "journal" }),
+      checkpointPath, relocateCheckpoint: cwd !== root, reverseReplay: true,
+      persistReplayHistory: true, replayCheckpointInterval: 4,
     });
     await request("setFunctionBreakpoints", { breakpoints: ["9", "19", "21"].map(tick => ({ name: "$tick == " + tick })) });
     await request("configurationDone");
@@ -707,6 +708,42 @@ test("Verilator reopens a reverse archive with a durable external exchange journ
   const { snapshot: extended } = await stop("continue", "21");
   assert.equal(extended.nextExternalOrdinal, 12);
   assert.deepEqual(service.requests.map(entry => entry.ordinal), Array.from({ length: 12 }, (_, index) => index));
+
+  const review = path.join(root, "review");
+  await fs.mkdir(review);
+  const moved = path.join(review, "archive.wwcheckpoint");
+  await fs.rename(path.join(root, "archive.wwcheckpoint"), moved);
+  close();
+  await fs.rename(path.join(root, "journal"), path.join(root, "original-journal"));
+  const archived = path.join(moved, "external-exchanges.jsonl.gz");
+  assert.equal((await fs.stat(archived)).mode & 0o777, 0o600);
+  const bytes = await fs.readFile(archived);
+  const { gunzipSync, gzipSync } = require("node:zlib");
+  const records = gunzipSync(bytes).toString().trimEnd().split("\n");
+  const lastExchange = JSON.parse(records.at(-1));
+  assert.equal(lastExchange.ordinal, 10);
+  lastExchange.response = lastExchange.response === "00" ? "ff" : "00";
+  records[records.length - 1] = JSON.stringify(lastExchange);
+  await fs.writeFile(archived, gzipSync(records.join("\n") + "\n"));
+  await assert.rejects(open(moved, false), /record differs from its digest at ordinal 10/);
+  await fs.writeFile(archived, bytes.subarray(0, bytes.length - 4));
+  await assert.rejects(open(moved, false), /unexpected end of file/);
+  await fs.writeFile(archived, bytes);
+  await open("branch.wwcheckpoint", false);
+  assert.deepEqual(session.status().snapshot.values, first.values);
+  assert.deepEqual((await stop("continue", "19")).snapshot.values, saved.values);
+  await open(moved, false);
+  assert.deepEqual(session.status().snapshot.values, saved.values);
+  assert.deepEqual((await stop("reverseContinue", "9")).snapshot.values, first.values);
+  assert.deepEqual((await stop("continue", "19")).snapshot.values, saved.values);
+  const offlineCopy = path.join(review, "offline-copy.wwcheckpoint");
+  await request("waveSaveCheckpoint", { path: offlineCopy });
+  await open(offlineCopy, false, review);
+  await request("continue");
+  for (let attempt = 0; attempt < 400 && session.status().state !== "error"; attempt++) await delay(10);
+  assert.match(session.status().failure, /archived external exchange history ends before tick 21/);
+  assert.equal(service.requests.length, 12);
+  assert.equal(service.connections, 2);
 });
 
 test("Verilator preserves asynchronous socket push batches and their collection ticks on replay", {
@@ -843,6 +880,7 @@ test("Verilator reconnects numbered pushes without advancing the original collec
   assert.equal(JSON.parse(await fs.readFile(path.join(root, "journal", "5.json.reply"))).pushThrough, 4);
   const op = AbortSignal.timeout(6000);
   const first = await session.readWavePage(8n, 19n, 20, op);
+  await session.saveCheckpoint("c19");
   session.dispose();
   await service.close();
   serviceOpen = false;
@@ -850,6 +888,8 @@ test("Verilator reconnects numbered pushes without advancing the original collec
   const restored = await start({...launch, checkpointPath: "c8"});
   for (let tick = 9; tick <= 19; tick++) assert.equal((await restored.stepSlot()).state, "paused");
   assert.deepEqual(await restored.readWavePage(8n, 19n, 20, op), first);
+  const archived = await start({ checkpointPath: "c19" });
+  assert.deepEqual(archived.status().snapshot.values, restored.status().snapshot.values);
 });
 
 test("Verilator DAP stops before two statements in the same active evaluation slot", {
@@ -1502,8 +1542,12 @@ test("Verilator restores statement entries and deposits older than its execution
   timeout: 30000,
 }, async t => {
   const { AutomationDebugger } = require("../dist/wave-debug-tools");
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-long-statements-"));
-  const filename = path.resolve(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv");
+  const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "wave-long-statements-"));
+  const root = path.join(sandbox, "original");
+  const movedRoot = path.join(sandbox, "review");
+  await fs.mkdir(root);
+  const filename = path.join(root, "verilator_statement_pause_tb.sv");
+  await fs.copyFile(path.join(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv"), filename);
   const source = await fs.readFile(filename, "utf8");
   const sha256 = require("node:crypto").createHash("sha256").update(source).digest("hex");
   const lines = source.split("\n");
@@ -1524,23 +1568,26 @@ test("Verilator restores statement entries and deposits older than its execution
   };
   t.after(async () => {
     close();
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(sandbox, { recursive: true, force: true });
   });
   const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
-  async function open(checkpointPath) {
+  async function open(checkpointPath, cwd = root, relocateCheckpoint = false) {
     close();
     debug = new AutomationDebugger({
-      root, active: () => session,
+      root: cwd, active: () => session,
       start: async (...args) => session = await LiveTraceSession.start(...args),
       replace(previous, next) { assert.equal(previous, session); session = next; },
       stop: value => value.dispose(),
     });
     await request("launch", {
-      program: process.env.WAVE_TEST_VERILATOR_LONG_STATEMENTS, cwd: root, executionLog: "execution.jsonl",
-      plusargs: ["+long_statement_trace", "+statement_collections"], checkpointPath,
+      program: process.env.WAVE_TEST_VERILATOR_LONG_STATEMENTS, cwd, executionLog: "execution.jsonl",
+      plusargs: ["+long_statement_trace", "+statement_collections"], checkpointPath, relocateCheckpoint,
       reverseReplay: true, persistReplayHistory: true, replayCheckpointInterval: 100,
     });
-    await request("setBreakpoints", { source: { path: filename }, breakpoints: [{ line, hitCondition: "1" }] });
+    const bound = await request("setBreakpoints", {
+      source: { path: path.join(cwd, path.basename(filename)) }, breakpoints: [{ line, hitCondition: "1" }],
+    });
+    assert.equal(bound.body.breakpoints[0].verified, true);
     await request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == 1100" }] });
     await request("configurationDone");
   }
@@ -1575,6 +1622,24 @@ test("Verilator restores statement entries and deposits older than its execution
   const { status: replayed } = await stop("reverseContinue", "1");
   assert.equal(replayed.breakEvent.ordinal, first.breakEvent.ordinal);
   assert.equal(replayed.frameLocals.values.local_value, "0001");
+  close();
+  await fs.rename(root, movedRoot);
+  await assert.rejects(open("long.wwcheckpoint", movedRoot), /same executable, working directory/);
+  await open("long.wwcheckpoint", movedRoot, true);
+  await request("waveSaveCheckpoint", { path: "resaved.wwcheckpoint" });
+  await open("resaved.wwcheckpoint", movedRoot);
+  const relocatedSource = path.join(movedRoot, path.basename(filename));
+  await fs.appendFile(relocatedSource, "\n// Changed since recording.\n");
+  const mismatch = await request("setBreakpoints", {
+    source: { path: relocatedSource }, breakpoints: [{ line, hitCondition: "1" }],
+  });
+  assert.match(mismatch.body.breakpoints[0].message, /differs from the execution recording/);
+  await fs.writeFile(relocatedSource, source);
+  await open("resaved.wwcheckpoint", movedRoot);
+  assert.equal((await stop("stepBack", "1099")).reply.body.checkpointTick, "1000");
+  assert.equal((await stop("reverseContinue", "1")).status.frameLocals.values.local_value, "0001");
+  const frames = await request("stackTrace", { threadId: 1 });
+  assert.equal(frames.body.stackFrames[0].source.path, relocatedSource);
 });
 
 const localBreakpointFixture = process.env.WAVE_TEST_VERILATOR_LOCAL_BREAKPOINT;
@@ -3933,6 +3998,23 @@ test("Verilator restores a DPI file cursor and pending reply across checkpoint r
   await request("continue");
   assert.deepEqual(await pauseAt(17), samples.get(17));
   await request("disconnect");
+  const review = path.join(root, "relocated");
+  await fs.mkdir(review);
+  await fs.rename(pending, path.join(review, "pending"));
+  const relocatedFile = path.join(review, "dpi-input.bin");
+  await fs.rename(file, relocatedFile);
+  const options = { ...settings, checkpointPath: "pending", relocateCheckpoint: true };
+  await fs.writeFile(relocatedFile, Buffer.from([0, 254, 13, 10, 65]));
+  await assert.rejects(LiveTraceSession.start(program, review, () => {}, undefined, options), /stimulus contents/);
+  await fs.writeFile(relocatedFile, bytes);
+  await assert.rejects(LiveTraceSession.start(program, review, () => {}, undefined,
+    { ...options, plusargs: ["+changed"] }), /plusargs/);
+  copy = await LiveTraceSession.start(program, review, () => {}, undefined, options);
+  assert.deepEqual(copy.status().snapshot.values, samples.get(4));
+  for (let tick = 5; tick <= 17; tick++) {
+    await copy.stepSlot();
+    assert.deepEqual(copy.status().snapshot.values, samples.get(tick));
+  }
 });
 
 test("Verilator restores RTL and driver random draws through persistent and reverse checkpoints", {
@@ -8212,7 +8294,7 @@ test("VCS checkpoint archives retain active temporary solver constraints", {
 
 test("VCS checkpoint archives resume a counted breakpoint in a new process", {
   skip: !sameTickDirectory,
-  timeout: 30000,
+  timeout: 60000,
 }, async t => {
   const { AutomationDebugger } = require("../dist/wave-debug-tools");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-dap-vcs-archive-"));
@@ -8225,18 +8307,19 @@ test("VCS checkpoint archives resume a counted breakpoint in a new process", {
   const source = { path: path.resolve(__dirname, "fixtures/trace/vcs_same_tick_tb.sv") };
   const dependency = path.join(root, "stimulus.txt");
   await fs.writeFile(dependency, "reference");
-  async function open(launch = {}) {
+  async function open(launch = {}, breakpointSource = source) {
     const debug = new AutomationDebugger({ root, active: () => undefined, stop: () => {} });
     sessions.push(debug);
     const request = (command, args = {}) =>
       debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
     await request("initialize");
     const reply = await request("launch", {
-      backend: "vcs-ucli", program, stimulusFiles: ["stimulus.txt"], plusargs: ["+reference"], ...launch,
+      backend: "vcs-ucli", program, sourceDirectory: path.dirname(source.path),
+      stimulusFiles: ["stimulus.txt"], plusargs: ["+reference"], ...launch,
     });
     assert.equal(reply.events.find(({ event }) => event === "capabilities").body.capabilities.supportsStepBack, true);
     const { body: { breakpoints: [point] } } = await request("setBreakpoints", {
-      source, breakpoints: [{ line: 7, hitCondition: ">= 2" }],
+      source: breakpointSource, breakpoints: [{ line: 7, hitCondition: ">= 2" }],
     });
     assert.equal(point.verified, true, point.message);
     await request("configurationDone");
@@ -8276,6 +8359,27 @@ test("VCS checkpoint archives resume a counted breakpoint in a new process", {
   const nextPath = path.join(root, "next.wwvcscheckpoint");
   assert.equal((await resumed.request("waveSaveCheckpoint", { path: nextPath })).body.tick, "5");
   await resumed.request("terminate");
+
+  const relocatedDirectory = path.join(root, "review");
+  await fs.mkdir(relocatedDirectory);
+  const relocatedSource = { path: path.join(relocatedDirectory, path.basename(source.path)) };
+  await fs.copyFile(source.path, relocatedSource.path);
+  const compiledDirectory = path.dirname(source.path);
+  const mappings = {
+    [path.dirname(compiledDirectory)]: path.join(root, "parent"),
+    [compiledDirectory]: relocatedDirectory,
+  };
+  await assert.rejects(open({
+    checkpointPath,
+    sourcePathMappings: { ...mappings, [path.join(root, "other")]: relocatedDirectory },
+  }), /More than one compiled directory maps/);
+  const moved = await open({ checkpointPath, sourcePathMappings: mappings }, relocatedSource);
+  await hit(moved, 1, "reverseContinue");
+  const threads = (await moved.request("threads")).body.threads;
+  const frames = (await moved.request("stackTrace", { threadId: threads[0].id })).body.stackFrames;
+  assert.equal(frames[0].source.path, relocatedSource.path);
+  await hit(moved, 2);
+  await moved.request("terminate");
 
   if (process.platform === "linux") {
     assert.ok(manifest.startupLibraries.length);
@@ -8324,22 +8428,30 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
     debug.dispose();
     await fs.rm(root, { recursive: true, force: true });
   });
-  const program = path.resolve(process.env.WAVE_TEST_VCS_FSDB_STOP);
+  const compiled = path.resolve(process.env.WAVE_TEST_VCS_FSDB_STOP);
   const convert = path.join(process.env.VERDI_HOME, "bin", "fsdb2vcd");
   const checkpointPath = path.join(root, "saved.wwvcscheckpoint");
   const original = path.join(root, "original");
   const restored = path.join(root, "restored");
+  const previousBuild = path.join(root, "build-before");
+  const currentBuild = path.join(root, "build-after");
   const count = "vcs_fsdb_stop_tb.count";
   await fs.mkdir(original);
   await fs.mkdir(restored);
+  await fs.mkdir(previousBuild);
+  await fs.copyFile(compiled, path.join(previousBuild, "simv"));
+  await fs.cp(compiled + ".daidir", path.join(previousBuild, "simv.daidir"), { recursive: true });
+  await fs.writeFile(path.join(original, "stimulus.txt"), "reference");
   const request = (command, args = {}) =>
     debug.request({ command, arguments: args }, AbortSignal.timeout(15000));
-  const launch = async checkpoint => {
+  const launch = async (checkpoint, relocateCheckpoint = false) => {
     await request("initialize");
     const cwd = checkpoint ? restored : original;
+    const program = path.join(checkpoint ? currentBuild : previousBuild, "simv");
     await request("launch", {
       backend: "vcs-ucli", program, cwd, signals: [count, "vcs_fsdb_stop_tb.missing"],
-      waveformView: "editor", ...(checkpoint ? { checkpointPath } : {}),
+      waveformView: "editor", stimulusFiles: ["stimulus.txt"],
+      ...(checkpoint ? { checkpointPath, relocateCheckpoint } : {}),
     });
     await request("configurationDone");
   };
@@ -8363,7 +8475,13 @@ test("VCS DAP finalizes and restores two FSDB files in a different working direc
   assert.deepEqual(await samples(original, "state"), [0, 1, 2, 3]);
   assert.deepEqual(await samples(original, "tagged"), [100, 102, 104, 106]);
   await fs.rename(path.join(original, "state.fsdb"), path.join(root, "moved.fsdb"));
-  await launch(true);
+  await fs.rename(previousBuild, currentBuild);
+  const input = path.join(restored, "stimulus.txt");
+  await fs.writeFile(input, "different");
+  await assert.rejects(launch(true, true), /different stimulusFiles dependencies/);
+  await fs.writeFile(input, "reference");
+  await assert.rejects(launch(true), /different stimulusFiles dependencies/);
+  await launch(true, true);
   assert.equal((await request("waveSimulationPosition")).body.tick, "4");
   await request("waveRunToTime", { timeFs: "8000000" });
   assert.equal(captures.length, 2);

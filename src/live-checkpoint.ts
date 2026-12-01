@@ -12,6 +12,7 @@ import type { LiveSignalEdit, ScheduledLiveSignalEdit } from "./rtl-live-trace";
 
 const digestPattern = /^[a-f0-9]{64}$/;
 export const replayHistoryFilename = "replay.jsonl.gz";
+const exchangeArchiveFilename = "external-exchanges.jsonl.gz";
 
 const tickPattern = /^(?:0|[1-9]\d{0,19})$/;
 const maxScheduledTick = 0xffffffffffffffffn;
@@ -36,6 +37,26 @@ export type LiveCheckpointTimeEntry = {
 };
 
 export type ReplayCheckpointIdentity = { tick: string; manifestSha256: string };
+
+export function relocateLivePath(filename: string, original: string, destination: string) {
+  const relative = path.relative(original, filename);
+  return relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)
+    ? filename : path.resolve(destination, relative);
+}
+
+function matchesRelocatedRuntime(saved: TraceRuntimeInputs, current: TraceRuntimeInputs) {
+  if (!saved || typeof saved.workingDirectory !== "string" || !path.isAbsolute(saved.workingDirectory) ||
+      !Array.isArray(saved.files) || !isDeepStrictEqual(saved.plusargs, current.plusargs)) return false;
+  const files = new Map(current.files?.map(file => [file.path, file.sha256]));
+  if (saved.files.length !== files.size) return false;
+  for (const file of saved.files) {
+    if (!file || typeof file.path !== "string" || !path.isAbsolute(file.path) || !file.sha256) return false;
+    const rebound = relocateLivePath(file.path, saved.workingDirectory, current.workingDirectory);
+    if (files.get(rebound) !== file.sha256) return false;
+    files.delete(rebound);
+  }
+  return files.size === 0;
+}
 
 export type LiveCheckpointStatement = LiveCheckpointTimeEntry & {
   ordinal: number;
@@ -134,6 +155,7 @@ export async function openLiveCheckpoint(
   executableSha256: string | undefined,
   runtime: TraceRuntimeInputs,
   expectedReplay?: ReplayCheckpointIdentity,
+  relocate = false,
 ) {
   const manifestPath = path.join(directory, "checkpoint.json");
   const info = await lstat(manifestPath);
@@ -176,12 +198,22 @@ export async function openLiveCheckpoint(
         !/^[a-f0-9-]{36}$/.test(manifest.externalJournal.id) ||
         typeof manifest.externalJournal.prefixSha256 !== "string" ||
         !digestPattern.test(manifest.externalJournal.prefixSha256))) ||
+      (manifest.externalJournalArchive !== undefined &&
+        (!manifest.externalJournalArchive || manifest.externalJournal === undefined ||
+          !Number.isSafeInteger(manifest.externalJournalArchive.throughOrdinal) ||
+          manifest.externalJournalArchive.throughOrdinal < manifest.nextExternalOrdinal ||
+          typeof manifest.externalJournalArchive.prefixSha256 !== "string" ||
+          !digestPattern.test(manifest.externalJournalArchive.prefixSha256))) ||
+      (manifest.sourceWorkingDirectory !== undefined &&
+        (typeof manifest.sourceWorkingDirectory !== "string" || !path.isAbsolute(manifest.sourceWorkingDirectory))) ||
       (manifest.outputSha256 !== undefined &&
         (typeof manifest.outputSha256 !== "string" || !digestPattern.test(manifest.outputSha256))) ||
       typeof manifest.stateSha256 !== "string" || !digestPattern.test(manifest.stateSha256))
     throw Error("Invalid live checkpoint manifest.");
+  const sameRuntime = isDeepStrictEqual(manifest.runtime, runtime);
   if (!executableSha256 || manifest.executableSha256 !== executableSha256 ||
-      runtime.files?.some(file => !file.sha256) || !isDeepStrictEqual(manifest.runtime, runtime))
+      runtime.files?.some(file => !file.sha256) ||
+      (!sameRuntime && (!relocate || !matchesRelocatedRuntime(manifest.runtime, runtime))))
     throw Error("The checkpoint needs the same executable, working directory, plusargs, and declared stimulus contents.");
   const statePath = path.join(directory, "state.bin");
   if (!(await lstat(statePath)).isFile() || await waveformHash(statePath) !== manifest.stateSha256)
@@ -202,6 +234,8 @@ export async function openLiveCheckpoint(
       throw Error("The checkpoint replay history differs from its manifest.");
   }
   return { statePath, tick: String(manifest.tick), scale: String(manifest.scale),
+    sourceWorkingDirectory: (manifest.sourceWorkingDirectory ??
+      (!sameRuntime ? manifest.runtime.workingDirectory : undefined)) as string | undefined,
     signalEditCount: (manifest.signalEditCount ?? manifest.depositCount) as number | undefined,
     forcedSignals: manifest.forcedSignals as string[] | undefined,
     forceMasks: manifest.forceMasks as Record<string, string> | undefined,
@@ -213,6 +247,11 @@ export async function openLiveCheckpoint(
     nextEventOrdinal: manifest.nextEventOrdinal as number | undefined,
     nextExternalOrdinal: manifest.nextExternalOrdinal as number | undefined,
     externalJournal: manifest.externalJournal as ExchangeJournalReference | undefined,
+    externalJournalArchive: manifest.externalJournalArchive && {
+      filename: path.join(directory, exchangeArchiveFilename),
+      throughOrdinal: manifest.externalJournalArchive.throughOrdinal as number,
+      prefixSha256: manifest.externalJournalArchive.prefixSha256 as string,
+    },
     chunkedOutput: manifest.outputSha256 !== undefined,
     replayHistory };
 }
@@ -222,6 +261,7 @@ export async function saveLiveCheckpoint(
   metadata: LiveCheckpointBreakpoints & {
     executableSha256: string;
     runtime: TraceRuntimeInputs;
+    sourceWorkingDirectory?: string;
     tick: string;
     scale: string;
     timeSlotEntry?: LiveCheckpointTimeEntry;
@@ -237,6 +277,7 @@ export async function saveLiveCheckpoint(
   save: (statePath: string) => Promise<void>,
   output?: { share: boolean },
   replay?: (directory: string) => Promise<void>,
+  archiveExchanges?: { throughOrdinal: number; prefixSha256: string; write(filename: string): Promise<void> },
 ) {
   await mkdir(directory, { mode: 0o700 });
   const statePath = path.join(directory, "state.bin");
@@ -248,9 +289,13 @@ export async function saveLiveCheckpoint(
     const stateSha256 = await waveformHash(statePath);
     const outputSha256 = output && await hashCheckpointOutput(directory, !output.share);
     await replay?.(directory);
+    await archiveExchanges?.write(path.join(directory, exchangeArchiveFilename));
     const replaySha256 = replay && await waveformHash(path.join(directory, replayHistoryFilename));
     const manifest = JSON.stringify({ schemaVersion: 1, ...metadata, stateSha256, outputSha256, replaySha256,
-      ...(replay && { replayEncoding: "gzip" }) }, null, 2);
+      ...(replay && { replayEncoding: "gzip" }),
+      ...(archiveExchanges && { externalJournalArchive: {
+        throughOrdinal: archiveExchanges.throughOrdinal, prefixSha256: archiveExchanges.prefixSha256,
+      } }) }, null, 2);
     await writeFile(temporary, manifest + "\n", { flag: "wx", mode: 0o600 });
     await rename(temporary, path.join(directory, "checkpoint.json"));
   } catch (error) {

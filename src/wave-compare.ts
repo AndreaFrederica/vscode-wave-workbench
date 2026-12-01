@@ -4596,6 +4596,9 @@ async function* planWaveformGroup(
     throw Error("Combining a zero-period strobe with a conditional trigger requires Verdi nCompare.");
   const combined = options.trigger && options.condition;
   const orderedStrobes = Boolean(combined && options.digitalSampling === "ordered");
+  const orderedSharedPoint = orderedStrobes && sharedZeroPeriod && !bothZero && !independentZero &&
+    !options.condition?.declaredOnBoth && [options.trigger!.reference, options.trigger!.candidate]
+      .every(rule => "periodFs" in rule && BigInt(rule.widthFs ?? "0") === 0n);
   const nativeClockPair = options.nativeMaxErrorsPerSignal !== undefined && options.trigger &&
     "clock" in options.trigger.reference && "clock" in options.trigger.candidate && !combined;
   const nativeTimeComparison = options.nativeMaxErrorsPerSignal !== undefined &&
@@ -5574,6 +5577,9 @@ async function* planWaveformGroup(
     });
     const lastGate = gates.at(-1);
     const pendingSample = samples[count]?.time;
+    const lateOrderedOpening = orderedSharedPoint && count > 0 &&
+      samples[0].time < gates[0].start && samples[1] !== undefined &&
+      gates.some(gate => gate.start >= samples[1].time);
     const unbrokenGate = gates.length === 1 && lastGate!.start === start && lastGate!.end === end && final?.active;
     const gateExhausted = pendingSample !== undefined && lastGate &&
       (pendingSample === end || pendingSample === lastGate.start || pendingSample === lastGate.end || unbrokenGate);
@@ -5583,7 +5589,7 @@ async function* planWaveformGroup(
     const exhaustedOpening = gateExhausted && unbrokenGate ? strobeExhaustion(
       zeroSide, await enable.openingBeforeSelection[zeroSide](), end,
     ) : undefined;
-    return { points, exhausted, exhaustedOpening, phase };
+    return { points, exhausted, exhaustedOpening, phase, lateOrderedOpening };
   }));
   const strobes = !sharedZeroPeriod && combined && options.trigger && await (async () => {
     const triggers = [options.trigger.reference, options.trigger.candidate] as const;
@@ -6734,7 +6740,11 @@ async function* planWaveformGroup(
           const { points, exhausted, exhaustedOpening, phase, allPairsExhausted, followingOpening, closesOnJoin,
             skipRetainedValue, followingSample, sharesSelectionOpening, orderedReopen, orderedReopenAtClose,
             firstAperture, firstApertureHold, followingAperture, nextCycle, inheritedAperture, periodicSample, pairedGate,
-            earlierGateOpening } = zeroPeriodStrobes[position];
+            earlierGateOpening, lateOrderedOpening } = zeroPeriodStrobes[position];
+          if (lateOrderedOpening) {
+            issues.push({ pair, reason: "A delayed ordered zero-period condition spanning multiple periodic strobes requires Verdi nCompare." });
+            break;
+          }
           const retainedExhaustion = exhaustedSharedApertures.get(position);
           if (firstAperture && pair === 0) {
             const sources = [reference, candidate] as const;
@@ -6876,7 +6886,8 @@ async function* planWaveformGroup(
           const trackOpeningChange = pair === 0 && followingOpening !== undefined;
           const retainHeldMismatch = pairedGate && pair > 0 && !diagnosedZeroGateWindows.has(position);
           const trackChanges = trackOpeningChange || Boolean(retainHeldMismatch);
-          const readOrder = orderedStrobes && !inheritedZero;
+          // A single declared condition at zero-width strobes reads settled values.
+          const readOrder = orderedStrobes && !inheritedZero && !orderedSharedPoint;
           const left = samples.length && !unstable
             ? sampledValues(reference, leftSignal, ticks[0], 0, samples.length - 1, operation,
               trackChanges, readOrder, retainHeldMismatch ? phase / referenceScale : undefined) : undefined;

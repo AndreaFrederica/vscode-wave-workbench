@@ -20,6 +20,7 @@ import {
 } from "./project";
 
 import type { WaveAnalysis } from "./wave-extension-types";
+import type { WaveState } from "./shared/protocol";
 
 type VSCodeApi = typeof vscode;
 
@@ -217,9 +218,9 @@ export function createWaveFiles(
       )?.fsPath;
     if (!filename || cancellation?.isCancellationRequested) return;
     if (!/\.waveproj$/i.test(filename)) filename += ".waveproj";
-    const view = viewer.panel.visible
-      ? await viewer.ui("snapshot")
-      : document.view || document.savedView;
+    const { view, editRevision } = viewer.panel.visible
+      ? await viewer.ui("projectSnapshot") as { view: WaveState; editRevision?: number }
+      : { view: document.view || document.savedView, editRevision: document.editRevision };
     if (!view) throw Error("波形视图尚未就绪");
     const design = viewer.kdb;
     const verilator = design?.kind === "verilator";
@@ -244,6 +245,7 @@ export function createWaveFiles(
     );
     document.projectPath = filename;
     document.savedView = view;
+    document.savedEditRevision = editRevision;
     document.savedKdb = design?.path;
     document.savedDesignView = designView;
     document.traceProject = document.savedTraceProject = traceProject;

@@ -213,8 +213,9 @@ export function zeroPeriodCondition({ condition, trigger, digitalSampling }:
   }
   const declared = condition.declaredOn ?? source;
   const conditionSide = declared === "reference" ? 0 as const : 1 as const;
-  const hasWidth = BigInt(reference.widthFs ?? "0") > 0n || BigInt(candidate.widthFs ?? "0") > 0n;
-  if (!hasWidth && digitalSampling === "ordered" && !bothZero) return;
+  const pointSamples = BigInt(reference.widthFs ?? "0") === 0n && BigInt(candidate.widthFs ?? "0") === 0n;
+  if (pointSamples && digitalSampling === "ordered" && !bothZero &&
+      (!condition.declaredOn || condition.declaredOnBoth)) return;
   if (bothZero)
     return { zeroSide: conditionSide === 0 ? 1 as const : 0 as const, conditionSide, bothZero };
   if (reference.periodFs === "0" && BigInt(candidate.periodFs) > 0n) return { zeroSide: 0 as const, conditionSide };
