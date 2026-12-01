@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <charconv>
 #include <iomanip>
 #include <fstream>
 #include <iostream>
@@ -61,6 +62,11 @@ int main(int argc, char** argv) {
   const bool partialKeys = byteKeys && std::string_view(context.commandArgsPlusMatch("partial_keys")) == "+partial_keys";
   const bool readCollections = partialKeys ||
       std::string_view(context.commandArgsPlusMatch("collection_queries")) == "+collection_queries";
+  const bool sparseSlots = std::string_view(context.commandArgsPlusMatch("sparse_slots")) == "+sparse_slots";
+  const bool slotEntry = sparseSlots && std::string_view(context.commandArgsPlusMatch("slot_entry")) == "+slot_entry";
+  const bool entryCheckpoints = slotEntry &&
+      std::string_view(context.commandArgsPlusMatch("entry_checkpoints")) == "+entry_checkpoints";
+  std::uint32_t pendingEntry = 0;
   if (!restored) model.eval();
   auto& state = model.rootp->__Vnontrivs;
   const std::array collections{
@@ -79,7 +85,9 @@ int main(int argc, char** argv) {
   }
   constexpr std::array names{"TOP.dynamic_values", "TOP.queue_values"};
   constexpr std::array lengths{"TOP.dynamic_size", "TOP.queue_size"};
-  const std::uint32_t lastTick = online ? 11 : 9;
+  const std::uint32_t slotInterval = sparseSlots ? 2 : 1;
+  const std::uint32_t lastTick = (online ? 11 : 9) * slotInterval;
+  const auto nextOrdinaryTick = [&] { return tick + slotInterval - tick % slotInterval; };
   const auto for_elements = [&](auto visit) {
     for (int array = 0; array < 2; ++array)
       for (int index = 0; index < 3; ++index)
@@ -95,9 +103,10 @@ int main(int argc, char** argv) {
     });
   };
   const auto advance = [&] {
-    context.time(++tick);
-    model.clk = tick & 1;
-    model.step = tick;
+    tick = nextOrdinaryTick();
+    context.time(tick);
+    model.step = tick / slotInterval;
+    model.clk = model.step & 1;
     model.eval();
   };
   const auto for_associative = [&](auto visit) {
@@ -116,7 +125,7 @@ int main(int argc, char** argv) {
     }
     if (partialKeys && path.starts_with("TOP.named_values[")) {
       if (path == R"(TOP.named_values["unavailable"])") return {};
-      if (restored && tick == 3 && path == R"(TOP.named_values["\u00ff\u002e"])" &&
+      if (restored && (pendingEntry ? pendingEntry : tick) == 3 && path == R"(TOP.named_values["\u00ff\u002e"])" &&
           std::ifstream("change-replay-collection-reply"))
         return {std::string("11110000")};
       for (const auto& [key, value] : named)
@@ -150,17 +159,35 @@ int main(int argc, char** argv) {
     return changed;
   };
   for (std::string command; std::getline(std::cin, command);) {
-    if (wave_workbench::checkpoint_command(command, tick, context, model, tick, observed)) continue;
-    if (readCollections && wave_workbench::read_collection_command(command, tick, {}, read)) continue;
+    if (!pendingEntry && wave_workbench::checkpoint_command(command, tick, context, model, tick, observed)) continue;
+    if (pendingEntry && entryCheckpoints &&
+        wave_workbench::checkpoint_entry_command(command, tick, context, model, tick, observed)) continue;
+    if (readCollections && wave_workbench::read_collection_command(command, pendingEntry ? pendingEntry : tick, {}, read)) continue;
     const auto scheduled = command.starts_with("advance-edits ");
+    const bool entering = slotEntry && command.starts_with("advance-entry ");
     std::vector<std::string> readbacks;
     if (command == "advance" && tick < lastTick) {
+      if (pendingEntry && pendingEntry != nextOrdinaryTick()) return 1;
       advance();
+    } else if (entering || (sparseSlots && command.starts_with("advance-to "))) {
+      const auto deadline = std::string_view(command).substr(command.find(' ') + 1);
+      std::uint32_t target = 0;
+      const auto end = deadline.data() + deadline.size();
+      const auto parsed = std::from_chars(deadline.data(), end, target);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || target <= tick) return 1;
+      if (entering) {
+        if (pendingEntry || target > nextOrdinaryTick() || target > lastTick) return 1;
+        pendingEntry = target;
+      } else {
+        if ((pendingEntry && pendingEntry != target) || target >= nextOrdinaryTick() || target >= lastTick) return 1;
+        tick = target;
+      }
+      context.time(target);
     } else if (scheduled) {
       auto pending = std::string_view(command).substr(14);
       const auto endTick = pending.find('\t');
-      auto valid = tick < lastTick && endTick != std::string_view::npos &&
-                   pending.substr(0, endTick) == std::to_string(tick + 1) && endTick + 1 < pending.size();
+      auto valid = tick < lastTick && (!pendingEntry || pendingEntry == nextOrdinaryTick()) && endTick != std::string_view::npos &&
+                   pending.substr(0, endTick) == std::to_string(nextOrdinaryTick()) && endTick + 1 < pending.size();
       if (valid) pending.remove_prefix(endTick + 1);
       std::array staged{*collections[0], *collections[1]};
       auto stagedKeyed = keyed;
@@ -185,6 +212,7 @@ int main(int argc, char** argv) {
       named = std::move(stagedNamed);
       advance();
     } else if (command.starts_with("deposit ")) {
+      if (pendingEntry) return 1;
       if (!wave_workbench::deposit_command(command, [&](auto target, auto bits) {
         return deposit(collections, keyed, named, target, bits);
       })) continue;
@@ -192,6 +220,7 @@ int main(int argc, char** argv) {
     } else if (command != "current") {
       return 1;
     }
+    if (!entering) pendingEntry = 0;
     if (online) {
       for (const auto& [key, _] : keyed)
         if (!partialKeys || key != static_cast<IData>(-3)) observed.integers.atWrite(key) = 1;
@@ -207,10 +236,14 @@ int main(int argc, char** argv) {
       }
       std::cout << "],";
     }
-    std::cout << "\"snapshot\":{\"tick\":\"" << tick
+    if (entering) std::cout << "\"timeSlotEntry\":true,";
+    std::cout << "\"snapshot\":{\"tick\":\"" << (entering ? pendingEntry : tick)
               << "\",\"scale\":\"1ns\",\"persistentCheckpoints\":true,\"restoredCheckpoint\":"
               << (restored ? "true" : "false") << ",\"done\":" << (tick == lastTick ? "true" : "false");
-    if (tick < lastTick) std::cout << ",\"nextEditableTick\":\"" << tick + 1 << '"';
+    if (!entering && tick < lastTick) std::cout << ",\"nextEditableTick\":\"" << nextOrdinaryTick() << '"';
+    if (sparseSlots) std::cout << ",\"timeBreakpoints\":true";
+    if (slotEntry) std::cout << ",\"timeSlotEntryBreakpoints\":true";
+    if (entryCheckpoints) std::cout << ",\"timeSlotEntryCheckpoints\":true";
     if (readCollections) std::cout << ",\"collectionReads\":true";
     std::cout << ",\"depositCollections\":{\"TOP.dynamic_values\":\"TOP.dynamic_size\",\"TOP.queue_values\":\"TOP.queue_size\"}"
               << ",\"queueCollections\":[\"TOP.queue_values\"]"
@@ -260,7 +293,7 @@ int main(int argc, char** argv) {
     });
     for (int array = 0; array < 2; ++array)
       std::cout << ",\"" << lengths[array] << "\":\"" << std::bitset<32>(collections[array]->size()) << '"';
-    std::cout << ",\"TOP.key_index\":\"" << std::bitset<32>(tick == 0 || tick >= 7 ? -2 : -3) << '"';
+    std::cout << ",\"TOP.key_index\":\"" << std::bitset<32>(model.step == 0 || model.step >= 7 ? -2 : -3) << '"';
     constexpr std::size_t keyCapacity = 16;
     if (activeKey.size() > keyCapacity) return 2;
     std::cout << ",\"TOP.name_key_bytes\":\"" << std::bitset<16>(activeKey.size());

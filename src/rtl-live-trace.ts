@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { link, lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
+import { createGunzip, createGzip } from "node:zlib";
 import {
   hasWriteEventCoverage,
   isExecutionEvent,
@@ -36,7 +40,9 @@ import type { LiveWaveUpdate } from "./shared/live-wave";
 import { scaleSeconds } from "./shared/time";
 import { femtosecondsPerTick } from "./wave-time";
 import { LiveWaveHistory } from "./live-wave-history";
-import { nextScheduledSignalEditTick, openLiveCheckpoint, saveLiveCheckpoint } from "./live-checkpoint";
+import { LiveExecutionHistory } from "./live-execution-history";
+import { nextScheduledSignalEditTick, openLiveCheckpoint, saveLiveCheckpoint,
+  type LiveCheckpointBreakpoints, type LiveCheckpointStatement, type ReplayCheckpointIdentity } from "./live-checkpoint";
 import { LiveExchanges, readExchange } from "./live-exchanges";
 import { LiveExchangeJournal } from "./live-exchange-journal";
 import { breakpointEdgeMatches } from "./shared/simulation-breakpoints";
@@ -72,6 +78,7 @@ export interface LiveSnapshot extends LiveCollectionSamples {
   nextEditableTick?: string;
   timeBreakpoints?: boolean;
   timeSlotEntryBreakpoints?: boolean;
+  timeSlotEntryCheckpoints?: boolean;
   persistentCheckpoints?: boolean;
   bufferedOutput?: boolean;
   chunkedOutput?: boolean;
@@ -579,6 +586,39 @@ export type LiveBreakpoint =
 type CollectionRead = { path: string; width: number; tick: string; ordinal?: number; associative: boolean };
 type CollectionReadResult = string | null | undefined;
 export type CollectionReadEvidence = { path: string; width: number; value: CollectionReadResult };
+function timeEntrySampleSha256(snapshot: LiveSnapshot) {
+  const sorted = (fields: Record<string, string> = {}) => Object.entries(fields).sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0);
+  return createHash("sha256").update(JSON.stringify([
+    snapshot.tick, snapshot.scale, sorted(snapshot.values), sorted(snapshot.depositAssociative),
+    snapshot.nextEventOrdinal, snapshot.nextExternalOrdinal,
+  ])).digest("hex");
+}
+type ReplayTimeEntries = {
+  target?: LiveSnapshot;
+  reads: ReadonlyMap<string, CollectionReadEvidence[]>;
+};
+type StatementSample = {
+  values: LiveSnapshot["values"];
+  beforeDeposit?: LiveSnapshot["values"];
+  beforeDepositLocals?: LiveFrameLocals;
+  editBinding?: ReturnType<typeof statementSampleBinding>;
+  callStack?: LiveCallFrame[];
+  frameLocals?: LiveFrameLocals;
+};
+type RecordedExecution = { event: ExecutionEvent; statement?: StatementSample };
+const lastExecutionTick = 99999999999999999999n;
+
+function restoreStatementSample(sample: StatementSample): StatementSample {
+  const locals = (frame?: LiveFrameLocals) => frame && {
+    ...frame, values: Object.assign(Object.create(null), frame.values),
+  };
+  return {
+    ...sample, callStack: sample.callStack, frameLocals: locals(sample.frameLocals),
+    ...(Object.hasOwn(sample, "beforeDeposit") && { beforeDepositLocals: locals(sample.beforeDepositLocals) }),
+    editBinding: sample.editBinding && statementSampleBinding(sample.editBinding as LiveSnapshot),
+  };
+}
 export type QueryCollectionElement = (path: string, width: number) => Promise<CollectionReadResult>;
 
 export class LiveTraceSession {
@@ -600,6 +640,7 @@ export class LiveTraceSession {
   };
   private pendingCollectionRead?: Promise<CollectionReadResult>;
   private events: ExecutionEvent[] = [];
+  private executionHistory?: LiveExecutionHistory<RecordedExecution>;
   private discardedEvents = 0;
   private discardedThrough?: string;
   private missingOrdinals = 0;
@@ -614,14 +655,7 @@ export class LiveTraceSession {
   private get pausedSnapshot() {
     return this.statementSnapshot ?? this.signalChangePause?.snapshot ?? this.timeEntrySnapshot ?? this.snapshot;
   }
-  private readonly statementSamples = new Map<number, {
-    values: LiveSnapshot["values"];
-    beforeDeposit?: LiveSnapshot["values"];
-    beforeDepositLocals?: LiveFrameLocals;
-    editBinding?: ReturnType<typeof statementSampleBinding>;
-    callStack?: LiveCallFrame[];
-    frameLocals?: LiveFrameLocals;
-  }>();
+  private readonly statementSamples = new Map<number, StatementSample>();
   private replayStatement?: number;
   private stepAtStatement = false;
   private lastStatementPause?: number;
@@ -649,7 +683,9 @@ export class LiveTraceSession {
     } | undefined;
     sample(snapshot: LiveSnapshot, previous?: LiveSnapshot, query?: QueryCollectionElement):
       number | undefined | Promise<number | undefined>;
-    timeSlotEntry?(snapshot: LiveSnapshot): number | undefined;
+    nextTimeStop?(snapshot: LiveSnapshot): bigint | undefined;
+    timeSlotEntry?(snapshot: LiveSnapshot, query?: QueryCollectionElement):
+      number | undefined | Promise<number | undefined>;
     valueChange?(event: ExecutionEvent, snapshot?: LiveSnapshot): number | undefined;
   };
   private readonly stopListeners = new Set<() => void>();
@@ -671,11 +707,154 @@ export class LiveTraceSession {
   private repeatedTick = false;
   private signalEditBase = 0;
   private scheduledEdits: ScheduledLiveSignalEdit[] = [];
+  restoredBreakpoints?: Readonly<LiveCheckpointBreakpoints> & { tick: string; replayHistory?: string };
   private signalEdits: (LiveSignalEdit & { tick: string; statementOrdinal?: number })[] = [];
   private nextExternalOrdinal = 0;
   private exchanging = false;
   private replayExternal: boolean;
   private readonly restoringCheckpoint: boolean;
+
+  async writeReplayHistory(filename: string, metadata: unknown, operation: AbortSignal) {
+    const snapshot = this.snapshot;
+    if (!snapshot || this.repeatedTick || this.waveUpdate().historyFailure)
+      throw Error("The simulation does not have a complete timeline for checkpoint replay.");
+    const record = {
+      version: this.executionHistory ? 2 : 1, metadata, signalEditBase: this.signalEditBase, signalEdits: this.signalEdits,
+      scheduledEdits: this.scheduledEdits, events: this.events, statements: [...this.statementSamples],
+      discardedEvents: this.discardedEvents, discardedThrough: this.discardedThrough,
+      missingOrdinals: this.missingOrdinals,
+    };
+    const write = async function* (this: LiveTraceSession) {
+      yield JSON.stringify(record) + "\n";
+      const batch = [];
+      for (const execution of this.executionHistory?.range(0n, lastExecutionTick) ?? []) {
+        operation.throwIfAborted();
+        batch.push(JSON.stringify({ execution }));
+        if (batch.length === 128) {
+          yield batch.join("\n") + "\n";
+          batch.length = 0;
+        }
+      }
+      if (batch.length) yield batch.join("\n") + "\n";
+      const first = this.waveUpdate().firstTick;
+      let start = first;
+      while (start !== undefined) {
+        operation.throwIfAborted();
+        const page = await this.readWavePage(BigInt(start), BigInt(snapshot.tick), 256, operation);
+        if (!page.samples.length) break;
+        yield page.samples.map(sample => JSON.stringify(sample)).join("\n") + "\n";
+        start = page.nextStart;
+      }
+    };
+    await pipeline(Readable.from(write.call(this)), createGzip({ level: 1 }),
+      createWriteStream(filename, { flags: "wx", mode: 0o600 }), { signal: operation });
+  }
+
+  async loadReplayHistory(filename: string) {
+    this.requirePaused();
+    const snapshot = this.snapshot!;
+    const history = new LiveWaveHistory();
+    const input = createReadStream(filename);
+    const decoder = filename.endsWith(".gz") ? createGunzip() : undefined;
+    const stream = decoder ?? input;
+    const decompression = decoder && pipeline(input, decoder);
+    void decompression?.catch(() => undefined);
+    const readLines = async function* () {
+      let pending = "";
+      for await (const chunk of stream.setEncoding("utf8")) {
+        const parts = (pending + chunk).split("\n");
+        pending = parts.pop()!;
+        yield* parts;
+      }
+      if (pending) yield pending;
+    };
+    let record;
+    const archived = new LiveExecutionHistory<RecordedExecution>();
+    let previousArchived: ExecutionEvent | undefined;
+    let last: string | undefined;
+    const starts = new Map<string, string>();
+    let tail: LiveSnapshot[] = [];
+    try {
+      for await (const line of readLines()) {
+        const item = JSON.parse(line);
+        if (!record) {
+          if ((item?.version !== 1 && item?.version !== 2) || !Number.isSafeInteger(item.signalEditBase) || item.signalEditBase < 0 ||
+              !Array.isArray(item.signalEdits) || !Array.isArray(item.scheduledEdits) || !Array.isArray(item.events) ||
+              item.events.length > LIVE_EXECUTION_BUFFER_LIMIT || !item.events.every(isExecutionEvent) ||
+              !Array.isArray(item.statements) || !Number.isSafeInteger(item.missingOrdinals) ||
+              !Number.isSafeInteger(item.discardedEvents))
+            throw Error("Invalid checkpoint replay history header.");
+          record = item;
+          continue;
+        }
+        if (record.version === 2 && item?.execution) {
+          const { event, statement } = item.execution;
+          if (last !== undefined || !isExecutionEvent(event) ||
+              (previousArchived && (event.ordinal <= previousArchived.ordinal ||
+                BigInt(event.tick) < BigInt(previousArchived.tick))) ||
+              (record.events[0] && (event.ordinal >= record.events[0].ordinal ||
+                BigInt(event.tick) > BigInt(record.events[0].tick))))
+            throw Error("Invalid archived execution event order.");
+          archived.append({ event, statement });
+          previousArchived = event;
+          continue;
+        }
+        if (!item || typeof item.tick !== "string" || !/^\d{1,20}$/.test(item.tick) ||
+            (last !== undefined && BigInt(item.tick) <= BigInt(last)) || BigInt(item.tick) > BigInt(snapshot.tick) ||
+            !item.values || typeof item.values !== "object" || Array.isArray(item.values) ||
+            !Object.values(item.values).every(value => typeof value === "string" && /^[01xz]+$/i.test(value)))
+          throw Error("Invalid sample in the checkpoint replay history.");
+        const sample = { tick: item.tick, values: item.values };
+        last = sample.tick;
+        for (const name of Object.keys(sample.values))
+          if (!starts.has(name)) starts.set(name, last!);
+        history.push(sample);
+        tail.push({ ...snapshot, ...sample });
+        if (tail.length === 512) tail = tail.slice(-256);
+      }
+      await decompression;
+      const activeOrdinal = this.statementSnapshot ? this.breakEvent?.ordinal : undefined;
+      const activeEvents = this.statementSnapshot ? this.sourceSlot(this.statementSnapshot.tick) : undefined;
+      const archivedActive = this.statementSnapshot && [...archived.range(BigInt(this.statementSnapshot.tick),
+        BigInt(this.statementSnapshot.tick))].map(item => item.event);
+      if (!record || last !== snapshot.tick || !isDeepStrictEqual(tail.at(-1)?.values, snapshot.values) ||
+          record.signalEditBase + record.signalEdits.length !== this.signalEditBase + this.signalEdits.length ||
+          (record.events.at(-1)?.ordinal ?? previousArchived?.ordinal ?? -1) >= this.nextEventOrdinal ||
+          (activeOrdinal !== undefined && !isDeepStrictEqual(activeEvents, [
+            ...archivedActive || [], ...record.events.filter((event: ExecutionEvent) => event.tick === this.statementSnapshot!.tick),
+          ])) ||
+          history.overviewFrame().historyFailure)
+        throw Error("The replay history does not match the restored simulation.");
+      this.waveHistory.dispose();
+      this.waveHistory = history;
+      this.sampleStarts.clear();
+      for (const [name, tick] of starts) this.sampleStarts.set(name, tick);
+      this.snapshots = tail.slice(-256);
+      this.discardedSnapshots = history.sampleCount - this.snapshots.length;
+      this.events = record.events;
+      this.statementSamples.clear();
+      for (const [ordinal, sample] of record.statements)
+        this.statementSamples.set(ordinal, restoreStatementSample(sample));
+      if (record.version === 2) {
+        this.executionHistory?.dispose();
+        this.executionHistory = archived;
+      }
+      this.discardedEvents = record.discardedEvents;
+      this.discardedThrough = record.discardedThrough;
+      this.missingOrdinals = record.missingOrdinals;
+      this.signalEditBase = record.signalEditBase;
+      this.signalEdits = record.signalEdits;
+      this.scheduledEdits = record.scheduledEdits;
+      return record.metadata as unknown;
+    } catch (error) {
+      history.dispose();
+      archived.dispose();
+      throw error;
+    } finally {
+      stream.destroy();
+      input.destroy();
+    }
+  }
 
   private constructor(
     private readonly executable: string,
@@ -834,6 +1013,8 @@ export class LiveTraceSession {
           return;
         }
         if (frame.execution !== undefined) {
+          if (this.waiting?.command.startsWith("advance-entry "))
+            throw Error("The harness executed an event before the time-slot entry.");
           const event: unknown = frame.execution;
           const previous = this.events.at(-1);
           if (!isExecutionEvent(event))
@@ -846,7 +1027,7 @@ export class LiveTraceSession {
             throw Error("Live execution events are out of order.");
           this.missingOrdinals += event.ordinal - this.nextEventOrdinal;
           this.nextEventOrdinal = event.ordinal + 1;
-          this.events.push(event);
+          this.recordExecution(event);
           const signal = event.instance + "." + event.signal;
           let conditionSample: LiveSnapshot | undefined;
           if (frame.conditionValues !== undefined) {
@@ -886,12 +1067,6 @@ export class LiveTraceSession {
           ) {
             this.matchingEvent = event;
           }
-          if (this.events.length > LIVE_EXECUTION_BUFFER_LIMIT) {
-            const discarded = this.events.shift()!;
-            this.discardedThrough = discarded.tick;
-            this.statementSamples.delete(discarded.ordinal);
-            this.discardedEvents++;
-          }
           return;
         }
         const snapshot = frame.snapshot as LiveSnapshot | undefined;
@@ -928,7 +1103,10 @@ export class LiveTraceSession {
             typeof snapshot.timeBreakpoints !== "boolean") ||
           (snapshot.timeSlotEntryBreakpoints !== undefined &&
             (typeof snapshot.timeSlotEntryBreakpoints !== "boolean" ||
-              (snapshot.timeSlotEntryBreakpoints && (!vcs || !snapshot.timeBreakpoints)))) ||
+              (snapshot.timeSlotEntryBreakpoints && !snapshot.timeBreakpoints))) ||
+          (snapshot.timeSlotEntryCheckpoints !== undefined &&
+            (typeof snapshot.timeSlotEntryCheckpoints !== "boolean" ||
+              (snapshot.timeSlotEntryCheckpoints && (vcs || !snapshot.timeSlotEntryBreakpoints || !snapshot.persistentCheckpoints)))) ||
           (snapshot.signalChangeBreakpoints !== undefined &&
             (typeof snapshot.signalChangeBreakpoints !== "boolean" ||
               (snapshot.signalChangeBreakpoints && (!vcs || !snapshot.valueChangeEvents)))) ||
@@ -963,6 +1141,21 @@ export class LiveTraceSession {
         if (this.waiting?.command === "advance" && this.snapshot?.nextEditableTick !== undefined &&
             snapshot.tick !== this.snapshot.nextEditableTick)
           throw Error("The harness advanced to a tick different from its timed-edit lookahead.");
+        const command = this.waiting?.command;
+        const harnessEntry = !vcs && command?.startsWith("advance-entry ");
+        if (harnessEntry && (frame.timeSlotEntry !== true || frame.statementPause !== undefined ||
+            frame.signalChangePause !== undefined ||
+            snapshot.tick !== command!.slice("advance-entry ".length) || snapshot.done ||
+            snapshot.nextEditableTick !== undefined || !snapshot.timeSlotEntryBreakpoints || this.timeEntrySnapshot ||
+            !!snapshot.timeSlotEntryCheckpoints !== !!this.snapshot?.timeSlotEntryCheckpoints))
+          throw Error("The harness did not enter the requested time slot.");
+        if (!vcs && this.timeEntrySnapshot && snapshot.tick !== this.timeEntrySnapshot.tick)
+          throw Error("The harness did not resume at the paused time-slot entry.");
+        if (command?.startsWith("advance-to ") &&
+            (snapshot.tick !== command.slice("advance-to ".length) || snapshot.done ||
+              snapshot.nextEditableTick !== this.snapshot?.nextEditableTick ||
+              frame.statementPause !== undefined || frame.timeSlotEntry !== undefined || frame.signalChangePause !== undefined))
+          throw Error("The harness did not return the requested slot-end time without consuming its next event.");
         if (scheduledEdits && (snapshot.tick !== scheduledEdits[0].tick ||
             frame.statementPause !== undefined || frame.timeSlotEntry !== undefined || frame.signalChangePause !== undefined))
           throw Error("The harness did not complete the scheduled signal edits at the requested tick.");
@@ -1018,18 +1211,19 @@ export class LiveTraceSession {
         if (frame.timeSlotEntry !== undefined) {
           const startup = !observed && vcs?.signalChangeBreakpoints?.length &&
             tick === "0" && this.waiting?.command === "current";
-          if (frame.timeSlotEntry !== true || !vcs || !snapshot.timeSlotEntryBreakpoints ||
+          if (!harnessEntry && (frame.timeSlotEntry !== true || !vcs || !snapshot.timeSlotEntryBreakpoints ||
               (!startup && (this.snapshot ? BigInt(tick) <= BigInt(this.snapshot.tick)
                 : this.timeEntrySnapshot?.tick !== tick)) || snapshot.done ||
               !this.waiting || (this.timeEntrySnapshot
                 ? this.timeEntrySnapshot.tick !== tick
-                : !startup && this.waiting.command !== "advance"))
+                : !startup && this.waiting.command !== "advance")))
             throw Error("Invalid live time-slot entry.");
+          if (harnessEntry) this.verifySignalEditSnapshot(snapshot);
           this.timeEntrySnapshot = snapshot;
           this.signalChangePause = undefined;
           for (const name of Object.keys(values))
             if (!this.sampleStarts.has(name)) this.sampleStarts.set(name, tick);
-          this.waiting.resolve(snapshot);
+          this.waiting!.resolve(snapshot);
           return;
         }
         if (frame.signalChangePause !== undefined) {
@@ -1053,6 +1247,11 @@ export class LiveTraceSession {
           this.waiting.resolve(snapshot);
           return;
         }
+        if (!vcs && (snapshot.timeBreakpoints && !snapshot.done && snapshot.nextEditableTick === undefined ||
+            this.snapshot && (!!this.snapshot.timeBreakpoints !== !!snapshot.timeBreakpoints ||
+              !!this.snapshot.timeSlotEntryBreakpoints !== !!snapshot.timeSlotEntryBreakpoints ||
+              !!this.snapshot.timeSlotEntryCheckpoints !== !!snapshot.timeSlotEntryCheckpoints)))
+          throw Error("The harness must preserve its exact time breakpoint capability and ordinary tick lookahead.");
         this.verifySignalEditSnapshot(snapshot, this.snapshot, scheduledEdits?.filter(edit => edit.mode !== "deposit") ??
           (signalEdit ? [signalEdit] : []));
         if (signalEdit) this.signalEdits.push({ ...signalEdit, tick });
@@ -1313,6 +1512,7 @@ export class LiveTraceSession {
       editBinding: statementSampleBinding(snapshot),
     });
     this.statementProbe = { snapshot, event, locals: frameLocals?.values };
+    this.timeEntrySnapshot = undefined;
     request.resolve(snapshot);
   }
 
@@ -1324,6 +1524,8 @@ export class LiveTraceSession {
     launch: LiveLaunchOptions = {},
     privateCheckpoint = false,
     replayExchanges?: LiveExchanges,
+    expectedReplay?: ReplayCheckpointIdentity,
+    retainExecutionHistory = false,
   ) {
     if (
       vcs &&
@@ -1369,6 +1571,7 @@ export class LiveTraceSession {
     const checkpoint = settings.checkpointPath && await openLiveCheckpoint(
       path.resolve(runDirectory, settings.checkpointPath), before,
       { workingDirectory: runDirectory, plusargs, files },
+      expectedReplay,
     );
     let exchanges = replayExchanges;
     if (settings.externalServiceSocket) {
@@ -1404,6 +1607,8 @@ export class LiveTraceSession {
       exchanges || undefined,
       checkpoint ? checkpoint.nextExternalOrdinal : undefined,
     );
+    if (!vcs && (retainExecutionHistory || checkpoint && checkpoint.replayHistory))
+      session.executionHistory = new LiveExecutionHistory();
     try {
       const initial = await session.request("current");
       session.signalEditBase = (checkpoint && checkpoint.signalEditCount) || 0;
@@ -1438,6 +1643,12 @@ export class LiveTraceSession {
         throw Error("The harness did not restore the requested live checkpoint.");
       if (checkpoint && checkpoint.nextEventOrdinal)
         session.discardedThrough = initial.tick;
+      if (checkpoint) session.restoredBreakpoints = {
+        tick: checkpoint.tick,
+        replayHistory: checkpoint.replayHistory,
+        projectTimeBreakpoints: checkpoint.projectTimeBreakpoints,
+        breakpointCounts: checkpoint.breakpointCounts,
+      };
       const [after, checkedFiles] = await Promise.all([
         hash(executable),
         Promise.all(
@@ -1454,9 +1665,21 @@ export class LiveTraceSession {
       if (checkpoint && (!session.harnessSha256 || checkedFiles.some(file => !file.sha256)))
         throw Error("The executable or stimulus changed while restoring the checkpoint.");
       session.runInputs.files = checkedFiles;
+      if (checkpoint && checkpoint.timeSlotEntry) {
+        if (!initial.timeSlotEntryCheckpoints) throw Error("The harness cannot restore a time-slot entry checkpoint.");
+        const entry = await session.advanceToTimeEntry(BigInt(checkpoint.timeSlotEntry.tick));
+        if (timeEntrySampleSha256(entry) !== checkpoint.timeSlotEntry.sampleSha256)
+          throw Error("The restored time-slot entry sample differs from the checkpoint.");
+      }
+      if (checkpoint && checkpoint.statement && !privateCheckpoint) {
+        session.replayExternal = true;
+        await session.restoreCheckpointStatement(checkpoint.statement);
+        session.enableNewExchanges();
+      }
       return session;
     } catch (error) {
       session.dispose();
+      session.disposeWaveHistory();
       throw error;
     }
   }
@@ -1537,12 +1760,13 @@ export class LiveTraceSession {
         forceRanges: this.snapshot?.forceRanges ?? {},
         forceMasks: this.snapshot?.forceMasks ?? {},
         signalEditCount: this.signalEditBase + this.signalEdits.length,
-        timedSignalEdits: !this.statementSnapshot && this.snapshot?.nextEditableTick !== undefined,
+        timedSignalEdits: snapshot === this.snapshot && snapshot?.nextEditableTick !== undefined,
         pendingSignalEdits: this.scheduledEdits.flatMap(edit => {
           const tick = nextScheduledSignalEditTick(edit, BigInt(this.snapshot?.tick ?? "0"));
           return tick === undefined ? [] : [{ ...edit, tick: String(tick) }];
         }),
         persistentCheckpoints: this.supportsPersistentCheckpoints(),
+        timeSlotEntryCheckpoints: snapshot?.timeSlotEntryCheckpoints === true,
         bufferedOutput: !this.vcs && this.snapshot?.bufferedOutput === true,
       },
       failure: this.failure,
@@ -1568,12 +1792,69 @@ export class LiveTraceSession {
     return this.vcs ? "vcs" : "harness";
   }
 
-  async saveCheckpoint(directory: string, shareOutput = false) {
+  async saveCheckpoint(directory: string, shareOutput = false, breakpoints?: LiveCheckpointBreakpoints,
+    statement?: LiveCheckpointStatement, replay?: (directory: string) => Promise<void>) {
     this.requirePaused();
-    if (this.statementSnapshot) throw Error("Finish the current simulation slot before saving a checkpoint.");
+    const entry = this.timeEntrySnapshot;
+    if (this.statementSnapshot || (entry && !entry.timeSlotEntryCheckpoints))
+      throw Error("Finish the current simulation slot before saving a checkpoint.");
     if (this.exchanges && !this.exchanges.journal && !shareOutput)
       throw Error("External service history is available within the current reverse debug session. Configure externalExchangeJournal to save it.");
-    return this.writeCheckpoint(directory, this.snapshot, shareOutput, () => this.requirePaused());
+    const snapshot = this.snapshot;
+    return this.writeCheckpoint(directory, snapshot, shareOutput, () => {
+      this.requirePaused();
+      if (this.pausedSnapshot !== (entry ?? snapshot)) throw Error("The simulation moved before saving the checkpoint.");
+    }, breakpoints, entry, statement, replay);
+  }
+
+  checkpointStatement() {
+    this.requirePaused();
+    const snapshot = this.statementSnapshot;
+    const event = this.breakEvent;
+    if (!snapshot || !event || this.snapshot?.nextEventOrdinal === undefined || this.missingOrdinals || this.repeatedTick)
+      throw Error("Saving a statement requires a complete, ordered statement-entry replay.");
+    return {
+      tick: snapshot.tick, ordinal: event.ordinal,
+      sampleSha256: this.statementCheckpointDigest(snapshot),
+      deposits: this.signalEdits.flatMap(({ tick, statementOrdinal, ...edit }) =>
+        tick === snapshot.tick && statementOrdinal !== undefined && edit.mode === "deposit"
+          ? [{ ...edit, statementOrdinal }] : []),
+    };
+  }
+
+  private statementCheckpointDigest(snapshot: LiveSnapshot) {
+    const events = this.sourceSlot(snapshot.tick);
+    const captures = events.map(event => this.statementSample(event));
+    return createHash("sha256").update(JSON.stringify([timeEntrySampleSha256(snapshot), events, captures],
+      (_key, value) => value && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+        : value)).digest("hex");
+  }
+
+  private async advanceToStatement(ordinal: number, tick: string) {
+    if (this.statementSnapshot?.tick === tick && this.breakEvent?.ordinal === ordinal) return;
+    this.replayStatement = ordinal;
+    try {
+      await this.advance();
+    } finally {
+      this.replayStatement = undefined;
+    }
+    if (this.statementSnapshot?.tick !== tick || this.breakEvent?.ordinal !== ordinal)
+      throw Error("Replay did not reach the recorded statement at tick " + tick + ".");
+  }
+
+  private async restoreCheckpointStatement(statement: LiveCheckpointStatement) {
+    if (!this.snapshot?.interactiveStatements || this.snapshot.nextEventOrdinal === undefined)
+      throw Error("The harness cannot restore a statement-entry checkpoint.");
+    for (const edit of statement.deposits) {
+      await this.advanceToStatement(edit.statementOrdinal, statement.tick);
+      if (edit.localRoutine !== undefined)
+        await this.depositLocal(edit.signal, edit.value, edit.localRoutine, edit.statementOrdinal);
+      else await this.editSignal("deposit", edit.signal, edit.value, undefined, undefined, edit.select);
+    }
+    await this.advanceToStatement(statement.ordinal, statement.tick);
+    if (this.statementCheckpointDigest(this.statementSnapshot!) !== statement.sampleSha256)
+      throw Error("The restored statement-entry sample differs from the checkpoint.");
   }
 
   enableNewExchanges() {
@@ -1625,7 +1906,9 @@ export class LiveTraceSession {
     }
   }
 
-  private async writeCheckpoint(directory: string, snapshot?: LiveSnapshot, shareOutput = false, checkPaused?: () => void) {
+  private async writeCheckpoint(directory: string, snapshot?: LiveSnapshot, shareOutput = false, checkPaused?: () => void,
+    breakpoints?: LiveCheckpointBreakpoints, entry?: LiveSnapshot, statement?: LiveCheckpointStatement,
+    replay?: (directory: string) => Promise<void>) {
     if (!snapshot || !this.supportsPersistentCheckpoints() || !this.harnessSha256)
       throw Error("The live harness does not provide verified persistent checkpoints.");
     const absolute = path.resolve(this.runInputs.workingDirectory, directory);
@@ -1640,6 +1923,9 @@ export class LiveTraceSession {
       forcedSignals: snapshot.forcedSignals,
       forceMasks: snapshot.forceMasks,
       scheduledEdits: pending.length ? pending : undefined,
+      ...breakpoints,
+      timeSlotEntry: entry && !shareOutput ? { tick: entry.tick, sampleSha256: timeEntrySampleSha256(entry) } : undefined,
+      statement,
       nextEventOrdinal: snapshot.nextEventOrdinal,
       nextExternalOrdinal: snapshot.nextExternalOrdinal,
       externalJournal: snapshot.nextExternalOrdinal === undefined
@@ -1652,8 +1938,9 @@ export class LiveTraceSession {
       if (["exited", "error"].includes(this.state)) throw Error("The simulation stopped before saving the checkpoint.");
       if (snapshot !== this.snapshot || schedule !== this.scheduledEdits)
         throw Error("The live simulation or scheduled edits changed before saving the checkpoint.");
-      await this.request(`checkpoint ${statePath}`, { tick: snapshot.tick, operation: "checkpoint" });
-    }, snapshot.chunkedOutput ? { share: shareOutput } : undefined);
+      await this.request(entry ? `checkpoint-entry ${statePath}` : `checkpoint ${statePath}`,
+        { tick: snapshot.tick, operation: "checkpoint" });
+    }, snapshot.chunkedOutput ? { share: shareOutput } : undefined, replay);
   }
 
   setReplayCheckpointWriter(writer?: LiveTraceSession["checkpointWriter"]) {
@@ -1679,7 +1966,7 @@ export class LiveTraceSession {
   ) {
     this.requirePaused();
     const snapshot = this.snapshot!;
-    const tick = BigInt((event ? snapshot : this.statementSnapshot ?? snapshot).tick);
+    const tick = BigInt((this.timeEntrySnapshot ?? (event ? snapshot : this.statementSnapshot ?? snapshot)).tick);
     const initial = event && Object.hasOwn(snapshot.values, event.signal)
       ? snapshot.values[event.signal] : undefined;
     if (event && (!initial ||
@@ -1711,54 +1998,100 @@ export class LiveTraceSession {
 
   previousStatement() {
     return this.findPreviousSourceEvent(event =>
-      event.kind === "assignment-entered" && this.statementSamples.has(event.ordinal));
+      event.kind === "assignment-entered" && this.statementSample(event) !== undefined);
+  }
+
+  private recordExecution(event: ExecutionEvent, sample?: StatementSample) {
+    this.events.push(event);
+    if (sample) this.statementSamples.set(event.ordinal, sample);
+    if (this.events.length <= LIVE_EXECUTION_BUFFER_LIMIT) return;
+    const oldest = this.events.shift()!;
+    if (this.executionHistory) {
+      this.executionHistory.append({ event: oldest, statement: this.statementSamples.get(oldest.ordinal) });
+    } else {
+      this.discardedThrough = oldest.tick;
+      this.discardedEvents++;
+    }
+    this.statementSamples.delete(oldest.ordinal);
+  }
+
+  private *recordedExecution(first = 0n, last = lastExecutionTick, reverse = false) {
+    if (!reverse) yield* this.executionHistory?.range(first, last) ?? [];
+    const lowerBound = (tick: bigint, start = 0) => {
+      let end = this.events.length;
+      while (start < end) {
+        const middle = Math.floor((start + end) / 2);
+        if (BigInt(this.events[middle].tick) < tick) start = middle + 1;
+        else end = middle;
+      }
+      return start;
+    };
+    const start = lowerBound(first);
+    const end = lowerBound(last + 1n, start);
+    for (let index = reverse ? end - 1 : start; index >= start && index < end; index += reverse ? -1 : 1) {
+      const event = this.events[index];
+      yield { event, statement: this.statementSamples.get(event.ordinal) };
+    }
+    if (reverse) yield* this.executionHistory?.range(first, last, true) ?? [];
+  }
+
+  private statementSample(event: ExecutionEvent) {
+    const recent = this.statementSamples.get(event.ordinal);
+    if (recent) return recent;
+    const tick = BigInt(event.tick);
+    for (const record of this.executionHistory?.range(tick, tick) ?? [])
+      if (record.event.ordinal === event.ordinal && record.statement) return restoreStatementSample(record.statement);
   }
 
   private findPreviousSourceEvent(matches: (event: ExecutionEvent) => boolean) {
     this.requirePaused();
-    const tick = BigInt((this.statementSnapshot ?? this.snapshot)!.tick);
+    const tick = BigInt(this.pausedSnapshot!.tick);
     const cursor = this.statementSnapshot ? this.breakEvent : this.sourceReplayCursor;
     if (this.missingOrdinals || this.repeatedTick)
       throw Error("Source replay requires ordered execution events and distinct sampled slots.");
-    const event = this.events.findLast(entry => (
-      BigInt(entry.tick) < tick ||
+    for (const { event: entry } of this.recordedExecution(0n, tick, true)) {
+      if (!(BigInt(entry.tick) < tick ||
         (entry.tick === cursor?.tick && entry.ordinal < cursor.ordinal) ||
         (!cursor && this.snapshot?.interactiveStatements && entry.kind === "assignment-entered" &&
           BigInt(entry.tick) === tick)
-    ) && matches(entry));
-    if (!event) {
-      if (this.discardedEvents) throw Error("No matching source event in the retained execution history.");
-      return undefined;
+      ) || !matches(entry)) continue;
+      this.sourceSlot(entry.tick);
+      return entry;
     }
-    this.sourceSlot(event.tick);
-    return event;
+    if (this.discardedEvents) throw Error("No matching source event in the retained execution history.");
   }
 
   sourceSlot(tick: string) {
     if (this.missingOrdinals ||
         (this.discardedThrough !== undefined && BigInt(this.discardedThrough) >= BigInt(tick)))
       throw Error("The execution event sequence for this source slot is incomplete.");
-    return this.events.filter(event => event.tick === tick);
+    const time = BigInt(tick);
+    return Array.from(this.recordedExecution(time, time), record => record.event);
   }
 
   selectSourceReplayEvent(event: ExecutionEvent) {
     this.requirePaused();
-    if (this.snapshot?.tick !== event.tick || !this.events.includes(event))
+    if (this.snapshot?.tick !== event.tick || !this.sourceSlot(event.tick).some(record => record.ordinal === event.ordinal))
       throw Error("The recorded source event is outside the current paused slot.");
     this.sourceReplayCursor = this.breakEvent = event;
   }
 
-  async replayFrom(directory: string, target: bigint, operation: AbortSignal, statement?: ExecutionEvent,
-    collectionReads?: readonly CollectionReadEvidence[], earlierReads?: ReadonlyMap<string, CollectionReadEvidence[]>) {
+  async replayFrom(checkpoint: string | (ReplayCheckpointIdentity & { directory: string }),
+    target: bigint, operation: AbortSignal, statement?: ExecutionEvent,
+    collectionReads?: readonly CollectionReadEvidence[], earlierReads?: ReadonlyMap<string, CollectionReadEvidence[]>,
+    timeEntries?: ReplayTimeEntries) {
     this.requirePaused();
     const original = this.snapshot!;
     const originalPause = this.statementSnapshot;
-    const originalTick = BigInt((originalPause ?? original).tick);
+    const originalEntry = this.timeEntrySnapshot;
+    const originalTick = BigInt(this.pausedSnapshot!.tick);
+    const targetEntry = timeEntries?.target;
+    const partialSlot = !!statement || !!targetEntry;
     if (this.repeatedTick)
       throw Error("Replay needs a distinct simulation tick for each observed time slot.");
-    if (target > originalTick || (target === originalTick && !statement))
+    if (target > originalTick || (target === originalTick && (!partialSlot || originalEntry)))
       throw Error("Choose a time earlier than the paused simulation.");
-    if (statement && (!original.interactiveStatements || !this.statementSamples.has(statement.ordinal) ||
+    if (statement && (!original.interactiveStatements || !this.statementSample(statement) ||
         BigInt(statement.tick) !== target))
       throw Error("The selected assignment lacks a recorded statement-entry sample.");
     if (this.waveUpdate().historyFailure)
@@ -1773,8 +2106,8 @@ export class LiveTraceSession {
           workingDirectory,
           plusargs,
           stimulusFiles: files?.map(file => file.path),
-          checkpointPath: directory,
-        }, true, this.exchanges);
+          checkpointPath: typeof checkpoint === "string" ? checkpoint : checkpoint.directory,
+        }, true, this.exchanges, typeof checkpoint === "string" ? undefined : checkpoint, !!this.executionHistory);
       operation.throwIfAborted();
       const first = candidate.snapshot!;
       if ((original.associativeCatalogues !== undefined || first.associativeCatalogues !== undefined) &&
@@ -1787,7 +2120,7 @@ export class LiveTraceSession {
           (this.signalEdits[editIndex] && BigInt(this.signalEdits[editIndex].tick) < BigInt(first.tick)) ||
           (editIndex > 0 && BigInt(this.signalEdits[editIndex - 1].tick) > BigInt(first.tick)))
         throw Error("The checkpoint does not match the live signal edit history.");
-      if (BigInt(first.tick) > target || (statement && BigInt(first.tick) === target))
+      if (BigInt(first.tick) > target || (partialSlot && BigInt(first.tick) === target))
         throw Error("The requested time is before the replay checkpoint.");
       const firstTick = BigInt(first.tick);
       let pendingIndex = 0;
@@ -1812,16 +2145,11 @@ export class LiveTraceSession {
       const ordered = first.nextEventOrdinal !== undefined;
       if (intermediate && ordered !== (original.nextEventOrdinal !== undefined))
         throw Error("The checkpoint and original run differ in execution ordinal coverage.");
-      const expectedByTick = new Map<string, ExecutionEvent[]>();
       if (ordered) {
-        const boundary = this.events.find(entry => BigInt(entry.tick) > BigInt(first.tick));
+        const nextEvent = this.recordedExecution(firstTick + 1n).next();
+        const boundary = nextEvent.done === false ? nextEvent.value.event : undefined;
         if (intermediate && first.nextEventOrdinal !== (boundary?.ordinal ?? this.nextEventOrdinal))
           throw Error("The checkpoint has a different execution event ordinal from the original run.");
-        for (const event of this.events) {
-          const atTick = expectedByTick.get(event.tick) ?? [];
-          atTick.push(event);
-          expectedByTick.set(event.tick, atTick);
-        }
       }
       let verifiedCollectionReads = false;
       const verifyCollectionReads = async (snapshot: LiveSnapshot, reads: readonly CollectionReadEvidence[]) => {
@@ -1838,15 +2166,11 @@ export class LiveTraceSession {
           const ordinal = edit.statementOrdinal;
           if (ordinal === undefined || ordinal > lastOrdinal) break;
           operation.throwIfAborted();
-          if (candidate!.breakEvent?.ordinal !== ordinal || !candidate!.statementSnapshot) {
-            candidate!.replayStatement = ordinal;
-            await candidate!.advance();
-            candidate!.replayStatement = undefined;
-          }
-          if (!candidate!.statementSnapshot || candidate!.breakEvent?.ordinal !== ordinal || !("value" in edit))
+          await candidate!.advanceToStatement(ordinal, tick);
+          if (!candidate!.statementSnapshot || !("value" in edit))
             throw Error("Replay did not reach the recorded Deposit statement at tick " + tick + ".");
           if (ordinal !== verifiedOrdinal) {
-            const source = this.statementSamples.get(ordinal);
+            const source = this.statementSample(candidate!.breakEvent!);
             const replay = candidate!.statementSamples.get(ordinal);
             if (!isDeepStrictEqual(source?.beforeDeposit, candidate!.statementSnapshot.values) ||
                 !isDeepStrictEqual(source?.beforeDepositLocals, replay?.frameLocals))
@@ -1866,7 +2190,11 @@ export class LiveTraceSession {
           editIndex++;
         }
       };
-      const committedLimit = statement ? target - 1n : target;
+      const verifyEntryReads = async (tick: bigint) => {
+        const reads = timeEntries?.reads.get(String(tick));
+        if (reads?.length) await verifyCollectionReads(await candidate!.advanceToTimeEntry(tick), reads);
+      };
+      const committedLimit = partialSlot ? target - 1n : target;
       while (start !== undefined) {
         const page = await this.readWavePage(BigInt(start), committedLimit, 128, operation);
         for (const expected of page.samples) {
@@ -1875,12 +2203,13 @@ export class LiveTraceSession {
           if (verifiedTick === undefined && expected.tick !== first.tick)
             throw Error("The original run has no matching checkpoint sample.");
           if (tick > BigInt(observed.tick)) {
+            await verifyEntryReads(tick);
             await replayStatementDeposits(expected.tick);
-            observed = await candidate.advance();
+            observed = await candidate.advance(tick);
             if (ordered) {
               const retained = this.discardedThrough === undefined || tick > BigInt(this.discardedThrough);
               if (observed.nextEventOrdinal === undefined ||
-                  (retained && !isDeepStrictEqual(expectedByTick.get(expected.tick) ?? [], candidate.sourceSlot(expected.tick))))
+                  (retained && !isDeepStrictEqual(this.sourceSlot(expected.tick), candidate.sourceSlot(expected.tick))))
                 throw Error("Source replay diverged from the recorded statement sequence at tick " + expected.tick + ".");
             }
           }
@@ -1903,22 +2232,26 @@ export class LiveTraceSession {
         }
         start = page.nextStart;
       }
-      if (verifiedTick === undefined || (!statement && verifiedTick !== target))
+      if (verifiedTick === undefined || (!partialSlot && verifiedTick !== target))
         throw Error("The requested time has no recorded end-of-slot sample.");
-      if (statement) {
+      if (targetEntry) {
         operation.throwIfAborted();
+        const entry = await candidate.advanceToTimeEntry(target);
+        if (!isDeepStrictEqual(entry.values, targetEntry.values) ||
+            !isDeepStrictEqual(entry.depositAssociative, targetEntry.depositAssociative))
+          throw Error("Replay diverged at the recorded time-slot entry at tick " + target + ".");
+        await verifyCollectionReads(entry, [...collectionReads ?? [], ...timeEntries?.reads.get(entry.tick) ?? []]);
+      } else if (statement) {
+        operation.throwIfAborted();
+        await verifyEntryReads(target);
         await replayStatementDeposits(statement.tick, statement.ordinal);
-        if (!candidate.statementSnapshot || candidate.breakEvent?.ordinal !== statement.ordinal) {
-          candidate.replayStatement = statement.ordinal;
-          await candidate.advance();
-          candidate.replayStatement = undefined;
-        }
+        await candidate.advanceToStatement(statement.ordinal, statement.tick);
         const expected = this.sourceSlot(statement.tick).filter(event => event.ordinal <= statement.ordinal);
         const actual = candidate.sourceSlot(statement.tick);
         if (!candidate.statementSnapshot || candidate.breakEvent?.ordinal !== statement.ordinal ||
             !isDeepStrictEqual(expected, actual) ||
             expected.some(event => !isDeepStrictEqual(
-              this.statementSamples.get(event.ordinal), candidate.statementSamples.get(event.ordinal))))
+              this.statementSample(event), candidate.statementSample(event))))
           throw Error("Replay diverged before the recorded statement entry at tick " + statement.tick + ".");
         if (collectionReads?.length && !verifiedCollectionReads)
           await verifyCollectionReads(candidate.statementSnapshot, collectionReads);
@@ -1929,7 +2262,28 @@ export class LiveTraceSession {
       if (intermediate) {
         if (!this.supportsIntermediateReplayCheckpoints || !candidate.supportsIntermediateReplayCheckpoints)
           throw Error("Restoring this checkpoint requires a continuous execution event history.");
-        if (ordered) {
+        if (ordered && candidate.executionHistory) {
+          const suffixHistory = candidate.executionHistory;
+          const suffixRecords = candidate.events.map(event => ({ event, statement: candidate!.statementSamples.get(event.ordinal) }));
+          candidate.executionHistory = new LiveExecutionHistory();
+          candidate.events = [];
+          candidate.statementSamples.clear();
+          candidate.discardedThrough = this.discardedThrough;
+          candidate.discardedEvents = this.discardedEvents;
+          try {
+            for (const { event, statement } of this.recordedExecution(0n, firstTick)) {
+              operation.throwIfAborted();
+              candidate.recordExecution(event, statement && restoreStatementSample(statement));
+            }
+            for (const { event, statement } of suffixHistory.range(0n, lastExecutionTick)) {
+              operation.throwIfAborted();
+              candidate.recordExecution(event, statement && restoreStatementSample(statement));
+            }
+            for (const { event, statement } of suffixRecords) candidate.recordExecution(event, statement);
+          } finally {
+            suffixHistory.dispose();
+          }
+        } else if (ordered) {
           const prefix = this.events.filter(event => BigInt(event.tick) <= BigInt(first.tick));
           const combined = [...prefix, ...candidate.events];
           const trimmed = Math.max(0, combined.length - LIVE_EXECUTION_BUFFER_LIMIT);
@@ -1963,7 +2317,7 @@ export class LiveTraceSession {
       operation.throwIfAborted();
       this.replaying = false;
       this.requirePaused();
-      if (this.snapshot !== original || this.statementSnapshot !== originalPause)
+      if (this.snapshot !== original || this.statementSnapshot !== originalPause || this.timeEntrySnapshot !== originalEntry)
         throw Error("The original simulation moved during replay.");
       candidate.breakpoint = this.breakpoint;
       candidate.checkpointWriter = this.checkpointWriter;
@@ -1998,8 +2352,10 @@ export class LiveTraceSession {
       (!this.dynamicallySampled.has(name) || (changeStart !== undefined && first > changeStart));
     const statementScope = !!(valueChangeEvents && this.snapshot?.statementEntryEvents &&
       !this.snapshot.executionEvents && this.nativeStatementScopes?.has(instance));
-    const matching = this.events.filter(
-      (event) =>
+    const matching: ExecutionEvent[] = [];
+    let matched = 0;
+    for (const { event } of this.recordedExecution(first, last)) {
+      if (
         ((event.instance === instance &&
           (event.kind !== "assignment-entered" || event.signal !== undefined ||
             (statementScope && matchesNativeStatementSite(event, statementSites, this.runInputs.workingDirectory))) &&
@@ -2007,12 +2363,15 @@ export class LiveTraceSession {
           event.interfaceAccesses?.some(
             (access) =>
               access.instance === instance && access.signal === signal,
-          )) &&
-        first <= BigInt(event.tick) &&
-        BigInt(event.tick) <= last,
-    );
+          ))
+      ) {
+        matched++;
+        matching.push(event);
+        if (matching.length > responseLimit) matching.shift();
+      }
+    }
     return {
-      events: matching.slice(-responseLimit),
+      events: matching,
       coverage: {
         available: this.supportsExecutionEvents() || valueChangeEvents,
         ...(valueChangeEvents ? { valueChangeEvents } : {}),
@@ -2022,7 +2381,7 @@ export class LiveTraceSession {
         olderEventsDiscarded:
           this.discardedThrough !== undefined &&
           BigInt(this.discardedThrough) >= first,
-        responseOmitted: Math.max(0, matching.length - responseLimit),
+        responseOmitted: matched - matching.length,
       },
     };
   }
@@ -2342,6 +2701,7 @@ export class LiveTraceSession {
 
   disposeWaveHistory() {
     this.waveHistory.dispose();
+    this.executionHistory?.dispose();
   }
 
   onWaveUpdate(listener: () => void) {
@@ -2480,7 +2840,16 @@ export class LiveTraceSession {
       throw Error("The live simulation is not ready for this action.");
   }
 
-  private async advance() {
+  private advanceToTimeEntry(tick: bigint) {
+    const snapshot = this.snapshot;
+    if (this.vcs || !snapshot?.timeSlotEntryBreakpoints || !snapshot.nextEditableTick ||
+        this.timeEntrySnapshot || this.statementSnapshot ||
+        tick <= BigInt(snapshot.tick) || tick > BigInt(snapshot.nextEditableTick))
+      throw Error("The harness cannot enter the requested time slot.");
+    return this.request(`advance-entry ${tick}`);
+  }
+
+  private async advance(replayTick?: bigint) {
     const previous = this.snapshot;
     this.advancing = true;
     if (!this.statementSnapshot) {
@@ -2501,14 +2870,31 @@ export class LiveTraceSession {
       }
       const upcoming = previous?.nextEditableTick;
       const due: ScheduledLiveSignalEdit[] = [];
+      let exactStop: bigint | undefined;
       if (upcoming && previous) {
         const next = BigInt(upcoming);
         const after = BigInt(previous.tick);
+        let deadline = this.timeEntrySnapshot ? BigInt(this.timeEntrySnapshot.tick) : undefined;
+        if (deadline === undefined && previous.timeBreakpoints && !this.statementSnapshot) {
+          deadline = replayTick ?? this.debugBreakpoints?.nextTimeStop?.(previous);
+          if (replayTick === undefined && previous.timeSlotEntryBreakpoints &&
+              deadline !== undefined && after < deadline && deadline <= next) {
+            const entry = await this.advanceToTimeEntry(deadline);
+            const hit = await this.debugBreakpoints?.timeSlotEntry?.(entry,
+              entry.collectionReads ? (path, width) => this.queryCollectionElement(entry, path, width) : undefined);
+            if (hit !== undefined || this.state === "paused") {
+              this.debugHit = hit;
+              this.state = "paused";
+              return entry;
+            }
+          }
+        }
+        if (deadline !== undefined && after < deadline && deadline < next) exactStop = deadline;
         for (const edit of this.scheduledEdits) {
           const tick = nextScheduledSignalEditTick(edit, after);
-          if (tick !== undefined && tick < next)
+          if (tick !== undefined && tick < next && (exactStop === undefined || tick <= exactStop))
             throw Error("The harness has no simulation slot at a scheduled signal edit time.");
-          if (tick === next) {
+          if (exactStop === undefined && tick === next) {
             if (edit.mode === "deposit" && !liveDepositElementPresent(previous, edit.signal)) {
               this.log("Skipped scheduled Deposit at tick " + upcoming + " because " + edit.signal + " was absent.");
             } else {
@@ -2517,7 +2903,8 @@ export class LiveTraceSession {
           }
         }
       }
-      const command: "advance" | "resume-statement" | `advance-edits ${string}` = due.length ? `advance-edits ${upcoming}\t${due.map(signalEditCommand).join("\t")}`
+      const command = exactStop !== undefined ? `advance-to ${exactStop}` as const
+        : due.length ? `advance-edits ${upcoming}\t${due.map(signalEditCommand).join("\t")}` as const
         : this.statementSnapshot ? "resume-statement" : "advance";
       let next = await this.request(command, undefined, undefined, due.length ? due : undefined);
       while (this.statementProbe) {
@@ -2546,7 +2933,7 @@ export class LiveTraceSession {
           hit = this.debugBreakpoints?.valueChange?.(event, snapshot);
           if (hit !== undefined) this.breakEvent = event;
         } else {
-          hit = this.debugBreakpoints?.timeSlotEntry?.(next);
+          hit = await this.debugBreakpoints?.timeSlotEntry?.(next);
           await this.rearmPeriodicDebugTimes(BigInt(next.tick));
         }
         if (hit !== undefined || this.state === "paused") {
@@ -2884,7 +3271,7 @@ export class LiveTraceSession {
   private request(command: string, fileReply: undefined, signalEdit: undefined,
     scheduledEdits: undefined, collectionRead: CollectionRead): Promise<CollectionReadResult>;
   private request(
-    command: "current" | "advance" | `advance-edits ${string}` | "resume-statement" | `sample ${string}` | `${LiveSignalEdit["mode"]} ${string}` | `watch-change ${number}` | `condition-mask ${string}` | `break-mask ${string}` | `schedule ${bigint}` | `schedule-entry ${bigint}` | `checkpoint ${string}` | `export-output ${string}`,
+    command: "current" | "advance" | `advance-entry ${bigint}` | `advance-to ${bigint}` | `advance-edits ${string}` | "resume-statement" | `sample ${string}` | `${LiveSignalEdit["mode"]} ${string}` | `watch-change ${number}` | `condition-mask ${string}` | `break-mask ${string}` | `schedule ${bigint}` | `schedule-entry ${bigint}` | `checkpoint ${string}` | `checkpoint-entry ${string}` | `export-output ${string}`,
     fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"],
     signalEdit?: LiveSignalEdit,
     scheduledEdits?: ScheduledLiveSignalEdit[],

@@ -628,6 +628,87 @@ test("Verilator recovers an unresolved exchange using a matching service reply",
   assert.equal(service.requests.length, 6);
 });
 
+test("Verilator reopens a reverse archive with a durable external exchange journal", {
+  skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE || process.platform === "win32",
+  timeout: 20000,
+}, async t => {
+  const { startExchangeService } = require("./fixtures/trace/live-exchange-service.cjs");
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const program = path.resolve(process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-archive-exchanges-"));
+  const service = await startExchangeService(path.join(root, "live.sock"));
+  let session;
+  let debug;
+  const close = () => {
+    debug?.dispose();
+    session?.disposeWaveHistory();
+  };
+  t.after(async () => {
+    close();
+    await service.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  async function open(checkpointPath) {
+    close();
+    debug = new AutomationDebugger({
+      root, active: () => session,
+      start: async (...args) => session = await LiveTraceSession.start(...args),
+      replace(previous, next) { assert.equal(previous, session); session = next; },
+      stop: value => value.dispose(),
+    });
+    await request("launch", {
+      program, cwd: root, externalServiceSocket: "live.sock", externalExchangeJournal: "journal",
+      checkpointPath, reverseReplay: true, persistReplayHistory: true, replayCheckpointInterval: 4,
+    });
+    await request("setFunctionBreakpoints", { breakpoints: ["9", "19", "21"].map(tick => ({ name: "$tick == " + tick })) });
+    await request("configurationDone");
+  }
+  async function stop(command, tick) {
+    const reply = await request(command);
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot.tick === tick) return { snapshot: status.snapshot, body: reply.body };
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected the simulation to pause at tick " + tick);
+  }
+  await open();
+  const { snapshot: first } = await stop("continue", "9");
+  const { snapshot: saved } = await stop("continue", "19");
+  assert.equal(service.requests.length, 11);
+  await request("waveSaveCheckpoint", { path: "archive.wwcheckpoint" });
+  await open("archive.wwcheckpoint");
+  assert.equal(session.waveUpdate().firstTick, "0");
+  assert.deepEqual(session.status().snapshot.values, saved.values);
+  const manifest = path.join(root, "archive.wwcheckpoint", "replay-checkpoints", "8", "checkpoint.json");
+  const contents = await fs.readFile(manifest);
+  const original = session;
+  await fs.appendFile(manifest, "\n");
+  await assert.rejects(request("reverseContinue"), /archived replay checkpoint manifest differs from its history at tick 8/);
+  assert.equal(session, original);
+  assert.equal(session.status().snapshot.tick, "19");
+  await fs.writeFile(manifest, contents);
+  const { snapshot: replayed, body } = await stop("reverseContinue", "9");
+  assert.equal(body.checkpointTick, "8");
+  assert.deepEqual(replayed.values, first.values);
+  assert.equal(replayed.nextExternalOrdinal, 6);
+  await request("waveSaveCheckpoint", { path: "branch.wwcheckpoint" });
+  const candidates = dir => fs.readdir(path.join(root, dir, "replay-checkpoints"));
+  assert.deepEqual((await candidates("archive.wwcheckpoint")).sort(), ["12", "16", "4", "8"]);
+  assert.deepEqual((await candidates("branch.wwcheckpoint")).sort(), ["4", "8"]);
+  await open("branch.wwcheckpoint");
+  assert.equal((await request("waveReverseToTime", { timeFs: "5000000" })).body.checkpointTick, "4");
+  assert.deepEqual((await stop("continue", "9")).snapshot.values, first.values);
+  assert.deepEqual((await stop("continue", "19")).snapshot.values, saved.values);
+  assert.equal(service.requests.length, 11);
+  assert.equal(service.connections, 1);
+  const { snapshot: extended } = await stop("continue", "21");
+  assert.equal(extended.nextExternalOrdinal, 12);
+  assert.deepEqual(service.requests.map(entry => entry.ordinal), Array.from({ length: 12 }, (_, index) => index));
+});
+
 test("Verilator preserves asynchronous socket push batches and their collection ticks on replay", {
   skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_PUSH || process.platform === "win32",
 }, async (t) => {
@@ -827,7 +908,7 @@ test("Verilator DAP stops before two statements in the same active evaluation sl
   assert.deepEqual(pair(await at(1, "verilator-1")), ["0", "0"]);
   assert.equal(session.waveUpdate().lastTick, "0");
   assert.equal((await request("stackTrace", {})).body.stackFrames[0].line, firstLine);
-  await assert.rejects(request("waveSaveCheckpoint", {path: "partial"}), /Finish the current simulation slot/);
+  assert.equal((await request("waveSaveCheckpoint", { path: "partial" })).body.tick, "1");
   await request("stepIn");
   assert.deepEqual(pair(await at(1, "verilator-2")), ["1", "0"]);
   assert.equal((await request("stackTrace", {})).body.stackFrames[0].line, secondLine);
@@ -1178,6 +1259,322 @@ test("Verilator source breakpoints query unrecorded collection elements at the e
   assert.equal((await request("reverseContinue")).body.eventOrdinal, 3);
   assert.equal((await request("reverseContinue")).body.eventOrdinal, 2);
   assert.equal((await request("evaluate", { expression: "sv: " + element })).body.result, "1011");
+});
+
+test("Verilator checkpoints retain project and editor breakpoint counts through a new process and reverse replay", {
+  skip: !process.env.WAVE_TEST_VERILATOR_SOURCE_QUERIES,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-hit-checkpoint-"));
+  const filename = path.resolve(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv");
+  const source = await fs.readFile(filename, "utf8");
+  const sha256 = require("node:crypto").createHash("sha256").update(source).digest("hex");
+  const lines = source.split("\n");
+  const first = lines.findIndex(line => line.includes("first_q = !first_q;")) + 1;
+  const second = lines.findIndex(line => line.includes("second_q = first_q ^")) + 1;
+  await fs.writeFile(path.join(root, "execution.jsonl"), JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: sha256, scale: "1ns",
+    waveformSha256: "0".repeat(64),
+    statements: {
+      "verilator-1": { file: filename, line: first, column: 5, sha256 },
+      "verilator-2": { file: filename, line: second, column: 5, sha256 },
+    },
+  }) + "\n");
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { kind: "source", enabled: true, file: filename, line: second, once: true },
+      { kind: "signal", enabled: true, signal: "TOP.clk", edge: "rising", once: true, skip: 1 },
+      { kind: "absolute", enabled: true, timeFs: "2000000" },
+    ] },
+  }));
+  let session;
+  let debug;
+  const close = () => {
+    debug?.dispose();
+    session?.disposeWaveHistory();
+  };
+  t.after(async () => {
+    close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const open = async (checkpointPath, sourceHit = "3", persistReplayHistory = false) => {
+    close();
+    debug = new AutomationDebugger({
+      root, active: () => session,
+      start: async (...args) => session = await LiveTraceSession.start(...args),
+      replace(previous, next) { assert.equal(previous, session); session = next; },
+      stop: value => value.dispose(),
+    });
+    await request("launch", { program: process.env.WAVE_TEST_VERILATOR_SOURCE_QUERIES, cwd: root,
+      executionLog: "execution.jsonl", breakpointProject: "saved.waveproj", reverseReplay: true,
+      checkpointPath, persistReplayHistory });
+    const source = await request("setBreakpoints", { source: { path: filename },
+      breakpoints: [{ line: first, hitCondition: sourceHit }] });
+    const fn = await request("setFunctionBreakpoints", { breakpoints: [{ name: "sv: TOP.clk", hitCondition: "% 3" }] });
+    assert.equal(source.body.breakpoints[0].verified, true);
+    assert.equal(fn.body.breakpoints[0].verified, true);
+    await request("configurationDone");
+    return { source: source.body.breakpoints[0].id, fn: fn.body.breakpoints[0].id };
+  };
+  const stop = async (command, tick, id, statement) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const stopped = response.events.find(event => event.event === "stopped");
+      if (stopped) {
+        const status = session.status();
+        assert.equal(status.snapshot.tick, tick);
+        assert.deepEqual(stopped.body.hitBreakpointIds, [id]);
+        assert.equal(status.statementPaused, !!statement);
+        if (statement) assert.equal(status.breakEvent.statementId, statement);
+        return;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await open();
+  await stop("continue", "1", 1, "verilator-2");
+  await stop("continue", "2", 3);
+  await request("waveSaveCheckpoint", { path: "first.wwcheckpoint" });
+  const file = path.join(root, "first.wwcheckpoint", "checkpoint.json");
+  const manifest = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.deepEqual(Object.values(manifest.breakpointCounts), [1, 1, 1, 1]);
+  const ids = await open("first.wwcheckpoint");
+  await stop("continue", "3", 2);
+  await stop("continue", "5", ids.source, "verilator-1");
+  await stop("continue", "5", ids.fn);
+  await stop("reverseContinue", "5", ids.source, "verilator-1");
+  await stop("reverseContinue", "3", 2);
+  await stop("continue", "5", ids.source, "verilator-1");
+  await stop("continue", "5", ids.fn);
+  await request("waveSaveCheckpoint", { path: "second.wwcheckpoint" });
+  const reopened = await open("second.wwcheckpoint");
+  await stop("continue", "11", reopened.fn);
+  const changed = await open("first.wwcheckpoint", "2");
+  await stop("continue", "3", 2);
+  await stop("continue", "5", changed.source, "verilator-1");
+  const archived = await open(undefined, "3", true);
+  await stop("continue", "1", 1, "verilator-2");
+  await stop("continue", "2", 3);
+  await stop("continue", "3", 2);
+  await stop("continue", "5", archived.source, "verilator-1");
+  await stop("continue", "5", archived.fn);
+  await request("waveSaveCheckpoint", { path: "history.wwcheckpoint" });
+  const restored = await open("history.wwcheckpoint", "3", true);
+  assert.equal(session.waveUpdate().firstTick, "0");
+  assert.equal(session.waveUpdate().lastTick, "5");
+  await stop("reverseContinue", "5", restored.source, "verilator-1");
+  await stop("reverseContinue", "3", 2);
+  await stop("reverseContinue", "2", 3);
+  await stop("reverseContinue", "1", 1, "verilator-2");
+  await stop("continue", "2", 3);
+  await stop("continue", "3", 2);
+  await stop("continue", "5", restored.source, "verilator-1");
+  await stop("continue", "5", restored.fn);
+  await request("waveSaveCheckpoint", { path: "history-again.wwcheckpoint" });
+  await open("history-again.wwcheckpoint");
+  assert.equal(session.waveUpdate().firstTick, "0");
+  const archivedPath = path.join(root, "history.wwcheckpoint");
+  const compressed = await fs.readFile(path.join(archivedPath, "replay.jsonl.gz"));
+  await fs.appendFile(path.join(archivedPath, "replay.jsonl.gz"), "{}\n");
+  await assert.rejects(open("history.wwcheckpoint"), /replay history differs from its manifest/);
+  const plain = require("node:zlib").gunzipSync(compressed);
+  const headerPath = path.join(archivedPath, "checkpoint.json");
+  const header = JSON.parse(await fs.readFile(headerPath, "utf8"));
+  const brokenGzip = compressed.subarray(0, compressed.length - 4);
+  header.replaySha256 = require("node:crypto").createHash("sha256").update(brokenGzip).digest("hex");
+  await fs.writeFile(path.join(archivedPath, "replay.jsonl.gz"), brokenGzip);
+  await fs.writeFile(headerPath, JSON.stringify(header));
+  await assert.rejects(open("history.wwcheckpoint"), /unexpected end of file/);
+  delete header.replayEncoding;
+  header.replaySha256 = require("node:crypto").createHash("sha256").update(plain).digest("hex");
+  await fs.writeFile(path.join(archivedPath, "replay.jsonl"), plain);
+  await fs.writeFile(headerPath, JSON.stringify(header));
+  const legacy = await open("history.wwcheckpoint");
+  await stop("reverseContinue", "5", legacy.source, "verilator-1");
+  await stop("reverseContinue", "3", 2);
+  const bad = structuredClone(manifest);
+  bad.breakpointCounts[Object.keys(bad.breakpointCounts)[0]] = -1;
+  await fs.writeFile(file, JSON.stringify(bad));
+  await assert.rejects(open("first.wwcheckpoint"), /Invalid live checkpoint manifest/);
+});
+
+test("Verilator checkpoints reconstruct an active statement and its in-slot deposits across launches", {
+  skip: !process.env.WAVE_TEST_VERILATOR_STATEMENT_COLLECTIONS,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-statement-checkpoint-"));
+  const filename = path.resolve(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv");
+  const source = await fs.readFile(filename, "utf8");
+  const sha256 = require("node:crypto").createHash("sha256").update(source).digest("hex");
+  const sites = ["first_q = !first_q;", "second_q = first_q ^",
+    "collection_result = named_values"].map(target => source.split("\n").findIndex(line => line.includes(target)) + 1);
+  await fs.writeFile(path.join(root, "execution.jsonl"), JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: sha256, scale: "1ns",
+    waveformSha256: "0".repeat(64),
+    statements: Object.fromEntries(sites.map((line, index) => [
+      "verilator-" + (index + 1), { file: filename, line, column: 5, sha256 },
+    ])),
+  }) + "\n");
+  let session;
+  let debug;
+  const close = () => {
+    debug?.dispose();
+    session?.disposeWaveHistory();
+  };
+  t.after(async () => {
+    close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const open = async checkpointPath => {
+    close();
+    debug = new AutomationDebugger({
+      root, active: () => session,
+      start: async (...args) => session = await LiveTraceSession.start(...args),
+      replace(previous, next) { assert.equal(previous, session); session = next; },
+      stop: value => value.dispose(),
+    });
+    await request("launch", { program: process.env.WAVE_TEST_VERILATOR_STATEMENT_COLLECTIONS, cwd: root,
+      reverseReplay: true, executionLog: "execution.jsonl",
+      plusargs: ["+statement_collections"], checkpointPath });
+    await request("configurationDone");
+  };
+  const stop = async (command, site) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      if (response.events.some(event => event.event === "stopped")) {
+        const status = session.status();
+        assert.equal(status.snapshot.tick, "1");
+        assert.equal(status.statementPaused, site !== undefined);
+        if (site) assert.equal(status.breakEvent.statementId, site);
+        return status;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No statement stop");
+  };
+  const pause = () => ({ sessionId: session.id, tick: session.status().snapshot.tick,
+    statementOrdinal: session.status().breakEvent.ordinal, editCount: session.status().capabilities.signalEditCount });
+  await open();
+  await stop("stepIn", "verilator-1");
+  const routine = session.status().frameLocals.routine;
+  await request("waveDepositLiveLocal", { ...pause(), name: "local_value", value: "0001", routine });
+  await stop("stepIn", "verilator-2");
+  await request("waveEditLiveSignal", { ...pause(), mode: "deposit", signal: "TOP.indexed_q", select: "[1]", value: "1" });
+  const before = session.status();
+  assert.equal((await request("waveSaveCheckpoint", { path: "active.wwcheckpoint" })).body.tick, "1");
+  assert.equal(session.status().snapshot, before.snapshot);
+  const file = path.join(root, "active.wwcheckpoint", "checkpoint.json");
+  const manifest = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.equal(manifest.tick, "0");
+  assert.deepEqual(manifest.statement.deposits.map(edit => edit.statementOrdinal), [0, 1]);
+  await open("active.wwcheckpoint");
+  assert.equal(session.status().breakEvent.ordinal, before.breakEvent.ordinal);
+  assert.deepEqual(session.status().snapshot.values, before.snapshot.values);
+  assert.deepEqual(session.status().frameLocals, before.frameLocals);
+  assert.equal(session.status().capabilities.signalEditCount, 2);
+  await stop("stepIn", "verilator-3");
+  await stop("stepBack", "verilator-2");
+  await assert.rejects(request("stepBack"), /statement is before the replay checkpoint/);
+  assert.equal((await stop("next")).snapshot.values["TOP.second_q"], "1");
+  await stop("reverseContinue", "verilator-2");
+  assert.deepEqual(session.status().frameLocals, before.frameLocals);
+  await request("waveSaveCheckpoint", { path: "again.wwcheckpoint" });
+  await open("again.wwcheckpoint");
+  assert.equal(session.status().capabilities.signalEditCount, 2);
+  assert.equal((await stop("next")).snapshot.values["TOP.indexed_q"], "0010");
+  manifest.statement.sampleSha256 = "0".repeat(64);
+  await fs.writeFile(file, JSON.stringify(manifest));
+  await assert.rejects(open("active.wwcheckpoint"), /restored statement-entry sample differs/);
+});
+
+test("Verilator restores statement entries and deposits older than its execution buffer", {
+  skip: !process.env.WAVE_TEST_VERILATOR_LONG_STATEMENTS,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-long-statements-"));
+  const filename = path.resolve(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv");
+  const source = await fs.readFile(filename, "utf8");
+  const sha256 = require("node:crypto").createHash("sha256").update(source).digest("hex");
+  const lines = source.split("\n");
+  const line = lines.findIndex(line => line.includes("second_q = first_q ^")) + 1;
+  const sites = ["first_q = !first_q;", "second_q = first_q ^", "collection_result = named_values",
+    "collection_result ^= named_values[name_key];", "collection_result ^= named_values[name_key] ^"]
+    .map(target => lines.findIndex(text => text.includes(target)) + 1);
+  await fs.writeFile(path.join(root, "execution.jsonl"), JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: sha256, scale: "1ns",
+    waveformSha256: "0".repeat(64), statements: Object.fromEntries(sites.map((line, index) =>
+      ["verilator-" + (index + 1), { file: filename, line, column: 5, sha256 }])),
+  }) + "\n");
+  let session;
+  let debug;
+  const close = () => {
+    debug?.dispose();
+    session?.disposeWaveHistory();
+  };
+  t.after(async () => {
+    close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(10000));
+  async function open(checkpointPath) {
+    close();
+    debug = new AutomationDebugger({
+      root, active: () => session,
+      start: async (...args) => session = await LiveTraceSession.start(...args),
+      replace(previous, next) { assert.equal(previous, session); session = next; },
+      stop: value => value.dispose(),
+    });
+    await request("launch", {
+      program: process.env.WAVE_TEST_VERILATOR_LONG_STATEMENTS, cwd: root, executionLog: "execution.jsonl",
+      plusargs: ["+long_statement_trace", "+statement_collections"], checkpointPath,
+      reverseReplay: true, persistReplayHistory: true, replayCheckpointInterval: 100,
+    });
+    await request("setBreakpoints", { source: { path: filename }, breakpoints: [{ line, hitCondition: "1" }] });
+    await request("setFunctionBreakpoints", { breakpoints: [{ name: "$tick == 1100" }] });
+    await request("configurationDone");
+  }
+  async function stop(command, tick) {
+    const reply = await request(command);
+    for (let attempt = 0; attempt < 600; attempt++) {
+      const status = session.status();
+      if (status.state === "paused" && status.snapshot.tick === tick) return { status, reply };
+      if (status.state === "error") assert.fail(status.failure);
+      await delay(10);
+    }
+    assert.fail("Expected pause at " + tick);
+  }
+  await open();
+  const { status: first } = await stop("continue", "1");
+  await request("waveDepositLiveLocal", { sessionId: session.id, tick: "1", statementOrdinal: first.breakEvent.ordinal,
+    name: "local_value", value: "0001", routine: first.frameLocals.routine });
+  const { status: late } = await stop("continue", "1100");
+  assert(late.snapshot.nextEventOrdinal > 2048);
+  assert(!late.events.some(event => event.ordinal === first.breakEvent.ordinal));
+  assert(session.sourceSlot("1").some(event => event.ordinal === first.breakEvent.ordinal));
+  await request("waveSaveCheckpoint", { path: "long.wwcheckpoint" });
+  await open("long.wwcheckpoint");
+  const { reply: near } = await stop("stepBack", "1099");
+  assert.equal(near.body.checkpointTick, "1000");
+  const flag = path.join(root, "alter-statement-sample");
+  await fs.writeFile(flag, "");
+  const original = session;
+  await assert.rejects(request("reverseContinue"), /Replay diverged/);
+  assert.equal(session, original);
+  await fs.unlink(flag);
+  const { status: replayed } = await stop("reverseContinue", "1");
+  assert.equal(replayed.breakEvent.ordinal, first.breakEvent.ordinal);
+  assert.equal(replayed.frameLocals.values.local_value, "0001");
 });
 
 const localBreakpointFixture = process.env.WAVE_TEST_VERILATOR_LOCAL_BREAKPOINT;
@@ -2207,6 +2604,398 @@ test("Verilator keeps periodic project phase, first collection condition and ski
     await stopWith("reverseContinue", tick, [id]);
   await stopWith("continue", "4", [3]);
   await stopWith("continue", "6", [1]);
+});
+
+test("Verilator wakes at unsampled project breakpoint ticks and reproduces them during reverse replay", {
+  skip: !process.env.WAVE_TEST_VERILATOR_EXACT_PROJECT,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-exact-project-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const exists = 'TOP.named_values.exists("\\377.")';
+  const period = { kind: "relative", enabled: true, repeat: true, timeFs: "3000000" };
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { ...period, condition: exists, skip: 1 },
+      { ...period, condition: "!" + exists },
+      { ...period, timeFs: "4000000" },
+      { kind: "absolute", enabled: true, timeFs: "1000000", condition: "TOP.queue_values.size() == 0" },
+    ] },
+  }));
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_EXACT_PROJECT,
+    cwd: root, plusargs: ["+byte_keys", "+partial_keys", "+sparse_slots"], breakpointProject: "saved.waveproj",
+    breakpointCollectionReads: true, reverseReplay: true, replayCheckpointInterval: 1 });
+  await request("configurationDone");
+  assert.equal(session.status().capabilities.exactTimeBreakpoints, true);
+  const stopWith = async (command, tick, id, ordinaryTick) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const stopped = response.events.find(event => event.event === "stopped");
+      if (stopped) {
+        const snapshot = session.status().snapshot;
+        assert.equal(snapshot.tick, tick);
+        assert.equal(snapshot.nextEditableTick, ordinaryTick);
+        assert.deepEqual(stopped.body.hitBreakpointIds, [id]);
+        return;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await stopWith("continue", "1", 4, "2");
+  await stopWith("continue", "4", 3, "6");
+  session.scheduleSignalEdit("deposit", "TOP.queue_values", "10100110", "[1]", "6000000", undefined);
+  await stopWith("continue", "6", 1, "8");
+  assert.equal(session.status().snapshot.values["TOP.queue_values[0]"], "10100110");
+  await stopWith("continue", "8", 3, "10");
+  await stopWith("continue", "9", 1, "10");
+  assert.deepEqual((await session.readWavePage(0n, 9n, 32, AbortSignal.timeout(5000))).samples.map(sample => sample.tick),
+    ["0", "1", "2", "3", "4", "6", "8", "9"]);
+  const flag = path.join(root, "change-replay-collection-reply");
+  const original = session;
+  await fs.writeFile(flag, "");
+  await assert.rejects(request("reverseContinue"), /Replay diverged at a collection operand of the breakpoint at tick 3/);
+  assert.equal(session, original);
+  assert.equal(session.status().snapshot.tick, "9");
+  await fs.unlink(flag);
+  for (const [tick, id, ordinaryTick] of [["8", 3, "10"], ["6", 1, "8"], ["4", 3, "6"], ["1", 4, "2"]])
+    await stopWith("reverseContinue", tick, id, ordinaryTick);
+  await stopWith("continue", "4", 3, "6");
+  await stopWith("continue", "6", 1, "8");
+  assert.equal(session.status().snapshot.values["TOP.queue_values[0]"], "01111000");
+  await stopWith("continue", "8", 3, "10");
+  await stopWith("continue", "9", 1, "10");
+});
+
+test("Verilator replays time-slot entry, HDL and timed edits in the original order", {
+  skip: !process.env.WAVE_TEST_VERILATOR_SLOT_ENTRY,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-project-slot-entry-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const exists = 'TOP.named_values.exists("\\377.")';
+  const periodic = timeFs => ({ kind: "relative", enabled: true, repeat: true, timeFs });
+  const absolute = (timeFs, condition) => ({ kind: "absolute", enabled: true, timeFs, condition });
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { ...periodic("3000000"), condition: exists, skip: 1 },
+      { ...periodic("3000000"), condition: "!" + exists },
+      periodic("4000000"),
+      absolute("1000000"),
+      absolute("2000000", "TOP.queue_values.size() == 0"),
+      { kind: "signal", signal: "TOP.clk", edge: "rising", enabled: true },
+      absolute("6000000", exists),
+    ] },
+  }));
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_SLOT_ENTRY, cwd: root,
+    plusargs: ["+byte_keys", "+partial_keys", "+sparse_slots", "+slot_entry"], breakpointProject: "saved.waveproj",
+    breakpointCollectionReads: true, reverseReplay: true, replayCheckpointInterval: 1 });
+  await request("configurationDone");
+  assert.equal(session.status().capabilities.timeSlotEntryBreakpoints, true);
+  const stopWith = async (command, tick, ids, committed, queueHead) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const stopped = response.events.find(event => event.event === "stopped");
+      if (stopped) {
+        const status = session.status();
+        assert.equal(status.snapshot.tick, tick);
+        assert.equal(status.timeSlotPaused, tick !== committed);
+        assert.equal(session.committedSnapshot().tick, committed);
+        assert.deepEqual(stopped.body.hitBreakpointIds, ids);
+        assert.equal(status.snapshot.values["TOP.queue_values[0]"], queueHead);
+        return;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await stopWith("continue", "1", [4], "0", "xxxxxxxx");
+  await assert.rejects(session.saveCheckpoint(path.join(root, "partial")), /Finish the current simulation slot/);
+  await stopWith("continue", "2", [5], "1", "xxxxxxxx");
+  await stopWith("continue", "2", [6], "2", "01010110");
+  session.scheduleSignalEdit("deposit", "TOP.queue_values", "10100110", "[1]", "6000000", undefined);
+  await stopWith("continue", "4", [3], "3", "01010110");
+  await stopWith("continue", "6", [1, 7], "4", "01010110");
+  assert.equal(session.status().snapshot.values["TOP.queue_values[1]"], "01111000");
+  await stopWith("continue", "6", [6], "6", "10100110");
+  await stopWith("continue", "8", [3], "6", "10100110");
+  await stopWith("continue", "9", [1], "8", "10100110");
+  const flag = path.join(root, "change-replay-collection-reply");
+  const original = session;
+  await fs.writeFile(flag, "");
+  await assert.rejects(request("reverseContinue"), /Replay diverged at a collection operand of the breakpoint at tick 3/);
+  assert.equal(session, original);
+  assert.equal(session.status().snapshot.tick, "9");
+  await fs.unlink(flag);
+  await stopWith("reverseContinue", "8", [3], "6", "10100110");
+  await stopWith("reverseContinue", "6", [6], "6", "10100110");
+  await stopWith("reverseContinue", "6", [1, 7], "4", "01010110");
+  await stopWith("continue", "6", [6], "6", "10100110");
+  await stopWith("reverseContinue", "6", [1, 7], "4", "01010110");
+  await stopWith("reverseContinue", "4", [3], "3", "01010110");
+  await stopWith("reverseContinue", "2", [6], "2", "01010110");
+  await stopWith("reverseContinue", "2", [5], "1", "xxxxxxxx");
+  await stopWith("reverseContinue", "1", [4], "0", "xxxxxxxx");
+  await stopWith("stepBack", "0", undefined, "0", "xxxxxxxx");
+  await stopWith("continue", "1", [4], "0", "xxxxxxxx");
+  await stopWith("continue", "2", [5], "1", "xxxxxxxx");
+  await stopWith("continue", "2", [6], "2", "01010110");
+  await stopWith("continue", "4", [3], "3", "01010110");
+  await stopWith("continue", "6", [1, 7], "4", "01010110");
+  await stopWith("continue", "6", [6], "6", "01111000");
+});
+
+test("Verilator checkpoints retain wave-project time breakpoint phase and decisions across launches", {
+  skip: !process.env.WAVE_TEST_VERILATOR_SLOT_ENTRY,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-time-checkpoint-"));
+  const filename = path.join(root, "saved.waveproj");
+  let session;
+  let debug;
+  const close = () => {
+    debug?.dispose();
+    session?.disposeWaveHistory();
+  };
+  t.after(async () => {
+    close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const open = async (checkpointPath, persistReplayHistory = false) => {
+    close();
+    debug = new AutomationDebugger({
+      root, active: () => session,
+      start: async (...args) => session = await LiveTraceSession.start(...args),
+      replace(previous, next) { assert.equal(previous, session); session = next; },
+      stop: value => value.dispose(),
+    });
+    await request("launch", { program: process.env.WAVE_TEST_VERILATOR_SLOT_ENTRY, cwd: root,
+      plusargs: ["+byte_keys", "+partial_keys", "+sparse_slots", "+slot_entry"], breakpointProject: "saved.waveproj",
+      breakpointCollectionReads: true, reverseReplay: true, replayCheckpointInterval: 1, checkpointPath,
+      persistReplayHistory });
+    await request("configurationDone");
+  };
+  const relative = (timeFs, repeat) => ({ enabled: true, kind: "relative", timeFs, repeat });
+  const exists = 'TOP.named_values.exists("\\377.")';
+  const project = {
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { ...relative("3000000", true), condition: exists, skip: 2 },
+      { ...relative("3000000", true), condition: "!" + exists },
+      relative("4000000", true),
+      relative("1000000"),
+      relative("5000000"),
+    ] },
+  };
+  await fs.writeFile(filename, JSON.stringify(project));
+  const stop = async (command, tick, ids, entry = true) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const stopped = response.events.find(event => event.event === "stopped");
+      if (stopped) {
+        assert.deepEqual(stopped.body.hitBreakpointIds, ids);
+        assert.equal(session.status().snapshot.tick, tick);
+        assert.equal(session.status().timeSlotPaused, entry);
+        return;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await open();
+  await stop("continue", "1", [4]);
+  await stop("continue", "4", [3]);
+  await stop("next", "4", undefined, false);
+  await request("waveSaveCheckpoint", { path: "first.wwcheckpoint" });
+  const state = path.join(root, "first.wwcheckpoint", "checkpoint.json");
+  const manifest = JSON.parse(await fs.readFile(state, "utf8"));
+  assert.equal(manifest.projectTimeBreakpoints[0].remainingSkip, 1);
+  assert.equal(manifest.projectTimeBreakpoints[0].firstPeriodAccepted, true);
+  assert.equal(manifest.projectTimeBreakpoints[1].firstPeriodAccepted, false);
+  assert.equal(manifest.projectTimeBreakpoints[3].consumed, true);
+  assert.equal(manifest.projectTimeBreakpoints[4].consumed, false);
+  await open("first.wwcheckpoint");
+  assert.equal(session.status().snapshot.tick, "4");
+  await stop("continue", "5", [5]);
+  await stop("continue", "8", [3]);
+  await stop("continue", "9", [1]);
+  await stop("reverseContinue", "8", [3]);
+  await stop("continue", "9", [1]);
+  await stop("next", "9", undefined, false);
+  await request("waveSaveCheckpoint", { path: "second.wwcheckpoint" });
+  await open("second.wwcheckpoint");
+  await stop("continue", "12", [1, 3]);
+  await open(undefined, true);
+  await stop("continue", "1", [4]);
+  await stop("continue", "4", [3]);
+  await stop("continue", "5", [5]);
+  await stop("continue", "8", [3]);
+  await stop("continue", "9", [1]);
+  await stop("next", "9", undefined, false);
+  await request("waveSaveCheckpoint", { path: "history.wwcheckpoint" });
+  await open("history.wwcheckpoint", true);
+  assert.equal(session.waveUpdate().firstTick, "0");
+  const flag = path.join(root, "change-replay-collection-reply");
+  await fs.writeFile(flag, "");
+  await assert.rejects(request("reverseContinue"), /Replay diverged at a collection operand of the breakpoint at tick 3/);
+  await fs.unlink(flag);
+  await stop("reverseContinue", "9", [1]);
+  await stop("reverseContinue", "8", [3]);
+  await stop("reverseContinue", "5", [5]);
+  await stop("reverseContinue", "4", [3]);
+  await stop("reverseContinue", "1", [4]);
+  await stop("continue", "4", [3]);
+  await stop("continue", "5", [5]);
+  await stop("continue", "8", [3]);
+  await stop("continue", "9", [1]);
+  // A different definition uses the restored tick as its new relative origin.
+  project.view.simulationBreakpoints[3].timeFs = "3000000";
+  await fs.writeFile(filename, JSON.stringify(project));
+  await open("first.wwcheckpoint");
+  await stop("continue", "5", [5]);
+  await stop("continue", "7", [4]);
+  const corrupted = structuredClone(manifest);
+  corrupted.projectTimeBreakpoints[0].remainingSkip = -1;
+  await fs.writeFile(state, JSON.stringify(corrupted));
+  await assert.rejects(open("first.wwcheckpoint"), /Invalid live checkpoint manifest/);
+  delete manifest.projectTimeBreakpoints;
+  await fs.writeFile(state, JSON.stringify(manifest));
+  await open("first.wwcheckpoint");
+  await stop("continue", "7", [2, 4]);
+});
+
+test("Verilator restores a time-slot entry checkpoint before executing HDL and pending edits", {
+  skip: !process.env.WAVE_TEST_VERILATOR_ENTRY_CHECKPOINT,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-slot-entry-checkpoint-"));
+  let session;
+  let debug;
+  const close = () => {
+    debug?.dispose();
+    session?.disposeWaveHistory();
+  };
+  t.after(async () => {
+    close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const open = async checkpointPath => {
+    close();
+    debug = new AutomationDebugger({
+      root, active: () => session,
+      start: async (...args) => session = await LiveTraceSession.start(...args),
+      replace(previous, next) { assert.equal(previous, session); session = next; },
+      stop: value => value.dispose(),
+    });
+    await request("launch", { program: process.env.WAVE_TEST_VERILATOR_ENTRY_CHECKPOINT, cwd: root,
+      plusargs: ["+byte_keys", "+partial_keys", "+sparse_slots", "+slot_entry", "+entry_checkpoints"],
+      breakpointProject: "saved.waveproj", breakpointCollectionReads: true, reverseReplay: true, checkpointPath });
+    await request("configurationDone");
+  };
+  const exists = 'TOP.named_values.exists("\\377.")';
+  const period = timeFs => ({ kind: "relative", enabled: true, repeat: true, timeFs });
+  const absolute = (timeFs, condition) => ({ kind: "absolute", enabled: true, timeFs, condition });
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { ...period("3000000"), condition: exists, skip: 1 },
+      period("4000000"),
+      absolute("2000000", "TOP.queue_values.size() == 0"),
+      absolute("6000000", exists),
+    ] },
+  }));
+  const stop = async (command, tick, ids, committed) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const stopped = response.events.find(event => event.event === "stopped");
+      if (stopped) {
+        assert.deepEqual(stopped.body.hitBreakpointIds, ids);
+        assert.equal(session.status().snapshot.tick, tick);
+        assert.equal(session.committedSnapshot().tick, committed);
+        assert.equal(session.status().timeSlotPaused, tick !== committed);
+        return;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No stop at " + tick);
+  };
+  await open();
+  await stop("continue", "2", [3], "0");
+  await stop("next", "2", undefined, "2");
+  session.scheduleSignalEdit("deposit", "TOP.queue_values", "10100110", "[1]", "6000000", undefined);
+  await stop("continue", "4", [2], "3");
+  await stop("continue", "6", [1, 4], "4");
+  const before = session.status().snapshot.values;
+  assert.equal((await request("waveSaveCheckpoint", { path: "entry.wwcheckpoint" })).body.tick, "6");
+  assert.equal(session.status().timeSlotPaused, true);
+  assert.deepEqual(session.status().snapshot.values, before);
+  const file = path.join(root, "entry.wwcheckpoint", "checkpoint.json");
+  const manifest = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.equal(manifest.tick, "4");
+  assert.equal(manifest.timeSlotEntry.tick, "6");
+  assert.equal(manifest.scheduledEdits[0].tick, "6");
+  await open("entry.wwcheckpoint");
+  assert.equal(session.status().timeSlotPaused, true);
+  assert.equal(session.status().snapshot.tick, "6");
+  assert.deepEqual(session.status().snapshot.values, before);
+  assert.equal((await request("evaluate", { expression: "sv: " + exists })).body.result, "0".repeat(31) + "1");
+  await stop("next", "6", undefined, "6");
+  assert.equal(session.status().snapshot.values["TOP.queue_values[0]"], "10100110");
+  await stop("stepBack", "6", undefined, "4");
+  assert.deepEqual(session.status().snapshot.values, before);
+  await stop("next", "6", undefined, "6");
+  assert.equal(session.status().snapshot.values["TOP.queue_values[0]"], "10100110");
+  await stop("continue", "8", [2], "6");
+  await stop("continue", "9", [1], "8");
+  assert.equal((await request("waveSaveCheckpoint", { path: "idle.wwcheckpoint" })).body.tick, "9");
+  await open("idle.wwcheckpoint");
+  assert.equal(session.status().snapshot.tick, "9");
+  assert.equal(session.committedSnapshot().tick, "8");
+  await stop("next", "9", undefined, "9");
+  await stop("continue", "12", [1, 2], "10");
+  manifest.timeSlotEntry.sampleSha256 = "0".repeat(64);
+  await fs.writeFile(file, JSON.stringify(manifest));
+  await assert.rejects(open("entry.wwcheckpoint"), /restored time-slot entry sample differs/);
 });
 
 test("Verilator DAP restores an OpenTitan arbiter checkpoint in a new process", {

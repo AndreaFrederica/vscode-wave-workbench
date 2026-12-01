@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import * as path from "node:path";
-import { existsSync } from "node:fs";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants, existsSync } from "node:fs";
+import { cp, lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type * as vscode from "vscode";
@@ -25,6 +26,7 @@ import { parseAssertionExpression } from "./assertion-expression";
 import { evaluateTraceValue, type TraceOperand } from "./rtl-trace-values";
 import { canonicalStringKey, constantLiveInteger, decodeLiveStringSample, liveUnpackedOperands, type LiveCollectionSamples } from "./live-unpacked-operands";
 import { readWaveProject } from "./project";
+import { replayHistoryFilename, type ReplayCheckpointIdentity } from "./live-checkpoint";
 import { VcsDebugSession, type VcsWaveRestartState } from "./vcs-debug";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
 import { VerilatorDesign, verilatorTreeFile } from "./verilator";
@@ -57,6 +59,7 @@ type SourceMap = Awaited<ReturnType<typeof readExecutionSourceMap>>;
 type StartOptions = Parameters<typeof LiveTraceSession.start>;
 type ProjectTimeBreakpoint = {
   id: number;
+  binding: string;
   target: bigint;
   period?: bigint;
   hitAt?: bigint;
@@ -64,6 +67,7 @@ type ProjectTimeBreakpoint = {
   skip: number;
   beforeSlot: boolean;
   sampled: boolean;
+  restoredAt?: bigint;
   sampledPeriod?: {
     first: bigint;
     initialSkip: number;
@@ -256,15 +260,28 @@ function debugCondition(
   return (snapshot, event, locals) => terms.every((term) => term(snapshot, event, locals));
 }
 
-function debugHitCondition(expression: string | undefined, replay: boolean) {
-  if (!expression) return { hit: (_tick: string) => true };
+type DebugHitCounter = {
+  key?: string;
+  hit(tick: string, ordinal?: number): boolean;
+  rewind?(tick: bigint, ordinal?: number): void;
+  checkpoint?(): [string, number];
+  replayHistory?(): CheckpointHitCounter;
+};
+
+type CheckpointHitCounter = { baseline: number; history: { tick: string; ordinal?: number }[] };
+
+function debugHitCondition(expression: string | undefined, replay: boolean, baseline: number, key?: string,
+  restored?: CheckpointHitCounter): DebugHitCounter {
+  if (!expression) return { key, hit: (_tick: string) => true };
   const match = /^\s*(>=|==|%)?\s*(\d+)\s*$/.exec(expression);
   const target = Number(match?.[2]);
   if (!match || !Number.isSafeInteger(target) || target <= 0)
     throw Error("Use a positive hit count, >= N or % N.");
-  let hits = 0;
-  const history: { tick: bigint; ordinal?: number }[] = [];
+  baseline = restored?.baseline ?? baseline;
+  const history = restored?.history.map(point => ({ ...point, tick: BigInt(point.tick) })) ?? [];
+  let hits = baseline + history.length;
   return {
+    key,
     hit(tick: string, ordinal?: number) {
       hits++;
       if (replay) history.push({ tick: BigInt(tick), ordinal });
@@ -278,8 +295,12 @@ function debugHitCondition(expression: string | undefined, replay: boolean) {
             (ordinal === undefined || (last.ordinal !== undefined && last.ordinal <= ordinal)))) break;
         history.pop();
       }
-      hits = history.length;
+      hits = baseline + history.length;
     },
+    ...(key && {
+      checkpoint: () => [key, hits] as [string, number],
+      replayHistory: () => ({ baseline, history: history.map(point => ({ ...point, tick: String(point.tick) })) }),
+    }),
   };
 }
 
@@ -287,8 +308,72 @@ type DebugBinding = {
   id: number;
   matches: DebugCondition;
   logMessage?: string;
-  rewind?(tick: bigint, ordinal?: number): void;
+} & Pick<DebugHitCounter, "key" | "rewind" | "checkpoint" | "replayHistory">;
+
+type ArchivedProjectTime = {
+  baseline: { initialSkip: number; first: string; restoredAt?: string };
+  hitAt?: string;
+  skipped: string[];
+  decision?: { tick: string; accepted: boolean; reads: CollectionReadEvidence[] };
 };
+
+type ArchivedDebugger = {
+  tick: string;
+  committedTick: string;
+  anchorSha256: string;
+  intermediate?: ReplayCheckpointIdentity[];
+  timeEntry?: LiveSnapshot;
+  statement?: ExecutionEvent;
+  counters: Record<string, CheckpointHitCounter>;
+  times: Record<string, ArchivedProjectTime>;
+  hits: {
+    tick: string; key: string; projectKeys?: string[]; statement?: ExecutionEvent;
+    timeEntry?: LiveSnapshot; collectionReads?: CollectionReadEvidence[];
+  }[];
+};
+
+type IntermediateReplayCheckpoint = { tick: bigint; directory: string; archive?: ReplayCheckpointIdentity };
+const maxIntermediateReplayCheckpoints = 8;
+
+function replayLocation(checkpoint: IntermediateReplayCheckpoint | undefined, initialPath: string) {
+  if (!checkpoint) return initialPath;
+  return checkpoint.archive ? { ...checkpoint.archive, directory: checkpoint.directory } : checkpoint.directory;
+}
+
+function archivedIntermediateCheckpoints(directory: string, metadata: ArchivedDebugger, committed: bigint) {
+  const entries: IntermediateReplayCheckpoint[] = [];
+  const index = metadata.intermediate;
+  if (index === undefined) return entries;
+  if (!Array.isArray(index) || index.length > maxIntermediateReplayCheckpoints)
+    throw Error("Invalid archived replay checkpoint index.");
+  let previous = BigInt(metadata.committedTick);
+  for (const entry of index) {
+    if (!entry || typeof entry.tick !== "string" || !/^(?:0|[1-9]\d{0,19})$/.test(entry.tick) ||
+        typeof entry.manifestSha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.manifestSha256))
+      throw Error("Invalid archived replay checkpoint index.");
+    const tick = BigInt(entry.tick);
+    if (tick <= previous || tick > committed) throw Error("Invalid archived replay checkpoint order.");
+    entries.push({ tick, directory: path.join(directory, "replay-checkpoints", entry.tick), archive: entry });
+    previous = tick;
+  }
+  return entries;
+}
+
+async function copyReplayCheckpoint(source: string, destination: string) {
+  await mkdir(destination, { mode: 0o700 });
+  for (const member of ["checkpoint.json", "state.bin", "output"]) {
+    const filename = path.join(source, member);
+    const info = await lstat(filename).catch(error => {
+      if (member === "output" && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!info) continue;
+    if (member === "output" ? !info.isDirectory() : !info.isFile())
+      throw Error("Invalid replay checkpoint member.");
+    await cp(filename, path.join(destination, member), { recursive: info.isDirectory(), mode: constants.COPYFILE_FICLONE });
+  }
+  return waveformHash(path.join(destination, "checkpoint.json"));
+}
 
 export interface DebugHost {
   root: string;
@@ -335,22 +420,30 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
   >();
   private readonly pendingSites = new Set<number>();
   private signalBindings: DebugBinding[] = [];
+  private persistReplayHistory = false;
+  private archivedDebugger?: ArchivedDebugger;
+  private restoredBreakpointCounts?: { tick: string; statementOrdinal?: number; counts: Record<string, number> };
   private breakpointCollectionReads = false;
   private collectionHit?: { tick: string; id: number; reads: CollectionReadEvidence[] };
   private projectTimes: ProjectTimeBreakpoint[] = [];
   private projectHits?: { tick: string; ids: Set<number>; reads: CollectionReadEvidence[] };
   private replayCheckpoint?: {
     directory: string;
+    initialPath: string;
     tick: bigint;
+    timeEntry?: LiveSnapshot;
+    statement?: ExecutionEvent;
+    committedTick: bigint;
     slots: number;
     nextId: number;
-    intermediate: { tick: bigint; directory: string }[];
+    intermediate: IntermediateReplayCheckpoint[];
   };
   private replayOperation?: AbortController;
   private readonly observedHits: {
-    tick: bigint; id: number; statement?: ExecutionEvent; collectionReads?: CollectionReadEvidence[]; projectIds?: number[];
+    tick: bigint; id: number; statement?: ExecutionEvent; timeEntry?: LiveSnapshot;
+    collectionReads?: CollectionReadEvidence[]; projectIds?: number[];
   }[] = [];
-  private projectSignals = new Map<string, {
+  private projectSignals = new Map<string, (DebugHitCounter & {
     id: number;
     edge: "change" | "rising" | "falling";
     bitOffset?: number;
@@ -358,9 +451,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     ordered: boolean;
     value: string;
     condition?: DebugCondition;
-    hit(tick: string, ordinal?: number): boolean;
-    rewind?(tick: bigint): void;
-  }[]>();
+  })[]>();
   private projectEventSample?: LiveSnapshot;
   private needsProjectEventSample = false;
   private sampleScale = 1n;
@@ -436,6 +527,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       throw Error("Set breakpointCollectionReads to true or false when launching a harness.");
     this.breakpointCollectionReads = args.breakpointCollectionReads === true;
     const checkpointInterval = args.replayCheckpointInterval ?? 1024;
+    if (args.persistReplayHistory !== undefined && (typeof args.persistReplayHistory !== "boolean" ||
+        args.persistReplayHistory && !args.reverseReplay))
+      throw Error("Set persistReplayHistory with reverseReplay enabled.");
+    this.persistReplayHistory = args.persistReplayHistory === true;
     if (args.replayCheckpointInterval !== undefined &&
         (!args.reverseReplay || typeof checkpointInterval !== "number" ||
           !Number.isSafeInteger(checkpointInterval) || checkpointInterval < 1))
@@ -596,6 +691,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
           }),
         vcs,
         launch,
+        false,
+        undefined,
+        undefined,
+        this.persistReplayHistory,
       );
       this.ownsSession = true;
     }
@@ -604,6 +703,14 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       return;
     }
     this.session = session;
+    if (session.restoredBreakpoints?.breakpointCounts) {
+      const status = session.status();
+      this.restoredBreakpointCounts = {
+        tick: session.restoredBreakpoints.tick,
+        statementOrdinal: status.statementPaused ? status.breakEvent?.ordinal : undefined,
+        counts: session.restoredBreakpoints.breakpointCounts,
+      };
+    }
     if (this.breakpointCollectionReads && !session.committedSnapshot()?.collectionReads)
       throw Error("Breakpoint collection reads require a harness that supports collectionReads.");
     if (attach && args.vcsSignalBreakpointPause !== undefined && session.backend !== "vcs")
@@ -622,10 +729,31 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     if (args.reverseReplay) {
       const directory = await mkdtemp(path.join(tmpdir(), "wave-reverse-"));
       try {
-        const checkpoint = await session.saveCheckpoint(path.join(directory, "initial"), true);
+        const status = session.status();
+        const timeEntry = status.timeSlotPaused ? status.snapshot : undefined;
+        const statement = status.statementPaused ? status.breakEvent : undefined;
+        let initialPath = statement ? this.resolve(args.checkpointPath, "checkpointPath") : path.join(directory, "initial");
+        let intermediate: IntermediateReplayCheckpoint[] = [];
+        if (session.restoredBreakpoints?.replayHistory) {
+          const archive = this.resolve(args.checkpointPath, "checkpointPath");
+          const historyPath = path.join(archive, session.restoredBreakpoints.replayHistory);
+          const metadata = await session.loadReplayHistory(historyPath) as ArchivedDebugger | undefined;
+          initialPath = path.join(archive, "replay-anchor");
+          if (!metadata || !/^\d+$/.test(metadata.tick) || !/^\d+$/.test(metadata.committedTick) ||
+              metadata.committedTick !== session.waveUpdate().firstTick ||
+              await waveformHash(path.join(initialPath, "checkpoint.json")) !== metadata.anchorSha256 ||
+              !Array.isArray(metadata.hits) || !metadata.counters || !metadata.times)
+            throw Error("The replay checkpoint anchor does not match its history.");
+          this.archivedDebugger = metadata;
+          intermediate = archivedIntermediateCheckpoints(archive, metadata, BigInt(session.committedSnapshot()!.tick));
+        } else if (!statement) await session.saveCheckpoint(initialPath, true);
         if (this.disposed) throw Error("The debugger closed while saving its replay checkpoint.");
-        const replay = { directory, tick: BigInt(checkpoint.tick), slots: 0, nextId: 0,
-          intermediate: [] as { tick: bigint; directory: string }[] };
+        const committedTick = BigInt(this.archivedDebugger?.committedTick ?? session.committedSnapshot()!.tick);
+        const replay = { directory, initialPath, tick: BigInt(this.archivedDebugger?.tick ?? timeEntry?.tick ?? statement?.tick ?? committedTick),
+          timeEntry: this.archivedDebugger ? this.archivedDebugger.timeEntry : timeEntry,
+          statement: this.archivedDebugger ? this.archivedDebugger.statement : statement,
+          committedTick, slots: 0, nextId: 0,
+          intermediate };
         this.replayCheckpoint = replay;
         session.setReplayCheckpointWriter(async (tick, save) => {
           if (this.replayCheckpoint !== replay || ++replay.slots < Number(checkpointInterval)) return;
@@ -638,9 +766,9 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
               return;
             }
             replay.intermediate.push({ tick: BigInt(tick), directory });
-            if (replay.intermediate.length > 8) {
+            if (replay.intermediate.length > maxIntermediateReplayCheckpoints) {
               const expired = replay.intermediate.shift()!;
-              await rm(expired.directory, { recursive: true, force: true });
+              if (!expired.archive) await rm(expired.directory, { recursive: true, force: true });
             }
           } catch (error) {
             if (this.replayCheckpoint === replay)
@@ -693,13 +821,15 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       const tick = BigInt(status.snapshot.tick);
       const event = status.statementPaused ? status.breakEvent : undefined;
       const statement = event?.statementId && this.source?.get(event.statementId)?.sha256 ? event : undefined;
+      const timeEntry = status.timeSlotPaused ? status.snapshot : undefined;
       const last = this.observedHits.at(-1);
-      if (last?.tick !== tick || last.id !== hit || last.statement?.ordinal !== statement?.ordinal) {
+      if (last?.tick !== tick || last.id !== hit || last.statement?.ordinal !== statement?.ordinal ||
+          !!last.timeEntry !== !!timeEntry) {
         const queryHit = this.collectionHit;
         const collectionReads = queryHit?.id === hit && queryHit.tick === status.snapshot.tick ? queryHit.reads : [];
         const project = !status.statementPaused && projectHits?.tick === status.snapshot.tick ? projectHits : undefined;
         const reads = [...collectionReads, ...project?.reads ?? []];
-        this.observedHits.push({ tick, id: hit, statement, collectionReads: reads.length ? reads : undefined,
+        this.observedHits.push({ tick, id: hit, statement, timeEntry, collectionReads: reads.length ? reads : undefined,
           projectIds: project && [...project.ids] });
       }
     }
@@ -738,9 +868,18 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     const session = this.requireSession();
     if (this.configured) throw Error("The simulation is already configured.");
     this.configured = true;
+    if (this.archivedDebugger) {
+      const ids = new Map([...this.breakpointKeys()].map(([id, key]) => [key, id]));
+      for (const { tick, key, projectKeys, ...hit } of this.archivedDebugger.hits) {
+        const id = ids.get(key);
+        if (id !== undefined) this.observedHits.push({ ...hit, tick: BigInt(tick), id,
+          projectIds: projectKeys?.flatMap(key => ids.has(key) ? [ids.get(key)!] : []) });
+      }
+    }
     this.host.showWave?.();
-    const { state, snapshot } = session.status();
-    this.entryBreakpoint = state === "paused" && snapshot ? await this.projectSample(snapshot, undefined,
+    const { state, snapshot, timeSlotPaused, statementPaused } = session.status();
+    this.entryBreakpoint = state === "paused" && snapshot && !timeSlotPaused && !statementPaused && !this.archivedDebugger
+      ? await this.projectSample(snapshot, undefined,
       this.breakpointCollectionReads && snapshot.collectionReads
         ? (path, width) => session.readCollectionElement(snapshot, path, width) : undefined) : undefined;
     if (state === "paused" && !this.stopOnEntry && this.entryBreakpoint === undefined) {
@@ -864,7 +1003,9 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         const projectHit = await this.projectSample(snapshot, previous, this.breakpointCollectionReads ? query : undefined);
         return hit ?? projectHit;
       },
-      timeSlotEntry: snapshot => this.projectTimeHit(snapshot, undefined, true),
+      nextTimeStop: snapshot => this.nextProjectTimeStop(snapshot),
+      timeSlotEntry: (snapshot, query) => this.projectTimeSample(snapshot, undefined,
+        this.breakpointCollectionReads ? query : undefined, true),
     });
   }
 
@@ -898,6 +1039,15 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     if (!snapshot) throw Error("The simulator has no initial sample for project breakpoints.");
     this.sampleScale = femtosecondsPerTick(snapshot.scale);
     const current = BigInt(snapshot.tick) * this.sampleScale;
+    const checkpointTick = BigInt(snapshot.tick);
+    const partialSlot = session.status().timeSlotPaused || session.status().statementPaused;
+    const restoredTimes = session.restoredBreakpoints?.projectTimeBreakpoints ?? [];
+    const savedTimes = new Map<string, typeof restoredTimes>();
+    for (const state of restoredTimes) {
+      const matching = savedTimes.get(state.binding) ?? [];
+      matching.push(state);
+      savedTimes.set(state.binding, matching);
+    }
     const periods = new Set<bigint>();
     const timeSlotEntry = session.status().capabilities.timeSlotEntryBreakpoints;
     const shapes = this.sampledShapes(session);
@@ -919,35 +1069,62 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         items.push({
           id, edge: entry.edge, bitOffset: entry.bitOffset, bitWidth: entry.bitWidth,
           ordered, condition,
-          ...debugHitCondition(breakpointHitCondition(entry), !!this.replayCheckpoint),
+          ...this.breakpointCounter(breakpointHitCondition(entry), ["project-signal", entry]),
           value: this.breakpointValue(value, entry.bitOffset, entry.bitWidth),
         });
         this.projectSignals.set(entry.signal, items);
       } else {
         const time = BigInt(entry.timeFs);
-        const target = entry.kind === "absolute"
-          ? time
-          : current + time;
+        const binding = createHash("sha256").update(JSON.stringify(entry)).digest("hex");
+        const restored = savedTimes.get(binding)?.shift();
+        const target = restored ? BigInt(restored.targetFs) : entry.kind === "absolute" ? time : current + time;
         // A restored sample cannot satisfy an absolute stop earlier in the recording.
         // VCS also binds native absolute stops strictly after the current time.
-        if (target < current || (session.backend === "vcs" && target === current)) continue;
+        if (!restored && (target < current || (session.backend === "vcs" && target === current))) continue;
         const condition = entry.condition ? systemVerilogCondition(entry.condition, snapshot.values, undefined, undefined, shapes, snapshot) : undefined;
         if (target / this.sampleScale > (1n << 64n) - 1n)
           throw Error("Simulation breakpoint time exceeds the simulator's tick range.");
         if (condition && target % this.sampleScale)
           throw Error("The conditional breakpoint time falls between simulator ticks.");
         const period = entry.kind === "relative" && entry.repeat ? time : undefined;
-        const sampled = session.backend === "harness" && (period !== undefined || (this.breakpointCollectionReads && !!condition));
+        const sampled = session.backend === "harness" &&
+          (period !== undefined || !!condition && (capabilities.exactTimeBreakpoints || this.breakpointCollectionReads));
         if (period !== undefined) {
           if (period % this.sampleScale)
             throw Error("The periodic breakpoint interval falls between simulator ticks.");
           if (!sampled) periods.add(period / this.sampleScale);
         }
-        this.projectTimes.push({ id, target, period, condition, skip: entry.skip ?? 0, sampled,
+        const originalSkip = entry.skip ?? 0;
+        const history = this.archivedDebugger?.times[binding];
+        if (restored && (
+          (entry.kind === "absolute" ? target !== time : target < time || target - time > current) ||
+          restored.remainingSkip > originalSkip ||
+          (restored.beforeSlot && (!timeSlotEntry || target % this.sampleScale !== 0n)) ||
+          (restored.consumed && (period !== undefined || target > current)) ||
+          (restored.firstPeriodAccepted !== undefined && (!condition || period === undefined || target > current))
+        )) throw Error("The checkpoint contains inconsistent project time breakpoint state.");
+        const skip = restored?.remainingSkip ?? originalSkip;
+        const accepted = restored?.firstPeriodAccepted;
+        this.projectTimes.push({ id, binding, target, period, condition, skip, sampled,
           ...(sampled && period !== undefined && {
-            sampledPeriod: { first: target, initialSkip: entry.skip ?? 0, skipped: [] },
+            sampledPeriod: { first: target, initialSkip: history?.baseline.initialSkip ?? skip,
+              skipped: history?.skipped.map(value => BigInt(value)) ?? [],
+              decision: history ? history.decision && { ...history.decision, tick: BigInt(history.decision.tick) }
+                : accepted === undefined ? undefined : { tick: checkpointTick, accepted, reads: [] },
+            },
           }),
-          beforeSlot: timeSlotEntry && target > current && target % this.sampleScale === 0n });
+          ...(restored && {
+            restoredAt: !partialSlot || restored.beforeSlot ? checkpointTick : undefined,
+            hitAt: restored.consumed ? checkpointTick : undefined,
+          }),
+          beforeSlot: restored?.beforeSlot ?? (timeSlotEntry && target > current && target % this.sampleScale === 0n) });
+        if (history) {
+          const bound = this.projectTimes.at(-1)!;
+          if (BigInt(history.baseline.first) !== target || bound.skip !== history.baseline.initialSkip - history.skipped.length)
+            throw Error("The archived project time breakpoint does not match its saved state.");
+          bound.hitAt = history.hitAt === undefined ? undefined : BigInt(history.hitAt);
+          bound.restoredAt = history.baseline.restoredAt === undefined ? undefined : BigInt(history.baseline.restoredAt);
+        }
       }
     }
     const scheduled = await session.scheduleDebugTimes(
@@ -967,6 +1144,129 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         ? signalBreakpoints.map(entry => entry.signal) : []);
     await session.configureSignalConditionSamples(conditionedSignals);
     this.updateBreakpoints();
+  }
+
+  private debugCounters() {
+    const counters = new Set<Pick<DebugHitCounter, "key" | "checkpoint" | "replayHistory"> & { id: number }>(this.signalBindings);
+    for (const bindings of this.sourceBindings.values())
+      for (const binding of bindings.values()) counters.add(binding);
+    for (const bindings of this.projectSignals.values())
+      for (const binding of bindings) counters.add(binding);
+    return counters;
+  }
+
+  private breakpointKeys() {
+    const keys = new Map(this.projectTimes.map(entry => [entry.id, entry.binding] as const));
+    for (const counter of this.debugCounters())
+      if (counter.key) keys.set(counter.id, counter.key);
+    return keys;
+  }
+
+  private async saveProjectCheckpoint(directory: string) {
+    const projectTimeBreakpoints = this.projectTimes.map(entry => ({
+      binding: entry.binding,
+      targetFs: String(entry.target),
+      remainingSkip: entry.skip,
+      consumed: entry.hitAt !== undefined,
+      beforeSlot: entry.beforeSlot,
+      firstPeriodAccepted: entry.sampledPeriod?.decision?.accepted,
+    }));
+    const counts = [...this.debugCounters()].flatMap(counter => {
+      const checkpoint = counter.checkpoint?.();
+      return checkpoint ? [checkpoint] : [];
+    });
+    const breakpoints = {
+      projectTimeBreakpoints: projectTimeBreakpoints.length ? projectTimeBreakpoints : undefined,
+      breakpointCounts: counts.length ? Object.fromEntries(counts) : undefined,
+    };
+    const session = this.requireSession();
+    const inStatement = session.status().statementPaused;
+    if (!inStatement && !this.persistReplayHistory) return session.saveCheckpoint(directory, false, breakpoints);
+    const checkpoint = this.replayCheckpoint;
+    if (!checkpoint) throw Error("Enable reverseReplay to save a checkpoint at a statement entry.");
+    const statement = inStatement ? session.checkpointStatement() : undefined;
+    const target = BigInt(session.committedSnapshot()!.tick);
+    const nearest = checkpoint.intermediate.findLast(entry => session.canReplayFromIntermediate(entry.tick, target));
+    const operation = new AbortController();
+    this.replayOperation = operation;
+    let candidate: LiveTraceSession | undefined;
+    try {
+      if (statement) candidate = await session.replayFrom(replayLocation(nearest, checkpoint.initialPath), target, operation.signal);
+      const archive = this.persistReplayHistory
+        ? (destination: string) => this.writeCheckpointReplay(destination, session, checkpoint, operation.signal)
+        : undefined;
+      return await (candidate ?? session).saveCheckpoint(directory, false, breakpoints, statement, archive);
+    } finally {
+      candidate?.dispose();
+      candidate?.disposeWaveHistory();
+      this.replayOperation = undefined;
+    }
+  }
+
+  private async writeCheckpointReplay(destination: string, session: LiveTraceSession,
+    checkpoint: NonNullable<LiveDebugAdapter["replayCheckpoint"]>, operation: AbortSignal) {
+    const anchor = path.join(destination, "replay-anchor");
+    const anchorSha256 = await copyReplayCheckpoint(checkpoint.initialPath, anchor);
+    if (this.archivedDebugger && anchorSha256 !== this.archivedDebugger.anchorSha256)
+      throw Error("The replay checkpoint anchor differs from its history.");
+    const intermediate: ReplayCheckpointIdentity[] = [];
+    if (checkpoint.intermediate.length) {
+      const directory = path.join(destination, "replay-checkpoints");
+      await mkdir(directory, { mode: 0o700 });
+      for (const entry of checkpoint.intermediate) {
+        operation.throwIfAborted();
+        const tick = String(entry.tick);
+        const manifestSha256 = await copyReplayCheckpoint(entry.directory, path.join(directory, tick));
+        if (entry.archive && manifestSha256 !== entry.archive.manifestSha256)
+          throw Error("The archived replay checkpoint manifest differs from its history at tick " + tick + ".");
+        intermediate.push({ tick, manifestSha256 });
+      }
+    }
+    const keys = this.breakpointKeys();
+    const metadata: ArchivedDebugger = {
+      tick: String(checkpoint.tick), committedTick: String(checkpoint.committedTick),
+      anchorSha256,
+      intermediate: intermediate.length ? intermediate : undefined,
+      timeEntry: checkpoint.timeEntry,
+      statement: checkpoint.statement,
+      counters: Object.fromEntries([...this.debugCounters()].flatMap(counter => {
+        const history = counter.replayHistory?.();
+        return history && counter.key ? [[counter.key, history]] : [];
+      })),
+      times: Object.fromEntries(this.projectTimes.map(entry => {
+        const periodic = entry.sampledPeriod;
+        const decision = periodic?.decision;
+        return [entry.binding, {
+          baseline: {
+            initialSkip: periodic?.initialSkip ?? entry.skip, first: String(entry.target),
+            restoredAt: entry.restoredAt?.toString(),
+          },
+          hitAt: entry.hitAt?.toString(), skipped: periodic?.skipped.map(String) ?? [],
+          decision: decision && { ...decision, tick: String(decision.tick) },
+        }];
+      })),
+      hits: this.observedHits.flatMap(({ tick, id, projectIds, ...hit }) => {
+        const key = keys.get(id);
+        return key ? [{ ...hit, tick: String(tick), key,
+          projectKeys: projectIds?.flatMap(id => keys.has(id) ? [keys.get(id)!] : []) }] : [];
+      }),
+    };
+    await session.writeReplayHistory(path.join(destination, replayHistoryFilename), metadata, operation);
+  }
+
+  private breakpointCounter(expression: string | undefined, definition?: readonly unknown[]) {
+    const session = this.requireSession();
+    const binding = definition && session.backend === "harness"
+      ? createHash("sha256").update(JSON.stringify(definition)).digest("hex") : undefined;
+    const saved = this.restoredBreakpointCounts;
+    const snapshot = session.committedSnapshot();
+    const status = session.status();
+    const baseline = saved && binding && snapshot?.tick === saved.tick &&
+      (snapshot === status.snapshot || status.timeSlotPaused ||
+        saved.statementOrdinal === status.breakEvent?.ordinal && status.statementPaused)
+      ? saved.counts[binding] ?? 0 : 0;
+    return debugHitCondition(expression, !!this.replayCheckpoint, baseline, binding,
+      binding && !this.configured ? this.archivedDebugger?.counters[binding] : undefined);
   }
 
   private async bindProjectSourceBreakpoint(session: LiveTraceSession, point: SourceSimulationBreakpoint, id: number) {
@@ -1005,8 +1305,13 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     } catch (error) {
       throw Error("Cannot bind the project source condition at " + label + ". " + String(error));
     }
-    const counter = debugHitCondition(breakpointHitCondition(point), !!this.replayCheckpoint);
-    const binding: DebugBinding = { id, rewind: counter.rewind, matches: (snapshot, event, locals, readMissing) => {
+    const hitCondition = breakpointHitCondition(point);
+    const digest = session.backend === "harness"
+      ? await waveformHash(resolved).catch(() => undefined) : undefined;
+    const counter = this.breakpointCounter(hitCondition, digest
+      ? ["project-source", { ...point, file: resolved }, digest, kind, interactive, sites.map(site => site.id).sort()]
+      : undefined);
+    const binding: DebugBinding = { id, ...counter, matches: (snapshot, event, locals, readMissing) => {
       if (point.instance && event?.instance !== point.instance) return false;
       const predicate = predicates.get(sites.length ? event?.statementId : undefined);
       return (!point.condition || !!predicate?.(snapshot, event, locals, readMissing)) &&
@@ -1023,19 +1328,34 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     this.sourceBindings.set("\0project\0" + id, bound);
   }
 
+  private nextProjectTimeStop(snapshot: LiveSnapshot) {
+    const after = BigInt(snapshot.tick) * this.sampleScale;
+    let next: bigint | undefined;
+    for (const { target, hitAt, period, sampledPeriod } of this.projectTimes) {
+      if (hitAt !== undefined || sampledPeriod?.decision?.accepted === false || target % this.sampleScale) continue;
+      let time = target;
+      if (sampledPeriod && after >= sampledPeriod.first) {
+        const interval = period!;
+        time = sampledPeriod.first + ((after - sampledPeriod.first) / interval + 1n) * interval;
+      }
+      if (time > after && (next === undefined || time < next)) next = time;
+    }
+    return next === undefined ? undefined : next / this.sampleScale;
+  }
+
   private dueProjectTimes(snapshot: LiveSnapshot, previous?: LiveSnapshot, beforeSlot = false) {
     const time = BigInt(snapshot.tick) * this.sampleScale;
     const before = previous && BigInt(previous.tick) * this.sampleScale;
     return this.projectTimes.filter(entry => {
       const { target, hitAt, period, sampled, sampledPeriod } = entry;
-      if (sampledPeriod && !beforeSlot) {
+      if (entry.beforeSlot !== beforeSlot || hitAt !== undefined || entry.restoredAt === BigInt(snapshot.tick)) return false;
+      if (sampledPeriod) {
         if (time < sampledPeriod.first || sampledPeriod.decision?.accepted === false) return false;
         if (entry.condition && !sampledPeriod.decision) return true;
         return (time - sampledPeriod.first) % period! === 0n;
       }
-      return entry.beforeSlot === beforeSlot && hitAt === undefined &&
-        (period !== undefined || sampled ? time === target :
-          time >= target && (before === undefined || before <= target));
+      return period !== undefined || sampled || beforeSlot ? time === target :
+        time >= target && (before === undefined || before <= target);
     });
   }
 
@@ -1072,25 +1392,15 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     return entry.id;
   }
 
-  private projectTimeHit(snapshot: LiveSnapshot, previous?: LiveSnapshot, beforeSlot = false) {
+  private async projectTimeSample(snapshot: LiveSnapshot, previous?: LiveSnapshot,
+    query?: QueryCollectionElement, beforeSlot = false) {
     let hit: number | undefined;
     for (const entry of this.dueProjectTimes(snapshot, previous, beforeSlot)) {
-      // VCS evaluates a conditional time stop before the slot starts and
-      // latches that result for a periodic stop.
-      const result = this.settleProjectTime(entry, snapshot, !entry.condition || entry.condition(previous ?? snapshot));
-      hit ??= result;
-    }
-    return hit;
-  }
-
-  private async projectSample(snapshot: LiveSnapshot, previous?: LiveSnapshot, query?: QueryCollectionElement) {
-    let hit: number | undefined;
-    for (const entry of this.dueProjectTimes(snapshot, previous)) {
       const sample = entry.sampled ? snapshot : previous ?? snapshot;
       const condition = entry.sampledPeriod?.decision ? undefined : entry.condition;
       if (condition && entry.sampledPeriod && BigInt(snapshot.tick) * this.sampleScale !== entry.sampledPeriod.first) {
         this.event("output", { category: "stderr",
-          output: "The first period of time breakpoint " + entry.id + " has no slot-end sample.\n" });
+          output: "The first period of time breakpoint " + entry.id + " has no matching sample.\n" });
         this.settleProjectTime(entry, snapshot, false);
         continue;
       }
@@ -1100,6 +1410,11 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       const match = this.settleProjectTime(entry, snapshot, result.value, result.reads);
       hit ??= match;
     }
+    return hit;
+  }
+
+  private async projectSample(snapshot: LiveSnapshot, previous?: LiveSnapshot, query?: QueryCollectionElement) {
+    let hit = await this.projectTimeSample(snapshot, previous, query);
     for (const [signal, bindings] of this.projectSignals) {
       const value = Object.hasOwn(snapshot.values, signal)
         ? snapshot.values[signal]?.toLowerCase()
@@ -1258,6 +1573,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         ? "assignment-evaluated"
         : undefined;
     const mapped = await this.sourceBreakpointSites(session, filename, resolved, args.sourceModified);
+    const digest = session.backend === "harness" && requested.length > 0 && !mapped.changed
+      ? await waveformHash(resolved).catch(() => undefined) : undefined;
     const byLine = new Map<number, typeof mapped.sites>();
     for (const site of mapped.sites) {
       const sites = byLine.get(site.line) ?? [];
@@ -1300,8 +1617,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
             ? new Map(sites.map(site => [site, compile(site)] as const))
             : undefined;
           const fallback = predicates ? undefined : compile();
-          const counter = debugHitCondition(hitCondition, !!this.replayCheckpoint);
-          binding = { id, logMessage, rewind: counter.rewind,
+          const counter = this.breakpointCounter(hitCondition, digest
+            ? ["source", resolved, digest, kind, interactive, sites?.toSorted(), line, column, condition, hitCondition, logMessage]
+            : undefined);
+          binding = { id, logMessage, ...counter,
             matches: (snapshot, event, locals, readMissing) => {
               const predicate = predicates ? predicates.get(event?.statementId ?? "") : fallback;
               return !!predicate?.(snapshot, event, locals, readMissing) && counter.hit(snapshot.tick, event?.ordinal);
@@ -1373,10 +1692,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
           const extra = condition
             ? debugCondition(condition, values, false, undefined, undefined, sampleShapes, session.committedSnapshot())
             : () => true;
-          const counter = debugHitCondition(hitCondition, !!this.replayCheckpoint);
+          const counter = this.breakpointCounter(hitCondition, ["function", name, condition, hitCondition]);
           this.signalBindings.push({
             id,
-            rewind: counter.rewind,
+            ...counter,
             matches: (snapshot, event, locals, readMissing) =>
               predicate(snapshot, event, locals, readMissing) && extra(snapshot, event, locals, readMissing)
                 && counter.hit(snapshot.tick),
@@ -1513,6 +1832,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       let hitId: number | undefined;
       let collectionReads: CollectionReadEvidence[] | undefined;
       let projectIds: number[] | undefined;
+      let timeEntry: LiveSnapshot | undefined;
       let source = request.command === "waveReverseToSource"
         ? await this.sourceReplayTarget(current, args)
         : request.command === "stepBack" ? await this.previousStatementTarget(current) : undefined;
@@ -1547,25 +1867,38 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         const status = current.status();
         const cursor = status.statementPaused ? status.breakEvent?.ordinal : undefined;
         const hit = this.observedHits.findLast(entry => enabled.has(entry.id) &&
-          (entry.tick < tick || (entry.tick === tick && entry.statement !== undefined &&
-            (cursor === undefined || entry.statement.ordinal < cursor))));
+          (entry.tick < tick || (entry.tick === tick && !status.timeSlotPaused &&
+            (entry.timeEntry !== undefined || (entry.statement !== undefined &&
+              (cursor === undefined || entry.statement.ordinal < cursor))))));
         if (hit?.statement) source = await this.statementReplayTarget(hit.statement);
         target = hit?.tick ?? checkpoint.tick;
         hitId = hit?.id;
         collectionReads = hit?.collectionReads;
         projectIds = hit?.projectIds;
+        timeEntry = hit?.timeEntry;
         reason = "pause";
       } else {
         target = await current.previousSample(operation.signal, this.clock
           ? { signal: this.clock, edge: "rising", binaryClock: true }
           : undefined);
+        if ((checkpoint.timeEntry || checkpoint.statement) && !this.clock && target === checkpoint.committedTick)
+          target = checkpoint.tick;
       }
+      if (checkpoint.timeEntry && !source && !hitId && target === checkpoint.tick)
+        timeEntry = checkpoint.timeEntry;
       if (target < checkpoint.tick)
         throw Error("The requested time is before the replay checkpoint.");
       if (current.status().snapshot !== snapshot)
         throw Error("The simulation moved while selecting the replay target.");
       const statement = source?.event.kind === "assignment-entered" &&
-        current.status().capabilities.statementPause === "statement-entry" ? source.event : undefined;
+        current.status().capabilities.statementPause === "statement-entry" ? source.event
+          : !source && !hitId && target === checkpoint.tick ? checkpoint.statement : undefined;
+      if (checkpoint.statement && target === checkpoint.tick &&
+          (timeEntry || (statement && statement.ordinal < checkpoint.statement.ordinal)))
+        throw Error("The requested statement is before the replay checkpoint.");
+      const status = current.status();
+      if (statement && status.statementPaused && status.breakEvent?.ordinal === statement.ordinal)
+        throw Error("Choose a statement earlier than the paused simulation.");
       const sourceReply = source && {
         source: source.source, eventOrdinal: source.event.ordinal,
         pauseTiming: statement ? "statement-entry" : "end-of-slot",
@@ -1578,19 +1911,22 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         return;
       }
       const earlierReads = new Map<string, CollectionReadEvidence[]>();
+      const entryReads = new Map<string, CollectionReadEvidence[]>();
       let earliest = collectionReads?.length ? target : undefined;
-      const committedTarget = statement ? target - 1n : target;
+      if (timeEntry || statement) earliest = target;
+      const committedTarget = statement || timeEntry ? target - 1n : target;
       for (const entry of this.projectTimes) {
         const decision = entry.sampledPeriod?.decision;
-        if (!decision?.reads.length || decision.tick > committedTarget) continue;
+        if (!decision?.reads.length || decision.tick > (entry.beforeSlot ? target : committedTarget)) continue;
         const tick = String(decision.tick);
-        earlierReads.set(tick, [...earlierReads.get(tick) ?? [], ...decision.reads]);
+        const reads = entry.beforeSlot ? entryReads : earlierReads;
+        reads.set(tick, [...reads.get(tick) ?? [], ...decision.reads]);
         if (earliest === undefined || decision.tick < earliest) earliest = decision.tick;
       }
       const nearest = checkpoint.intermediate.findLast(entry => (earliest === undefined || entry.tick < earliest) &&
         current.canReplayFromIntermediate(entry.tick, target));
-      candidate = await current.replayFrom(nearest?.directory ?? path.join(checkpoint.directory, "initial"),
-        target, operation.signal, statement, collectionReads, earlierReads);
+      candidate = await current.replayFrom(replayLocation(nearest, checkpoint.initialPath),
+        target, operation.signal, statement, collectionReads, earlierReads, { target: timeEntry, reads: entryReads });
       if (source) {
         if (await waveformHash(source.canonical) !== source.hash)
           throw Error("The source file changed during replay.");
@@ -1624,11 +1960,12 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       for (const entries of this.sourceBindings.values())
         for (const binding of new Set(entries.values())) binding.rewind?.(target, statement?.ordinal);
       for (const entry of this.projectTimes) {
-        if (entry.hitAt !== undefined && entry.hitAt > committedTick) entry.hitAt = undefined;
+        const through = entry.beforeSlot && (statement || timeEntry) ? target : committedTick;
+        if (entry.hitAt !== undefined && entry.hitAt > through) entry.hitAt = undefined;
         const periodic = entry.sampledPeriod;
         if (!periodic) continue;
-        if (periodic.decision && periodic.decision.tick > committedTick) periodic.decision = undefined;
-        while (periodic.skipped.length && periodic.skipped.at(-1)! > committedTick) periodic.skipped.pop();
+        if (periodic.decision && periodic.decision.tick > through) periodic.decision = undefined;
+        while (periodic.skipped.length && periodic.skipped.at(-1)! > through) periodic.skipped.pop();
         entry.skip = periodic.initialSkip - periodic.skipped.length;
       }
       for (const [signal, bindings] of this.projectSignals)
@@ -1639,21 +1976,22 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       this.projectEventSample = undefined;
       while (this.observedHits.length) {
         const hit = this.observedHits.at(-1)!;
-        if (hit.tick <= committedTick || (hit.tick === target && statement &&
-            hit.statement && hit.statement.ordinal <= statement.ordinal)) break;
+        if (hit.tick <= committedTick || (hit.tick === target &&
+            ((hit.timeEntry && (timeEntry || statement)) ||
+              (statement && hit.statement && hit.statement.ordinal <= statement.ordinal)))) break;
         this.observedHits.pop();
       }
       checkpoint.slots = 0;
       while (checkpoint.intermediate.length && checkpoint.intermediate.at(-1)!.tick > committedTick) {
         const expired = checkpoint.intermediate.pop()!;
-        void rm(expired.directory, { recursive: true, force: true }).catch(() => undefined);
+        if (!expired.archive) void rm(expired.directory, { recursive: true, force: true }).catch(() => undefined);
       }
       this.updateBreakpoints();
       this.stopReason = reason;
       this.entryBreakpoint = hitId;
       this.projectHits = projectIds ? { tick: restored.tick, ids: new Set(projectIds), reads: collectionReads ?? [] } : undefined;
       this.respond(request, { tick: restored.tick, timeFs: String(target * scale),
-        checkpointTick: String(nearest?.tick ?? checkpoint.tick), ...sourceReply });
+        checkpointTick: String(nearest?.tick ?? checkpoint.committedTick), ...sourceReply });
       this.onStop();
     } finally {
       this.replayOperation = undefined;
@@ -1678,7 +2016,9 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         }
         return;
       }
-      if (this.replayOperation && ["continue", "next", "stepIn", "waveSaveCheckpoint", "waveExportLiveOutput"].includes(request.command))
+      if (this.replayOperation && ["continue", "next", "stepIn", "waveSaveCheckpoint", "waveExportLiveOutput",
+        "waveScheduleLiveSignalEdit", "waveCancelLiveSignalPlan", "waveDepositLiveLocal", "waveDepositSignal",
+        "waveEditLiveSignal", "setBreakpoints", "setFunctionBreakpoints"].includes(request.command))
         throw Error("Wait for reverse replay to finish.");
       switch (request.command) {
         case "initialize":
@@ -1852,7 +2192,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
           return;
         }
         case "waveSaveCheckpoint":
-          this.respond(request, await this.requireSession().saveCheckpoint(
+          this.respond(request, await this.saveProjectCheckpoint(
             this.resolve(args.path, "Checkpoint directory"),
           ));
           return;

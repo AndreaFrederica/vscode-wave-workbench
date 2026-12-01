@@ -14,6 +14,7 @@
 
 namespace {
 std::uint32_t tick = 0, ordinal = 0;
+std::uint32_t stopTick = 12;
 bool restored = false;
 bool alterSample = false;
 bool alterEditBinding = false;
@@ -128,7 +129,7 @@ std::string snapshot(unsigned clk, unsigned first, unsigned second, unsigned ind
   }
   out << "\"restoredCheckpoint\":" << (restored ? "true" : "false")
       << ",\"nextEventOrdinal\":" << ordinal << ",\"tick\":\"" << tick
-      << "\",\"scale\":\"1ns\",\"done\":" << (tick == 12 ? "true" : "false")
+      << "\",\"scale\":\"1ns\",\"done\":" << (tick == stopTick ? "true" : "false")
       << ",\"values\":{\"TOP.clk\":\"" << clk << "\",\"TOP.first_q\":\"" << first
       << "\",\"TOP.second_q\":\"" << second
       << "\",\"TOP.indexed_q\":\"" << std::bitset<4>(indexed)
@@ -235,6 +236,8 @@ extern "C" void enter_statement(int site, int line, svBit* first, svBit* second,
 int main(int argc, char** argv) {
   VerilatedContext context;
   context.commandArgs(argc, argv);
+  if (std::string_view(context.commandArgsPlusMatch("long_statement_trace")) == "+long_statement_trace")
+    stopTick = 1200;
   Vverilator_statement_pause_tb model{&context};
   simulation = &model;
   sampleCollections = std::string_view(context.commandArgsPlusMatch("statement_collections")) == "+statement_collections";
@@ -252,7 +255,7 @@ int main(int argc, char** argv) {
   for (std::string command; std::getline(std::cin, command);) {
     if (wave_workbench::checkpoint_command(command, tick, context, model, tick, ordinal, sawKey)) continue;
     if (readCollection(command, {})) continue;
-    if (command == "advance" && tick < 12) {
+    if (command == "advance" && tick < stopTick) {
       ++tick;
       evaluate();
     } else if (command != "current" && command != "advance") {

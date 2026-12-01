@@ -7709,6 +7709,88 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 
 - [x] **周期定时断点的首周期条件、相位和跳过计数。** Verilator 可从 `.waveproj` 绑定槽末周期断点。两个 3 ns 周期分别在首周期判真和判假。判真者消耗一次跳过后在 6、9 ns 命中，判假者此后不触发。独立的 4 ns 周期在 4、8 ns 命中。VCS UCLI、Verdi 脚本与标准 `launch.json` 的 VNC 会话正向命中序列一致。
 - [x] **反向恢复首周期查询。** VNC 从 9 ns 依次反向回到 8、6、4、1 ns，再正向命中 4、6 ns。测试改变了 3 ns 首周期的实时回复，验证回放到后续命中时仍会检查该证据，并在偏差时保留原会话。
-- [ ] **剩余范围。** Verilator 周期断点依赖已有的槽末采样。VCS 的精确槽前调度、无采样 tick 主动唤醒、跨进程持久化断点状态仍待单独对齐。
+- [ ] **剩余范围。** Verilator 在没有普通采样的 tick 主动唤醒见批次 887。槽入口求值见批次 888，跨进程持久化断点状态仍待对齐。
 
 类型检查和构建通过。集中 Node 回归 307 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。VCS 辅助索引进程报告崩溃，生成的仿真程序和 KDB 完成了对照。证据见 `/tmp/ww-live-periodic-project-886` 的 `desktop/steps.json`、`vcs/simulation.log`、`vcs/compile.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 887
+
+- [x] **在没有普通采样的 tick 精确停住。** 支持 `timeBreakpoints` 的 Verilator harness 提供下一常规事件的 tick，并可在事件之前按项目断点推进。1 ns 绝对条件断点命中，3 ns 首周期条件读取未采集的键并消耗一次跳过，9 ns 周期断点命中。VCS UCLI 和 Verdi T-2022.06-SP2 附加仿真用等价 HDL 条件对照。两边和标准 `launch.json` 的 VNC 会话均在 1、4、6、8、9 ns 停下，断点 ID 顺序均为 4、3、1、3、1。
+- [x] **反向复现空闲时间槽和普通事件。** VNC 从 9 ns 依次反向停在 8、6、4、1 ns，再正向命中 4、6、8、9 ns。定向测试核对实际样本 tick，在 6 ns 常规槽执行已安排的 Deposit，并验证回到提交前的时刻再运行时恢复原 HDL 结果。篡改 3 ns 空闲槽首次条件查询后，反向继续报告分歧并保留 9 ns 的原会话。
+- [ ] **剩余范围。** 槽入口能力见批次 888。只支持 `advance-to` 的驱动在槽末求值。时间槽中间停点和跨进程持久化断点状态仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 308 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。VCS 的辅助索引进程 `cfs_ident_exec` 报告崩溃，生成的 `simv` 和 KDB 完成了原版对照。证据见 `/tmp/ww-live-exact-project-887` 的 `desktop/steps.json`、`desktop/exact-project.png`、`comparison.log`、`vcs/compile.log`、`verdi/verdiLog/`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 888
+
+- [x] **在 HDL 和定时编辑之前判断时间条件。** 支持 `timeSlotEntryBreakpoints` 的 Verilator 驱动能停在常规槽和空闲槽的入口。2 ns 槽入口的队列为空，继续后队列已有两个元素。6 ns 入口还能查询稍后会被删除的键，定向测试验证定时 Deposit 在槽入口之后执行，槽末读到修改值。VCS UCLI 与 Verdi T-2022.06-SP2 附加会话的等价条件均为真，后续 HDL 执行后转假。
+- [x] **区分并回放同 tick 的停点。** VNC 以标准 `launch.json` 在 2 ns 和 6 ns 分别观察槽入口时间断点与槽末信号断点，并验证正向、反向、再次正向的停点顺序。定向测试篡改在 3 ns 槽入口取得的首周期条件读值，验证拒绝替换会话。普通反向单步可以从空闲槽入口回到前一个已完成槽。
+- [ ] **剩余差距。** 6 ns 同时到期的两个定时断点在原版中逐次暂停，Workbench 当前一次暂停并报告两个 ID。直接检查点保存需要完成当前槽。已完成槽的定时断点状态跨进程恢复见批次 889。
+
+类型检查和构建通过。集中 Node 回归 310 项通过、550 项按夹具配置跳过，包含 VCS 波形项目时间和边沿断点。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。VCS 辅助索引进程 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了原版对照。证据见 `/tmp/ww-live-time-entry-888` 的 `desktop/steps.json`、`desktop/slot-entry.png`、`comparison.log`、`vcs/compile.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 889
+
+- [x] **跨进程恢复定时断点。** 在 4 ns 保存，重启两个标准 `launch.json` 会话之间的 Verilator 进程。已结算的 1 ns 相对断点保持结算，待执行的相对断点仍在 5 ns 命中。周期断点保留首周期条件与剩余跳过次数。原版 Verdi 附加会话和 VCS UCLI 各自保存并由新进程恢复，观测到 5、8、9、12 ns 的相同停点时间。12 ns Workbench 同时列出两个命中。原版日志记录了该 tick 首个停止点。
+- [x] **恢复分支、改动定义与旧档案。** 定向测试从恢复后的 9 ns 回到 8 ns，重跑再保存，第二次重启仍保持原相位。改过的相对定义从恢复点起算。旧版 manifest 沿用原有加载规则，格式错误的断点记录会被拒绝。VNC 覆盖 4 ns 保存、新会话恢复、5 至 12 ns 的正向停点以及从 12 ns 反向回到 9 ns。
+- [ ] **剩余差距。** 槽末检查点恢复信号及源码断点计数见批次 890。槽入口检查点和保存点之前的反向历史仍待对齐。本机原版要求保存、恢复采用相同运行模式，UCLI 档案直接交给 Verdi 附加会话恢复时报告模式变化。
+
+类型检查和构建通过。集中 Node 回归 311 项通过、550 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。证据见 `/tmp/ww-live-time-checkpoint-889` 的 `desktop/steps.json`、`desktop/restored.png`、`vcs/restore.log`、`verdi/restore/verdiLog/`、`comparison.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 890
+
+- [x] **跨进程恢复源码、信号沿和函数断点计数。** 在 2 ns 槽末保存并启动新进程，1 ns 已触发的项目源码一次性断点保持结算。项目上升沿断点在 3 ns 命中，VS Code 源码断点在 5 ns 的第三次匹配暂停。槽末函数断点每三次匹配触发，恢复后在 5、11 ns 暂停。VCS UCLI 与 Verdi 附加会话从各自原生检查点重开，在 3、5 ns 命中等价的信号沿及源码断点。原版用 HDL 计数复核函数条件的 5、11 ns 时刻。
+- [x] **从恢复后的同 tick 暂停点回放。** VNC 使用标准 `launch.json` 和 VS Code 编辑器断点，在 5 ns 从槽末函数断点反向回到同 tick 的源码语句入口，再回到 3 ns。正向重跑在相同位置停住，11 ns 的函数断点仍按原计数触发。定向测试还覆盖再次存盘恢复、修改命中条件后重新计数和拒绝无效计数档案。
+- [ ] **剩余差距。** 计数恢复覆盖在恢复点重新绑定同定义的断点。槽入口跨进程恢复见批次 891，槽内语句停点及保存点之前的反向历史仍待对齐。函数断点原版对照通过 HDL 计数验证触发时刻。
+
+类型检查和构建通过。集中 Node 回归 312 项通过、550 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。VCS 辅助索引进程 `cfs_ident_exec` 报告崩溃，生成的仿真程序和 KDB 完成了原版对照。证据见 `/tmp/ww-live-hit-checkpoint-890` 的 `desktop/steps.json`、`desktop/restored-counts.png`、`comparison.log`、`vcs/compile.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 891
+
+- [x] **在槽入口保存和跨进程恢复。** Verilator 驱动可保存上一已完成槽的状态及入口位置。Workbench 重开后核对入口采样，保留待执行的定时 Deposit。VNC 用标准 `launch.json` 从 6 ns 槽入口保存并重启，读取队列头 `0x56`。继续后槽末为 `0xa6`。从槽末反向单步回同 tick 入口并重跑，两处读值均复现。定向测试覆盖 9 ns 空闲槽、断点相位延续和入口采样校验失败。
+- [x] **原版 VCS UCLI 和 Verdi 独立进程对照。** 两种原版会话在 6 ns 保存前均读到 `present=1`。重启恢复过程中均执行了该槽的 HDL，首次读取为 `present=0`。三种流程从恢复点继续后均在 8、9 ns 命中后续断点。Workbench 的入口恢复可继续观察 HDL 执行前的状态。
+- [ ] **剩余差距。** 槽入口存盘需要驱动明确支持。活动语句停点见批次 892，保存点之前的反向历史仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 313 项通过、550 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。证据见 `/tmp/ww-live-entry-checkpoint-891` 的 `desktop/steps.json`、`desktop/restored-entry.png`、`comparison.log`、`vcs/restore.log`、`verdi/restore/verdiLog/`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 892
+
+- [x] **跨进程恢复活动语句。** VNC 使用标准 `launch.json` 从 1 ns 的第二条语句保存并重启，恢复后调用栈定位到同一源码位置，`first_q=1`、`second_q=0`。单步到第三条语句后读到 `second_q=1`，反向单步和反向继续均可回到保存的语句入口。定向测试验证槽内局部变量和信号切片 Deposit 依序重放，再次保存可恢复相同编辑，采样校验失败会拒绝启动。
+- [x] **原版对照。** VCS UCLI 与 Verdi T-2022.06-SP2 在启用 Interactive Rewind 的会话档案中均恢复了同一组槽内读值，继续后读到 `second_q=1`。普通 `save` 在源码断点停点报告 `UCLI-123`。VCS 的辅助索引进程报错，生成的仿真程序和 KDB 完成了对照。
+- [ ] **剩余差距。** 保存活动语句依赖可重放的 Verilator 驱动和有序语句记录。保存点之前的反向历史见批次 893。
+
+集中 Node 回归 314 项通过、550 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。证据见 `/tmp/ww-live-statement-checkpoint-892` 的 `desktop/steps.json`、`desktop/restored-statement.png`、`comparison.log`、`vcs/reverse/`、`verdi/reverse-restore/verdiLog/`、`final-focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 893
+
+- [x] **跨进程保留反向历史。** Verilator 启用 `persistReplayHistory` 后，档案包含回放起点快照、波形、语句采样、仿真编辑和断点记录。VNC 使用标准 `launch.json` 在 5 ns 保存并重启。反向从槽末回到同一 tick 的源码入口，再到 3、2、1 ns。再次正向执行时，信号、源码和函数断点按原顺序命中。
+- [x] **保留定时断点历史及其证据。** 定向测试从 9 ns 的档案跨进程回到槽入口和更早的 8、5、4、1 ns。改变 3 ns 首周期条件查询的回读会拒绝回放。还验证了重新归档以及拒绝内容摘要不符的档案。
+- [x] **原版会话档案对照。** VCS UCLI 和 Verdi T-2022.06-SP2 从各自的 5 ns 档案恢复后均能回到已归档的 3 和 1 ns。原版读到的计数为 1 和 0，重新推进至 5 ns 时计数为 2。Workbench 的定向验收同时覆盖已记录的中间断点及同 tick 槽内位置。
+- [ ] **剩余验收。** 长时记录和持久外部服务日志见批次 894。超出运行时事件缓冲的语句归档见批次 896。
+
+集中 Node 回归 314 项通过、550 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。最终类型检查、构建及三项定向测试通过。证据见 `/tmp/ww-live-replay-archive-893` 的 `desktop/steps.json`、`desktop/restored-history.png`、`comparison.log`、`final-focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 894
+
+- [x] **长时档案压缩及兼容。** 流式 gzip 写入波形档案，继续支持早期纯 JSONL 档案。定向测试覆盖摘要错误与具有匹配摘要的截断压缩流。OpenTitan 仲裁器 40,001 个采样点的历史文件由 7,389,463 字节降至 712,127 字节，减少 90.4%。本机单次复测的保存耗时约 0.20 秒，恢复约 0.30 秒。250,001 个采样点的压缩历史约 4.45 MB，保存约 1.35 秒，恢复约 1.26 秒，从 250,000 ns 回到 8,192 ns 约 0.52 秒。
+- [x] **跨进程复用外部服务响应。** VNC 用标准 `launch.json` 运行真实 Verilator Unix socket 夹具，在 19 ns 保存并重启，退到 9 ns 再运行到 19 ns。原有 11 条服务请求只发送一次。到 21 ns 时才发送序号 11 的新请求。VCS 生成的原版样本及 Verdi nWave 的 FSDB 读值均与 Workbench 在 9、19、21 ns 的结果一致。
+- [ ] **剩余范围。** 持久化服务日志仍独立保存。归档中间检查点见批次 895，超出运行时事件缓冲的语句归档见批次 896。
+
+集中 Node 回归 320 项通过、545 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。最后的解压错误处理经类型检查、构建及 3 项定向测试通过。证据见 `/tmp/ww-live-replay-scale-894` 的 `bench/plain.log`、`bench/gzip-final.log`、`bench/gzip-final-long.log`、`desktop/steps.json`、`desktop/external-history.png`、`comparison.log`、`final-focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 895
+
+- [x] **跨进程从中间检查点回放。** 档案包含当前保留的最多八个中间检查点。回放前验证所选检查点的清单摘要、仿真 tick 和状态摘要。VNC 使用标准 `launch.json` 从 19 ns 档案重启后回退到 9 ns，适配器报告从 8 ns 开始重放。继续到 19 ns 复用已有服务响应，到 21 ns 才追加请求。
+- [x] **分支和档案校验。** 定向测试篡改 8 ns 清单，验证回放失败后保留当前 19 ns 会话。恢复原清单后反向并另存，新档案保留当前分支的 4、8 ns 检查点，原档案仍可读取 12、16 ns 检查点。原版 VCS UCLI 与 Verdi 重新载入会话档案，验证其中的 3、1 ns 检查点仍可直接定位。
+- [x] **长档案实测。** 同一 OpenTitan 仲裁器 250,001 个样本档案，反向到 246,000 ns 时，原来从 0 ns 重放耗时约 12.98 秒。新档案从 245,760 ns 开始，重放 240 槽，本机单次测量约 0.12 秒。归档按现有检查点间隔和保留数量工作，更早的目标仍可从档案起点回放。
+
+类型检查、构建及三项定向测试通过。集中 Node 回归 320 项通过、545 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。证据见 `/tmp/ww-live-replay-checkpoints-895` 的 `bench/before.log`、`bench/after.log`、`desktop/steps.json`、`desktop/archived-intermediate.png`、`comparison.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 896
+
+- [x] **保留超出运行缓冲的语句。** Verilator 夹具在 1,100 ns 产生 2,750 条执行记录。压缩档案保留 2,048 条近期事件和 702 条早期磁盘记录。定向测试先从 1,000 ns 检查点反向单步到 1,099 ns，再反向继续回到已移出缓冲的 1 ns 源码断点，核对语句序号并恢复局部变量 Deposit。注入早期采样差异时拒绝回放并保留当前会话。
+- [x] **桌面和原版对照。** VNC 用标准 `launch.json` 在一个 VS Code 进程保存，在新的 VS Code 进程完成回放。VCS UCLI 和 Verdi 从 1,100 ns 的原生档案回到 1 ns 语句入口，早期的 `first_q=1`、`second_q=0` 与 Workbench 一致。
+- [ ] **同窗口连续启动。** VNC 测试中，第一次调试正常断开并发出 `terminated`。同一窗口立即通过标准 `launch.json` 恢复时，第二次启动在收到任何 DAP 消息前超时。复现记录见 `/tmp/ww-live-same-window-restart-897/desktop/before-dap-events.log` 和 `before-progress.log`。
+- [ ] **剩余范围。** 持久化外部服务日志仍需独立保存。旧档案原先缺失的事件继续按原覆盖范围处理。
+
+类型检查、构建通过。集中 Node 回归 321 项通过、545 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照和三项优先缺陷回归通过。证据见 `/tmp/ww-live-execution-history-896` 的 `desktop/steps.json`、`desktop/early-statement.png`、`comparison.log`、`long.log`、`node.log`、`playwright.log` 和 `soc.log`。

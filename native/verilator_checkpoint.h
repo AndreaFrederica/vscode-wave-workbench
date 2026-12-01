@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace wave_workbench {
@@ -48,5 +49,22 @@ bool checkpoint_command(std::string_view command, std::uint64_t tick,
   }
   std::fflush(stdout);
   return true;
+}
+
+// Use at a time-slot entry if the driver has advanced time but has yet to
+// consume any inputs, run the model, or apply edits for that slot.
+template <class Model, class... DriverState>
+bool checkpoint_entry_command(std::string_view command, std::uint64_t committedTick,
+                              VerilatedContext& context, Model& model, const DriverState&... state) {
+  constexpr std::string_view prefix = "checkpoint-entry ";
+  if (!command.starts_with(prefix)) return false;
+  struct RestoreTime {
+    VerilatedContext& context;
+    std::uint64_t tick;
+    ~RestoreTime() { context.time(tick); }
+  } restoreTime{context, context.time()};
+  context.time(committedTick);
+  return checkpoint_command(std::string("checkpoint ") + std::string(command.substr(prefix.size())),
+                            committedTick, context, model, state...);
 }
 } // namespace wave_workbench

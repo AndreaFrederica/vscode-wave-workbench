@@ -8,12 +8,74 @@ import { isDeepStrictEqual } from "node:util";
 import { waveformHash } from "./rtl-execution";
 import type { TraceRuntimeInputs } from "./rtl-build-verification";
 import type { ExchangeJournalReference } from "./live-exchange-journal";
-import type { ScheduledLiveSignalEdit } from "./rtl-live-trace";
+import type { LiveSignalEdit, ScheduledLiveSignalEdit } from "./rtl-live-trace";
 
 const digestPattern = /^[a-f0-9]{64}$/;
+export const replayHistoryFilename = "replay.jsonl.gz";
 
 const tickPattern = /^(?:0|[1-9]\d{0,19})$/;
 const maxScheduledTick = 0xffffffffffffffffn;
+
+export type ProjectTimeBreakpointCheckpoint = {
+  binding: string;
+  targetFs: string;
+  remainingSkip: number;
+  consumed: boolean;
+  beforeSlot: boolean;
+  firstPeriodAccepted?: boolean;
+};
+
+export type LiveCheckpointBreakpoints = {
+  projectTimeBreakpoints?: ProjectTimeBreakpointCheckpoint[];
+  breakpointCounts?: Record<string, number>;
+};
+
+export type LiveCheckpointTimeEntry = {
+  tick: string;
+  sampleSha256: string;
+};
+
+export type ReplayCheckpointIdentity = { tick: string; manifestSha256: string };
+
+export type LiveCheckpointStatement = LiveCheckpointTimeEntry & {
+  ordinal: number;
+  deposits: (Extract<LiveSignalEdit, { mode: "deposit" }> & { statementOrdinal: number })[];
+};
+
+function validStatement(value: unknown, committedTick: string): value is LiveCheckpointStatement {
+  if (!validTimeEntry(value, committedTick)) return false;
+  const { ordinal, deposits } = value as LiveCheckpointStatement;
+  return Number.isSafeInteger(ordinal) && ordinal >= 0 && Array.isArray(deposits) &&
+    deposits.every((edit, index) => edit && edit.mode === "deposit" &&
+      typeof edit.signal === "string" && typeof edit.value === "string" && /^[01]+$/.test(edit.value) &&
+      (edit.select === undefined || typeof edit.select === "string") &&
+      (edit.localRoutine === undefined || typeof edit.localRoutine === "string") &&
+      Number.isSafeInteger(edit.statementOrdinal) && edit.statementOrdinal >= 0 && edit.statementOrdinal <= ordinal &&
+      (index === 0 || edit.statementOrdinal >= deposits[index - 1].statementOrdinal));
+}
+
+function validTimeEntry(value: unknown, committedTick: string): value is LiveCheckpointTimeEntry {
+  if (!value || typeof value !== "object") return false;
+  const { tick, sampleSha256 } = value as Partial<LiveCheckpointTimeEntry>;
+  return typeof tick === "string" && tickPattern.test(tick) &&
+    BigInt(tick) > BigInt(committedTick) && BigInt(tick) <= maxScheduledTick &&
+    typeof sampleSha256 === "string" && digestPattern.test(sampleSha256);
+}
+
+function validBreakpointCounts(value: unknown) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.entries(value).every(([binding, count]) =>
+      digestPattern.test(binding) && Number.isSafeInteger(count) && count >= 0);
+}
+
+function validProjectTimeBreakpoints(value: unknown): value is ProjectTimeBreakpointCheckpoint[] {
+  return Array.isArray(value) && value.every(entry => entry &&
+    typeof entry.binding === "string" && digestPattern.test(entry.binding) &&
+    typeof entry.targetFs === "string" && /^(?:0|[1-9]\d{0,39})$/.test(entry.targetFs) &&
+    Number.isSafeInteger(entry.remainingSkip) && entry.remainingSkip >= 0 &&
+    typeof entry.consumed === "boolean" && typeof entry.beforeSlot === "boolean" &&
+    (entry.firstPeriodAccepted === undefined || typeof entry.firstPeriodAccepted === "boolean"));
+}
 
 export function nextScheduledSignalEditTick(edit: ScheduledLiveSignalEdit, after: bigint) {
   let tick = BigInt(edit.tick);
@@ -71,12 +133,18 @@ export async function openLiveCheckpoint(
   directory: string,
   executableSha256: string | undefined,
   runtime: TraceRuntimeInputs,
+  expectedReplay?: ReplayCheckpointIdentity,
 ) {
   const manifestPath = path.join(directory, "checkpoint.json");
   const info = await lstat(manifestPath);
   if (!info.isFile() || info.size > 1024 * 1024)
     throw Error("Invalid live checkpoint manifest.");
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const bytes = await readFile(manifestPath);
+  if (expectedReplay && createHash("sha256").update(bytes).digest("hex") !== expectedReplay.manifestSha256)
+    throw Error("The archived replay checkpoint manifest differs from its history at tick " + expectedReplay.tick + ".");
+  const manifest = JSON.parse(bytes.toString("utf8"));
+  if (expectedReplay && manifest?.tick !== expectedReplay.tick)
+    throw Error("The archived replay checkpoint has a different tick than its history.");
   if (manifest?.schemaVersion !== 1 ||
       typeof manifest.tick !== "string" || !/^(?:0|[1-9]\d{0,19})$/.test(manifest.tick) ||
       typeof manifest.scale !== "string" ||
@@ -91,6 +159,14 @@ export async function openLiveCheckpoint(
         (!manifest.forceMasks || typeof manifest.forceMasks !== "object" || Array.isArray(manifest.forceMasks) ||
           Object.values(manifest.forceMasks).some(value => typeof value !== "string" || !/^[01]+$/.test(value)))) ||
       (manifest.scheduledEdits !== undefined && !validScheduledEdits(manifest.scheduledEdits, BigInt(manifest.tick))) ||
+      (manifest.projectTimeBreakpoints !== undefined && !validProjectTimeBreakpoints(manifest.projectTimeBreakpoints)) ||
+      (manifest.breakpointCounts !== undefined && !validBreakpointCounts(manifest.breakpointCounts)) ||
+      (manifest.timeSlotEntry !== undefined && !validTimeEntry(manifest.timeSlotEntry, manifest.tick)) ||
+      (manifest.statement !== undefined && (manifest.timeSlotEntry !== undefined ||
+        !validStatement(manifest.statement, manifest.tick) || !Number.isSafeInteger(manifest.nextEventOrdinal) ||
+        manifest.statement.ordinal < manifest.nextEventOrdinal ||
+        manifest.statement.deposits.some((edit: LiveCheckpointStatement["deposits"][number]) =>
+          edit.statementOrdinal < manifest.nextEventOrdinal))) ||
       (manifest.nextEventOrdinal !== undefined &&
         (!Number.isSafeInteger(manifest.nextEventOrdinal) || manifest.nextEventOrdinal < 0)) ||
       (manifest.nextExternalOrdinal !== undefined &&
@@ -115,24 +191,41 @@ export async function openLiveCheckpoint(
     if (digest !== manifest.outputSha256)
       throw Error("The checkpoint output chunks are missing or differ from the manifest.");
   }
+  let replayHistory: string | undefined;
+  if (manifest.replaySha256 !== undefined || manifest.replayEncoding !== undefined) {
+    if (typeof manifest.replaySha256 !== "string" || !digestPattern.test(manifest.replaySha256) ||
+        (manifest.replayEncoding !== undefined && manifest.replayEncoding !== "gzip"))
+      throw Error("Invalid live checkpoint replay digest.");
+    replayHistory = manifest.replayEncoding === "gzip" ? replayHistoryFilename : "replay.jsonl";
+    const replay = path.join(directory, replayHistory);
+    if (!(await lstat(replay)).isFile() || await waveformHash(replay) !== manifest.replaySha256)
+      throw Error("The checkpoint replay history differs from its manifest.");
+  }
   return { statePath, tick: String(manifest.tick), scale: String(manifest.scale),
     signalEditCount: (manifest.signalEditCount ?? manifest.depositCount) as number | undefined,
     forcedSignals: manifest.forcedSignals as string[] | undefined,
     forceMasks: manifest.forceMasks as Record<string, string> | undefined,
     scheduledEdits: manifest.scheduledEdits as ScheduledLiveSignalEdit[] | undefined,
+    projectTimeBreakpoints: manifest.projectTimeBreakpoints as ProjectTimeBreakpointCheckpoint[] | undefined,
+    breakpointCounts: manifest.breakpointCounts as Record<string, number> | undefined,
+    timeSlotEntry: manifest.timeSlotEntry as LiveCheckpointTimeEntry | undefined,
+    statement: manifest.statement as LiveCheckpointStatement | undefined,
     nextEventOrdinal: manifest.nextEventOrdinal as number | undefined,
     nextExternalOrdinal: manifest.nextExternalOrdinal as number | undefined,
     externalJournal: manifest.externalJournal as ExchangeJournalReference | undefined,
-    chunkedOutput: manifest.outputSha256 !== undefined };
+    chunkedOutput: manifest.outputSha256 !== undefined,
+    replayHistory };
 }
 
 export async function saveLiveCheckpoint(
   directory: string,
-  metadata: {
+  metadata: LiveCheckpointBreakpoints & {
     executableSha256: string;
     runtime: TraceRuntimeInputs;
     tick: string;
     scale: string;
+    timeSlotEntry?: LiveCheckpointTimeEntry;
+    statement?: LiveCheckpointStatement;
     signalEditCount?: number;
     forcedSignals?: string[];
     forceMasks?: Record<string, string>;
@@ -143,6 +236,7 @@ export async function saveLiveCheckpoint(
   },
   save: (statePath: string) => Promise<void>,
   output?: { share: boolean },
+  replay?: (directory: string) => Promise<void>,
 ) {
   await mkdir(directory, { mode: 0o700 });
   const statePath = path.join(directory, "state.bin");
@@ -153,12 +247,15 @@ export async function saveLiveCheckpoint(
     if (!state.isFile() || state.size === 0) throw Error("The harness wrote no checkpoint state.");
     const stateSha256 = await waveformHash(statePath);
     const outputSha256 = output && await hashCheckpointOutput(directory, !output.share);
-    const manifest = JSON.stringify({ schemaVersion: 1, ...metadata, stateSha256, outputSha256 }, null, 2);
+    await replay?.(directory);
+    const replaySha256 = replay && await waveformHash(path.join(directory, replayHistoryFilename));
+    const manifest = JSON.stringify({ schemaVersion: 1, ...metadata, stateSha256, outputSha256, replaySha256,
+      ...(replay && { replayEncoding: "gzip" }) }, null, 2);
     await writeFile(temporary, manifest + "\n", { flag: "wx", mode: 0o600 });
     await rename(temporary, path.join(directory, "checkpoint.json"));
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
-  return { path: directory, tick: metadata.tick, scale: metadata.scale };
+  return { path: directory, tick: metadata.statement?.tick ?? metadata.timeSlotEntry?.tick ?? metadata.tick, scale: metadata.scale };
 }

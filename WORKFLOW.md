@@ -574,6 +574,10 @@ VCS T-2022.06-SP2 实测可在恢复配置的 `cwd` 下重建并接续存档中�
 
 Verilator 的 `harness` 后端可以保存暂停时的检查点，并在新的 VS Code 调试会话继续运行。用 `--no-timing --savable` 构建 C++ 驱动的模型，在 harness 中加入 [检查点接口](native/verilator_checkpoint.h)。暂停后执行 **Wave Workbench: Save Simulation Checkpoint**，选择要创建的目录。复制启动配置并加入 `"checkpointPath": "${workspaceFolder}/simulation.wwcheckpoint"`，用相同的可执行文件、工作目录和 plusargs 启动。若驱动读入文件，在两份配置的 `stimulusFiles` 中列出输入文件，恢复时核对内容。新会话的实时波形从检查点 tick 开始。
 
+若启动配置也指定了 `breakpointProject`，保存的绝对与相对定时断点在恢复后按相同定义重新绑定。待触发的相对断点保留原目标 tick，周期断点保留原相位、首周期条件结果和剩余跳过次数，已结算的一次性断点保持结算。修改过的定义从恢复点重新绑定。反向调试可沿恢复后新采集的历史回退到检查点。 [跨进程验收](VERDI_GAP_TODO.md#长期对齐批次-889)
+
+在恢复点重新绑定相同的项目源码断点、项目信号沿断点、VS Code 源码行断点或函数断点时，Workbench 恢复命中计数。源码断点还按源码内容和绑定位置匹配。同一定义的跳过、一次性和取模命中规则从保存计数接续。反向回放只回退检查点以后发生的匹配次数。 [计数验收](VERDI_GAP_TODO.md#长期对齐批次-890)
+
 驱动在首个 `eval()` 前调用 `restore_checkpoint`，保留恢复后的模型输出和驱动位置，并在首个 live snapshot 返回 `persistentCheckpoints: true` 及 `restoredCheckpoint: true`。在命令循环中用 `checkpoint_command` 保存槽末的模型、仿真上下文和显式传入的驱动字段。夹具 [verilator_checkpoint.cc](test/fixtures/trace/verilator_checkpoint.cc) 展示从输入文件重建驱动并恢复读取位置。本机 Verilator 5.054 的 `--timing` 构建无法与 `--savable` 同用。DPI、随机源和进程外资源的恢复取决于驱动是否保存这些状态。
 
 槽末暂停时可以用 **Wave Workbench: Deposit Verilator Signal…** 或 Variables 的右键菜单写入二态值。驱动在 snapshot 的 `depositSignals` 数组中声明允许写入的采样路径，并用 [verilator_deposit.h](native/verilator_deposit.h) 处理 `deposit <path> <bits>`。回调校验路径和位宽，更新模型后回传同一 tick 的完整 snapshot。后续 RTL 或驱动赋值可以覆盖该值。反向重放按原顺序补发检查点之后的 Deposit，同 tick 的检查点记录已经执行的次数。仲裁示例公开 `TOP.req_i` 并在同一 tick 重新求值。 [Verilator 驱动示例](test/fixtures/trace/verilator_checkpoint.cc)
@@ -616,9 +620,23 @@ harness 可以使用 `read_collection_command` 处理 `read-collection PATH`。�
 
 同一配置也支持具备 `collectionReads` 的 Verilator 语句探针。在源码行的条件断点填入 `sv:` 表达式。Workbench 在对应语句执行前按事件序号查询，并在反向继续时回到该语句复核命中时的读值。同一 tick 内的多个命中可依次回退。 [语句条件验收](VERDI_GAP_TODO.md#长期对齐批次-884)
 
-在 `launch.json` 中设置 `breakpointProject` 可加载 `.waveproj` 保存的断点。开启 `breakpointCollectionReads` 后，项目中的信号沿和一次性绝对或相对时间断点可以查询未采集的集合元素。时间条件在目标 tick 的槽末求值，要求该 tick 有样本。反向继续会复核同一槽内命中的条件读值，并恢复本次停点的断点组。 [波形项目断点验收](VERDI_GAP_TODO.md#长期对齐批次-885)
+在 `launch.json` 中设置 `breakpointProject` 可加载 `.waveproj` 保存的断点。开启 `breakpointCollectionReads` 后，项目中的信号沿和一次性绝对或相对时间断点可以查询未采集的集合元素。Verilator 的时间条件在目标 tick 的槽末样本上求值。反向继续会复核同一槽内命中的条件读值，并恢复本次停点的断点组。 [波形项目断点验收](VERDI_GAP_TODO.md#长期对齐批次-885)
 
 周期相对断点以会话启动时的 tick 为相位起点。Verilator 在首个周期的槽末判断条件。首次为真后按固定周期继续，首次为假则停止该断点的周期触发。跳过次数只消耗已采到的周期，首周期条件缺少采样时会报告诊断。反向继续会恢复首周期判断和跳过计数，并复核影响周期的实时查询值。 [周期条件验收](VERDI_GAP_TODO.md#长期对齐批次-886)
+
+支持精确定时的 Verilator harness 在槽末 snapshot 声明 `timeBreakpoints: true`，并以 `nextEditableTick` 报告下一次常规事件。如果断点 tick 在当前槽末和下一次常规事件之间，Workbench 发送 `advance-to <tick>`。harness 将模拟时间推进至目标并返回槽末样本，保留下一次常规事件及其 `nextEditableTick`。与常规事件同 tick 的断点使用常规推进，先执行同槽计划编辑及 HDL，再判断槽末条件。反向回放按原波形样本的时间重新请求空闲槽并核对停点。没有声明该能力的 Verilator harness 仍依赖普通采样。 [驱动示例](test/fixtures/trace/verilator_collection_edit.cc) · [定时验收](VERDI_GAP_TODO.md#长期对齐批次-887)
+
+Verilator harness 同时声明 `timeSlotEntryBreakpoints: true` 时，项目中的整数 tick 定时断点改在槽入口求值。驱动处理 `advance-entry <tick>`，推进仿真时间并回传 `timeSlotEntry: true` 及求值前的 snapshot。入口 snapshot 省略 `nextEditableTick`。在该入口可以查询集合。继续后，常规槽由 `advance` 或 `advance-edits` 执行，空闲槽由 `advance-to` 完成。实时波形在槽完成后记录该 tick。反向继续可以从同 tick 的槽末停点退回槽入口，也可以复核在槽入口执行的首次周期条件查询。 [槽入口验收](VERDI_GAP_TODO.md#长期对齐批次-888)
+
+支持入口保存的驱动同时声明 `timeSlotEntryCheckpoints: true`。在这一暂停点执行 **Wave Workbench: Save Simulation Checkpoint**，驱动处理 `checkpoint-entry <file>`，保存上一已完成槽的模型及驱动状态。驱动可用 `checkpoint_entry_command` 临时切回保存时钟，前提是进入当前槽时只推进仿真时间，输入、定时编辑和 HDL 求值均留到继续时执行。用 `checkpointPath` 重开后，Workbench 重新进入目标槽并核对采样，继续时执行保存的计划。启用 `reverseReplay` 可回到该检查点的槽入口。 [驱动接口](native/verilator_checkpoint.h) · [入口检查点验收](VERDI_GAP_TODO.md#长期对齐批次-891)
+
+启用 `reverseReplay` 的 Verilator 会话也可以在活动语句入口保存。Workbench 从保留的槽末检查点重放到前一已完成槽，将模型、语句序号和本槽的 Deposit 一起写入档案。用 `checkpointPath` 重开时，Workbench 按原顺序重建语句事件和 Deposit，并核对执行序列、采样、调用栈和局部变量。重开后的反向调试从已存的语句开始，运行期间需要保留检查点目录。 [语句检查点验收](VERDI_GAP_TODO.md#长期对齐批次-892)
+
+在启用 `reverseReplay` 的 Verilator 启动配置中设置 `"persistReplayHistory": true`，保存检查点时会同时保存已有的波形、语句记录、编辑和断点历史。用 `checkpointPath` 和 `reverseReplay` 重开后，可反向越过保存点，回到档案中的会话起点。源码和函数断点在启动时重新绑定同一定义后恢复历史命中。归档应保留完整目录，包含 `replay.jsonl.gz` 和 `replay-anchor`，早期档案中的 `replay.jsonl` 也可读取。外部服务会话恢复时仍使用原来的交换日志及套接字配置。 [反向历史验收](VERDI_GAP_TODO.md#长期对齐批次-893) · [压缩和服务验收](VERDI_GAP_TODO.md#长期对齐批次-894)
+
+启用历史归档后，保存时还会将当前保留的最多八个中间检查点写入 `replay-checkpoints`。这些检查点按 `replayCheckpointInterval` 生成。重开后，反向调试从能复核目标的最近检查点开始。有更早的断点条件证据需要核对时，会选择该证据之前的检查点。反向后另存分支，新档案包含分支仍可到达的检查点。 [中间检查点验收](VERDI_GAP_TODO.md#长期对齐批次-895)
+
+启用历史归档的 Verilator 调试会将超出 2,048 条内存事件缓冲的执行记录和语句采样分块写入磁盘。保存时，这些记录随压缩档案保存。重开后可从早期源码断点恢复语句位置及相关 Deposit。旧档案仍按原有的事件覆盖范围回放。 [长语句记录验收](VERDI_GAP_TODO.md#长期对齐批次-896)
 
 关联数组使用 `depositAssociative` 将各叶路径映射到其一位只读存在采样。暂停时选择数组后可输入 `[-3]` 或 `["a.b x]"][3:0]`。harness 登记字符串路径时使用 JSON 字符串转义，并将空白、点号、方括号和非 ASCII 字符写成小写的 `\uXXXX` 转义，方便命令和波形记录保留同一个键。定时操作沿用提交时解析的键，在该槽开始时按存在位检查键是否可写。 [关联数组验收](VERDI_GAP_TODO.md#长期对齐批次-873)
 

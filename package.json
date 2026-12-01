@@ -207,6 +207,11 @@
                 "default": 1024,
                 "description": "Number of sampled slots between temporary checkpoints for reverse replay."
               },
+              "persistReplayHistory": {
+                "type": "boolean",
+                "default": false,
+                "description": "Include the recorded reverse history when saving a Verilator checkpoint. Requires reverseReplay."
+              },
               "waveformView": {
                 "enum": [
                   "panel",
