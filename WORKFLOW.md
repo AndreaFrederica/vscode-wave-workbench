@@ -602,9 +602,37 @@ Verilator 信号编辑还可使用暂停采样值作为下标。比如 `[TOP.cyc
 
 动态数组和队列可在槽末开放所采集元素的 Deposit。harness 使用 `depositCollections` 将容器根路径映射到只读的长度采样信号，保留跟踪范围内的叶路径，并把缺席元素采为 X。定时 Deposit 以开始执行该时间槽前的长度判断元素是否存在，缺席时记录跳过。对 Verilator 5.054，示例用夹具专用的 `VlQueue` 序列化实现保存检查点。 [动态容器示例](test/fixtures/trace/verilator_collection_edit.cc)
 
+可在 Watch 和条件断点中使用 `sv: TOP.queue_values.size()` 或 `sv: TOP.dynamic_values[TOP.dynamic_values.size() - 1]`。表达式用当前采样的实际长度和元素声明求值。负数、越界或未知下标按元素声明返回两态的 0 或四态的 X。长度内未采集的元素返回 X。直接查看波形轨道时，缺席元素显示采样记录里的 X。 [动态容器读值验收](VERDI_GAP_TODO.md#长期对齐批次-878)
+
+harness 可在 `queueCollections` 中列出 `depositCollections` 里属于队列的根路径。此时可以在 Watch、断点或 Deposit 的目标选择框使用 `[$]` 和 `[$-1]`。定时 Deposit 保存提交时解析出的整数下标。使用完整 `associativeCatalogues` 的关联数组可在 `sv:` 表达式调用 `.num()`、`.size()` 和 `.exists(key)`。计数和存在性均以当前快照的存在位为准。 [集合方法验收](VERDI_GAP_TODO.md#长期对齐批次-879)
+
+当 Verilator harness 在当前快照声明 `collectionReads: true` 时，暂停态的 `sv:` Watch 可读取动态数组或队列里实际存在的未采集元素，包括在语句探针停点读取。Workbench 按当前长度和下标定位元素，支持把查到的值继续用于下标或位段计算。运行中的断点继续依据录制的样本求值。
+
+harness 可以使用 `read_collection_command` 处理 `read-collection PATH`。应回传原 HDL 路径、当前 tick、语句停点序号（如适用）和元素位串，无法读取时返回 `bits: null`。这一查询在暂停点执行，结果仅用于该次 Watch 求值。 [harness 接口](native/verilator_collection_read.h) · [验收](VERDI_GAP_TODO.md#长期对齐批次-880)
+
+部分采集的关联数组可在 `associativeCatalogues` 的根声明设置 `partial: true`，并开启 `collectionReads`。暂停态的 `sv:` Watch 可读取目录外的整数键或字符串键，也可调用 `.exists(key)`。harness 确认键缺席时返回 `bits: null` 和 `absent: true`，Workbench 使用声明的缺席值和存在性 0。无法确认时只返回 `bits: null`，结果为 X。`.num()` 和 `.size()` 仍要求完整目录。 [关联查询验收](VERDI_GAP_TODO.md#长期对齐批次-882)
+
+使用支持 `collectionReads` 的 Verilator harness 时，可以在 `launch.json` 设置 `"breakpointCollectionReads": true`。在 VS Code 的 Breakpoints 面板添加函数断点，把 `sv:` 表达式填入名称。每个槽末会先完成所需的集合查询，再判断是否命中。反向继续从命中前的检查点恢复，并在重放该命中槽时核对查询值。 [实时条件验收](VERDI_GAP_TODO.md#长期对齐批次-883)
+
+同一配置也支持具备 `collectionReads` 的 Verilator 语句探针。在源码行的条件断点填入 `sv:` 表达式。Workbench 在对应语句执行前按事件序号查询，并在反向继续时回到该语句复核命中时的读值。同一 tick 内的多个命中可依次回退。 [语句条件验收](VERDI_GAP_TODO.md#长期对齐批次-884)
+
+在 `launch.json` 中设置 `breakpointProject` 可加载 `.waveproj` 保存的断点。开启 `breakpointCollectionReads` 后，项目中的信号沿和一次性绝对或相对时间断点可以查询未采集的集合元素。时间条件在目标 tick 的槽末求值，要求该 tick 有样本。反向继续会复核同一槽内命中的条件读值，并恢复本次停点的断点组。 [波形项目断点验收](VERDI_GAP_TODO.md#长期对齐批次-885)
+
+周期相对断点以会话启动时的 tick 为相位起点。Verilator 在首个周期的槽末判断条件。首次为真后按固定周期继续，首次为假则停止该断点的周期触发。跳过次数只消耗已采到的周期，首周期条件缺少采样时会报告诊断。反向继续会恢复首周期判断和跳过计数，并复核影响周期的实时查询值。 [周期条件验收](VERDI_GAP_TODO.md#长期对齐批次-886)
+
 关联数组使用 `depositAssociative` 将各叶路径映射到其一位只读存在采样。暂停时选择数组后可输入 `[-3]` 或 `["a.b x]"][3:0]`。harness 登记字符串路径时使用 JSON 字符串转义，并将空白、点号、方括号和非 ASCII 字符写成小写的 `\uXXXX` 转义，方便命令和波形记录保留同一个键。定时操作沿用提交时解析的键，在该槽开始时按存在位检查键是否可写。 [关联数组验收](VERDI_GAP_TODO.md#长期对齐批次-873)
 
 关联元素也可用于 `sv:` 断点条件，例如 `TOP.named_values["a.b x]"][7:4] == 4'h4`。整数键可以来自有符号采样值。harness 可在 `associativeDefaults` 按容器提供缺席键的 HDL 默认位串，供条件读取已登记的缺席键。条件绑定需要预先登记常量键，动态下标超出登记范围时按 X 读取。 [断点验收](VERDI_GAP_TODO.md#长期对齐批次-874)
+
+字符串下标也可以取自采样变量。在 VS Code 的 Watch 输入 `sv: TOP.named_values[TOP.name_key]` 可查看当前元素的二进制位串，输入 `TOP.name_key` 可查看带引号的键值。同一个元素表达式可用于 `sv:` 断点。在 Deposit 的元素选择框输入 `[TOP.name_key][3:0]` 可修改当前键的低四位，定时编辑沿用提交时解析出的键。
+
+harness 在槽末的 `stringKeySamples` 中将 HDL 字符串路径映射到 `values` 里的只读载体。载体总宽度在会话内固定，包含 16 位高位优先的字节长度、UTF-8 内容和补齐到总宽度的零位，最多 4096 位。它随普通采样一起记录和核对回放。加载 `verilatorTree` 时，Workbench 使用树中已有的 HDL 声明，并从 harness 补充树中缺少的采样类型。 [字符串键夹具](test/fixtures/trace/verilator_collection_edit.cc) · [验收](VERDI_GAP_TODO.md#长期对齐批次-875)
+
+对于原始 HDL 字节串，`stringKeySamples` 的值可以提供 `signal` 和 `encoding: "bytes"`。具有原始字节键的字符串数组同时在 `associativeCatalogues` 声明 `stringEncoding: "bytes"`。载体保留原字节，键路径用 `\u00ff` 一类转义表示单个字节。Watch、断点和 Deposit 接受八进制字节转义，例如 `"\377."`。输入的普通 Unicode 文本按 UTF-8 编码，因此 `"ÿ."` 对应另一个键。 [原始字节键验收](VERDI_GAP_TODO.md#长期对齐批次-881)
+
+要在仿真运行中发现新键，harness 在首个槽末采样的 `associativeCatalogues` 声明容器路径、`key` 类型（`integer` 或 `string`）及 `element` 的 signed 和 packed 边界。声明在会话中固定，即使数组最初为空也可在运行前绑定断点。每个槽末都要枚举这些容器的所有当前键，在 `depositAssociative`、`depositSignals`、`sampleShapes` 和相应的 `depositRanges` 中登记新键。已登记的键保留相同的存在位路径，删除后将存在位采为 0、波形采为 X。Watch 和断点通过 `associativeDefaults` 读取缺席键的 HDL 默认位串。
+
+新键会进入完整实时波形查看器和暂停时的 Deposit 选择器。使用 `checkpoint_command` 与 `restore_checkpoint` 时，harness 随模型保存并恢复已发现的键。回放逐槽核对键身份和采样值。 [在线发现示例](test/fixtures/trace/verilator_collection_edit.cc) · [验收](VERDI_GAP_TODO.md#长期对齐批次-876)
 
 单线程 Verilator 5.054 模型可在同一个求值线程上使用 `VerilatorThreadRandomState{model}`。保存时把它传给 `checkpoint_command`，恢复时按同一顺序传给 `restore_checkpoint`。经过验证的场景包括线程级 `$urandom` 和 `$urandom_range`。C++ 驱动有自己的随机数生成器时，可把生成器状态编码成字符串并作为驱动字段保存。示例同时恢复 `std::mt19937` 和 RTL 线程随机状态。[随机状态接口](native/verilator_random_checkpoint.h) · [驱动示例](test/fixtures/trace/verilator_random_replay.cc)
 
@@ -639,6 +667,8 @@ Verilator harness 可在选定赋值之前调用 DPI 探针。探针先发出有
 槽内 Deposit 的下标也可引用当前任务的局部变量。探针在 `frameLocals.shapes` 中提供其类型及 packed 边界。例如四位有符号 `local_index = -1` 时，`[local_index + 2]` 解析到目标位 `[1]`。反向恢复沿用写入时解析的位号。
 
 槽内探针也可以开放定长 unpacked 数组的叶元素。可先用局部变量选择行，再用另一个已采样元素的位计算列。每次写入绑定当前语句序号。反向回放在重放写入前核对声明和原始采样，再按记录顺序恢复该语句内的写入。 [语句停点验收](VERDI_GAP_TODO.md#长期对齐批次-871)
+
+语句快照还可提供动态数组长度、队列长度、关联键存在位及字符串键采样。插入、删除和重建后的探针各自采集对应语句入口的状态。若需在启动时绑定读取关联数组的源码条件，首个槽末快照要声明该数组的 `associativeCatalogues`，语句快照提供该停点的目录和样本。暂停时可修改已存在的元素，反向回放会以原语句位置核对集合声明、值和每次写入。 [槽内集合验收](VERDI_GAP_TODO.md#长期对齐批次-877)
 
 多维 packed 目标在 `depositRanges` 或 `forceRanges` 中按 HDL 声明顺序列出各维边界，例如 `[[1,0],[-1,0]]`。对该信号输入 `[1]` 选中外层元素，输入 `[1][-1]` 选中单个位，输入 `[1][-1:0]` 选中内层切片。坐标可以引用采样位和当前任务的局部变量。Workbench 按声明位序核对回读，反向回放使用已解析的 HDL 路径。 [驱动示例](test/fixtures/trace/verilator_statement_pause.cc)
 

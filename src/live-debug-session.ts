@@ -152,11 +152,13 @@ export function createLiveDebugSession(
       const range = (kind === "deposit" ? depositRanges : forceRanges)[chosen];
       const dimensions = array?.bounds ?? (range && (typeof range[0] === "number" ? [range] : range));
       const bounds = dimensions?.map(dimension => "[" + (dimension as number[]).join(":") + "]").join("");
+      const queue = snapshot.queueCollections?.includes(chosen);
       const resolve = (text: string) => resolveLiveSignalEditTarget(snapshot, kind, chosen, text.trim() || undefined, status.frameLocals);
       const select = array || dimensions ? await vscode.window.showInputBox({
         title: array ? "Select Verilator Array Element · " + chosen
           : (kind === "deposit" ? "Select Verilator Deposit Bits" : "Select Verilator Force Bits") + " · " + chosen,
-        prompt: array ? array.bounds
+        prompt: queue ? "Use [$] for the last element, [$-1] for its predecessor, or enter an index. Append a packed select if needed."
+          : array ? array.bounds
           ? "Enter one index per unpacked dimension " + bounds + ". Append a packed bit or slice if needed."
           : "Enter a bracketed integer or quoted string key. Append a packed bit or slice if needed."
           : "Enter a bit, slice, or sampled index within " + bounds + ". Leave blank for the entire signal.",

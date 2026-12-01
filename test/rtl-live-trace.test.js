@@ -1000,6 +1000,186 @@ test("Verilator DAP stops before two statements in the same active evaluation sl
   assert.equal(replayedFirst[neighbor], "0000");
 });
 
+test("Verilator replays same-tick collection edits at their source statements", {
+  skip: !process.env.WAVE_TEST_VERILATOR_STATEMENT_COLLECTIONS,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-statement-collections-"));
+  const filename = path.resolve(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv");
+  const source = await fs.readFile(filename, "utf8");
+  const sha256 = require("node:crypto").createHash("sha256").update(source).digest("hex");
+  const targets = ["first_q = !first_q", "second_q = first_q", "collection_result = named_values",
+    "collection_result ^= named_values[name_key];", "collection_result ^= named_values[name_key] ^"];
+  const declarations = targets.map((target, index) => ["verilator-" + (index + 1), {
+    file: filename, line: source.split("\n").findIndex(line => line.includes(target)) + 1, column: 7, sha256,
+  }]);
+  await fs.writeFile(path.join(root, "execution.jsonl"), JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: sha256, scale: "1ns",
+    waveformSha256: "0".repeat(64), statements: Object.fromEntries(declarations),
+  }) + "\n");
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const evaluate = async expression => (await request("evaluate", { expression })).body.result;
+  const at = async (site) => {
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === "1" &&
+          (site === undefined ? !status.statementPaused : status.breakEvent?.statementId === "verilator-" + site))
+        return status;
+      await delay(10);
+    }
+    assert.fail("No pause at statement " + site);
+  };
+  const named = "TOP.named_values";
+  const read = "sv: " + named + "[TOP.name_key]";
+  const exists = "sv: " + named + ".exists(TOP.name_key)";
+  const leaf = named + '["hot\\u002e\\u0020\\u005b0\\u005d"]';
+  const queue = "TOP.queue_values";
+  const dynamic = "TOP.dynamic_values";
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_STATEMENT_COLLECTIONS,
+    plusargs: ["+statement_collections"], backend: "harness", executionLog: "execution.jsonl", reverseReplay: true });
+  await request("configurationDone");
+  const sourceFile = { path: filename };
+  const bound = await request("setBreakpoints", { source: sourceFile, breakpoints: [
+    { line: declarations[2][1].line, condition: read + " == 4'h5" },
+    { line: declarations[3][1].line, condition: read + " == 4'h0" },
+  ] });
+  assert.deepEqual(bound.body.breakpoints.map(item => item.verified), [true, true]);
+  await request("continue");
+  const inserted = await at(3);
+  assert.equal(await evaluate(read), "0101");
+  assert.equal(await evaluate('TOP.name_key'), '"hot. [0]"');
+  assert.equal(await evaluate(queue + "[0]"), "1001");
+  assert.equal(await evaluate("sv: " + queue + "[$]"), "1110");
+  assert(!Object.hasOwn(inserted.snapshot.values, queue + "[1]"));
+  assert.equal(await evaluate(exists), "0".repeat(31) + "1");
+  assert.equal(await evaluate(dynamic + "[1]"), "0110");
+  assert.equal(await evaluate("sv: " + dynamic + ".size()"), "0".repeat(30) + "10");
+  const edit = async (signal, select, value, ordinal = session.status().breakEvent.ordinal) =>
+    (await request("waveEditLiveSignal", { sessionId: session.id, mode: "deposit",
+      signal, select, value, tick: "1", statementOrdinal: ordinal })).body.value;
+  assert.equal(await edit(named, "[TOP.name_key]", "1100"), "1100");
+  assert.equal(await edit(queue, "[$-1]", "0011"), "0011");
+  assert.equal(await edit(dynamic, "[local_index + 2][2:1]", "10"), "0100");
+  await request("continue");
+  const removed = await at(4);
+  assert.equal(await evaluate(read), "0000");
+  assert.equal(await evaluate(leaf), "xxxx");
+  assert.equal(await evaluate(exists), "0".repeat(32));
+  assert.equal(await evaluate("sv: " + queue + "[0]"), "0000");
+  assert.equal(await evaluate("sv: " + dynamic + "[1]"), "0000");
+  assert.equal(await evaluate("TOP.collection_result"), "1011");
+  assert(!removed.capabilities.depositSignals.includes(leaf));
+  await assert.rejects(edit(named, "[TOP.name_key]", "1001", inserted.breakEvent.ordinal), /different statement/);
+  await assert.rejects(edit(named, "[TOP.name_key]", "1001"), /element is absent/);
+  await assert.rejects(edit(queue, "[0]", "1001"), /element is absent/);
+  await request("stepIn");
+  const recreated = await at(5);
+  assert.equal(await evaluate(read), "0111");
+  assert.equal(await evaluate(queue + "[0]"), "0100");
+  assert.equal(await evaluate(dynamic + "[1]"), "xxxx");
+  assert.equal(session.waveUpdate().lastTick, "0");
+  await request("next");
+  await at();
+  assert.equal(await evaluate("TOP.collection_result"), "1000");
+  assert.equal(session.status().sampleStarts[leaf], "1");
+  for (const [site, value] of [[5, "0111"], [4, "0000"], [3, "1100"]]) {
+    await request("stepBack");
+    await at(site);
+    assert.equal(await evaluate(read), value);
+  }
+  assert.equal(session.status().breakEvent.ordinal, recreated.breakEvent.ordinal - 2);
+  assert.equal(await evaluate(queue + "[0]"), "0011");
+  assert.equal(await evaluate(dynamic + "[1]"), "0100");
+});
+
+test("Verilator source breakpoints query unrecorded collection elements at the exact statement", {
+  skip: !process.env.WAVE_TEST_VERILATOR_SOURCE_QUERIES,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-source-queries-"));
+  const filename = path.resolve(__dirname, "fixtures/trace/verilator_statement_pause_tb.sv");
+  const source = await fs.readFile(filename, "utf8");
+  const sha256 = require("node:crypto").createHash("sha256").update(source).digest("hex");
+  const lines = source.split("\n");
+  const sites = ["collection_result = named_values", "collection_result ^= named_values[name_key];",
+    "collection_result ^= named_values[name_key] ^"].map(target => lines.findIndex(line => line.includes(target)) + 1);
+  await fs.writeFile(path.join(root, "execution.jsonl"), JSON.stringify({
+    format: "wave-workbench-execution", schemaVersion: 1, buildId: sha256, scale: "1ns",
+    waveformSha256: "0".repeat(64),
+    statements: Object.fromEntries(sites.map((line, index) => ["verilator-" + (index + 3), {
+      file: filename, line, column: 7, sha256,
+    }])),
+  }) + "\n");
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const element = 'TOP.named_values["shadow"]';
+  const exists = 'TOP.named_values.exists("shadow")';
+  const queue = "TOP.queue_values[$]";
+  const program = process.env.WAVE_TEST_VERILATOR_SOURCE_QUERIES;
+  await request("launch", { program, cwd: root, plusargs: ["+statement_collections", "+partial_statement_keys"],
+    executionLog: "execution.jsonl", reverseReplay: true, breakpointCollectionReads: true });
+  await request("configurationDone");
+  const expressions = [element + " == 4'hb && " + queue + " == 4'he",
+    "!" + exists + " && " + element + " == 0", element + " == 4'hd"];
+  const bound = (await request("setBreakpoints", { source: { path: filename },
+    breakpoints: sites.map((line, index) => ({ line, condition: "sv: " + expressions[index] })),
+  })).body.breakpoints;
+  assert.deepEqual(bound.map(point => point.verified), [true, true, true]);
+  const stops = [];
+  for (const [index, point] of bound.entries()) {
+    await request("continue");
+    for (let i = 0; i < 200; i++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.debugHit === point.id) break;
+      await delay(10);
+    }
+    const status = session.status();
+    assert.equal(status.debugHit, point.id);
+    assert.equal(status.breakEvent.statementId, "verilator-" + (index + 3));
+    assert.equal(status.snapshot.tick, "1");
+    assert(!Object.hasOwn(status.snapshot.values, element));
+    stops.push(status.breakEvent.ordinal);
+  }
+  assert.deepEqual(stops, [2, 3, 4]);
+  const flag = path.join(root, "alter-statement-collection-reply");
+  const original = session;
+  await fs.writeFile(flag, "");
+  await assert.rejects(request("reverseContinue"), /Replay diverged at a collection operand of the breakpoint at tick 1/);
+  assert.equal(session, original);
+  assert.equal(session.status().breakEvent.ordinal, 4);
+  await fs.unlink(flag);
+  assert.equal((await request("reverseContinue")).body.eventOrdinal, 3);
+  assert.equal((await request("reverseContinue")).body.eventOrdinal, 2);
+  assert.equal((await request("evaluate", { expression: "sv: " + element })).body.result, "1011");
+});
+
 const localBreakpointFixture = process.env.WAVE_TEST_VERILATOR_LOCAL_BREAKPOINT;
 test("Verilator reverses to a local conditional breakpoint earlier in the same slot", {
   skip: !localBreakpointFixture,
@@ -1324,6 +1504,12 @@ test("Verilator keeps collection edits bound to present elements through resize 
   await step();
   assert.equal(observe()[dynamic + "[0]"], "10101010");
   await step();
+  const sampledString = scheduled.status().snapshot.stringKeySamples?.["TOP.name_key"];
+  const alternate = 'TOP.named_values["alt"]';
+  if (sampledString) {
+    assert.equal(observe()[alternate], "00110111");
+    scheduled.scheduleSignalEdit("deposit", "TOP.named_values", "10100110", "[TOP.name_key]", "6000000", undefined);
+  }
   const pending = path.join(root, "plans while elements are absent");
   await scheduled.saveCheckpoint(pending);
   await step();
@@ -1342,6 +1528,7 @@ test("Verilator keeps collection edits bound to present elements through resize 
     assert.equal(observe()[integerKey], "00011001");
     assert.equal(observe()[stringKey], "11011101");
   }
+  if (sampledString) assert.equal(observe()[alternate], "10100110");
   await step();
   const scheduledReplay = await scheduled.replayFrom(pending, 6n, AbortSignal.timeout(6000));
   try {
@@ -1349,6 +1536,8 @@ test("Verilator keeps collection edits bound to present elements through resize 
     assert.equal(scheduledReplay.status().snapshot.values[queue + "[1]"], "11001101");
     if (hasAssociative)
       assert.equal(scheduledReplay.status().snapshot.values[stringKey], "11011101");
+    if (sampledString)
+      assert.equal(scheduledReplay.status().snapshot.values[alternate], "10100110");
   } finally {
     scheduledReplay.dispose();
     scheduledReplay.disposeWaveHistory();
@@ -1376,17 +1565,29 @@ test("Verilator DAP evaluates associative reads and reverses to the previous mat
   const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
   await request("initialize");
   await request("launch", { program: process.env.WAVE_TEST_VERILATOR_ASSOC_BREAK,
-    backend: "harness", stopOnEntry: true, reverseReplay: true });
+    backend: "harness", stopOnEntry: true, reverseReplay: true,
+    verilatorTree: process.env.WAVE_TEST_VERILATOR_ASSOC_TREE });
   await request("configurationDone");
   const set = async name => (await request("setFunctionBreakpoints", { breakpoints: [{ name }] })).body.breakpoints[0];
   const key = 'TOP.named_values["a.b x]"]';
   const input = "TOP.keyed_values[TOP.key_index]";
   const unknown = await set('sv: TOP.named_values["untracked"] == 0');
   assert.match(unknown.message, /sampled associative key/);
-  const start = "$tick == 1 && " + key + "[7:4] == 4'h4 && " + input + " == 8'h81";
-  const missing = "$tick == 3 && " + key + " == 0 && " + input + " == 0";
-  const recreated = "$tick == 5 && " + key + " == 8'h28 && " + input + " == 8'h19";
-  assert.equal((await set("sv: (" + [start, missing, recreated].join(") || (") + ")")).verified, true);
+  const sampledString = session.status().snapshot.stringKeySamples?.["TOP.name_key"];
+  const stringLookup = "TOP.named_values[TOP.name_key]";
+  const match = (bits) => sampledString ? ` && ${stringLookup} == 8'h${bits}` : "";
+  const conditions = [
+    "$tick == 1 && " + key + "[7:4] == 4'h4 && " + input + " == 8'h81" + match("42"),
+    "$tick == 3 && " + key + " == 0 && " + input + " == 0" + match("37"),
+    "$tick == 5 && " + key + " == 8'h28 && " + input + " == 8'h19" + match("28"),
+  ];
+  if (sampledString) {
+    const unknownVariable = await set("sv: TOP.named_values[TOP.key_index] == 0");
+    assert.match(unknownVariable.message, /sampled associative key/);
+    conditions.push("$tick == 7 && " + stringLookup + " === 8'hxx");
+  }
+  const bound = await set("sv: (" + conditions.join(") || (") + ")");
+  assert.equal(bound.verified, true, bound.message);
   const stop = async tick => {
     await request("continue");
     for (let tries = 0; tries < 200; tries++) {
@@ -1399,9 +1600,613 @@ test("Verilator DAP evaluates associative reads and reverses to the previous mat
   };
   await stop("1");
   await stop("3");
+  if (sampledString) {
+    const evaluate = async expression => (await request("evaluate", { expression })).body.result;
+    assert.equal(await evaluate("TOP.name_key"), '"alt"');
+    assert.equal(await evaluate("sv: " + stringLookup), "00110111");
+    assert.equal(await evaluate("sv: " + stringLookup + "[3:0]"), "0111");
+  }
   await stop("5");
   await request("reverseContinue");
   assert.equal(session.status().snapshot.tick, "3");
+  if (sampledString) {
+    const edited = await session.editSignalWithTarget("deposit", "TOP.named_values", "1100",
+      undefined, undefined, "[TOP.name_key][3:0]");
+    assert.equal(edited.signal, 'TOP.named_values["alt"]');
+    assert.equal(edited.snapshot.values[edited.signal], "00111100");
+    await stop("5");
+    await stop("7");
+    const lookup = await request("evaluate", { expression: "sv: " + stringLookup });
+    assert.equal(lookup.body.result, "xxxxxxxx");
+    await request("reverseContinue");
+    assert.equal(session.status().snapshot.tick, "5");
+  }
+});
+
+test("Verilator discovers new associative keys in breakpoints, deposits and replay", {
+  skip: !process.env.WAVE_TEST_VERILATOR_ASSOC_ONLINE,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const { exportLiveCapture } = require("../dist/live-wave-editor");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-associative-online-"));
+  const program = process.env.WAVE_TEST_VERILATOR_ASSOC_ONLINE;
+  const log = [];
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (executable, cwd, _log, ...options) =>
+      session = await LiveTraceSession.start(executable, cwd, message => log.push(message), ...options),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const evaluate = async expression => (await request("evaluate", { expression })).body.result;
+  const named = "TOP.named_values";
+  const literal = named + '["found. [7]"]';
+  const leaf = named + '["found\\u002e\\u0020\\u005b7\\u005d"]';
+  const dynamic = named + "[TOP.name_key]";
+  const keyed = "TOP.keyed_values[TOP.key_index]";
+  const integerLeaf = "TOP.keyed_values[-2]";
+  const continueTo = async tick => {
+    await request("continue");
+    for (let tries = 0; tries < 200; tries++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === tick) return;
+      await delay(10);
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await request("initialize");
+  await request("launch", { program, plusargs: ["+online_assoc"], backend: "harness", stopOnEntry: true,
+    reverseReplay: true, verilatorTree: process.env.WAVE_TEST_VERILATOR_ASSOC_TREE });
+  await request("configurationDone");
+  assert.deepEqual(session.status().snapshot.depositAssociative, {});
+  assert.equal(await evaluate("sv: " + literal), "00000000");
+  const count = named + ".num()";
+  const hasString = named + ".exists(TOP.name_key)";
+  const hasInteger = "TOP.keyed_values.exists(TOP.key_index)";
+  assert.equal(await evaluate("sv: " + count), "0".repeat(32));
+  assert.equal(await evaluate("sv: " + named + '.exists("found. [7]")'), "0".repeat(32));
+  const hit = "$tick == 7 && " + literal + "[7:4] == 4'h5 && " + dynamic + " == 8'h5a && " + keyed + " == 8'h51 && "
+    + count + " == 1 && " + hasString + " && " + hasInteger;
+  const missing = "$tick == 9 && " + literal + " == 0 && " + dynamic + " == 0 && " + keyed + " == 0 && "
+    + count + " == 0 && !" + hasString + " && !" + hasInteger;
+  const bound = await request("setFunctionBreakpoints", { breakpoints: [{ name: "sv: (" + hit + ") || (" + missing + ")" }] });
+  assert.equal(bound.body.breakpoints[0].verified, true, bound.body.breakpoints[0].message);
+  await continueTo("7");
+  assert.equal(await evaluate("sv: " + literal), "01011010");
+  assert.equal(await evaluate("sv: " + keyed), "01010001");
+  assert.equal(await evaluate("sv: " + named + ".size()"), "0".repeat(31) + "1");
+  assert.equal(await evaluate("sv: TOP.keyed_values.exists(32'hx)"), "0".repeat(32));
+  assert.equal(session.status().sampleStarts[leaf], "7");
+  assert.equal(session.status().sampleStarts[integerLeaf], "7");
+  assert(session.status().capabilities.depositSignals.includes(leaf));
+  const edited = await session.editSignalWithTarget("deposit", named, "1100", undefined, undefined, "[TOP.name_key][3:0]");
+  assert.equal(edited.signal, leaf);
+  assert.equal(await evaluate("sv: " + literal), "01011100");
+  session.scheduleSignalEdit("deposit", named, "10100110", "[TOP.name_key]", "8000000", undefined);
+  session.scheduleSignalEdit("deposit", named, "11111111", "[TOP.name_key]", "10000000", undefined);
+  await continueTo("9");
+  assert.equal(await evaluate("sv: " + literal), "00000000");
+  assert.equal(await evaluate(leaf), "xxxxxxxx");
+  assert.equal(await evaluate("sv: " + count), "0".repeat(32));
+  assert(!session.status().capabilities.depositSignals.includes(leaf));
+  const checkpoint = path.join(root, "deleted key checkpoint");
+  await session.saveCheckpoint(checkpoint);
+  const restored = await LiveTraceSession.start(program, root, message => log.push(message), undefined, {
+    checkpointPath: checkpoint, plusargs: ["+online_assoc"],
+  });
+  try {
+    assert.equal(restored.status().snapshot.values[leaf], "xxxxxxxx");
+    assert.equal((await restored.stepSlot()).snapshot.tick, "10");
+    assert(log.some(message => message.includes("Skipped scheduled Deposit at tick 10")));
+  } finally {
+    restored.dispose();
+    restored.disposeWaveHistory();
+  }
+  const capture = path.join(root, "live export.vcd");
+  const evidence = await exportLiveCapture(session, capture, AbortSignal.timeout(6000));
+  assert.equal(evidence.sampleStarts[leaf], "7");
+  const waveform = await fs.readFile(capture, "utf8");
+  const declaration = waveform.split("\n").find(line => line.includes(leaf.slice(4)));
+  assert(declaration);
+  const channel = declaration.split(" ")[3];
+  assert(waveform.includes("#8\n") && waveform.includes("b10100110 " + channel + "\n"));
+  assert(waveform.includes("bxxxxxxxx " + channel + "\n"));
+  await request("reverseContinue");
+  assert.equal(session.status().snapshot.tick, "7");
+  assert.equal(await evaluate("sv: " + literal), "01011100");
+  assert.equal(await evaluate("sv: " + hasString), "0".repeat(31) + "1");
+  await request("waveReverseToTime", { timeFs: "5000000" });
+  assert(!Object.hasOwn(session.status().snapshot.depositAssociative, leaf));
+  assert.equal(await evaluate("sv: " + literal), "00000000");
+  await continueTo("7");
+  assert.equal(await evaluate("sv: " + literal), "01011010");
+});
+
+test("Verilator reads dynamic array and queue sizes and elements through resize and reverse continue", {
+  skip: !process.env.WAVE_TEST_VERILATOR_COLLECTION_READS,
+  timeout: 15000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-collection-reads-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const watch = async expression => (await request("evaluate", { expression: "sv: " + expression })).body.result;
+  const dynamic = "TOP.dynamic_values", queue = "TOP.queue_values";
+  const last = dynamic + "[" + dynamic + ".size() - 1]";
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_COLLECTION_READS, plusargs: ["+collection_reads"],
+    stopOnEntry: true, reverseReplay: true, verilatorTree: process.env.WAVE_TEST_VERILATOR_COLLECTION_READ_TREE });
+  await request("configurationDone");
+  assert.equal(await watch(dynamic + ".size()"), "0".repeat(32));
+  assert.equal(await watch(last), "00000000");
+  assert.equal(await watch(queue + "[$]"), "00000000");
+  assert.equal(await watch(queue + "[3]"), "00000000");
+  await assert.rejects(watch(dynamic + ".size(1)"), /SystemVerilog integral expression/);
+  await assert.rejects(watch(dynamic + "[$]"), /Signal is not sampled/);
+  const conditions = [
+    "$tick == 1 && " + dynamic + ".size() == 2 && " + queue + "[$] == 8'h78 && " + last + " == 8'h34",
+    "$tick == 3 && " + queue + ".size() == 1 && " + queue + "[1] == 0 && " + dynamic + "[1] == 0",
+    "$tick == 5 && " + queue + ".size() == 4 && " + queue + "[$] === 8'hxx && " + queue + "[$-1] == 8'h91 && " + last + " == 8'hcd",
+  ];
+  const bound = (await request("setFunctionBreakpoints", { breakpoints: [
+    { name: "sv: (" + conditions.join(") || (") + ")" },
+  ] })).body.breakpoints[0];
+  assert.equal(bound.verified, true, bound.message);
+  const stop = async tick => {
+    await request("continue");
+    for (let tries = 0; tries < 200; tries++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === tick) return;
+      await delay(10);
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await stop("1");
+  assert.equal(await watch(queue + "[32'hx]"), "00000000");
+  assert.equal(await watch(dynamic + "[-1]"), "00000000");
+  assert.equal(await watch(queue + "[$-1]"), "01010110");
+  session.scheduleSignalEdit("deposit", queue, "10010110", "[$]", "6000000", undefined);
+  await stop("3");
+  const absentTrack = (await request("evaluate", { expression: dynamic + "[1]" })).body.result;
+  assert.equal(absentTrack, "xxxxxxxx");
+  await stop("5");
+  assert.equal(await watch(queue + "[3]"), "xxxxxxxx");
+  assert.equal(await watch(queue + "[$]"), "xxxxxxxx");
+  assert.equal(await watch(queue + "[4]"), "00000000");
+  assert.equal(await watch(last + "[7:4]"), "1100");
+  const checkpointPath = path.join(root, "grown collection");
+  await session.saveCheckpoint(checkpointPath);
+  const restored = await LiveTraceSession.start(process.env.WAVE_TEST_VERILATOR_COLLECTION_READS,
+    root, () => {}, undefined, { checkpointPath, plusargs: ["+collection_reads"] });
+  try {
+    assert.equal(restored.status().snapshot.values["TOP.queue_size"], "0".repeat(29) + "100");
+    const edited = (await restored.stepSlot()).snapshot;
+    assert.equal(edited.values[queue + "[1]"], "10010110");
+    assert.equal(edited.values[queue + "[2]"], "10010001");
+  } finally {
+    restored.dispose();
+    restored.disposeWaveHistory();
+  }
+  await request("reverseContinue");
+  assert.equal(session.status().snapshot.tick, "3");
+  assert.equal(await watch(dynamic + "[1]"), "00000000");
+});
+
+test("Verilator Watch queries unrecorded collection elements at the paused tick", {
+  skip: !process.env.WAVE_TEST_VERILATOR_COLLECTION_QUERIES,
+  timeout: 15000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-collection-queries-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const watch = async expression => (await request("evaluate", { expression: "sv: " + expression, context: "watch" })).body.result;
+  const queue = "TOP.queue_values";
+  const dynamic = "TOP.dynamic_values";
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_COLLECTION_QUERIES,
+    plusargs: ["+collection_reads", "+collection_queries"], stopOnEntry: true, reverseReplay: true });
+  await request("configurationDone");
+  const condition = "sv: $tick == 5 && " + queue + "[$] === 8'hxx && " + dynamic + "[3] === 8'hxx";
+  assert.equal((await request("setFunctionBreakpoints", { breakpoints: [{ name: condition }] })).body.breakpoints[0].verified, true);
+  await request("continue");
+  for (let tries = 0; tries < 200; tries++) {
+    if (session.status().state === "paused" && session.status().snapshot.tick === "5") break;
+    if (session.status().state === "error") assert.fail(session.status().failure);
+    await delay(10);
+  }
+  const before = session.status();
+  assert.equal(before.snapshot.tick, "5");
+  assert.equal(before.state, "paused");
+  const results = await Promise.all([
+    watch(queue + "[$]"), watch(dynamic + "[3]"),
+    watch(queue + "[" + dynamic + "[3]][7:4]"),
+    watch(queue + "[4]"),
+  ]);
+  assert.deepEqual(results, ["11100001", "00000011", "1110", "00000000"]);
+  const after = session.status();
+  assert.equal(after.snapshot, before.snapshot);
+  assert(!Object.hasOwn(after.sampleStarts, queue + "[3]"));
+  assert(!Object.hasOwn(after.sampleStarts, dynamic + "[3]"));
+  assert(!Object.hasOwn((await session.readWavePage(5n, 5n, 1, AbortSignal.timeout(6000))).samples[0].values, queue + "[3]"));
+  await request("stepBack");
+  assert.equal(session.status().snapshot.tick, "4");
+  assert.equal(await watch(queue + "[3]"), "00000000");
+});
+
+test("Verilator preserves byte string key identity in watches, edits and replay", {
+  skip: !process.env.WAVE_TEST_VERILATOR_BYTE_KEYS,
+  timeout: 15000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-byte-keys-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const watch = async expression => (await request("evaluate", { expression })).body.result;
+  const named = "TOP.named_values";
+  const raw = String.raw`"\377."`;
+  const utf8 = '"ÿ."';
+  const rawPath = named + String.raw`["\u00ff\u002e"]`;
+  const utf8Path = named + String.raw`["\u00c3\u00bf\u002e"]`;
+  const lookup = named + "[TOP.name_key]";
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_BYTE_KEYS, plusargs: ["+byte_keys"],
+    stopOnEntry: true, reverseReplay: true });
+  await request("configurationDone");
+  const condition = "sv: ($tick == 1 && " + lookup + " == 8'h64) || ($tick == 3 && " + lookup +
+    " == 8'h18) || ($tick == 5 && " + named + "[" + raw + "] == 8'h29)";
+  const bound = (await request("setFunctionBreakpoints", { breakpoints: [{ name: condition }] })).body.breakpoints[0];
+  assert.equal(bound.verified, true, bound.message);
+  const runTo = async tick => {
+    await request("continue");
+    for (let tries = 0; tries < 200; tries++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === tick) return;
+      await delay(10);
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await runTo("1");
+  assert.equal(await watch("TOP.name_key"), String.raw`"\u00ff\u002e"`);
+  assert.equal(await watch("sv: " + named + "[" + raw + "]"), "01100100");
+  assert.equal(await watch("sv: " + named + "[" + utf8 + "]"), "00011000");
+  assert.equal(await watch(rawPath), "01100100");
+  assert.equal(await watch(utf8Path), "00011000");
+  const { signal } = await session.editSignalWithTarget("deposit", named, "1", undefined, undefined, "[TOP.name_key][0]");
+  assert.equal(signal, rawPath);
+  assert.equal(await watch(rawPath), "01100101");
+  assert.equal(await watch(utf8Path), "00011000");
+  session.scheduleSignalEdit("deposit", named, "10010101", "[" + raw + "]", "6000000", undefined);
+  await runTo("3");
+  assert.equal(await watch("TOP.name_key"), String.raw`"\u00c3\u00bf\u002e"`);
+  assert.equal(await watch("sv: " + named + ".exists(" + raw + ")"), "0".repeat(32));
+  await runTo("5");
+  const checkpointPath = path.join(root, "byte key");
+  await session.saveCheckpoint(checkpointPath);
+  const restored = await LiveTraceSession.start(process.env.WAVE_TEST_VERILATOR_BYTE_KEYS, root, () => {}, undefined,
+    { checkpointPath, plusargs: ["+byte_keys"] });
+  try {
+    assert.equal((await restored.stepSlot()).snapshot.values[rawPath], "10010101");
+    assert.equal(restored.status().snapshot.values[utf8Path], "00011000");
+  } finally {
+    restored.dispose();
+    restored.disposeWaveHistory();
+  }
+  await request("reverseContinue");
+  assert.equal(session.status().snapshot.tick, "3");
+  assert.equal(await watch("sv: " + lookup), "00011000");
+  await request("reverseContinue");
+  assert.equal(await watch("sv: " + lookup), "01100101");
+});
+
+test("Verilator Watch distinguishes unrecorded associative keys from absent keys", {
+  skip: !process.env.WAVE_TEST_VERILATOR_ASSOC_QUERIES,
+  timeout: 15000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-assoc-queries-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const watch = async expression => (await request("evaluate", { expression: "sv: " + expression, context: "watch" })).body.result;
+  const named = "TOP.named_values", keyed = "TOP.keyed_values";
+  const raw = '"\\377."';
+  const rawPath = named + '["\\u00ff\\u002e"]';
+  const integerPath = keyed + "[-3]";
+  const one = "0".repeat(31) + "1", zero = "0".repeat(32);
+  const visible = named + '["ÿ."]';
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_ASSOC_QUERIES,
+    plusargs: ["+byte_keys", "+partial_keys"], stopOnEntry: true, reverseReplay: true });
+  await request("configurationDone");
+  assert.equal(await watch(named + ".exists(" + raw + ")"), zero);
+  await assert.rejects(watch(named + ".num()"), /SystemVerilog integral expression/);
+  const condition = "sv: ($tick == 1 || $tick == 3 || $tick == 5) && " + named + "[" + raw + "] === 8'hxx";
+  const bound = (await request("setFunctionBreakpoints", { breakpoints: [{ name: condition }] })).body.breakpoints[0];
+  assert.equal(bound.verified, true, bound.message);
+  const stopAt = async tick => {
+    await request("continue");
+    for (let tries = 0; tries < 200; tries++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === tick) return;
+      await delay(10);
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  const liveValues = () => Promise.all([
+    watch(named + "[" + raw + "][7:4]"),
+    watch(named + ".exists(" + raw + ")"),
+    watch(keyed + "[TOP.key_index]"),
+    watch(keyed + ".exists(-3)"),
+    watch(named + "[TOP.name_key]"),
+    watch(visible),
+  ]);
+  await stopAt("1");
+  assert.deepEqual(await liveValues(), ["0110", one, "10000001", one, "01100100", "00011000"]);
+  assert.equal(await watch(named + '.exists("unavailable")'), "x".repeat(32));
+  assert.equal(await watch(named + '["unavailable"]'), "xxxxxxxx");
+  const before = session.status();
+  assert(!Object.hasOwn(before.snapshot.values, rawPath));
+  assert(!Object.hasOwn(before.snapshot.values, integerPath));
+  assert(!Object.hasOwn(before.sampleStarts, rawPath));
+  assert(!Object.hasOwn(before.sampleStarts, integerPath));
+  await stopAt("3");
+  assert.deepEqual(await liveValues(), ["0000", zero, "00000000", zero, "00011000", "00011000"]);
+  await stopAt("5");
+  assert.deepEqual(await liveValues(), ["0010", one, "00011001", one, "00101001", "00011000"]);
+  await request("reverseContinue");
+  assert.equal(session.status().snapshot.tick, "3");
+  assert.deepEqual(await liveValues(), ["0000", zero, "00000000", zero, "00011000", "00011000"]);
+});
+
+test("Verilator live collection breakpoints query unrecorded operands and verify them during reverse continue", {
+  skip: !process.env.WAVE_TEST_VERILATOR_BREAKPOINT_QUERIES,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-breakpoint-queries-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const named = "TOP.named_values";
+  const key = '["\\377."]';
+  const rawPath = named + '["\\u00ff\\u002e"]';
+  const queue = "TOP.queue_values";
+  const lookup = named + key;
+  const exists = named + '.exists("\\377.")';
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_BREAKPOINT_QUERIES,
+    cwd: root, plusargs: ["+byte_keys", "+partial_keys", "+collection_reads"],
+    stopOnEntry: true, reverseReplay: true, replayCheckpointInterval: 1, breakpointCollectionReads: true });
+  await request("configurationDone");
+  const conditions = [
+    "$tick == 1 && " + lookup + " == 8'h64 && TOP.keyed_values[-3] == 8'h81",
+    "$tick == 3 && !" + exists + " && " + lookup + " == 0",
+    "$tick == 5 && " + lookup + " == 8'h29 && " + queue + "[$] == 8'he1",
+  ];
+  const breakpoint = (await request("setFunctionBreakpoints", { breakpoints: [
+    { name: "sv: (" + conditions.join(") || (") + ")", condition: "sv: " + named + '["ÿ."] == 8\'h18', hitCondition: ">= 1" },
+  ] })).body.breakpoints[0];
+  assert.equal(breakpoint.verified, true, breakpoint.message);
+  const stopAt = async tick => {
+    await request("continue");
+    for (let tries = 0; tries < 200; tries++) {
+      const status = session.status();
+      if (status.state === "error") assert.fail(status.failure);
+      if (status.state === "paused" && status.snapshot.tick === tick) {
+        assert.equal(status.debugHit, breakpoint.id);
+        assert(!Object.hasOwn(status.snapshot.values, rawPath));
+        return;
+      }
+      await delay(10);
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await stopAt("1");
+  await stopAt("3");
+  await stopAt("5");
+  const original = session;
+  const flag = path.join(root, "change-replay-collection-reply");
+  await fs.writeFile(flag, "");
+  await assert.rejects(request("reverseContinue"), /Replay diverged at a collection operand of the breakpoint at tick 3/);
+  assert.equal(session, original);
+  assert.equal(session.status().snapshot.tick, "5");
+  await fs.unlink(flag);
+  const replay = await request("reverseContinue");
+  assert.equal(replay.body.tick, "3");
+  assert.equal(replay.body.checkpointTick, "2");
+  assert.equal((await request("evaluate", { expression: "sv: " + exists })).body.result, "0".repeat(32));
+  await stopAt("5");
+});
+
+test("Verilator queries saved waveform edge and time conditions and restores simultaneous hits", {
+  skip: !process.env.WAVE_TEST_VERILATOR_PROJECT_QUERIES,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-project-queries-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const key = 'TOP.named_values["\\377."]';
+  const exists = 'TOP.named_values.exists("\\377.")';
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { kind: "signal", enabled: true, signal: "TOP.clk", edge: "rising", condition: exists },
+      { kind: "absolute", enabled: true, timeFs: "3000000", condition: "!" + exists + " && " + key + " == 0" },
+      { kind: "relative", enabled: true, timeFs: "5000000", condition: "TOP.queue_values[$] == 8'he1" },
+      { kind: "absolute", enabled: true, timeFs: "4000000", condition: key + " == 8'h29" },
+      { kind: "absolute", enabled: true, timeFs: "7000000" },
+    ] },
+  }));
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_PROJECT_QUERIES,
+    cwd: root, plusargs: ["+byte_keys", "+partial_keys", "+collection_reads"],
+    breakpointProject: "saved.waveproj", breakpointCollectionReads: true, reverseReplay: true, replayCheckpointInterval: 1 });
+  await request("configurationDone");
+  const stopWith = async (command, tick, ids) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const stopped = response.events.find(event => event.event === "stopped");
+      if (stopped) {
+        assert.equal(session.status().snapshot.tick, tick);
+        assert.deepEqual(stopped.body.hitBreakpointIds, ids);
+        return;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  await stopWith("continue", "1", [1]);
+  await stopWith("continue", "3", [2]);
+  await stopWith("continue", "5", [3, 1]);
+  await stopWith("continue", "7", [5]);
+  await stopWith("reverseContinue", "5", [3, 1]);
+  const flag = path.join(root, "change-replay-collection-reply");
+  const original = session;
+  await fs.writeFile(flag, "");
+  await assert.rejects(request("reverseContinue"), /Replay diverged at a collection operand of the breakpoint at tick 3/);
+  assert.equal(session, original);
+  assert.equal(session.status().snapshot.tick, "5");
+  await fs.unlink(flag);
+  await stopWith("reverseContinue", "3", [2]);
+  await stopWith("continue", "5", [3, 1]);
+});
+
+test("Verilator keeps periodic project phase, first collection condition and skip state through replay", {
+  skip: !process.env.WAVE_TEST_VERILATOR_PERIODIC_PROJECT,
+  timeout: 20000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-periodic-project-"));
+  let session;
+  const debug = new AutomationDebugger({
+    root, active: () => session,
+    start: async (...args) => session = await LiveTraceSession.start(...args),
+    replace(previous, next) { assert.equal(previous, session); session = next; },
+    stop: value => value.dispose(),
+  });
+  t.after(async () => {
+    debug.dispose();
+    session?.disposeWaveHistory();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(6000));
+  const exists = 'TOP.named_values.exists("\\377.")';
+  const period = { kind: "relative", enabled: true, repeat: true, timeFs: "3000000" };
+  await fs.writeFile(path.join(root, "saved.waveproj"), JSON.stringify({
+    format: "wave-workbench-project", version: 1, waveform: "previous.vcd",
+    view: { chosen: [], simulationBreakpoints: [
+      { ...period, condition: "!" + exists, skip: 1 },
+      { ...period, condition: exists },
+      { ...period, timeFs: "4000000" },
+      { kind: "absolute", enabled: true, timeFs: "1000000" },
+    ] },
+  }));
+  await request("launch", { program: process.env.WAVE_TEST_VERILATOR_PERIODIC_PROJECT,
+    cwd: root, plusargs: ["+byte_keys", "+partial_keys"], breakpointProject: "saved.waveproj",
+    breakpointCollectionReads: true, reverseReplay: true, replayCheckpointInterval: 1 });
+  await request("configurationDone");
+  const stopWith = async (command, tick, ids) => {
+    let response = await request(command);
+    for (let attempts = 0; attempts < 200; attempts++) {
+      const stopped = response.events.find(event => event.event === "stopped");
+      if (stopped) {
+        assert.equal(session.status().snapshot.tick, tick);
+        assert.deepEqual(stopped.body.hitBreakpointIds, ids);
+        return;
+      }
+      if (session.status().state === "error") assert.fail(session.status().failure);
+      await delay(10);
+      response = await request("events");
+    }
+    assert.fail("No breakpoint at " + tick);
+  };
+  for (const [tick, id] of [["1", 4], ["4", 3], ["6", 1], ["8", 3], ["9", 1]])
+    await stopWith("continue", tick, [id]);
+  const flag = path.join(root, "change-replay-collection-reply");
+  const original = session;
+  await fs.writeFile(flag, "");
+  await assert.rejects(request("reverseContinue"), /Replay diverged at a collection operand of the breakpoint at tick 3/);
+  assert.equal(session, original);
+  assert.equal(session.status().snapshot.tick, "9");
+  await fs.unlink(flag);
+  for (const [tick, id] of [["8", 3], ["6", 1], ["4", 3], ["1", 4]])
+    await stopWith("reverseContinue", tick, [id]);
+  await stopWith("continue", "4", [3]);
+  await stopWith("continue", "6", [1]);
 });
 
 test("Verilator DAP restores an OpenTitan arbiter checkpoint in a new process", {

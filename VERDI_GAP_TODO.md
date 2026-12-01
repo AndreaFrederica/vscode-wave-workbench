@@ -7612,6 +7612,103 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 
 - [x] **Verilator 关联数组断点表达式。** `sv:` 条件可读取带引号的字符串键、采样整数表达式计算的键以及元素的 packed 位段。未登记的常量键无法绑定。动态下标指向未登记的键时返回 X。已登记但当时缺席的键，可由 harness 提供符合 HDL 声明的默认值。
 - [x] **原版对照和反向继续。** VCS 的 HDL 读取在 1、3、5 ns 分别得到 `129 / 66`、`0 / 0` 和 `25 / 40`。Workbench 在标准 `launch.json` 会话中用同一断点命中这三个时间点，反向继续从 5 ns 回到 3 ns。Verdi GUI 和 VCS UCLI 的直接 `stop -condition` 对本夹具两个关联路径均返回对象未找到。
-- [ ] **剩余范围。** 已验证槽末断点、已登记的整数键和字符串字面量。字符串变量键、未登记键的在线获取和槽内动态容器仍待核查。
+- [ ] **剩余范围。** 字符串变量键见批次 875，槽末新键在线发现见批次 876。槽内动态容器仍待核查。
 
 类型检查和构建通过。集中 Node 回归 297 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-assoc-break-874` 的 `desktop/steps.json`、`desktop/breakpoint.png`、`vcs/sampled/simulation.log`、`vcs/oracle.log`、`verdi/oracle.log`、`focused-final.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 875
+
+- [x] **字符串变量键和 Watch 表达式。** Verilator harness 从实际 HDL `string` 变量取得键，随槽末采样发送。Workbench 的条件断点和 Watch 共用 `sv:` 求值。真实 Verilator 声明树与 harness 提供的采样类型同时加载时，条件也能读到用负索引访问的整数关联数组。VNC 上从标准 `launch.json` 启动，1、3、5 ns 读值 `0x42`、`0x37`、`0x28`，与 VCS UCLI 和 Verdi 附加会话内执行的 HDL 读值一致。反向继续从 5 ns 回到 3 ns，恢复键 `alt` 和对应值。
+- [x] **按变量键 Deposit 和回放。** VNC 在 3 ns 用 `[TOP.name_key][3:0]` 编辑 `alt` 的低位并回读 `0x3c`。Verilator 测试在 3 ns 用同一个变量键安排 6 ns 的 Deposit，5 ns 变量改为另一个键，6 ns 仍写入提交时选中的 `alt`。从包含待执行计划的检查点回放得到相同结果。
+- [ ] **运行中登记和槽内观测。** 静态目录中，7 ns 的 `untracked` 超出 harness 的登记范围，Workbench 显示 `X`，VCS 直接执行 HDL 读取得到该缺席元素的默认值 `0`。槽末完整目录见批次 876，语句停点及原始 HDL 字节串分别见批次 877 和 881。
+
+类型检查和构建通过。集中 Node 回归 297 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。同 tick 毛刺、同 ID 插入重试和跨工作树归组的三项优先回归均通过。证据见 `/tmp/ww-live-string-key-875` 的 `desktop/steps.json`、`desktop/breakpoint.png`、`vcs/simulation.log`、`vcs/oracle.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log`、`soc.log` 和 `priority-regressions.log`。
+
+### 长期对齐批次 876
+
+- [x] **槽末发现新关联键。** Verilator 5.054 harness 从实际整数和字符串关联数组枚举当前键。两数组从空开始，启动时已绑定到尚未出现的常量键及变量键。7 ns 首次发现 `"found. [7]"` 与 `-2`，值为 `0x5a` 与 `0x51`。9 ns 删除后 Watch 和断点读取 HDL 默认值 0。键的波形轨道从 7 ns 开始，删除后采为 X，可在完整实时查看器浏览，也可随波形导出。
+- [x] **编辑和反向回放。** 标准 `launch.json` 的 VNC 会话验证新键自动出现在完整波形中，并用变量键 Deposit 将字符串元素改为 `0x5c`。从 9 ns 反向继续可恢复 7 ns 的编辑。定向测试还核对了 8 ns 定时 Deposit、从删除后的检查点恢复待执行计划、10 ns 因键缺席跳过计划、回到发现之前再运行时重新发现键。
+- [x] **VCS 与 Verdi 对照。** VCS UCLI 和 Verdi T-2022.06-SP2 附加会话内执行的同一段 HDL，在 7 ns 读到两个新键且存在位均为 1，在 9 ns 读到两个缺席元素的默认值 0 且存在位均为 0。两者的原生 `stop -condition` 都以 `UCLI-STOP-EXPR-PARSE` 拒绝字符串变量下标。
+- [ ] **剩余范围。** 完整目录要求 harness 逐槽枚举并随检查点保留已观察键的登记。语句停点新键观测见批次 877，原始字节键见批次 881，部分目录的临时读取见批次 882。持续 Force 仍待核查。
+
+类型检查和构建通过。集中 Node 回归 298 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-online-assoc-876` 的 `desktop/steps.json`、`desktop/online.png`、`vcs/ucli.log`、`verdi-final/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 877
+
+- [x] **槽内动态容器的观察与编辑。** Verilator 5.054 的 DPI 探针在同一个 1 ns 时间槽提供三个语句快照。条件断点和 Watch 依次读取字符串键 `"hot. [0]"` 插入后的 5、删除后的默认值 0 和重建后的 7。停点可用字符串变量选择关联数组元素，用任务局部整数表达式选择动态数组的 packed 位段，也可修改队列元素。元素消失后拒绝编辑，旧停点提交的请求按语句序号拒绝。
+- [x] **原版对照和反向恢复。** VCS UCLI、Verdi T-2022.06-SP2 附加会话和 Workbench 均在首个语句停点写入 `0xc`、`0x3`、`0x4`，后续语句的派生值为 11，槽末为 8。标准 `launch.json` 的 VNC 会话通过三次反向单步回到首次停点并恢复三项编辑。回放核对语句序号、集合目录、长度、键存在位及编辑前后的值。
+- [ ] **剩余范围。** 验证覆盖显式探针上的即时 Deposit。槽内持久检查点、持续 Force/Release、自动探针和未采集的类对象或任务局部集合仍待核查。实时波形的时间槽样本在槽末提交，各语句状态可在调试停点查看。
+
+类型检查和构建通过。集中 Node 回归 299 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-statement-collections-877` 的 `comparison.log`、`desktop/steps.json`、`desktop/deposit.png`、`vcs/edit.log`、`verdi-edit/edit.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 878
+
+- [x] **动态数组和队列的长度及元素读值。** Verilator harness 的实际 `.size()` 和元素采样可用于 `sv:` Watch 和断点，包括按当前长度计算最后一个元素和选择 packed 位段。VCS 的两态和四态控制样本确认负数、越界及未知下标分别返回 0 和 X。Workbench 按元素声明执行对应规则。波形轨道在缺席处显示探针记录的 X。
+- [x] **真实仿真与桌面对照。** VNC 通过标准 `launch.json` 验证 1、3、5、7 ns 的增长、缩短和清空，以及从 5 ns 反向回到 3 ns。VCS 与 Verdi 附加会话的 HDL 读取逐行一致。5 ns 的队列长度为 4，夹具记录索引 0 至 2。Workbench 将索引 3 标为 X，原版 HDL 读取为 `0xe1`。索引 4 越界，两边均为 0。VCS UCLI 对当前夹具的数组长度条件返回 `UCLIEXPR_NYI_CBK`，对队列叶条件返回 `UNKNOWN_UI_DESIGN_OBJECT`。
+- [ ] **剩余范围。** 队列 `[$]` 和关联数组读方法见批次 879。未采集元素的临时读取、持续 Force/Release 和槽内持久检查点仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 300 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。最终 6 项 Verilator 定向测试包含从有 4 个元素的队列检查点恢复。证据见 `/tmp/ww-live-collection-read-878` 的 `desktop/steps.json`、`vcs/sim.log`、`vcs/fixture/simulation.log`、`vcs/fixture/expressions.log`、`verdi/verdiLog/novas_sim.log`、`focused-final.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 879
+
+- [x] **队列末尾下标。** Verilator Watch、断点及 Deposit 支持 `[$]` 和 `[$-1]`，也能在语句探针停点使用。在 1 ns 对队列末尾安排 6 ns 写入，恢复包含待执行计划的检查点后，Deposit 写入提交时的索引 1，增长后位于索引 2 的元素仍为 `0x91`。
+- [x] **关联数组计数与存在性。** 完整目录支持 `.num()`、`.size()` 和 `.exists(key)` 的 32 位 `int` 结果，覆盖已登记后删除的键、尚未出现的键、字符串变量及整数表达式。VCS 控制样本的未知整数键返回 0。VNC 以标准 `launch.json` 验证 1、3、5、7、9 ns 的正向命中及 9 ns 反向到 7 ns，七项 Watch 在所有停点都与 VCS 和 Verdi 附加会话的 HDL 对照一致。
+- [ ] **剩余范围。** 动态数组和队列的未采集元素读取见批次 880。队列切片、关联数组的 `first/next` 等带输出参数的遍历方法仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 300 项通过、551 项按夹具配置跳过。首轮 Chromium 与构建并行时读到暂缺的 `dist/webview/wave.js`。在构建结束后完整复跑，43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-collection-methods-879` 的 `desktop/steps.json`、`vcs/methods.log`、`vcs/fixture/simulation.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright-rerun.log` 和 `soc.log`。
+
+### 长期对齐批次 880
+
+- [x] **暂停时临时读取未采集的集合元素。** Verilator 5.054 在 5 ns 实时读取未采集的队列末项 `0xe1` 和动态数组元素 `3`。Watch 可把读出的数组元素用于同一表达式里的队列下标并提取高四位。并发 Watch 按停点进行查询。Workbench 校验 tick、语句序号、元素路径和位宽。语句探针测试在 1 ns 的同 tick 停点读到未采集队列末项 `0xe`。
+- [x] **真实模拟器对照和反向复验。** VCS 与 Verdi 附加会话的四路 HDL 读值一致。VNC 用标准 `launch.json` 验证了 5 ns 的实时读值、7 ns 清空后的默认值，以及反向回到 5 ns 重新查询。查询结果只用于 Watch，测试核对了波形历史、首次采样位置和断点采样。
+- [ ] **剩余范围。** 查询依赖 harness 开启 `collectionReads`。批次覆盖长度已采集的一维动态数组和队列的 integral 叶元素。复合元素、槽内持久检查点和运行期间断点按需查询仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 301 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-collection-query-880` 的 `desktop/steps.json`、`vcs/simulation.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 881
+
+- [x] **关联数组原始字节键。** Verilator harness 以字节模式登记 `ff 2e` 和 `c3 bf 2e` 两个不同的字符串键。Workbench 按原字节采样、绑定与显示。Watch、断点和 Deposit 支持字符串变量、八进制字节转义和普通 UTF-8 文本。
+- [x] **删除、重建和检查点恢复。** VNC 用标准 `launch.json` 验证 1、3、5 ns 的断点和反向回到 3 ns，键和值与 VCS、Verdi 附加会话的 HDL 读取一致。定向测试验证立即 Deposit 只改 `ff 2e` 键。定时 Deposit 经删除、重建和检查点恢复后仍指向这个键，另一键保持 `0x18`。
+- [ ] **剩余范围。** 验证使用 Verilator 完整关联目录的字节模式，槽内专用字节夹具和两种编码之间的跨工具项目交换仍待核查。
+
+类型检查和构建通过。集中 Node 回归 302 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-byte-keys-881` 的 `desktop/steps.json`、`vcs/simulation.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 882
+
+- [x] **关联数组部分目录的临时读取。** Verilator 暂停态 Watch 可读取未登记的整数键和原始字节键，并对它们调用 `.exists()`。键存在时返回实际值。仿真器确认缺席时返回 HDL 默认值和存在性 0。仿真器无法确认时结果为 X。完整目录的计数和存在性用例继续通过。
+- [x] **原版与桌面对照。** VNC 通过标准 `launch.json` 在 1、3、5 ns 观察目录外的 `ff 2e` 与 `-3`，检查删除、重建、变量键以及反向回到 3 ns。六路 Watch 与 VCS 和 Verdi 附加会话中的 HDL 读取一致。定向测试核对了临时读值的作用域，波形和自动断点仍使用采集样本。
+- [ ] **剩余范围。** 槽末函数断点主动查询见批次 883，语句停点部分关联目录见批次 884。复合元素和持续 Force 仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 303 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-assoc-query-882` 的 `desktop/steps.json`、`vcs/simulation.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 883
+
+- [x] **槽末函数断点主动查询。** 使用 `breakpointCollectionReads` 启动 Verilator harness 后，`sv:` 函数断点可查询未采集的关联键和队列元素，同时支持附加条件与命中计数。测试涵盖原始字节键、负整数键、缺席默认值和队列末项。
+- [x] **在反向继续时核对未采集的断点操作数。** 从命中之前的检查点重放，使用原命中时的读取坐标核对结果。VNC 正向停在 1、3、5 ns，与 VCS 和 Verdi 附加会话中的同一 HDL 条件一致。反向从 5 ns 回到 3 ns，再继续命中 5 ns。定向测试注入查询结果偏差，确认拒绝切换会话并保留 5 ns 的原停点。
+- [ ] **剩余范围。** 本批覆盖开启配置的 Verilator 槽末函数断点。源码条件、波形项目条件和复合元素的主动查询仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 304 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-breakpoint-query-883` 的 `desktop/steps.json`、`vcs/simulation.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 884
+
+- [x] **语句入口源码条件断点主动查询。** Verilator 探针在同一 1 ns 时间槽的事件序号 2、3、4 分别读到未录波关联键 `0xb`、缺席默认值 `0`、重建后的 `0xd`，并在序号 2 查询未录波的队列末项 `0xe`。使用标准 `launch.json` 和 VS Code 源码行断点验收。
+- [x] **同 tick 反向继续保持语句顺序。** VNC 正向从序号 2 到 3 再到 4，反向从 4 回到 3 再到 2。定向测试注入序号 3 的查询结果偏差，验证拒绝替换当前仿真，保留序号 4 的停点。回放核对断点触发时的读值，然后恢复用户在该语句的编辑。
+- [ ] **剩余范围。** 波形项目的信号和一次性时间断点见批次 885。复合元素和 Force 的主动查询仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 305 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。VCS 和 Verdi 附加会话中的 HDL 条件输出均为 1 ns 的序号 2、3、4。VCS 的辅助索引进程 `cfs_ident_exec` 报告崩溃，生成的 `simv` 和 KDB 可用于本次对照。证据见 `/tmp/ww-live-source-query-884` 的 `desktop/steps.json`、`vcs/simulation.log`、`vcs/compile.log`、`verdi-final/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 885
+
+- [x] **波形项目的信号及时间条件主动查询。** 标准 `launch.json` 加载保存的 `.waveproj`，以时钟上升沿、绝对时间和相对时间触发槽末查询。用夹具验证未录波的关联数组键、缺席默认值及队列末项。4 ns 条件为假，随后为真时未补触发。
+- [x] **恢复同槽同时命中的断点组。** VNC 正向在 1、3、5、7 ns 停下，命中组与 VCS 和 Verdi 附加会话中的 HDL 条件一致。反向回到 5 ns 时恢复两个断点的命中标识，继续反向回到 3 ns，再正向命中 5 ns。定向测试注入查询差异，确认会话和停点保留。
+- [ ] **剩余范围。** 槽末采样的周期定时见批次 886。槽前求值和信号变化事件主动查询仍待对齐。
+
+类型检查和构建通过。集中 Node 回归 306 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。VCS 辅助索引进程报告崩溃，生成的仿真程序和 KDB 完成了本次原版对照。证据见 `/tmp/ww-live-project-query-885` 的 `desktop/steps.json`、`vcs/simulation.log`、`vcs/compile.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 886
+
+- [x] **周期定时断点的首周期条件、相位和跳过计数。** Verilator 可从 `.waveproj` 绑定槽末周期断点。两个 3 ns 周期分别在首周期判真和判假。判真者消耗一次跳过后在 6、9 ns 命中，判假者此后不触发。独立的 4 ns 周期在 4、8 ns 命中。VCS UCLI、Verdi 脚本与标准 `launch.json` 的 VNC 会话正向命中序列一致。
+- [x] **反向恢复首周期查询。** VNC 从 9 ns 依次反向回到 8、6、4、1 ns，再正向命中 4、6 ns。测试改变了 3 ns 首周期的实时回复，验证回放到后续命中时仍会检查该证据，并在偏差时保留原会话。
+- [ ] **剩余范围。** Verilator 周期断点依赖已有的槽末采样。VCS 的精确槽前调度、无采样 tick 主动唤醒、跨进程持久化断点状态仍待单独对齐。
+
+类型检查和构建通过。集中 Node 回归 307 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。VCS 辅助索引进程报告崩溃，生成的仿真程序和 KDB 完成了对照。证据见 `/tmp/ww-live-periodic-project-886` 的 `desktop/steps.json`、`vcs/simulation.log`、`vcs/compile.log`、`verdi/verdiLog/novas_sim.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。

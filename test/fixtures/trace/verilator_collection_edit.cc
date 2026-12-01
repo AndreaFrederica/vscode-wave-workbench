@@ -2,19 +2,65 @@
 #include "Vlive_collections_memory.h"
 #include "Vlive_collections_memory___024root.h"
 #include "verilator_checkpoint.h"
+#include "verilator_collection_read.h"
 #include "verilator_deposit.h"
 #include <array>
+#include <bit>
 #include <bitset>
 #include <iomanip>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <vector>
+
+struct ObservedKeys {
+  VlAssocArray<IData, CData> integers;
+  VlAssocArray<std::string, CData> strings;
+};
+
+inline VerilatedSerialize& operator<<(VerilatedSerialize& save, const ObservedKeys& keys) {
+  auto copy = keys;
+  return save << copy.integers << copy.strings;
+}
+
+inline VerilatedDeserialize& operator>>(VerilatedDeserialize& restore, ObservedKeys& keys) {
+  return restore >> keys.integers >> keys.strings;
+}
+
+std::string selector(IData key) {
+  return "[" + std::to_string(std::bit_cast<std::int32_t>(key)) + "]";
+}
+
+std::string selector(const std::string& key) {
+  std::ostringstream name;
+  name << "[\"";
+  for (const unsigned char c : key) {
+    if (c == '"' || c == '\\') name << '\\' << c;
+    else if (c == '\b') name << "\\b";
+    else if (c == '\f') name << "\\f";
+    else if (c == '\n') name << "\\n";
+    else if (c == '\r') name << "\\r";
+    else if (c == '\t') name << "\\t";
+    else if (c <= ' ' || c == '.' || c == '[' || c == ']' || c >= 0x7f)
+      name << "\\u" << std::hex << std::setfill('0') << std::setw(4) << unsigned(c);
+    else name << c;
+  }
+  name << "\"]";
+  return name.str();
+}
 
 int main(int argc, char** argv) {
   VerilatedContext context;
   context.commandArgs(argc, argv);
   Vlive_collections_memory model{&context};
   std::uint32_t tick = 0;
-  const bool restored = wave_workbench::restore_checkpoint(context, model, tick);
+  ObservedKeys observed;
+  const bool restored = wave_workbench::restore_checkpoint(context, model, tick, observed);
+  const bool byteKeys = std::string_view(context.commandArgsPlusMatch("byte_keys")) == "+byte_keys";
+  const bool online = byteKeys || std::string_view(context.commandArgsPlusMatch("online_assoc")) == "+online_assoc";
+  const bool partialKeys = byteKeys && std::string_view(context.commandArgsPlusMatch("partial_keys")) == "+partial_keys";
+  const bool readCollections = partialKeys ||
+      std::string_view(context.commandArgsPlusMatch("collection_queries")) == "+collection_queries";
   if (!restored) model.eval();
   auto& state = model.rootp->__Vnontrivs;
   const std::array collections{
@@ -24,18 +70,16 @@ int main(int argc, char** argv) {
   auto& keyed = state.live_collections_memory__DOT__keyed_values;
   auto& named = state.live_collections_memory__DOT__named_values;
   const auto& activeKey = state.live_collections_memory__DOT__name_key;
-  constexpr std::string_view integerName = "TOP.keyed_values[-3]";
-  constexpr std::string_view stringName = R"(TOP.named_values["a\u002eb\u0020x\u005d"])";
-  constexpr std::string_view altName = R"(TOP.named_values["alt"])";
-  constexpr auto integerPresent = "TOP.key_present";
-  constexpr auto stringPresent = "TOP.name_present";
-  constexpr auto altPresent = "TOP.alt_present";
-  constexpr auto integerKey = static_cast<IData>(-3);
-  const std::string stringKey = "a.b x]";
-  const std::string altKey = "alt";
+  constexpr auto integerRoot = "TOP.keyed_values";
+  constexpr auto stringRoot = "TOP.named_values";
+  if (!online) {
+    observed.integers.atWrite(static_cast<IData>(-3)) = 1;
+    observed.strings.atWrite("a.b x]") = 1;
+    observed.strings.atWrite("alt") = 1;
+  }
   constexpr std::array names{"TOP.dynamic_values", "TOP.queue_values"};
   constexpr std::array lengths{"TOP.dynamic_size", "TOP.queue_size"};
-  constexpr std::uint32_t lastTick = 9;
+  const std::uint32_t lastTick = online ? 11 : 9;
   const auto for_elements = [&](auto visit) {
     for (int array = 0; array < 2; ++array)
       for (int index = 0; index < 3; ++index)
@@ -56,6 +100,32 @@ int main(int argc, char** argv) {
     model.step = tick;
     model.eval();
   };
+  const auto for_associative = [&](auto visit) {
+    for (const auto& [key, _] : observed.integers)
+      visit(integerRoot + selector(key), "TOP.key_present" + selector(key),
+            keyed.exists(key), std::as_const(keyed).at(key));
+    for (const auto& [key, _] : observed.strings)
+      visit(stringRoot + selector(key), "TOP.name_present" + selector(key),
+            named.exists(key), std::as_const(named).at(key));
+  };
+  const auto read = [&](std::string_view path) -> wave_workbench::CollectionReadValue {
+    if (partialKeys && path.starts_with("TOP.keyed_values[")) {
+      for (const auto& [key, value] : keyed)
+        if (path == integerRoot + selector(key)) return {std::bitset<8>(value).to_string()};
+      return {{}, true};
+    }
+    if (partialKeys && path.starts_with("TOP.named_values[")) {
+      if (path == R"(TOP.named_values["unavailable"])") return {};
+      if (restored && tick == 3 && path == R"(TOP.named_values["\u00ff\u002e"])" &&
+          std::ifstream("change-replay-collection-reply"))
+        return {std::string("11110000")};
+      for (const auto& [key, value] : named)
+        if (path == stringRoot + selector(key)) return {std::bitset<8>(value).to_string()};
+      return {{}, true};
+    }
+    const auto dynamic = wave_workbench::read_unpacked_element<8>(path, names[0], *collections[0]);
+    return {dynamic ? dynamic : wave_workbench::read_unpacked_element<8>(path, names[1], *collections[1])};
+  };
   const auto deposit = [&](auto& values, auto& integers, auto& strings, std::string_view target, std::string_view bits,
                            std::vector<std::string>* readbacks = nullptr) {
     const auto write = [&](std::string_view name, auto& value) {
@@ -69,9 +139,10 @@ int main(int argc, char** argv) {
       }
       return true;
     };
-    if (integers.exists(integerKey) && write(integerName, integers.atWrite(integerKey))) return true;
-    if (strings.exists(stringKey) && write(stringName, strings.atWrite(stringKey))) return true;
-    if (strings.exists(altKey) && write(altName, strings.atWrite(altKey))) return true;
+    for (const auto& [key, _] : integers)
+      if (write(integerRoot + selector(key), integers.atWrite(key))) return true;
+    for (const auto& [key, _] : strings)
+      if (write(stringRoot + selector(key), strings.atWrite(key))) return true;
     bool changed = false;
     for_elements([&](int array, int index, const std::string& name) {
       if (!changed && index < values[array]->size()) changed = write(name, values[array]->atWrite(index));
@@ -79,7 +150,8 @@ int main(int argc, char** argv) {
     return changed;
   };
   for (std::string command; std::getline(std::cin, command);) {
-    if (wave_workbench::checkpoint_command(command, tick, context, model, tick)) continue;
+    if (wave_workbench::checkpoint_command(command, tick, context, model, tick, observed)) continue;
+    if (readCollections && wave_workbench::read_collection_command(command, tick, {}, read)) continue;
     const auto scheduled = command.starts_with("advance-edits ");
     std::vector<std::string> readbacks;
     if (command == "advance" && tick < lastTick) {
@@ -120,6 +192,12 @@ int main(int argc, char** argv) {
     } else if (command != "current") {
       return 1;
     }
+    if (online) {
+      for (const auto& [key, _] : keyed)
+        if (!partialKeys || key != static_cast<IData>(-3)) observed.integers.atWrite(key) = 1;
+      for (const auto& [key, _] : named)
+        if (!partialKeys || key != "\xff.") observed.strings.atWrite(key) = 1;
+    }
     std::cout << '{';
     if (scheduled) {
       std::cout << "\"scheduledEditDeposits\":[";
@@ -133,29 +211,44 @@ int main(int argc, char** argv) {
               << "\",\"scale\":\"1ns\",\"persistentCheckpoints\":true,\"restoredCheckpoint\":"
               << (restored ? "true" : "false") << ",\"done\":" << (tick == lastTick ? "true" : "false");
     if (tick < lastTick) std::cout << ",\"nextEditableTick\":\"" << tick + 1 << '"';
+    if (readCollections) std::cout << ",\"collectionReads\":true";
     std::cout << ",\"depositCollections\":{\"TOP.dynamic_values\":\"TOP.dynamic_size\",\"TOP.queue_values\":\"TOP.queue_size\"}"
-              << ",\"associativeDefaults\":{\"TOP.keyed_values\":\"00000000\",\"TOP.named_values\":\"00000000\"}"
-              << ",\"stringKeySamples\":{\"TOP.name_key\":\"TOP.name_key_bytes\"}"
-              << ",\"depositAssociative\":{" << std::quoted(integerName.data()) << ':' << std::quoted(integerPresent)
-              << ',' << std::quoted(stringName.data()) << ':' << std::quoted(stringPresent)
-              << ',' << std::quoted(altName.data()) << ':' << std::quoted(altPresent) << '}'
-              << ",\"depositSignals\":[";
+              << ",\"queueCollections\":[\"TOP.queue_values\"]"
+              << ",\"associativeDefaults\":{\"TOP.keyed_values\":\"00000000\",\"TOP.named_values\":\"00000000\"}";
+    std::cout << (byteKeys
+      ? R"(,"stringKeySamples":{"TOP.name_key":{"signal":"TOP.name_key_bytes","encoding":"bytes"}})"
+      : R"(,"stringKeySamples":{"TOP.name_key":"TOP.name_key_bytes"})");
+    if (online) {
+      std::cout << R"(,"associativeCatalogues":{"TOP.keyed_values":{"key":"integer","element":{"signed":false,"range":[7,0]})";
+      if (partialKeys) std::cout << R"(,"partial":true)";
+      std::cout << R"(},"TOP.named_values":{"key":"string","element":{"signed":false,"range":[7,0]})";
+      if (byteKeys) std::cout << R"(,"stringEncoding":"bytes")";
+      if (partialKeys) std::cout << R"(,"partial":true)";
+      std::cout << "}}";
+    }
+    std::cout << ",\"depositAssociative\":{";
+    bool first = true;
+    for_associative([&](const auto& name, const auto& present, auto, auto) {
+      if (!first) std::cout << ',';
+      first = false;
+      std::cout << std::quoted(name) << ':' << std::quoted(present);
+    });
+    std::cout << "},\"depositSignals\":[";
     for_elements([&](int array, int index, const std::string& name) {
       if (array || index) std::cout << ',';
       std::cout << '"' << name << '"';
     });
-    for (const auto name : {integerName, stringName, altName})
-      std::cout << ',' << std::quoted(name.data());
+    for_associative([](const auto& name, auto&&...) { std::cout << ',' << std::quoted(name); });
     std::cout << "],\"depositRanges\":{";
     map([](int, int) { std::cout << "[7,0]"; });
-    for (const auto name : {integerName, stringName, altName})
-      std::cout << ',' << std::quoted(name.data()) << ":[7,0]";
+    for_associative([](const auto& name, auto&&...) { std::cout << ',' << std::quoted(name) << ":[7,0]"; });
     std::cout << "},\"sampleShapes\":{";
     map([](int, int) {
-      std::cout << "{\"signed\":false,\"range\":[7,0],\"unpacked\":{\"range\":[0,2],\"twoState\":false}}";
+      std::cout << "{\"signed\":false,\"range\":[7,0],\"unpacked\":{\"range\":[0,2],\"twoState\":true}}";
     });
-    for (const auto name : {integerName, stringName, altName})
-      std::cout << ',' << std::quoted(name.data()) << ":{\"signed\":false,\"range\":[7,0]}";
+    for_associative([](const auto& name, auto&&...) {
+      std::cout << ',' << std::quoted(name) << ":{\"signed\":false,\"range\":[7,0]}";
+    });
     std::cout << ",\"TOP.key_index\":{\"signed\":true,\"range\":[31,0]}";
     std::cout << "},\"values\":{";
     map([&](int array, int index) {
@@ -173,15 +266,13 @@ int main(int argc, char** argv) {
     std::cout << ",\"TOP.name_key_bytes\":\"" << std::bitset<16>(activeKey.size());
     for (const unsigned char byte : activeKey) std::cout << std::bitset<8>(byte);
     std::cout << std::string((keyCapacity - activeKey.size()) * 8, '0') << '"';
-    const auto emit_associative = [](std::string_view name, const char* present, bool exists, CData value) {
-      std::cout << ',' << std::quoted(name.data()) << ":"
+    for_associative([](const auto& name, const auto& present, bool exists, CData value) {
+      std::cout << ',' << std::quoted(name) << ":"
                 << std::quoted(exists ? std::bitset<8>(value).to_string() : "xxxxxxxx")
                 << ',' << std::quoted(present) << ":\"" << unsigned(exists) << '"';
-    };
-    emit_associative(integerName, integerPresent, keyed.exists(integerKey), std::as_const(keyed).at(integerKey));
-    emit_associative(stringName, stringPresent, named.exists(stringKey), std::as_const(named).at(stringKey));
-    emit_associative(altName, altPresent, named.exists(altKey), std::as_const(named).at(altKey));
-    std::cout << ",\"TOP.result\":\"" << std::bitset<8>(model.result) << "\"}}}" << std::endl;
+    });
+    std::cout << ",\"TOP.clk\":\"" << unsigned(model.clk)
+              << "\",\"TOP.result\":\"" << std::bitset<8>(model.result) << "\"}}}" << std::endl;
   }
   model.final();
 }

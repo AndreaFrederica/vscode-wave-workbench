@@ -29,13 +29,15 @@ inline void statement_pause(std::uint64_t ordinal, std::string_view snapshot,
 // The editor updates the current DPI arguments or other harness-owned writable values.
 template <class Snapshot, class Edit>
 void editable_statement_pause(std::uint64_t ordinal, Snapshot snapshot, Edit edit,
-                              std::function<std::string()> locals = {}) {
+                              std::function<std::string()> locals = {},
+                              std::function<bool(std::string_view)> read = {}) {
   const auto publish = [&] {
     publish_statement_pause(ordinal, snapshot(), {}, locals ? locals() : std::string{});
   };
   publish();
   for (std::string command; std::getline(std::cin, command);) {
     if (command == "resume-statement") return;
+    if (read && read(command)) continue;
     if (!command.starts_with("deposit "))
       throw std::runtime_error("Invalid command while paused at a Verilator statement.");
     if (edit(command)) publish();

@@ -77,6 +77,10 @@ export function parseAssertionExpression(text: string, timing?: {
   bindUnpacked?(name: string, indices: AssignmentValue[]): string;
   associativeKey?(name: string): "string" | "integer" | undefined;
   bindAssociative?(name: string, key: string | AssignmentValue): string;
+  collectionSize?(name: string): string | undefined;
+  collectionExists?(name: string): { key: "string" | "integer"; bind(key: string | AssignmentValue): string } | undefined;
+  queueLast?(name: string): string | undefined;
+  queueIndex?: string;
 }) {
   if (text.length > 4096) return;
   const parts: { text: string; start: number; end: number }[] = [];
@@ -93,6 +97,7 @@ export function parseAssertionExpression(text: string, timing?: {
   let usesUnsignedIndex = false;
   let operandReferences = 0;
   let cursor = 0;
+  let queueIndex = breakpoint?.queueIndex;
 
   function operand(name: string) {
     operandReferences++;
@@ -182,26 +187,38 @@ export function parseAssertionExpression(text: string, timing?: {
     if (identifier.test(part.text)) {
       let name = timing ? timing.operand(part.text, delay) : part.text;
       let operandEnd = part.end;
-      const keyType = breakpoint?.associativeKey?.(name);
+      const sizeOperand = parts[cursor]?.text === "(" && breakpoint?.collectionSize?.(name);
+      const exists = parts[cursor]?.text === "(" && breakpoint?.collectionExists?.(name);
+      const keyType = exists ? exists.key : breakpoint?.associativeKey?.(name);
       const unpackedRank = breakpoint?.unpackedRank?.(name);
-      if (keyType) {
-        if (parts[cursor++]?.text !== "[") throw Error("Expected an associative key");
+      if (sizeOperand) {
+        cursor++;
+        const closing = parts[cursor++];
+        if (closing?.text !== ")") throw Error("Collection size takes no arguments");
+        name = sizeOperand;
+        operandEnd = closing.end;
+      } else if (keyType) {
+        if (parts[cursor++]?.text !== (exists ? "(" : "[")) throw Error("Expected an associative key");
         const key = keyType === "string" ? parts[cursor++]?.text : expression(delay).value;
         const closing = parts[cursor++];
-        if (key === undefined || closing?.text !== "]") throw Error("Expected an associative key");
-        name = breakpoint!.bindAssociative!(name, key);
+        if (key === undefined || closing?.text !== (exists ? ")" : "]")) throw Error("Expected an associative key");
+        name = exists ? exists.bind(key) : breakpoint!.bindAssociative!(name, key);
         operandEnd = closing.end;
       } else if (unpackedRank) {
         const indices: AssignmentValue[] = [];
         for (let axis = 0; axis < unpackedRank; axis++) {
           if (parts[cursor++]?.text !== "[") throw Error("Expected an unpacked subscript");
+          const previousQueue = queueIndex;
+          queueIndex = breakpoint?.queueLast?.(name);
           indices.push(expression(delay).value);
+          queueIndex = previousQueue;
           const closing = parts[cursor++];
           if (closing?.text !== "]") throw Error("Expected an unpacked index");
           operandEnd = closing.end;
         }
         name = breakpoint!.bindUnpacked!(name, indices);
       }
+      if (name === "$" && queueIndex) name = queueIndex;
       const id = operand(name);
       if (parts[cursor]?.text !== "[") return { ...part, end: operandEnd, value: { op: "signal", args: id } };
       const dimensions = breakpoint?.packedDimensions(name);

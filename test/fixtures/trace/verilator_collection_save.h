@@ -15,7 +15,7 @@ inline VerilatedSerialize& operator<<(VerilatedSerialize& save, const VlQueue<CD
 inline VerilatedDeserialize& operator>>(VerilatedDeserialize& restore, VlQueue<CData>& values) {
   std::uint32_t size{};
   restore >> values.atDefault() >> size;
-  if (size > 3) throw std::runtime_error("Invalid collection fixture checkpoint length.");
+  if (size > 4) throw std::runtime_error("Invalid collection fixture checkpoint length.");
   values.resize(size);
   for (std::uint32_t index = 0; index < size; ++index) restore >> values.atWrite(index);
   return restore;

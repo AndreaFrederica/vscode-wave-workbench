@@ -19,6 +19,11 @@ module live_collections_memory (
         named_values["a.b x]"] = 8'h42;
         named_values["alt"] = 8'h37;
         name_key = "a.b x]";
+        if ($test$plusargs("byte_keys")) begin
+          name_key = "\377.";
+          named_values[name_key] = 8'h64;
+          named_values["\303\277."] = 8'h18;
+        end
       end
       3: begin
         dynamic_values = new[1](dynamic_values);
@@ -26,16 +31,29 @@ module live_collections_memory (
         keyed_values.delete(-3);
         named_values.delete("a.b x]");
         name_key = "alt";
+        if ($test$plusargs("byte_keys")) begin
+          named_values.delete("\377.");
+          name_key = "\303\277.";
+        end
       end
       5: begin
         dynamic_values = new[3](dynamic_values);
         dynamic_values[1] = 8'hAB;
         dynamic_values[2] = 8'hCD;
+        if ($test$plusargs("collection_queries")) begin
+          dynamic_values = new[4](dynamic_values);
+          dynamic_values[3] = 8'h03;
+        end
         queue_values.push_back(8'hEF);
         queue_values.push_back(8'h91);
+        if ($test$plusargs("collection_reads")) queue_values.push_back(8'he1);
         keyed_values[-3] = 8'h19;
         named_values["a.b x]"] = 8'h28;
         name_key = "a.b x]";
+        if ($test$plusargs("byte_keys")) begin
+          name_key = "\377.";
+          named_values[name_key] = 8'h29;
+        end
       end
       7: begin
         dynamic_values.delete();
@@ -43,12 +61,23 @@ module live_collections_memory (
         keyed_values.delete();
         named_values.delete();
         name_key = "untracked";
+        if ($test$plusargs("online_assoc")) begin
+          named_values["found. [7]"] = 8'h5a;
+          keyed_values[-2] = 8'h51;
+          name_key = "found. [7]";
+        end
+      end
+      9: begin
+        if ($test$plusargs("online_assoc")) begin
+          named_values.delete("found. [7]");
+          keyed_values.delete(-2);
+        end
       end
       default: ;
     endcase
     result = 0;
-    if (dynamic_values.size()) result ^= dynamic_values[0];
-    if (queue_values.size()) result ^= queue_values[0];
+    if (dynamic_values.size() != 0) result ^= dynamic_values[0];
+    if (queue_values.size() != 0) result ^= queue_values[0];
   end
 endmodule
 

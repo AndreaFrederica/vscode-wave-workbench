@@ -178,6 +178,11 @@
                 "default": false,
                 "description": "Enable reverse replay for a checkpoint-capable harness with reproducible inputs and a separate tick for each slot."
               },
+              "breakpointCollectionReads": {
+                "type": "boolean",
+                "default": false,
+                "description": "Query unsampled collection elements in SystemVerilog function and statement-entry breakpoint conditions with a compatible Verilator harness."
+              },
               "externalServiceSocket": {
                 "type": "string",
                 "description": "Unix socket for a harness using recorded request and reply exchanges. Relative paths resolve from cwd."
