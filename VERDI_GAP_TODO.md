@@ -8011,3 +8011,27 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **验收范围。** X/Z 取自原生视图实际返回的位。只有二态投影视图可读时，无法从零值区分原始存储中可能丢失的 X/Z。
 
 类型检查、构建和空白检查通过。最终构建集中 Node 回归 325 项通过、545 项按夹具配置跳过。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷回归通过。证据见 `/tmp/ww-vcs-union-views-923` 的 `desktop/desktop.json`、`desktop/views.png`、`native/results.txt`、`verdi/results.txt`、`verilator/run.log`、`focused-final.log`、`node-final.log`、`playwright-final.log` 和 `soc-priority.log`。
+
+### 长期对齐批次 924
+
+- [x] **结束时间和属性同时比较时的停止边界。** 在 Verdi 停止模式下，低阈值遇到基准侧插入时保留已扫描的失配配对，达到停止边界且后续有待测侧单独记录时保留已经恢复的精确配对。连续扫描到两侧末笔失配时，按原版顺序列出待测侧再列出基准侧。阈值停止位置使用对齐后的物理时刻核对。
+- [x] **原版重新导出与集中回放。** Verdi T-2022.06-SP2 对真实 VCS FSDB 重新导出四项边界，逐行与既有原版记录一致。Workbench 在批次 809 的 252 项及批次 801 的 131 项矩阵全部匹配，先前各有两项差异。另复跑批次 800 的 84 项与批次 810 的 144 项，全部匹配。
+- [x] **VNC 事务比较。** 阈值为 2 时，桌面显示已比较 5/6 行，并保留一笔未比较的待测记录。另一组在阈值 4 下完成八行扫描，最后显示 60 ns 待测事务，随后显示 59 ns 基准事务。
+- [ ] **验收范围。** 本批四处修复针对零结束容差及同时启用属性比较的原版停止行为。仅结束时间的更长连续缺口及尚未覆盖的重复事务组继续按清单核对。
+
+类型检查、构建和空白检查通过。集中 Node 回归 334 项通过、536 项按夹具配置跳过，包含真实 VCS FSDB 和 Verilator 会话回归。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷回归通过。证据见 `/tmp/ww-transaction-attribute-tail-924` 的 `desktop/verified.json`、`desktop/verified.png`、`native/`、`verified-801.log`、`verified-809.log`、`replay-800.log`、`replay-810.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc-priority.log`。
+
+### 长期对齐批次 925
+
+- [x] **起始连续缺口的结束时间比较。** 两侧各自按结束时间排序、开头连续失配且随后恢复连续配对时，Verdi 停止模式按阈值选择单侧探测、交错扫描或按侧列出整段缺口。桌面在阈值 2 时验证了交错顺序及第一笔恢复配对，结果为已比较 6/8 行。阈值升至 5 后完整扫描，并显示 60 ns 的待测侧单独事务。
+- [x] **原版矩阵复验。** 批次 802 的矩阵由 197/214 提升到 210/214。13 个有事务行的差异均对齐，余下四个只含原版表头，本批独立重跑复现了其中两个。批次 806 的 336 项保持逐行一致。VCS 新录八个流，正反比较所得 224 项 Verdi 导出中有 185 项一致。
+- [ ] **剩余范围。** 新矩阵的 39 项差异涉及更长的失配窗口以及非零容差下较早恢复配对的情况。原版只导出表头时的停止状态仍待核对。
+
+类型检查、构建和空白检查通过。集中 Node 回归 335 项通过、536 项按夹具配置跳过，包括真实 VCS FSDB 和 Verilator 会话。Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷回归通过。证据见 `/tmp/ww-transaction-end-gap-925` 的 `desktop/verified.json`、`desktop/verified.png`、`native/`、`reverse/`、`old-controls/`、`trial-802.log`、`trial-new.log`、`replay-806.log`、`focused.log`、`node.log`、`playwright.log` 和 `soc-priority.log`。
+
+### 长期对齐批次 926
+
+- [x] **扩展仅比较结束时间时的停止扫描。** 覆盖更长的起始连续缺口，以及非零容差下先恢复一笔配对、随后再遇缺口的情形。使用真实 VCS FSDB 与批次 925 的 Verdi 导出逐行比较，匹配由 185/224 提升到 222/224。批次 802 仍为 210/214，批次 806 仍为 336/336。
+- [ ] **剩余验收。** 正向比较中，首笔容差配对后遇到两笔待测侧缺口的用例，在阈值 1 和 2 时仍有差异。批次 802 的四项原版表头行为仍待核对。此版本已通过类型检查和构建，集中回归及桌面复验待补。
+
+证据见 `/tmp/ww-transaction-end-gap-926` 的 `trial.log`、`trial-802.log` 和 `trial-806.log`。
