@@ -954,7 +954,7 @@
         },
         {
           "command": "waveWorkbench.vcsDepositSelectedValue",
-          "when": "false"
+          "when": "debugState == stopped && waveWorkbench.vcsSession"
         },
         {
           "command": "waveWorkbench.findVcsHdlForces",

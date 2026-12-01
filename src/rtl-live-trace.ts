@@ -13,6 +13,7 @@ import {
   isLocalOperandShapes,
   isStatementScopes,
   matchesNativeStatementSite,
+  sampledUnpackedMember,
   waveformHash,
   type ExecutionEvent,
   type LocalOperandShape,
@@ -25,8 +26,10 @@ import {
 } from "./rtl-trace-observations";
 import type { Signal } from "./shared/protocol";
 import { project } from "./shared/signals";
-import { evaluateTraceValue, normalizeBits, traceInteger } from "./rtl-trace-values";
+import { evaluateTraceValue, normalizeBits, traceInteger, type TraceOperand } from "./rtl-trace-values";
 import { parseAssertionExpression } from "./assertion-expression";
+import { associativeStringKey, constantLiveInteger, decodeLiveStringSample, liveStringKey, liveUnpackedOperands, sampledAssociativeMember,
+  type LiveAssociativeSamples } from "./live-unpacked-operands";
 import { packedCoordinateRange } from "./wave-compare-project";
 import type { TraceRuntimeInputs } from "./rtl-build-verification";
 import type { LiveWaveUpdate } from "./shared/live-wave";
@@ -38,7 +41,7 @@ import { LiveExchanges, readExchange } from "./live-exchanges";
 import { LiveExchangeJournal } from "./live-exchange-journal";
 import { breakpointEdgeMatches } from "./shared/simulation-breakpoints";
 
-export interface LiveSnapshot {
+export interface LiveSnapshot extends LiveAssociativeSamples {
   schemaVersion?: 1;
   tick: string;
   scale: string;
@@ -61,6 +64,7 @@ export interface LiveSnapshot {
   statementDeposits?: boolean;
   sampleShapes?: Record<string, LocalOperandShape>;
   depositRanges?: Record<string, LivePackedRange>;
+  depositCollections?: Record<string, string>;
   forceSignals?: string[];
   forcedSignals?: string[];
   forceRanges?: Record<string, LivePackedRange>;
@@ -141,36 +145,47 @@ export function livePackedSelection(range: LivePackedRange | undefined, select: 
 }
 
 function resolveLiveIndex(body: string, snapshot: LiveSnapshot, locals?: LiveFrameLocals) {
+  const arrays = liveUnpackedOperands(snapshot.values, Object.entries(snapshot.sampleShapes ?? {}), snapshot);
   const shapeFor = (name: string) => locals && Object.hasOwn(locals.values, name)
-    ? locals.shapes?.[name] : snapshot.sampleShapes?.[name];
+    ? locals.shapes?.[name] : arrays.selection(name)?.shape ?? snapshot.sampleShapes?.[name];
   const parsed = parseAssertionExpression(body, undefined, {
     packedDimensions: name => shapeFor(name)?.dimensions,
-    constantInteger: value => {
-      const result = evaluateTraceValue(value, undefined, () => undefined);
-      const integer = result && traceInteger(result.bits, result.signed);
-      if (integer !== undefined && Number.isSafeInteger(Number(integer))) return Number(integer);
-    },
+    constantInteger: constantLiveInteger,
+    unpackedRank: name => locals && Object.hasOwn(locals.values, name) ? undefined : arrays.rank(name),
+    bindUnpacked: arrays.bind,
+    associativeKey: name => locals && Object.hasOwn(locals.values, name) ? undefined : arrays.associativeKey(name),
+    bindAssociative: arrays.bindAssociative,
   });
+  if (arrays.error()) throw Error(arrays.error());
   if (!parsed || parsed.sampledCalls.size) return;
   const operands = parsed.operands.map(name => {
     const local = locals && Object.hasOwn(locals.values, name);
     const shape = shapeFor(name);
+    const selection = arrays.selection(name);
     const editRange = local ? undefined : snapshot.forceRanges?.[name] ?? snapshot.depositRanges?.[name];
     const packedRange = shape?.range ?? (editRange && typeof editRange[0] === "number" ? editRange as PackedDimension : undefined);
     if (name === "$tick" && !local)
-      return { bits: BigInt(snapshot.tick).toString(2).padStart(64, "0"), width: 64, signed: false, range: [63, 0] as [number, number] };
-    if (!local && !Object.hasOwn(snapshot.values, name))
+      return { sample: () => BigInt(snapshot.tick).toString(2).padStart(64, "0"),
+        width: 64, signed: false, range: [63, 0] as PackedDimension };
+    if (!selection && !local && !Object.hasOwn(snapshot.values, name))
       throw Error("Index signal is not sampled: " + name);
-    const bits = local ? locals.values[name] : snapshot.values[name];
-    const range: PackedDimension | undefined = shape?.dimensions ? [bits.length - 1, 0] : packedRange;
-    return { bits, width: bits.length, signed: shape?.signed ?? false, range };
+    const width = selection?.width ?? (local ? locals.values[name] : snapshot.values[name]).length;
+    const range: PackedDimension | undefined = shape?.dimensions ? [width - 1, 0] : packedRange;
+    return {
+      sample: (): string | undefined => local ? locals.values[name] : arrays.read(name, snapshot.values, readOperand),
+      width, signed: shape?.signed ?? false, range,
+    };
   });
+  const readOperand = (id: number): TraceOperand => {
+    const { sample, width, signed, range } = operands[id];
+    return { bits: sample(), width, signed, range };
+  };
   for (const { value } of parsed.operations) {
     if (value.op !== "bitSelect" && value.op !== "indexedPartSelect") continue;
     if (!operands[value.args[0]].range)
       throw Error("Index operand selections require an advertised packed range for " + parsed.operands[value.args[0]] + ".");
   }
-  const result = evaluateTraceValue(parsed.result, undefined, id => operands[id]);
+  const result = evaluateTraceValue(parsed.result, undefined, readOperand);
   const index = result && traceInteger(result.bits, result.signed);
   if (index === undefined) throw Error("Use a known integral index in the paused snapshot.");
   const base = Number(index);
@@ -178,17 +193,23 @@ function resolveLiveIndex(body: string, snapshot: LiveSnapshot, locals?: LiveFra
   return base;
 }
 
-/** Resolve integral selectors from the paused snapshot before editing or scheduling. */
-export function resolveLivePackedSelection(range: LivePackedRange | undefined, input: unknown, snapshot: LiveSnapshot,
-  locals?: LiveFrameLocals) {
-  const fixed = livePackedSelection(range, input);
-  if (fixed || !range || typeof input !== "string" || input.length > 4096) return fixed;
-  const dimensions = packedDimensions(range);
+function splitLiveSelectors(input: unknown) {
+  if (typeof input !== "string" || input.length > 4096) return;
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
+  let quoted = false;
   for (let index = 0; index < input.length; index++) {
     const char = input[index];
+    if (quoted) {
+      if (char === "\\") index++;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (depth && char === '"') {
+      quoted = true;
+      continue;
+    }
     if (char === "[") {
       if (depth++ === 0) start = index + 1;
     } else if (char === "]") {
@@ -196,7 +217,17 @@ export function resolveLivePackedSelection(range: LivePackedRange | undefined, i
       if (--depth === 0) parts.push(input.slice(start, index).trim());
     } else if (depth === 0 && !/\s/.test(char)) return;
   }
-  if (depth || !parts.length || parts.length > dimensions.length) return;
+  if (!depth && !quoted && parts.length && parts.every(Boolean)) return parts;
+}
+
+/** Resolve integral selectors from the paused snapshot before editing or scheduling. */
+export function resolveLivePackedSelection(range: LivePackedRange | undefined, input: unknown, snapshot: LiveSnapshot,
+  locals?: LiveFrameLocals) {
+  const fixed = livePackedSelection(range, input);
+  if (fixed || !range) return fixed;
+  const parts = splitLiveSelectors(input);
+  const dimensions = packedDimensions(range);
+  if (!parts || parts.length > dimensions.length) return;
   const coordinates: string[] = [];
   for (const [axis, body] of parts.entries()) {
     const fixedPart = /^-?\d+(?::-?\d+)?$/.test(body);
@@ -220,6 +251,90 @@ export function resolveLivePackedSelection(range: LivePackedRange | undefined, i
     coordinates.push(left <= right ? `[${low}:${high}]` : `[${high}:${low}]`);
   }
   return livePackedSelection(range, coordinates.join(""));
+}
+
+export function liveSignalEditArrays(snapshot: LiveSnapshot, catalogue: readonly string[]) {
+  const arrays = new Map<string, { bounds?: PackedDimension[]; example: string }>();
+  for (const signal of catalogue) {
+    const associative = snapshot.depositAssociative && Object.hasOwn(snapshot.depositAssociative, signal)
+      ? associativeDepositMember(signal) : undefined;
+    if (associative) {
+      if (!arrays.has(associative.root))
+        arrays.set(associative.root, { example: "[" + associative.key + "]" });
+      continue;
+    }
+    const unpacked = snapshot.sampleShapes?.[signal]?.unpacked;
+    const member = unpacked && sampledUnpackedMember(signal);
+    if (member && !arrays.has(member.name))
+      arrays.set(member.name, { bounds: unpacked.dimensions ?? [unpacked.range!], example: signal.slice(member.name.length) });
+  }
+  return arrays;
+}
+
+function associativeDepositMember(signal: string) {
+  const member = sampledAssociativeMember(signal);
+  return member && isVcsLiveSignal(member.root) ? member : undefined;
+}
+
+function liveDepositCollection(snapshot: LiveSnapshot, signal: string) {
+  if (!snapshot.depositCollections) return;
+  const member = sampledUnpackedMember(signal);
+  if (!member || !Object.hasOwn(snapshot.depositCollections, member.name)) return;
+  const bits = snapshot.values[snapshot.depositCollections[member.name]];
+  return { index: member.indices[0], size: BigInt("0b" + bits) };
+}
+
+export function liveDepositElementPresent(snapshot: LiveSnapshot, signal: string) {
+  if (snapshot.depositAssociative && Object.hasOwn(snapshot.depositAssociative, signal))
+    return snapshot.values[snapshot.depositAssociative[signal]] === "1";
+  const collection = liveDepositCollection(snapshot, signal);
+  return !collection || BigInt(collection.index) < collection.size;
+}
+
+export function resolveLiveSignalEditTarget(snapshot: LiveSnapshot, mode: LiveSignalEdit["mode"],
+  name: unknown, input: unknown, locals?: LiveFrameLocals, allowAbsent = false) {
+  const catalogue = mode === "deposit" ? snapshot.depositSignals : snapshot.forceSignals;
+  if (typeof name !== "string" || !catalogue) throw Error("The live harness does not expose this signal for " + mode + ".");
+  let signal = name;
+  let select = input;
+  if (!catalogue.includes(signal)) {
+    const array = liveSignalEditArrays(snapshot, catalogue).get(name);
+    if (!array) throw Error("The live harness does not expose this signal for " + mode + ".");
+    const parts = splitLiveSelectors(select);
+    const rank = array.bounds?.length ?? 1;
+    if (!parts || parts.length < rank)
+      throw Error("Choose one index for each unpacked dimension before selecting packed bits.");
+    if (!array.bounds) {
+      const key = associativeStringKey(parts[0]) ?? liveStringKey(snapshot, parts[0]) ??
+        (/^-?\d+$/.test(parts[0]) ? Number(parts[0]) : resolveLiveIndex(parts[0], snapshot, locals));
+      if (key === undefined || (typeof key === "number" && !Number.isSafeInteger(key)))
+        throw Error("Enter a known integer index or a quoted string key.");
+      signal += `[${key}]`;
+      if (!catalogue.includes(signal) || !snapshot.depositAssociative || !Object.hasOwn(snapshot.depositAssociative, signal))
+        throw Error("The live harness does not expose this associative key for Deposit.");
+    } else {
+      const indices = array.bounds.map(([left, right], axis) => {
+        const body = parts[axis];
+        const index = /^-?\d+$/.test(body) ? Number(body) : resolveLiveIndex(body, snapshot, locals);
+        if (index === undefined || !Number.isSafeInteger(index) || index < Math.min(left, right) || index > Math.max(left, right))
+          throw Error("Choose an element within the declared unpacked array bounds.");
+        return `[${index}]`;
+      });
+      signal += indices.join("");
+      const member = snapshot.sampleShapes?.[signal]?.unpacked;
+      if (!catalogue.includes(signal) || !member || !isDeepStrictEqual(member.dimensions ?? [member.range], array.bounds))
+        throw Error("The live harness does not expose this array element for " + mode + ".");
+    }
+    const packed = parts.slice(rank);
+    select = packed.length ? packed.map(part => `[${part}]`).join("") : undefined;
+  }
+  if (mode === "deposit" && !allowAbsent && !liveDepositElementPresent(snapshot, signal))
+    throw Error("This collection element is absent at the current pause.");
+  const ranges = mode === "deposit" ? snapshot.depositRanges : snapshot.forceRanges;
+  const selection = resolveLivePackedSelection(ranges?.[signal], select, snapshot, locals);
+  if (select !== undefined && !selection)
+    throw Error("Choose a bit or slice within the declared range and in declaration order.");
+  return { signal, selection, width: selection ? selection.end - selection.start : snapshot.values[signal].length };
 }
 
 function liveForceMask(snapshot: LiveSnapshot, signal: string) {
@@ -461,6 +576,7 @@ export class LiveTraceSession {
     values: LiveSnapshot["values"];
     beforeDeposit?: LiveSnapshot["values"];
     beforeDepositLocals?: LiveFrameLocals;
+    editBinding?: Pick<LiveSnapshot, "depositSignals" | "depositRanges" | "sampleShapes">;
     callStack?: LiveCallFrame[];
     frameLocals?: LiveFrameLocals;
   }>();
@@ -795,6 +911,9 @@ export class LiveTraceSession {
         if (!vcs && snapshot.sampleShapes !== undefined && !isLocalOperandShapes(snapshot.sampleShapes,
           Object.fromEntries(Object.entries(snapshot.values).map(([name, bits]) => [name, bits.length]))))
           throw Error("Invalid Verilator sample declaration metadata.");
+        if ((snapshot.depositCollections !== undefined || snapshot.depositAssociative !== undefined) &&
+            (vcs || frame.statementPause !== undefined))
+          throw Error("Live collection edits require a Verilator end-of-slot snapshot.");
         if (signalEdit && this.statementSnapshot) {
           this.acceptStatementDeposit(signalEdit, frame.statementPause, snapshot, frame.frameLocals);
           return;
@@ -900,19 +1019,85 @@ export class LiveTraceSession {
   }
 
   private verifySignalEditSnapshot(snapshot: LiveSnapshot, edits: readonly LiveSignalEdit[]) {
-    const { depositSignals, depositRanges, forceSignals, forcedSignals, forceRanges, forceMasks, values } = snapshot;
+    const { depositSignals, depositRanges, depositCollections, depositAssociative, forceSignals, forcedSignals, forceRanges, forceMasks, values } = snapshot;
     const prior = this.snapshot;
     for (const catalogue of [depositSignals, forceSignals]) {
       if (catalogue !== undefined && (this.vcs || !Array.isArray(catalogue) ||
           new Set(catalogue).size !== catalogue.length || catalogue.some(name => typeof name !== "string" ||
-            !isVcsLiveSignal(name) || !Object.hasOwn(values, name))))
+            (!isVcsLiveSignal(name) && !(catalogue === depositSignals &&
+              depositAssociative && Object.hasOwn(depositAssociative, name) && associativeDepositMember(name))) ||
+            !Object.hasOwn(values, name))))
         throw Error("Invalid live editable signal catalogue.");
     }
     if (prior && (!isDeepStrictEqual(depositSignals, prior.depositSignals) ||
         !isDeepStrictEqual(depositRanges, prior.depositRanges) ||
+        !isDeepStrictEqual(depositCollections, prior.depositCollections) ||
+        !isDeepStrictEqual(depositAssociative, prior.depositAssociative) ||
+        !isDeepStrictEqual(snapshot.associativeDefaults, prior.associativeDefaults) ||
+        !isDeepStrictEqual(snapshot.stringKeySamples, prior.stringKeySamples) ||
         !isDeepStrictEqual(forceSignals, prior.forceSignals) ||
         !isDeepStrictEqual(forceRanges, prior.forceRanges)))
       throw Error("The editable signal catalogue changed during the session.");
+    const stringKeys = snapshot.stringKeySamples;
+    if (stringKeys !== undefined && (!stringKeys || typeof stringKeys !== "object" || Array.isArray(stringKeys) ||
+        Object.entries(stringKeys).some(([name, carrier]) => !isVcsLiveSignal(name) || typeof carrier !== "string" ||
+          !Object.hasOwn(values, carrier) || depositSignals?.includes(carrier) || forceSignals?.includes(carrier) ||
+          decodeLiveStringSample(values[carrier]) === undefined ||
+          (prior?.tick === snapshot.tick && prior.values[carrier] !== values[carrier]))))
+      throw Error("Invalid live string key sample.");
+    const associativeDefaults = snapshot.associativeDefaults;
+    if (associativeDefaults !== undefined && (!depositAssociative || !associativeDefaults ||
+        typeof associativeDefaults !== "object" || Array.isArray(associativeDefaults)))
+      throw Error("Invalid live associative read defaults.");
+    if (depositAssociative !== undefined) {
+      if (!depositAssociative || typeof depositAssociative !== "object" || Array.isArray(depositAssociative))
+        throw Error("Invalid live associative Deposit keys.");
+      const keyTypes = new Map<string, boolean>();
+      const widths = new Map<string, number>();
+      for (const [signal, present] of Object.entries(depositAssociative)) {
+        const member = associativeDepositMember(signal);
+        if (!member || !depositSignals?.includes(signal) || forceSignals?.includes(signal) ||
+            (depositCollections && Object.hasOwn(depositCollections, member.root)) ||
+            typeof present !== "string" || !Object.hasOwn(values, present) ||
+            !/^[01]$/.test(values[present]) || depositSignals.includes(present) || forceSignals?.includes(present) ||
+            (values[present] === "0" && !/^x+$/i.test(values[signal])))
+          throw Error("Invalid live associative key or presence sample.");
+        const isString = member.key.startsWith('"');
+        if (keyTypes.has(member.root) && keyTypes.get(member.root) !== isString)
+          throw Error("The associative array key type changed within a live snapshot.");
+        keyTypes.set(member.root, isString);
+        const width = values[signal].length;
+        if (widths.has(member.root) && widths.get(member.root) !== width)
+          throw Error("The associative array element width changed within a live snapshot.");
+        widths.set(member.root, width);
+        if (prior?.tick === snapshot.tick && prior.values[present] !== values[present])
+          throw Error("The associative key presence changed while paused.");
+      }
+      for (const [root, bits] of Object.entries(associativeDefaults ?? {})) {
+        if (typeof bits !== "string" || !/^[01xz]+$/i.test(bits) || bits.length !== widths.get(root))
+          throw Error("Invalid live associative read default for " + root + ".");
+      }
+    }
+    if (depositCollections !== undefined) {
+      if (!depositCollections || typeof depositCollections !== "object" || Array.isArray(depositCollections))
+        throw Error("Invalid live Deposit collections.");
+      const arrays = liveSignalEditArrays(snapshot, depositSignals ?? []);
+      for (const [name, sizeSignal] of Object.entries(depositCollections)) {
+        const bounds = arrays.get(name)?.bounds;
+        if (!bounds || bounds.length !== 1 || bounds[0][0] !== 0 || bounds[0][1] < 0 ||
+            typeof sizeSignal !== "string" || !Object.hasOwn(values, sizeSignal) ||
+            !/^[01]{1,64}$/.test(values[sizeSignal]) || depositSignals?.includes(sizeSignal))
+          throw Error("Invalid live collection size or tracked bounds.");
+        if (prior?.tick === snapshot.tick && prior.values[sizeSignal] !== values[sizeSignal])
+          throw Error("The live collection size changed while paused.");
+      }
+      for (const signal of depositSignals ?? []) {
+        const collection = liveDepositCollection(snapshot, signal);
+        if (collection && (forceSignals?.includes(signal) || collection.index < 0 ||
+            (BigInt(collection.index) >= collection.size && !/^x+$/i.test(values[signal]))))
+          throw Error("Invalid editable live collection element.");
+      }
+    }
     if (forceSignals === undefined ? forcedSignals !== undefined
         : !Array.isArray(forcedSignals) || new Set(forcedSignals).size !== forcedSignals.length ||
           forcedSignals.some(name => !forceSignals.includes(name)))
@@ -1039,6 +1224,9 @@ export class LiveTraceSession {
       values: snapshot.values,
       callStack: Array.isArray(callStack) ? callStack : undefined,
       frameLocals,
+      ...(snapshot.statementDeposits && { editBinding: {
+        depositSignals: snapshot.depositSignals, depositRanges: snapshot.depositRanges, sampleShapes: snapshot.sampleShapes,
+      } }),
     });
     const hit = this.debugBreakpoints?.statement(event)?.(snapshot, frameLocals?.values);
     const pauseRequested = this.run && this.state === "paused";
@@ -1151,7 +1339,7 @@ export class LiveTraceSession {
         if (!initial.nextEditableTick) throw Error("The harness cannot restore scheduled signal edits.");
         for (const edit of checkpoint.scheduledEdits) {
           const resolved = session.prepareSignalEdit(initial, edit.mode, edit.signal,
-            "value" in edit ? edit.value : undefined, edit.select);
+            "value" in edit ? edit.value : undefined, edit.select, undefined, true);
           if (resolved.select !== edit.select)
             throw Error("The checkpoint needs a resolved bit or slice for each scheduled edit.");
         }
@@ -1270,7 +1458,7 @@ export class LiveTraceSession {
         blockingCommitEvents: snapshot?.blockingCommitEvents === true,
         dynamicSampling: Boolean(this.vcs && snapshot?.dynamicSampling),
         sampleCatalogue: Boolean(this.vcs && snapshot?.sampleCatalogue),
-        depositSignals: snapshot?.depositSignals ?? [],
+        depositSignals: snapshot?.depositSignals?.filter(signal => liveDepositElementPresent(snapshot, signal)) ?? [],
         depositRanges: snapshot?.depositRanges ?? {},
         forceSignals: this.statementSnapshot ? [] : this.snapshot?.forceSignals ?? [],
         forcedSignals: this.snapshot?.forcedSignals ?? [],
@@ -1301,7 +1489,7 @@ export class LiveTraceSession {
   committedSnapshot() { return this.snapshot; }
 
   sampledDeclarationShapes(): ReadonlyMap<string, LocalOperandShape> {
-    return this.sampleShapes;
+    return this.vcs ? this.sampleShapes : new Map(Object.entries(this.snapshot?.sampleShapes ?? {}));
   }
 
   get backend() {
@@ -1577,6 +1765,8 @@ export class LiveTraceSession {
             if (!isDeepStrictEqual(source?.beforeDeposit, candidate!.statementSnapshot.values) ||
                 !isDeepStrictEqual(source?.beforeDepositLocals, replay?.frameLocals))
               throw Error("Replay diverged before the recorded statement Deposit at tick " + tick + ".");
+            if (!isDeepStrictEqual(source?.editBinding, replay?.editBinding))
+              throw Error("Replay changed the HDL binding of the recorded statement Deposit at tick " + tick + ".");
             verifiedOrdinal = ordinal;
           }
           if (edit.mode === "deposit" && edit.localRoutine)
@@ -2220,7 +2410,13 @@ export class LiveTraceSession {
           const tick = nextScheduledSignalEditTick(edit, after);
           if (tick !== undefined && tick < next)
             throw Error("The harness has no simulation slot at a scheduled signal edit time.");
-          if (tick === next) due.push({ ...edit, tick: upcoming });
+          if (tick === next) {
+            if (edit.mode === "deposit" && !liveDepositElementPresent(previous, edit.signal)) {
+              this.log("Skipped scheduled Deposit at tick " + upcoming + " because " + edit.signal + " was absent.");
+            } else {
+              due.push({ ...edit, tick: upcoming });
+            }
+          }
         }
       }
       const command: "advance" | "resume-statement" | `advance-edits ${string}` = due.length ? `advance-edits ${upcoming}\t${due.map(signalEditCommand).join("\t")}`
@@ -2340,6 +2536,11 @@ export class LiveTraceSession {
 
   async editSignal(mode: unknown, name: unknown, bits?: unknown, tick?: unknown, editCount?: unknown,
     select?: unknown, statementOrdinal?: unknown) {
+    return (await this.editSignalWithTarget(mode, name, bits, tick, editCount, select, statementOrdinal)).snapshot;
+  }
+
+  async editSignalWithTarget(mode: unknown, name: unknown, bits?: unknown, tick?: unknown, editCount?: unknown,
+    select?: unknown, statementOrdinal?: unknown) {
     const snapshot = this.signalEditPause(tick, editCount, mode === "deposit");
     if (statementOrdinal !== undefined && (!this.statementSnapshot || statementOrdinal !== this.breakEvent?.ordinal))
       throw Error("The simulation moved to a different statement. Reselect the signal.");
@@ -2352,7 +2553,8 @@ export class LiveTraceSession {
       (!selection || liveForceMask(snapshot, edit.signal).slice(selection.start, selection.end).includes("1"));
     if (edit.mode === "release" && !active) throw Error("This selection has no active live force.");
     if (edit.mode === "deposit" && active) throw Error("Release the signal or selected bits before depositing a value.");
-    return this.request(signalEditCommand(edit) as `${LiveSignalEdit["mode"]} ${string}`, undefined, edit);
+    const updated = await this.request(signalEditCommand(edit) as `${LiveSignalEdit["mode"]} ${string}`, undefined, edit);
+    return { snapshot: updated, signal: edit.signal };
   }
 
   async depositLocal(name: unknown, value: unknown, routine: unknown, ordinal: unknown, tick?: unknown, editCount?: unknown) {
@@ -2416,10 +2618,7 @@ export class LiveTraceSession {
       repeat = ticks(clock.periodFs, false);
       const high = ticks(clock.highFs, false);
       if (high <= 0n || high >= repeat) throw Error("The clock high time must be within its period.");
-      if (typeof name !== "string" || !Object.hasOwn(snapshot.values, name))
-        throw Error("Choose an editable clock signal.");
-      const selection = resolveLivePackedSelection(snapshot.forceRanges?.[name], select, snapshot);
-      const width = selection ? selection.end - selection.start : snapshot.values[name].length;
+      const { width } = resolveLiveSignalEditTarget(snapshot, mode, name, select);
       const level = (high: boolean) => (high ? "1" : "0").repeat(width);
       const startsHigh = clock.startValue === "1";
       add(level(startsHigh), at);
@@ -2517,19 +2716,12 @@ export class LiveTraceSession {
   }
 
   private prepareSignalEdit(snapshot: LiveSnapshot, mode: unknown, name: unknown, bits: unknown, select: unknown,
-    locals?: LiveFrameLocals): LiveSignalEdit {
+    locals?: LiveFrameLocals, allowAbsent = false): LiveSignalEdit {
     if (mode !== "deposit" && mode !== "force" && mode !== "release")
       throw Error("Select a supported live signal edit.");
-    const catalogue = mode === "deposit" ? snapshot.depositSignals : snapshot.forceSignals;
-    if (typeof name !== "string" || !catalogue?.includes(name))
-      throw Error("The live harness does not expose this signal for " + mode + ".");
-    const ranges = mode === "deposit" ? snapshot.depositRanges : snapshot.forceRanges;
-    const selection = resolveLivePackedSelection(ranges?.[name], select, snapshot, locals);
-    if (select !== undefined && !selection)
-      throw Error("Choose a bit or slice within the declared range and in declaration order.");
-    const target = { signal: name, ...(selection && { select: selection.suffix }) };
+    const { signal, selection, width } = resolveLiveSignalEditTarget(snapshot, mode, name, select, locals, allowAbsent);
+    const target = { signal, ...(selection && { select: selection.suffix }) };
     if (mode === "release") return { ...target, mode };
-    const width = selection ? selection.end - selection.start : snapshot.values[name].length;
     if (typeof bits !== "string" || bits.length !== width || !/^[01]+$/.test(bits))
       throw Error("Enter exactly " + width + " binary digits for this selection.");
     return { ...target, mode, value: bits };

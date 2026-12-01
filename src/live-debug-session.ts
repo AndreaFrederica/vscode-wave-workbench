@@ -52,7 +52,8 @@ import {
 
 import {
   isVcsLiveSignal,
-  resolveLivePackedSelection,
+  liveSignalEditArrays,
+  resolveLiveSignalEditTarget,
   LiveTraceSession,
   parseLiveLaunch,
   type LiveLaunchOptions,
@@ -136,28 +137,40 @@ export function createLiveDebugSession(
       const signals = kind === "deposit" ? depositSignals : forceSignals;
       if (!signals.length) throw Error("The live harness does not advertise any signals for this operation.");
       const title = kind === "deposit" ? "Deposit Verilator Signal" : "Force or Release Verilator Signal";
-      const items = signals.map(label => ({ label, description: forcedSignals.includes(label) ? "Forced" : undefined }));
-      const signal = selection?.variable?.evaluateName ?? (await vscode.window.showQuickPick(items, { title }))?.label;
-      if (!signal || !signals.includes(signal)) return;
-      const range = (kind === "deposit" ? depositRanges : forceRanges)[signal];
       const snapshot = status.snapshot;
-      const dimensions = range && (typeof range[0] === "number" ? [range] : range);
+      const arrays = liveSignalEditArrays(snapshot, signals);
+      const items = [
+        ...[...arrays].filter(([label]) => !signals.includes(label)).map(([label, array]) => ({
+          label, description: array.bounds ? "Unpacked array" : "Associative array",
+        })),
+        ...signals.map(label => ({ label, description: forcedSignals.includes(label) ? "Forced" : undefined })),
+      ];
+      const chosen = selection?.variable?.evaluateName ?? (await vscode.window.showQuickPick(items, { title }))?.label;
+      if (!chosen) return;
+      const array = signals.includes(chosen) ? undefined : arrays.get(chosen);
+      if (!array && !signals.includes(chosen)) return;
+      const range = (kind === "deposit" ? depositRanges : forceRanges)[chosen];
+      const dimensions = array?.bounds ?? (range && (typeof range[0] === "number" ? [range] : range));
       const bounds = dimensions?.map(dimension => "[" + (dimension as number[]).join(":") + "]").join("");
-      const select = range ? await vscode.window.showInputBox({
-        title: (kind === "deposit" ? "Select Verilator Deposit Bits" : "Select Verilator Force Bits") + " · " + signal,
-        prompt: "Enter a bit, slice, or sampled index within " + bounds + ". Leave blank for the entire signal.",
+      const resolve = (text: string) => resolveLiveSignalEditTarget(snapshot, kind, chosen, text.trim() || undefined, status.frameLocals);
+      const select = array || dimensions ? await vscode.window.showInputBox({
+        title: array ? "Select Verilator Array Element · " + chosen
+          : (kind === "deposit" ? "Select Verilator Deposit Bits" : "Select Verilator Force Bits") + " · " + chosen,
+        prompt: array ? array.bounds
+          ? "Enter one index per unpacked dimension " + bounds + ". Append a packed bit or slice if needed."
+          : "Enter a bracketed integer or quoted string key. Append a packed bit or slice if needed."
+          : "Enter a bit, slice, or sampled index within " + bounds + ". Leave blank for the entire signal.",
+        placeHolder: array?.example,
         validateInput: text => {
           try {
-            return !text || resolveLivePackedSelection(range, text, snapshot, status.frameLocals)
-              ? undefined : "Choose a bit or slice in the declared HDL range.";
+            resolve(text);
           } catch (error) { return (error as Error).message; }
         },
       }) : "";
       if (select === undefined) return;
-      const slice = select ? resolveLivePackedSelection(range, select, snapshot, status.frameLocals) : undefined;
-      if (select && !slice) return;
+      const { signal, selection: slice } = resolve(select);
       const target = signal + (slice?.suffix ?? "");
-      const dynamicSelection = slice && select !== slice.suffix ? "Resolved " + select + " to " + target + ". " : "";
+      const dynamicSelection = select && chosen + select !== target ? "Resolved " + select + " to " + target + ". " : "";
       const mask = forceMasks[signal];
       const active = slice && mask ? mask.slice(slice.start, slice.end).includes("1") : forcedSignals.includes(signal);
       const actions: { label: string; mode: "deposit" | "force" | "release" | "clock" | "waveform" }[] = [
@@ -1388,12 +1401,24 @@ export function createLiveDebugSession(
     }) => {
       try {
         const session = reverseSession();
-        if (selection?.sessionId !== session.id) return;
-        const memberPath = selection.variable?.evaluateName ?? selection.variable?.name;
-        const parentReference = selection.container?.variablesReference;
-        const watchParent = selection.container?.expression;
+        if (selection && selection.sessionId !== session.id) return;
+        const memberPath = selection?.variable?.evaluateName ?? selection?.variable?.name;
+        const parentReference = selection?.container?.variablesReference;
+        const watchParent = selection?.container?.expression;
+        let watchExpression = selection?.expression ?? memberPath;
+        if (!selection) {
+          watchExpression = (await vscode.window.showInputBox({
+            title: "Deposit VCS Value",
+            prompt: "Enter the full HDL path of an integral signal or array element.",
+            ignoreFocusOut: true,
+            validateInput: text => isVcsLiveSignal(text.trim()) ? undefined : "Enter a full HDL signal or array element path.",
+          }))?.trim();
+          if (!watchExpression || vscode.debug.activeDebugSession !== session) return;
+          const result = await session.customRequest("evaluate", { expression: watchExpression, context: "watch" });
+          if (result.type !== "VCS integral value") throw Error("VCS could not read an integral value at " + watchExpression + ".");
+        }
         const target = parentReference || watchParent ? { parentReference, memberPath, watchParent }
-          : { watchExpression: selection.expression ?? memberPath };
+          : { watchExpression };
         const info = await session.customRequest("waveVcsDepositDebugValue", target) as {
           path: string; value: string; pause: number; binding: string; kind: string; names: string[];
         };

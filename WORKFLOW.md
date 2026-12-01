@@ -473,6 +473,12 @@ VCS 源码断点可在槽末采样上检查四态值。用 `tb.dut.q === 01x?` �
 
 对于动态数组、队列和关联数组，打开编译时的 SystemVerilog 源文件，暂停仿真并使用 **Sample VCS Collection Elements at Source Lines**。输入元素或成员路径，或路径的 JSON 数组，随后填写写入之后会执行的源码行。选择整个复合元素可查看 VCS 返回的值记录，选择具体成员可建立独立轨道。关联键中的点号和空格会在波形路径中编码以保留准确的层级。VCS 在执行观测行之前读取显式索引或键，元素缺失时显示为 `<unavailable>`。多个源码行在同一 tick 触发时，变化列表按实际观测顺序显示。保存的 `.waveproj` 在 **Show Simulation Evidence** 中保留每条轨道使用的源码位置。轨道的覆盖取决于已配置源码行，跳过这些位置的写入不会进入记录。
 
+在暂停的 VCS 会话中，展开 unpacked 数组至整型叶元素，再使用 **Deposit VCS Value…** 输入仿真器支持的字面量。多维数组需要选到最后一维元素，例如 `words[-1][3]`。Workbench 校验当前暂停和栈帧，并回读修改后该元素的值。后续 RTL 赋值可覆盖 Deposit。 [数组编辑对照](VERDI_GAP_TODO.md#长期对齐批次-868)
+
+命令面板里的 **Deposit VCS Value…** 接受完整的整型信号或数组叶路径，例如 `tb.dut.words[-1][3]`，并以当前回读值填充编辑框。
+
+编辑 VCS 自动任务的局部量或经局部句柄访问的成员时，目标应处在当前活动执行帧。活动帧内可通过已展开的数组或队列编辑整数元素，也可在 Watch 使用带明确键的关联数组元素。非活动帧中的变量可通过支持的调试查询浏览。 [跨线程对照](VERDI_GAP_TODO.md#长期对齐批次-871)
+
 使用 **Browse VCS Collection Elements for Waveform** 可从集合路径列出当前暂停位置的元素和复合成员。选中轨道后可选择 **Automatic statement sampling** 或填写源码观测行。自动模式需要链接当前 Workbench VPI 库，使用目标所属模块中可登记回调的语句和槽末观测采集。普通动态数组和队列按当前索引枚举，关联键枚举同样使用 Workbench VPI 库。已有键可以直接输入完整元素路径以浏览其成员。集合成员增删后，再次打开浏览命令可查看当前列表。**Show Simulation Evidence** 会显示自动观测的模块范围。
 
 自动采样也会绑定被监视对象所属类及其基类的方法，包括包内的类。仿真执行下一条可观测语句时，Workbench 可以识别替换到同一路径的子类对象。不同对象即使执行同一方法，波形仍分别读取选定路径的值。
@@ -590,6 +596,16 @@ harness 可在槽末 snapshot 中用 `forceRanges` 为部分信号声明 HDL 左
 
 Verilator 信号编辑还可使用暂停采样值作为下标。比如 `[TOP.cycle]` 选择一位，`[TOP.cycle - 1 +: 2]` 选择两个升序坐标覆盖的位。Workbench 在当前暂停处求值并显示解析后的 HDL 路径。定时或循环操作沿用这次解析的位号，检查点和反向回放也保留该位号。表达式使用已采样信号和 `$tick`。如果 harness 在 `sampleShapes` 中提供类型，Workbench 按声明的有符号性解释样本。缺少类型描述时，按无符号整数解释。表达式结果须为已知整数，所选位须在声明范围内。
 
+对于定长 unpacked 数组，harness 在编辑目录和采样值中使用完整的叶路径，并通过 `sampleShapes` 声明该元素所属数组的 `unpacked` 边界。暂停后可选择数组名 `TOP.words`，输入 `[TOP.row][3][2:0]` 以定位数组元素并选择其三个 packed 位，也可以直接选取已列出的元素。Workbench 校验 unpacked 下标和元素位段，再把实际坐标发给 harness。定时编辑、检查点和反向回放使用解析后的元素坐标。 [Verilator 数组示例](test/fixtures/trace/verilator_unpacked_edit.cc)
+
+下标表达式可以读取有声明信息的采样数组。表达式 `[TOP.row][2 + TOP.words[TOP.row][3][1]]` 读取下标为 3 的元素中的第 1 位，用其值计算编辑目标的列号。动态读取要求采齐表达式可能访问的元素。执行时的目标坐标仍以提交时的采样为准。 [原版绑定对照](VERDI_GAP_TODO.md#长期对齐批次-870)
+
+动态数组和队列可在槽末开放所采集元素的 Deposit。harness 使用 `depositCollections` 将容器根路径映射到只读的长度采样信号，保留跟踪范围内的叶路径，并把缺席元素采为 X。定时 Deposit 以开始执行该时间槽前的长度判断元素是否存在，缺席时记录跳过。对 Verilator 5.054，示例用夹具专用的 `VlQueue` 序列化实现保存检查点。 [动态容器示例](test/fixtures/trace/verilator_collection_edit.cc)
+
+关联数组使用 `depositAssociative` 将各叶路径映射到其一位只读存在采样。暂停时选择数组后可输入 `[-3]` 或 `["a.b x]"][3:0]`。harness 登记字符串路径时使用 JSON 字符串转义，并将空白、点号、方括号和非 ASCII 字符写成小写的 `\uXXXX` 转义，方便命令和波形记录保留同一个键。定时操作沿用提交时解析的键，在该槽开始时按存在位检查键是否可写。 [关联数组验收](VERDI_GAP_TODO.md#长期对齐批次-873)
+
+关联元素也可用于 `sv:` 断点条件，例如 `TOP.named_values["a.b x]"][7:4] == 4'h4`。整数键可以来自有符号采样值。harness 可在 `associativeDefaults` 按容器提供缺席键的 HDL 默认位串，供条件读取已登记的缺席键。条件绑定需要预先登记常量键，动态下标超出登记范围时按 X 读取。 [断点验收](VERDI_GAP_TODO.md#长期对齐批次-874)
+
 单线程 Verilator 5.054 模型可在同一个求值线程上使用 `VerilatorThreadRandomState{model}`。保存时把它传给 `checkpoint_command`，恢复时按同一顺序传给 `restore_checkpoint`。经过验证的场景包括线程级 `$urandom` 和 `$urandom_range`。C++ 驱动有自己的随机数生成器时，可把生成器状态编码成字符串并作为驱动字段保存。示例同时恢复 `std::mt19937` 和 RTL 线程随机状态。[随机状态接口](native/verilator_random_checkpoint.h) · [驱动示例](test/fixtures/trace/verilator_random_replay.cc)
 
 通过 DPI 读取只读二进制输入时，可将 `CheckpointInputFile` 作为驱动字段传给保存和恢复接口，并在 `stimulusFiles` 声明对应文件。恢复进程打开该文件并定位到已保存的字节偏移。Workbench 以文件内容摘要核对输入。若 DPI 调用把结果留到下一拍消费，驱动还需保存待消费值及其有效状态。示例覆盖待消费字节、跳过请求和 EOF。[文件游标接口](native/verilator_file_checkpoint.h) · [DPI 驱动示例](test/fixtures/trace/verilator_dpi_replay.cc)
@@ -621,6 +637,8 @@ Verilator harness 可在选定赋值之前调用 DPI 探针。探针先发出有
 探针也可在 `frameLocals.editable` 中列出可写的自动任务局部变量。在 Variables 的 Locals 中使用 **Deposit Verilator Local**，按变量位宽输入二进制值。命令绑定当前任务与语句序号，同名变量处在另一个调用或语句时需要重新选择。反向执行会在活动调用中恢复原先的写入。 [自动任务夹具](test/fixtures/trace/verilator_statement_pause_tb.sv)
 
 槽内 Deposit 的下标也可引用当前任务的局部变量。探针在 `frameLocals.shapes` 中提供其类型及 packed 边界。例如四位有符号 `local_index = -1` 时，`[local_index + 2]` 解析到目标位 `[1]`。反向恢复沿用写入时解析的位号。
+
+槽内探针也可以开放定长 unpacked 数组的叶元素。可先用局部变量选择行，再用另一个已采样元素的位计算列。每次写入绑定当前语句序号。反向回放在重放写入前核对声明和原始采样，再按记录顺序恢复该语句内的写入。 [语句停点验收](VERDI_GAP_TODO.md#长期对齐批次-871)
 
 多维 packed 目标在 `depositRanges` 或 `forceRanges` 中按 HDL 声明顺序列出各维边界，例如 `[[1,0],[-1,0]]`。对该信号输入 `[1]` 选中外层元素，输入 `[1][-1]` 选中单个位，输入 `[1][-1:0]` 选中内层切片。坐标可以引用采样位和当前任务的局部变量。Workbench 按声明位序核对回读，反向回放使用已解析的 HDL 路径。 [驱动示例](test/fixtures/trace/verilator_statement_pause.cc)
 

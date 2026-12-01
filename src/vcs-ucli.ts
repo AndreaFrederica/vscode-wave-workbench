@@ -958,9 +958,11 @@ export class VcsUcliSession {
                 [lindex [lindex $detail 1] 0] eq "CLASS"} {
               set objectPath [lindex $detail 2]
             };
-            lappend rows [format {WW_ARRAY %s:%s} \
+            set editable [expr {$objectPath eq {} && $value ne "Unavailable" &&
+              ![catch {get $element -radix binary} bits] && $value ne $bits && [regexp {^'b[01xXzZ]+$} $bits]}];
+            lappend rows [format {WW_ARRAY %s:%s:%d} \
               [binary encode hex [encoding convertto utf-8 $value]] \
-              [binary encode hex [encoding convertto utf-8 $objectPath]]]
+              [binary encode hex [encoding convertto utf-8 $objectPath]] $editable]
           };
           join $rows "\\n"
         }} ${path} ${indices}`.replace(/\n\s*/g, " ");

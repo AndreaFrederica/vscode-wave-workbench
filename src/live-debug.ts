@@ -6,22 +6,22 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type * as vscode from "vscode";
-import type { AssignmentValue } from "./shared/protocol";
 import {
   readExecutionSourceMap,
-  sampledUnpackedMember,
   waveformHash,
   type ExecutionEvent,
   type LocalOperandShape,
 } from "./rtl-execution";
 import {
+  liveDepositElementPresent,
   parseLiveLaunch,
   type LiveSnapshot,
   type LiveTraceSession,
 } from "./rtl-live-trace";
 import { femtosecondsPerTick, matchesDigitalPattern } from "./wave-compare";
 import { parseAssertionExpression } from "./assertion-expression";
-import { evaluateTraceValue, traceInteger, type TraceOperand } from "./rtl-trace-values";
+import { evaluateTraceValue, type TraceOperand } from "./rtl-trace-values";
+import { constantLiveInteger, liveUnpackedOperands, type LiveAssociativeSamples } from "./live-unpacked-operands";
 import { readWaveProject } from "./project";
 import { VcsDebugSession, type VcsWaveRestartState } from "./vcs-debug";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
@@ -65,67 +65,24 @@ function systemVerilogCondition(
   localWidths?: Record<string, number>,
   localShapes?: Record<string, LocalOperandShape>,
   sampleShapes?: ReadonlyMap<string, LocalOperandShape>,
+  associative?: LiveAssociativeSamples,
 ): DebugCondition {
-  type ArraySample = {
-    shape: LocalOperandShape;
-    width: number;
-    ranges: [number, number][];
-    members: Map<string, { name: string; indices: number[] }>;
-    consistent: boolean;
-  };
-  const arrays = new Map<string, ArraySample>();
-  for (const [member, shape] of sampleShapes ?? []) {
-    if (!shape.unpacked || !Object.hasOwn(values, member)) continue;
-    const coordinate = sampledUnpackedMember(member);
-    if (!coordinate) continue;
-    const { name, indices } = coordinate;
-    const width = values[member].length;
-    const ranges = shape.unpacked.dimensions ?? [shape.unpacked.range!];
-    const array = arrays.get(name) ?? { shape, width, ranges, members: new Map(), consistent: true };
-    if (array.width !== width || !isDeepStrictEqual(array.shape, shape)) array.consistent = false;
-    array.members.set(indices.join(","), { name: member, indices });
-    arrays.set(name, array);
-  }
-  const selections = new Map<string, { array: ArraySample; indices: AssignmentValue[] }>();
+  const arrays = liveUnpackedOperands(values, sampleShapes, associative);
   const shapeFor = (name: string) => {
     if (localWidths && Object.hasOwn(localWidths, name))
       return localShapes && Object.hasOwn(localShapes, name) ? localShapes[name] : undefined;
-    return selections.get(name)?.array.shape ?? sampleShapes?.get(name);
+    return arrays.selection(name)?.shape ?? sampleShapes?.get(name);
   };
-  const constantInteger = (value: AssignmentValue) => {
-    const result = evaluateTraceValue(value, undefined, () => undefined);
-    const integer = result && traceInteger(result.bits, result.signed);
-    if (integer !== undefined && Number.isSafeInteger(Number(integer))) return Number(integer);
-  };
-  let arrayBindingError: string | undefined;
   const parsed = parseAssertionExpression(expression, undefined, {
-    constantInteger,
+    constantInteger: constantLiveInteger,
     packedDimensions: name => shapeFor(name)?.dimensions,
-    unpackedRank: name => arrays.get(name)?.ranges.length,
-    bindUnpacked(name, indices) {
-      const array = arrays.get(name)!;
-      const constants = indices.map(constantInteger);
-      const member = array.members.get(constants.join(","));
-      if (array.consistent && member) return member.name;
-      let expected = 1;
-      for (const [axis, [left, right]] of array.ranges.entries()) {
-        const subscript = constants[axis];
-        if (subscript === undefined) expected *= Math.abs(left - right) + 1;
-        else if (subscript < Math.min(left, right) || subscript > Math.max(left, right)) expected = 0;
-      }
-      const available = [...array.members.values()].filter(member =>
-        constants.every((subscript, axis) => subscript === undefined || subscript === member.indices[axis]));
-      if (!array.consistent || available.length !== expected) {
-        arrayBindingError = "Sample every element for dynamic indexing of " + name + ", or select a sampled element by constant index.";
-        throw Error(arrayBindingError);
-      }
-      const selection = name + "[]" + selections.size;
-      selections.set(selection, { array, indices });
-      return selection;
-    },
+    unpackedRank: arrays.rank,
+    bindUnpacked: arrays.bind,
+    associativeKey: name => localWidths && Object.hasOwn(localWidths, name) ? undefined : arrays.associativeKey(name),
+    bindAssociative: arrays.bindAssociative,
   });
   if (!parsed || parsed.sampledCalls.size)
-    throw Error(arrayBindingError ?? "Use a side-effect-free SystemVerilog integral expression after sv:.");
+    throw Error(arrays.error() ?? "Use a side-effect-free SystemVerilog integral expression after sv:.");
   for (const { value } of parsed.operations) {
     if (value.op !== "bitSelect" && value.op !== "indexedPartSelect") continue;
     const name = parsed.operands[value.args[0]];
@@ -146,27 +103,17 @@ function systemVerilogCondition(
     (name): ((snapshot: LiveSnapshot, locals?: Record<string, string>) => TraceOperand) => {
       if (name === "$tick")
         return snapshot => ({ width: 64, signed: false, bits: BigInt(snapshot.tick).toString(2) });
-      const selection = selections.get(name);
+      const selection = arrays.selection(name);
       const local = localWidths !== undefined && Object.hasOwn(localWidths, name);
       if (!selection && !local && !Object.hasOwn(values, name))
         throw Error("Signal is not sampled: " + name);
-      const width = selection?.array.width ?? (local ? localWidths[name] : values[name].length);
+      const width = selection?.width ?? (local ? localWidths[name] : values[name].length);
       const shape = shapeFor(name);
       if (width < 1 || width > 4096)
         throw Error("SystemVerilog breakpoint operands must have 1–4096 bits.");
       return (snapshot, locals) => {
-        let sample = local ? locals?.[name] : snapshot.values[name];
-        if (selection) {
-          const results = selection.indices.map(index =>
-            evaluateTraceValue(index, undefined, id => operands[id](snapshot, locals)));
-          if (results.every(result => result !== undefined)) {
-            const indices = results.map(result => traceInteger(result.bits, result.signed));
-            const member = selection.array.members.get(indices.join(","));
-            sample = member === undefined
-              ? (shape?.unpacked?.twoState ? "0" : "x").repeat(width)
-              : snapshot.values[member.name];
-          }
-        }
+        const sample = local ? locals?.[name]
+          : arrays.read(name, snapshot.values, id => operands[id](snapshot, locals));
         return {
           width, signed: shape?.signed ?? false,
           range: shape?.dimensions ? [width - 1, 0] : shape?.range,
@@ -186,12 +133,13 @@ function debugCondition(
   localWidths?: Record<string, number>,
   localShapes?: Record<string, LocalOperandShape>,
   sampleShapes?: ReadonlyMap<string, LocalOperandShape>,
+  associative?: LiveAssociativeSamples,
 ): DebugCondition {
   if (expression.length > 4096)
     throw Error("Breakpoint expression is too long.");
   const normalized = expression.trimStart();
   if (normalized.startsWith("sv:"))
-    return systemVerilogCondition(normalized.slice(3), values, localWidths, localShapes, sampleShapes);
+    return systemVerilogCondition(normalized.slice(3), values, localWidths, localShapes, sampleShapes, associative);
   const terms = expression.split(/\s*&&\s*/).map((term): DebugCondition => {
     const match = /^\s*(\S+?)\s*(===|!==|==|!=|>=|<=|>|<)\s*(\S+)\s*$/.exec(
       term,
@@ -317,6 +265,11 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
   private stopReason = "entry";
   private source?: SourceMap;
   private verilatorShapes?: ReadonlyMap<string, LocalOperandShape>;
+
+  private sampledShapes(session: LiveTraceSession) {
+    const shapes = session.sampledDeclarationShapes();
+    return this.verilatorShapes ? new Map([...shapes, ...this.verilatorShapes]) : shapes;
+  }
   private sourceDirectory?: string;
   private executableDirectory?: string;
   private readonly resolvedSources = new Map<string, string>();
@@ -864,13 +817,13 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     const current = BigInt(snapshot.tick) * this.sampleScale;
     const periods = new Set<bigint>();
     const timeSlotEntry = session.status().capabilities.timeSlotEntryBreakpoints;
-    const shapes = this.verilatorShapes ?? session.sampledDeclarationShapes();
+    const shapes = this.sampledShapes(session);
     for (const entry of breakpoints) {
       const id = ++this.nextBreakpoint;
       if (entry.kind === "source") {
         await this.bindProjectSourceBreakpoint(session, entry, id);
       } else if (entry.kind === "signal") {
-        const condition = entry.condition ? systemVerilogCondition(entry.condition, snapshot.values, undefined, undefined, shapes) : undefined;
+        const condition = entry.condition ? systemVerilogCondition(entry.condition, snapshot.values, undefined, undefined, shapes, snapshot) : undefined;
         const value = Object.hasOwn(snapshot.values, entry.signal)
           ? snapshot.values[entry.signal]?.toLowerCase()
           : undefined;
@@ -895,7 +848,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         // A restored sample cannot satisfy an absolute stop earlier in the recording.
         // VCS also binds native absolute stops strictly after the current time.
         if (target < current || (session.backend === "vcs" && target === current)) continue;
-        const condition = entry.condition ? systemVerilogCondition(entry.condition, snapshot.values, undefined, undefined, shapes) : undefined;
+        const condition = entry.condition ? systemVerilogCondition(entry.condition, snapshot.values, undefined, undefined, shapes, snapshot) : undefined;
         if (target / this.sampleScale > (1n << 64n) - 1n)
           throw Error("Simulation breakpoint time exceeds the simulator's tick range.");
         if (condition && target % this.sampleScale)
@@ -951,7 +904,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     if (!sites.length && kind !== "assignment-entered")
       throw Error("No mapped assignment for the project source breakpoint at " + label);
     const values = session.status().snapshot?.values ?? {};
-    const shapes = this.verilatorShapes ?? session.sampledDeclarationShapes();
+    const shapes = this.sampledShapes(session);
     const interactive = session.status().capabilities.statementPause === "statement-entry";
     const predicates = new Map<string | undefined, DebugCondition>();
     try {
@@ -959,7 +912,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
         for (const site of sites.length ? sites : [undefined]) {
           const location = interactive && site ? this.source?.get(site.id) : undefined;
           predicates.set(site?.id, debugCondition("sv:" + point.condition, values, false,
-            location?.localWidths, location?.localShapes, shapes));
+            location?.localWidths, location?.localShapes, shapes, session.committedSnapshot()));
         }
       }
     } catch (error) {
@@ -1165,7 +1118,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
     const bound = new Map<string, DebugBinding>();
     const pending: number[] = [];
     const values = session.status().snapshot?.values ?? {};
-    const sampleShapes = this.verilatorShapes ?? session.sampledDeclarationShapes();
+    const sampleShapes = this.sampledShapes(session);
     const breakpoints = requested.map(
       ({ line, column, condition, hitCondition, logMessage }): Binding => {
         const id = ++this.nextBreakpoint;
@@ -1191,7 +1144,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
           const compile = (site?: string): DebugCondition => {
             const location = interactive && site ? this.source?.get(site) : undefined;
             return condition
-              ? debugCondition(condition, values, true, location?.localWidths, location?.localShapes, sampleShapes)
+              ? debugCondition(condition, values, true, location?.localWidths, location?.localShapes, sampleShapes, session.committedSnapshot())
               : () => true;
           };
           const predicates = sites?.length
@@ -1256,7 +1209,7 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
   private setSignalBreakpoints(args: Record<string, unknown>) {
     const session = this.requireSession();
     const values = session.status().snapshot?.values ?? {};
-    const sampleShapes = this.verilatorShapes ?? session.sampledDeclarationShapes();
+    const sampleShapes = this.sampledShapes(session);
     const requested = (args.breakpoints ?? []) as {
       name: string;
       condition?: string;
@@ -1267,9 +1220,9 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
       ({ name, condition, hitCondition }): Binding => {
         const id = ++this.nextBreakpoint;
         try {
-          const predicate = debugCondition(name, values, false, undefined, undefined, sampleShapes);
+          const predicate = debugCondition(name, values, false, undefined, undefined, sampleShapes, session.committedSnapshot());
           const extra = condition
-            ? debugCondition(condition, values, false, undefined, undefined, sampleShapes)
+            ? debugCondition(condition, values, false, undefined, undefined, sampleShapes, session.committedSnapshot())
             : () => true;
           const counter = debugHitCondition(hitCondition, !!this.replayCheckpoint);
           this.signalBindings.push({
@@ -1619,7 +1572,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
                 : {};
           this.respond(request, {
             variables: Object.entries(values ?? {}).map(([name, value]) => {
-              const deposit = args.variablesReference === 1 && snapshot?.depositSignals?.includes(name);
+              const deposit = args.variablesReference === 1 && snapshot?.depositSignals?.includes(name) &&
+                liveDepositElementPresent(snapshot, name);
               const force = args.variablesReference === 1 && snapshot?.forceSignals?.includes(name);
               const editableLocal = args.variablesReference === 3 && frameLocals?.editable?.includes(name);
               return {
@@ -1688,11 +1642,10 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
           const session = this.requireSession();
           if (args.sessionId !== session.id) throw Error("The live simulation changed. Reselect the signal before editing.");
           const legacy = request.command === "waveDepositSignal";
-          const snapshot = legacy
-            ? await session.depositSignal(args.signal, args.value, args.tick, args.editCount)
-            : await session.editSignal(args.mode, args.signal, args.value, args.tick, args.editCount, args.select,
+          const { snapshot, signal } = legacy
+            ? { snapshot: await session.depositSignal(args.signal, args.value, args.tick, args.editCount), signal: String(args.signal) }
+            : await session.editSignalWithTarget(args.mode, args.signal, args.value, args.tick, args.editCount, args.select,
               args.statementOrdinal);
-          const signal = String(args.signal);
           this.event("invalidated", { areas: ["variables"] });
           this.respond(request, { tick: snapshot.tick, value: snapshot.values[signal],
             ...(legacy ? {} : { forced: snapshot.forcedSignals?.includes(signal) ?? false }) });

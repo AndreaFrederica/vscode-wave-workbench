@@ -638,6 +638,7 @@ export class VcsDebugSession {
   private nativeThreads = new Set<number>();
   private watchedObjects = new Map<string, VcsObjectReference>();
   private watchedIntegralValues = new Map<string, VcsObjectReference>();
+  private watchedArrays = new Map<string, VcsArrayReference>();
   private objectReferences = new Map<number, VcsObjectReference>();
   private arrayReferences = new Map<number, VcsArrayReference>();
   private nextObjectReference = firstObjectReference;
@@ -1197,6 +1198,7 @@ export class VcsDebugSession {
     this.nativeThreads.clear();
     this.watchedObjects.clear();
     this.watchedIntegralValues.clear();
+    this.watchedArrays.clear();
     this.objectReferences.clear();
     this.arrayReferences.clear();
     this.objectBrowsePause++;
@@ -1989,10 +1991,10 @@ export class VcsDebugSession {
           }
         } else {
           const output = await this.call("arrayElements", { path: array.path, indices: indices.join(" ") });
-          const values = [...output.matchAll(/^WW_ARRAY ([0-9a-f]*):([0-9a-f]*)$/gm)];
+          const values = [...output.matchAll(/^WW_ARRAY ([0-9a-f]*):([0-9a-f]*):([01])$/gm)];
           for (const [position, index] of indices.entries()) {
             const name = "[" + index + "]";
-            const [, encodedValue, encodedPath] = values[position] ?? [];
+            const [, encodedValue, encodedPath, editable] = values[position] ?? [];
             const value = encodedValue === undefined ? "Unavailable" : Buffer.from(encodedValue, "hex").toString("utf8");
             const element = array.path + name;
             const objectPath = encodedPath ? Buffer.from(encodedPath, "hex").toString("utf8") : undefined;
@@ -2001,6 +2003,8 @@ export class VcsDebugSession {
             variables.push({
               ...this.objectVariable(name, value, path, array.thread, array.frame),
               evaluateName: path ?? element,
+              ...(editable === "1" && (!array.frame || this.isActiveFrame(array.frame))
+                ? { __vscodeVariableMenuContext: "waveVcsEditableMember" } : {}),
             });
           }
         }
@@ -2769,7 +2773,8 @@ export class VcsDebugSession {
       const variable = this.objectVariable(
         name, value, inspectable === "1" ? memberPath : undefined, object.thread, object.frame,
       );
-      const editable = memberPath && inspectable === "0" && (/^'b[01xz]+$/i.test(value) ||
+      const editable = memberPath && inspectable === "0" && (!object.frame || this.isActiveFrame(object.frame)) &&
+        (/^'b[01xz]+$/i.test(value) ||
         /^ENUM\s|^BASE \{\} (?:real|shortreal|realtime|string)$/.test(type));
       return [{
         type: memberPath ? (editable ? "VCS editable member · " : "VCS member · ") + type : type,
@@ -2791,6 +2796,7 @@ export class VcsDebugSession {
   private async evaluateWatch(expression: string, frameId: unknown) {
     this.watchedObjects.delete(expression);
     this.watchedIntegralValues.delete(expression);
+    this.watchedArrays.delete(expression);
     const frame = this.frames[Number(frameId) - 1];
     const thread = this.currentThread;
 
@@ -2830,13 +2836,14 @@ export class VcsDebugSession {
           ? this.readSelectedFrame(frame, selectedThread, readType) : readType()).catch(() => ""))?.[1]
       : undefined;
     const dimensions = type ? vcsArrayDimensions(type) : [];
-    if (dimensions.length) return {
-      result, type: "VCS array",
-      ...this.arrayReference({
+    if (dimensions.length) {
+      const array = {
         path: valuePath, dimensions, thread: selectedThread ?? this.currentThread,
         frame: selectedThread === undefined ? undefined : frame,
-      }),
-    };
+      };
+      this.watchedArrays.set(expression, array);
+      return { result, type: "VCS array", ...this.arrayReference(array) };
+    }
     if (frame && selectedThread !== undefined && result.startsWith("(") && result !== "()") {
       if (type?.startsWith("CLASS ")) {
         const variablesReference = this.objectReference(expression, selectedThread, undefined, frame);
@@ -2860,8 +2867,11 @@ export class VcsDebugSession {
       throw Error("The simulation moved. Reselect the VCS variable before changing its value.");
     const expression = typeof args.watchExpression === "string" ? args.watchExpression.trim() : undefined;
     const watchParent = typeof args.watchParent === "string" ? args.watchParent.trim() : undefined;
+    const parentReference = Number(args.parentReference);
+    const array = expression ? undefined : this.arrayReferences.get(parentReference) ??
+      (watchParent ? this.watchedArrays.get(watchParent) : undefined);
     let reference = expression ? this.watchedIntegralValues.get(expression)
-      : watchParent ? this.watchedObjects.get(watchParent) : this.objectReferences.get(Number(args.parentReference));
+      : array ?? (watchParent ? this.watchedObjects.get(watchParent) : this.objectReferences.get(parentReference));
     let path = expression ? reference?.path : args.memberPath;
     if (!reference && !expression && typeof path === "string" && /^[A-Za-z_$][\w$]*$/.test(path)) {
       const frame = this.frames[Number(args.parentReference) - 3];
@@ -2871,11 +2881,23 @@ export class VcsDebugSession {
         reference = { path: "", thread: thread ?? this.currentThread, frame: thread === undefined ? undefined : frame };
       }
     }
-    if (!reference || typeof path !== "string" || !isVcsReadPath(path) ||
-        (!expression && reference.path && !path.startsWith(reference.path + ".")))
+    if (!reference || typeof path !== "string" || !isVcsReadPath(path))
       throw Error("Reselect an editable VCS variable or class member at the current pause.");
+    if (array) {
+      const index = path.startsWith(array.path) && /^\[(-?\d+)\]$/.exec(path.slice(array.path.length));
+      const subscript = index ? Number(index[1]) : NaN;
+      const [{ first, last }] = array.dimensions;
+      if (array.dimensions.length !== 1 || !Number.isSafeInteger(subscript) ||
+          subscript < Math.min(first, last) || subscript > Math.max(first, last))
+        throw Error("Select an individual element within this VCS array.");
+    } else if (!expression && reference.path && !path.startsWith(reference.path + ".")) {
+      throw Error("Reselect an editable VCS variable or class member at the current pause.");
+    }
     const target = path;
     const { frame, thread } = reference;
+    // UCLI reads through an attached frame, but Force/Deposit resolves relative paths in the active frame.
+    if (frame && !this.isActiveFrame(frame))
+      throw Error("VCS Deposit requires the active execution frame.");
     // A Watch expression can be evaluated in a different stack frame while the input box is open.
     const binding = JSON.stringify([target, thread, frame?.native, frame?.name, frame?.file]);
     if (args.binding !== undefined && args.binding !== binding)
@@ -2917,7 +2939,6 @@ export class VcsDebugSession {
         this.recordForwardFields = false;
       }
     };
-    if (reference.frame) return this.readSelectedFrame(reference.frame, reference.thread, perform);
     await this.selectActiveFrame();
     return perform();
   }
@@ -3056,7 +3077,8 @@ export class VcsDebugSession {
             };
             const path = variable?.type.startsWith("CLASS ") ? variable.path : undefined;
             if (frame && !path && /^[A-Za-z_$][\w$]*$/.test(name) && /^'b[01xz]+$/i.test(value)) return {
-              name, value, evaluateName: name, variablesReference: 0, __vscodeVariableMenuContext: "waveVcsIntegralLocal",
+              name, value, evaluateName: name, variablesReference: 0,
+              ...(this.isActiveFrame(frame) && { __vscodeVariableMenuContext: "waveVcsIntegralLocal" }),
             };
             return this.objectVariable(name, value, path, thread, selection);
           }),

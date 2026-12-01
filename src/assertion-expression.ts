@@ -24,7 +24,7 @@ const hierarchicalIdentifier = /(?:[A-Za-z_$][\w$]*(?:\[-?\d+\])?\.)*[A-Za-z_$][
 const identifier = new RegExp("^" + hierarchicalIdentifier.source + "$");
 const tokens = new RegExp(
   /\s+|#[+-]?\d+(?:\.\d+)?[A-Za-z]*(?=\s)|\d[\d_]*'[sS]?[bBoOdDhH][0-9A-Fa-f_xXzZ?]+|'[01xXzZ]|\d[\d_]*/.source +
-    "|" + hierarchicalIdentifier.source + "|" +
+    "|" + hierarchicalIdentifier.source + "|" + /"(?:[^"\\\r\n]|\\[^\r\n])*"/.source + "|" +
     /&&&|\|->|\|=>|===|!==|==\?|!=\?|>>>|<<<|\*\*|--|\+\+|[+-]:|~&|~\||\^~|~\^|==|!=|<=|>=|<<|>>|&&|\|\||[()[\]!~+&|^<>*/%,@?:{}\-]/.source,
   "gy",
 );
@@ -75,6 +75,8 @@ export function parseAssertionExpression(text: string, timing?: {
   packedDimensions(name: string): [number, number][] | undefined;
   unpackedRank?(name: string): number | undefined;
   bindUnpacked?(name: string, indices: AssignmentValue[]): string;
+  associativeKey?(name: string): "string" | "integer" | undefined;
+  bindAssociative?(name: string, key: string | AssignmentValue): string;
 }) {
   if (text.length > 4096) return;
   const parts: { text: string; start: number; end: number }[] = [];
@@ -180,8 +182,16 @@ export function parseAssertionExpression(text: string, timing?: {
     if (identifier.test(part.text)) {
       let name = timing ? timing.operand(part.text, delay) : part.text;
       let operandEnd = part.end;
+      const keyType = breakpoint?.associativeKey?.(name);
       const unpackedRank = breakpoint?.unpackedRank?.(name);
-      if (unpackedRank) {
+      if (keyType) {
+        if (parts[cursor++]?.text !== "[") throw Error("Expected an associative key");
+        const key = keyType === "string" ? parts[cursor++]?.text : expression(delay).value;
+        const closing = parts[cursor++];
+        if (key === undefined || closing?.text !== "]") throw Error("Expected an associative key");
+        name = breakpoint!.bindAssociative!(name, key);
+        operandEnd = closing.end;
+      } else if (unpackedRank) {
         const indices: AssignmentValue[] = [];
         for (let axis = 0; axis < unpackedRank; axis++) {
           if (parts[cursor++]?.text !== "[") throw Error("Expected an unpacked subscript");

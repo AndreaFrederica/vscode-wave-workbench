@@ -7544,7 +7544,7 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 
 - [x] **使用多维 HDL 坐标编辑 packed 信号。** 声明各维边界后支持选择外层元素、内层位和切片，处理升降序、负下标以及从采样信号或局部变量计算的下标。反向回放保留解析后的路径。定向测试核对超界、逆序、在表达式中读取多维 packed 位和回放。
 - [x] **对照真实仿真器和桌面。** 原版 Verdi/VCS 与 Verilator 5.054 对 `[1:0][-1:0]` 夹具执行同一组 Deposit，回读均为 `0000 → 1000 → 1100 → 1101 → 1001`，槽末下游值相同。VNC 以标准 `launch.json` 执行四次写入，并验证反向回到原语句仍为 `1001`。
-- [ ] **剩余验收。** 本批真实仿真器对照覆盖槽内 Deposit。多维 Force/Release 的仿真器对照见批次 867。unpacked 数组编辑和执行时重新绑定仍待验收。
+- [ ] **剩余验收。** 本批真实仿真器对照覆盖槽内 Deposit。多维 Force/Release 的对照见批次 867，VCS unpacked 数组元素编辑见批次 868。执行时重新绑定仍待验收。
 
 类型检查和构建通过。集中 Node 回归 292 项通过、552 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-mda-edit-866` 的 `compared.log`、`verdi/oracle.log`、`vcs/run/oracle.log`、`desktop/steps.json`、`focused.log`、`node.log`、`playwright.log` 和 `soc.log`。
 
@@ -7552,6 +7552,66 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 
 - [x] **多维 packed Force/Release 仿真器对照。** 用声明为 `[1:0][-1:0]` 的端口驱动原始 OpenTitan 仲裁器。Verilator 5.040、5.054 和原版 Verdi/VCS T-2022.06-SP2 的八组请求与 grant 回读一致。对照覆盖外层元素、由有符号采样下标选中的内层位、跨槽保持、单个位释放及整行释放。原版在 Release 后推进 1 ps 再采样下游 grant，给组合逻辑留出重新求值时间。
 - [x] **定向验证部分强制和反向恢复。** DAP 测试覆盖未强制位的 Deposit、定时 Release，以及 Verilator 5.040 在活动强制下的检查点恢复和反向回放。5.054 的在线夹具通过，持久检查点受批次 856 所述编译限制。
-- [ ] **剩余验收。** 本批的 VNC 标准启动配置复验和集中回归待做。
+- [x] **标准启动配置桌面复验。** VNC 验证选择外层元素、解析负的有符号下标、部分释放时 grant 由 `0001` 变为 `1000`，以及反向回到活动 Force 后恢复请求值 `0001`。
 
-证据见 `/tmp/ww-live-packed-force-867` 的 `compared.log`、`verdi/oracle.log`、`vcs/run/oracle.log` 和 `focused.log`。
+类型检查和构建通过。集中 Node 回归 292 项通过、552 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-packed-force-867` 的 `compared.log`、`verdi/oracle.log`、`vcs/run/oracle.log`、`focused.log`、`desktop/steps.json`、`desktop/partial-release.png`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 868
+
+- [x] **VCS unpacked 数组元素 Deposit。** VCS 变量树将可读的整型叶元素标记为可编辑。适配器验证所选父数组、元素下标、暂停位置和栈帧绑定，执行原生 Deposit 并回读。在 Watch 的一维数组里复用当前表达式绑定，在多维数组里复用展开行的引用。拒绝越界、跨行、数组中间节点和过期选择。
+- [x] **核对原版叶元素修改。** Verdi/VCS T-2022.06-SP2 中，`words[-1][3]` 由 `00010010` 变为 `00010111`，邻元素仍为 `01000111`。Workbench 的 DAP 定向测试及标准 `launch.json` 桌面命令调用复现该值和下游结果。更晚的时钟边沿覆盖 Deposit。原版也支持叶元素 Force、packed 位 Force 和部分 Release。过程变量在释放后保持末值，至下次 RTL 赋值更新。原版 UCLI 对中间行 `words[-1]` 返回对象不可用。
+- [x] **验证 Verilator 原生二维数组写入。** 5.054 通过生成模型的元素值和强制掩码执行相同步骤，三个下游输出的七组结果与 VCS 一致。夹具在释放过程变量的对应位时保留其末值。5.040 为该模型生成依赖 `VlUnpacked` 按位运算的 C++，编译失败。
+- [ ] **剩余验收。** VNC 自动化显示 Watch 菜单项，点击未触发扩展命令。使用同一 Watch 叶元素的参数通过命令调用后，输入框、写入和回读均通过。命令面板入口已在批次 870 验证，Watch 菜单派发仍待复验。Verilator 在线和检查点结果见批次 869。
+
+类型检查和构建通过。最终 Node 回归 294 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-unpacked-868` 的 `fixture-oracle/vcs/oracle.log`、`fixture-oracle/verdi/oracle.log`、`focused-final.log`、`desktop/desktop.json`、`desktop/deposited.png`、`5040/compile.log`、`5054/oracle.log`、`node-final.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 869
+
+- [x] **Verilator 定长 unpacked 数组的元素编辑。** 可在暂停后选择数组和逐维下标，再选取元素内的 packed 位或切片。Workbench 读取有符号采样值，校验数组和元素的声明边界，并将对应的 HDL 叶路径交给仿真器。定时编辑保存提交时解析的叶路径，后续下标信号的变化不会改变目标。
+- [x] **对照原版语义并验证桌面。** 二维数组 `[-1:0][3:2]` 的三个输出，在 Workbench 和原版 Verdi/VCS 的七组读值一致。标准 `launch.json` 验证了动态行选择、位段 Deposit、元素 Force、部分 Release 和下一次 RTL 写入覆盖。过程变量在释放时保留被释放位的末值。
+- [x] **保存并回放数组 Deposit。** Verilator 5.054 的可保存夹具在新进程中恢复检查点，按原始数组坐标执行定时 Deposit。VNC 反向回到定时写入处，读到相同值。定向测试还覆盖漏填维度、整数越界及试图对 unpacked 维做切片。
+- [ ] **仿真器限制与剩余范围。** 5.054 的原生 forceable 数组可在线 Force 和 Release，`--savable` 所生成的 C++ 缺少 `VlForceVec` 的读写运算符。已验证的持久检查点为 Deposit 模型。原版对执行时绑定的探测见批次 870，槽内定长数组 Deposit 见批次 871。动态容器仍待核查。
+
+类型检查和构建通过。集中 Node 回归 295 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。最终构建额外复验了越界整数和原版读值。证据见 `/tmp/ww-live-unpacked-869` 的 `compared.log`、`focused-final.log`、`desktop/steps.json`、`desktop/run-key.log`、`force-savable/build.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 870
+
+- [x] **编辑目标的下标可读取采样数组。** Verilator 编辑复用断点条件的 unpacked 叶元素读取和声明校验。例如 `[TOP.row][2 + TOP.words[TOP.row][3][1]][2:0]` 从暂停快照算出元素和位段。真实模型覆盖立即 Deposit、定时编辑、越界读取产生 X 时拒绝写入，以及从检查点回放。VNC 验证了命令输入和回放读值。
+- [x] **核对定时操作的目标绑定。** 本机 Verdi/VCS T-2022.06-SP2 的 `force` 拒绝动态 unpacked 下标、带算术的 unpacked 下标和动态 packed 下标，均返回 `UCLI-FORCE-OBJ-NOT-FOUND`。用当时的采样值解析固定叶路径后，原版和 Workbench 都编辑提交时选定的 `words[-1][3]`。下标在执行前变动时，4、5、7 ns 的两个输出仍逐项一致。原版对照分别通过 Verdi GUI 的 `-play` 和 VCS UCLI 执行。
+- [x] **从命令面板 Deposit VCS 数组元素。** 暂停会话后输入完整 HDL 叶路径，Workbench 先读取该元素再显示字面量输入。标准 `launch.json` 的 VNC 验证修改 `words[-1][3]` 至 `00010111`，邻元素仍为 `01000111`。
+- [ ] **剩余验收。** VCS Watch 右键菜单在桌面自动化中仍未发出扩展请求。定时操作的原版探测覆盖本机版本、整数数据和定长数组。槽内定长数组 Deposit 见批次 871。动态容器仍待核查。
+
+类型检查和构建通过。集中 Node 回归 295 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-edit-870` 的 `compared.log`、`vcs/evidence.log`、`verdi/evidence.log`、`focused-final.log`、`vcs-desktop/desktop.json`、`verilator-desktop/steps.json`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 871
+
+- [x] **Verilator 槽内定长数组 Deposit。** 二维数组 `[-1:0][3:2]` 的叶元素通过 DPI 探针开放写入。第一个语句使用当前任务的有符号 `local_index` 写入元素，第二个语句读取该元素的一位来计算下一次写入位置。VNC 使用标准 `launch.json` 完成三次写入，再反向回到同一 tick 的两个语句停点。
+- [x] **原版对照和反向绑定校验。** Verdi GUI、VCS UCLI 和 Workbench 的五组数组元素和下游读值逐项相同。反向回到第一个语句时两个元素为 `1010 / 0000`，回到第二个语句时为 `1011 / 0101`。回放在重放 Deposit 前核对元素目录、packed 位序和采样声明。定向测试模拟读取值相同但声明位序变化的候选进程，Workbench 拒绝其写入并保留原会话。
+- [x] **防止 VCS 跨线程写错对象。** 本机 Verdi/VCS T-2022.06-SP2 附着到线程 3 后，读取返回线程 3 的类成员，原生 Deposit 却把同名动态数组、队列和关联数组元素写入活动线程 4。该构建的 `-frame_id` 被命令行拒绝，按相对对象路径发起的对象身份探测在两个线程都返回同一活动对象。Workbench 拒绝非活动帧的 Deposit，定向测试确认被拒绝的请求未改动活动线程。活动帧的动态数组、队列和关联数组元素可正常写入和回读。
+- [ ] **剩余范围。** 槽内数组 Force/Release、Verilator 动态容器、自动探针写入、VCS 非活动帧的精确写入和直接保存槽内检查点仍待核查。当前使用槽末检查点回放到指定语句。
+
+类型检查和构建通过。槽内批次集中 Node 回归 295 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。加入 VCS 的帧保护后复验了 4 项定向测试。证据见 `/tmp/ww-live-statement-array-871` 的 `desktop/steps.json`、`desktop/array-deposit.png`、`vcs/run/oracle.log`、`verdi/oracle.log`、`focused-both.log`、`dynamic-probe/inactive.log`、`dynamic-probe/verdi/inactive.log`、`dynamic-probe/frames.log` 和 `dynamic-probe/binding.log`。
+
+### 长期对齐批次 872
+
+- [x] **Verilator 动态数组和队列的元素 Deposit。** harness 提供已采集的元素路径、packed 位序和容器长度。Workbench 在编辑时校验当前下标，容器缩短或删除后撤下对应入口，扩展后重新开放。标准 `launch.json` 的 VNC 验证创建、写入、缩短、扩展、删除和反向恢复。Verdi GUI、VCS UCLI 和 Workbench 的六组元素及下游结果一致。
+- [x] **定时编辑和检查点恢复。** 计划保存固定下标。在开始执行该时间槽前有该下标时应用 Deposit。缺席时跳过该次操作，后续计划照常执行。4 ns 缺席、6 ns 重新出现，以及与容器更新同 tick 的两组矩阵分别与 VCS 一致。VNC 验证了定时执行与反向回放。定向测试在元素缺席时保存检查点，新进程能恢复仍待执行的计划。
+- [ ] **版本边界。** Verilator 5.054 的 `--savable` 生成代码缺少 `VlQueue` 序列化，本批用夹具专用实现保存并恢复两种容器。VCS T-2022.06-SP2 接受这些元素的定时 Deposit，试探动态数组元素持续 Force 时报告 `UCLI-FORCE-ERR-CAP`。关联数组见批次 873。槽内动态容器和原生持续 Force 仍待核查。
+
+即时编辑的集中 Node 回归 296 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。定时编辑追加了类型检查、构建、定向测试和桌面对照。证据见 `/tmp/ww-live-collection-872` 的 `desktop/steps.json`、`desktop/timed.json`、`vcs/oracle.log`、`verdi/oracle.log`、`compared-timed.log`、`focused-timed.log` 和 `model/native-savable.log`。
+
+### 长期对齐批次 873
+
+- [x] **Verilator 关联数组整数键和字符串键 Deposit。** harness 在 `depositAssociative` 中登记已采集的元素及各自的存在位。Workbench 支持整数表达式或带引号的字符串键，并可选择元素内的 packed 位段。读值对照覆盖负键 `-3` 和包含点号、空格、方括号的字符串键 `"a.b x]"`。
+- [x] **键删除、重建和反向回放。** VNC 使用标准 `launch.json` 验证即时写入、定时写入和反向恢复。键缺席时跳过该次定时 Deposit，重建后仍可执行之后的计划。定向测试从键缺席时保存的检查点恢复计划。Workbench、VCS UCLI 与 Verdi GUI 的五组键值一致。VCS 对本夹具字符串键的 packed 位段形式返回 `UCLI-FORCE-OBJ-NOT-FOUND`，原版对照使用等价的整元素 Deposit。
+- [ ] **剩余范围。** 已验证槽末、已登记的键、整元素与 packed 位段 Deposit。用关联读值作为断点表达式操作数见批次 874。Verilator 的运行中按需登记新键、槽内动态容器与持续 Force 仍待核查。
+
+集中 Node 回归 296 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。最终构建通过类型检查并复验关联键。证据见 `/tmp/ww-live-assoc-873` 的 `desktop/steps.json`、`desktop/associative.png`、`vcs/oracle.log`、`verdi/oracle.log`、`focused-final.log`、`node.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 874
+
+- [x] **Verilator 关联数组断点表达式。** `sv:` 条件可读取带引号的字符串键、采样整数表达式计算的键以及元素的 packed 位段。未登记的常量键无法绑定。动态下标指向未登记的键时返回 X。已登记但当时缺席的键，可由 harness 提供符合 HDL 声明的默认值。
+- [x] **原版对照和反向继续。** VCS 的 HDL 读取在 1、3、5 ns 分别得到 `129 / 66`、`0 / 0` 和 `25 / 40`。Workbench 在标准 `launch.json` 会话中用同一断点命中这三个时间点，反向继续从 5 ns 回到 3 ns。Verdi GUI 和 VCS UCLI 的直接 `stop -condition` 对本夹具两个关联路径均返回对象未找到。
+- [ ] **剩余范围。** 已验证槽末断点、已登记的整数键和字符串字面量。字符串变量键、未登记键的在线获取和槽内动态容器仍待核查。
+
+类型检查和构建通过。集中 Node 回归 297 项通过、551 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-assoc-break-874` 的 `desktop/steps.json`、`desktop/breakpoint.png`、`vcs/sampled/simulation.log`、`vcs/oracle.log`、`verdi/oracle.log`、`focused-final.log`、`node.log`、`playwright.log` 和 `soc.log`。
