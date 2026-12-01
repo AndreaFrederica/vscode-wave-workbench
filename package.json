@@ -769,6 +769,10 @@
         "title": "Wave Workbench: Inspect Clock Domains with SDC…"
       },
       {
+        "command": "waveWorkbench.inspectClockCrossingAtCursor",
+        "title": "Wave Workbench: Inspect Clock Crossing at Cursor…"
+      },
+      {
         "command": "waveWorkbench.inspectFsm",
         "title": "Wave Workbench: Inspect State Machine…"
       },

@@ -5,6 +5,7 @@ import {
   isPortIndex,
   isStaticBudgetStop,
   packedStructPorts,
+  traceSignalScope,
   type GuardExpression,
   type AssignmentValue,
   type VideTrace,
@@ -1594,7 +1595,23 @@ export type TemporalLimits = {
   edges?: number;
   gaps?: number;
   changeOrder?: number;
+  clockSample?: readonly { clock: string; edge: "rising" | "falling" }[];
 };
+
+export function matchesObservedClockTrigger(
+  signals: VideTrace["signals"],
+  triggers: ReturnType<typeof observeTrigger>[],
+  clocks: NonNullable<TemporalLimits["clockSample"]>,
+) {
+  return triggers.some(({ signal, edge, match, multipleSamplesAtTick }) => {
+    if (!match || multipleSamplesAtTick) return false;
+    const declaration = signals.find(({ id }) => id === signal);
+    if (!declaration) return false;
+    const scope = traceSignalScope(declaration);
+    const path = scope ? scope + "." + declaration.name : declaration.name;
+    return clocks.some(trigger => trigger.clock === path && trigger.edge === edge);
+  });
+}
 
 export function buildTemporalTrace(
   trace: VideTrace,
@@ -1801,6 +1818,7 @@ export function buildTemporalTrace(
     waitResumeSample?: true;
     executionOnly?: true;
     sameValueWrite?: true;
+    inferredClockSample?: true;
     recordedRhsCombinations?: { signal: number; bits: string }[][];
     valueChangeOrdinal?: number;
     restoredFromCallbacks?: true;
@@ -2109,7 +2127,21 @@ export function buildTemporalTrace(
     valueAtStableTick(rootView, cursorWrite.tick) === cursorWrite.value
       ? cursorWrite
       : undefined;
-  if (root.status === "noObservedChange" && !heldWrite) {
+  // A clock edge, stable operands and a unique eligible writer can explain a
+  // sample even when the destination did not generate a waveform transition.
+  const cursorSample = limits?.clockSample?.length && limits.changeOrder === undefined &&
+    !heldWrite && rootView && (!rootView.projected || rootView.bit !== undefined) &&
+    evidence.historyEnd === evidence.tick && rootChanges.at(-1)?.tick !== evidence.tick
+    ? traceCursorWriters(trace, evidence) : undefined;
+  const eligible = cursorSample?.candidates.filter(candidate => candidate.status !== "contradictedByObservations");
+  const sampleWriter = eligible?.length === 1 ? eligible[0] : undefined;
+  const inferredSample = cursorSample?.candidateStatus === "sameValueWritePossible" &&
+    sampleWriter?.status === "consistentWithObservations" && sampleWriter.value?.match === true &&
+    (rootView?.projected || sampleWriter.value.expected.length === cursorSample.value.length) &&
+    trace.assignments[sampleWriter.assignment]?.kind === "nonblocking" &&
+    matchesObservedClockTrigger(trace.signals, sampleWriter.triggers, limits?.clockSample ?? [])
+    ? cursorSample : undefined;
+  if (root.status === "noObservedChange" && !heldWrite && !inferredSample) {
     recordMissing(trace.root, rootView?.bit, evidence.tick, rootView);
     return graph();
   }
@@ -2139,6 +2171,8 @@ export function buildTemporalTrace(
               : "sample"
           : event.initialSample
             ? "initial"
+            : event.inferredClockSample
+              ? "clock-sample"
             : (event.orderAtTick ?? ""))
     );
   }
@@ -2183,7 +2217,16 @@ export function buildTemporalTrace(
       rootNodes.push(id);
     }
   }
-  for (const { tick, value, orderAtTick, initialSample } of heldWrite
+  if (inferredSample) {
+    const id = add(trace.root, {
+      tick: inferredSample.tick,
+      value: inferredSample.value,
+      bit: rootView?.bit,
+      inferredClockSample: true,
+    });
+    if (id !== undefined) rootNodes.push(id);
+  }
+  for (const { tick, value, orderAtTick, initialSample } of heldWrite || inferredSample
     ? []
     : [...requestedChanges].reverse()) {
     const id = add(trace.root, {
@@ -2249,7 +2292,9 @@ export function buildTemporalTrace(
       event.recordedWriter = attribution;
     }
     const traceCandidates =
-      target < rootNodes.length && !event.executionOnly
+      event.inferredClockSample
+        ? { candidates: [sampleWriter!] }
+        : target < rootNodes.length && !event.executionOnly
         ? root
         : candidatesAt(
             byTarget.get(event.signal) ?? [],
@@ -2261,7 +2306,7 @@ export function buildTemporalTrace(
     let candidates = traceCandidates.candidates.filter(
       ({ status, value }) =>
         status !== "contradictedByObservations" &&
-        value?.targetChanged !== false,
+        (event.inferredClockSample || value?.targetChanged !== false),
     );
     if (event.initialSample) {
       const initializers = candidates.flatMap(({ assignment, value }) =>

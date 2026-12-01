@@ -80,6 +80,11 @@ export function createAnalysisContext<V extends AnalysisView>(
         undefined,
         limits,
       );
+    if (limits?.clockSample?.length && limits.changeOrder === undefined && historyStart === "auto") {
+      const atCursor = await context(await observations(tick));
+      const point = atCursor.context.temporalTrace?.nodes[0];
+      if (point?.signal === trace.root && (point.tick === tick || point.sameValueWrite)) return atCursor;
+    }
     const evidence = await observations();
     const replayAfterHistory =
       historyStart === "auto" &&

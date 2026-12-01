@@ -35,6 +35,7 @@ import {
   type StaticWalk,
 } from "./rtl-static-continuations";
 import { staticGraphSnapshot } from "./rtl-trace-graph-page";
+import type { TemporalLimits } from "./rtl-trace-candidates";
 import { executionReport } from "./rtl-execution";
 import { mermaidOutput } from "./trace-mermaid";
 import { readTraceBuildManifest } from "./rtl-build-verification";
@@ -189,6 +190,7 @@ export function createTraceTool<V extends AnalysisView>(
       edges: args.maxTemporalEdges as number | undefined,
       gaps: args.maxTemporalGaps as number | undefined,
       changeOrder: args.changeOrder as number | undefined,
+      clockSample: args.clockSample as TemporalLimits["clockSample"],
     };
     let result = await traceWaveSignal(
       viewer,

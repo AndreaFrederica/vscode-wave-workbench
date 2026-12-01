@@ -44,6 +44,9 @@ import { firstUnknown } from "./wave-trace-unknown";
 import { appendUnknownTraceSummary, type UnknownContinuation, type UnknownFanin, type UnknownTraceSummary } from "./wave-analysis-tools";
 import { xCauseReasonLabel, type contentionByTimeRange, type XCausePage } from "./wave-x-causes";
 import type { applyClockSdc } from "./wave-clock-sdc";
+import { clockObservationSignal, destinationClockEdges, observeClockCrossings, type ClockTrace } from "./wave-clock-observation";
+import { findSignal } from "./signal-lookup";
+import { tracePackedSelection } from "./rtl-trace-observations";
 import { addDirectFanin, editWaveView } from "./wave-view-tools";
 
 import { inspectStateMachine } from "./wave-fsm";
@@ -2422,7 +2425,14 @@ export function registerWaveCommands(
       }))?.[0];
       if (sdc) await vscode.commands.executeCommand("waveWorkbench.inspectClockDomains", sdc);
     },
-    inspectClockDomains: async (sdc?: vscode.Uri) => {
+    inspectClockCrossingAtCursor: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform first.");
+      const { cursorA } = await viewer.ui("clipContext") as { cursorA: WaveTick };
+      if (getCurrent() !== viewer || viewer.disposed) return;
+      await vscode.commands.executeCommand("waveWorkbench.inspectClockDomains", undefined, String(cursorA));
+    },
+    inspectClockDomains: async (sdc?: vscode.Uri, observationTick?: string) => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open a waveform first.");
       const result = await vscode.window.withProgress(
@@ -2521,16 +2531,79 @@ export function registerWaveCommands(
                 [...path, ...(synchronizer?.stages.slice(1) ?? [])].join(" → "),
               ].join(" · "),
               member: memberBySignal.get(destination),
+              crossing: { source, destination },
             })),
           ...[...members.values()].map((member) => ({
             label: member.signal,
             description: "Register signal",
             detail: member.location.uri,
             member,
+            crossing: undefined,
           })),
         ],
         { title: domain.label, matchOnDetail: true, matchOnDescription: true },
       );
+      if (observationTick !== undefined && target?.crossing) {
+        const { destination, source } = target.crossing;
+        const signal = await findSignal(viewer.backend, destination, ".").catch(error => {
+          if (!String(error).includes("Dumped signal not found:")) throw error;
+          return undefined;
+        });
+        let bit: number | undefined;
+        if (signal?.supported && !signal.real && !signal.text && signal.width > 1) {
+          const [left, right] = tracePackedSelection(signal).range ?? [signal.width - 1, 0];
+          const input = await vscode.window.showInputBox({
+            title: "Clock crossing destination bit",
+            prompt: destination + "[" + left + ":" + right + "] · Leave empty to inspect the entire register",
+            validateInput: value => {
+              const index = Number(value);
+              if (value.trim() && (!/^-?\d+$/.test(value.trim()) || !Number.isSafeInteger(index) ||
+                  index < Math.min(left, right) || index > Math.max(left, right)))
+                return "Enter an HDL bit index within the declared range.";
+            },
+          });
+          if (input === undefined || viewer.disposed) return;
+          if (input.trim()) bit = Number(input);
+        }
+        const observation = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: "Tracing clock crossing", cancellable: true },
+          async (_progress, token) => {
+            const controller = new AbortController();
+            const subscription = token.onCancellationRequested(() => controller.abort());
+            try {
+              const trace = await traceContext(viewer, {
+                signal: clockObservationSignal(destination, bit), tick: observationTick, historyStart: "auto", output: "trace",
+                clockSample: destinationClockEdges(result, destination),
+              }, controller.signal) as ClockTrace;
+              return observeClockCrossings(result, destination, source, trace, controller.signal);
+            } finally {
+              subscription.dispose();
+            }
+          },
+        );
+        if (viewer.disposed) return;
+        const status = {
+          consistentWithObservations: "Consistent with waveform observations",
+          possible: "Possible path with incomplete evidence",
+          unobserved: "No path in the observed trace",
+        };
+        const selected = await vscode.window.showQuickPick(observation.crossings.map(crossing => ({
+          label: observation.heldAtClockEdge ? "Destination held at this clock edge" : status[crossing.status],
+          description: source + " → " + (bit === undefined ? destination : destination + "[" + bit + "]"),
+          detail: "Cursor " + observationTick +
+            (observation.destinationPoint
+              ? (observation.destinationPoint.sampling === "inferredClockEdge"
+                ? " · Same-value sample inferred at "
+                : observation.destinationPoint.sampling === "recordedSameValueWrite"
+                  ? " · Same-value write recorded at " : " · Destination observed at ") + observation.destinationPoint.tick
+              : "") +
+            ("witness" in crossing && crossing.witness
+              ? " · " + crossing.witness.map(point =>
+                point.signal + (point.bit === undefined ? "" : "[" + point.bit + "]") + " @" + point.tick).join(" → ")
+              : ""),
+        })), { title: "Clock crossing observation", matchOnDetail: true });
+        if (!selected) return;
+      }
       if (!target?.member) return;
       const { location } = target.member;
       const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(location.uri));

@@ -8035,3 +8035,54 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **剩余验收。** 正向比较中，首笔容差配对后遇到两笔待测侧缺口的用例，在阈值 1 和 2 时仍有差异。批次 802 的四项原版表头行为仍待核对。此版本已通过类型检查和构建，集中回归及桌面复验待补。
 
 证据见 `/tmp/ww-transaction-end-gap-926` 的 `trial.log`、`trial-802.log` 和 `trial-806.log`。
+
+### 长期对齐批次 927
+
+- [x] **容差配对后的停止位置。** 基准首笔单独出现、随后容差配对、待测侧紧接两笔单独事务时，阈值 1 和 2 都保留第二次恢复的配对，余下事务按侧列为未比较。阈值 3 完成扫描。真实 VS Code 桌面显示阈值 1 时已比较 5/7 行，升至 3 后显示末尾 61 ns 的待测侧事务。
+- [x] **原版与历史矩阵。** Verdi T-2022.06-SP2 分进程重新导出七个代表用例，与既有原版记录逐行一致。批次 925 的 224 项全部对齐，批次 806 的 336 项全部通过。新定向用例同时覆盖正反向长缺口。使用 `vcs_transaction_end_recovery_tb.sv` 生成夹具，分别在 `ref` 和 `cand` 下运行，待测侧加 `+candidate`。将 `WAVE_TEST_VCS_TRANSACTION_END_RECOVERY` 指向共同父目录。
+- [x] **差异上限到达时的空比较表。** 在所测连续基准缺口中，阈值足以跨过缺口，但尾部还有超过剩余预算的单独基准事务时，Verdi 显示空表。批次 802 的四项空表在独立进程全部复现，另外 210 项有行输出保持逐行一致。对 2 ns 容差，阈值 1 的首个差异导航返回 0，阈值 2 返回 1。Workbench 的四项比较均显示已比较 0/6 行，同时保留两侧原始记录。VNC 确认阈值升为 2 后两笔差异和导航恢复。移除尾部单独事务后，阈值刚耗尽时两款工具均完成相同扫描。
+- [x] **较低阈值的探测顺序。** 阈值不足以跨过连续基准缺口时，保留此前已配对的行，列出恢复位置的待测事务，再分别列明两侧未比较的记录。首组新录波的 24 项对照全部通过，含八项空表。第二组覆盖 2 至 4 笔缺口、起始位置和尾部数量，20 项中 19 项符合原版。
+- [ ] **容差内有多个可配事务时的选择。** 第二组余下一项在阈值 4 时完整扫描，原版将结束于 12 ns 的待测事务配给结束于 14 ns 的基准事务，Workbench 选了 10 ns。需对照允许扫描完整缺口时的择优规则。
+- [ ] **原生 DUTRCA 验收。** 使用同一 OpenTitan 原生配置重跑，本机 `autorca` 仍在校验配置时无法签出 `VERDI-APEX-RT`。工具退出码为 0，日志报告失败，未生成原生排名。
+
+类型检查、构建和空白检查通过。空表改动的集中 Node 回归 339 项通过、534 项按夹具配置跳过，包括真实 VCS 录波及 Verilator 会话。Chromium 回归 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷回归通过。补齐低阈值的探测顺序后，五项定向测试和三组历史矩阵复跑通过。证据见 `/tmp/ww-transaction-end-gap-927` 的 `matrix-925-latest.log`、`matrix-802-latest.log`、`matrix-802-empty-latest.log`、`matrix-806-latest.log`、`header-probe/canonical-latest.log`、`partial-probe/canonical-latest.log`、`native/`、`desktop/verified.json`、`desktop-empty/verified.json`、`focused-latest.log`、`node-final-all.log`、`playwright-final.log`、`soc-priority-final.log` 和 `dutrca/oracle.log`。
+
+### 长期对齐批次 928
+
+- [x] **有序结束时间的容差内择优。** 在仅比较结束时间的 Verdi 模式下，两侧结束时间各自有序，且全部待测事务都能有序配对时，足以覆盖基准侧额外记录的阈值允许选择更靠后的基准事务。实现从末尾回查，保留所有待测侧配对及其顺序。测试覆盖较晚记录偏差更大、较早记录完全同刻、连续两个待测事务竞争基准记录，以及阈值正好覆盖缺口的无尾部用例。阈值只够跨过基准侧内部缺口时，所测原版和 Workbench 均报告空表，未比较记录仍可取回。
+- [x] **原版、历史矩阵与桌面。** 批次 927 的 24 项和 20 项矩阵全部对齐，批次 925 的 224 项、批次 806 的 336 项保持逐行一致。批次 802 的 210 项含行输出及四项空表均通过。真实 VS Code 桌面在阈值 3 显示已比较 0/8 行，升至 4 后列出 9 ns 的基准侧单独事务，对应基准 14 ns 结束的事务被选中配对。
+- [ ] **新增原版矩阵的剩余范围。** 本批录制 16 个流，正反向 108 项中有 97 项对齐，包含全部 14 项空表。两侧都有缺口且首对结束时间存在竞争时，六项仍有差异。待测侧有连续缺口或多个可配尾部记录时，五项低阈值结果仍有差异。另独立录制 31 项反向比较，其中 11 项当前一致。该组覆盖 2 至 5 笔可配候选、容差外前缀、候选间隔、较大阈值和交叉缺口。
+
+类型检查、构建及六项定向测试通过。集中 Node 回归通过 340 项，534 项按夹具配置跳过。Chromium 通过 44 项，9 项按夹具配置跳过。OpenTitan/Nova 及三项优先缺陷复验通过。证据见 `/tmp/ww-fsdb-end-competition-928` 的 `setup.py`、`native/`、`reverse/`、`forward-refined.log`、`final-927a.log`、`final-927b.log`、`final-802.log`、`final-802-empty.log`、`final-925.log`、`final-806.log`、`limits/baseline.log`、`desktop/verified.json`、`focused.log`、`node.log`、`playwright.log` 和 `soc-priority.log`。
+
+### 长期对齐批次 929
+
+- [x] **交叉缺口的配对与停止。** 结束时间容差内有竞争且下一组两侧都有缺口时，保留此前的配对，并按原版顺序列出单侧记录。反向扫描到最后一笔恢复配对前，阈值耗尽时保留已扫描前缀和两侧未比较记录。真实 VS Code 桌面在阈值 3 显示已比较 8/10 行、未比较两侧各 1 和 2 笔，升至 4 后完成扫描。
+- [x] **较低阈值下的候选事务。** 当有序候选流中出现连续缺口，低阈值下选中的前缀配对可能与完整扫描不同。新录波覆盖二至五笔容差内候选、容差外前缀、同结束时间、流中间的配对子段和尾部竞争。保留已配对行、原版探测过的行和未比较记录。
+- [x] **原版矩阵。** 批次 928 的 108 项主矩阵和 31 项定向矩阵全部对齐。新录波的 38 项逐行一致。历史矩阵 925 的 224 项、806 的 336 项、927 的 44 项、802 的 210 项有行输出和四项空表均通过。
+
+类型检查、构建、六项定向测试及空白检查通过。集中回归通过 340 项 Node 和 44 项 Chromium，分别有 534 和 9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷复验通过。证据见 `/tmp/ww-fsdb-end-limited-929` 的 `main.log`、`limits.log`、`probe.log`、`matrix-*.log`、`desktop/verified.json`、`focused.log`、`node.log`、`playwright.log` 和 `soc-priority.log`。
+
+### 长期对齐批次 930
+
+- [x] **从波形光标检查跨时钟域路径。** VS Code 命令 **Inspect Clock Crossing at Cursor** 以 A 游标检查选中的跨域寄存器对。MCP 的 `wave_clock_domains` 接受 `observation`，指定目标寄存器、录波 tick 和可选的源寄存器。沿目标的时序图回溯数据和控制证据，在第一个上游存储点停止。保留结构路径、录波见证、证据状态和覆盖缺口。
+- [x] **VCS、Verilator、原版与桌面对照。** VCS T-2022.06-SP2 FSDB 与 Verilator 5.054 VCD 均在 15 ns 找到左路，在 25 ns 找到右路。5 ns 复位时无跨域数据见证。16 ns 的保持值回溯到 15 ns 的实际变化。原版 nAnalyzer 列出两条结构路径，Temporal Flow 的活动扇入在 5、15、25 ns 分别导出复位、左路、右路。原版给左、右源的标记为 14 ns 和 22 ns，Workbench 的 VCS 见证使用各源录到的最后一次值变化 6 ns 和 2 ns。VNC 实测在 15 ns 显示左路见证并打开目标赋值的源码。
+- [ ] **覆盖边界。** 本轮按录波里可见的目标变化定位。未产生目标值变化的每次采样、精确的原生中间时间标记和三态端口路径仍待对照。已有反相时钟定向回归需要带 `delayFreeContinuous` 证据的 VIDE，配置本地 Release 构建后两种 elaboration 后端均通过。
+
+类型检查、构建和空白检查通过。集中 Node 回归 342 项通过、534 项按夹具配置跳过，Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 和三项优先缺陷复验通过。证据见 `/tmp/ww-cdc-observed-930` 的 `vcs/crossings.txt`、`vcs/active/{5,15,25}/signals.rc`、两种仿真器的 `report.jsonl`、`desktop/verified.json`、`focused-vide.log`、`node.log`、`playwright.log` 和 `soc-priority.log`。
+
+### 长期对齐批次 931
+
+- [x] **跨域同值采样。** 目标寄存器保持原值时，光标命中其结构域的有效边沿，且波形能唯一确定非阻塞赋值及与目标一致的右值时，报告该拍的可能输入路径。45 ns 的目标值维持 1，同时数据支路从右切到左。VCS FSDB、Verilator VCD 和 VS Code 桌面均定位到左路。Verdi Temporal Flow 的活动扇入在 35 ns、45 ns 分别列出右路和左路。
+- [x] **保留真实同值提交的证据。** VCS 执行探针在 45 ns 记录求值 16 和提交 17。封存日志与波形校验通过后，MCP 在 45 ns 和 46 ns 均显示 45 ns 的同值提交及左路证据。原版录波和插入探针后的录波在目标、左右支路、采样时钟和选择器五路上的事件序列一致。
+- [ ] **边界。** 纯波形的同值推断目前覆盖可唯一判断的标量边沿触发写入。在 46 ns 查询纯波形时，Workbench 回溯到 35 ns 的可见变化，原版在精确 46 ns 没有导出活动扇入。原版 45 ns 给左路的标记为 42 ns，Workbench 见证保留左路实际值变化的 6 ns。向量、三态端口及更多竞争写入待验收。
+
+类型检查、构建和空白检查通过。五项跨域定向测试、OpenTitan/Nova 对照及三项优先缺陷复验通过。集中 Node 回归 343 项通过、534 项按夹具配置跳过，Chromium 44 项通过、9 项按夹具配置跳过。证据见 `/tmp/ww-cdc-same-value-931` 的 `vcs/final.jsonl`、`verilator/final.jsonl`、`vcs/active/{35,45,46}/signals.rc`、`probes/recording/report.jsonl`、`waveform-equivalence.log`、`desktop/verified.json`、`focused.log`、`node.log` 和 `playwright.log`。
+
+### 长期对齐批次 932
+
+- [x] **向量和部分写入的跨域同值采样。** MCP 的 `wave_clock_domains` 接受 `observation.bit`。VS Code 在选中向量目标后可输入声明位号。VCS T-2022.06-SP2 FSDB 和 Verilator 5.054 VCD 的 45 ns 查询均将 `capture_q[6:4]` 逐位追到 `left_q[2:0]`，高位 `capture_q[7]` 的实际变化单独追到 `upper_q`。35 ns 的升序源 `right_q[2]` 正确映射到 `capture_q[5]`。整向量赋值的同值采样支持 `full_q[7:4]` 到 `left_q[3:0]` 的见证。
+- [x] **保留未写位的历史证据。** 55 ns 的高位写入关闭，两种录波均在当前边沿标记保持，并保留 45 ns 的前次实际变化。VNC 分别确认 45 ns 的位索引输入及同值查看、55 ns 的高位保持。Verdi Temporal Flow 的对应查询列出 45 ns 的左路位和高位来源、35 ns 的升序右路位以及整向量左路。55 ns 的活动扇入未列出数据源。
+- [ ] **覆盖边界。** 整向量同值查询要求唯一的候选赋值覆盖整个目标。多个互不重叠的部分写入可逐位查询。三态端口跨域和原版的中间时间标记仍待对照。
+
+类型检查、构建、定向回归和空白检查通过。集中 Node 回归 345 项通过、534 项按夹具配置跳过，Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷复验通过。证据见 `/tmp/ww-cdc-vector-932` 的 `vcs/final.jsonl`、`verilator/final.jsonl`、`vcs/active/`、`vcs/active-bus/`、`desktop/verified.json`、`held-desktop/verified.json`、`focused.log`、`node.log` 和 `playwright.log`。

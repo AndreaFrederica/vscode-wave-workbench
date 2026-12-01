@@ -949,6 +949,31 @@ function pairRecordedEndTimes(
   }
 }
 
+function preferLaterReferenceEnds(
+  reference: Occurrence[],
+  candidate: Occurrence[],
+  tolerance: bigint,
+  matches: Map<number, number>,
+  operation: AbortSignal,
+) {
+  const candidateIndices = [...matches.values()];
+  const chosen = new Array<number>(candidateIndices.length);
+  let left = reference.length - 1;
+  for (let right = candidateIndices.length - 1; right >= 0; right--) {
+    const end = candidate[candidateIndices[right]].end!;
+    while (left >= 0 && reference[left].end! > end + tolerance) {
+      operation.throwIfAborted();
+      left--;
+    }
+    operation.throwIfAborted();
+    // Keep the original association if a later choice cannot preserve every pair.
+    if (left < 0 || reference[left].end! < end - tolerance) return;
+    chosen[right] = reference[left--].index;
+  }
+  matches.clear();
+  for (const [right, index] of chosen.entries()) matches.set(index, candidateIndices[right]);
+}
+
 type RecordedRun = { reference: Occurrence[]; candidate: Occurrence[] };
 
 function pairRecordedOrder(
@@ -1201,6 +1226,7 @@ export function compareTransactionRecords<T extends TransactionRecord>(
   const equalEndSurplus = { reference: new Set<number>(), candidate: new Set<number>() };
   const competingEndReferences = new Set<number>();
   let orderedEndTimes = true;
+  let fullReferenceEndScan = false;
   const attributesWithoutBeginTime = verdiTiming && recordedOrder && !compareStart && !onlyTimes;
   const endAttributeStop = attributesWithoutBeginTime && compareEnd && verdiStop;
   // The native end-and-attribute scan completes differences on both sides
@@ -1220,6 +1246,31 @@ export function compareTransactionRecords<T extends TransactionRecord>(
         orderedEndTimes = endsInRecordingOrder(group.reference) && endsInRecordingOrder(group.candidate);
         pairRecordedEndTimes(group.reference, group.candidate, endTolerance, orderedEndTimes, matches, equalEndSurplus,
           competingEndReferences, operation);
+        const surplus = group.reference.length - group.candidate.length;
+        fullReferenceEndScan = verdiStop && orderedEndTimes && endTolerance > 0n &&
+          surplus > 0 && surplus <= maxDifferences && matches.size === group.candidate.length &&
+          !equalEndSurplus.reference.size && !equalEndSurplus.candidate.size;
+        const firstCandidate = matches.values().next().value;
+        // A candidate discarded before the first pair does not spend the
+        // budget for the following reference-side gaps.
+        const candidatePrefix = firstCandidate === 1 && matches.size + 1 === group.candidate.length;
+        if (fullReferenceEndScan ||
+            (verdiStop && orderedEndTimes && endTolerance > 0n && surplus > 0 && candidatePrefix &&
+              group.reference.length - matches.size <= maxDifferences &&
+              !equalEndSurplus.reference.size && !equalEndSurplus.candidate.size))
+          preferLaterReferenceEnds(group.reference, group.candidate, endTolerance, matches, operation);
+        if (verdiStop && orderedEndTimes && endTolerance > 0n && surplus < 0 &&
+            competingEndReferences.has(0) && matches.get(1) === 0 && matches.get(2) === 2 &&
+            matches.size + 1 === group.reference.length &&
+            !equalEndSurplus.reference.size && !equalEndSurplus.candidate.size) {
+          // When the next window has a record on each side, start with the
+          // earlier admissible reference and carry the later one into the gap.
+          const pairs = [...matches].slice(1);
+          matches.clear();
+          matches.set(0, 0);
+          for (const [reference, candidate] of pairs) matches.set(reference, candidate);
+          competingEndReferences.delete(0);
+        }
         continue;
       }
       const hasSameTick = (records: Occurrence[]) => records.some((record, index) =>
@@ -1365,7 +1416,7 @@ export function compareTransactionRecords<T extends TransactionRecord>(
     for (const record of candidate.slice(right))
       yield { index: record.index, key, side: "candidate" as const };
   }
-  function* endTimeOrder(): Generator<ComparisonRow> {
+  function* endTimeOrder(stopBeforeFinalPair = false): Generator<ComparisonRow> {
     let left = 0;
     let right = 0;
     for (const [referenceIndex, candidateIndex] of matches) {
@@ -1377,9 +1428,9 @@ export function compareTransactionRecords<T extends TransactionRecord>(
         referenceIndex - left === 1 && candidateIndex - right <= 1;
       const initialPairFollowsTwoUnmatched = verdiStop && left === 0 && right === 0 &&
         referenceIndex === 1 && candidateIndex === 1;
-      const finishWindow = isolatedMismatch || initialPairFollowsTwoUnmatched;
+      const finishWindow = stopBeforeFinalPair || isolatedMismatch || initialPairFollowsTwoUnmatched;
       for (; right < candidateIndex; right++) {
-        yield { index: right, key: candidateKeys.get(right)!, side: "candidate",
+        yield { index: right, key: candidateKeys.get(right)!, side: "candidate", finishWindow: stopBeforeFinalPair,
           countsTowardLimit: !verdiStop || (hasMissingReferenceRecords && !isolatedMismatch &&
             !equalEndSurplus.candidate.has(right)) };
       }
@@ -1387,9 +1438,10 @@ export function compareTransactionRecords<T extends TransactionRecord>(
         yield { index: left, key: referenceKeys.get(left)!, side: "reference",
           finishWindow,
           countsTowardLimit: !verdiStop || (!equalEndSurplus.reference.has(left) && !competingEndReferences.has(left)) };
+      if (stopBeforeFinalPair && referenceIndex === a.length - 1) return;
       yield { index: left++, key: referenceKeys.get(referenceIndex)!, side: "reference",
         finishWindow };
-      if (finishWindow && differenceCount >= maxDifferences) return;
+      if (!stopBeforeFinalPair && finishWindow && differenceCount >= maxDifferences) return;
       right = candidateIndex + 1;
     }
     for (; right < b.length; right++)
@@ -1612,37 +1664,45 @@ export function compareTransactionRecords<T extends TransactionRecord>(
     if (!verdiStop || !orderedEndTimes || endTolerance === 0n || !Number.isFinite(maxDifferences) ||
         matches.size < 2 || equalEndSurplus.reference.size || equalEndSurplus.candidate.size ||
         competingEndReferences.size) return;
-    const pairs = [...matches];
-    const [referenceGap, candidateGap] = pairs[0];
-    if (Math.min(referenceGap, candidateGap) !== 1 || Math.max(referenceGap, candidateGap) > 3) return;
+    const pairs = matches.entries();
+    const [referenceGap, candidateGap] = pairs.next().value!;
+    const referenceLeads = referenceGap === 1 && candidateGap === 0;
+    if (!referenceLeads && (Math.min(referenceGap, candidateGap) !== 1 ||
+        Math.max(referenceGap, candidateGap) > 3)) return;
     const referenceEnd = endTime(a[referenceGap], leftUnit, left.recordingEndFs)!;
     const candidateEnd = endTime(b[candidateGap], rightUnit, right.recordingEndFs)! + offset;
     if (referenceEnd === candidateEnd) return;
-    const candidateLonger = candidateGap > referenceGap;
+    const candidateLonger = referenceLeads || candidateGap > referenceGap;
+    const [nextReference, nextCandidate] = pairs.next().value!;
+    if (referenceLeads && (nextReference !== referenceGap + 1 || nextCandidate !== candidateGap + 3)) return;
     let reference = referenceGap + 1;
     let candidate = candidateGap + 1;
-    for (const [nextReference, nextCandidate] of pairs.slice(1)) {
+    const surplusReference = nextReference - reference;
+    const surplusCandidate = nextCandidate - candidate;
+    // After the first pair the scan may cross another gap before the
+    // remaining pairs become contiguous.
+    if (!referenceLeads && (surplusReference || surplusCandidate) &&
+        (surplusReference !== Number(!candidateLonger) || surplusCandidate !== Number(candidateLonger))) return;
+    reference = nextReference + 1;
+    candidate = nextCandidate + 1;
+    for (const [matchReference, matchCandidate] of pairs) {
       operation.throwIfAborted();
-      // The recovery may be followed by one surplus record on the same
-      // side before the remaining pairs become contiguous.
-      if (nextReference !== reference || nextCandidate !== candidate) {
-        if (reference !== referenceGap + 1 || candidate !== candidateGap + 1 ||
-            nextReference !== reference + Number(!candidateLonger) ||
-            nextCandidate !== candidate + Number(candidateLonger)) return;
-      }
-      reference = nextReference + 1;
-      candidate = nextCandidate + 1;
+      if (matchReference !== reference++ || matchCandidate !== candidate++) return;
     }
     if (reference + Number(!candidateLonger) !== a.length ||
         candidate + Number(candidateLonger) !== b.length) return;
-    return { pairs, referenceGap, candidateGap, candidateLonger };
+    return { referenceGap, candidateGap, candidateLonger, referenceLeads, nextReference,
+      surplusReference, surplusCandidate };
   }
   function* earlyEndRecoveryOrder(scan: NonNullable<ReturnType<typeof earlyEndRecovery>>): Generator<ComparisonRow> {
-    const { pairs, referenceGap, candidateGap, candidateLonger } = scan;
+    const { referenceGap, candidateGap, candidateLonger, referenceLeads, nextReference,
+      surplusReference, surplusCandidate } = scan;
     const referenceOnly = (index: number): ComparisonRow =>
       ({ index, key: referenceKeys.get(index)!, side: "reference", candidateIndex: null, finishWindow: true });
     const candidateOnly = (index: number): ComparisonRow =>
       ({ index, key: candidateKeys.get(index)!, side: "candidate", finishWindow: true });
+    const paired = (index: number): ComparisonRow =>
+      ({ index, key: referenceKeys.get(index)!, side: "reference", finishWindow: true });
     const firstGapSize = referenceGap + candidateGap;
     const canRecover = maxDifferences >= (candidateLonger ? candidateGap - 1 : referenceGap);
     if (!canRecover) {
@@ -1653,33 +1713,146 @@ export function compareTransactionRecords<T extends TransactionRecord>(
     for (let right = 0; right < candidatePrefix; right++) yield candidateOnly(right);
     for (let left = 0; left < referenceGap; left++) yield referenceOnly(left);
     for (let right = candidatePrefix; right < candidateGap; right++) yield candidateOnly(right);
-    yield { index: referenceGap, key: referenceKeys.get(referenceGap)!, side: "reference", finishWindow: true };
-    const [nextReference, nextCandidate] = pairs[1];
-    const surplusReference = nextReference - referenceGap - 1;
-    const surplusCandidate = nextCandidate - candidateGap - 1;
+    yield paired(referenceGap);
     const complete = maxDifferences >= firstGapSize + surplusReference + surplusCandidate;
     if (surplusReference && complete) yield referenceOnly(referenceGap + 1);
-    if (surplusCandidate && maxDifferences >= firstGapSize) yield candidateOnly(candidateGap + 1);
+    if (maxDifferences >= firstGapSize)
+      for (let count = 1; count <= surplusCandidate; count++) yield candidateOnly(candidateGap + count);
     if (complete) {
-      for (const [index] of pairs.slice(1))
-        yield { index, key: referenceKeys.get(index)!, side: "reference", finishWindow: true };
+      const referenceEnd = a.length - Number(!candidateLonger);
+      for (let index = nextReference; index < referenceEnd; index++) yield paired(index);
       if (candidateLonger) yield candidateOnly(b.length - 1);
       else yield referenceOnly(a.length - 1);
-    } else if (candidateLonger && (surplusCandidate && maxDifferences === firstGapSize ||
+    } else if (referenceLeads || candidateLonger && (surplusCandidate && maxDifferences === firstGapSize ||
         !surplusCandidate && candidateGap === 3 && maxDifferences === candidateGap - 1)) {
-      yield { index: nextReference, key: referenceKeys.get(nextReference)!, side: "reference", finishWindow: true };
+      yield paired(nextReference);
     }
+  }
+  function referenceEndGap() {
+    if (!verdiStop || !orderedEndTimes || endTolerance === 0n || !b.length || matches.size !== b.length ||
+        equalEndSurplus.reference.size || equalEndSurplus.candidate.size) return;
+    const unmatched = a.length - b.length;
+    if (unmatched < maxDifferences) return;
+    let displacement = 0;
+    let recoveryCandidate = 0;
+    let multipleGaps = false;
+    for (const [reference, candidate] of matches) {
+      operation.throwIfAborted();
+      const nextDisplacement = reference - candidate;
+      if (nextDisplacement === displacement) continue;
+      if (nextDisplacement < displacement) return;
+      if (displacement) multipleGaps = true;
+      else recoveryCandidate = candidate;
+      displacement = nextDisplacement;
+    }
+    if (!displacement) return;
+    if (maxDifferences < displacement && (multipleGaps || competingEndReferences.size)) return;
+    return { size: displacement, recoveryCandidate };
+  }
+  function limitedCandidateEndPrefix() {
+    if (!verdiStop || !orderedEndTimes || endTolerance === 0n ||
+        a.length < 2 || matches.size !== a.length || b.length <= a.length ||
+        equalEndSurplus.reference.size || equalEndSurplus.candidate.size || competingEndReferences.size) return;
+    let reference = 0;
+    while (reference < a.length && matches.get(reference) === reference) {
+      operation.throwIfAborted();
+      reference++;
+    }
+    // A candidate-only gap follows the competing pair. The rest of the
+    // reference stream has a contiguous match on the candidate side.
+    if (reference + 1 >= a.length) return;
+    const firstPair = matches.get(reference)!;
+    const recoveryPair = matches.get(reference + 1)!;
+    if (recoveryPair <= firstPair + 1 || maxDifferences >= recoveryPair - reference - 1) return;
+    for (let index = reference + 2; index < a.length; index++) {
+      operation.throwIfAborted();
+      if (matches.get(index) !== recoveryPair + index - reference - 1) return;
+    }
+    const referenceEnd = endTime(a[reference], leftUnit, left.recordingEndFs)!;
+    let first = firstPair;
+    while (first > reference &&
+        endTime(b[first - 1], rightUnit, right.recordingEndFs)! + offset >= referenceEnd - endTolerance) {
+      operation.throwIfAborted();
+      first--;
+    }
+    const choices = firstPair - first + 1;
+    if (choices < 2) return;
+    const prefix = first - reference;
+    const candidate = prefix > 0 || maxDifferences > 2 ? first : first + 1;
+    return { reference, candidate };
+  }
+  function limitedTerminalEndPair() {
+    if (!verdiStop || !orderedEndTimes || endTolerance === 0n || a.length < 2 ||
+        matches.size !== a.length || maxDifferences >= b.length - a.length ||
+        equalEndSurplus.reference.size || equalEndSurplus.candidate.size || competingEndReferences.size) return;
+    const reference = a.length - 1;
+    const candidate = matches.get(reference)!;
+    if (candidate <= reference + 1 || b.length - candidate < 3) return;
+    for (let index = 0; index < reference; index++) {
+      operation.throwIfAborted();
+      if (matches.get(index) !== index) return;
+    }
+    const end = endTime(a[reference], leftUnit, left.recordingEndFs)!;
+    const previous = endTime(b[candidate - 1], rightUnit, right.recordingEndFs)! + offset;
+    if (previous < end - endTolerance) return;
+    return { reference, candidate: candidate - 1 };
+  }
+  function crossesEndLimitBeforeFinalPair() {
+    if (!verdiStop || !orderedEndTimes || endTolerance === 0n || a.length < 4 ||
+        matches.get(0) !== 0 || matches.size + 1 !== a.length ||
+        equalEndSurplus.reference.size || equalEndSurplus.candidate.size || competingEndReferences.size) return false;
+    const finalCandidate = matches.get(a.length - 1);
+    // A two-sided gap can spend the remaining candidate-side allowance
+    // before the final match when a candidate tail is still pending.
+    return finalCandidate !== undefined && finalCandidate === b.length - 2 &&
+      matches.get(a.length - 2) === finalCandidate - 1 && maxDifferences === finalCandidate + 1 - matches.size;
   }
   function* comparisonOrder(): Generator<ComparisonRow> {
     if (onlyEndTime) {
+      const candidateWindow = limitedCandidateEndPrefix() ?? limitedTerminalEndPair();
+      if (candidateWindow) {
+        const { reference, candidate } = candidateWindow;
+        for (let index = 0; index < reference; index++)
+          yield { index, key: referenceKeys.get(index)!, side: "reference", finishWindow: true };
+        for (let index = reference; index < candidate; index++)
+          yield { index, key: candidateKeys.get(index)!, side: "candidate", finishWindow: true };
+        yield { index: reference, key: referenceKeys.get(reference)!, side: "reference",
+          candidateIndex: candidate, finishWindow: true };
+        if (reference === a.length - 1)
+          for (let index = candidate + 1; index < b.length; index++)
+            yield { index, key: candidateKeys.get(index)!, side: "candidate", finishWindow: true };
+        return;
+      }
+      // When all candidate transactions can pair and the budget covers all
+      // surplus reference records, keep every pair found by the full scan.
+      if (fullReferenceEndScan) {
+        for (const [index, key] of referenceKeys)
+          yield { index, key, side: "reference", finishWindow: true };
+        return;
+      }
+      const referenceGap = referenceEndGap();
+      if (referenceGap) {
+        if (maxDifferences < referenceGap.size) {
+          // The scan probes the candidate at the recovery point, then
+          // stops before consuming any of the unmatched reference records.
+          const recovery = referenceGap.recoveryCandidate;
+          for (let index = 0; index < recovery; index++)
+            yield { index, key: referenceKeys.get(index)!, side: "reference", finishWindow: true };
+          discardedPairs++;
+          yield { index: recovery, key: candidateKeys.get(recovery)!, side: "candidate", finishWindow: true };
+        }
+        // With the budget exhausted at the end of the gap and an unmatched
+        // reference tail remaining, Verdi leaves the comparison table empty.
+        return;
+      }
       const scan = orderedToleranceGaps();
-      const leading = leadingEndGap();
-      const recovered = earlyEndRecovery();
+      const leading = scan ? undefined : leadingEndGap();
+      const recovered = scan || leading ? undefined : earlyEndRecovery();
       if (scan) yield* toleranceGapOrder(scan);
       else if (leading) yield* leadingEndGapOrder(leading);
       else if (recovered) yield* earlyEndRecoveryOrder(recovered);
       else yield* (verdiStop && endTolerance === 0n && Number.isFinite(maxDifferences)
-        ? exactEndTimeOrder() : endTimeOrder());
+        ? exactEndTimeOrder() : endTimeOrder(crossesEndLimitBeforeFinalPair()));
       return;
     }
     const candidateOnly = Array.from(candidateKeys).filter(([index]) =>
