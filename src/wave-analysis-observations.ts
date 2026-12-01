@@ -4,6 +4,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { isFsdb } from "./backend-selection";
 import * as WaveSignal from "./shared/signals";
 import { KdbSession } from "./kdb";
@@ -1174,6 +1175,22 @@ export function createAnalysisObservations<V extends AnalysisView>(
         .filter(Boolean)
         .join(".");
     }
+    const verilatorDelayArity: Record<number, 1 | 2> = {};
+    if (design instanceof VerilatorDesign && !mismatched) {
+      const signals = new Map(trace.signals.map(signal => [signal.id, signal]));
+      for (const [index, assignment] of trace.assignments.entries()) {
+        const delays = assignment.continuousDelayFs;
+        if (!(assignment.continuousDelayTuple || delays?.some(delay => delay !== delays[0])) ||
+            assignment.targets.length !== 1 ||
+            !assignment.location.uri.startsWith("file:")) continue;
+        const target = signals.get(assignment.targets[0]);
+        const scope = target && traceSignalScope(target);
+        if (!target || !scope) continue;
+        const arity = design.continuousDelayArity(scope, declaredSignalName(target.name),
+          fileURLToPath(assignment.location.uri), assignment.location.range.start);
+        if (arity) verilatorDelayArity[index] = arity;
+      }
+    }
     return {
       context: {
         ...observations,
@@ -1192,10 +1209,16 @@ export function createAnalysisObservations<V extends AnalysisView>(
             },
         mode: "observations" as const,
         ...(design instanceof VerilatorDesign && { elaborationBackend: "verilator" as const }),
+        ...(Object.keys(verilatorDelayArity).length > 0 && { verilatorDelayArity }),
+        ...(!live && design instanceof VerilatorDesign && /\.vcd$/i.test(viewer.uri.fsPath) && { verilatorVcd: true as const }),
         ...(design instanceof KdbSession && isFsdb(viewer.uri.fsPath) && { vcsFsdb: true as const }),
         sourceMatch: verification?.status ?? ("unverified" as const),
         sourceVerification: verification,
         ...(selectedTransition ? { selectedTransition } : {}),
+        ...(!live && !mismatched && limits?.clockSample?.length && _wholeRoot && !_wholeRoot.historyTruncated &&
+          design instanceof KdbSession && isFsdb(viewer.uri.fsPath) && viewer.meta.supportsOrderedHistory && { wholeClockDestination: {
+            width: _wholeRoot.width, initial: _wholeRoot.initial, history: _wholeRoot.history,
+          } }),
         ...(recordedFragment && result.packedRoot && {
           recordedPackedRoot: {
             ...result.packedRoot,

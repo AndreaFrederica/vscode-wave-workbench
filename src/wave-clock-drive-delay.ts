@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type { VideTrace } from "./rtl-trace";
-import { evaluateTraceValue, traceInteger } from "./rtl-trace-values";
+import { caseEntryOperandIds, evaluateTraceValue, traceInteger } from "./rtl-trace-values";
+import type { AssignmentValue } from "./shared/protocol";
 import { timeScaleRatio } from "./shared/time";
 import type { ClockTrace } from "./wave-clock-observation";
 
 type Observation = NonNullable<ClockTrace["context"]>["observations"][number];
 type DataPoint = { tick: string; bits: string };
-type DrivePoint = { value: string; evaluated: bigint; effective: bigint; data?: DataPoint };
-type DriveState = { effective?: DrivePoint; pending?: DrivePoint; requested?: string };
+type DrivePoint = {
+  value: string; evaluated: bigint; effective: bigint; data?: DataPoint; observedDelay?: true;
+  highImpedanceRecordedAsZero?: true;
+  outsideModeledDelay?: true;
+  unknownDelayAsZero?: true;
+  collision?: { tick: string; outcome: "committed" | "canceled" };
+};
+type DriveState = {
+  effective?: DrivePoint;
+  pending?: DrivePoint & { possibleTicks?: bigint[] };
+  requested?: string;
+};
 type OperandEvent = { id: number; value?: string };
 
 export function replayClockDrive(
@@ -21,20 +32,38 @@ export function replayClockDrive(
   historyStart: string,
   sampleTick: string,
   vcsFsdb: boolean,
+  verilator: boolean,
+  verilatorDelayArity: 1 | 2 | undefined,
   operation: AbortSignal,
-  singleDriverWave?: Observation,
+  singleDriverWave?: { observation: Observation; ordered: boolean },
+  retainFullTransition = false,
 ) {
   const expression = assignment.value;
   const delayFs = assignment.continuousDelayFs;
-  const variable = assignment.continuousVariableDelay;
-  const variableObservation = variable && observations.get(variable[0]);
+  const signalDelay = assignment.continuousVariableDelay;
+  const expressionDelay = assignment.continuousDelayExpression;
+  const variable: [AssignmentValue[], string] | undefined = assignment.continuousDelayTuple ?? (signalDelay
+    ? [[{ op: "signal", args: signalDelay[0] }], signalDelay[1]]
+    : expressionDelay && [[expressionDelay[0]], expressionDelay[1]]);
   if (!expression || !delayFs && !variable || delayFs?.some(value => !/^\d{1,20}$/.test(value))) return;
-  if (variable && (!vcsFsdb || !variableObservation || variableObservation.projected ||
-      variableObservation.real || variableObservation.recordedSignal?.text || variableObservation.historyTruncated ||
-      !/^[1-9]\d{0,16}$/.test(variable[1]))) return;
+  const delayOperandIds = new Set<number>();
+  const delayOperands: number[][] = [];
+  if (variable) {
+    if (!(vcsFsdb || verilator) || !/^[1-9]\d{0,16}$/.test(variable[1]) ||
+        variable[0].length < 1 || variable[0].length > 3 ||
+        verilator && variable[0].length > 1 && verilatorDelayArity === undefined) return;
+    for (const value of variable[0]) {
+      const operands = caseEntryOperandIds(value);
+      if (!operands) return;
+      delayOperands.push(operands);
+      for (const id of operands) delayOperandIds.add(id);
+    }
+  }
   const [numerator, denominator] = timeScaleRatio(scale);
   const divisor = numerator * 1_000_000_000_000_000n;
-  const physical = delayFs?.map(value => BigInt(value) * denominator) ?? [0n, 0n, 0n];
+  const fixed = delayFs?.map(value => BigInt(value) * denominator) ?? [0n, 0n, 0n];
+  const physical = verilatorDelayArity === 1 ? [fixed[0], fixed[0], fixed[0]]
+    : verilatorDelayArity === 2 ? [fixed[0], fixed[1], fixed[1]] : fixed;
   if (physical.some(value => value % divisor !== 0n)) return;
   const delays = physical.map(value => value / divisor);
   const [rise, fall, release] = delays;
@@ -45,7 +74,7 @@ export function replayClockDrive(
   const events = new Map<bigint, OperandEvent[]>();
   let eventCount = 0;
   const operandIds = assignment.inputs.filter(input =>
-    input.signal !== variable?.[0] || input.kind !== "control").map(input => input.signal);
+    !delayOperandIds.has(input.signal) || input.kind !== "control").map(input => input.signal);
   for (const id of new Set(operandIds)) {
     const observation = observations.get(id);
     if (!observation || observation.projected || observation.real ||
@@ -67,24 +96,99 @@ export function replayClockDrive(
     ? Array.from({ length: width }, (_, index) => index) : [selectedOffset];
   let state: DriveState = {};
   let observedPulse = false;
-  const model = width > 1 ? (vcsFsdb ? "vcsVector" as const : "systemVerilogVector" as const) : undefined;
+  const model = verilatorDelayArity === 1 ? "verilatorSingleDelay" as const
+    : verilatorDelayArity === 2 ? "verilatorRiseFall" as const
+    : width > 1 ? (vcsFsdb ? "vcsVector" as const : "systemVerilogVector" as const) : undefined;
   const unknownDelay = delays.reduce((longest, delay) => delay > longest ? delay : longest);
-  const delayValues = new Map<bigint, bigint | undefined>();
+  const delayValues = new Map<string, bigint[]>();
+  const zeroFromUnknown = new Set<string>();
+  const variableUnit = variable && BigInt(variable[1]) * denominator;
+  function variableDelaysAt(time: bigint, next: string): bigint[] {
+    if (!variable || variableUnit === undefined) return [];
+    // The tuple uses one expression per transition. A two-expression SV
+    // delay releases after the shorter delay in that same operand state.
+    const releaseExpressions = variable[0].length === 3 ? [2] : [0, 1];
+    let indexes: number[];
+    if (variable[0].length === 1 || model === "verilatorSingleDelay") {
+      indexes = [0];
+    } else if (model === "verilatorRiseFall") {
+      if (next.includes("x")) return [];
+      indexes = [/^[0z]+$/.test(next) ? 1 : 0];
+    } else if (vcsFsdb && width === 1 && next === "x") {
+      // VCS takes the shortest of the runtime delay terms for a scalar X.
+      indexes = variable[0].map((_, index) => index);
+    } else {
+      const value = model === "vcsVector" ? next.at(-1) : next;
+      if (value === "1") indexes = [0];
+      else if (value === "0") indexes = [1];
+      else if (value === "z" || model === "vcsVector" && value === "x") indexes = releaseExpressions;
+      else return [];
+    }
+    const key = time + ":" + next;
+    const cached = delayValues.get(key);
+    if (cached) return cached;
+    const tick = time.toString();
+    const ids = new Set(indexes.flatMap(index => delayOperands[index]));
+    const operands = [];
+    for (const id of ids) {
+      const observation = observations.get(id);
+      if (!observation || observation.projected || observation.real ||
+          observation.recordedSignal?.text || observation.historyTruncated) return [];
+      const before = observation.history.findLast(sample => BigInt(sample.tick) < time) ?? observation.initial;
+      const slot = observation.history.filter(sample => sample.tick === tick);
+      const candidates = new Set([before?.value ?? (time === 0n ? slot[0]?.value : undefined),
+        ...slot.map(sample => sample.value)]);
+      operands.push({ id, observation, candidates: [...candidates] });
+    }
+    const limit = operands.reduce((count, operand) => count * operand.candidates.length, 1);
+    const delays = new Set<bigint>();
+    let everyChoiceUsesUnknown = limit > 0 && limit <= 64;
+    for (let index = 0; index < limit && limit <= 64; index++) {
+      let combination = index;
+      const samples = new Map(operands.map(({ id, observation, candidates }) => {
+        const bits = candidates[combination % candidates.length];
+        combination = Math.floor(combination / candidates.length);
+        return [id, { width: observation.width, signed: observation.signed, range: observation.range, bits }] as const;
+      }));
+      let coerced = false;
+      const candidates = indexes.map(index => {
+        const expression = variable[0][index];
+        const evaluated = evaluateTraceValue(expression, undefined, id => samples.get(id));
+        const integer = evaluated && traceInteger(evaluated.bits, evaluated.signed);
+        if (integer === undefined) {
+          // Coerce an evaluated X/Z delay when all operands were recorded.
+          // A missing waveform operand cannot establish an unknown value.
+          if (vcsFsdb && evaluated && /^[01xz]*[xz][01xz]*$/.test(evaluated.bits) &&
+              delayOperands[index].every(id => /^[01xz]+$/.test(samples.get(id)?.bits ?? ""))) {
+            coerced = true;
+            return 0n;
+          }
+          return;
+        }
+        const physical = integer * variableUnit;
+        if (physical >= 0n && physical % divisor === 0n) return physical / divisor;
+      });
+      if (!candidates.every(candidate => candidate !== undefined)) return [];
+      everyChoiceUsesUnknown &&= coerced;
+      delays.add(candidates.reduce((shortest, delay) => delay < shortest ? delay : shortest));
+    }
+    const result = [...delays];
+    delayValues.set(key, result);
+    if (everyChoiceUsesUnknown) zeroFromUnknown.add(key);
+    return result;
+  }
   function delayFor(next: string, current: string | undefined, time: bigint) {
-    if (variable && variableObservation) {
-      if (delayValues.has(time)) return delayValues.get(time);
-      const tick = time.toString();
-      const before = variableObservation.history.findLast(sample => BigInt(sample.tick) < time) ??
-        variableObservation.initial;
-      const slot = variableObservation.history.filter(sample => sample.tick === tick);
-      const bits = before?.value ?? (time === 0n ? slot[0]?.value : undefined);
-      const integer = bits && slot.every(sample => sample.value === bits)
-        ? traceInteger(bits, variableObservation.signed) : undefined;
-      const physical = integer === undefined ? undefined : integer * BigInt(variable[1]) * denominator;
-      const delay = physical !== undefined && physical >= 0n && physical % divisor === 0n
-        ? physical / divisor : undefined;
-      delayValues.set(time, delay);
-      return delay;
+    if (variable) {
+      const candidates = variableDelaysAt(time, next);
+      if (candidates.length === 1) return candidates[0];
+      return;
+    }
+    if (model === "verilatorSingleDelay") return rise;
+    if (model === "verilatorRiseFall") {
+      // The lowered assignment selects fall delay for an all-zero RHS.
+      // The Verilator tri-state lowering records a released lane as zero.
+      if (next.includes("x")) return;
+      return /^[0z]+$/.test(next) ? fall : rise;
     }
     if (model === "vcsVector") {
       // Verified with a vector continuous assignment in VCS T-2022.06-SP2.
@@ -144,13 +248,13 @@ export function replayClockDrive(
           state.effective?.value !== before && state.pending?.value !== before) return;
       if (state.pending && state.pending.effective >= time) return;
       const pulse = () => {
-        if (!singleDriverWave || updates.size !== 1 || time >= end || state.pending ||
+        if (!singleDriverWave?.ordered || updates.size !== 1 || time >= end || state.pending ||
             state.effective?.value !== before) return;
         const [id, { samples }] = [...updates][0];
         if (samples.length > 6) return;
-        const observed = singleDriverWave.history.filter(event => event.tick === time.toString());
-        const prior = singleDriverWave.history.findLast(event => BigInt(event.tick) < time) ??
-          singleDriverWave.initial;
+        const { history, initial } = singleDriverWave.observation;
+        const observed = history.filter(event => event.tick === time.toString());
+        const prior = history.findLast(event => BigInt(event.tick) < time) ?? initial;
         if (prior?.value !== before || !observed.length) return;
         let last = before;
         const changes = observed.flatMap(({ value }) => {
@@ -234,16 +338,76 @@ export function replayClockDrive(
     }
     return { raw: after, changed: true };
   }
-  function schedule(state: DriveState, next: string, time: bigint, data: DataPoint | undefined) {
+  let nextOperandTick: bigint | undefined;
+  function delayFromNet(state: DriveState, next: string, time: bigint, candidates: bigint[]) {
+    if (!singleDriverWave || state.pending || !state.effective || time <= start) return;
+    const current = state.effective.value;
+    const { ordered, observation: { history, initial } } = singleDriverWave;
+    if (!ordered && (current === "x" || next === "x")) return;
+    const before = history.findLast(event => BigInt(event.tick) < time) ?? initial;
+    if (!before || before.value === undefined) return;
+    const limit = nextOperandTick ?? end;
+    const events = history.filter(event => {
+      const tick = BigInt(event.tick);
+      // A transition at the capture tick establishes the due time. The
+      // caller still needs the destination value to select a sampled drive.
+      return tick >= time && tick <= end && (nextOperandTick === undefined || tick < nextOperandTick);
+    });
+    const changeIndex = events.findIndex(event => event.value !== before.value);
+    const change = events[changeIndex];
+    if (!change) {
+      if (ordered && before.value === current && limit === end) {
+        return { remaining: candidates.filter(candidate => time + candidate >= end) };
+      }
+      return;
+    }
+    if (events.slice(changeIndex).some(event => event.value !== change.value)) return;
+    const latency = BigInt(change.tick) - time;
+    const matchesDelay = candidates.includes(latency);
+    if (matchesDelay && before.value === current && change.value === next) return { latency };
+    if (ordered) return;
+    const recordedCurrent = current === "z" ? "0" : current;
+    const recordedNext = next === "z" ? "0" : next;
+    if (recordedCurrent !== recordedNext && before.value === recordedCurrent && change.value === recordedNext) {
+      if (matchesDelay) return { latency, highImpedanceRecordedAsZero: true as const };
+      // Verilator can schedule the enable and data of a tri-state assignment
+      // separately. The net proves when the release became visible, while the
+      // source-level request cannot establish when its enable was evaluated.
+      if (assignment.continuousDelayExpression && current === "1" && next === "z") {
+        return { latency, highImpedanceRecordedAsZero: true as const, outsideModeledDelay: true as const };
+      }
+    }
+  }
+  function schedule(state: DriveState, next: string, time: bigint, data: DataPoint | undefined, inferTiming = true) {
     if (next === state.requested) return true;
     state.requested = next;
     if (next === state.effective?.value) {
       state.pending = undefined;
       return true;
     }
-    const latency = delayFor(next, state.effective?.value, time);
+    const delay = delayFor(next, state.effective?.value, time);
+    if (delay === undefined && !inferTiming) return false;
+    const candidates = delay === undefined ? variableDelaysAt(time, next) : [];
+    const selectTiming = candidates.length > 1;
+    const netTiming = selectTiming ? delayFromNet(state, next, time, candidates) : undefined;
+    const remaining = netTiming?.remaining ?? candidates;
+    const observedDelay = netTiming?.latency;
+    // Keep the common effective value when all alternatives are still in
+    // flight at the capture and no intervening RHS event can cancel them.
+    const ticks = remaining.map(candidate => time + candidate);
+    const possibleTicks = ticks.length > 1 && observedDelay === undefined &&
+      (nextOperandTick === undefined || nextOperandTick === end) && ticks.every(tick => tick > end)
+      ? ticks.sort((a, b) => a < b ? -1 : a > b ? 1 : 0) : undefined;
+    const latency = delay ?? observedDelay ?? (remaining.length === 1 ? remaining[0] : possibleTicks && possibleTicks[0] - time);
     if (latency === undefined) return false;
-    const drive = { value: next, evaluated: time, effective: time + latency, data };
+    const drive = {
+      value: next, evaluated: time, effective: time + latency, data,
+      ...(observedDelay !== undefined && { observedDelay: true as const }),
+      ...(netTiming?.highImpedanceRecordedAsZero && { highImpedanceRecordedAsZero: true as const }),
+      ...(netTiming?.outsideModeledDelay && { outsideModeledDelay: true as const }),
+      ...(latency === 0n && zeroFromUnknown.has(time + ":" + next) && { unknownDelayAsZero: true as const }),
+      possibleTicks,
+    };
     if (latency === 0n) {
       state.effective = drive;
       state.pending = undefined;
@@ -252,9 +416,54 @@ export function replayClockDrive(
     }
     return true;
   }
+  function resolveCollision(time: bigint, raw: string) {
+    if (!singleDriverWave || !state.effective || !state.pending) return;
+    const effective = state.effective;
+    const pending = state.pending;
+    const { observation, ordered } = singleDriverWave;
+    const tick = time.toString();
+    const before = observation.history.findLast(event => BigInt(event.tick) < time) ?? observation.initial;
+    const events = observation.history.filter(event => event.tick === tick);
+    const lastValue = events.at(-1)?.value ?? before?.value;
+    const project = (value: string) => ordered ? value : value.replace(/z/g, "0");
+    if (before?.value !== project(effective.value) || lastValue === undefined ||
+        !ordered && [effective.value, pending.value, raw].includes("x")) return;
+    let last = before.value;
+    const observed = events.flatMap(event => {
+      if (event.value === last) return [];
+      last = event.value;
+      return [event.value];
+    });
+    const matching = [];
+    // A settled VCD value can rule out a candidate only when the two
+    // schedules leave distinguishable values at the end of the tick.
+    for (const commit of [false, true]) {
+      const settled = commit ? pending : effective;
+      const candidate: DriveState = { ...state, effective: settled, pending: undefined };
+      if (!schedule(candidate, raw, time, values.get(data), false) || !candidate.effective) return;
+      const final = candidate.effective;
+      const changes = [
+        ...(settled.value !== effective.value ? [settled] : []),
+        ...(final.value !== settled.value ? [final] : []),
+      ];
+      if (ordered ? changes.length !== observed.length ||
+          changes.some((drive, index) => drive.value !== observed[index]) : project(final.value) !== lastValue) continue;
+      const collision = { tick, outcome: commit ? "committed" as const : "canceled" as const };
+      const encoding = !ordered && (effective.value === "z" || final.value === "z");
+      matching.push({
+        state: {
+          ...candidate,
+          effective: { ...final, collision, ...(encoding && { highImpedanceRecordedAsZero: true as const }) },
+        },
+        intermediate: ordered && changes.length === 2 ? { ...changes[0], collision } : undefined,
+      });
+    }
+    if (matching.length === 1) return matching[0];
+  }
   const ordered = [...events].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
-  for (const [time, group] of ordered) {
+  for (const [index, [time, group]] of ordered.entries()) {
     if (time === end) break;
+    nextOperandTick = ordered[index + 1]?.[0];
     operation.throwIfAborted();
     if (state.pending && state.pending.effective < time) {
       state.effective = state.pending;
@@ -268,7 +477,12 @@ export function replayClockDrive(
       continue;
     }
     if (state.pending?.effective === time) {
-      if (raw !== state.requested) return;
+      if (raw !== state.requested) {
+        const collision = resolveCollision(time, raw);
+        if (!collision) return;
+        state = collision.state;
+        continue;
+      }
       state.effective = state.pending;
       state.pending = undefined;
     }
@@ -284,12 +498,24 @@ export function replayClockDrive(
     const bits = project(effective.value);
     return {
       bits,
+      fullBits: effective.value,
       dataSample: /[^z]/.test(bits) ? effective.data : undefined,
       lanes: offsets.map(offset => ({
         offset, value: effective.value[offset],
-        evaluatedTick: effective.evaluated.toString(), effectiveTick: effective.effective.toString(),
+        effectiveTick: effective.effective.toString(),
+        ...(effective.outsideModeledDelay
+          ? { requestedTick: effective.evaluated.toString(), outsideModeledDelay: true as const }
+          : { evaluatedTick: effective.evaluated.toString() }),
+        ...(effective.observedDelay && { observedDelay: true as const }),
+        ...(effective.highImpedanceRecordedAsZero && { highImpedanceRecordedAsZero: true as const }),
+        ...(effective.unknownDelayAsZero && { unknownDelayAsZero: true as const }),
+        ...(effective.collision && { collision: effective.collision }),
         ...(effective.evaluated === start && start > 0n && { seeded: true as const }),
-        ...(pending && { pending: { value: pending.value[offset], tick: pending.effective.toString() } }),
+        ...(pending && { pending: {
+          value: pending.value[offset],
+          ...(pending.possibleTicks ? { possibleTicks: pending.possibleTicks.map(String) } :
+            { tick: pending.effective.toString() }),
+        } }),
       })),
     };
   }
@@ -299,16 +525,29 @@ export function replayClockDrive(
   const slot = readSlot(events.get(end) ?? [], end);
   if (!slot) return;
   if (!appliesAtEnd && !slot.changed) return { before, model, observedPulse };
-  const afterState = { ...state };
+  let afterState = { ...state };
+  let intermediate: DrivePoint | undefined;
   const raw = slot.changed ? slot.raw : undefined;
   if (afterState.pending?.effective === end) {
-    // Both inertial cancellation and commitment are possible in this slot.
-    if (raw !== undefined && raw !== afterState.requested) return;
-    afterState.effective = afterState.pending;
-    afterState.pending = undefined;
+    if (raw !== undefined && raw !== afterState.requested) {
+      const collision = resolveCollision(end, raw);
+      if (!collision) return;
+      afterState = collision.state;
+      intermediate = collision.intermediate;
+    } else {
+      afterState.effective = afterState.pending;
+      afterState.pending = undefined;
+    }
   }
+  nextOperandTick = undefined;
   if (raw !== undefined && !schedule(afterState, raw, end, values.get(data))) return;
   const after = snapshot(afterState);
-  if (!after || after.bits === before.bits) return { before, model, observedPulse };
+  if (!after) return { before, model, observedPulse };
+  if (intermediate) {
+    return { before, during: snapshot({ effective: intermediate }), after, model, observedPulse: true };
+  }
+  if (after.bits === before.bits && (!retainFullTransition || after.fullBits === before.fullBits)) {
+    return { before: afterState.effective?.collision?.tick === sampleTick ? after : before, model, observedPulse };
+  }
   return { before, after, model, observedPulse };
 }

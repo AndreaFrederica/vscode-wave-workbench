@@ -1549,6 +1549,106 @@ test("VCS clock crossing observations preserve pending releases and cancel short
   assert.equal(released.triState.drivers[0].delay[0].pending, undefined);
   assert.deepEqual(status(released), ["unobserved", "unobserved"]);
 });
+for (const [fixture, ordered, vcs] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_ORDERED_DRIVERS, true, true],
+  [process.env.WAVE_TEST_VCS_CLOCK_ORDERED_DRIVERS_NO_DELTA, false, true],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_ORDERED_DRIVERS, false, false],
+]) {
+  test((ordered ? "VCS delta" : vcs ? "VCS without delta" : "Verilator") +
+    " clock crossing observations distinguish ordered driver changes from slot-end values", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_ordered_drivers_tb.";
+    const sample = (name, tick) => ["wave_clock_domains", { observation: { destination: prefix + name, tick } }];
+    const [, early, late, settled] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample("early_q", "14"), sample("late_q", "14"), sample("late_q", "19"),
+    ]).map(result => result.observation ?? result);
+    const statuses = report => report.crossings.map(crossing => crossing.status);
+    assert.equal(early.destinationPoint.value, "0");
+    assert.equal(late.destinationPoint.value, vcs ? "1" : "0");
+    assert.equal(settled.destinationPoint.value, vcs ? "x" : "1");
+    if (ordered) {
+      assert.equal(early.triState.matchedOrderedDrivers, true);
+      assert.equal(late.triState.matchedOrderedDrivers, true);
+      assert.deepEqual(statuses(early), ["possible", "unobserved", "unobserved"]);
+      assert.deepEqual(statuses(late), ["unobserved", "possible", "unobserved"]);
+    } else {
+      assert.equal(early.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(late.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(statuses(early)[2], "possible");
+    }
+  });
+}
+for (const [fixture, ordered, vcs] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_MASKED_DRIVER_ORDER, true, true],
+  [process.env.WAVE_TEST_VCS_CLOCK_MASKED_DRIVER_ORDER_NO_DELTA, false, true],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_MASKED_DRIVER_ORDER, false, false],
+]) {
+  test((ordered ? "VCS delta" : vcs ? "VCS without delta" : "Verilator") +
+    " clock crossing observations account for drive changes masked by a stronger driver", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_masked_driver_order_tb.";
+    const sample = (name, tick) => ["wave_clock_domains", { observation: { destination: prefix + name, tick } }];
+    const [, early, late, settled] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample("early_q", "14"), sample("late_q", "14"), sample("late_q", "19"),
+    ]).map(result => result.observation ?? result);
+    const statuses = report => report.crossings.map(crossing => crossing.status);
+    assert.equal(early.destinationPoint.value, "0");
+    assert.equal(late.destinationPoint.value, vcs ? "1" : "0");
+    assert.equal(settled.destinationPoint.value, vcs ? "x" : "1");
+    if (ordered) {
+      assert.equal(early.triState.matchedOrderedDrivers, true);
+      assert.equal(late.triState.matchedOrderedDrivers, true);
+      assert.deepEqual(statuses(early), ["possible", "unobserved", "unobserved", "unobserved"]);
+      assert.deepEqual(statuses(late), ["unobserved", "possible", "unobserved", "unobserved"]);
+      const weak = late.triState.drivers.find(driver => driver.dataSignal === prefix + "weak_q");
+      assert.deepEqual(weak.possibleDrives, ["z", "0"]);
+      assert.deepEqual(weak.strength, [1, 1]);
+    } else {
+      assert.equal(early.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(late.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(statuses(early)[3], "possible");
+    }
+  });
+}
+for (const [fixture, ordered, vcs] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_PACKED_DRIVER_ORDER, true, true],
+  [process.env.WAVE_TEST_VCS_CLOCK_PACKED_DRIVER_ORDER_NO_DELTA, false, true],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_PACKED_DRIVER_ORDER, false, false],
+]) {
+  test((ordered ? "VCS delta" : vcs ? "VCS without delta" : "Verilator") +
+    " clock crossing observations use packed net ordering for vector and bit queries", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_packed_driver_order_tb.";
+    const observe = (name, bit) => ["wave_clock_domains", {
+      observation: { destination: prefix + name, tick: "14", bit },
+    }];
+    const [, early, earlyHigh, late, lateLow] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      observe("early_q"), observe("early_q", 1), observe("late_q"), observe("late_q", 0),
+    ]).map(result => result.observation ?? result);
+    const statuses = report => report.crossings.map(crossing => crossing.status);
+    assert.equal(early.destinationPoint.value, "00");
+    assert.equal(earlyHigh.destinationPoint.value, "0");
+    assert.equal(late.destinationPoint.value, vcs ? "11" : "00");
+    if (ordered) {
+      for (const report of [early, earlyHigh, late, lateLow]) assert.equal(report.triState.matchedOrderedDrivers, true);
+      assert.deepEqual(statuses(earlyHigh), ["possible", "unobserved", "unobserved", "unobserved"]);
+      assert.deepEqual(earlyHigh.crossings[0].witness.slice(0, 1).map(({ bit, value }) => [bit, value]), [[1, "0"]]);
+      assert.deepEqual(statuses(late), ["unobserved", "possible", "unobserved", "unobserved"]);
+      assert.equal(lateLow.triState.matchedWholeSample, true);
+      assert.deepEqual(statuses(lateLow), ["unobserved", "possible", "unobserved", "unobserved"]);
+      assert.deepEqual(lateLow.crossings[1].witness.slice(0, 1).map(({ bit, value }) => [bit, value]), [[0, "1"]]);
+    } else {
+      assert.equal(earlyHigh.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(lateLow.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(lateLow.triState?.matchedWholeSample, undefined);
+      assert.equal(statuses(earlyHigh)[3], "possible");
+    }
+  });
+}
 const clockZeroDelayFixture = process.env.WAVE_TEST_VCS_CLOCK_ZERO_OBSERVATION;
 test("VCS clock crossing observations constrain zero-delay and release events at the sample tick", {
   skip: !clockZeroDelayFixture,
@@ -1672,6 +1772,464 @@ test("VCS clock crossing observations retain the variable delay sampled when eac
   assert.deepEqual(lane(released), { offset: 0, value: "z", evaluatedTick: "19", effectiveTick: "27" });
   assert.equal(released.crossings[0].status, "unobserved");
 });
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_DELAY_EXPRESSION, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_DELAY_EXPRESSION, false],
+]) {
+  test(simulator + " clock crossing observations evaluate both delay operands at an RHS update", {
+    skip: !fixture,
+  }, () => {
+    const destination = "clock_delay_expression_tb.sampled_q";
+    const [, awaitingDrive, driving, awaitingRelease, released] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...["12", "15", "24", "29"].map(tick =>
+        ["wave_clock_domains", { observation: { destination, tick } }]),
+    ]).map(report => report.observation ?? report);
+    const lane = report => report.triState.drivers[0].delay[0];
+    assert.deepEqual(lane(awaitingDrive).pending, { value: "1", tick: "14" });
+    assert.deepEqual(lane(driving), { offset: 0, value: "1", evaluatedTick: "10", effectiveTick: "14" });
+    if (vcs) {
+      assert.deepEqual(lane(awaitingRelease).pending, { value: "z", possibleTicks: ["26", "27"] });
+      assert.deepEqual(lane(released), {
+        offset: 0, value: "z", evaluatedTick: "20", effectiveTick: "27", observedDelay: true,
+      });
+    } else {
+      assert.equal(awaitingRelease.destinationPoint.value, "0");
+      assert.equal(released.destinationPoint.value, "0");
+      for (const sample of [awaitingRelease, released]) {
+        assert.equal(sample.triState.state, "waveformMismatch");
+        assert.equal(sample.triState.expected, "z");
+        assert.deepEqual(lane(sample), {
+          offset: 0, value: "z", requestedTick: "20", effectiveTick: "24",
+          observedDelay: true, highImpedanceRecordedAsZero: true, outsideModeledDelay: true,
+        });
+        assert.equal(sample.crossings[0].status, "possible");
+      }
+      assert.equal(awaitingRelease.triState.timing, "compatibleWithSampledValue");
+      assert.ok(released.crossings[0].path.includes("clock_delay_expression_tb.bridge"));
+    }
+  });
+}
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_DELAY_TUPLE, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_DELAY_TUPLE, false],
+]) {
+  test(simulator + " clock crossing observations use distinct dynamic rise, fall and release expressions", {
+    skip: !fixture,
+  }, () => {
+    const observe = (tick, name = "sampled_q") => ["wave_clock_domains", {
+      observation: { destination: "clock_delay_tuple_tb." + name, tick },
+    }];
+    const [, firstRise, awaitingFall, falling, secondRise, awaitingRelease, released, pair] = callTraceMcp(
+      path.resolve(fixture), [
+        ["wave_open", { path: "run.waveproj" }], ...["13", "20", "22", "29", "34", "41"].map(tick => observe(tick)),
+        observe("37", "sampled_pair_q"),
+      ],
+    ).map(report => report.observation ?? report);
+    const lane = report => report.triState.drivers[0].delay[0];
+    assert.equal(firstRise.triState.drivers[0].delayModel, vcs ? undefined : "verilatorRiseFall");
+    assert.equal(lane(firstRise).effectiveTick, "12");
+    assert.deepEqual(lane(awaitingFall).pending, { value: "0", tick: "21" });
+    assert.equal(lane(falling).effectiveTick, "21");
+    assert.equal(lane(secondRise).effectiveTick, "28");
+    assert.deepEqual(lane(awaitingRelease).pending, { value: "z", tick: vcs ? "40" : "35" });
+    assert.equal(released.destinationPoint.value, vcs ? "z" : "0");
+    assert.equal(lane(released).effectiveTick, vcs ? "40" : "35");
+    assert.equal(pair.destinationPoint.value, vcs ? "z" : "0");
+    assert.equal(lane(pair).effectiveTick, vcs ? "34" : "35");
+  });
+}
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_DELAY_X, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_DELAY_X, false],
+]) {
+  test(simulator + " clock crossing observations distinguish an unknown drive from an unknown dynamic delay", {
+    skip: !fixture,
+  }, () => {
+    const destination = "clock_delay_x_tb.sampled_q";
+    const [, first, second, third, earlyRise, lateRise] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...["19", "37", "56", "72", "85"].map(tick =>
+        ["wave_clock_domains", { observation: { destination, tick } }]),
+    ]).map(report => report.observation ?? report);
+    const lane = report => report.triState.drivers[0].delay[0];
+    if (vcs) {
+      assert.deepEqual([first, second, third].map(report => report.triState.state),
+        ["unknownDrive", "unknownDrive", "unknownDrive"]);
+      assert.deepEqual([first, second, third].map(report => lane(report).effectiveTick), ["18", "37", "56"]);
+      assert.equal(earlyRise.destinationPoint.value, "1");
+      assert.deepEqual(lane(earlyRise), {
+        offset: 0, value: "1", evaluatedTick: "70", effectiveTick: "70", unknownDelayAsZero: true,
+      });
+    } else {
+      assert.deepEqual([first, second, third].map(report => report.destinationPoint.value), ["1", "0", "0"]);
+      assert.equal(earlyRise.destinationPoint.value, "0");
+      assert.deepEqual(lane(earlyRise).pending, { value: "1", tick: "79" });
+      assert.equal(lane(lateRise).effectiveTick, "79");
+      assert.equal(lane(lateRise).unknownDelayAsZero, undefined);
+    }
+  });
+}
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_PACKED_DELAY_X, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_PACKED_DELAY_X, false],
+]) {
+  test(simulator + " clock crossing observations select the delay for a packed unknown drive", {
+    skip: !fixture,
+  }, () => {
+    const destination = "clock_packed_delay_x_tb.sampled_q";
+    const observe = (tick, bit) => ["wave_clock_domains", { observation: { destination, tick, bit } }];
+    const [, waiting, lowUnknown, lowBit, highBit, nextUnknown, highUnknown, rise, later] = callTraceMcp(
+      path.resolve(fixture), [
+        ["wave_open", { path: "run.waveproj" }],
+        observe("23"), observe("31"), observe("31", 0), observe("31", 1),
+        observe("50"), observe("65"), observe("72"), observe("80"),
+      ],
+    ).map(result => result.observation ?? result);
+    const lanes = report => report.triState.drivers[0].delay;
+    if (vcs) {
+      assert.deepEqual(lanes(waiting)[1].pending, { value: "x", tick: "29" });
+      assert.equal(lowUnknown.destinationPoint.value, "1x");
+      assert.ok(lanes(lowUnknown).every(lane => lane.effectiveTick === "29"));
+      assert.equal(lowBit.triState.state, "unknownDrive");
+      assert.equal(highBit.triState.state, "singleDriver");
+      assert.ok(lanes(nextUnknown).every(lane => lane.effectiveTick === "48"));
+      assert.equal(highUnknown.destinationPoint.value, "x0");
+      assert.ok(lanes(highUnknown).every(lane => lane.effectiveTick === "64"));
+      assert.equal(rise.destinationPoint.value, "01");
+      assert.ok(lanes(rise).every(lane => lane.effectiveTick === "69" && lane.unknownDelayAsZero));
+    } else {
+      assert.equal(lowUnknown.destinationPoint.value, "10");
+      assert.ok(lanes(lowUnknown).every(lane => lane.effectiveTick === "22"));
+      assert.equal(rise.destinationPoint.value, "00");
+      assert.deepEqual(lanes(rise)[1].pending, { value: "1", tick: "78" });
+      assert.equal(later.destinationPoint.value, "01");
+      assert.ok(lanes(later).every(lane => lane.effectiveTick === "78"));
+    }
+  });
+}
+const clockVariableDelaySlotFixture = process.env.WAVE_TEST_VCS_CLOCK_VARIABLE_DELAY_SLOT;
+test("VCS clock crossing observations resolve same-tick delay choices from recorded net events", {
+  skip: !clockVariableDelaySlotFixture,
+}, () => {
+  const destination = "clock_dynamic_slot_tb.sampled_q";
+  const [, waiting, driving, holding, released] = callTraceMcp(path.resolve(clockVariableDelaySlotFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["12", "15", "21", "24"].map(tick => ["wave_clock_domains", { observation: { destination, tick } }]),
+  ]).map(report => report.observation ?? report);
+  const lane = report => report.triState.drivers[0].delay[0];
+  assert.equal(waiting.triState.state, "released");
+  assert.deepEqual(lane(waiting).pending, { value: "1", possibleTicks: ["14", "18"] });
+  assert.deepEqual(lane(driving), {
+    offset: 0, value: "1", evaluatedTick: "10", effectiveTick: "14", observedDelay: true,
+  });
+  assert.equal(driving.crossings[0].status, "consistentWithObservations");
+  assert.equal(holding.triState.value, "1");
+  assert.deepEqual(lane(holding).pending, { value: "z", possibleTicks: ["22", "28"] });
+  assert.equal(released.triState.state, "released");
+  assert.deepEqual(lane(released), {
+    offset: 0, value: "z", evaluatedTick: "20", effectiveTick: "22", observedDelay: true,
+  });
+});
+const clockVariableDelayVerilator = process.env.WAVE_TEST_VERILATOR_CLOCK_VARIABLE_DELAY;
+test("Verilator clock crossing observations keep recorded values alongside inferred four-state drives", {
+  skip: !clockVariableDelayVerilator,
+}, () => {
+  const destination = "clock_dynamic_observation_tb.sampled_q";
+  const [, waiting, driving, holding, released] = callTraceMcp(path.resolve(clockVariableDelayVerilator), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["12", "15", "24", "29"].map(tick => ["wave_clock_domains", { observation: { destination, tick } }]),
+  ]).map(report => report.observation ?? report);
+  const lane = report => report.triState.drivers[0].delay[0];
+  assert.deepEqual(lane(waiting).pending, { value: "1", tick: "14" });
+  assert.equal(waiting.destinationPoint.value, "0");
+  assert.deepEqual(lane(driving), { offset: 0, value: "1", evaluatedTick: "10", effectiveTick: "14" });
+  assert.equal(driving.crossings[0].status, "consistentWithObservations");
+  assert.deepEqual(lane(holding).pending, { value: "z", tick: "27" });
+  assert.deepEqual(lane(released), { offset: 0, value: "z", evaluatedTick: "19", effectiveTick: "27" });
+  assert.equal(released.triState.state, "waveformMismatch");
+  assert.equal(released.triState.value, "0");
+  assert.equal(released.triState.expected, "z");
+  assert.equal(released.crossings[0].status, "possible");
+});
+const clockVariableDelayVerilatorSlot = process.env.WAVE_TEST_VERILATOR_CLOCK_VARIABLE_DELAY_SLOT;
+test("Verilator clock crossing observations confirm delay choices through distinguishable VCD changes", {
+  skip: !clockVariableDelayVerilatorSlot,
+}, () => {
+  const destination = "clock_dynamic_slot_tb.sampled_q";
+  const [, waiting, driving, holding, released] = callTraceMcp(path.resolve(clockVariableDelayVerilatorSlot), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["12", "15", "21", "24"].map(tick => ["wave_clock_domains", { observation: { destination, tick } }]),
+  ]).map(report => report.observation ?? report);
+  const lane = report => report.triState.drivers[0].delay[0];
+  assert.deepEqual(lane(waiting).pending, { value: "1", possibleTicks: ["14", "18"] });
+  assert.deepEqual(lane(driving), {
+    offset: 0, value: "1", evaluatedTick: "10", effectiveTick: "14", observedDelay: true,
+    highImpedanceRecordedAsZero: true,
+  });
+  assert.deepEqual(lane(holding).pending, { value: "z", possibleTicks: ["22", "28"] });
+  assert.deepEqual(lane(released), {
+    offset: 0, value: "z", evaluatedTick: "20", effectiveTick: "22", observedDelay: true,
+    highImpedanceRecordedAsZero: true,
+  });
+  assert.equal(released.triState.value, "0");
+  assert.equal(released.triState.state, "waveformMismatch");
+});
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_VARIABLE_ZERO_SLOT, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_VARIABLE_ZERO_SLOT, false],
+]) {
+  test(simulator + " clock crossing observations distinguish visible zero-delay events from unrecorded releases", {
+    skip: !fixture,
+  }, () => {
+    const query = (target, tick) => ["wave_clock_domains", {
+      observation: { destination: "clock_dynamic_zero_slot_tb." + target, tick },
+    }];
+    const [, waiting, driving, released, lowWaiting, lowReleased] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      query("sampled_q", "12"), query("sampled_q", "15"), query("sampled_q", "22"),
+      query("sampled_low_q", "22"), query("sampled_low_q", "26"),
+    ]).map(report => report.observation ?? report);
+    const lane = report => report.triState.drivers[0].delay[0];
+    assert.equal(waiting.destinationPoint.value, vcs ? "z" : "0");
+    if (vcs) assert.deepEqual(lane(waiting).pending, { value: "1", tick: "13" });
+    for (const [report, value, evaluatedTick, effectiveTick] of [
+      [driving, "1", "10", "13"], [released, "z", "20", "20"],
+    ]) {
+      assert.deepEqual(lane(report), {
+        offset: 0, value, evaluatedTick, effectiveTick, observedDelay: true,
+        ...(!vcs && { highImpedanceRecordedAsZero: true }),
+      });
+    }
+    assert.equal(released.destinationPoint.value, vcs ? "z" : "0");
+    assert.deepEqual(lane(lowWaiting).pending, { value: "z", possibleTicks: ["24", "28"] });
+    if (vcs) {
+      assert.equal(lowReleased.destinationPoint.value, "z");
+      assert.equal(lane(lowReleased).effectiveTick, "24");
+    } else {
+      assert.equal(lowReleased.destinationPoint.value, "0");
+      assert.equal(lowReleased.triState, undefined);
+      assert.equal(lowReleased.crossings[0].status, "possible");
+    }
+  });
+}
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_VARIABLE_DELAY_EDGE, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_VARIABLE_DELAY_EDGE, false],
+]) {
+  test(simulator + " clock crossing observations use captured values when variable delays settle at the edge", {
+    skip: !fixture,
+  }, () => {
+    const query = (target, tick) => ["wave_clock_domains", {
+      observation: { destination: "clock_dynamic_edge_tb." + target, tick },
+    }];
+    const [, driving, released, beforeZero, afterZero] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      query("late_q", "14"), query("late_q", "22"),
+      query("zero_early_q", "16"), query("zero_late_q", "16"),
+    ]).map(report => report.observation ?? report);
+    const lane = report => report.triState.drivers[0].delay[0];
+    for (const [report, value, evaluatedTick, effectiveTick] of [
+      [driving, "1", "10", "14"], [released, "z", "20", "22"],
+    ]) {
+      assert.equal(report.triState.timing, "compatibleWithSampledValue");
+      assert.deepEqual(lane(report), {
+        offset: 0, value, evaluatedTick, effectiveTick, observedDelay: true,
+        ...(!vcs && { highImpedanceRecordedAsZero: true }),
+      });
+    }
+    assert.equal(driving.crossings[0].status, "possible");
+    assert.equal(released.triState.value, vcs ? "z" : "0");
+    assert.equal(released.triState.state, vcs ? "released" : "waveformMismatch");
+    if (vcs) {
+      assert.equal(beforeZero.triState.timing, "compatibleWithSampledValue");
+      assert.equal(beforeZero.triState.state, "released");
+      assert.equal(beforeZero.crossings[0].status, "unobserved");
+      assert.equal(afterZero.triState.timing, "compatibleWithSampledValue");
+      assert.deepEqual(lane(afterZero), {
+        offset: 0, value: "1", evaluatedTick: "16", effectiveTick: "16", observedDelay: true,
+      });
+    } else {
+      for (const report of [beforeZero, afterZero]) {
+        assert.equal(report.destinationPoint.value, "0");
+        assert.equal(report.triState, undefined);
+        assert.equal(report.crossings[0].status, "possible");
+      }
+    }
+  });
+}
+const verilatorDelayCollision = process.env.WAVE_TEST_VERILATOR_CLOCK_DELAY_COLLISION;
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_DELAY_COLLISION, true],
+  ["Verilator", verilatorDelayCollision, false],
+]) {
+  test(simulator + " clock crossing observations retain a committed drive when its replacement arrives at expiry", {
+    skip: !fixture,
+  }, () => {
+    const queries = ["commit_q", "cancel_q"].flatMap(target => ["14", "16", "20"].map(tick =>
+      ["wave_clock_domains", { observation: { destination: "clock_delay_collision_tb." + target, tick } }]));
+    const [, ...results] = callTraceMcp(path.resolve(fixture), [["wave_open", { path: "run.waveproj" }], ...queries]);
+    for (const index of [0, 3]) {
+      const [atCollision, holding, released] = results.slice(index, index + 3).map(result => result.observation);
+      assert.equal(atCollision.triState.timing, "compatibleWithSampledValue");
+      for (const observation of [atCollision, holding]) {
+        assert.equal(observation.destinationPoint.value, "1");
+        assert.deepEqual(observation.triState.drivers[0].delay[0], {
+          offset: 0, value: "1", evaluatedTick: "10", effectiveTick: "14",
+          collision: { tick: "14", outcome: "committed" },
+          pending: { value: "z", tick: "18" },
+          ...(!vcs && { highImpedanceRecordedAsZero: true }),
+        });
+      }
+      assert.equal(released.destinationPoint.value, vcs ? "z" : "0");
+      assert.equal(released.triState.drivers[0].delay[0].effectiveTick, "18");
+    }
+  });
+}
+test("clock crossing observations distinguish a canceled drive in a controlled VCD replay", {
+  skip: !verilatorDelayCollision,
+}, t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-delay-collision-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const fixture = path.resolve(verilatorDelayCollision);
+  const config = JSON.parse(fs.readFileSync(path.join(fixture, "run.waveproj"), "utf8"));
+  const lines = fs.readFileSync(path.join(fixture, config.waveform), "utf8").split(/\r?\n/);
+  const ids = new Set(["cancel_bridge", "cancel_q"].map(name =>
+    lines.find(line => line.includes(" " + name + " $end")).trim().split(/\s+/)[3]));
+  let tick = 0;
+  const changed = lines.filter(line => {
+    if (line.startsWith("#")) tick = Number(line.slice(1));
+    return tick === 0 || !/^[01]/.test(line) || !ids.has(line.slice(1));
+  });
+  assert.equal(lines.length - changed.length, 4);
+  fs.writeFileSync(path.join(directory, "trace.vcd"), changed.join("\n"));
+  config.waveform = "trace.vcd";
+  config.verilator = path.resolve(fixture, config.verilator);
+  config.traceProject = { filelist: path.resolve(fixture, config.traceProject.filelist), workingDirectory: fixture };
+  fs.writeFileSync(path.join(directory, "run.waveproj"), JSON.stringify(config));
+  const [, atCollision, later] = callTraceMcp(directory, [
+    ["wave_open", { path: "run.waveproj" }],
+    ...["14", "16"].map(tick =>
+      ["wave_clock_domains", { observation: { destination: "clock_delay_collision_tb.cancel_q", tick } }]),
+  ]);
+  for (const { observation } of [atCollision, later]) {
+    assert.equal(observation.destinationPoint.value, "0");
+    assert.deepEqual(observation.triState.drivers[0].delay[0], {
+      offset: 0, value: "z", evaluatedTick: "0", effectiveTick: "4",
+      collision: { tick: "14", outcome: "canceled" }, highImpedanceRecordedAsZero: true,
+    });
+  }
+});
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_DELAY_COLLISION_PULSE, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_DELAY_COLLISION_PULSE, false],
+]) {
+  test(simulator + " clock crossing observations inspect a drive committed and released in one tick", {
+    skip: !fixture,
+  }, () => {
+    const sample = (target, tick) => ["wave_clock_domains", {
+      observation: { destination: "clock_delay_collision_pulse_tb." + target, tick },
+    }];
+    const [, pulse, sameTick, later] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      sample("pulse_q", "14"), sample("settled_q", "14"), sample("settled_q", "17"),
+    ]).map(result => result.observation ?? result);
+    assert.equal(pulse.destinationPoint.value, "1");
+    assert.equal(sameTick.destinationPoint.value, vcs ? "z" : "1");
+    assert.equal(pulse.crossings[0].status, "possible");
+    if (!vcs) {
+      assert.equal(pulse.triState.drivers[0].delayModel, "verilatorRiseFall");
+      assert.deepEqual(pulse.triState.drivers[0].delay[0].pending, { value: "z", tick: "18" });
+      assert.equal(later.destinationPoint.value, "1");
+      return;
+    }
+    assert.equal(pulse.triState.timing, "compatibleWithSampledValue");
+    assert.equal(pulse.triState.drivers[0].observedPulse, true);
+    assert.deepEqual(pulse.triState.drivers[0].delay[0], {
+      offset: 0, value: "1", evaluatedTick: "10", effectiveTick: "14",
+      collision: { tick: "14", outcome: "committed" },
+    });
+    assert.deepEqual(pulse.crossings[0].witness[0].tick, "1");
+    assert.equal(sameTick.triState.state, "ambiguousSameTick");
+    assert.deepEqual(sameTick.triState.drivers[0].possibleDrives, ["z"]);
+    assert.equal(sameTick.crossings[0].status, "unobserved");
+    assert.equal(later.triState.state, "released");
+    assert.equal(later.triState.drivers[0].delay[0].effectiveTick, "14");
+  });
+}
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_RISE_FALL_RELEASE, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_RISE_FALL_RELEASE, false],
+]) {
+  test(simulator + " clock crossing observations report the simulator's effective release delay", {
+    skip: !fixture,
+  }, () => {
+    const destination = "clock_verilator_delay_tb.sampled_q";
+    const [, rise, pendingFall, fall, pendingRelease, at37, released] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ...["13", "20", "22", "33", "37", "40"].map(tick =>
+        ["wave_clock_domains", { observation: { destination, tick } }]),
+    ]).map(result => result.observation ?? result);
+    const lane = report => report.triState.drivers[0].delay[0];
+    assert.equal(rise.triState.drivers[0].delayModel, vcs ? undefined : "verilatorRiseFall");
+    assert.equal(lane(rise).effectiveTick, "12");
+    assert.deepEqual(lane(pendingFall).pending, { value: "0", tick: "21" });
+    assert.equal(lane(fall).effectiveTick, "21");
+    assert.deepEqual(lane(pendingRelease).pending, { value: "z", tick: vcs ? "39" : "35" });
+    assert.equal(at37.destinationPoint.value, vcs ? "1" : "0");
+    assert.equal(lane(at37).value, vcs ? "1" : "z");
+    assert.equal(lane(released).effectiveTick, vcs ? "39" : "35");
+    assert.equal(released.triState.state, vcs ? "released" : "waveformMismatch");
+  });
+}
+for (const [simulator, fixture, vcs] of [
+  ["VCS", process.env.WAVE_TEST_VCS_CLOCK_GENERATED_DELAY, true],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_GENERATED_DELAY, false],
+]) {
+  test(simulator + " clock crossing observations retain packed delay and bit evidence in each generate instance", {
+    skip: !fixture,
+  }, () => {
+    const observation = (lane, target, tick, bit) => ["wave_clock_domains", {
+      observation: { destination: `clock_generated_delay_tb.lane[${lane}].${target}`, tick, bit },
+    }];
+    const [, edge0, edge1, heldBit, fall, release, unchangedBit, releasedBit] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      observation(0, "edge_q", "18"), observation(1, "edge_q", "18"),
+      observation(1, "edge_q", "18", 0), observation(0, "sampled_q", "32"),
+      observation(0, "edge_q", "45"), observation(0, "edge_q", "18", 0),
+      observation(0, "edge_q", "45", 0),
+    ]).map(result => result.observation ?? result);
+    const driver = report => report.triState.drivers[0];
+    assert.equal(edge0.destinationPoint.value, vcs ? "11" : "10");
+    assert.equal(edge1.destinationPoint.value, "01");
+    assert.equal(edge1.triState.timing, "compatibleWithSampledValue");
+    assert.equal(driver(edge1).delayModel, vcs ? "vcsVector" : "verilatorRiseFall");
+    assert.ok(driver(edge1).delay.every(lane => lane.effectiveTick === "18"));
+    assert.equal(heldBit.destinationPoint.value, "1");
+    assert.equal(heldBit.triState.value, "1");
+    assert.equal(driver(heldBit).delay[0].offset, 1);
+    assert.ok(driver(fall).delay.every(lane => lane.effectiveTick === "30"));
+    assert.equal(release.destinationPoint.value, vcs ? "11" : "00");
+    assert.equal(unchangedBit.destinationPoint.tick, "18");
+    assert.equal(unchangedBit.destinationPoint.value, vcs ? "1" : "0");
+    assert.equal(releasedBit.destinationPoint.tick, "45");
+    assert.equal(releasedBit.destinationPoint.sampling, "inferredClockEdge");
+    assert.equal(releasedBit.destinationPoint.value, vcs ? "1" : "0");
+    if (vcs) {
+      assert.ok(driver(release).delay.every(lane => lane.pending.tick === "49"));
+      assert.equal(driver(releasedBit).delay[0].pending.tick, "49");
+    } else {
+      assert.equal(unchangedBit.destinationPoint.sampling, "inferredClockEdge");
+      assert.equal(unchangedBit.crossings[0].status, "possible");
+      assert.equal(driver(unchangedBit).delay[0].effectiveTick, "18");
+      assert.equal(release.triState.timing, "compatibleWithSampledValue");
+      assert.equal(release.triState.expected, "zz");
+      assert.ok(driver(release).delay.every(lane => lane.effectiveTick === "45"));
+      assert.equal(releasedBit.triState.expected, "z");
+      assert.equal(driver(releasedBit).delay[0].effectiveTick, "45");
+    }
+  });
+}
 const clockVectorDelayFixture = process.env.WAVE_TEST_VCS_CLOCK_VECTOR_DELAY;
 test("VCS clock crossing observations replay packed assignments as one delayed event", {
   skip: !clockVectorDelayFixture,

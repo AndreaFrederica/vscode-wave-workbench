@@ -198,6 +198,28 @@ function remapVariableDelay(
   if (signal !== undefined) return [signal, delay[1]];
 }
 
+function remapDelayExpression(
+  delay: VideTrace["assignments"][number]["continuousDelayExpression"],
+  ids: ReadonlyMap<number, number>,
+  scopedIds?: ReadonlyMap<number | string, number>,
+  generateIndices?: ReadonlyMap<string, number>,
+): VideTrace["assignments"][number]["continuousDelayExpression"] {
+  if (!delay) return;
+  const value = remapValue(delay[0], ids, scopedIds, generateIndices);
+  if (value) return [value, delay[1]];
+}
+
+function remapDelayTuple(
+  delay: VideTrace["assignments"][number]["continuousDelayTuple"],
+  ids: ReadonlyMap<number, number>,
+  scopedIds?: ReadonlyMap<number | string, number>,
+  generateIndices?: ReadonlyMap<string, number>,
+): VideTrace["assignments"][number]["continuousDelayTuple"] {
+  if (!delay) return;
+  const values = delay[0].map(value => remapValue(value, ids, scopedIds, generateIndices));
+  if (values.every(value => value !== undefined)) return [values, delay[1]];
+}
+
 function componentKey(offset: number, component: number) {
   return offset + ":" + component;
 }
@@ -714,6 +736,8 @@ export async function expandInstanceTrace(
           ),
           value,
           continuousVariableDelay: remapVariableDelay(assignment.continuousVariableDelay, mapping),
+          continuousDelayExpression: remapDelayExpression(assignment.continuousDelayExpression, mapping),
+          continuousDelayTuple: remapDelayTuple(assignment.continuousDelayTuple, mapping),
           wordRead: remapWordRead(assignment.wordRead, mapping),
           fieldRead: remapFieldRead(assignment.fieldRead, mapping),
           targetField: remapFieldRead(assignment.targetField, mapping),
@@ -1875,6 +1899,8 @@ async function bindGenerateAssignments(
         waitPredicates: remapWaitPredicates(assignment.waitPredicates, ids),
         value,
         continuousVariableDelay: remapVariableDelay(assignment.continuousVariableDelay, ids),
+        continuousDelayExpression: remapDelayExpression(assignment.continuousDelayExpression, ids, undefined, indices),
+        continuousDelayTuple: remapDelayTuple(assignment.continuousDelayTuple, ids, undefined, indices),
         wordRead: remapWordRead(assignment.wordRead, ids, undefined, indices),
         fieldRead: remapFieldRead(assignment.fieldRead, ids),
         targetField: remapFieldRead(assignment.targetField, ids),
@@ -2734,6 +2760,9 @@ function bindHierarchicalOperands(
       hierarchicalTargets,
       hasUnresolvedOperands: unresolved || assignment.hasUnresolvedOperands,
       continuousVariableDelay: unresolved ? undefined : remapVariableDelay(assignment.continuousVariableDelay, localIds),
+      continuousDelayExpression: unresolved ? undefined :
+        remapDelayExpression(assignment.continuousDelayExpression, localIds, scopedIds),
+      continuousDelayTuple: unresolved ? undefined : remapDelayTuple(assignment.continuousDelayTuple, localIds, scopedIds),
       unresolvedControlOnly: unresolved
         ? undefined
         : assignment.unresolvedControlOnly,

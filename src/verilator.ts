@@ -93,6 +93,7 @@ interface AstNode {
   stmtsp?: AstNode[];
   itemsp?: AstNode[];
   lhsp?: AstNode[];
+  timingControlp?: AstNode[];
   varsp?: AstNode[];
 }
 
@@ -414,6 +415,28 @@ export class VerilatorDesign implements DesignSession {
       line: match ? Number(match[2]) : 0,
       column: Number(match?.[3] ?? 0),
     };
+  }
+
+  continuousDelayArity(instance: string, target: string, file: string,
+    start: { line: number; character: number }) {
+    const scope = this.lookup(instance) ?? this.lookup(instance.replace(/^TOP\./, ""));
+    if (!scope) return;
+    const owner = scope.node.type === "CELL" ? scope.definition : scope.node;
+    const statements = [...(owner.stmtsp ?? []), ...(owner.itemsp ?? [])].flatMap(node =>
+      node.type === "ALWAYS" ? node.stmtsp ?? [] : [node]);
+    const assignments = statements.filter(node => {
+      const lhs = node.lhsp?.[0];
+      if (node.type !== "ASSIGNW" || lhs?.type !== "VARREF" || rtlName(lhs) !== target) return false;
+      const { file: source, line, column } = this.sourcePosition(lhs.loc);
+      return source === file && line === start.line + 1 && column === start.character + 1;
+    });
+    if (assignments.length !== 1) return;
+    const [delay] = assignments[0].timingControlp ?? [];
+    if (delay?.type !== "DELAY" || delay.lhsp?.length !== 1 ||
+        Object.entries(delay).some(([key, value]) => Array.isArray(value) && key !== "lhsp" && key !== "rhsp"))
+      return;
+    if (!delay.rhsp?.length) return 1 as const;
+    if (delay.rhsp.length === 1) return 2 as const;
   }
 
   private makeScope(

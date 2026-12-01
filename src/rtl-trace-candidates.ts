@@ -1577,8 +1577,8 @@ export function traceCursorWriters(trace: VideTrace, evidence: Evidence) {
           )
         ? "writersExcluded"
         : candidates.some(
-              ({ status, value }) =>
-                status !== "contradictedByObservations" && value?.match,
+              candidate => candidate.status !== "contradictedByObservations" &&
+                (candidate.value?.match || projectedCopyMatches(trace, root, candidate)),
             )
           ? "sameValueWritePossible"
           : "inconclusive";
@@ -1588,6 +1588,21 @@ export function traceCursorWriters(trace: VideTrace, evidence: Evidence) {
     candidateStatus,
     candidates,
   };
+}
+
+function projectedCopyMatches(
+  trace: VideTrace,
+  root: Observation,
+  candidate: ReturnType<typeof evaluateCandidates>[number],
+) {
+  const assignment = trace.assignments[candidate.assignment];
+  if (!root.projected || root.bit === undefined || candidate.value ||
+      assignment?.kind !== "nonblocking" || assignment.value?.op !== "signal" ||
+      assignment.targetRange || assignment.targetIndex || assignment.targetField || assignment.targetElementIndex)
+    return false;
+  return candidate.rhsSamples?.length === 1 &&
+    candidate.rhsSamples[0].signal === assignment.value.args &&
+    candidate.rhsSamples[0].values.some(({ match }) => match);
 }
 
 export type TemporalLimits = {
@@ -2136,8 +2151,10 @@ export function buildTemporalTrace(
   const eligible = cursorSample?.candidates.filter(candidate => candidate.status !== "contradictedByObservations");
   const sampleWriter = eligible?.length === 1 ? eligible[0] : undefined;
   const inferredSample = cursorSample?.candidateStatus === "sameValueWritePossible" &&
-    sampleWriter?.status === "consistentWithObservations" && sampleWriter.value?.match === true &&
-    (rootView?.projected || sampleWriter.value.expected.length === cursorSample.value.length) &&
+    sampleWriter?.status === "consistentWithObservations" && rootView &&
+    ((sampleWriter.value?.match === true &&
+      (rootView.projected || sampleWriter.value.expected.length === cursorSample.value.length)) ||
+      projectedCopyMatches(trace, rootView, sampleWriter)) &&
     trace.assignments[sampleWriter.assignment]?.kind === "nonblocking" &&
     matchesObservedClockTrigger(trace.signals, sampleWriter.triggers, limits?.clockSample ?? [])
     ? cursorSample : undefined;

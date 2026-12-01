@@ -190,6 +190,8 @@ export interface VideTrace {
     continuousDriveStrength?: [number, number];
     continuousDelayFs?: [string, string, string];
     continuousVariableDelay?: [signal: number, unitFs: string];
+    continuousDelayExpression?: [value: AssignmentValue, unitFs: string];
+    continuousDelayTuple?: [values: AssignmentValue[], unitFs: string];
     initializationAtStart?: true;
     unresolvedControlOnly?: true;
     value?: AssignmentValue;

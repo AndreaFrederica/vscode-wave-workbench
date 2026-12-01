@@ -2618,11 +2618,23 @@ export function registerWaveCommands(
                 (driver.observedPulse ? " · Pulse matched recorded net changes" : "") +
                 (driver.delay?.length
                   ? (driver.delay[0].seeded ? " · Settled by " : " · Effective @") + driver.delay[0].effectiveTick +
+                    (driver.delay[0].observedDelay ? " (matched recorded net change)" : "") +
+                    (driver.delay[0].collision ? " · Due drive " + driver.delay[0].collision.outcome +
+                      " @" + driver.delay[0].collision.tick : "") +
+                    (driver.delay[0].highImpedanceRecordedAsZero ? " · VCD records high impedance as 0" : "") +
+                    (driver.delay[0].unknownDelayAsZero ? " · VCS applied zero delay for an unknown delay value" : "") +
+                    ("requestedTick" in driver.delay[0]
+                      ? " · Release recorded outside modeled delay after request @" + driver.delay[0].requestedTick : "") +
+                    (driver.delayModel === "verilatorRiseFall" ? " · Verilator rise/fall delays" :
+                      driver.delayModel === "verilatorSingleDelay" ? " · Verilator single delay" : "") +
                     (driver.delay[0].pending
                       ? ", pending " + driver.delay.map(lane => lane.pending?.value).join("") +
-                        " @" + driver.delay[0].pending.tick : "")
+                        " @" + ("possibleTicks" in driver.delay[0].pending
+                          ? driver.delay[0].pending.possibleTicks.join(" or ") : driver.delay[0].pending.tick) : "")
                   : "")).join(", ") +
               (triState.strengthModelOnly ? " · Drive strengths inferred from RTL" : "") +
+              (triState.matchedOrderedDrivers ? " · Drive order matched recorded net changes" : "") +
+              (triState.matchedWholeSample ? " · Matched the recorded destination vector" : "") +
               (triState.timing && triState.state !== "ambiguousSameTick"
                 ? " · Same-tick state inferred from sampled value" : "") : "") +
             ("witness" in crossing && crossing.witness

@@ -12,6 +12,7 @@ type Assignment = VideTrace["assignments"][number];
 type Drive = { drive: string; strength: readonly [number, number] };
 type ReplayedDrive = NonNullable<ReturnType<typeof replayClockDrive>>["before"];
 type ClockDriver = Drive & {
+  fullDrive: string;
   data: number;
   signal: string;
   dataSignal: string;
@@ -44,6 +45,51 @@ function resolvesBit(drivers: readonly Drive[], bit: number) {
   return { value: possible[0] || possible[1] ? "x" : "z" };
 }
 
+function orderedDriverStates(
+  choices: readonly ClockDriver[][],
+  combinations: readonly ClockDriver[][],
+  recorded: readonly (string | undefined)[],
+) {
+  if (choices.some(options => options.length > 2 || options.some(driver => driver.observedPulse))) return;
+  let stride = 1;
+  const steps: number[] = [];
+  for (const options of [...choices].reverse()) {
+    if (options.length === 2) steps.push(stride);
+    stride *= options.length;
+  }
+  const values = recorded.filter((value, index) => index === 0 || value !== recorded[index - 1]);
+  // Require evidence of intermediate net values in the recording.
+  if (values.length < 3 || values.length > steps.length + 1 || values.includes(undefined)) return;
+  const width = values[0]!.length;
+  if (!width || values.some(value => value?.length !== width) ||
+      choices.some(options => options.some(driver => driver.fullDrive.length !== width))) return;
+  const resolved = combinations.map(drivers => {
+    const full = drivers.map(({ fullDrive: drive, strength }) => ({ drive, strength }));
+    return Array.from({ length: width }, (_, bit) => resolvesBit(full, bit).value).join("");
+  });
+  const states = new Set<number>();
+  const complete = combinations.length - 1;
+  const memo = new Map<string, boolean>();
+  function visit(mask: number, index: number): boolean {
+    if (resolved[mask] !== values[index]) return false;
+    const key = mask + ":" + index;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+    let compatible = mask === complete && index === values.length - 1;
+    for (const step of steps) {
+      if (mask & step) continue;
+      const next = mask | step;
+      // A masked or redundant driver can change without changing the net.
+      const nextIndex = resolved[next] === resolved[mask] ? index : index + 1;
+      if (visit(next, nextIndex)) compatible = true;
+    }
+    if (compatible) states.add(mask);
+    memo.set(key, compatible);
+    return compatible;
+  }
+  if (visit(0, 0)) return states;
+}
+
 function stableSample(observation: Observation | undefined, tick: string) {
   if (!observation || observation.projected || observation.real ||
       observation.recordedSignal?.text || observation.historyTruncated) return;
@@ -58,7 +104,7 @@ function stableSample(observation: Observation | undefined, tick: string) {
 function triStateDriver(assignment: Assignment, width: number) {
   if (assignment.kind !== "continuous" ||
       (!assignment.delayFreeContinuous && !assignment.continuousDriveStrength && !assignment.continuousDelayFs &&
-        !assignment.continuousVariableDelay) ||
+        !assignment.continuousVariableDelay && !assignment.continuousDelayExpression && !assignment.continuousDelayTuple) ||
       assignment.hasUnresolvedOperands || assignment.targets.length !== 1 || assignment.guards?.length ||
       assignment.targetRange || assignment.targetIndex || assignment.targetField || assignment.targetElementIndex ||
       assignment.value?.op !== "conditional") return;
@@ -118,6 +164,11 @@ export function sampleClockTriState(
       .flatMap(event => event?.value ? [project(event.value)] : []),
   );
   if (!recordedValues.has(sample.value)) return;
+  const stableRecordedValue = recorded ? project(recorded.bits)
+    : offset !== undefined && recordedValues.size === 1 && previous?.value !== undefined &&
+      busObservation.history.filter(event => event.tick === sample.tick)
+        .every(event => event.value !== undefined && project(event.value) === project(previous.value))
+      ? project(previous.value) : undefined;
 
   const name = (id: number) => {
     const declaration = declarations.get(id);
@@ -125,6 +176,7 @@ export function sampleClockTriState(
     if (declaration && scope) return scope + "." + declaredSignalName(declaration.name);
   };
   const byTarget = new Map<number, Assignment[]>();
+  const assignmentIds = new Map(trace.assignments.map((assignment, index) => [assignment, index]));
   const ports = new Map<number, Set<number>>();
   for (const assignment of trace.assignments) {
     for (const target of assignment.targets) {
@@ -156,9 +208,16 @@ export function sampleClockTriState(
     isDirectTracePort(assignment) && !assignment.targetIndex && network.has(assignment.inputs[0].signal)
       ? [] : [{ target, assignment }],
   ));
-  const pulseWave = context.vcsFsdb && context.provider.sampling === "orderedChanges" &&
-    binding.width === 1 && netAssignments.length === 1 &&
-    [...network].every(id => declarations.get(id)?.plainResolvedNet) ? busObservation : undefined;
+  const singlePlainDriver = netAssignments.length === 1 &&
+    [...network].every(id => declarations.get(id)?.plainResolvedNet);
+  const orderedNetValues = context.vcsFsdb && context.provider.sampling === "orderedChanges" &&
+    netAssignments.length > 1 && [...network].every(id => declarations.get(id)?.plainResolvedNet)
+    ? [previous?.value, ...busObservation.history.filter(event => event.tick === sample.tick).map(event => event.value)]
+    : undefined;
+  const netWave = binding.width === 1 && singlePlainDriver ? busObservation : undefined;
+  const singleDriverWave = netWave && (context.vcsFsdb && context.provider.sampling === "orderedChanges"
+    ? { observation: netWave, ordered: true as const }
+    : context.verilatorVcd ? { observation: netWave, ordered: false as const } : undefined);
   const choices: ClockDriver[][] = [];
   let hasExplicitStrength = false;
   let hasDelay = false;
@@ -169,11 +228,14 @@ export function sampleClockTriState(
     if (data === undefined || !signal || !dataSignal || !assignment.value) return;
     const strength = assignment.continuousDriveStrength ?? defaultStrength;
     hasExplicitStrength ||= assignment.continuousDriveStrength !== undefined;
-    const delayedAssignment = assignment.continuousDelayFs || assignment.continuousVariableDelay;
+    const delayedAssignment = assignment.continuousDelayFs || assignment.continuousVariableDelay ||
+      assignment.continuousDelayExpression || assignment.continuousDelayTuple;
     const delayed = delayedAssignment && replayClockDrive(
       assignment, data, observations, binding.width, offset, context.scale,
-      context.historyStart, sample.tick, !!context.vcsFsdb, operation,
-      assignment.continuousDriveStrength ? undefined : pulseWave,
+      context.historyStart, sample.tick, !!context.vcsFsdb, context.elaborationBackend === "verilator",
+      context.verilatorDelayArity?.[assignmentIds.get(assignment)!], operation,
+      assignment.continuousDriveStrength ? undefined : singleDriverWave,
+      offset !== undefined && (orderedNetValues?.length ?? 0) >= 3,
     );
     if (delayedAssignment && !delayed) return;
     hasDelay ||= !!delayed;
@@ -186,48 +248,117 @@ export function sampleClockTriState(
         bits: stableSample(observation, sample.tick)?.bits,
       };
     });
-    const projected = delayed?.before.bits ?? (driven && project(driven.bits));
-    if (projected === undefined) return;
+    const fullBits = delayed?.before.fullBits ?? driven?.bits;
+    if (fullBits === undefined) return;
     const withStrength = (bits: string) => [...bits].map(value =>
       value === "0" && strength[0] === 0 || value === "1" && strength[1] === 0 ? "z" : value,
     ).join("");
     const dataObservation = observations.get(data);
     const base = {
       data, signal, dataSignal, strength, location: assignment.location, dataObservation,
-      drive: withStrength(projected),
+      drive: withStrength(project(fullBits)),
+      fullDrive: withStrength(fullBits),
       stableData: delayed ? delayed.before.dataSample : stableSample(dataObservation, sample.tick),
       delay: delayed?.before.lanes,
       delayModel: delayed?.model,
       observedPulse: delayed?.observedPulse,
     };
-    choices.push(delayed?.after ? [base, {
-      ...base, drive: withStrength(delayed.after.bits),
-      stableData: delayed.after.dataSample, delay: delayed.after.lanes,
-    }] : [base]);
+    const samples = [base];
+    for (const drive of [delayed?.during, delayed?.after]) {
+      if (!drive) continue;
+      samples.push({
+        ...base, drive: withStrength(drive.bits), fullDrive: withStrength(drive.fullBits),
+        stableData: drive.dataSample, delay: drive.lanes,
+      });
+    }
+    choices.push(samples);
   }
   if (!choices.length) return;
   if ((hasExplicitStrength || hasDelay) && [...network].some(id => !declarations.get(id)?.plainResolvedNet)) return;
   const observed = sample.value;
   const sameTick = choices.some(options => options.length > 1);
-  if (!sameTick && (!recorded || project(recorded.bits) !== observed)) return;
+  if (!sameTick && stableRecordedValue !== observed) return;
   let drivers = choices.map(options => options[0]);
   let matchingChoices: typeof drivers[] | undefined;
+  let matchedOrderedDrivers = false;
+  let matchedWholeSample = false;
   if (sameTick) {
-    if (context.elaborationBackend === "verilator") return;
+    const verilator = context.elaborationBackend === "verilator";
+    const confirmedAtCapture = singleDriverWave && choices.length === 1 && choices[0].some(driver =>
+      driver.delay?.some(lane => lane.collision?.tick === sample.tick ||
+        lane.effectiveTick === sample.tick && lane.observedDelay));
+    const before = choices[0][0];
+    const after = choices[0].at(-1)!;
+    const asBinary = (bits: string) => bits.replace(/z/g, "0");
+    const settled = busObservation.history.findLast(event => event.tick === sample.tick)?.value;
+    const recordedVerilatorEdge = context.verilatorVcd && singlePlainDriver && !hasExplicitStrength &&
+      choices[0].length === 2 && (after.delayModel === "verilatorRiseFall" || after.delayModel === "verilatorSingleDelay") &&
+      after.delay?.some(lane => lane.effectiveTick === sample.tick) && previous?.value !== undefined &&
+      settled !== undefined && /^[01]+$/.test(project(previous.value)) && /^[01]+$/.test(project(settled)) &&
+      asBinary(before.drive) !== asBinary(after.drive) &&
+      asBinary(before.drive) === project(previous.value) && asBinary(after.drive) === project(settled);
+    if (verilator && !confirmedAtCapture && !recordedVerilatorEdge) return;
+    const highImpedanceAsZero = verilator && (recordedVerilatorEdge || choices[0].some(driver =>
+      driver.delay?.some(lane => lane.effectiveTick === sample.tick && lane.highImpedanceRecordedAsZero)));
     let combinations: typeof drivers[] = [[]];
     for (const options of choices) {
       if (combinations.length * options.length > 64) return;
       combinations = combinations.flatMap(combination => options.map(driver => [...combination, driver]));
     }
-    const matching = combinations.map(combination => ({
+    const orderedStates = orderedNetValues && orderedDriverStates(choices, combinations, orderedNetValues);
+    const destinationObservation = observations.get(trace.root);
+    const recordsFourStates = destinationObservation && [
+      destinationObservation.initial, ...destinationObservation.history,
+    ].some(event => event?.value && /[xz]/.test(event.value));
+    let matching = combinations.map((combination, index) => ({
       combination,
+      index,
       resolved: Array.from(observed, (_, index) => resolvesBit(combination, index).value).join(""),
-    })).filter(({ resolved }) => {
+    })).filter(({ resolved, index }) => {
+      if (orderedStates && !orderedStates.has(index)) return false;
+      if (verilator) {
+        const recordedValue = highImpedanceAsZero ? asBinary(resolved) : resolved;
+        return !resolved.includes("x") && recordedValues.has(recordedValue) && recordedValue === observed;
+      }
       return recordedValues.has(resolved) && (resolved === observed ||
         // A two-state destination may also have sampled a four-state input.
-        resolved.replace(/[xz]/g, "0") === observed);
+        !recordsFourStates && resolved.replace(/[xz]/g, "0") === observed);
     });
-    if (!matching.length || matching.some(({ resolved }) => resolved !== observed)) return;
+    const wholeDestination = context.wholeClockDestination;
+    if (orderedStates && offset !== undefined && wholeDestination?.width === binding.width &&
+        !trace.assignments.some((assignment, index) => index !== writerId && assignment.targets.includes(trace.root))) {
+      const prior = wholeDestination.history.findLast(event => BigInt(event.tick) < boundary) ?? wholeDestination.initial;
+      const events = wholeDestination.history.filter(event => event.tick === sample.tick);
+      let wholeValue = events.length === 1 ? events[0].value : undefined;
+      const selectedChange = context.selectedTransition;
+      if (prior?.value?.length === binding.width && events.length > 1 && selectedChange?.tick === sample.tick &&
+          events.every(event => event.value?.length === binding.width)) {
+        let previousBit = project(prior.value);
+        const bitChanges = events.filter(({ value }) => {
+          const bit = project(value!);
+          const changed = bit !== previousBit;
+          previousBit = bit;
+          return changed;
+        });
+        wholeValue = bitChanges[selectedChange.orderAtTick - 1]?.value;
+      }
+      const fourStateDestination = /[xz]/.test(wholeDestination.initial?.value ?? "") ||
+        wholeDestination.history.some(event => BigInt(event.tick) <= boundary && /[xz]/.test(event.value ?? ""));
+      if (wholeValue && prior?.value && wholeValue.length === binding.width && wholeValue !== prior.value &&
+          fourStateDestination && project(wholeValue) === observed) {
+        const wholeMatching = matching.filter(({ combination }) => {
+          const full = combination.map(({ fullDrive: drive, strength }) => ({ drive, strength }));
+          return Array.from(wholeValue, (_, bit) => resolvesBit(full, bit).value).join("") === wholeValue;
+        });
+        if (wholeMatching.length) {
+          matching = wholeMatching;
+          matchedWholeSample = true;
+        }
+      }
+    }
+    if (!matching.length || (verilator ? matching.length !== 1 :
+      matching.some(({ resolved }) => resolved !== observed))) return;
+    matchedOrderedDrivers = !!orderedStates;
     drivers = matching[0].combination;
     if (matching.length > 1) matchingChoices = matching.map(({ combination }) => combination);
   }
@@ -238,15 +369,16 @@ export function sampleClockTriState(
   const expected = bits.map(bit => bit.value).join("");
   const matchesWave = expected === observed;
   const strengthModelOnly = hasExplicitStrength && context.elaborationBackend === "verilator";
-  const useStrength = hasExplicitStrength && !strengthModelOnly && !matchingChoices && matchesWave;
-  const contributes = (driver: Drive) => bits.some(({ value, decisive }, index) => {
+  const useStrength = hasExplicitStrength && !strengthModelOnly && matchesWave &&
+    (!matchingChoices || matchedOrderedDrivers);
+  const contributes = (driver: Drive, resolved: typeof bits) => resolved.some(({ value, decisive }, index) => {
     const drive = driver.drive[index];
     if (drive === "z") return false;
     if (!useStrength || decisive === undefined) return true;
     return drive === value && driver.strength[value === "0" ? 0 : 1] === decisive;
   });
-  const contributors = new Set(active.filter(contributes));
-  const strengthResolved = useStrength && bits.some(({ value, decisive }, index) =>
+  const contributors = new Set(active.filter(driver => contributes(driver, bits)));
+  const strengthResolved = useStrength && !matchingChoices && bits.some(({ value, decisive }, index) =>
     decisive !== undefined && active.some(({ drive, strength }) =>
       drive[index] !== "z" && (drive[index] !== value || strength[value === "0" ? 0 : 1] !== decisive)));
   const state = matchingChoices ? "ambiguousSameTick" as const
@@ -257,12 +389,17 @@ export function sampleClockTriState(
     : strengthResolved ? "strengthResolved" as const
     : active.length === 1 ? "singleDriver" as const : "multipleDrivers" as const;
   const netIds = new Map([...network].map(id => [name(id), id]));
-  const possibleDrivers = matchingChoices && [...new Set(matchingChoices.flat())];
+  const possibleDrivers = matchingChoices && new Set(matchingChoices.flatMap(combination => {
+    const resolved = Array.from(observed, (_, index) => resolvesBit(combination, index));
+    return combination.filter(driver => contributes(driver, resolved));
+  }));
 
   return {
     evidence: {
       signal: busName, tick: sample.tick, value: observed, expected, state,
       ...(sameTick && { timing: "compatibleWithSampledValue" as const }),
+      ...(matchedOrderedDrivers && { matchedOrderedDrivers: true as const }),
+      ...(matchedWholeSample && { matchedWholeSample: true as const }),
       ...(strengthModelOnly && { strengthModelOnly: true as const }),
       drivers: drivers.map((driver, index) => {
         const alternatives = matchingChoices && [...new Set(matchingChoices.map(choice => choice[index]))];
@@ -275,7 +412,8 @@ export function sampleClockTriState(
           delayModel: driver.delayModel,
           ...(driver.observedPulse && { observedPulse: true as const }),
           ...(hasExplicitStrength && { strength: driver.strength }),
-          ...(matchesWave && active.includes(driver) && !contributors.has(driver) && { masked: true as const }),
+          ...(matchesWave && !variable && active.includes(driver) &&
+            !(possibleDrivers ?? contributors).has(driver) && { masked: true as const }),
         };
       }),
     },
@@ -285,11 +423,9 @@ export function sampleClockTriState(
       if (!nets.length || nets.at(-1) !== busName || !nets.every(net => netIds.has(net))) return;
       const candidates = drivers.filter(driver => driver.signal === target && driver.dataSignal === source);
       if (!candidates.length) return;
-      // An incomplete recording can omit the input change that scheduled the drive.
-      if (context.vcsFsdb && hasDelay && !matchesWave) return { status: "possible" as const };
-      const driver = possibleDrivers
-        ? possibleDrivers.find(entry => entry.signal === target && entry.dataSignal === source && /[^z]/.test(entry.drive))
-        : candidates.find(entry => contributors.has(entry));
+      // A recording can omit the input event or the four-state drive value.
+      if (hasDelay && !matchesWave) return { status: "possible" as const };
+      const driver = [...(possibleDrivers ?? contributors)].find(entry => entry.signal === target && entry.dataSignal === source);
       if (!driver) return { status: "unobserved" as const };
       const value = driver.stableData?.bits;
       const sourceRange = declarations.get(driver.data)?.packedRange;
@@ -311,7 +447,8 @@ export function sampleClockTriState(
         };
       })];
       return {
-        status: contributors.size === 1 && matchesWave && !strengthModelOnly && !sameTick && !driver.observedPulse &&
+        status: contributors.size === 1 && matchesWave && !strengthModelOnly && !sameTick &&
+          !!recorded && !driver.observedPulse &&
           !expected.includes("x") && !sample.inferredClockSample
           ? "consistentWithObservations" as const : "possible" as const,
         witness,
