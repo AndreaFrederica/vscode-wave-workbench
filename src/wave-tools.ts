@@ -160,6 +160,10 @@ export const toolDefinitions = [
           source: { type: "string", description: "Optional exact source register path." },
           tick: { type: "string", description: "Observation tick in the open recording." },
           bit: { type: "integer", description: "Optional declared HDL bit index of the destination register." },
+          coordinates: {
+            type: "array", minItems: 2, maxItems: 8, items: { type: "integer" },
+            description: "Optional packed coordinates of the destination bit, from outermost to innermost. Use instead of bit.",
+          },
           changeOrder: temporalLimits.changeOrder,
           executionLog: { type: "string", description: "Optional matching execution recording." },
           buildManifest: { type: "string", description: "Optional verified build manifest for the execution recording." },

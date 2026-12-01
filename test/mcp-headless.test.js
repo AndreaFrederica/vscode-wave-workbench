@@ -1470,7 +1470,11 @@ test("VCS clock crossing observations distinguish a recorded same-value commit f
   assert.equal(atEdge.observation.destinationPoint.tick, "45");
   assert.equal(atEdge.observation.destinationPoint.sampling, "recordedSameValueWrite");
   assert.ok(Number.isSafeInteger(atEdge.observation.destinationPoint.commitOrdinal));
+  assert.equal(atEdge.observation.recordedWrite.commitOrdinal, atEdge.observation.destinationPoint.commitOrdinal);
+  assert.equal(atEdge.observation.recordedWrite.evaluationTick, "45");
+  assert.equal(atEdge.observation.recordedWrite.location.range.start.line + 1, 20);
   assert.deepEqual(afterEdge.observation.destinationPoint, atEdge.observation.destinationPoint);
+  assert.deepEqual(afterEdge.observation.recordedWrite, atEdge.observation.recordedWrite);
   assert.equal(atEdge.observation.crossings.find(crossing =>
     crossing.source === "clock_observation_tb.left_q").witness[0].value, "1");
 });
@@ -1646,6 +1650,581 @@ for (const [fixture, ordered, vcs] of [
       assert.equal(lateLow.triState?.matchedOrderedDrivers, undefined);
       assert.equal(lateLow.triState?.matchedWholeSample, undefined);
       assert.equal(statuses(earlyHigh)[3], "possible");
+    }
+  });
+}
+for (const [fixture, ordered, vcs] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_PACKED_CAPTURE_ORDER, true, true],
+  [process.env.WAVE_TEST_VCS_CLOCK_PACKED_CAPTURE_ORDER_NO_DELTA, false, true],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_PACKED_CAPTURE_ORDER, false, false],
+]) {
+  test((ordered ? "VCS delta" : vcs ? "VCS without delta" : "Verilator") +
+    " clock crossing observations map projected same-tick changes to their destination vector", {
+    skip: !fixture,
+  }, () => {
+    const destination = "clock_packed_capture_order_tb.sampled_q";
+    const sample = (bit, changeOrder) => ["wave_clock_domains", {
+      observation: { destination, tick: "14", bit, changeOrder },
+    }];
+    const [, whole, automatic, low, highFirst, highSecond] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(), sample(0),
+      ...(ordered ? [sample(0, 1), sample(1, 1), sample(1, 2)] : vcs ? [sample(0, 1)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(whole.destinationPoint.value, vcs ? "x1" : "00");
+    assert.equal(automatic.destinationPoint.value, vcs ? "1" : "0");
+    assert.equal(automatic.triState?.matchedWholeSample, undefined);
+    if (ordered) {
+      const statuses = report => report.crossings.map(crossing => crossing.status);
+      assert.deepEqual(statuses(automatic), ["unobserved", "possible", "possible"]);
+      for (const first of [low, highFirst]) {
+        assert.equal(first.destinationPoint.value, "1");
+        assert.equal(first.triState.matchedWholeSample, true);
+        assert.equal(first.triState.state, "singleDriver");
+        assert.deepEqual(statuses(first), ["unobserved", "possible", "unobserved"]);
+      }
+      assert.equal(highSecond.destinationPoint.changeOrder, 2);
+      assert.equal(highSecond.destinationPoint.value, "x");
+      assert.equal(highSecond.triState.matchedWholeSample, true);
+      assert.equal(highSecond.triState.state, "opposedDrivers");
+      assert.deepEqual(statuses(highSecond), ["unobserved", "possible", "possible"]);
+    } else if (vcs) {
+      assert.equal(low.destinationPoint.value, "1");
+      assert.equal(low.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(low.triState?.matchedWholeSample, undefined);
+    } else {
+      assert.equal(automatic.destinationPoint.sampling, "inferredClockEdge");
+    }
+  });
+}
+for (const [fixture, ordered, engine] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_REPEATED_CAPTURE, true, "VCS delta"],
+  [process.env.WAVE_TEST_VCS_CLOCK_REPEATED_CAPTURE_NO_DELTA, false, "VCS without delta"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_REPEATED_CAPTURE, false, "Verilator"],
+]) {
+  test(engine + " clock crossing observations replay repeated commits from one driver", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_repeated_capture_tb.";
+    const sample = (tick, bit, changeOrder) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick, bit, changeOrder },
+    }];
+    const [, automatic, later, low, first, second, third, lowFirst, lowLast] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample("14"), sample("19"), sample("14", 0),
+      ...(ordered ? [sample("14", undefined, 1), sample("14", undefined, 2), sample("14", undefined, 3),
+        sample("14", 0, 1), sample("14", 0, 3)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.value, "01");
+    assert.equal(later.destinationPoint.value, "01");
+    assert.equal(low.destinationPoint.value, "1");
+    if (!ordered) {
+      assert.equal(automatic.triState?.matchedOrderedDrivers, undefined);
+      assert.equal(low.triState?.drivers[0]?.observedPulse, undefined);
+      return;
+    }
+    assert.equal(later.triState.matchedOrderedDrivers, true);
+    assert.equal(low.triState.state, "ambiguousSameTick");
+    assert.equal(low.crossings[0].witness[0].changeOrder, undefined);
+    for (const [point, value, changeOrder] of [[first, "11", 1], [second, "10", 2], [third, "01", 3],
+      [lowFirst, "1", 1], [lowLast, "1", 3]]) {
+      assert.equal(point.destinationPoint.value, value);
+      assert.equal(point.triState.state, "singleDriver");
+      assert.equal(point.triState.matchedOrderedDrivers, true);
+      assert.equal(point.triState.drivers[0].observedPulse, true);
+      const source = point.crossings[0].witness[0];
+      assert.equal(source.signal, prefix + "source_q");
+      assert.equal(source.value, value);
+      assert.equal(source.changeOrder, changeOrder);
+    }
+    assert.equal(lowFirst.triState.matchedWholeSample, true);
+    assert.equal(lowLast.triState.matchedWholeSample, true);
+  });
+}
+for (const [fixture, engine, first, last] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_REPEATED_COMPETING, "VCS delta", "11", "01"],
+  [process.env.WAVE_TEST_VCS_CLOCK_REPEATED_COMPETING_NO_DELTA, "VCS without delta", "01", "01"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_REPEATED_COMPETING, "Verilator", "11", "11"],
+]) {
+  test(engine + " clock crossing observations distinguish repeated and masked competing drives", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_repeated_competing_tb.";
+    const sample = (bit, changeOrder) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick: "14", bit, changeOrder },
+    }];
+    const ordered = engine === "VCS delta";
+    const [, automatic, early, firstConflict, secondConflict, late, lowFirst, lowLast] = callTraceMcp(
+      path.resolve(fixture), [
+        ["wave_open", { path: "run.waveproj" }], sample(),
+        ...(ordered ? [sample(undefined, 1), sample(undefined, 2), sample(undefined, 3), sample(undefined, 4),
+          sample(0, 1), sample(0, 3)] : []),
+      ],
+    ).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.value, last);
+    if (!ordered) {
+      assert.equal(automatic.triState?.matchedOrderedDrivers, undefined);
+      return;
+    }
+    for (const [report, value, order, bActive] of [
+      [early, first, 1, false], [firstConflict, "x1", 1, true], [secondConflict, "xx", 2, true],
+      [late, last, 3, true], [lowFirst, "1", 1, false], [lowLast, "1", 3, true],
+    ]) {
+      assert.equal(report.destinationPoint.value, value);
+      assert.equal(report.triState.matchedOrderedDrivers, true);
+      const [a, b, weak] = report.crossings;
+      assert.equal(a.witness[0].changeOrder, order);
+      assert.equal(b.status, bActive ? "possible" : "unobserved");
+      assert.equal(weak.status, "unobserved");
+      const hidden = report.triState.drivers.find(driver => driver.dataSignal === prefix + "weak_q");
+      assert.deepEqual(hidden.possibleDrives, report.destinationPoint.bit === undefined ? ["zz", "00"] : ["z", "0"]);
+    }
+    assert.equal(lowFirst.triState.matchedWholeSample, true);
+    assert.equal(lowLast.triState.matchedWholeSample, true);
+  });
+}
+for (const [fixture, engine, tick] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_REPEATED_VECTOR, "VCS delta", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_REPEATED_VECTOR_NO_DELTA, "VCS without delta", "14"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_REPEATED_VECTOR, "Verilator", "0"],
+]) {
+  test(engine + " clock crossing observations disambiguate repeated full-vector values by capture order", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_repeated_vector_tb.";
+    const sample = (changeOrder, bit, name = "sampled_q") => ["wave_clock_domains", {
+      observation: { destination: prefix + name, tick: "14", bit, changeOrder },
+    }];
+    const ordered = engine === "VCS delta";
+    const [, automatic, low, first, third, lowFirst, lowThird, trailing] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(), sample(undefined, 0),
+      ...(ordered ? [sample(1), sample(3), sample(1, 0), sample(3, 0), sample(2, undefined, "final_q")] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.tick, tick);
+    assert.equal(automatic.destinationPoint.value, "00");
+    assert.equal(low.triState?.matchedOrderedCaptures, undefined);
+    if (!ordered) {
+      assert.equal(automatic.triState?.matchedOrderedDrivers, undefined);
+      return;
+    }
+    assert.equal(low.crossings[0].witness[0].changeOrder, undefined);
+    for (const [report, value, order] of [
+      [first, "11", 1], [third, "11", 3], [lowFirst, "1", 1], [lowThird, "1", 3], [trailing, "11", 3],
+    ]) {
+      assert.equal(report.destinationPoint.value, value);
+      assert.equal(report.triState.matchedOrderedCaptures, true);
+      assert.equal(report.crossings[0].witness[0].changeOrder, order);
+      assert.equal(report.crossings[1].status, "unobserved");
+    }
+  });
+}
+for (const [fixture, engine, tick] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_MULTIPLE_CAPTURE_WRITERS, "VCS delta", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_MULTIPLE_CAPTURE_WRITERS_NO_DELTA, "VCS without delta", "14"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_MULTIPLE_CAPTURE_WRITERS, "Verilator", "0"],
+]) {
+  test(engine + " clock crossing observations match repeated samples with equivalent writers on both edges", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_multiple_capture_writers_tb.";
+    const sample = (changeOrder, bit, name = "sampled_q") => ["wave_clock_domains", {
+      observation: { destination: prefix + name, tick: "14", bit, changeOrder },
+    }];
+    const ordered = engine === "VCS delta";
+    const [, automatic, low, first, second, third, lowThird, mixed] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(), sample(undefined, 0),
+      ...(ordered ? [sample(1), sample(2), sample(3), sample(3, 0), sample(3, undefined, "mixed_q")] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.tick, tick);
+    assert.equal(automatic.destinationPoint.value, "00");
+    assert.equal(low.triState?.captureEdge, undefined);
+    if (!ordered) {
+      assert.equal(automatic.triState?.matchedOrderedCaptures, undefined);
+      return;
+    }
+    for (const [report, value, edge, order] of [
+      [first, "11", "rising", 1], [second, "10", "falling", 2], [third, "11", "rising", 3],
+      [lowThird, "1", "rising", 3], [automatic, "00", "falling", 4],
+    ]) {
+      assert.equal(report.destinationPoint.value, value);
+      assert.equal(report.triState.matchedOrderedCaptures, true);
+      const { clock, edge: capturedEdge, order: capturedOrder } = report.triState.captureEdge;
+      assert.deepEqual([clock, capturedEdge, capturedOrder], [prefix + "capture_clk", edge, order]);
+      const routes = report.crossings.filter(crossing => crossing.source === prefix + "a_q");
+      assert.equal(routes.length, 2);
+      assert.equal(routes.find(crossing => crossing.to.endsWith(":" + edge)).witness[0].changeOrder, order);
+      assert.equal(routes.find(crossing => !crossing.to.endsWith(":" + edge)).status, "unobserved");
+    }
+    assert.equal(mixed.destinationPoint.value, "11");
+    assert.equal(mixed.triState?.matchedOrderedCaptures, undefined);
+    assert.equal(mixed.captureWrite.edge, "rising");
+    assert.equal(mixed.captureWrite.order, 3);
+  });
+}
+for (const [fixture, mode, lastTick] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_SAME_VALUE_EDGES, "VCS FSDB with sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_SAME_VALUE_EDGES_NO_SEQUENCE, "VCS FSDB without sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_SAME_VALUE_EDGES_NO_DELTA, "VCS settled FSDB", "4"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_SAME_VALUE_EDGES, "Verilator", "0"],
+]) {
+  test(mode + " clock crossing observations associate visible writes when some edges write the same value", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_same_value_edges_tb.";
+    const sample = (changeOrder, bit) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick: "14", bit, changeOrder },
+    }];
+    const [, automatic, first, second, third, secondBit] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(),
+      ...(lastTick === "14" ? [sample(1), sample(2), sample(3), sample(2, 0)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.tick, lastTick);
+    assert.equal(automatic.destinationPoint.value, "00");
+    assert.equal(automatic.triState?.captureEdge, undefined);
+    if (lastTick !== "14") return;
+    assert.equal(first.destinationPoint.value, "11");
+    assert.equal(second.destinationPoint.value, "10");
+    assert.equal(secondBit.destinationPoint.value, "0");
+    assert.equal(third.destinationPoint.value, "11");
+    assert.equal(third.triState.matchedOrderedCaptures, true);
+    assert.equal(third.triState.captureEdge, undefined);
+    if (mode === "VCS FSDB without sequence") {
+      for (const report of [first, second, secondBit]) assert.equal(report.triState.captureEdge, undefined);
+      return;
+    }
+    for (const [report, edge, order] of [[first, "rising", 1], [second, "falling", 2], [secondBit, "falling", 2]]) {
+      const capture = report.triState.captureEdge;
+      assert.deepEqual([capture.clock, capture.edge, capture.order], [prefix + "capture_clk", edge, order]);
+      assert.ok(capture.waveformSequence.clock < capture.waveformSequence.destination);
+      const opposite = report.crossings.find(crossing => crossing.source === prefix + "a_q" &&
+        !crossing.to.endsWith(":" + edge));
+      assert.equal(opposite.status, "unobserved");
+    }
+  });
+}
+for (const [fixture, mode, lastTick] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_INTERLEAVED_CAPTURE, "VCS FSDB with sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_INTERLEAVED_CAPTURE_NO_SEQUENCE, "VCS FSDB without sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_INTERLEAVED_CAPTURE_NO_DELTA, "VCS settled FSDB", "4"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_INTERLEAVED_CAPTURE, "Verilator", "0"],
+]) {
+  test(mode + " clock crossing observations distinguish interleaved capture clocks", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_interleaved_capture_tb.";
+    const sample = (changeOrder, bit) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick: "14", bit, changeOrder },
+    }];
+    const [, automatic, first, second, third, secondBit] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(),
+      ...(lastTick === "14" ? [sample(1), sample(2), sample(3), sample(2, 0)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.tick, lastTick);
+    assert.equal(automatic.destinationPoint.value, "00");
+    assert.equal(automatic.triState?.captureEdge, undefined);
+    if (lastTick !== "14") return;
+    assert.equal(first.destinationPoint.value, "11");
+    assert.equal(second.destinationPoint.value, "10");
+    assert.equal(third.destinationPoint.value, "11");
+    assert.equal(secondBit.destinationPoint.value, "0");
+    assert.equal(third.triState.captureEdge, undefined);
+    if (mode === "VCS FSDB without sequence") {
+      for (const report of [first, second, secondBit]) assert.equal(report.triState.captureEdge, undefined);
+      return;
+    }
+    for (const [report, name, order] of [[first, "capture_a", 1], [second, "capture_b", 2], [secondBit, "capture_b", 2]]) {
+      const capture = report.triState.captureEdge;
+      assert.deepEqual([capture.clock, capture.edge, capture.order], [prefix + name, "rising", order]);
+      assert.ok(capture.waveformSequence.clock < capture.waveformSequence.destination);
+      const routes = report.crossings.filter(crossing => crossing.source === prefix + "a_q");
+      assert.equal(routes.find(crossing => crossing.to === prefix + name + ":rising").witness[0].changeOrder, order);
+      assert.equal(routes.find(crossing => crossing.to !== prefix + name + ":rising").status, "unobserved");
+    }
+  });
+}
+for (const [fixture, mode, lastTick] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_GUARDED_WRITERS, "VCS FSDB with sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_GUARDED_WRITERS_NO_SEQUENCE, "VCS FSDB without sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_GUARDED_WRITERS_NO_DELTA, "VCS settled FSDB", "4"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_GUARDED_WRITERS, "Verilator", "0"],
+]) {
+  test(mode + " clock crossing observations exclude writers with stable false guards", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_guarded_capture_writers_tb.";
+    const sample = (changeOrder, bit, name = "sampled_q") => ["wave_clock_domains", {
+      observation: { destination: prefix + name, tick: "14", bit, changeOrder },
+    }];
+    const [, automatic, first, secondBit, changing] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(),
+      ...(lastTick === "14" ? [sample(1), sample(2, 0), sample(1, undefined, "changing_q")] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.tick, lastTick);
+    assert.equal(automatic.destinationPoint.value, "00");
+    assert.equal(automatic.triState?.captureEdge, undefined);
+    if (lastTick !== "14") return;
+    assert.equal(first.destinationPoint.value, "11");
+    assert.equal(secondBit.destinationPoint.value, "0");
+    assert.equal(first.triState.matchedOrderedCaptures, true);
+    assert.equal(secondBit.triState.matchedWholeSample, true);
+    assert.equal(changing.triState.matchedOrderedCaptures, true);
+    if (mode === "VCS FSDB without sequence") {
+      assert.equal(changing.triState.captureEdge, undefined);
+      assert.equal(first.triState.captureEdge, undefined);
+      assert.equal(secondBit.triState.captureEdge, undefined);
+      return;
+    }
+    assert.equal(changing.triState.captureEdge.clock, prefix + "capture_a");
+    for (const [report, name, order] of [[first, "capture_a", 1], [secondBit, "capture_b", 2]]) {
+      const capture = report.triState.captureEdge;
+      assert.deepEqual([capture.clock, capture.edge, capture.order], [prefix + name, "rising", order]);
+      const routes = report.crossings.filter(crossing => crossing.source === prefix + "a_q");
+      assert.equal(routes.find(crossing => crossing.to === prefix + name + ":rising").witness[0].changeOrder, order);
+      for (const route of routes.filter(crossing => crossing.to !== prefix + name + ":rising"))
+        assert.equal(route.status, "unobserved");
+    }
+  });
+}
+for (const [fixture, mode, lastTick] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_CHANGING_GUARDS, "VCS FSDB with sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_CHANGING_GUARDS_NO_SEQUENCE, "VCS FSDB without sequence", "14"],
+  [process.env.WAVE_TEST_VCS_CLOCK_CHANGING_GUARDS_NO_DELTA, "VCS settled FSDB", "4"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_CHANGING_GUARDS, "Verilator", "0"],
+]) {
+  test(mode + " clock crossing observations constrain guards that change inside a tick", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_changing_capture_guards_tb.";
+    const sample = (changeOrder, bit, name = "sampled_q") => ["wave_clock_domains", {
+      observation: { destination: prefix + name, tick: "14", bit, changeOrder },
+    }];
+    const [, automatic, first, second, third, uncertain] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(),
+      ...(lastTick === "14" ? [sample(1), sample(2, 0), sample(3), sample(3, undefined, "changing_q")] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.tick, lastTick);
+    assert.equal(automatic.destinationPoint.value, "00");
+    assert.equal(automatic.triState?.captureEdge, undefined);
+    if (lastTick !== "14") return;
+    assert.equal(first.destinationPoint.value, "11");
+    assert.equal(second.destinationPoint.value, "0");
+    assert.equal(third.triState.captureEdge, undefined);
+    assert.equal(uncertain.triState.captureEdge, undefined);
+    if (mode === "VCS FSDB without sequence") {
+      assert.equal(first.triState.captureEdge, undefined);
+      assert.equal(second.triState.captureEdge, undefined);
+      return;
+    }
+    assert.equal(first.triState.captureEdge.clock, prefix + "capture_a");
+    assert.equal(second.triState.captureEdge.clock, prefix + "capture_b");
+    assert.equal(first.triState.captureEdge.order, 1);
+    assert.equal(second.triState.captureEdge.order, 2);
+    const skipped = first.crossings.filter(crossing => crossing.to === prefix + "capture_skip:rising");
+    assert.ok(skipped.length);
+    assert.ok(skipped.every(crossing => crossing.status === "unobserved"));
+  });
+}
+for (const [fixture, mode] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_DISTINCT_RHS, "VCS FSDB with sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_DISTINCT_RHS_NO_SEQUENCE, "VCS FSDB without sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_DISTINCT_RHS_NO_DELTA, "VCS settled FSDB"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_DISTINCT_RHS, "Verilator"],
+]) {
+  test(mode + " clock crossing observations isolate writes with distinct right-hand sides", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_distinct_capture_rhs_tb.";
+    const sample = (changeOrder, bit) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick: "14", bit, changeOrder },
+    }];
+    const ordered = mode === "VCS FSDB with sequence";
+    const [, automatic, first, second, constant, lowSecond, lowConstant] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(),
+      ...(ordered || mode === "VCS FSDB without sequence"
+        ? [sample(1), sample(2), sample(3), sample(2, 0), sample(3, 0)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.value, "01");
+    if (!ordered) {
+      assert.equal(automatic.captureWrite, undefined);
+      if (first) assert.ok(first.crossings.filter(crossing => crossing.status === "possible").length > 1);
+      return;
+    }
+    for (const [report, value, clock, source, line] of [
+      [first, "11", "capture_a", "a", 14],
+      [second, "10", "capture_b", "b", 15],
+      [lowSecond, "0", "capture_b", "b", 15],
+      [constant, "01", "capture_constant", undefined, 16],
+      [lowConstant, "1", "capture_constant", undefined, 16],
+    ]) {
+      assert.equal(report.destinationPoint.value, value);
+      assert.equal(report.captureWrite.clock, prefix + clock);
+      assert.ok(report.captureWrite.waveformSequence.clock < report.captureWrite.waveformSequence.destination);
+      assert.equal(report.captureWrite.location.range.start.line + 1, line);
+      const contributing = report.crossings.filter(crossing => crossing.status !== "unobserved");
+      if (source) {
+        assert.equal(report.triState.signal, prefix + "bridge_" + source);
+        assert.deepEqual(contributing.map(({ source, to }) => [source, to]),
+          [[prefix + source + "_q", prefix + clock + ":rising"]]);
+      } else {
+        assert.equal(report.triState, undefined);
+        assert.deepEqual(contributing, []);
+      }
+    }
+  });
+}
+for (const [fixture, mode] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_PARTIAL_WRITES, "VCS FSDB with sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_PARTIAL_WRITES_NO_SEQUENCE, "VCS FSDB without sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_PARTIAL_WRITES_NO_DELTA, "VCS settled FSDB"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_PARTIAL_WRITES, "Verilator"],
+]) {
+  test(mode + " clock crossing observations attribute fixed partial writes per HDL bit", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_partial_capture_writes_tb.";
+    const sample = (bit, changeOrder) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick: "14", bit, changeOrder },
+    }];
+    const ordered = mode === "VCS FSDB with sequence";
+    const [, whole, first, second, third, neighbor] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(),
+      ...(ordered || mode === "VCS FSDB without sequence" ? [sample(0, 1), sample(0, 2), sample(0, 3), sample(2, 1)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(whole.destinationPoint.value, "1111");
+    assert.equal(whole.captureWrite, undefined);
+    if (!ordered) {
+      if (first) {
+        assert.equal(first.captureWrite, undefined);
+        assert.equal(neighbor.captureWrite, undefined);
+      }
+      return;
+    }
+    for (const [report, value, clock, source, line] of [
+      [first, "1", "capture_a", "a_q", 13], [second, "0", "capture_b", "b_q", 14],
+      [third, "1", "capture_constant", undefined, 16], [neighbor, "1", "capture_neighbor", "neighbor_q", 15],
+    ]) {
+      assert.equal(report.destinationPoint.value, value);
+      assert.equal(report.captureWrite.clock, prefix + clock);
+      assert.equal(report.captureWrite.location.range.start.line + 1, line);
+      assert.ok(report.captureWrite.waveformSequence.clock < report.captureWrite.waveformSequence.destination);
+      const contributing = report.crossings.filter(crossing => crossing.status !== "unobserved");
+      assert.deepEqual(contributing.map(crossing => crossing.source), source ? [prefix + source] : []);
+    }
+    assert.equal(second.captureWrite.order, 2);
+    assert.equal(neighbor.captureWrite.order, 1);
+  });
+}
+for (const [fixture, mode] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_DYNAMIC_WRITES, "VCS FSDB with sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_DYNAMIC_WRITES_NO_SEQUENCE, "VCS FSDB without sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_DYNAMIC_WRITES_NO_DELTA, "VCS settled FSDB"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_DYNAMIC_WRITES, "Verilator"],
+]) {
+  test(mode + " clock crossing observations resolve stable dynamic write selectors", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_dynamic_capture_writes_tb.";
+    const sample = (bit, changeOrder, tick = "14") => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick, bit, changeOrder },
+    }];
+    const ordered = mode === "VCS FSDB with sequence";
+    const [, whole, bitWrite, partWrite, changing] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample(),
+      ...(ordered || mode === "VCS FSDB without sequence" ? [sample(0, 2), sample(2, 1), sample(0, 1, "20")] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(whole.destinationPoint.value, "1111");
+    assert.equal(whole.captureWrite, undefined);
+    if (!bitWrite) return;
+    assert.equal(bitWrite.destinationPoint.value, "0");
+    assert.equal(partWrite.destinationPoint.value, "1");
+    assert.equal(changing.destinationPoint.tick, "20");
+    assert.equal(changing.destinationPoint.value, "0");
+    if (!ordered) {
+      assert.equal(changing.captureWrite, undefined);
+      assert.equal(bitWrite.captureWrite, undefined);
+      assert.equal(partWrite.captureWrite, undefined);
+      return;
+    }
+    assert.equal(changing.captureWrite.clock, prefix + "capture_b");
+    for (const [report, clock, source, line] of [
+      [bitWrite, "capture_b", "b_q", 15], [partWrite, "capture_neighbor", "neighbor_q", 16],
+    ]) {
+      assert.equal(report.captureWrite.clock, prefix + clock);
+      assert.equal(report.captureWrite.location.range.start.line + 1, line);
+      assert.ok(report.captureWrite.waveformSequence.clock < report.captureWrite.waveformSequence.destination);
+      const contributing = report.crossings.filter(crossing => crossing.status !== "unobserved");
+      assert.deepEqual(contributing.map(crossing => crossing.source), [prefix + source]);
+    }
+  });
+}
+for (const [fixture, mode] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_ORDERED_TARGETS, "VCS FSDB with sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_ORDERED_TARGETS_NO_SEQUENCE, "VCS FSDB without sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_ORDERED_TARGETS_NO_DELTA, "VCS settled FSDB"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_ORDERED_TARGETS, "Verilator"],
+]) {
+  test(mode + " clock crossing observations distinguish dynamic target changes around an edge", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_ordered_capture_targets_tb.";
+    const sample = (tick, changeOrder) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick, bit: 0, changeOrder },
+    }];
+    const ordered = mode === "VCS FSDB with sequence";
+    const [, automatic, explicit, later] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample("20"),
+      ...(ordered || mode === "VCS FSDB without sequence" ? [sample("20", 1), sample("24", 1)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.value, "0");
+    if (!ordered) {
+      assert.equal(automatic.captureWrite, undefined);
+      if (explicit) assert.equal(explicit.captureWrite, undefined);
+      return;
+    }
+    for (const report of [automatic, explicit]) {
+      assert.equal(report.captureWrite.clock, prefix + "capture_b");
+      assert.equal(report.captureWrite.order, 1);
+      assert.ok(report.captureWrite.waveformSequence.clock < report.captureWrite.waveformSequence.destination);
+    }
+    assert.equal(later.destinationPoint.value, "1");
+    assert.equal(later.captureWrite, undefined);
+  });
+}
+for (const [fixture, mode] of [
+  [process.env.WAVE_TEST_VCS_CLOCK_PACKED_ROWS, "VCS FSDB with sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_PACKED_ROWS_NO_SEQUENCE, "VCS FSDB without sequence"],
+  [process.env.WAVE_TEST_VCS_CLOCK_PACKED_ROWS_NO_DELTA, "VCS settled FSDB"],
+  [process.env.WAVE_TEST_VERILATOR_CLOCK_PACKED_ROWS, "Verilator"],
+]) {
+  test(mode + " clock crossing observations trace multidimensional packed writes by coordinate", {
+    skip: !fixture,
+  }, () => {
+    const prefix = "clock_packed_capture_rows_tb.";
+    const sample = (coordinates, changeOrder) => ["wave_clock_domains", {
+      observation: { destination: prefix + "sampled_q", tick: "14", coordinates, changeOrder },
+    }];
+    const ordered = mode === "VCS FSDB with sequence";
+    const [, automatic, first, second, third, otherRow] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }], sample([0, 3]),
+      ...(ordered || mode === "VCS FSDB without sequence"
+        ? [sample([0, 3], 1), sample([0, 3], 2), sample([0, 3], 3), sample([1, 3], 1)] : []),
+    ]).map(result => result.observation ?? result);
+    assert.equal(automatic.destinationPoint.value, "1");
+    assert.equal(automatic.captureWrite, undefined);
+    assert.deepEqual(automatic.destinationPoint.coordinates, [0, 3]);
+    if (!ordered) {
+      if (second) assert.equal(second.captureWrite, undefined);
+      return;
+    }
+    for (const [report, value, bit, clock, source] of [
+      [first, "1", 3, "capture_a", "a_q"], [second, "0", 3, "capture_b", "b_q"],
+      [third, "1", 3, "capture_constant", undefined], [otherRow, "1", 1, "capture_neighbor", "neighbor_q"],
+    ]) {
+      assert.equal(report.destinationPoint.value, value);
+      assert.equal(report.destinationPoint.bit, bit);
+      assert.deepEqual(report.destinationPoint.coordinates, [bit === 3 ? 0 : 1, 3]);
+      assert.equal(report.captureWrite.clock, prefix + clock);
+      assert.ok(report.captureWrite.waveformSequence.clock < report.captureWrite.waveformSequence.destination);
+      const contributing = report.crossings.filter(crossing => crossing.status !== "unobserved");
+      assert.deepEqual(contributing.map(crossing => crossing.source), source ? [prefix + source] : []);
     }
   });
 }

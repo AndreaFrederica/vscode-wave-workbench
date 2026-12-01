@@ -7,7 +7,7 @@ import { timeScaleRatio } from "./shared/time";
 import type { ClockTrace } from "./wave-clock-observation";
 
 type Observation = NonNullable<ClockTrace["context"]>["observations"][number];
-type DataPoint = { tick: string; bits: string };
+type DataPoint = { tick: string; bits: string; changeOrder?: number };
 type DrivePoint = {
   value: string; evaluated: bigint; effective: bigint; data?: DataPoint; observedDelay?: true;
   highImpedanceRecordedAsZero?: true;
@@ -37,6 +37,7 @@ export function replayClockDrive(
   operation: AbortSignal,
   singleDriverWave?: { observation: Observation; ordered: boolean },
   retainFullTransition = false,
+  competingOrderedDrivers = false,
 ) {
   const expression = assignment.value;
   const delayFs = assignment.continuousDelayFs;
@@ -217,7 +218,10 @@ export function replayClockDrive(
     })?.bits;
     if (bits?.length === width && /^[01xz]+$/.test(bits)) return bits;
   };
-  function readSlot(group: OperandEvent[], time: bigint) {
+  function readSlot(group: OperandEvent[], time: bigint): {
+    raw: string; changed: boolean;
+    replay?: { state: DriveState; transitions: DrivePoint[]; mayCoalesce?: true };
+  } | undefined {
     const before = readDriver();
     const updates = new Map<number, { prior?: DataPoint; next: DataPoint; samples: DataPoint[] }>();
     let repeated = false;
@@ -241,17 +245,42 @@ export function replayClockDrive(
     if (before === undefined || updates.size > 6) return;
 
     if (repeated) {
-      // Repeated updates can have been coalesced before the driver evaluated.
-      // If the RHS returns to a settled value, either evaluation behavior
-      // gives the same drive when every intermediate update has positive delay.
-      if (before !== after || state.requested !== before ||
-          state.effective?.value !== before && state.pending?.value !== before) return;
-      if (state.pending && state.pending.effective >= time) return;
-      const pulse = () => {
-        if (!singleDriverWave?.ordered || updates.size !== 1 || time >= end || state.pending ||
-            state.effective?.value !== before) return;
-        const [id, { samples }] = [...updates][0];
+      const replay = () => {
+        const competing = competingOrderedDrivers && time === end && delayFs && delays.every(delay => delay === 0n);
+        if ((!singleDriverWave?.ordered && !competing) || updates.size !== 1 || state.pending ||
+            state.requested !== before || state.effective?.value !== before) return;
+        const [id, { prior: priorOperand, samples }] = [...updates][0];
         if (samples.length > 6) return;
+        const atSourceBit = (point?: DataPoint) => point &&
+          (selectedOffset === undefined ? point.bits
+            : point.bits.length === width ? point.bits[selectedOffset] : undefined);
+        let lastSourceValue = atSourceBit(priorOperand);
+        let sourceOrder = 0;
+        const requests = samples.map(point => {
+          values.set(id, point);
+          let dataSample = values.get(data);
+          if (id === data && dataSample) {
+            const sourceValue = atSourceBit(dataSample);
+            if (sourceValue !== undefined && lastSourceValue !== undefined && sourceValue !== lastSourceValue)
+              dataSample = { ...dataSample, changeOrder: ++sourceOrder };
+            lastSourceValue = sourceValue;
+          }
+          return { raw: readDriver(), data: dataSample };
+        });
+        if (competing) {
+          // The resolved net can hide individual commits. Retain the request
+          // sequence and let the net matcher account for coalescing.
+          const next = { ...state };
+          const transitions: DrivePoint[] = [];
+          for (const { raw, data } of requests) {
+            const old = next.effective;
+            if (raw === undefined || !schedule(next, raw, time, data, false)) return;
+            if (next.effective && next.effective !== old) transitions.push(next.effective);
+          }
+          if (transitions.length) return { state: next, transitions, mayCoalesce: true as const };
+          return;
+        }
+        if (!singleDriverWave?.ordered) return;
         const { history, initial } = singleDriverWave.observation;
         const observed = history.filter(event => event.tick === time.toString());
         const prior = history.findLast(event => BigInt(event.tick) < time) ?? initial;
@@ -263,32 +292,35 @@ export function replayClockDrive(
           return [value];
         });
         if (!changes.length) return;
-        const requests = samples.map(point => {
-          values.set(id, point);
-          return { raw: readDriver(), data: values.get(data) };
-        });
-        const candidates = new Map<string, DriveState>();
+        const candidates = new Map<string, { state: DriveState; transitions: DrivePoint[] }>();
         const limit = 1 << (requests.length - 1);
         for (let mask = 0; mask < limit; mask++) {
           const next = { ...state };
-          const transitions = [];
+          const transitions: DrivePoint[] = [];
           for (const [index, request] of requests.entries()) {
             if (index < requests.length - 1 && !(mask & (1 << index))) continue;
             if (request.raw === undefined) return;
             const old = next.effective;
-            if (!schedule(next, request.raw, time, request.data)) return;
-            if (next.effective !== old) transitions.push(next.effective?.value);
+            if (!schedule(next, request.raw, time, request.data, false)) return;
+            if (next.effective && next.effective !== old) transitions.push(next.effective);
           }
-          if (transitions.length !== changes.length || transitions.some((value, index) => value !== changes[index]))
+          if (transitions.length !== changes.length || transitions.some((drive, index) => drive.value !== changes[index]))
             continue;
-          const key = JSON.stringify(next, (_key, value) => typeof value === "bigint" ? value.toString() : value);
-          candidates.set(key, next);
+          const candidate = { state: next, transitions };
+          const key = JSON.stringify(candidate, (_key, value) => typeof value === "bigint" ? value.toString() : value);
+          candidates.set(key, candidate);
         }
         if (candidates.size !== 1) return;
-        state = candidates.values().next().value!;
-        observedPulse = true;
-        return { raw: after, changed: true };
+        return candidates.values().next().value;
       };
+      const matched = replay();
+      if (matched) return { raw: after, changed: true, replay: matched };
+
+      // Repeated updates can coalesce before evaluation. A return to the
+      // settled RHS preserves that drive if all intermediate delays are positive.
+      if (before !== after || state.requested !== before ||
+          state.effective?.value !== before && state.pending?.value !== before) return;
+      if (state.pending && state.pending.effective >= time) return;
       const operands = [...updates];
       const combinations = operands.reduce((count, [, update]) => count * (update.samples.length + 1), 1);
       if (combinations > 64) return;
@@ -306,7 +338,7 @@ export function replayClockDrive(
         if (value !== before) {
           const delay = delayFor(value, before, time);
           if (delay === undefined) return;
-          if (delay === 0n) return pulse();
+          if (delay === 0n) return;
         }
       }
       return { raw: after, changed: true };
@@ -340,7 +372,7 @@ export function replayClockDrive(
   }
   let nextOperandTick: bigint | undefined;
   function delayFromNet(state: DriveState, next: string, time: bigint, candidates: bigint[]) {
-    if (!singleDriverWave || state.pending || !state.effective || time <= start) return;
+    if (!singleDriverWave || width !== 1 || state.pending || !state.effective || time <= start) return;
     const current = state.effective.value;
     const { ordered, observation: { history, initial } } = singleDriverWave;
     if (!ordered && (current === "x" || next === "x")) return;
@@ -417,7 +449,7 @@ export function replayClockDrive(
     return true;
   }
   function resolveCollision(time: bigint, raw: string) {
-    if (!singleDriverWave || !state.effective || !state.pending) return;
+    if (!singleDriverWave || width !== 1 || !state.effective || !state.pending) return;
     const effective = state.effective;
     const pending = state.pending;
     const { observation, ordered } = singleDriverWave;
@@ -471,6 +503,11 @@ export function replayClockDrive(
     }
     const slot = readSlot(group, time);
     if (!slot) return;
+    if (slot.replay) {
+      state = slot.replay.state;
+      observedPulse = true;
+      continue;
+    }
     const { raw } = slot;
     if (time === 0n && /^x+$/.test(raw)) {
       state.requested = raw;
@@ -524,6 +561,16 @@ export function replayClockDrive(
   const appliesAtEnd = state.pending?.effective === end;
   const slot = readSlot(events.get(end) ?? [], end);
   if (!slot) return;
+  if (slot.replay) {
+    const after = snapshot(slot.replay.state);
+    if (!after) return;
+    const repeated = slot.replay.transitions.slice(0, -1).flatMap(effective => {
+      const sample = snapshot({ effective });
+      return sample ? [sample] : [];
+    });
+    return { before, repeated, after, model,
+      mayCoalesce: slot.replay.mayCoalesce, observedPulse: !slot.replay.mayCoalesce };
+  }
   if (!appliesAtEnd && !slot.changed) return { before, model, observedPulse };
   let afterState = { ...state };
   let intermediate: DrivePoint | undefined;

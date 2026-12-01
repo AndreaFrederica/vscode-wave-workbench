@@ -63,6 +63,7 @@ export function createAnalysisContext<V extends AnalysisView>(
         operation,
         anchor,
         bindingResult.packedBindings,
+        !!limits?.clockSample?.length && result.design instanceof KdbSession && isFsdb(viewer.uri.fsPath),
       );
     const context = (
       evidence: Awaited<ReturnType<typeof readTraceObservations>>,

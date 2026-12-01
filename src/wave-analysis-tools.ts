@@ -541,21 +541,24 @@ export function createAnalysisTools<V extends AnalysisView>(
     await ensureDesign(viewer);
     if (name === "wave_clock_domains" && args.observation !== undefined) {
       const observation = args.observation as
-        { destination?: string; source?: string; tick?: string; bit?: number; changeOrder?: number;
+        { destination?: string; source?: string; tick?: string; bit?: number; coordinates?: number[]; changeOrder?: number;
           executionLog?: string; buildManifest?: string } | null;
       if (!observation?.destination || typeof observation.destination !== "string" ||
           typeof observation.tick !== "string" || !/^\d{1,20}$/.test(observation.tick)) {
         throw Error("Clock crossing observation requires a destination and a decimal waveform tick.");
       }
-      const { destination, source, tick, bit, changeOrder, executionLog, buildManifest } = observation;
+      const { destination, source, tick, bit, coordinates, changeOrder, executionLog, buildManifest } = observation;
       if (bit !== undefined && !Number.isSafeInteger(bit))
         throw Error("Clock crossing bit must be a declared integer HDL index.");
+      if (coordinates !== undefined && (bit !== undefined || !Array.isArray(coordinates) ||
+          coordinates.length < 2 || coordinates.length > 8 || !coordinates.every(Number.isSafeInteger)))
+        throw Error("Specify either an HDL bit index or 2–8 integer packed coordinates.");
       const report = await design.queryDesign(workspace, viewer, name, args, operation) as ReturnType<typeof applyClockSdc>;
       if (!report.crossings.some(crossing => crossing.destination === destination &&
           (source === undefined || crossing.source === source)))
         return { ...report, observation: { destination, observationTick: tick, crossings: [] } };
       const trace = await request("wave_trace_context", {
-        waveform: args.waveform, signal: clockObservationSignal(destination, bit),
+        waveform: args.waveform, signal: clockObservationSignal(destination, bit, coordinates),
         tick, changeOrder, executionLog, buildManifest,
         historyStart: "auto", output: "trace", clockSample: destinationClockEdges(report, destination),
       }, operation, requestProject) as UnknownTrace;

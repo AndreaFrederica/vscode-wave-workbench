@@ -175,6 +175,7 @@ export async function readTraceObservations(
   operation?: AbortSignal,
   historyAnchor?: string,
   packedBindings?: ReadonlyMap<number, PackedTraceBinding>,
+  includeDirectEventSequence = false,
 ) {
   operation?.throwIfAborted();
   const isTick = (value: string) => /^\d{1,20}$/.test(value);
@@ -255,8 +256,8 @@ export async function readTraceObservations(
   // Readers with ordered history include the value strictly before the start.
   // Earlier readers need a one-tick lookback to seed a boundary transition.
   const orderedStart = metadata.supportsOrderedHistory;
-  const includeEventSequence = metadata.supportsEventSequence &&
-    Array.from(packedBindings?.entries() ?? []).some(([id, { pieces }]) => pieces.length > 1 || id === root);
+  const includeEventSequence = metadata.supportsEventSequence && (includeDirectEventSequence ||
+    Array.from(packedBindings?.entries() ?? []).some(([id, { pieces }]) => pieces.length > 1 || id === root));
   const queryStart = !orderedStart && lower > fileStart ? lower - 1n : lower;
   const cursorStart =
     !orderedStart && position > fileStart ? position - 1n : position;
@@ -302,6 +303,7 @@ export async function readTraceObservations(
       end: projectedAnchor.toString(),
       limit: 128,
       preserveSameTick: true,
+      includeEventSequence,
     });
     focusedRoot = result[rootBinding.id];
   }
@@ -312,22 +314,22 @@ export async function readTraceObservations(
       narrowed && focusedRoot && projectedAnchor !== undefined
         ? projectedAnchor
         : lower;
-    const samples =
-      block?.events.map(([tick, value]) => ({
-        tick,
-        value: traceSample(value, binding),
-      })) ?? [];
+    const mapSamples = (block: QueryResult[string] | undefined): CursorSamples["events"] =>
+      block?.events.map(([tick, value], index) => {
+        const sequence = block.eventSequence?.[index];
+        return {
+          tick,
+          value: traceSample(value, binding),
+          ...(includeDirectEventSequence && typeof sequence === "number" && Number.isSafeInteger(sequence) &&
+            { recordedEvent: { id: binding.id, sequence } }),
+        };
+      }) ?? [];
+    const samples = mapSamples(block);
     const initial = samples.findLast(
       ({ tick }) => BigInt(tick) < observationStart,
     );
     const cursor = cursorBlocks === blocks ? block : cursorBlocks[binding.id];
-    const cursorSamples =
-      cursor === block
-        ? samples
-        : (cursor?.events.map(([tick, value]) => ({
-            tick,
-            value: traceSample(value, binding),
-          })) ?? []);
+    const cursorSamples = cursor === block ? samples : mapSamples(cursor);
     const value = cursor?.truncated
       ? undefined
       : traceSample(cursor?.events.at(-1)?.[1], binding);

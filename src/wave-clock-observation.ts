@@ -4,12 +4,14 @@ import { declaredSignalName, traceSignalScope, type VideTrace } from "./rtl-trac
 import { matchesObservedClockTrigger } from "./rtl-trace-candidates";
 import type { ObservedContext } from "./wave-analysis-observations";
 import type { applyClockSdc } from "./wave-clock-sdc";
-import { sampleClockTriState } from "./wave-clock-tristate";
+import { clockCaptureWrite, sampleClockTriState } from "./wave-clock-tristate";
+import { comparisonSelection, coordinateEndpoint } from "./wave-compare-project";
 
 type ClockReport = ReturnType<typeof applyClockSdc>;
 export type ClockTrace = VideTrace & Pick<ObservedContext, "context">;
 
-export function clockObservationSignal(destination: string, bit?: number) {
+export function clockObservationSignal(destination: string, bit?: number, coordinates?: number[]) {
+  if (coordinates) return coordinateEndpoint(destination, undefined, [coordinates]);
   return bit === undefined ? destination : destination + "[" + bit + ":" + bit + "]";
 }
 
@@ -25,9 +27,11 @@ export function observeClockCrossings(
   source: string | undefined,
   trace: ClockTrace,
   operation: AbortSignal,
+  domains?: { from: string; to: string },
 ) {
   const crossings = report.crossings.filter(crossing =>
-    crossing.destination === destination && (source === undefined || crossing.source === source));
+    crossing.destination === destination && (source === undefined || crossing.source === source) &&
+    (!domains || crossing.from === domains.from && crossing.to === domains.to));
   const context = trace.context;
   const graph = context?.temporalTrace;
   const selection = context?.selectedTransition;
@@ -49,16 +53,31 @@ export function observeClockCrossings(
   const declarations = new Map(trace.signals.map(signal => [signal.id, signal]));
   const points = graph.nodes.map(node => {
     const declaration = declarations.get(node.signal);
-    const binding = context?.waveformBindings?.[node.signal + ":" + (node.bit ?? "")];
+    const key = node.signal + ":" + (node.bit ?? "");
+    const binding = context?.waveformBindings?.[key];
+    const packed = context?.waveformCoordinates?.[key];
+    const coordinates = packed && comparisonSelection(packed).coordinates?.points[0];
     const scope = declaration && traceSignalScope(declaration);
     const name = declaration && declaredSignalName(declaration.name);
     const signal = scope && name ? scope + "." + name : binding ?? name;
-    return { signal, binding, bit: node.bit, tick: node.tick, value: node.value, changeOrder: node.orderAtTick };
+    return { signal, binding, bit: node.bit, ...(coordinates && { coordinates }),
+      tick: node.tick, value: node.value, changeOrder: node.orderAtTick };
   });
   const storage = new Set(report.domains.flatMap(domain => domain.members.map(member => member.signal)));
+  const observed = graph.nodes[anchor];
+  const capture = context && clockCaptureWrite(trace, context, observed);
+  const recorded = observed.executionOnly && observed.sameValueWrite ? observed.recordedWriter : undefined;
+  const recordedAssignment = recorded && trace.assignments[recorded.assignment];
+  const recordedWrite = recorded && recordedAssignment?.kind === "nonblocking" && {
+    commitOrdinal: recorded.commitOrdinal,
+    location: recordedAssignment.location,
+    ...(recorded.evaluation && { evaluationTick: recorded.evaluation.tick, evaluationOrdinal: recorded.evaluation.ordinal }),
+  };
+  const writer = recordedWrite ? recorded!.assignment : capture?.assignment;
   const incoming = new Map<number, typeof graph.edges>();
   for (const edge of graph.edges) {
-    if (edge.kind === "trigger") continue;
+    if (edge.kind === "trigger" || writer !== undefined && edge.target === anchor &&
+        edge.assignment !== writer && !edge.alsoAssignments?.includes(writer)) continue;
     const edges = incoming.get(edge.target) ?? [];
     edges.push(edge);
     incoming.set(edge.target, edges);
@@ -86,8 +105,8 @@ export function observeClockCrossings(
   };
   const consistent = walk(false);
   const possible = walk(true);
-  const observed = graph.nodes[anchor];
-  const triState = context && sampleClockTriState(trace, context, graph, anchor, operation);
+  const triState = context && sampleClockTriState(trace, context, graph, anchor, operation, capture);
+  const captureEdge = capture?.captureEdge;
   return {
     destination,
     observationTick: context?.tick,
@@ -102,8 +121,13 @@ export function observeClockCrossings(
       ...(observed.recordedWriter && { commitOrdinal: observed.recordedWriter.commitOrdinal }),
     },
     coverage: graph.coverage,
+    ...(capture && { captureWrite: { ...capture.captureEdge, location: capture.location } }),
+    ...(recordedWrite && { recordedWrite }),
     ...(triState && { triState: triState.evidence }),
     crossings: crossings.map(crossing => {
+      const domain = captureEdge && report.domains.find(domain => domain.id === crossing.to);
+      if (domain && captureEdge && (domain.clock !== captureEdge.clock || domain.edge !== captureEdge.edge))
+        return { ...crossing, status: "unobserved" as const };
       const sampledRoute = triState?.route(crossing.path);
       if (sampledRoute) return {
         ...crossing,

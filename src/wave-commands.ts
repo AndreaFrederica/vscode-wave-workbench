@@ -36,8 +36,8 @@ import { diagnoseRegressionFailure, diagnoseRegressionGroup, indexVerificationRe
 import { rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
-import { femtosecondsPerTick } from "./wave-compare";
-import { parseComparisonOptions, type ComparisonOptions } from "./wave-compare-project";
+import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
+import { coordinateEndpoint, packedCoordinateLayouts, parseComparisonOptions, type ComparisonOptions } from "./wave-compare-project";
 import { createComparisonTracer } from "./wave-divergence";
 import { scanDutPorts } from "./wave-dut-boundary";
 import { firstUnknown } from "./wave-trace-unknown";
@@ -45,7 +45,7 @@ import { appendUnknownTraceSummary, type UnknownContinuation, type UnknownFanin,
 import { xCauseReasonLabel, type contentionByTimeRange, type XCausePage } from "./wave-x-causes";
 import type { applyClockSdc } from "./wave-clock-sdc";
 import { clockObservationSignal, destinationClockEdges, observeClockCrossings, type ClockTrace } from "./wave-clock-observation";
-import { findSignal } from "./signal-lookup";
+import { findSignal, readSignalAt } from "./signal-lookup";
 import { tracePackedSelection } from "./rtl-trace-observations";
 import { addDirectFanin, editWaveView } from "./wave-view-tools";
 
@@ -2425,14 +2425,22 @@ export function registerWaveCommands(
       }))?.[0];
       if (sdc) await vscode.commands.executeCommand("waveWorkbench.inspectClockDomains", sdc);
     },
-    inspectClockCrossingAtCursor: async () => {
+    inspectClockCrossingWithExecutionAtCursor: async (executionLog?: string) => {
+      const recording = executionLog ?? (await vscode.window.showOpenDialog({
+        openLabel: "Use Execution Recording",
+        filters: { "Execution recordings": ["jsonl"] },
+        canSelectMany: false,
+      }))?.[0]?.fsPath;
+      if (recording) await vscode.commands.executeCommand("waveWorkbench.inspectClockCrossingAtCursor", recording);
+    },
+    inspectClockCrossingAtCursor: async (executionLog?: string) => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open a waveform first.");
       const { cursorA } = await viewer.ui("clipContext") as { cursorA: WaveTick };
       if (getCurrent() !== viewer || viewer.disposed) return;
-      await vscode.commands.executeCommand("waveWorkbench.inspectClockDomains", undefined, String(cursorA));
+      await vscode.commands.executeCommand("waveWorkbench.inspectClockDomains", undefined, String(cursorA), executionLog);
     },
-    inspectClockDomains: async (sdc?: vscode.Uri, observationTick?: string) => {
+    inspectClockDomains: async (sdc?: vscode.Uri, observationTick?: string, executionLog?: string) => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open a waveform first.");
       const result = await vscode.window.withProgress(
@@ -2452,8 +2460,8 @@ export function registerWaveCommands(
       const sdcClocks = new Map<string, (NonNullable<typeof result.constraints>["clocks"])[number]>();
       for (const clock of result.constraints?.clocks ?? []) sdcClocks.set(clock.name, clock);
       const groups = result.sourceGroups.map((group) => ({
-          label: group.source,
-          description: group.edge + " · " +
+          label: group.source + " · " + group.edge,
+          description:
             (group.storageCountComplete ? "" : "known ") + group.flipFlopCount + " flip-flops" +
             (group.latchBitCount ? " · " + group.latchBitCount + " latch bits" : ""),
           detail: [group.resolveType, ...(group.sdcClockNames ?? []).map((name) => {
@@ -2492,16 +2500,15 @@ export function registerWaveCommands(
       for (const id of domain.group.clocks)
         for (const member of domainsById.get(id)?.members ?? [])
           members.set(member.signal, member);
-      const memberBySignal = new Map(result.domains.flatMap(({ members }) =>
-        members.map((member) => [member.signal, member] as const)));
       const target = await vscode.window.showQuickPick(
         [
           ...result.crossings.filter(({ from, to }) => domainIds.has(from) || domainIds.has(to))
-            .map(({ source, destination, path, synchronizer, sdc }) => ({
+            .map(({ source, destination, from, to, path, synchronizer, sdc }) => ({
               label: source + " → " + destination,
-              description: synchronizer
+              description: (synchronizer
                 ? synchronizer.stages.length + "-stage synchronizer candidate"
-                : "Crossing candidate",
+                : "Crossing candidate") +
+                " · " + domainsById.get(from)?.edge + " → " + domainsById.get(to)?.edge,
               detail: [
                 ...(sdc?.falsePathRules.length ? ["SDC false path"] : []),
                 ...(sdc?.conditionalFalsePathRules?.length ? ["SDC conditional false path"] : []),
@@ -2530,8 +2537,8 @@ export function registerWaveCommands(
                 ...(sdc?.relations ?? []),
                 [...path, ...(synchronizer?.stages.slice(1) ?? [])].join(" → "),
               ].join(" · "),
-              member: memberBySignal.get(destination),
-              crossing: { source, destination },
+              member: domainsById.get(to)?.members.find(member => member.signal === destination),
+              crossing: { source, destination, from, to },
             })),
           ...[...members.values()].map((member) => ({
             label: member.signal,
@@ -2543,14 +2550,35 @@ export function registerWaveCommands(
         ],
         { title: domain.label, matchOnDetail: true, matchOnDescription: true },
       );
+      let observedWrite: ClockTrace["assignments"][number]["location"] | undefined;
       if (observationTick !== undefined && target?.crossing) {
         const { destination, source } = target.crossing;
-        const signal = await findSignal(viewer.backend, destination, ".").catch(error => {
+        let signal = await findSignal(viewer.backend, destination, ".").catch(error => {
           if (!String(error).includes("Dumped signal not found:")) throw error;
           return undefined;
         });
         let bit: number | undefined;
-        if (signal?.supported && !signal.real && !signal.text && signal.width > 1) {
+        let bitOffset: number | undefined;
+        let coordinates: number[] | undefined;
+        const dimensions = viewer.kdb && (await viewer.kdb.resolve(destination).catch(() => undefined))?.packedDimensions;
+        if (dimensions && dimensions.length > 1) {
+          const layout = dimensions.map(([left, right]) => "[" + left + ":" + right + "]").join("");
+          const parse = (value: string) => value.trim().split(/\s*,\s*/).map(Number);
+          const input = await vscode.window.showInputBox({
+            title: "Clock crossing destination coordinates",
+            prompt: destination + layout + " · Separate indices with commas or leave empty for the entire register",
+            validateInput: value => {
+              if (value.trim() && (!/^-?\d+(?:\s*,\s*-?\d+)+$/.test(value.trim()) ||
+                  !packedCoordinateLayouts(dimensions, parse(value))))
+                return "Enter one HDL index within each declared dimension.";
+            },
+          });
+          if (input === undefined || viewer.disposed) return;
+          if (input.trim()) {
+            coordinates = parse(input);
+            signal = await findComparisonSignal(viewer.backend, coordinateEndpoint(destination, dimensions, [coordinates]));
+          }
+        } else if (signal?.supported && !signal.real && !signal.text && signal.width > 1) {
           const [left, right] = tracePackedSelection(signal).range ?? [signal.width - 1, 0];
           const input = await vscode.window.showInputBox({
             title: "Clock crossing destination bit",
@@ -2563,7 +2591,40 @@ export function registerWaveCommands(
             },
           });
           if (input === undefined || viewer.disposed) return;
-          if (input.trim()) bit = Number(input);
+          if (input.trim()) {
+            bit = Number(input);
+            bitOffset = Math.abs(bit - right);
+          }
+        }
+        let changeOrder: number | undefined;
+        if (signal?.supported && !signal.real && !signal.text && viewer.meta.supportsOrderedHistory &&
+            BigInt(observationTick) > BigInt(viewer.meta.start)) {
+          const events = await orderedWaveEvents(viewer, signal, observationTick, AbortSignal.timeout(30000));
+          if (viewer.disposed) return;
+          if (events.ordered && !events.truncated && events.changes.length > 1) {
+            const selectBit = (value?: string) => bitOffset === undefined ? value : value?.at(-1 - bitOffset);
+            const prior = await readSignalAt(viewer.backend, signal, String(BigInt(observationTick) - 1n));
+            if (viewer.disposed) return;
+            let previous = selectBit(digitalValue(prior, { ...signal, bitOffset: undefined }));
+            const values = events.changes.map(event => selectBit(event.value));
+            const changes: { label: string; order: number }[] = [];
+            if (previous !== undefined && values.every(value => value !== undefined)) {
+              for (const value of values) {
+                if (value === previous) continue;
+                const order = changes.length + 1;
+                changes.push({ label: "Change " + order + " · " + value.toUpperCase(), order });
+                previous = value;
+              }
+            }
+            if (changes.length) {
+              const choice = await vscode.window.showQuickPick<vscode.QuickPickItem & { order?: number }>([
+                { label: "Automatic sample" },
+                ...changes,
+              ], { title: "Clock crossing destination change" });
+              if (!choice || viewer.disposed) return;
+              changeOrder = choice.order;
+            }
+          }
         }
         const observation = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: "Tracing clock crossing", cancellable: true },
@@ -2572,10 +2633,11 @@ export function registerWaveCommands(
             const subscription = token.onCancellationRequested(() => controller.abort());
             try {
               const trace = await traceContext(viewer, {
-                signal: clockObservationSignal(destination, bit), tick: observationTick, historyStart: "auto", output: "trace",
+                signal: clockObservationSignal(destination, bit, coordinates), tick: observationTick, changeOrder,
+                historyStart: "auto", output: "trace", executionLog,
                 clockSample: destinationClockEdges(result, destination),
               }, controller.signal) as ClockTrace;
-              return observeClockCrossings(result, destination, source, trace, controller.signal);
+              return observeClockCrossings(result, destination, source, trace, controller.signal, target.crossing);
             } finally {
               subscription.dispose();
             }
@@ -2598,17 +2660,28 @@ export function registerWaveCommands(
           waveformMismatch: "Recording differs from inferred four-state resolution",
         };
         const triState = "triState" in observation ? observation.triState : undefined;
+        const capture = "captureWrite" in observation ? observation.captureWrite : undefined;
+        const recorded = "recordedWrite" in observation ? observation.recordedWrite : undefined;
+        observedWrite = recorded?.location ?? capture?.location;
         const strengthNames = ["highz", "weak", "pull", "strong", "supply"];
         const selected = await vscode.window.showQuickPick(observation.crossings.map(crossing => ({
           label: observation.heldAtClockEdge ? "Destination held at this clock edge" : status[crossing.status],
-          description: source + " → " + (bit === undefined ? destination : destination + "[" + bit + "]"),
+          description: source + " → " + destination +
+            (coordinates ?? (bit === undefined ? [] : [bit])).map(index => "[" + index + "]").join(""),
           detail: "Cursor " + observationTick +
+            (changeOrder === undefined ? "" : " · Change " + changeOrder) +
             (observation.destinationPoint
               ? (observation.destinationPoint.sampling === "inferredClockEdge"
                 ? " · Same-value sample inferred at "
                 : observation.destinationPoint.sampling === "recordedSameValueWrite"
                   ? " · Same-value write recorded at " : " · Destination observed at ") + observation.destinationPoint.tick
               : "") +
+            (capture ? " · " + capture.clock + " " + capture.edge + " edge #" + capture.order +
+              (capture.waveformSequence ? " · FSDB sequence " + capture.waveformSequence.clock +
+                " → " + capture.waveformSequence.destination : "") : "") +
+            (recorded ? " · Execution commit #" + recorded.commitOrdinal +
+              (recorded.evaluationOrdinal === undefined ? "" : " · Evaluated @" + recorded.evaluationTick +
+                " #" + recorded.evaluationOrdinal) : "") +
             (triState ? " · " + triStateStatus[triState.state] + " @" + triState.tick + " · " +
               triState.signal + " = " + triState.value + " · " + triState.drivers.map(driver =>
                 driver.signal + (driver.possibleDrives
@@ -2635,17 +2708,21 @@ export function registerWaveCommands(
               (triState.strengthModelOnly ? " · Drive strengths inferred from RTL" : "") +
               (triState.matchedOrderedDrivers ? " · Drive order matched recorded net changes" : "") +
               (triState.matchedWholeSample ? " · Matched the recorded destination vector" : "") +
+              (triState.matchedOrderedCaptures ? " · Capture order matched recorded net changes" : "") +
               (triState.timing && triState.state !== "ambiguousSameTick"
                 ? " · Same-tick state inferred from sampled value" : "") : "") +
             ("witness" in crossing && crossing.witness
               ? " · " + crossing.witness.map(point =>
-                point.signal + (point.bit === undefined ? "" : "[" + point.bit + "]") + " @" + point.tick).join(" → ")
+                point.signal + ("coordinates" in point && point.coordinates
+                  ? point.coordinates.map(index => "[" + index + "]").join("")
+                  : point.bit === undefined ? "" : "[" + point.bit + "]") + " @" + point.tick +
+                (point.changeOrder === undefined ? "" : " #" + point.changeOrder)).join(" → ")
               : ""),
         })), { title: "Clock crossing observation", matchOnDetail: true });
         if (!selected) return;
       }
-      if (!target?.member) return;
-      const { location } = target.member;
+      const location = observedWrite ?? target?.member?.location;
+      if (!location) return;
       const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(location.uri));
       const start = new vscode.Position(location.range.start.line, location.range.start.character);
       await vscode.window.showTextDocument(document, { selection: new vscode.Range(start, start) });

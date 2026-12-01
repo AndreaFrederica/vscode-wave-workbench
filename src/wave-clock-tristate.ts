@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { declaredSignalName, isDirectTracePort, traceSignalScope, type VideTrace } from "./rtl-trace";
+import { evaluateGuard, resolveTargetIndex } from "./rtl-trace-candidates";
 import { evaluateTraceValue } from "./rtl-trace-values";
 import type { ClockTrace } from "./wave-clock-observation";
 import { replayClockDrive } from "./wave-clock-drive-delay";
+import { packedCoordinateRange, packedCoordinateSelectionWidth } from "./wave-compare-project";
 
 type Context = NonNullable<ClockTrace["context"]>;
 type Observation = Context["observations"][number];
 type Graph = NonNullable<Context["temporalTrace"]>;
 type Assignment = VideTrace["assignments"][number];
+type OperandSample = typeof stableSample;
+type CaptureEdge = {
+  clock: string; edge: "rising" | "falling"; order: number;
+  waveformSequence?: { clock: number; destination: number };
+};
 type Drive = { drive: string; strength: readonly [number, number] };
 type ReplayedDrive = NonNullable<ReturnType<typeof replayClockDrive>>["before"];
 type ClockDriver = Drive & {
@@ -42,24 +49,28 @@ function resolvesBit(drivers: readonly Drive[], bit: number) {
   }
   if (known[0] > possible[1]) return { value: "0", decisive: known[0] };
   if (known[1] > possible[0]) return { value: "1", decisive: known[1] };
-  return { value: possible[0] || possible[1] ? "x" : "z" };
+  return possible[0] || possible[1] ? { value: "x", rails: possible } : { value: "z" };
 }
 
 function orderedDriverStates(
   choices: readonly ClockDriver[][],
   combinations: readonly ClockDriver[][],
   recorded: readonly (string | undefined)[],
+  coalescingDrivers: ReadonlySet<number>,
 ) {
-  if (choices.some(options => options.length > 2 || options.some(driver => driver.observedPulse))) return;
+  if (choices.some((options, index) => !coalescingDrivers.has(index) &&
+    (options.length > 2 || options.some(driver => driver.observedPulse)))) return;
   let stride = 1;
-  const steps: number[] = [];
-  for (const options of [...choices].reverse()) {
-    if (options.length === 2) steps.push(stride);
+  const steps: { stride: number; options: ClockDriver[]; coalesces: boolean }[] = [];
+  for (let index = choices.length - 1; index >= 0; index--) {
+    const options = choices[index];
+    if (options.length > 1) steps.push({ stride, options, coalesces: coalescingDrivers.has(index) });
     stride *= options.length;
   }
   const values = recorded.filter((value, index) => index === 0 || value !== recorded[index - 1]);
   // Require evidence of intermediate net values in the recording.
-  if (values.length < 3 || values.length > steps.length + 1 || values.includes(undefined)) return;
+  const maxChanges = steps.reduce((total, { options }) => total + options.length - 1, 0);
+  if (values.length < 3 || values.length > maxChanges + 1 || values.includes(undefined)) return;
   const width = values[0]!.length;
   if (!width || values.some(value => value?.length !== width) ||
       choices.some(options => options.some(driver => driver.fullDrive.length !== width))) return;
@@ -67,27 +78,61 @@ function orderedDriverStates(
     const full = drivers.map(({ fullDrive: drive, strength }) => ({ drive, strength }));
     return Array.from({ length: width }, (_, bit) => resolvesBit(full, bit).value).join("");
   });
-  const states = new Set<number>();
-  const complete = combinations.length - 1;
+  const states = values.map(() => new Set<number>());
   const memo = new Map<string, boolean>();
-  function visit(mask: number, index: number): boolean {
-    if (resolved[mask] !== values[index]) return false;
-    const key = mask + ":" + index;
+  function visit(state: number, index: number): boolean {
+    if (resolved[state] !== values[index]) return false;
+    const key = state + ":" + index;
     const cached = memo.get(key);
     if (cached !== undefined) return cached;
-    let compatible = mask === complete && index === values.length - 1;
-    for (const step of steps) {
-      if (mask & step) continue;
-      const next = mask | step;
-      // A masked or redundant driver can change without changing the net.
-      const nextIndex = resolved[next] === resolved[mask] ? index : index + 1;
-      if (visit(next, nextIndex)) compatible = true;
+    // If the last request repeats the current drive, the intervening
+    // requests may all coalesce. The effective drive retains its provenance.
+    let compatible = index === values.length - 1 && steps.every(({ stride, options, coalesces }) => {
+      const position = Math.floor(state / stride) % options.length;
+      return position === options.length - 1 || coalesces &&
+        options[position].fullDrive === options.at(-1)!.fullDrive;
+    });
+    for (const { stride, options, coalesces } of steps) {
+      const position = Math.floor(state / stride) % options.length;
+      for (let candidate = position + 1; candidate < options.length; candidate++) {
+        if (coalesces && options[position].fullDrive === options[candidate].fullDrive) continue;
+        const next = state + (candidate - position) * stride;
+        // A masked change can advance one driver without changing the net.
+        // Skipping an intermediate request also covers coalesced evaluation.
+        const nextIndex = resolved[next] === resolved[state] ? index : index + 1;
+        if (visit(next, nextIndex)) compatible = true;
+      }
     }
-    if (compatible) states.add(mask);
+    if (compatible) states[index].add(state);
     memo.set(key, compatible);
     return compatible;
   }
-  if (visit(0, 0)) return states;
+  if (visit(0, 0)) return { values: values as string[], states };
+}
+
+function matchingNetOccurrences(net: readonly string[], captures: readonly string[], selection: number) {
+  const value = captures[selection];
+  if (value === undefined) return;
+  // Consecutive destination changes must read successive occurrences in
+  // the same net history. Keep the full range admitted by both directions.
+  let earliest = 0;
+  for (let capture = 0; capture < selection; capture++) {
+    const index = net.indexOf(captures[capture], earliest);
+    if (index < 0) return;
+    earliest = index + 1;
+  }
+  let latest = net.length - 1;
+  for (let capture = captures.length - 1; capture > selection; capture--) {
+    if (latest < 0) return;
+    const index = net.lastIndexOf(captures[capture], latest);
+    if (index < 0) return;
+    latest = index - 1;
+  }
+  const matches = new Set<number>();
+  for (let occurrence = earliest; occurrence <= latest; occurrence++) {
+    if (net[occurrence] === value) matches.add(occurrence);
+  }
+  if (matches.size) return matches;
 }
 
 function stableSample(observation: Observation | undefined, tick: string) {
@@ -116,12 +161,286 @@ function triStateDriver(assignment: Assignment, width: number) {
   if (no.op === "signal" && releases(yes)) return no.args;
 }
 
+function directClockWrite(assignment: Assignment | undefined, target: number) {
+  return assignment?.kind === "nonblocking" &&
+    assignment.targets.length === 1 && assignment.targets[0] === target &&
+    !assignment.targetField && !assignment.targetElementIndex && !assignment.hasUnresolvedOperands &&
+    !assignment.waitEntries?.length && !assignment.standaloneWaitEntries?.length;
+}
+
+function fullClockWrite(assignment: Assignment, target: number) {
+  return directClockWrite(assignment, target) && !assignment.targetRange && !assignment.targetCoordinates?.length &&
+    !assignment.targetIndex && !assignment.targetIndexedPart;
+}
+
+function clockCaptureBus(assignment: Assignment | undefined, target: number) {
+  if (!assignment || !fullClockWrite(assignment, target) || assignment.value?.op !== "signal") return;
+  return assignment.value.args;
+}
+
+function stableCaptureGuard(
+  assignment: Assignment, observations: ReadonlyMap<number, Observation>, tick: string,
+  sampleOperand = stableSample,
+) {
+  if (assignment.hasUnresolvedOperands || assignment.caseEntries?.length ||
+      assignment.waitEntries?.length || assignment.standaloneWaitEntries?.length) return;
+  let uncertain = false;
+  for (const guard of assignment.guards ?? []) {
+    const value = guard.expression && evaluateGuard(guard.expression, id => {
+      const observation = observations.get(id);
+      const sample = sampleOperand(observation, tick);
+      return observation && sample && { bits: sample.bits, width: observation.width,
+        signed: observation.signed, range: observation.range };
+    });
+    if (value == null) uncertain = true;
+    else if ((value === 1) !== guard.takenWhenTrue) return false;
+  }
+  if (!uncertain) return true;
+}
+
+function orderedCaptureEdge(
+  writers: readonly Assignment[], observations: ReadonlyMap<number, Observation>,
+  tick: string, captures: Observation["history"], selected: number,
+  guards: ReadonlyMap<Assignment, boolean | undefined>,
+  mayWriteBit: (writer: Assignment, sampleOperand?: OperandSample) => boolean | undefined,
+) {
+  if (!writers.length) return;
+  const clocks = new Map<number, Map<CaptureEdge["edge"], Assignment>>();
+  for (const writer of writers) {
+    const triggers = writer.inputs.filter(input => input.kind === "trigger");
+    const [trigger] = triggers;
+    if (triggers.length !== 1 || (trigger.edge !== "rising" && trigger.edge !== "falling")) return;
+    const edges = clocks.get(trigger.signal) ?? new Map<CaptureEdge["edge"], Assignment>();
+    if (edges.has(trigger.edge)) return;
+    edges.set(trigger.edge, writer);
+    clocks.set(trigger.signal, edges);
+  }
+  const boundary = BigInt(tick);
+  type RecordedEvent = Observation["history"][number]["recordedEvent"];
+  const ordered = (events: readonly { recordedEvent?: Observation["history"][number]["recordedEvent"] }[]) =>
+    events.every(({ recordedEvent }, index) => recordedEvent &&
+      recordedEvent.id === events[0].recordedEvent?.id && recordedEvent.sequence >= 0 &&
+      recordedEvent.sequence > (events[index - 1]?.recordedEvent?.sequence ?? -1));
+  const edges: { signal: number; edge: CaptureEdge["edge"]; writer: Assignment; recordedEvent?: RecordedEvent }[] = [];
+  const recordIds = new Set([captures[0]?.recordedEvent?.id]);
+  const recorded = [...captures];
+  let globalSequence = ordered(captures);
+  for (const [signal, triggerEdges] of clocks) {
+    const clock = observations.get(signal);
+    if (!clock || clock.width !== 1 || clock.projected || clock.historyTruncated) return;
+    let prior = (clock.history.findLast(event => BigInt(event.tick) < boundary) ?? clock.initial)?.value;
+    if (prior !== "0" && prior !== "1") return;
+    const events = clock.history.filter(event => event.tick === tick);
+    if (events.length) {
+      const id = events[0].recordedEvent?.id;
+      globalSequence &&= !recordIds.has(id) && ordered(events);
+      recordIds.add(id);
+      recorded.push(...events);
+    }
+    for (const { value, recordedEvent } of events) {
+      if (value !== "0" && value !== "1") return;
+      const edge = value === "1" ? "rising" : "falling";
+      const writer = triggerEdges.get(edge);
+      if (value !== prior && writer) edges.push({ signal, edge, writer, recordedEvent });
+      prior = value;
+    }
+  }
+  if (!edges[selected] || !captures[selected]) return;
+  const sequences = recorded.map(event => event.recordedEvent?.sequence);
+  if (globalSequence && new Set(sequences).size === sequences.length) {
+    edges.sort((left, right) => left.recordedEvent!.sequence - right.recordedEvent!.sequence);
+    const knownSequences = new Set(sequences);
+    const operandSequenceOwners = new Map<number, string>();
+    let conflictingOperandSequence = false;
+    const enabledEdges = edges.filter(({ recordedEvent, writer }) => {
+      const sequence = recordedEvent!.sequence;
+      const sampleOperand: OperandSample = observation => {
+        const stable = stableSample(observation, tick);
+        if (stable || !observation || !observation.recordedSignal || observation.recordedSignal.text ||
+            observation.projected || observation.real || observation.historyTruncated)
+          return stable;
+        const slot = observation.history.filter(event => event.tick === tick);
+        const id = slot[0]?.recordedEvent?.id;
+        if (id !== observation.recordedSignal.id || recordIds.has(id) || !ordered(slot)) return;
+        for (const { recordedEvent } of slot) {
+          const order = recordedEvent!.sequence;
+          const owner = operandSequenceOwners.get(order);
+          if (knownSequences.has(order) || (owner !== undefined && owner !== id)) {
+            conflictingOperandSequence = true;
+            return;
+          }
+          operandSequenceOwners.set(order, id);
+        }
+        const atEdge = slot.findLast(event => event.recordedEvent!.sequence < sequence) ??
+          observation.history.findLast(event => BigInt(event.tick) < boundary) ?? observation.initial;
+        const bits = atEdge?.value;
+        if (!atEdge || !bits || bits.length !== observation.width || !/^[01xz]+$/.test(bits) ||
+            slot.some(event => event.recordedEvent!.sequence > sequence && event.value !== bits)) return;
+        return { bits, tick: atEdge.tick };
+      };
+      // An edge whose operands exclude the write throughout its possible
+      // evaluation window cannot account for a visible change on this bit.
+      const enabled = guards.get(writer) === true || stableCaptureGuard(writer, observations, tick, sampleOperand) !== false;
+      return enabled && mayWriteBit(writer, sampleOperand) !== false;
+    });
+    const possibleEdges = conflictingOperandSequence ? edges : enabledEdges;
+    const edge = possibleEdges[selected];
+    // At most one write can come from each edge. Two saturated prefixes
+    // make exactly one new edge available for the selected visible write.
+    const destination = captures[selected].recordedEvent!.sequence;
+    const priorCommit = captures[selected - 1]?.recordedEvent?.sequence ?? -1;
+    const available = (sequence: number) =>
+      possibleEdges.filter(event => event.recordedEvent!.sequence < sequence).length;
+    if (edge && captures.slice(0, selected).every(({ recordedEvent }, index) =>
+      available(recordedEvent!.sequence) >= index + 1) &&
+      available(priorCommit) === selected && available(destination) === selected + 1)
+      return { signal: edge.signal, edge: edge.edge, order: selected + 1, writer: edge.writer,
+        waveformSequence: { clock: edge.recordedEvent!.sequence, destination } };
+    if (possibleEdges.length !== captures.length || captures.some(({ recordedEvent }, index) =>
+      available(recordedEvent!.sequence) < index + 1)) return;
+  }
+  if (clocks.size === 1 && edges.length === captures.length &&
+      writers.every(writer => guards.get(writer) === true && mayWriteBit(writer) === true)) {
+    const edge = edges[selected];
+    return { signal: edge.signal, edge: edge.edge, order: selected + 1, writer: edge.writer };
+  }
+}
+
+function clockCaptureSlot(trace: ClockTrace, context: Context, sample: Graph["nodes"][number], bitOnly = false) {
+  if (sample.initialSample || sample.sampleOnly || sample.beforeTick ||
+      sample.inferredClockSample || sample.sameValueWrite) return;
+  const destination = context.observations.find(observation => observation.signal === trace.root);
+  if (bitOnly && sample.bit !== undefined && destination?.projected && destination.bit === sample.bit &&
+      destination.width === 1 && !destination.historyTruncated) {
+    let prior = (destination.history.findLast(event => BigInt(event.tick) < BigInt(sample.tick)) ?? destination.initial)?.value;
+    const slot = destination.history.filter(event => event.tick === sample.tick);
+    if (!prior || slot.some(event => !event.value)) return;
+    const events = slot.filter(event => {
+      const changed = event.value !== prior;
+      prior = event.value;
+      return changed;
+    });
+    const selection = context.selectedTransition;
+    if (selection && selection.tick !== sample.tick) return;
+    const selected = selection ? selection.orderAtTick - 1 : events.length === 1 ? 0 : -1;
+    if (events[selected]?.value === sample.value) return { full: destination, events, selected };
+    return;
+  }
+  const full = sample.bit === undefined ? destination && !destination.historyTruncated && !destination.projected
+    ? destination : undefined : context.wholeClockDestination;
+  if (!full) return;
+  const boundary = BigInt(sample.tick);
+  const prior = full.history.findLast(event => BigInt(event.tick) < boundary) ?? full.initial;
+  const slot = full.history.filter(event => event.tick === sample.tick);
+  if (prior?.value?.length !== full.width || slot.some(event => event.value?.length !== full.width)) return;
+  let previous = prior.value;
+  const events = slot.filter(event => {
+    if (event.value === previous) return false;
+    previous = event.value!;
+    return true;
+  });
+  if (sample.bit === undefined) {
+    const selected = (sample.orderAtTick ?? 1) - 1;
+    if (events[selected]?.value === sample.value) return { full, events, selected };
+    return;
+  }
+  const selection = context.selectedTransition;
+  const range = trace.signals.find(signal => signal.id === trace.root)?.packedRange;
+  if (selection && selection.tick !== sample.tick || !range || Math.abs(range[0] - range[1]) + 1 !== full.width) return;
+  const offset = Math.abs(range[0] - sample.bit);
+  if (offset >= full.width || sample.bit < Math.min(...range) || sample.bit > Math.max(...range)) return;
+  let previousBit = prior.value[offset];
+  if (bitOnly || !selection) {
+    const changes = events.filter(event => {
+      const value = event.value![offset];
+      const changed = value !== previousBit;
+      previousBit = value;
+      return changed;
+    });
+    const selected = selection ? selection.orderAtTick - 1 : changes.length === 1 ? 0 : -1;
+    const event = changes[selected];
+    if (event?.value?.[offset] === sample.value)
+      return bitOnly ? { full, events: changes, selected } : { full, events, selected: events.indexOf(event) };
+    return;
+  }
+  let order = 0;
+  for (const [selected, event] of events.entries()) {
+    const value = event.value![offset];
+    if (value !== previousBit && ++order === selection.orderAtTick)
+      return value === sample.value ? { full, events, selected } : undefined;
+    previousBit = value;
+  }
+}
+
+export function clockCaptureWrite(trace: ClockTrace, context: Context, sample: Graph["nodes"][number]) {
+  if (!context.vcsFsdb || context.provider.sampling !== "orderedChanges" || context.sourceMatch === "mismatched" ||
+      trace.scope !== "elaborated" || trace.compilation?.complete !== true ||
+      trace.frontier.some(entry => entry.signal === trace.root)) return;
+  const writers = trace.assignments.filter(assignment => assignment.targets.includes(trace.root));
+  const observations = new Map(context.observations.map(observation => [observation.signal, observation]));
+  const guards = new Map(writers.map(writer => [writer, stableCaptureGuard(writer, observations, sample.tick)]));
+  let possible = writers.filter(writer => guards.get(writer) !== false);
+  const partial = possible.some(writer => writer.targetRange || writer.targetCoordinates?.length || writer.targetIndex);
+  let mayWriteBit: (writer: Assignment, sampleOperand?: OperandSample) => boolean | undefined = () => true;
+  if (partial) {
+    const bit = sample.bit;
+    const declaration = trace.signals.find(signal => signal.id === trace.root);
+    const destination = observations.get(trace.root);
+    if (bit === undefined || !declaration || !destination) return;
+    const dimensions = declaration.packedDimensions;
+    const multidimensional = (dimensions?.length ?? 0) > 1;
+    const range: [number, number] | undefined = multidimensional
+      ? [packedCoordinateSelectionWidth(dimensions!, 0) - 1, 0] : declaration.packedRange;
+    if (!range || bit < Math.min(...range) || bit > Math.max(...range)) return;
+    const root = { ...destination, range, bit, projected: true };
+    mayWriteBit = (writer, sampleOperand = stableSample) => {
+      if (writer.targetIndex) {
+        if (writer.targetRange || writer.targetCoordinates?.length || writer.hasUnresolvedOperands ||
+            (multidimensional && writer.targetIndex.op !== "packedIndexedSelect" &&
+              writer.targetIndex.op !== "packedPartSelect")) return;
+        const index = resolveTargetIndex(writer.targetIndex,
+          root, id => {
+            const observation = observations.get(id);
+            const operand = sampleOperand(observation, sample.tick);
+            return observation && operand && { bits: operand.bits, width: observation.width,
+              signed: observation.signed, range: observation.range };
+          }, writer.targetIndexedPart);
+        if (!index || index.status === "unresolved") return;
+        return index.status === "selected";
+      }
+      const lanes = writer.targetCoordinates?.length
+        ? packedCoordinateRange(dimensions, writer.targetCoordinates) : writer.targetRange ?? range;
+      return lanes && bit >= Math.min(...lanes) && bit <= Math.max(...lanes);
+    };
+    possible = possible.filter(writer => mayWriteBit(writer) !== false);
+  } else if (writers.length < 2) return;
+  if (possible.some(writer => !directClockWrite(writer, trace.root) || writer.caseEntries?.length)) return;
+  const slot = clockCaptureSlot(trace, context, sample, partial);
+  if (!slot) return;
+  const edge = orderedCaptureEdge(possible, observations, sample.tick, slot.events, slot.selected, guards, mayWriteBit);
+  if (!edge) return;
+  const bus = clockCaptureBus(edge.writer, trace.root);
+  if (!edge.waveformSequence && (partial || bus === undefined ||
+      possible.some(writer => clockCaptureBus(writer, trace.root) !== bus)))
+    return;
+  const assignment = trace.assignments.indexOf(edge.writer);
+  if (sample.recordedWriter && (sample.recordedWriter.assignment !== assignment ||
+      sample.recordedWriter.evaluation?.tick !== sample.tick)) return;
+  const declaration = trace.signals.find(signal => signal.id === edge.signal);
+  const scope = declaration && traceSignalScope(declaration);
+  if (!scope || !declaration) return;
+  const captureEdge: CaptureEdge = { clock: scope + "." + declaredSignalName(declaration.name),
+    edge: edge.edge, order: edge.order, ...(edge.waveformSequence && { waveformSequence: edge.waveformSequence }) };
+  return { captureEdge, assignment, location: edge.writer.location };
+}
+
 export function sampleClockTriState(
   trace: ClockTrace,
   context: Context,
   graph: Graph,
   anchor: number,
   operation: AbortSignal,
+  capture?: ReturnType<typeof clockCaptureWrite>,
 ) {
   const sample = graph.nodes[anchor];
   if (trace.scope !== "elaborated" || trace.compilation?.complete !== true || context.sourceMatch === "mismatched" ||
@@ -130,20 +449,24 @@ export function sampleClockTriState(
       BigInt(sample.tick) < BigInt(context.historyStart) || BigInt(sample.tick) > BigInt(context.historyEnd)) return;
 
   const incoming = graph.edges.filter(edge => edge.target === anchor);
-  const writers = new Set(incoming.map(edge => edge.assignment));
-  if (writers.size !== 1) return;
-  const [writerId] = writers;
-  const writer = trace.assignments[writerId];
-  if (writer?.kind !== "nonblocking" || writer.value?.op !== "signal" || writer.targets.length !== 1 ||
-      writer.targetRange || writer.targetIndex || writer.targetField || writer.targetElementIndex ||
-      writer.hasUnresolvedOperands || !incoming.some(edge => edge.kind === "trigger" &&
-        graph.nodes[edge.source].tick === sample.tick && writer.inputs.some(input =>
-          input.kind === "trigger" && (input.edge === "rising" || input.edge === "falling") &&
-          input.signal === graph.nodes[edge.source].signal))) return;
-
-  const bus = writer.value.args;
-  const declarations = new Map(trace.signals.map(signal => [signal.id, signal]));
   const observations = new Map(context.observations.map(observation => [observation.signal, observation]));
+  const orderedFsdb = context.vcsFsdb && context.provider.sampling === "orderedChanges";
+  const captureWriters = trace.assignments.filter(assignment => assignment.targets.includes(trace.root));
+  const guards = new Map(captureWriters.map(assignment => [assignment,
+    orderedFsdb ? stableCaptureGuard(assignment, observations, sample.tick)
+      : assignment.guards?.length ? undefined : true]));
+  const edgeWriters = (edge: Graph["edges"][number]) =>
+    [edge.assignment, ...(edge.alsoAssignments ?? [])].filter(id =>
+      capture ? id === capture.assignment : guards.get(trace.assignments[id]) !== false);
+  const writers = new Set(incoming.flatMap(edgeWriters));
+  const [writerId] = writers;
+  const bus = clockCaptureBus(trace.assignments[writerId], trace.root);
+  if (bus === undefined || [...writers].some(id => clockCaptureBus(trace.assignments[id], trace.root) !== bus) ||
+      !incoming.some(edge => edge.kind === "trigger" && graph.nodes[edge.source].tick === sample.tick &&
+        edgeWriters(edge).some(id => trace.assignments[id].inputs.some(input =>
+          input.kind === "trigger" && (input.edge === "rising" || input.edge === "falling") &&
+          input.signal === graph.nodes[edge.source].signal)))) return;
+  const declarations = new Map(trace.signals.map(signal => [signal.id, signal]));
   const binding = observations.get(bus)?.recordedSignal;
   const destinationRange = declarations.get(trace.root)?.packedRange;
   if (!binding || !destinationRange || Math.abs(destinationRange[0] - destinationRange[1]) + 1 !== binding.width)
@@ -214,13 +537,15 @@ export function sampleClockTriState(
     netAssignments.length > 1 && [...network].every(id => declarations.get(id)?.plainResolvedNet)
     ? [previous?.value, ...busObservation.history.filter(event => event.tick === sample.tick).map(event => event.value)]
     : undefined;
-  const netWave = binding.width === 1 && singlePlainDriver ? busObservation : undefined;
+  const netWave = singlePlainDriver ? busObservation : undefined;
   const singleDriverWave = netWave && (context.vcsFsdb && context.provider.sampling === "orderedChanges"
     ? { observation: netWave, ordered: true as const }
-    : context.verilatorVcd ? { observation: netWave, ordered: false as const } : undefined);
+    : context.verilatorVcd && binding.width === 1 ? { observation: netWave, ordered: false as const } : undefined);
   const choices: ClockDriver[][] = [];
+  const coalescingDrivers = new Set<number>();
   let hasExplicitStrength = false;
   let hasDelay = false;
+  let matchedRepeatedDriver = false;
   for (const { target, assignment } of netAssignments) {
     const data = triStateDriver(assignment, binding.width);
     const signal = name(target);
@@ -236,6 +561,7 @@ export function sampleClockTriState(
       context.verilatorDelayArity?.[assignmentIds.get(assignment)!], operation,
       assignment.continuousDriveStrength ? undefined : singleDriverWave,
       offset !== undefined && (orderedNetValues?.length ?? 0) >= 3,
+      (orderedNetValues?.length ?? 0) >= 3 && strength.every(rank => rank > 0),
     );
     if (delayedAssignment && !delayed) return;
     hasDelay ||= !!delayed;
@@ -264,7 +590,9 @@ export function sampleClockTriState(
       observedPulse: delayed?.observedPulse,
     };
     const samples = [base];
-    for (const drive of [delayed?.during, delayed?.after]) {
+    if (delayed?.mayCoalesce) coalescingDrivers.add(choices.length);
+    else matchedRepeatedDriver ||= !!delayed?.repeated;
+    for (const drive of [delayed?.during, ...(delayed?.repeated ?? []), delayed?.after]) {
       if (!drive) continue;
       samples.push({
         ...base, drive: withStrength(drive.bits), fullDrive: withStrength(drive.fullBits),
@@ -282,6 +610,7 @@ export function sampleClockTriState(
   let matchingChoices: typeof drivers[] | undefined;
   let matchedOrderedDrivers = false;
   let matchedWholeSample = false;
+  let matchedOrderedCaptures = false;
   if (sameTick) {
     const verilator = context.elaborationBackend === "verilator";
     const confirmedAtCapture = singleDriverWave && choices.length === 1 && choices[0].some(driver =>
@@ -305,8 +634,33 @@ export function sampleClockTriState(
       if (combinations.length * options.length > 64) return;
       combinations = combinations.flatMap(combination => options.map(driver => [...combination, driver]));
     }
-    const orderedStates = orderedNetValues && orderedDriverStates(choices, combinations, orderedNetValues);
+    const orderedHistory = orderedNetValues &&
+      orderedDriverStates(choices, combinations, orderedNetValues, coalescingDrivers);
+    let orderedStates = matchedRepeatedDriver ? new Set(combinations.keys())
+      : orderedHistory && new Set(orderedHistory.states.flatMap(states => [...states]));
+    if (coalescingDrivers.size && !orderedStates) return;
     const destinationObservation = observations.get(trace.root);
+    const wholeDestination = context.wholeClockDestination;
+    const possibleCaptureWriters = captureWriters.filter(assignment => guards.get(assignment) !== false);
+    const sameCaptureBus = !trace.frontier.some(entry => entry.signal === trace.root) &&
+      possibleCaptureWriters.every(assignment =>
+        clockCaptureBus(assignment, trace.root) === bus &&
+        !assignment.waitEntries?.length && !assignment.standaloneWaitEntries?.length &&
+        assignment.inputs.some(input => input.kind === "trigger" && (input.edge === "rising" || input.edge === "falling")));
+    if (coalescingDrivers.size && orderedHistory && orderedStates && sameCaptureBus &&
+        new Set(orderedHistory.values).size < orderedHistory.values.length) {
+      const slot = clockCaptureSlot(trace, context, sample);
+      if (slot?.full.width === binding.width &&
+          (/[xz]/.test(slot.full.initial?.value ?? "") ||
+            slot.full.history.some(event => BigInt(event.tick) <= boundary && /[xz]/.test(event.value ?? "")))) {
+        const matches = matchingNetOccurrences(orderedHistory.values, slot.events.map(event => event.value!), slot.selected);
+        if (matches) {
+          const states = new Set([...matches].flatMap(index => [...orderedHistory.states[index]]));
+          matchedOrderedCaptures = states.size < orderedStates.size;
+          orderedStates = states;
+        }
+      }
+    }
     const recordsFourStates = destinationObservation && [
       destinationObservation.initial, ...destinationObservation.history,
     ].some(event => event?.value && /[xz]/.test(event.value));
@@ -324,9 +678,8 @@ export function sampleClockTriState(
         // A two-state destination may also have sampled a four-state input.
         !recordsFourStates && resolved.replace(/[xz]/g, "0") === observed);
     });
-    const wholeDestination = context.wholeClockDestination;
     if (orderedStates && offset !== undefined && wholeDestination?.width === binding.width &&
-        !trace.assignments.some((assignment, index) => index !== writerId && assignment.targets.includes(trace.root))) {
+        sameCaptureBus) {
       const prior = wholeDestination.history.findLast(event => BigInt(event.tick) < boundary) ?? wholeDestination.initial;
       const events = wholeDestination.history.filter(event => event.tick === sample.tick);
       let wholeValue = events.length === 1 ? events[0].value : undefined;
@@ -371,10 +724,13 @@ export function sampleClockTriState(
   const strengthModelOnly = hasExplicitStrength && context.elaborationBackend === "verilator";
   const useStrength = hasExplicitStrength && !strengthModelOnly && matchesWave &&
     (!matchingChoices || matchedOrderedDrivers);
-  const contributes = (driver: Drive, resolved: typeof bits) => resolved.some(({ value, decisive }, index) => {
+  const contributes = (driver: Drive, resolved: typeof bits) => resolved.some(({ value, decisive, rails }, index) => {
     const drive = driver.drive[index];
     if (drive === "z") return false;
-    if (!useStrength || decisive === undefined) return true;
+    if (!useStrength) return true;
+    if (rails) return rails.some((rank, rail) =>
+      rank > 0 && driver.strength[rail] === rank && (drive === "x" || drive === String(rail)));
+    if (decisive === undefined) return false;
     return drive === value && driver.strength[value === "0" ? 0 : 1] === decisive;
   });
   const contributors = new Set(active.filter(driver => contributes(driver, bits)));
@@ -400,6 +756,8 @@ export function sampleClockTriState(
       ...(sameTick && { timing: "compatibleWithSampledValue" as const }),
       ...(matchedOrderedDrivers && { matchedOrderedDrivers: true as const }),
       ...(matchedWholeSample && { matchedWholeSample: true as const }),
+      ...(matchedOrderedCaptures && { matchedOrderedCaptures: true as const }),
+      ...(capture && { captureEdge: capture.captureEdge }),
       ...(strengthModelOnly && { strengthModelOnly: true as const }),
       drivers: drivers.map((driver, index) => {
         const alternatives = matchingChoices && [...new Set(matchingChoices.map(choice => choice[index]))];
@@ -425,7 +783,9 @@ export function sampleClockTriState(
       if (!candidates.length) return;
       // A recording can omit the input event or the four-state drive value.
       if (hasDelay && !matchesWave) return { status: "possible" as const };
-      const driver = [...(possibleDrivers ?? contributors)].find(entry => entry.signal === target && entry.dataSignal === source);
+      const sourceDrivers = [...(possibleDrivers ?? contributors)]
+        .filter(entry => entry.signal === target && entry.dataSignal === source);
+      const [driver] = sourceDrivers;
       if (!driver) return { status: "unobserved" as const };
       const value = driver.stableData?.bits;
       const sourceRange = declarations.get(driver.data)?.packedRange;
@@ -435,7 +795,10 @@ export function sampleClockTriState(
       const witness = [{
         signal: source, binding: driver.dataObservation?.waveformSignal,
         bit: sourceBit, tick: driver.stableData.tick,
-        value: sourceBit === undefined ? value : project(value), changeOrder: undefined,
+        value: sourceBit === undefined ? value : project(value),
+        changeOrder: (offset === undefined || sourceBit !== undefined) && sourceDrivers.every(({ stableData }) =>
+          stableData?.tick === driver.stableData?.tick && stableData?.changeOrder === driver.stableData?.changeOrder)
+          ? driver.stableData.changeOrder : undefined,
       }, ...path.slice(1, -1).map(signal => {
         const id = netIds.get(signal);
         const range = id === undefined ? undefined : declarations.get(id)?.packedRange;

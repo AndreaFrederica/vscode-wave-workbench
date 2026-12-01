@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { findSignal } from "./signal-lookup";
+import type { Signal } from "./shared/protocol";
 import {
   digitalValue,
   matchesDigitalPattern,
@@ -135,7 +136,7 @@ export async function findWaveEvent(
 
 export async function orderedWaveEvents(
   source: CompareSource,
-  signal: string,
+  signal: string | Signal,
   tick: string,
   operation: AbortSignal,
   includeOrdered = true,
@@ -146,7 +147,7 @@ export async function orderedWaveEvents(
     BigInt(tick) > BigInt(source.meta.end)
   )
     throw Error("The cursor is outside the waveform.");
-  const descriptor = await findSignal(source.backend, signal, ".");
+  const descriptor = typeof signal === "string" ? await findSignal(source.backend, signal, ".") : signal;
   const ordered = includeOrdered && source.meta.supportsOrderedHistory === true;
   const { [descriptor.id]: block } = await source.backend.request("query", {
     signals: [descriptor.id],

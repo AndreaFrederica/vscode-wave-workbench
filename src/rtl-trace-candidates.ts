@@ -366,7 +366,7 @@ function truth(bits: string | undefined): Truth | undefined {
   return bits.includes("1") ? 1 : /[xz]/i.test(bits) ? "x" : 0;
 }
 
-function resolveTargetIndex(
+export function resolveTargetIndex(
   expression: VideTrace["assignments"][number]["targetIndex"],
   root: Observation,
   read: (id: number) => TraceOperand | undefined,

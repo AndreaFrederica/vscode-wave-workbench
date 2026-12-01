@@ -8315,3 +8315,138 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **剩余覆盖。** 同一寄存器有多个写入或存在多个向量变化时，当前保留候选。单个驱动在同一槽内多次提交仍待核对。
 
 类型检查、构建和 78 项定向测试通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-packed-sample-958` 的 `vcs-final.jsonl`、`no-delta.jsonl`、`verilator.jsonl`、`verdi/signals.rc`、`desktop/verified.json` 和 `verified-focused.log`。
+
+### 长期对齐批次 959–960
+
+- [x] **按变化序号追踪同一 tick 的接收向量。** VCS delta FSDB 在 14 ns 将接收寄存器依次录为 `11` 和 `X1`。低位只变化一次，选择第 1 次变化时可关联到 `11`，并把来源收敛到 B 路。高位的第 2 次变化关联到 `X1`，保留 B、C 两路争用证据。低位未指定序号时保留两路候选。
+- [x] **VS Code 桌面入口。** 当光标处有多条有序录波事件且能取得前值时，跨时钟域检查可选择自动采样或指定所选位的变化序号。VNC 验证了低位第 1 次、高位第 2 次，以及两条结果的 RTL 跳转。
+- [x] **仿真器与原版对照。** 关闭 VCS delta 后，14 ns 仅录到向量最终值 `X1`。Verilator 5.054 的 VCD 在同一夹具中将接收寄存器保持为 `00`，该 tick 没有可供选择的变化。Verdi Temporal Flow 在 14 ns 展开了低位活动扇入并标记 1 ns。本次 Verdi 导出只核对到 tick 和标记，逐变化序号由原生 VCS FSDB 和 Workbench 复验。
+- [ ] **剩余覆盖。** 单个驱动在同一槽内多次提交、多条接收写入的归因、录波起始 tick 内的桌面序号选择仍待核对。
+
+夹具为 `test/fixtures/trace/clock_packed_capture_order_tb.sv`。类型检查、构建和 81 项定向测试通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-packed-ordinal-959` 的 `{vcs,no-delta}/native.csv`、`verilator/trace.vcd`、`{vcs,no-delta,verilator}/report.jsonl`、`verdi/signals.rc`、`desktop/verified-bit-{0,1}.json` 和 `focused.log`。
+
+### 长期对齐批次 961
+
+- [x] **单路驱动在同一 tick 多次提交。** VCS delta FSDB 在 14 ns 将源寄存器、桥接网和接收寄存器均依次录为 `11→10→01`。对只有一个连续赋值的普通解析网，Workbench 用完整网值序列验证驱动回放。整向量第 1、2、3 次采样分别保留对应源值和源端变化序号。
+- [x] **重复逐位值和界面。** 低位第 1、3 次变化均为 1，按序号选择时用各自的完整接收向量区分源端第 1、3 次变化。自动查询仍显示两个可能状态。VNC 验证低位第 3 次的源端序号和 RTL 跳转。
+- [x] **仿真器与原版对照。** 关闭 VCS delta 后，三条信号均只保留 14 ns 的 `01`。Verilator 5.054 的 VCD 也只记录该 tick 最终值。Workbench 在这两种录波上只报告实际接收值。Verdi Temporal Flow 展开了 14 ns 的低位活动扇入并给出 1 ns 网线标记。该导出仅验证 tick 和标记，驱动的槽内顺序以原生 VCS FSDB 为准。
+- [ ] **剩余覆盖。** 当前顺序回放要求能验证单路连续驱动的完整网值序列。多路驱动竞争时某一路反复提交、同一 RHS 的多个操作数反复变化，以及多个接收写入的归因仍待核对。
+
+夹具为 `test/fixtures/trace/clock_repeated_capture_tb.sv`。类型检查、构建和 84 项定向测试通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-repeated-capture-961` 的 `{vcs,no-delta}/native.csv`、`verilator/trace.vcd`、`vcs/verified.jsonl`、`verdi/signals.rc`、`desktop/verified-bit-0.json` 和 `focused.log`。
+
+### 长期对齐批次 962
+
+- [x] **多路竞争中的重复驱动。** VCS delta FSDB 在 14 ns 录到 A 路多次提交，已解析网线和接收寄存器依次为 `11→X1→XX→01`。Workbench 匹配完整网值序列，允许中间请求合并及无网值变化的驱动提交。A 路的来源序号随采样依次为 1、1、2、3。B 路从第二次采样起参与解析。
+- [x] **按位识别被遮蔽的弱驱动。** 弱驱动可处于 Z 或 0。两种可能状态下，它都低于实际决定 1 或造成 X 的强驱动。Workbench 保留弱驱动的可能状态，并从已观察的来源中排除它。VNC 验证低位第 3 次变化、A 路源端序号和 RTL 跳转。
+- [x] **仿真器与原版对照。** VCS 关闭 delta 后仅保留最终接收值 `01`。Verilator 5.054 的该夹具只录到接收值 `11`，后续等待至测试结束。Workbench 在这两种录波上保留实际值，缺少槽内序列时不确认驱动顺序。Verdi Temporal Flow 展开了 14 ns 的低位扇入并给出 1 ns 网线标记。
+- [ ] **剩余覆盖。** 当前多路顺序匹配要求反复提交的驱动使用固定零延迟、由一个操作数反复变化触发并产生互异的驱动向量。重复全向量值、多操作数或等待提交的延迟事件，以及多个接收写入仍待核对。
+
+夹具为 `test/fixtures/trace/clock_repeated_competing_tb.sv`。类型检查、构建和 87 项定向测试通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-repeated-competing-962` 的 `{vcs,no-delta}/native.csv`、`verilator/trace.vcd`、`vcs/verified.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 963
+
+- [x] **重复全向量的来源顺序。** VCS delta FSDB 在 14 ns 将源寄存器、桥接网和上升沿接收寄存器依次录为 `11→10→11→00`。Workbench 用完整接收历史和网线历史匹配两次 `11`，分别追到源端第 1、3 次变化。下降沿接收寄存器只录到 `10→11→00`，其中的 `11` 也追到源端第 3 次变化。
+- [x] **保留有效驱动来源。** 候选调度中，合并后的请求若与有效驱动同值，来源仍指向产生有效值的提交。未指定逐位采样序号时保留候选。VNC 验证低位第 3 次变化、按采样顺序匹配的提示和 RTL 跳转。
+- [x] **仿真器与原版对照。** VCS 关闭 delta 后只录到 14 ns 的最终值 `00`。Verilator 5.054 的本例接收值从 tick 0 保持为 `00`。Verdi Temporal Flow 在 14 ns 展开低位活动扇入并给出 1 ns 网线标记。原生 VCS FSDB 用于核对各次变化。
+- [ ] **剩余覆盖。** 当前按完整接收历史对照网线顺序时要求唯一的完整接收写入。多个接收写入、多个驱动操作数反复更新和待提交延迟事件仍待核对。
+
+夹具为 `test/fixtures/trace/clock_repeated_vector_tb.sv`。类型检查、构建和 90 项定向测试通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-repeated-vector-963` 的 `{vcs,no-delta}/native.csv`、`verilator/trace.vcd`、`vcs/verified.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 964
+
+- [x] **同一接收寄存器的双边沿写入。** VCS delta FSDB 在 14 ns 将接收寄存器录为 `11→10→11→00`。两个完整非阻塞写入从同一桥接网采样，Workbench 用完整接收历史匹配源端第 1、2、3、4 次变化。接收变化数与同一时钟的有序边沿数完全一致，两次 `11` 均归到上升沿，`10` 和 `00` 归到下降沿。
+- [x] **桌面边沿选择与跳转。** 时钟域列表标出上升沿和下降沿，跨域记录沿用选中的源域与目的域。VNC 验证低位第 2 次变化显示下降沿第 2 次并跳到第 15 行下降沿写入。夹具的另一寄存器在下降沿写常量，Workbench 对其保留写入和路径候选。
+- [x] **仿真器与原版对照。** VCS 关闭 delta 后只保留 14 ns 的最终接收值 `00`。Verilator 5.054 的 VCD 对此接收值只保留 tick 0 的 `00`，原生编译以 `-Wno-MULTIDRIVEN` 运行。Verdi Temporal Flow 的 `sampled_q#14.000` 活动扇入组列了接收低位和捕获时钟，低位标记为 0 ns。各次写入与边沿顺序由 VCS delta FSDB 复验。
+- [ ] **剩余覆盖。** 边沿归因要求同一时钟的两个写入均复制同一网线，且有序边沿数与完整接收变化数一致。多个时钟、写回同值、带条件或不同右值的竞争写入仍需补充证据。
+
+夹具为 `test/fixtures/trace/clock_multiple_capture_writers_tb.sv`。类型检查、构建和 93 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-multiple-writers-964` 的 `{vcs,no-delta}/native.csv`、`verilator/trace.vcd`、`vcs/verified.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 965
+
+- [x] **同值写回下的可见变化。** VCS 在 14 ns 记录六个捕获边沿，寄存器只记录 `11→10→11→00` 四次变化。Workbench 结合完整接收历史和 FSDB 全局事件序号，确认第 1 次可见写入对应第 1 个上升沿，序号为 `8→10`。第 2 次对应第 2 个下降沿，序号为 `20→22`。后两次保留多个可能边沿。
+- [x] **原生读取与桌面验证。** Verdi SDK 与独立 FSDB 读者返回相同的 14 ns 事件序号。只开毛刺录制时，两个读者均保留每路变化并缺少全局序号，Workbench 保留各边沿候选。VNC 验证了第 2 次低位变化的 FSDB 序号提示和下降沿 RTL 跳转。
+- [x] **其他对照。** 无 delta 的 VCS 录波最后可见写入在 4 ns，Verilator 5.054 的 VCD 接收值从 tick 0 保持为 `00`。Verdi Temporal Flow 对 14 ns 的查询生成活动扇入组，并将接收位标记在 5 ns。槽内关联以原生 FSDB 序号为证据。
+- [ ] **剩余覆盖。** 全局序号仅在录得足够的边沿和提交事件且对应关系唯一时确认边沿。具体同值写回、跨多个捕获时钟及条件写入仍需更多执行证据。
+
+夹具为 `test/fixtures/trace/clock_same_value_edges_tb.sv`。类型检查、构建和 97 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-same-value-edge-965` 的 `native-sequence.log`、`{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 966
+
+- [x] **多个捕获时钟写入同一寄存器。** VCS 在 14 ns 录到两个时钟交错产生五个有效上升沿，接收寄存器有四次可见变化 `11→10→11→00`。Workbench 用全局事件序号将前两次分别关联到 `capture_a` 的 `8→10` 和 `capture_b` 的 `21→23`，并区分相应跨域路径。之后的同值写回使后两次仍有多个可能时钟。
+- [x] **原生读取和桌面对照。** Verdi SDK 与独立读者返回相同的 18 条槽内事件和全局序号。只开毛刺录制时，两种读者均保留单路顺序并缺少全局序号，Workbench 保留两个时钟候选。VNC 验证第 2 次低位变化提示 `capture_b` 和 FSDB 序号，并跳到第 15 行写入语句。
+- [x] **仿真器与原版对照。** 无 delta 的 VCS 录波最后可见写入在 4 ns，Verilator 5.054 的 VCD 接收值从 tick 0 保持为 `00`。Verdi Temporal Flow 对 14 ns 的活动扇入列出两个捕获时钟，接收低位标记在 4 ns。各次变化的时钟归因由原生 FSDB 验证。
+- [ ] **剩余覆盖。** 目前要求每个时钟边沿对应一条无条件的完整写入，且各写入复制同一网线。条件写入、不同右值及同值写回本身的提交记录仍需执行证据。
+
+夹具为 `test/fixtures/trace/clock_interleaved_capture_tb.sv`。类型检查、构建和 101 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-cross-clock-writers-966` 的 `native-sequence.log`、`{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 967
+
+- [x] **带稳定条件的捕获写入。** VCS 在 14 ns 录到 `capture_skip` 上升沿，而其写入条件在整个 tick 为假。Workbench 从接收历史匹配中排除该常量写入。其余两个写入的条件稳定为真，第 1、2 次变化分别追到 `capture_a`、`capture_b`，全局事件序号分别为 `10→12`、`25→27`。
+- [x] **条件变化和缺少序号的对照。** 另一接收寄存器的条件在 14 ns 有两次变化。Workbench 保留源向量匹配和多个时钟候选。只开毛刺录制时也保留两个时钟候选。VNC 验证低位第 2 次变化、FSDB 序号和第 16 行条件写入跳转。
+- [x] **仿真器与原版对照。** 无 delta 的 VCS 录波最后可见接收写入在 4 ns，Verilator 5.054 的 VCD 接收值从 tick 0 保持为 `00`。Verdi Temporal Flow 对 14 ns 的活动扇入列出三个捕获时钟，接收位标记在 4 ns。单次写入的归因由原生 VCS FSDB 验证。
+- [ ] **剩余覆盖。** 同 tick 变化的条件、多个启用写入取不同右值以及同值写回的确切提交仍需执行证据。
+
+夹具为 `test/fixtures/trace/clock_guarded_capture_writers_tb.sv`。类型检查、构建和 105 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-guarded-writers-967` 的 `{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 968
+
+- [x] **同一 tick 内变化的写入条件。** VCS 原生录波在 14 ns 记录 `allow_skip` 先降为 0，随后 `capture_skip` 产生上升沿。条件从该边沿到时间槽结束一直为假。Workbench 用全局事件序号排除该边沿，前两次可见写入分别匹配 `capture_a` 和 `capture_b`，序号为 `11→13` 和 `26→28`。
+- [x] **保留其他可能来源。** 另一条件在同 tick 先降后升，其首个写入仍可由之前的唯一候选边沿确认，后段保留多个时钟候选。只开毛刺录制时，两种条件都保留各时钟候选。VNC 验证了第 2 次低位变化的 FSDB 序号和第 16 行 RTL 写入跳转。
+- [x] **仿真器与原版对照。** 无 delta 的 VCS 录波最后可见接收写入在 4 ns，Verilator 5.054 的本例 VCD 从 tick 0 保持接收值 `00`。Verdi Temporal Flow 针对 14 ns 的活动扇入列出三个捕获时钟，并在 4 ns 标记接收位。槽内归因由原生 FSDB 序号验证。
+- [ ] **剩余覆盖。** 边沿之后仍会变化的条件保留为候选。不同启用写入的右值和同值写回本身的提交记录仍需进一步验收。
+
+夹具为 `test/fixtures/trace/clock_changing_capture_guards_tb.sv`。类型检查、构建和 109 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-changing-guards-968` 的 `{vcs,no-sequence,no-delta}/native.csv`、`{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 969
+
+- [x] **不同右值的多时钟写入。** VCS 原生 FSDB 在 14 ns 录到 `11→10→01`，三次变化分别匹配 `capture_a`、`capture_b` 和 `capture_constant`。前两次只追踪实际写入语句所读取的桥接网及源寄存器。常量写入有独立的捕获证据和源码位置，结果中没有上游寄存器路径。逐位查询复验了第 2、3 次变化。
+- [x] **桌面与录波对照。** VNC 验证低位第 3 次变化，显示捕获时钟及 FSDB 序号 `19→21`，并跳到第 16 行的常量写入。仅保留毛刺时，各时钟仍是候选。无 delta 的 VCS FSDB 与 Verilator 5.054 的 VCD 均只录到 14 ns 的最终接收值 `01`。
+- [x] **原版对照。** Verdi Temporal Flow 的 14 ns 活动扇入列出了三个捕获时钟，接收位标记在 4 ns。各次变化及右值来源用原生 VCS FSDB 序号和 RTL 写入位置核对。
+- [ ] **剩余覆盖。** 同值写回本身、部分向量写入，以及无法唯一配对的多写入仍需执行证据。
+
+夹具为 `test/fixtures/trace/clock_distinct_capture_rhs_tb.sv`。类型检查、构建和 113 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-different-rhs-969` 的 `{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 970
+
+- [x] **固定切片和位选写入。** VCS 在 14 ns 将升序声明的 `sampled_q[0:3]` 依次录为 `1100→1111→0111→1111`。Workbench 通过逐位历史和写入范围，将第 0 位的三次变化分别关联到 `capture_a`、`capture_b` 和 `capture_constant`。第 2 位的唯一变化关联到 `capture_neighbor`。写入常量的变化显示 RTL 位置，来源列表为空。
+- [x] **桌面和录波对照。** VNC 验证第 0 位的第 2 次变化显示 FSDB 序号 `19→21`，并跳到第 14 行写入。仅开毛刺录制时保留候选。无 delta 的 VCS FSDB 与 Verilator 5.054 的 VCD 在 14 ns 均只保留最终接收值 `1111`。
+- [x] **原版对照。** Verdi Temporal Flow 的 14 ns 活动扇入列出覆盖第 0 位的捕获时钟，并标记 `a_q[1]`。单次写入的关联用原生 VCS FSDB 序号和 RTL 位置验证。
+- [ ] **剩余覆盖。** 整向量查询仍保留局部写入候选。动态位选、多维 packed 目标和同值写回本身的提交仍需验收。
+
+夹具为 `test/fixtures/trace/clock_partial_capture_writes_tb.sv`。类型检查、构建和 117 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-partial-vector-writes-970` 的 `vcs/native.csv`、`{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 971
+
+- [x] **稳定下标的动态部分写入。** 14 ns 的 VCS FSDB 中，`write_bit=0`、`write_pair=2` 在整个 tick 内稳定。Workbench 用 RTL 目标范围求值器计算 `sampled_q[write_bit]` 和 `sampled_q[write_pair +: 2]` 的实际覆盖位。第 0 位第 2 次变化追到 `capture_b`，第 2 位第 1 次变化追到 `capture_neighbor`。VNC 验证第 0 位的 FSDB 序号 `19→21` 和第 15 行动态位选写入。
+- [x] **同一 tick 内下标变化。** 20 ns 的原生录波中 `write_bit` 依次变为 1、0，接收第 0 位变为 0。Workbench 保留写入候选。仅开毛刺录制时，14 ns 的逐位查询也保留候选。无 delta 的 VCS 和 Verilator 5.054 在 14 ns 保留 `1111`，20 ns 保留 `0111`。
+- [x] **Verdi 对照。** 14 ns 的 Temporal Flow 活动扇入列出 `capture_a`、`capture_b`、`capture_neighbor` 和 `capture_constant`，接收低位标记在 4 ns。各次写入的逐位关联由原生 VCS FSDB 验证。
+- [ ] **剩余覆盖。** 当前动态归因要求目标下标在所查 tick 内可确定。变化中的下标、多维 packed 写入及同值写回的实际提交仍待验收。
+
+夹具为 `test/fixtures/trace/clock_dynamic_capture_writes_tb.sv`。类型检查、构建和 121 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-dynamic-target-971` 的 `vcs/native.csv`、`{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 972
+
+- [x] **同一 tick 内变化的目标下标。** VCS 原生 FSDB 在 20 ns 记录 `write_extra` 先改为 2，`capture_extra` 随后只可能写第 2 位。Workbench 对第 0 位查询排除该边沿，并将可见变化关联到 `capture_b`，全局序号为 `7→9`。只有一次逐位变化时，自动和显式序号查询均可确认写入。VNC 验证结果跳到第 15 行动态位选。
+- [x] **保留不确定的写入。** 24 ns 的 `write_extra` 在 `capture_extra` 边沿后变化，无法从录波唯一排除该边沿，Workbench 保留候选。仅开毛刺录制时，20 ns 的查询也保留候选。无 delta 的 VCS 和 Verilator 5.054 均将 20 ns 的接收向量记为 `0111`，24 ns 记为 `1111`。
+- [x] **Verdi 对照。** Verdi Temporal Flow 的 `sampled_q#20.000` 活动扇入在 20 ns 标记第 0 位，并列出候选捕获时钟。单次写入的下标及触发顺序用原生 VCS FSDB 验证。
+- [ ] **剩余覆盖。** 同 tick 的下标读数或写入条件仍不确定时保留可能来源。多维 packed 写入、同值写回的实际提交仍待验收。
+
+夹具为 `test/fixtures/trace/clock_ordered_capture_targets_tb.sv`。类型检查、构建和 125 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-ordered-target-972` 的 `vcs/native.csv`、`vcs/verified.jsonl`、`{no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 973
+
+- [x] **多维 packed 写入。** VS Code 可输入外层到内层的 HDL 坐标，MCP 支持 `observation.coordinates`。VCS 原生 FSDB 将 `sampled_q[0:1][3:2]` 录为两条行记录。Workbench 用目标坐标和原生事件序号，将 `[0][3]` 的三次变化分别追到整行写入、动态位写入和常量位写入。`[1][3]` 则追到相邻行自己的写入。
+- [x] **桌面和仿真器对照。** VNC 验证输入 `0,3` 并选择第 2 次变化后，显示 FSDB 序号 `21→23` 并跳到第 15 行。仅开毛刺录制时保留写入候选。VCS 关闭 delta 后和 Verilator 5.054 在 14 ns 均只保留该位的最终值。
+- [x] **Verdi 对照。** Verdi Temporal Flow 的 14 ns 活动扇入列出覆盖该位的三个捕获时钟，接收位标记在 4 ns。各次写入以原生 VCS FSDB 的事件序号复验。
+- [ ] **剩余覆盖。** 结果标题显示 HDL 坐标，路径末端仍显示扁平位号。跨记录的同值提交和动态多维切片仍待进一步验收。
+
+夹具为 `test/fixtures/trace/clock_packed_capture_rows_tb.sv`。类型检查、构建和 129 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-packed-target-973` 的 `vcs/native.csv`、`{vcs,no-sequence,no-delta,verilator}/report.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals.rc` 和 `focused.log`。
+
+### 长期对齐批次 974
+
+- [x] **桌面查看同值写回。** 新增使用执行记录检查游标处跨时钟域路径的命令。VNC 打开与 VCS FSDB 匹配的执行记录，在 45 ns 显示求值序号 16 和提交序号 17，并跳到第 20 行的 `capture_q <= left_q`。MCP 对 45 ns 和 46 ns 查询返回同一提交及源码位置。
+- [x] **多维 packed 坐标显示。** MCP 路径节点保留 HDL 坐标。VNC 验证第 2 次写入的描述和路径末端均显示 `sampled_q[0][3]`，并可跳到动态位写入。
+- [x] **原版对照。** Verdi Temporal Flow 查询 45 ns 后保存的波形游标在 35 ns，该次 Tcl 导出未展开活动扇入。45 ns 的同值写入由与 FSDB 匹配的 VCS 执行记录确认。
+- [ ] **剩余覆盖。** 同 tick 内多个同值提交的交互选择及其他执行记录布局仍待核对。
+
+类型检查、构建和 129 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。证据见 `/tmp/ww-cdc-recorded-write-974` 的 `verified.jsonl`、`desktop/verified-bit-0.json`、`packed/verified-bit-0.json`、`verdi/oracle.log`、`verdi/signals.rc` 和 `focused.log`。

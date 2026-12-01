@@ -773,6 +773,10 @@
         "title": "Wave Workbench: Inspect Clock Crossing at Cursor…"
       },
       {
+        "command": "waveWorkbench.inspectClockCrossingWithExecutionAtCursor",
+        "title": "Wave Workbench: Inspect Clock Crossing at Cursor with Execution Recording…"
+      },
+      {
         "command": "waveWorkbench.inspectFsm",
         "title": "Wave Workbench: Inspect State Machine…"
       },
