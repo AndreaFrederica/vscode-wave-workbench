@@ -7386,13 +7386,71 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 ### 长期对齐批次 847
 
 - [x] **在标准 VS Code Restart 中保留临时 HDL 加采。** 对照本机 Verdi SVTB 手册第 93 页。Restart 在同一 VS Code 调试会话内将 HDL 采样路径和导入的布局交给新 VCS 进程，发布独立的波形轮次。VNC 用没有 `vcsWaveSignalList` 的标准 `launch.json` 启动，在 4 ns 导入组与切片并单独加入 `types_tb.packet.valid`。Restart 后在 0 ns 恢复相同七行，再运行到 4 ns，两个完整范围行均更新到 `2`。定向测试也确认旧轮次保留原来的 4 ns 样本。
-- [ ] **剩余重启范围。** 完整查看器手动编辑后的布局见批次 848。绑定运行期对象的通道需要在新运行中重新选择。HDL force 恢复仍待核查。Verdi 的交互探针确认临时录波通道，脚本调用 `simReset` 后 VCS 从 8 ns 继续到 12 ns，原版菜单 Restart 的同场景对照仍待验收。
+- [ ] **剩余重启范围。** 完整查看器手动编辑后的布局见批次 848。HDL force 恢复和原版菜单 Restart 见批次 849。绑定运行期对象的通道需要在新运行中重新选择。
 
 类型检查和构建通过。集中回归 288 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-restart-847` 的 `desktop/steps.json`、`desktop/restart.png`、`verdi/verdiLog/sim.log`、`node-final.log`、`soc.log` 和 `playwright.log`。
 
 ### 长期对齐批次 848
 
 - [x] **Restart 恢复手动编辑后的实时布局。** 标准 VS Code Restart 在结束旧 VCS 进程前读取该轮完整波形的当前布局。新进程恢复组顺序、名称、折叠状态、重复显示行、进制和总线展开。移除的显示行仍在后台录波，重启后可从波形目录重新加入。VNC 在 4 ns 手动改组名和进制、展开总线、折叠数组组并移除一行，再通过 Restart 确认新一轮在 0 ns 恢复编辑结果，继续到 4 ns 后总线以二进制显示 `0010`。
-- [ ] **原版菜单对照。** 本机 Verdi 的交互会话恢复向量录波，`/types_tb/packet/valid` 未在原版 FSDB 单独解析为波形行。原版菜单 Restart 在窗口超时退出前尚未完成验证。
+- [ ] **原版波形行对照。** 本机 Verdi 的交互会话恢复向量录波，`/types_tb/packet/valid` 未在原版 FSDB 单独解析为波形行。完整编辑布局的原版对照待补。原版菜单 Restart 的 force 对照见批次 849。
 
 类型检查和构建通过。集中回归 288 项通过、0 项失败、553 项按夹具配置跳过。隐藏行的定向断言通过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 周期触发定向对照通过。证据见 `/tmp/ww-live-restart-layout-848` 的 `desktop/steps.json`、`desktop/restart.png`、`verdi/menu-before.png`、`node.log`、`focused.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 849
+
+- [x] **暂停时修改 VCS HDL 信号。** 对照本机 Verdi SVTB 手册第 36–40、93 页。VS Code 命令面板和 HDL 源码右键可执行 Freeze、Deposit、Release。支持立即操作、指定绝对时间和定时释放。立即修改会更新实时波形中的总线及其切片。
+- [x] **Restart 按原仿真时刻重放。** 标准 Restart 在新 VCS 进程启动时重新登记本会话的 HDL 信号操作。`vcsReplayHdlForces` 默认开启。定向测试覆盖未开启录波、0 ns 强制、禁用重放、定时 Deposit、定时释放和检查点回退。VNC 用标准 `launch.json` 在 4 ns 将向量冻结为 `1010`，6 ns 从源码操作释放。Restart 后 0 ns 为 `0000`，5 ns 为 `1010`，8 ns 为 `1011`。
+- [x] **核对原版菜单 Restart。** 原版 Verdi T-2022.06-SP2 将源码菜单在 4 ns 的 Freeze 和 6 ns 的 Release 重建为绝对时刻的 `force` 和 `-cancel` 命令。启动脚本下发的 force 在新进程未重放。同一向量在两边以值 `0` 执行 Freeze，再在 6 ns 释放。两边重启后 3、5、8 ns 逐项相同，分别为 `0001`、`0000`、`0001`。
+- [ ] **剩余强制调试范围。** 多段与周期性时钟 force、活动 force 查询见批次 850。运行期对象以及 Verilator 修改信号的能力仍待核查。已验证绝对 tick 调度，同 tick 内的语句或 delta 顺序仍待对照。
+
+类型检查和构建通过。集中 Node 回归 289 项通过、0 项失败、553 项按夹具配置跳过。旧关联数组 simv 缺少当前测试要求的 `by_number`，使用当前 RTL 重编后该用例通过。Chromium 43 项通过、9 项按夹具配置跳过。Verilator OpenTitan 仲裁器检查点和 OpenTitan/Nova 周期触发对照通过。证据见 `/tmp/ww-live-force-849` 的 `desktop/steps.json`、`desktop/restart.png`、`native-release/native-restarted-values.log`、`native-release/native-after-8ns.png`、`compared.json`、`node-rebuilt.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 850
+
+- [x] **多段赋值与周期时钟。** 对照本机 Verdi SVTB 手册第 38–39 页。在 HDL 信号修改入口配置多个绝对时间点、Freeze 或 Deposit、可选重复周期与释放时间。时钟支持周期或频率、初始值和占空比。原版 Verdi 的 Clock 表单确认可对向量生成高低电平序列，Workbench 使用相同的 VCS 原生调度语义。定向测试覆盖重复周期校验、检查点恢复和 Restart 重放。
+- [x] **查询仿真器当前活动 force。** 对照本机手册第 16–19 页。用标准 `launch.json` 的 `vcsForceList` 启用 VCS 运行时开关，从命令面板或 HDL 源码右键按 scope 和层次深度查询。输出原生 `find_forces` 结果，包括路径、当前值、模式和来源。VNC 用 250 MHz、25% 占空比的时钟与双值循环向量验证 5 ns 两个 force 均活动，Restart 后复现，14 ns 释放完毕。真实 VCS UCLI 和 Workbench 重启后在 0、4、6、8、10、14 ns 的时钟、总线值及活动 force 数一致。
+- [ ] **剩余行为。** 相对时间、活动 force 列表和 HDL 来源核对见批次 851。动态对象与 Verilator 信号修改仍待核查。
+
+类型检查和构建通过。集中 Node 回归 290 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。Verilator OpenTitan 仲裁器检查点和 OpenTitan/Nova 周期触发对照通过。证据见 `/tmp/ww-live-force-850` 的 `verdi/clock-applied.png`、`desktop/active.png`、`desktop/restart.png`、`desktop/steps.json`、`compare/compared.json`、`node-final.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 851
+
+- [x] **相对当前暂停时刻修改 HDL 信号。** 简单操作、多段波形和周期时钟的启动及释放时间支持 `+` 延时，例如 `+1 ns`。多段的每个时间点独立选择绝对时间或延时，重复周期仍为持续时间。适配器在接受操作时解析所有延时，Restart 使用已解析的绝对时间。定向测试覆盖混合输入、相对释放及重启。VNC 在 3 ns 输入 `+1 ns, +10 ns`，重启后 3 ns 只有 HDL force，5 ns 外部 force 已生效。
+- [x] **活动 force 列表、筛选和导出。** 对照本机 Verdi SVTB 手册第 16–19 页。列表按作用域和层次深度查询，显示路径、值、模式及 HDL 设计或外部来源，支持区分大小写筛选、保存当前筛选结果和每次暂停自动刷新。同一夹具在原版 Verdi 和 VS Code 桌面于 5 ns 返回两种来源，10 ns 仅保留外部 force，14 ns 为空。VNC 导出校验确认筛选后的报告只含 `source_tb.clk`。
+- [x] **确认周期翻转与检查点的原生行为。** 在本机 VCS T-2022.06-SP2 的 UCLI 中，于 5 ns 翻转 tick 直接执行 `checkpoint -add`。原生读值为 `0`，运行至 14 ns 再 `checkpoint -join` 回到 5 ns 后变为 `1`，继续至 6 ns 又为 `0`。Workbench 显示模拟器返回的电平。检查点 API 提供时刻与原生状态，同 tick 的语句级顺序仍待对照。
+- [ ] **剩余范围。** 活动列表确认 `Design` 来源。原生报告的源码定位、Verilator 信号修改和更细的 delta 顺序继续核查。运行期对象的 Deposit 见批次 852。
+
+类型检查和构建通过。集中 Node 回归 290 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。Verilator OpenTitan 仲裁器检查点和 OpenTitan/Nova 周期触发对照通过。证据见 `/tmp/ww-live-force-851` 的 `desktop/steps.json`、`desktop/sources.png`、`desktop/refreshed.png`、`origin/active-forces.txt`、`verdi/report.log`、`native/checkpoint-join.log`、`node.log`、`soc.log` 和 `playwright.log`。
+
+### 长期对齐批次 852
+
+- [x] **给暂停中的 VCS 测试台变量赋值。** 对照本机 Verdi SVTB 手册第 36–40 页。添加 Variables 和 Watch 的 Deposit 入口，按选中的栈帧、对象变量或监视表达式写入整型值。支持十进制数与带 `X/Z` 的字面量。提交时核对暂停位置。仿真器下一次赋值可覆盖 Deposit，临时改值随原进程结束。
+- [x] **原版与调试端对照。** 原版 Verdi 和 Workbench 在同一类成员夹具上均读到 `0011 → 1001 → x01z`。VNC 从普通 Watch 右键修改通过。展开对象成员的同一命令通过 VS Code 扩展命令入口验证。真实 VCS DAP 定向测试覆盖类成员、关联到同一对象的队列别名、旧暂停校验和测试台覆盖。自动任务的源码断点处，DAP 将局部变量由 `0011` 改为 `0101`。
+- [ ] **剩余范围。** Variables 右键与非整型成员的核查见批次 853。原版 VCS T-2022.06-SP2 对已测类成员的 Freeze、Release 返回 `UCLI-FORCE-ERR-SVTB-CONSTRUCT`。Verilator 信号修改继续核查。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-852` 的 `desktop/steps.json`、`desktop/deposited.png`、`verdi/results.log`、`native/object.log`、`local-stop.log`、`node-final.log`、`playwright.log` 和 `soc.log`。
+
+### 长期对齐批次 853
+
+- [x] **验收 Variables 右键改值。** 标准 `launch.json` 启动原有自动任务夹具。VNC 在源码断点处通过 Variables 的真实鼠标菜单将 `local_value` 从 `0011` 改为 `0101`，并用同一会话的 Watch 求值回读。桌面复验使用 X11 输入，避免测试工具合成事件只聚焦菜单项的情况。
+- [x] **扩展类成员 Deposit 的数据类型。** 在展开成员的原有入口支持字符串、实数和已声明的枚举名。根据 VCS 提供的声明选用读写格式。实数以 17 位有效数字回读，查询完恢复当前 UCLI 配置。原版 Verdi 与 Workbench 在同一夹具中的字符串、实数和枚举位值一致。字符串用例覆盖换行、反斜杠、引号及 Tcl 特殊字符的字面传递。
+- [ ] **剩余验收。** 展开 Watch 成员的桌面菜单验证见批次 854。字符串输入覆盖常用引号、反斜杠、换行、回车和制表符转义。其他转义和跨工具字符集边界仍待对照。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-853` 的 `vars-native.log`、`types/final.log`、`verdi/results.log`、`node.log`、`playwright.log` 和 `soc.log`，以及 `/tmp/ww-live-force-852/desktop/vars-steps.json`。
+
+### 长期对齐批次 854
+
+- [x] **验收展开 Watch 成员的菜单操作。** VS Code 桌面用右键打开展开成员的菜单，通过 Enter 激活 Deposit，将类成员从 `1001` 改为 `x01z` 并回读。用最终构建复验通过。桌面试验中鼠标单击菜单项未稳定触发操作，证据记录了实际使用的输入序列。
+- [x] **提交改值时核对变量绑定。** 输入框打开时记录目标路径、线程和栈帧。若同一次暂停内 Watch 的解析目标已变，提交返回重新选择提示。定向测试校验绑定不匹配时原值保留，正确绑定可写入。
+- [ ] **Verilator 写值能力。** 本机 Verilator 4.228 的 `--vpi --public-flat-rw` 夹具确认 `vpiNoDelay` 写入 `9` 后被下一次 RTL 赋值改为 `5`。以 `vpiForceFlag` 写入 `11` 后也被 RTL 赋值改为 `7`。该版本的实现忽略 flag。Workbench 的 Verilator Deposit 与重放见批次 855。其他版本的 force/release 待核查。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-854` 的 `final-steps.json`、`deposited.png`、`events.json`、`verilator/run-final.log`、`node.log`、`playwright.log` 和 `soc-final.log`。
+
+### 长期对齐批次 855
+
+- [x] **在 Verilator 槽末暂停时执行二态 Deposit。** 由 harness 声明可写的采样路径，调试适配器校验会话、暂停时刻和位宽，收到同一 tick 的仿真器回读后更新实时波形。标准 VS Code 启动配置的 VNC 验证显示 `TOP.req_i` 在 tick 0 写为 `1001`，下一槽回到驱动值，反向返回 tick 0 时恢复 `1001`。
+- [x] **按顺序重放 Deposit。** 用 Verilator 5.054 实际编译 OpenTitan 仲裁器，验证同 tick 连续写入 `1001` 和 `0110`，从第一次写入前、两次写入之间和第二次写入后的检查点均能回到最终值。原版 Verdi/VCS 在同一仲裁器上确认两次即时回读及后续驱动值 `1111`。
+- [ ] **剩余范围。** Verilator 写入目前需 harness 声明路径并处于槽末暂停。持续 Force/Release、其他 Verilator 版本和语句停点内写入仍待对照。
+
+类型检查和构建通过。集中 Node 回归 291 项通过、0 项失败、553 项按夹具配置跳过。Chromium 43 项通过、9 项按夹具配置跳过。OpenTitan/Nova 定向对照通过。证据见 `/tmp/ww-live-force-855` 的 `focused.log`、`desktop/steps.json`、`desktop/deposit.png`、`verdi/run/oracle.log`、`node.log`、`playwright.log` 和 `soc.log`。

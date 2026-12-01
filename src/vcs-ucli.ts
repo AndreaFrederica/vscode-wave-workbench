@@ -22,6 +22,10 @@ export type VcsSolverObjectComparison = {
 const quote = (text: string) => '"' + text.replace(/[\\$"[\]{}]/g, "\\$&") + '"';
 const time = /^\d{1,30}(?:\.\d{1,15})?(?:fs|ps|ns|us|ms|s)$/;
 const signalPath = /^[\w$.[\]-]+$/;
+export const vcsForceValue = /^(?:-?\d[\d_]*|'[01xz]|(?:\d{1,6})?'[sS]?(?:[bB][01xz?_]+|[oO][0-7xz?_]+|[dD][0-9xz?_]+|[hH][0-9a-fxz?_]+))$/i;
+export const vcsDebugReal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+export const vcsDebugString = /^"(?:[^"\\\x00-\x1f]|\\["\\nrt])*"$/u;
+const forcePath = /^[\w$.[\]-]+(?:\[-?\d+:-?\d+\])?$/;
 const readPath = /^(?:[\w$.[\]-]+|[\w$]+(?:\[(?:-?\d+|"(?:[^"\\\r\n\0]|\\[^\r\n\0])*")\]|\.[\w$]+)+)$/;
 const waveKinds = /^(bits|string|reference|real|collection|collection-vpi|collection-vpi-real)$/;
 const readRealVpi = String.raw`call [format {%s("%s","%s")} {$wave_workbench_read_real} [binary encode hex [encoding convertto utf-8 $path]] $tag]`;
@@ -328,6 +332,8 @@ export class VcsUcliSession {
         workingDirectory: args.cwd,
         plusargs: args.plusargs,
       });
+      if (args.forceList !== undefined && typeof args.forceList !== "boolean")
+        throw Error("Specify whether to enable the VCS force list.");
       const checkpoint = args.checkpointPath;
       if (checkpoint !== undefined &&
           (typeof checkpoint !== "string" || !sourcePath.test(checkpoint)))
@@ -358,6 +364,7 @@ export class VcsUcliSession {
         [
           ...(args.reverse === true ? ["-ucli2Proc"] : []),
           "-ucli",
+          ...(args.forceList === true ? ["-force_list"] : []),
           ...(startup ? ["-do", startup.filename] : []),
           ...(plusargs ?? []),
         ],
@@ -495,6 +502,72 @@ export class VcsUcliSession {
         command =
           args.duration === undefined ? "run" : "run " + arg("duration", time);
         break;
+      case "forceHdlValue": {
+        const path = quote(arg("path", forcePath));
+        const mode = arg("mode", /^(?:freeze|deposit|release)$/);
+        const at = args.at === undefined ? "" : " @" + arg("at", time);
+        if (mode === "release") {
+          command = at ? "force " + path + " -cancel" + at : "release " + path;
+          break;
+        }
+        const points = args.points ?? [];
+        if (!Array.isArray(points) || !points.every(point => point && typeof point.value === "string" &&
+            point.value.length <= 4096 && vcsForceValue.test(point.value) &&
+            typeof point.at === "string" && time.test(point.at)))
+          throw Error("Invalid UCLI force waveform points.");
+        const later = points.map(point => " , " + quote(point.value) + " @" + point.at).join("");
+        const repeat = args.repeat === undefined ? "" : " -repeat " + arg("repeat", time);
+        const cancel = args.cancel === undefined ? "" : " -cancel @" + arg("cancel", time);
+        command = "force " + path + " " + quote(arg("value", vcsForceValue)) + at + later + repeat + cancel + " -" + mode;
+        break;
+      }
+      case "findHdlForces": {
+        const scope = args.scope === undefined ? "" : " -scope " + quote(arg("scope", vcsDesignScope));
+        const level = args.level === undefined ? "" : " -level " + arg("level", /^\d{1,10}$/);
+        command = "find_forces" + scope + level;
+        break;
+      }
+      case "readDebugValue": {
+        const path = quote(arg("path", readPath));
+        command = String.raw`apply {{path} {
+          set type [lindex [show $path -type -limit 1] end];
+          set kind [lindex $type 0];
+          set names {};
+          if {$type in {{BASE {} real} {BASE {} shortreal} {BASE {} realtime}}} {
+            set kind real;
+            set format [config printrealasdouble];
+            set precision [config printrealasdoubleprecision];
+            try {
+              config printrealasdouble on;
+              config printrealasdoubleprecision 17;
+              set value [get $path -radix decimal]
+            } finally {
+              config printrealasdoubleprecision $precision;
+              config printrealasdouble $format
+            }
+          } elseif {$type eq {BASE {} string}} {
+            set kind string;
+            set value [get $path -radix binary]
+          } elseif {$kind eq "ENUM"} {
+            set kind enum;
+            foreach element [lindex $type 2] {lappend names [lindex $element 0]};
+            set value [get $path -radix binary]
+          } else {
+            set kind integral;
+            set value [get $path -radix binary]
+          };
+          return [format "WW_DEBUG_VALUE %s %s:%s" $kind [binary encode hex [encoding convertto utf-8 $value]] [binary encode hex [encoding convertto utf-8 [join $names \n]]]]
+        }} ${path}`.replace(/\n\s*/g, " ");
+        break;
+      }
+      case "depositDebugValue": {
+        const path = quote(arg("path", readPath));
+        const kind = arg("kind", /^(?:integral|real|string|enum)$/);
+        const pattern = kind === "string" ? vcsDebugString
+          : kind === "real" ? vcsDebugReal : kind === "enum" ? new RegExp(vcsForceValue.source + "|^[A-Za-z_$][\\w$]*$", "i") : vcsForceValue;
+        command = "force " + path + " " + quote(arg("value", pattern)) + " -deposit";
+        break;
+      }
       case "recordUvmSequenceThreads":
         return { action, output: await this.installUvmSequenceThreadProbes(operation) };
       case "waveDesignScope": {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "Vprim_arbiter_ppc.h"
 #include "verilator_checkpoint.h"
+#include "verilator_deposit.h"
 #include <bitset>
 #include <fstream>
 #include <iostream>
@@ -32,9 +33,19 @@ int main(int argc, char** argv) {
   for (std::string command; std::getline(std::cin, command);) {
     if (wave_workbench::checkpoint_command(command, context.time(), context, arbiter, next))
       continue;
-    if (command == "advance" && next < requests.size()) advance();
-    else if (command != "current" && command != "advance") return 3;
+    if (command.starts_with("deposit ")) {
+      if (!wave_workbench::deposit_command(command, [&](std::string_view name, std::string_view bits) {
+        if (name != "TOP.req_i" || bits.size() != 4) return false;
+        arbiter.req_i = std::bitset<4>{std::string{bits}}.to_ulong();
+        arbiter.eval();
+        return true;
+      })) continue;
+    } else {
+      if (command == "advance" && next < requests.size()) advance();
+      else if (command != "current" && command != "advance") return 3;
+    }
     std::cout << "{\"snapshot\":{\"schemaVersion\":1,\"persistentCheckpoints\":true,"
+              << "\"depositSignals\":[\"TOP.req_i\"],"
               << "\"restoredCheckpoint\":" << (restored ? "true" : "false")
               << ",\"tick\":\"" << context.time() << "\",\"scale\":\"1ns\",\"done\":"
               << (next == requests.size() ? "true" : "false")

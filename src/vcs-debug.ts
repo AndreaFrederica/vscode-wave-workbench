@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { isVcsCheckpointDepth, isVcsReadPath, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
+import { isVcsCheckpointDepth, isVcsReadPath, vcsDebugReal, vcsDebugString, vcsForceValue, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
 import { readWaveProject } from "./project";
 import { readSimulationBreakpoints, breakpointHitCondition } from "./shared/simulation-breakpoints";
 import { liveCaptureCategories, unavailableTextSample, vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveSignalLayout } from "./shared/live-wave";
@@ -152,12 +152,23 @@ type WaveValueTarget = {
   pinnedIdentity?: string;
 };
 type WaveProjection = { start: number; end: number; reverse: boolean };
+type HdlForce = {
+  path: string;
+  mode: "freeze" | "deposit" | "release";
+  value?: string;
+  at: string;
+  cancel?: string;
+  points?: { value: string; at: string }[];
+  repeat?: string;
+};
+export type VcsActiveForce = { path: string; mode: string; value: string; origin: string; report: string };
 export interface VcsWaveRestartState {
   paths: string[];
   layout?: LiveSignalLayout;
   layoutFromViewer?: true;
   pass: number;
   omitted: number;
+  forces?: HdlForce[];
 }
 const isDesignWaveTarget = (target: WaveValueTarget) =>
   !target.classHandle && !target.objectPath && !target.collectionStatements && !target.sampleAt;
@@ -626,6 +637,7 @@ export class VcsDebugSession {
   private frames: Frame[] = [];
   private nativeThreads = new Set<number>();
   private watchedObjects = new Map<string, VcsObjectReference>();
+  private watchedIntegralValues = new Map<string, VcsObjectReference>();
   private objectReferences = new Map<number, VcsObjectReference>();
   private arrayReferences = new Map<number, VcsArrayReference>();
   private nextObjectReference = firstObjectReference;
@@ -648,6 +660,8 @@ export class VcsDebugSession {
   }>();
   private nextFieldProbe = 0;
   private recordForwardFields = false;
+  private readonly hdlForces: HdlForce[] = [];
+  private replayHdlForces = true;
 
   constructor(
     private readonly root: string,
@@ -677,6 +691,12 @@ export class VcsDebugSession {
     if (requestedDepth !== undefined && !isVcsCheckpointDepth(requestedDepth))
       throw Error("Set vcsCheckpointDepth to an integer from 2 to 50.");
     this.groupInheritedMembers = args.vcsGroupInheritedMembers === true;
+    if (args.vcsReplayHdlForces !== undefined && typeof args.vcsReplayHdlForces !== "boolean")
+      throw Error("Set vcsReplayHdlForces to a boolean.");
+    this.replayHdlForces = args.vcsReplayHdlForces !== false;
+    if (args.vcsForceList !== undefined && typeof args.vcsForceList !== "boolean")
+      throw Error("Set vcsForceList to a boolean.");
+    const forceList = args.vcsForceList === true;
     const configuredInvocations = args.vcsInvocationBreakpoints == null ? undefined
       : readInvocationBreakpoints(args.vcsInvocationBreakpoints, this.root);
     const checkpoint = args.checkpointPath;
@@ -698,7 +718,8 @@ export class VcsDebugSession {
       throw Error("Specify a recording directory and a VCS scope with sequence thread recording enabled.");
     const files = [...new Set(settings.stimulusFiles?.map(file => resolve(cwd, file)))].sort();
     const build = isArchive || checkpoint === undefined ? await vcsBuildIdentity(this.program) : undefined;
-    const runtime = build ? await vcsRuntimeIdentity(settings.plusargs ?? [], files) : undefined;
+    const runtimeArgs = forceList ? ["-force_list", ...(settings.plusargs ?? [])] : settings.plusargs ?? [];
+    const runtime = build ? await vcsRuntimeIdentity(runtimeArgs, files) : undefined;
     const archive = isArchive && build && runtime ? await readArchive(archivePath, build, runtime) : undefined;
     const invocationPoints = configuredInvocations ?? archive?.invocationBreakpoints ?? [];
     const project = typeof args.breakpointProject === "string"
@@ -747,6 +768,7 @@ export class VcsDebugSession {
         program: args.program,
         cwd: args.cwd,
         plusargs: args.plusargs,
+        forceList,
         checkpointPath: archive ? undefined : checkpoint,
         reverse: archive !== undefined || checkpoint === undefined,
         keepFuture: this.keepFuture,
@@ -932,6 +954,18 @@ export class VcsDebugSession {
         }
       }
     }
+    if (this.replayHdlForces) {
+      for (const force of restart?.forces ?? []) {
+        try {
+          await this.applyHdlForce(force, false);
+          this.hdlForces.push(force);
+        } catch (error) {
+          this.lifetime.signal.throwIfAborted();
+          this.event("output", { category: "stderr", output:
+            "VCS restart could not replay " + force.mode + " for " + force.path + " at " + force.at + " fs. " + String(error) + "\n" });
+        }
+      }
+    }
     if (initialList || restart?.paths.length) {
       if (restart) this.fieldWavePass = restart.pass;
       const result = await this.loadWaveSignalList(initialList, true, restart);
@@ -949,10 +983,134 @@ export class VcsDebugSession {
   }
 
   waveRestartState(): VcsWaveRestartState | undefined {
-    if (!this.sequenceFieldWave) return;
+    const forces = this.replayHdlForces ? this.hdlForces.slice() : [];
+    if (!this.sequenceFieldWave && !forces.length) return;
     const paths = this.portableWavePaths();
-    return { paths, layout: this.sequenceFieldWave.signalLayout,
-      pass: this.sequenceFieldWave.pass, omitted: this.waveTargets.size - paths.length };
+    return { paths, layout: this.sequenceFieldWave?.signalLayout,
+      pass: this.sequenceFieldWave?.pass ?? 0, omitted: this.waveTargets.size - paths.length,
+      ...(forces.length && { forces }) };
+  }
+
+  private async applyHdlForce(force: HdlForce, immediate: boolean) {
+    const at = this.timeArgument(force.at);
+    if (BigInt(force.at) < this.timeFs()) throw Error("The requested HDL force time has already passed.");
+    return this.call("forceHdlValue", {
+      path: force.path, mode: force.mode, value: force.value,
+      at: immediate && !force.points && !force.repeat ? undefined : at,
+      cancel: force.cancel === undefined ? undefined : this.timeArgument(force.cancel),
+      points: force.points?.map(point => ({ value: point.value, at: this.timeArgument(point.at) })),
+      repeat: force.repeat === undefined ? undefined : this.timeArgument(force.repeat),
+    });
+  }
+
+  private async changeHdlForce(args: Body) {
+    const { path, mode, value, cancelFs, points, repeatFs, clock } = args;
+    if (typeof path !== "string" || !vcsWaveSignalPath(path))
+      throw Error("Specify a fully qualified VCS HDL signal path.");
+    if (mode !== "freeze" && mode !== "deposit" && mode !== "release")
+      throw Error("Choose Freeze, Deposit, or Release.");
+    const now = this.timeFs();
+    const at = args.timeFs === undefined ? String(now) : this.hdlForceTime(args.timeFs, now);
+    const force: HdlForce = { path, mode, at };
+    if (mode === "release" && [cancelFs, points, repeatFs, clock].some(option => option !== undefined))
+      throw Error("Release accepts only a simulation time.");
+    if (clock !== undefined) {
+      if (mode !== "freeze" || points !== undefined || repeatFs !== undefined || value !== undefined ||
+          !clock || typeof clock !== "object") throw Error("Choose Freeze and supply only clock settings.");
+      const { startValue, periodFs, highFs } = clock as Body;
+      if ((startValue !== "0" && startValue !== "1") || typeof periodFs !== "string" || !cleanTime.test(periodFs) ||
+          typeof highFs !== "string" || !cleanTime.test(highFs)) throw Error("Specify the clock level, period, and high time.");
+      const high = BigInt(highFs);
+      const period = BigInt(periodFs);
+      if (high <= 0n || high >= period) throw Error("The clock high time must be between zero and its period.");
+      const edge = BigInt(at) + (startValue === "1" ? high : period - high);
+      force.value = startValue;
+      force.points = [{ value: startValue === "1" ? "0" : "1", at: String(edge) }];
+      force.repeat = periodFs;
+    } else if (mode !== "release") {
+      const literal = (entry: unknown) => {
+        if (typeof entry !== "string" || entry.length > 4096 || !vcsForceValue.test(entry))
+          throw Error("Enter a Verilog integral literal such as 0, 'x, or 8'h2a.");
+        return entry;
+      };
+      force.value = literal(value);
+      if (points !== undefined) {
+        if (!Array.isArray(points)) throw Error("Specify additional force values and times.");
+        let previous = BigInt(at);
+        force.points = points.map(point => {
+          const at = this.hdlForceTime(point?.timeFs, now);
+          if (BigInt(at) <= previous)
+            throw Error("The force waveform times must increase strictly.");
+          previous = BigInt(at);
+          return { value: literal(point.value), at };
+        });
+      }
+      if (repeatFs !== undefined) {
+        if (typeof repeatFs !== "string" || !cleanTime.test(repeatFs) ||
+            BigInt(repeatFs) <= BigInt(force.points?.at(-1)?.at ?? at) - BigInt(at))
+          throw Error("The repeat period must exceed the span of the force waveform.");
+        force.repeat = repeatFs;
+      }
+    }
+    if (cancelFs !== undefined) {
+      const cancel = this.hdlForceTime(cancelFs, now);
+      if (BigInt(cancel) <= BigInt(at))
+        throw Error("The force release time must follow the start time.");
+      force.cancel = cancel;
+    }
+    const immediate = BigInt(at) === now;
+    this.recordForwardFields = immediate;
+    try {
+      const output = await this.applyHdlForce(force, immediate);
+      if (this.replayHdlForces) this.hdlForces.push(force);
+      if (immediate && this.sequenceFieldWave && !this.sequenceFieldWave.closed) {
+        for (const probe of this.fieldProbes.values()) {
+          const target = this.waveTargets.get(probe.path);
+          if (probe.kind !== "bits" || !target || !isDesignWaveTarget(target)) continue;
+          const raw = await this.call("readWaveValue", { path: target.target, kind: probe.kind }).catch(() => "?");
+          const bits = decodeWaveValue(raw, probe.kind, probe.width);
+          if (typeof bits === "string" && bits.length === probe.width) {
+            const sample = probe.projection ? projectWaveValue(bits, probe.projection) : bits;
+            this.sequenceFieldWave.record(this.tick, this.scale, probe.path, sample);
+          }
+        }
+      }
+      return { output, timeFs: at };
+    } finally {
+      this.recordForwardFields = false;
+    }
+  }
+
+  private hdlForceTime(value: unknown, now: bigint) {
+    if (typeof value !== "string" || !/^\+?\d{1,30}$/.test(value))
+      throw Error("Specify a simulation time or a relative delay in integer femtoseconds.");
+    return value.startsWith("+") ? String(now + BigInt(value)) : value;
+  }
+
+  private async findHdlForces({ scope, level }: Body) {
+    if (scope !== undefined && (typeof scope !== "string" || !vcsDesignScope.test(scope)))
+      throw Error("Specify a qualified VCS HDL scope.");
+    if (level !== undefined && (!scope || typeof level !== "number" || !Number.isSafeInteger(level) ||
+        level < 0 || level > 2147483647)) throw Error("Specify a nonnegative hierarchy depth for the scope.");
+    try {
+      const output = await this.call("findHdlForces", { scope, level: level === undefined ? undefined : String(level) });
+      const forces: VcsActiveForce[] = [];
+      const other: string[] = [];
+      for (const line of output.split("\n")) {
+        if (!line.trim()) continue;
+        const match = /^\s*\{(.*)\}\s+(\S+)\s+(.+?)\s+(Design|External)\s*$/.exec(line);
+        if (!match) other.push(line);
+        else {
+          const [, path, mode, value, origin] = match;
+          forces.push({ path, mode, value, origin, report: line });
+        }
+      }
+      return { output, forces, other, timeFs: String(this.timeFs()) };
+    } catch (error) {
+      if (/FIND-FORCE-NO-CAP|needs -force_list/.test(String(error)))
+        throw Error("Enable vcsForceList in the VCS launch configuration to query active forces.");
+      throw error;
+    }
   }
 
   private portableWavePaths() {
@@ -1038,6 +1196,7 @@ export class VcsDebugSession {
     this.frames = [];
     this.nativeThreads.clear();
     this.watchedObjects.clear();
+    this.watchedIntegralValues.clear();
     this.objectReferences.clear();
     this.arrayReferences.clear();
     this.objectBrowsePause++;
@@ -2610,9 +2769,11 @@ export class VcsDebugSession {
       const variable = this.objectVariable(
         name, value, inspectable === "1" ? memberPath : undefined, object.thread, object.frame,
       );
+      const editable = memberPath && inspectable === "0" && (/^'b[01xz]+$/i.test(value) ||
+        /^ENUM\s|^BASE \{\} (?:real|shortreal|realtime|string)$/.test(type));
       return [{
-        type: memberPath ? "VCS member · " + type : type,
-        ...(memberPath ? { __vscodeVariableMenuContext: "waveVcsObjectMember" } : {}),
+        type: memberPath ? (editable ? "VCS editable member · " : "VCS member · ") + type : type,
+        ...(memberPath ? { __vscodeVariableMenuContext: editable ? "waveVcsEditableMember" : "waveVcsObjectMember" } : {}),
         ...variable,
         evaluateName: memberPath,
       }];
@@ -2629,6 +2790,7 @@ export class VcsDebugSession {
 
   private async evaluateWatch(expression: string, frameId: unknown) {
     this.watchedObjects.delete(expression);
+    this.watchedIntegralValues.delete(expression);
     const frame = this.frames[Number(frameId) - 1];
     const thread = this.currentThread;
 
@@ -2656,6 +2818,12 @@ export class VcsDebugSession {
     }
     const selectedThread = this.selectableFrameThread(frame);
     const valuePath = resolvedPath ?? expression;
+    if (/^'b[01xz]+$/i.test(result) && isVcsReadPath(valuePath)) {
+      this.watchedIntegralValues.set(expression, {
+        path: valuePath, thread: selectedThread ?? thread, frame: selectedThread === undefined ? undefined : frame,
+      });
+      return { result, type: "VCS integral value", variablesReference: 0 };
+    }
     const readType = () => this.call("valueType", { path: valuePath });
     const type = !knownObjectPath && result.startsWith("(") && result !== "()"
       ? vcsValueType.exec(await (frame && selectedThread !== undefined
@@ -2687,6 +2855,73 @@ export class VcsDebugSession {
     return { result, type: "Value", variablesReference: 0 };
   }
 
+  private async depositDebugValue(args: Body) {
+    if (args.pause !== undefined && args.pause !== this.objectBrowsePause)
+      throw Error("The simulation moved. Reselect the VCS variable before changing its value.");
+    const expression = typeof args.watchExpression === "string" ? args.watchExpression.trim() : undefined;
+    const watchParent = typeof args.watchParent === "string" ? args.watchParent.trim() : undefined;
+    let reference = expression ? this.watchedIntegralValues.get(expression)
+      : watchParent ? this.watchedObjects.get(watchParent) : this.objectReferences.get(Number(args.parentReference));
+    let path = expression ? reference?.path : args.memberPath;
+    if (!reference && !expression && typeof path === "string" && /^[A-Za-z_$][\w$]*$/.test(path)) {
+      const frame = this.frames[Number(args.parentReference) - 3];
+      const thread = this.selectableFrameThread(frame);
+      if (frame && frame.assertionScope === undefined) {
+        if (thread === undefined) path = await this.expressionPath(path, Number(args.parentReference) - 2);
+        reference = { path: "", thread: thread ?? this.currentThread, frame: thread === undefined ? undefined : frame };
+      }
+    }
+    if (!reference || typeof path !== "string" || !isVcsReadPath(path) ||
+        (!expression && reference.path && !path.startsWith(reference.path + ".")))
+      throw Error("Reselect an editable VCS variable or class member at the current pause.");
+    const target = path;
+    const { frame, thread } = reference;
+    // A Watch expression can be evaluated in a different stack frame while the input box is open.
+    const binding = JSON.stringify([target, thread, frame?.native, frame?.name, frame?.file]);
+    if (args.binding !== undefined && args.binding !== binding)
+      throw Error("The VCS variable binding changed. Reselect the variable before changing its value.");
+    const read = async () => {
+      const output = await this.call("readDebugValue", { path: target });
+      const match = /^WW_DEBUG_VALUE (integral|enum|real|string) ([0-9a-f]*):([0-9a-f]*)$/m.exec(output);
+      if (!match) throw Error("VCS could not read the selected editable value.");
+      const [, kind, rawValue, rawNames] = match;
+      const value = Buffer.from(rawValue, "hex").toString("utf8");
+      const names = Buffer.from(rawNames, "hex").toString("utf8").split("\n").filter(Boolean);
+      if ((kind === "integral" || kind === "enum") && !/^'b[01xz]+$/i.test(value))
+        throw Error("VCS could not read the selected integral value.");
+      return { kind, value: kind === "string" ? JSON.stringify(value) : value, names };
+    };
+    const perform = async () => {
+      const before = await read();
+      if (args.value === undefined) return { path: target, ...before, pause: this.objectBrowsePause, binding };
+      if (typeof args.value !== "string" || args.value.length > 4096) throw Error("Enter a VCS value literal.");
+      let value = args.value;
+      if (before.kind === "real") {
+        if (!vcsDebugReal.test(value) || !Number.isFinite(Number(value))) throw Error("Enter a finite real value.");
+      } else if (before.kind === "string") {
+        if (!vcsDebugString.test(value)) throw Error("Enter a double-quoted string literal.");
+      } else if (!(before.kind === "enum" && before.names.includes(value))) {
+        if (!vcsForceValue.test(value)) throw Error("Enter a Verilog integral literal or a declared enum name.");
+        if (/^-?\d[\d_]*$/.test(value)) {
+          const width = before.value.length - 2;
+          value = width + "'b" + BigInt.asUintN(width, BigInt(value.replaceAll("_", ""))).toString(2);
+        }
+      }
+      this.recordForwardFields = true;
+      try {
+        await this.call("depositDebugValue", { path: target, value, kind: before.kind });
+        const after = await read();
+        this.event("invalidated", { areas: ["variables"] });
+        return { path: target, ...after, pause: this.objectBrowsePause };
+      } finally {
+        this.recordForwardFields = false;
+      }
+    };
+    if (reference.frame) return this.readSelectedFrame(reference.frame, reference.thread, perform);
+    await this.selectActiveFrame();
+    return perform();
+  }
+
   request(command: string, args: Body): Promise<Body | undefined> {
     if (command === "pause" && this.running) {
       if (this.ucli.interrupt()) return Promise.resolve(undefined);
@@ -2694,6 +2929,8 @@ export class VcsDebugSession {
         Error("Wait until VCS is executing the run or step command."),
       );
     }
+    if (this.running && (command === "waveVcsForceHdlValue" || command === "waveVcsFindHdlForces" || command === "waveVcsDepositDebugValue"))
+      return Promise.reject(Error("Pause the VCS simulation before working with signal forces."));
     if (this.running && ["waveVcsCaptureWaveSignals", "waveVcsLoadWaveSignalList", "waveVcsResolveWaveWildcards", "waveVcsWaveSignalList", "waveVcsBrowseDesign",
       "waveVcsDiscoverCollectionElements", "waveVcsCaptureCollectionElements",
       "waveVcsDiscoverObjectTracks", "waveVcsCaptureObjectTracks"].includes(command))
@@ -2711,6 +2948,14 @@ export class VcsDebugSession {
     args: Body,
   ): Promise<Body | undefined> {
     switch (command) {
+      case "waveVcsForceHdlValue":
+        return this.changeHdlForce(args);
+      case "waveVcsDepositDebugValue":
+        return this.depositDebugValue(args);
+      case "waveVcsFindHdlForces":
+        return this.findHdlForces(args);
+      case "waveVcsActiveHdlScope":
+        return { path: this.current?.name && vcsDesignScope.test(this.current.name) ? this.current.name : undefined };
       case "configurationDone":
         if (this.configured)
           throw Error("The simulation is already configured.");
@@ -2810,6 +3055,9 @@ export class VcsDebugSession {
               ...this.arrayReference({ path: variable.path, dimensions, thread, frame: selection }),
             };
             const path = variable?.type.startsWith("CLASS ") ? variable.path : undefined;
+            if (frame && !path && /^[A-Za-z_$][\w$]*$/.test(name) && /^'b[01xz]+$/i.test(value)) return {
+              name, value, evaluateName: name, variablesReference: 0, __vscodeVariableMenuContext: "waveVcsIntegralLocal",
+            };
             return this.objectVariable(name, value, path, thread, selection);
           }),
         };

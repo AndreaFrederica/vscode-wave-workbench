@@ -570,6 +570,8 @@ Verilator 的 `harness` 后端可以保存暂停时的检查点，并在新的 V
 
 驱动在首个 `eval()` 前调用 `restore_checkpoint`，保留恢复后的模型输出和驱动位置，并在首个 live snapshot 返回 `persistentCheckpoints: true` 及 `restoredCheckpoint: true`。在命令循环中用 `checkpoint_command` 保存槽末的模型、仿真上下文和显式传入的驱动字段。夹具 [verilator_checkpoint.cc](test/fixtures/trace/verilator_checkpoint.cc) 展示从输入文件重建驱动并恢复读取位置。本机 Verilator 5.054 的 `--timing` 构建无法与 `--savable` 同用。DPI、随机源和进程外资源的恢复取决于驱动是否保存这些状态。
 
+槽末暂停时可以用 **Wave Workbench: Deposit Verilator Signal…** 或 Variables 的右键菜单写入二态值。驱动在 snapshot 的 `depositSignals` 数组中声明允许写入的采样路径，并用 [verilator_deposit.h](native/verilator_deposit.h) 处理 `deposit <path> <bits>`。回调校验路径和位宽，更新模型后回传同一 tick 的完整 snapshot。后续 RTL 或驱动赋值可以覆盖该值。反向重放按原顺序补发检查点之后的 Deposit，同 tick 的检查点记录已经执行的次数。仲裁示例公开 `TOP.req_i` 并在同一 tick 重新求值。 [Verilator 驱动示例](test/fixtures/trace/verilator_checkpoint.cc)
+
 单线程 Verilator 5.054 模型可在同一个求值线程上使用 `VerilatorThreadRandomState{model}`。保存时把它传给 `checkpoint_command`，恢复时按同一顺序传给 `restore_checkpoint`。经过验证的场景包括线程级 `$urandom` 和 `$urandom_range`。C++ 驱动有自己的随机数生成器时，可把生成器状态编码成字符串并作为驱动字段保存。示例同时恢复 `std::mt19937` 和 RTL 线程随机状态。[随机状态接口](native/verilator_random_checkpoint.h) · [驱动示例](test/fixtures/trace/verilator_random_replay.cc)
 
 通过 DPI 读取只读二进制输入时，可将 `CheckpointInputFile` 作为驱动字段传给保存和恢复接口，并在 `stimulusFiles` 声明对应文件。恢复进程打开该文件并定位到已保存的字节偏移。Workbench 以文件内容摘要核对输入。若 DPI 调用把结果留到下一拍消费，驱动还需保存待消费值及其有效状态。示例覆盖待消费字节、跳过请求和 EOF。[文件游标接口](native/verilator_file_checkpoint.h) · [DPI 驱动示例](test/fixtures/trace/verilator_dpi_replay.cc)

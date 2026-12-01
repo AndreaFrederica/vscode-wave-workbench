@@ -44,6 +44,8 @@ export async function openLiveCheckpoint(
   if (manifest?.schemaVersion !== 1 ||
       typeof manifest.tick !== "string" || !/^(?:0|[1-9]\d{0,19})$/.test(manifest.tick) ||
       typeof manifest.scale !== "string" ||
+      (manifest.depositCount !== undefined &&
+        (!Number.isSafeInteger(manifest.depositCount) || manifest.depositCount < 0)) ||
       (manifest.nextEventOrdinal !== undefined &&
         (!Number.isSafeInteger(manifest.nextEventOrdinal) || manifest.nextEventOrdinal < 0)) ||
       (manifest.nextExternalOrdinal !== undefined &&
@@ -69,6 +71,7 @@ export async function openLiveCheckpoint(
       throw Error("The checkpoint output chunks are missing or differ from the manifest.");
   }
   return { statePath, tick: String(manifest.tick), scale: String(manifest.scale),
+    depositCount: manifest.depositCount as number | undefined,
     nextEventOrdinal: manifest.nextEventOrdinal as number | undefined,
     nextExternalOrdinal: manifest.nextExternalOrdinal as number | undefined,
     externalJournal: manifest.externalJournal as ExchangeJournalReference | undefined,
@@ -82,6 +85,7 @@ export async function saveLiveCheckpoint(
     runtime: TraceRuntimeInputs;
     tick: string;
     scale: string;
+    depositCount?: number;
     nextEventOrdinal?: number;
     nextExternalOrdinal?: number;
     externalJournal?: ExchangeJournalReference;

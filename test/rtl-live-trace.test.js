@@ -280,6 +280,155 @@ test("VCS restart begins a new waveform pass with the runtime signal selection",
   assert.equal(first.sequenceFieldWave.status().snapshot.tick, "4");
 });
 
+test("VCS Restart replays HDL force and release at their original simulation times", {
+  skip: !process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM,
+  timeout: 45000,
+}, async (t) => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-force-"));
+  const program = process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM;
+  const sessions = [];
+  t.after(async () => {
+    for (const session of sessions) {
+      await session.close().catch(() => {});
+      session.sequenceFieldWave?.disposeWaveHistory();
+      session.dispose();
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const signal = "types_tb.vector_value";
+  const slice = signal + "[3:2]";
+  const start = async (settings, restart) => {
+    const session = new VcsDebugSession(root, () => {}, () => {});
+    sessions.push(session);
+    await session.launch({ program, ...settings }, restart);
+    await session.request("configurationDone", {});
+    return session;
+  };
+  const run = (session, ns) => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const force = (session, mode, args) => session.request("waveVcsForceHdlValue", { path: signal, mode, ...args });
+  const value = session => session.request("evaluate", { expression: signal });
+  const first = await start({ waveformView: "panel", signals: [signal] });
+  await assert.rejects(first.request("waveVcsFindHdlForces", {}), /Enable vcsForceList/);
+  await first.request("waveVcsCaptureWaveSignals", { signals: [slice] });
+  await run(first, 4);
+  await assert.rejects(force(first, "freeze", { value: "2", timeFs: "1" }), /between two VCS ticks|already passed/);
+  await assert.rejects(force(first, "freeze", { value: "2 ; quit" }), /literal/);
+  await assert.rejects(force(first, "freeze", { path: "types_tb.missing", value: "2" }), /UCLI|VCS/);
+  assert.equal(first.waveRestartState().forces, undefined);
+  await force(first, "freeze", { value: "4'b1010" });
+  const oldWave = first.sequenceFieldWave;
+  assert.equal(oldWave.status().snapshot.values[signal], "1010");
+  assert.equal(oldWave.status().snapshot.values[slice], "01");
+  await run(first, 6);
+  await force(first, "release");
+  await force(first, "deposit", { value: "4'b0101", timeFs: "8000000" });
+  await run(first, 10);
+  const history = [4, 7, 8, 9].map(tick => [String(tick), oldWave.readAfter(0, 64)
+    .filter(row => Number(row.tick) <= tick && row.values[signal] !== undefined).at(-1).values[signal]]);
+  assert.deepEqual(history, [["4", "1010"], ["7", "1011"], ["8", "0101"], ["9", "0110"]]);
+  await first.close();
+
+  const second = await start({ waveformView: "panel", signals: [signal] }, first.waveRestartState());
+  const wave = second.sequenceFieldWave;
+  assert.equal(wave.status().snapshot.values[signal], "0000");
+  await run(second, 5);
+  assert.equal(wave.status().snapshot.values[signal], "1010");
+  const { checkpoint } = await second.request("waveCheckpoint", {});
+  await run(second, 10);
+  assert.equal(wave.status().snapshot.values[signal], "0110");
+  await second.request("waveRestoreCheckpoint", { checkpoint });
+  assert.equal(second.sequenceFieldWave.status().snapshot.values[signal], "1010");
+  await run(second, 10);
+  assert.equal(second.sequenceFieldWave.status().snapshot.values[signal], "0110");
+  await second.close();
+
+  const fresh = await start({ vcsReplayHdlForces: false }, second.waveRestartState());
+  await run(fresh, 6);
+  assert.equal((await value(fresh)).result, "'b0011");
+  await force(fresh, "freeze", { value: "0" });
+  assert.equal(fresh.waveRestartState().forces, undefined);
+  await fresh.close();
+
+  const noWave = await start({});
+  await force(noWave, "freeze", { value: "4'b1110", cancelFs: "2000000" });
+  const state = noWave.waveRestartState();
+  assert.deepEqual(state.paths, []);
+  await noWave.close();
+  const restartedNoWave = await start({}, state);
+  assert.equal((await value(restartedNoWave)).result, "'b1110");
+  await run(restartedNoWave, 4);
+  assert.equal((await value(restartedNoWave)).result, "'b1111");
+});
+
+test("VCS replays timed force waveforms and queries native active forces", {
+  skip: !process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-force-waveform-"));
+  const settings = { program: process.env.WAVE_TEST_VCS_SIGNAL_LIST_PROGRAM, vcsForceList: true,
+    waveformView: "panel", signals: ["types_tb.vector_value", "types_tb.clk"] };
+  const first = new VcsDebugSession(root, () => {}, () => {});
+  const next = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    for (const session of [first, next]) {
+      await session.close().catch(() => {});
+      session.sequenceFieldWave?.disposeWaveHistory();
+      session.dispose();
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const fsAt = ns => String(ns * 1000000);
+  const run = (session, ns) => session.request("waveRunToTime", { timeFs: fsAt(ns) });
+  const active = (session, args = {}) => session.request("waveVcsFindHdlForces", args);
+  const vector = "types_tb.vector_value";
+  const clk = "types_tb.clk";
+  const waveform = { path: vector, mode: "freeze", value: "4'b1010", timeFs: "+1000000",
+    points: [{ value: "4'b0011", timeFs: fsAt(4) }], repeatFs: fsAt(6), cancelFs: "+12000000" };
+  await first.launch(settings);
+  await first.request("configurationDone", {});
+  assert.deepEqual(await active(first), { output: "", forces: [], other: [], timeFs: "0" });
+  await run(first, 1);
+  await assert.rejects(first.request("waveVcsForceHdlValue", { ...waveform, repeatFs: fsAt(2) }), /repeat period/);
+  await assert.rejects(first.request("waveVcsForceHdlValue", { ...waveform, points: [{ value: "0", timeFs: fsAt(2) }] }), /increase/);
+  await first.request("waveVcsForceHdlValue", waveform);
+  await first.request("waveVcsForceHdlValue", { path: clk, mode: "freeze", timeFs: "+0", cancelFs: "+11000000",
+    clock: { periodFs: fsAt(4), highFs: fsAt(2), startValue: "0" } });
+  assert.equal((await active(first)).forces[0].path, clk);
+  const scoped = { scope: "types_tb", level: 1 };
+  await run(first, 6);
+  const { output: snapshot, forces } = await active(first, scoped);
+  assert.deepEqual(forces.map(({ path, value, origin }) => ({ path, value, origin })), [
+    { path: vector, value: "'b0011", origin: "External" }, { path: clk, value: "'b0", origin: "External" },
+  ]);
+  assert.match(snapshot, /\{types_tb\.vector_value\} freeze 'b0011 External/);
+  assert.match(snapshot, /\{types_tb\.clk\} freeze 'b0 External/);
+  const { checkpoint } = await first.request("waveCheckpoint", {});
+  await run(first, 14);
+  assert.equal((await active(first)).output, "");
+  await first.request("waveRestoreCheckpoint", { checkpoint });
+  assert.equal((await active(first, scoped)).output, snapshot);
+  const state = first.waveRestartState();
+  assert.deepEqual(state.forces.map(({ at, cancel }) => [at, cancel]), [[fsAt(2), fsAt(13)], [fsAt(1), fsAt(12)]]);
+  await first.close();
+
+  await next.launch(settings, state);
+  await next.request("configurationDone", {});
+  assert.equal((await active(next)).output, "");
+  await run(next, 6);
+  assert.equal((await active(next, scoped)).output, snapshot);
+  const wave = next.sequenceFieldWave;
+  assert.equal(wave.status().snapshot.values[vector], "0011");
+  assert.equal(wave.status().snapshot.values[clk], "0");
+  await run(next, 8);
+  assert.equal(wave.status().snapshot.values[clk], "1");
+  await run(next, 9);
+  assert.equal(wave.status().snapshot.values[vector], "1010");
+  await run(next, 14);
+  assert.equal((await active(next, scoped)).output, "");
+});
+
 test("Verilator reuses recorded Unix socket replies through replay and resumes new exchanges once", {
   skip: !process.env.WAVE_TEST_VERILATOR_EXTERNAL_EXCHANGE || process.platform === "win32",
 }, async (t) => {
@@ -1001,6 +1150,39 @@ test("Verilator DAP restores an OpenTitan arbiter checkpoint in a new process", 
     message.body.reason, message.body.hitBreakpointIds,
   ]), [["breakpoint", [2]]]);
   await fromProject.request("disconnect");
+
+  if (first.session.status().capabilities.depositSignals.includes("TOP.req_i")) {
+    const edit = await open(launch);
+    const initial = path.join(root, "before deposit.wwcheckpoint");
+    await edit.request("waveSaveCheckpoint", { path: initial });
+    const signal = "TOP.req_i";
+    const deposit = (value, tick) => edit.request("waveDepositSignal", {
+      sessionId: edit.session.id, signal, value, tick,
+    });
+    await edit.stepTo("1");
+    await edit.request("waveDepositSignal", { sessionId: edit.session.id, signal, value: "1001", tick: "0" }, /simulation moved/);
+    await deposit("1001", "1");
+    const between = path.join(root, "between deposits.wwcheckpoint");
+    await edit.request("waveSaveCheckpoint", { path: between });
+    assert.deepEqual(await deposit("0110", "1"), { tick: "1", value: "0110" });
+    assert.equal((await edit.request("evaluate", { expression: signal })).result, "0110");
+    const after = path.join(root, "after deposit.wwcheckpoint");
+    await edit.request("waveSaveCheckpoint", { path: after });
+    assert.equal((await edit.stepTo("2"))[signal], "1111");
+    for (const checkpoint of [initial, between, after]) {
+      const candidate = await edit.session.replayFrom(checkpoint, 1n, AbortSignal.timeout(5000));
+      try {
+        assert.equal(candidate.status().snapshot.values[signal], "0110");
+      } finally {
+        candidate.dispose();
+        candidate.disposeWaveHistory();
+      }
+    }
+    await edit.request("disconnect");
+    const restored = await open({ ...launch, checkpointPath: after });
+    assert.equal((await restored.request("evaluate", { expression: signal })).result, "0110");
+    await restored.request("disconnect");
+  }
 
   await fs.appendFile(path.join(checkpoint, "state.bin"), "changed");
   await assert.rejects(LiveTraceSession.start(executable, root, () => {}, undefined, resume), /differs from its manifest/);
@@ -2915,6 +3097,50 @@ test("VCS fixed object captures a later cross-module alias and restores through 
   await move(9);
   assert.equal(session.sequenceFieldWave.pass, 3);
   assert.deepEqual(samples(member, bits), [["5", 8], ["6", 10]]);
+});
+
+test("VCS deposits integral values through object and watch selections at the current pause", {
+  skip: !process.env.WAVE_TEST_VCS_FIXED_OBJECT_CONTAINER,
+  timeout: 45000,
+}, async t => {
+  const { VcsDebugSession } = require("../dist/vcs-debug");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vcs-deposit-"));
+  const session = new VcsDebugSession(root, () => {}, () => {});
+  t.after(async () => {
+    await session.close().catch(() => {});
+    session.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await session.launch({ program: process.env.WAVE_TEST_VCS_FIXED_OBJECT_CONTAINER });
+  await session.request("configurationDone", {});
+  const run = ns => session.request("waveRunToTime", { timeFs: String(ns * 1000000) });
+  const objectPath = "container_tb.watched";
+  const memberPath = objectPath + ".value";
+  const watch = expression => session.request("evaluate", { expression, context: "watch" });
+  const deposit = args => session.request("waveVcsDepositDebugValue", args);
+  await run(1);
+  const { variablesReference: parentReference } = await watch(objectPath);
+  const { variables } = await session.request("variables", { variablesReference: parentReference });
+  assert.equal(variables.find(row => row.name === "value").__vscodeVariableMenuContext, "waveVcsEditableMember");
+  const selection = { parentReference, memberPath };
+  const { value, pause, binding } = await deposit(selection);
+  assert.equal(value, "'b0011");
+  assert.equal((await deposit({ watchParent: objectPath, memberPath })).value, "'b0011");
+  const rejected = JSON.stringify([memberPath, -1, null, null, null]);
+  await assert.rejects(deposit({ ...selection, pause, binding: rejected, value: "9" }), /binding changed/);
+  assert.equal((await deposit(selection)).value, "'b0011");
+  const { value: changed } = await deposit({ ...selection, pause, binding, value: "9" });
+  assert.equal(changed, "'b1001");
+  assert.equal((await watch(memberPath)).type, "VCS integral value");
+  assert.equal((await deposit({ watchExpression: memberPath, pause, value: "4'bx01z" })).value, "'bx01z");
+  assert.equal(session.waveRestartState(), undefined);
+  await run(3);
+  await assert.rejects(deposit({ ...selection, pause, value: "0" }), /simulation moved/);
+  const alias = "container_tb.owner.queue[0].value";
+  assert.equal((await watch(alias)).result, "'bx01z");
+  assert.equal((await deposit({ watchExpression: alias, value: "-2" })).value, "'b1110");
+  await run(5);
+  assert.equal((await watch(alias)).result, "'b1000");
 });
 
 test("VCS fixed object follows collection and active task aliases across checkpoints", {

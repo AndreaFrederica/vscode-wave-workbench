@@ -235,6 +235,15 @@
                 "type": "string",
                 "description": "nWave .rc signal list for vcs-ucli. A relative path starts at the workspace folder. Workbench restores the signals and layout before running the simulator."
               },
+              "vcsReplayHdlForces": {
+                "type": "boolean",
+                "default": true,
+                "description": "Replay HDL signal changes from this debug session at their original simulation times on VCS restart."
+              },
+              "vcsForceList": {
+                "type": "boolean",
+                "description": "Enable the VCS -force_list runtime switch for querying active HDL forces."
+              },
               "statementScopes": {
                 "type": "array",
                 "items": {
@@ -416,6 +425,22 @@
         "title": "Wave Workbench: Sample Selected HDL Signal…"
       },
       {
+        "command": "waveWorkbench.changeVcsHdlValue",
+        "title": "Wave Workbench: Change VCS HDL Signal Value…"
+      },
+      {
+        "command": "waveWorkbench.changeVcsSourceValue",
+        "title": "Wave Workbench: Change Selected HDL Signal Value…"
+      },
+      {
+        "command": "waveWorkbench.findVcsHdlForces",
+        "title": "Wave Workbench: Find Active VCS Forces…"
+      },
+      {
+        "command": "waveWorkbench.findVcsSourceForces",
+        "title": "Wave Workbench: Find Active Forces in HDL Scope…"
+      },
+      {
         "command": "waveWorkbench.captureVcsCollectionElements",
         "title": "Wave Workbench: Sample VCS Collection Elements at Source Lines…"
       },
@@ -470,6 +495,14 @@
       {
         "command": "waveWorkbench.vcsGoToDeclaration",
         "title": "Go to Declaration"
+      },
+      {
+        "command": "waveWorkbench.vcsDepositSelectedValue",
+        "title": "Deposit VCS Value…"
+      },
+      {
+        "command": "waveWorkbench.depositLiveSignal",
+        "title": "Wave Workbench: Deposit Verilator Signal…"
       },
       {
         "command": "waveWorkbench.vcsCaptureSelectedObject",
@@ -823,8 +856,18 @@
       ],
       "debug/variables/context": [
         {
+          "command": "waveWorkbench.depositLiveSignal",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext == waveWorkbenchDepositSignal",
+          "group": "1_modification"
+        },
+        {
+          "command": "waveWorkbench.vcsDepositSelectedValue",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcs(?:EditableMember|IntegralLocal)$/",
+          "group": "1_modification"
+        },
+        {
           "command": "waveWorkbench.vcsCaptureSelectedObject",
-          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcsObject(?:Track|Member)?$/",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcs(?:Object(?:Track|Member)?|EditableMember)$/",
           "group": "2_waveform"
         },
         {
@@ -834,7 +877,7 @@
         },
         {
           "command": "waveWorkbench.vcsGoToDeclaration",
-          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcs(Object(?:Track|Member)?|Declaration)$/",
+          "when": "debugType == wave-workbench-live && debugProtocolVariableMenuContext =~ /^waveVcs(Object(?:Track|Member)?|EditableMember|Declaration)$/",
           "group": "navigation"
         },
         {
@@ -845,8 +888,13 @@
       ],
       "debug/watch/context": [
         {
+          "command": "waveWorkbench.vcsDepositSelectedValue",
+          "when": "debugType == wave-workbench-live && waveWorkbench.vcsSession",
+          "group": "1_modification"
+        },
+        {
           "command": "waveWorkbench.vcsCaptureSelectedObject",
-          "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object$|class$|member · )/",
+          "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object$|class$|(?:editable )?member · )/",
           "group": "2_waveform"
         },
         {
@@ -856,7 +904,7 @@
         },
         {
           "command": "waveWorkbench.vcsGoToDeclaration",
-          "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object|class|member|super)/",
+          "when": "debugType == wave-workbench-live && variableType =~ /^VCS (object|class|(?:editable )?member|super)/",
           "group": "navigation"
         },
         {
@@ -866,6 +914,30 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "waveWorkbench.depositLiveSignal",
+          "when": "debugType == wave-workbench-live && debugState == stopped && !waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.vcsDepositSelectedValue",
+          "when": "false"
+        },
+        {
+          "command": "waveWorkbench.findVcsHdlForces",
+          "when": "debugState == stopped && waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.findVcsSourceForces",
+          "when": "false"
+        },
+        {
+          "command": "waveWorkbench.changeVcsHdlValue",
+          "when": "debugState == stopped && waveWorkbench.vcsSession"
+        },
+        {
+          "command": "waveWorkbench.changeVcsSourceValue",
+          "when": "false"
+        },
         {
           "command": "waveWorkbench.vcsThreadBreakpoints",
           "when": "inDebugMode && waveWorkbench.vcsSession"
@@ -912,6 +984,16 @@
         }
       ],
       "editor/context": [
+        {
+          "command": "waveWorkbench.findVcsSourceForces",
+          "when": "waveWorkbench.vcsSession && debugState == stopped && (editorLangId == systemverilog || editorLangId == verilog)",
+          "group": "debug@9"
+        },
+        {
+          "command": "waveWorkbench.changeVcsSourceValue",
+          "when": "waveWorkbench.vcsSession && debugState == stopped && (editorLangId == systemverilog || editorLangId == verilog)",
+          "group": "debug@8"
+        },
         {
           "command": "waveWorkbench.captureVcsSourceSignal",
           "when": "waveWorkbench.vcsSession && debugState == stopped && (editorLangId == systemverilog || editorLangId == verilog)",

@@ -1622,6 +1622,8 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
               name,
               value,
               ...(args.variablesReference === 3 ? { evaluateName: name } : {}),
+              ...(args.variablesReference === 1 && snapshot?.depositSignals?.includes(name) ?
+                { evaluateName: name, __vscodeVariableMenuContext: "waveWorkbenchDepositSignal" } : {}),
               variablesReference: 0,
             })),
           });
@@ -1641,6 +1643,14 @@ export class LiveDebugAdapter implements vscode.DebugAdapter {
           if (result === undefined)
             throw Error("Enter a local variable name, sampled signal path, or $tick.");
           this.respond(request, { result, variablesReference: 0 });
+          return;
+        }
+        case "waveDepositSignal": {
+          const session = this.requireSession();
+          if (args.sessionId !== session.id) throw Error("The live simulation changed. Reselect the signal before depositing a value.");
+          const snapshot = await session.depositSignal(args.signal, args.value, args.tick);
+          this.event("invalidated", { areas: ["variables"] });
+          this.respond(request, { tick: snapshot.tick, value: snapshot.values[String(args.signal)] });
           return;
         }
         case "waveSaveCheckpoint":

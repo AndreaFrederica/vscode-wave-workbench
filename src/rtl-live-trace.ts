@@ -54,6 +54,7 @@ export interface LiveSnapshot {
   blockingCommitEvents?: boolean;
   dynamicSampling?: boolean;
   sampleCatalogue?: boolean;
+  depositSignals?: string[];
   timeBreakpoints?: boolean;
   timeSlotEntryBreakpoints?: boolean;
   persistentCheckpoints?: boolean;
@@ -329,6 +330,8 @@ export class LiveTraceSession {
   private run?: Promise<void>;
   private replaying = false;
   private repeatedTick = false;
+  private depositBase = 0;
+  private deposits: { tick: string; signal: string; value: string }[] = [];
   private nextExternalOrdinal = 0;
   private exchanging = false;
   private replayExternal: boolean;
@@ -410,6 +413,10 @@ export class LiveTraceSession {
         if (vcs && typeof frame.error === "string") throw Error(frame.error);
         if (vcs && typeof frame.sampleError === "string") {
           this.waiting?.reject(Error(frame.sampleError));
+          return;
+        }
+        if (!vcs && this.waiting?.command.startsWith("deposit ") && typeof frame.depositError === "string") {
+          this.waiting.reject(Error(frame.depositError));
           return;
         }
         if (!vcs && this.waiting?.fileReply) {
@@ -601,6 +608,19 @@ export class LiveTraceSession {
         exchanges?.checkCursor(snapshot.tick, this.nextExternalOrdinal);
         scaleSeconds(snapshot.scale);
         const observed = this.pausedSnapshot;
+        const deposits = snapshot.depositSignals;
+        if (deposits !== undefined && (vcs || !Array.isArray(deposits) ||
+            new Set(deposits).size !== deposits.length || deposits.some(name => typeof name !== "string" ||
+              !isVcsLiveSignal(name) || !Object.hasOwn(snapshot.values, name))))
+          throw Error("Invalid live deposit signal catalogue.");
+        if (observed && !isDeepStrictEqual(deposits, observed.depositSignals))
+          throw Error("Live deposit signal catalogue changed during the session.");
+        if (this.waiting?.command.startsWith("deposit ")) {
+          const [, signal, value] = this.waiting.command.split(" ");
+          if (!observed || snapshot.tick !== observed.tick || snapshot.done || snapshot.values[signal] !== value ||
+              frame.statementPause !== undefined || frame.timeSlotEntry !== undefined || frame.signalChangePause !== undefined)
+            throw Error("The live deposit did not return the requested value at the paused tick.");
+        }
         if (
           observed &&
           snapshot.schemaVersion !== observed.schemaVersion
@@ -819,6 +839,7 @@ export class LiveTraceSession {
     );
     try {
       const initial = await session.request("current");
+      session.depositBase = (checkpoint && checkpoint.depositCount) || 0;
       if (vcs?.signalChangeBreakpoints?.length && !initial.signalChangeBreakpoints)
         throw Error("Rebuild simv with the current Wave Workbench VPI probe for signal-change pauses.");
       if (checkpoint && (!initial.persistentCheckpoints || !initial.restoredCheckpoint ||
@@ -919,6 +940,7 @@ export class LiveTraceSession {
         blockingCommitEvents: snapshot?.blockingCommitEvents === true,
         dynamicSampling: Boolean(this.vcs && snapshot?.dynamicSampling),
         sampleCatalogue: Boolean(this.vcs && snapshot?.sampleCatalogue),
+        depositSignals: snapshot?.depositSignals ?? [],
         persistentCheckpoints: this.supportsPersistentCheckpoints(),
         bufferedOutput: !this.vcs && this.snapshot?.bufferedOutput === true,
       },
@@ -1011,6 +1033,7 @@ export class LiveTraceSession {
       executableSha256: this.harnessSha256,
       tick: snapshot.tick,
       scale: snapshot.scale,
+      depositCount: this.depositBase + this.deposits.length || undefined,
       nextEventOrdinal: snapshot.nextEventOrdinal,
       nextExternalOrdinal: snapshot.nextExternalOrdinal,
       externalJournal: snapshot.nextExternalOrdinal === undefined
@@ -1146,6 +1169,10 @@ export class LiveTraceSession {
         }, true, this.exchanges);
       operation.throwIfAborted();
       const first = candidate.snapshot!;
+      let depositIndex = candidate.depositBase - this.depositBase;
+      if (depositIndex < 0 || depositIndex > this.deposits.length ||
+          (this.deposits[depositIndex] && BigInt(this.deposits[depositIndex].tick) < BigInt(first.tick)))
+        throw Error("The checkpoint does not match the live deposit history.");
       if (BigInt(first.tick) > target || (statement && BigInt(first.tick) === target))
         throw Error("The requested time is before the replay checkpoint.");
       let start: string | undefined = first.tick;
@@ -1182,6 +1209,10 @@ export class LiveTraceSession {
                   (retained && !isDeepStrictEqual(expectedByTick.get(expected.tick) ?? [], candidate.sourceSlot(expected.tick))))
                 throw Error("Source replay diverged from the recorded statement sequence at tick " + expected.tick + ".");
             }
+          }
+          while (this.deposits[depositIndex]?.tick === expected.tick) {
+            const { signal, value } = this.deposits[depositIndex++];
+            observed = await candidate.depositSignal(signal, value);
           }
           if (expected.tick !== observed.tick || original.scale !== observed.scale ||
               !isDeepStrictEqual(expected.values, observed.values) ||
@@ -1250,6 +1281,8 @@ export class LiveTraceSession {
         throw Error("The original simulation moved during replay.");
       candidate.breakpoint = this.breakpoint;
       candidate.checkpointWriter = this.checkpointWriter;
+      candidate.depositBase = this.depositBase;
+      candidate.deposits = this.deposits.slice(0, depositIndex);
       transferred = true;
       return candidate;
     } finally {
@@ -1889,9 +1922,24 @@ export class LiveTraceSession {
     return this.status();
   }
 
+  async depositSignal(name: unknown, bits: unknown, tick?: unknown) {
+    this.requirePaused();
+    const snapshot = this.snapshot;
+    if (this.statementSnapshot || this.sourceReplayCursor || !snapshot)
+      throw Error("Pause at the end of a time slot before depositing a signal.");
+    if (tick !== undefined && tick !== snapshot.tick) throw Error("The simulation moved. Reselect the signal before depositing a value.");
+    if (typeof name !== "string" || !snapshot.depositSignals?.includes(name))
+      throw Error("The live harness does not expose this signal for Deposit.");
+    if (typeof bits !== "string" || bits.length !== snapshot.values[name].length || !/^[01]+$/.test(bits))
+      throw Error("Enter exactly " + snapshot.values[name].length + " binary digits for this signal.");
+    const after = await this.request(`deposit ${name} ${bits}`);
+    this.deposits.push({ tick: snapshot.tick, signal: name, value: bits });
+    return after;
+  }
+
   private request(command: `signals ${string}`): Promise<string[]>;
   private request(
-    command: "current" | "advance" | "resume-statement" | `sample ${string}` | `watch-change ${number}` | `condition-mask ${string}` | `break-mask ${string}` | `schedule ${bigint}` | `schedule-entry ${bigint}` | `checkpoint ${string}` | `export-output ${string}`,
+    command: "current" | "advance" | "resume-statement" | `sample ${string}` | `deposit ${string}` | `watch-change ${number}` | `condition-mask ${string}` | `break-mask ${string}` | `schedule ${bigint}` | `schedule-entry ${bigint}` | `checkpoint ${string}` | `export-output ${string}`,
     fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"],
   ): Promise<LiveSnapshot>;
   private request(command: string, fileReply?: NonNullable<LiveTraceSession["waiting"]>["fileReply"]): Promise<LiveSnapshot | string[]> {

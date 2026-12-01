@@ -17,10 +17,11 @@ import {
 import { readWaveProject, saveWaveProject, type TraceProjectSelection } from "./project";
 import { discoverVcsRebuild } from "./vide-project-config";
 import type { VideTraceProject } from "./rtl-trace";
-import { VcsUcliSession } from "./vcs-ucli";
-import type { ThreadBreakpoint, VcsWaveRestartState } from "./vcs-debug";
+import { vcsDebugReal, vcsDebugString, vcsForceValue, VcsUcliSession } from "./vcs-ucli";
+import type { ThreadBreakpoint, VcsActiveForce, VcsWaveRestartState } from "./vcs-debug";
 import type { VcsSequenceFieldWave } from "./vcs-sequence-field-wave";
-import { writeVcsWaveSignalList } from "./vcs-wave-signal-list";
+import { vcsWaveSignalPath, writeVcsWaveSignalList } from "./vcs-wave-signal-list";
+import { timeFs as parseTimeFs } from "./wave-time";
 import { showSolverDistribution, showSolverObjectComparison } from "./vcs-solver-distribution-view";
 import type { VcsSolverObjectComparison } from "./vcs-ucli";
 import type { SolverPackedLayout } from "./vcs-solver-distribution";
@@ -121,6 +122,31 @@ export function createLiveDebugSession(
   void updateVcsSessionContext(vscode.debug.activeDebugSession);
   context.subscriptions.push(
     vscode.debug.onDidChangeActiveDebugSession(updateVcsSessionContext),
+    vscode.commands.registerCommand("waveWorkbench.depositLiveSignal", async (selection?: {
+      sessionId?: string;
+      variable?: { evaluateName?: string };
+    }) => {
+      try {
+        const debug = vscode.debug.activeDebugSession;
+        const session = liveTrace;
+        const status = session?.status();
+        if (debug?.type !== liveDebugType || !status?.snapshot || status.state !== "paused" || status.statementPaused)
+          throw Error("Pause the live Verilator simulation at the end of a time slot.");
+        if (selection && selection.sessionId !== debug.id) return;
+        const signals = status.capabilities.depositSignals;
+        if (!signals.length) throw Error("The live harness does not advertise any Deposit signals.");
+        const signal = selection?.variable?.evaluateName ?? await vscode.window.showQuickPick(signals, { title: "Deposit Verilator Signal" });
+        if (!signal || !signals.includes(signal)) return;
+        const previous = status.snapshot.values[signal];
+        const value = await vscode.window.showInputBox({
+          title: "Deposit Verilator Signal · " + signal,
+          prompt: "Enter exactly " + previous.length + " binary digits.", value: previous,
+          validateInput: text => text.length === previous.length && /^[01]+$/.test(text) ? undefined : "Enter a binary value of the displayed width.",
+        });
+        if (value !== undefined && vscode.debug.activeDebugSession === debug && liveTrace === session)
+          await debug.customRequest("waveDepositSignal", { signal, value, tick: status.snapshot.tick, sessionId: status.liveSessionId });
+      } catch (error) { report(error); }
+    }),
     vscode.commands.registerCommand("waveWorkbench.vcsStepIntoThread", async (
       target?: number | CallStackThread,
       selection?: CallStackThread,
@@ -763,6 +789,250 @@ export function createLiveDebugSession(
     if (rebuild) return (await openSimulationTrace(rebuild)).session;
   }
 
+  async function changeVcsHdlValue(useSource = false) {
+    try {
+      const session = reverseSession();
+      const wave = liveWave.source;
+      const editor = vscode.window.activeTextEditor;
+      let suggested: string | undefined;
+      if (useSource && editor) {
+        const range = editor.selection.isEmpty ? editor.document.getWordRangeAtPosition(editor.selection.active) : editor.selection;
+        if (range) suggested = editor.document.getText(range).trim();
+        if (suggested && !vcsWaveSignalPath(suggested)) {
+          const scope = await session.customRequest("waveVcsActiveHdlScope");
+          if (scope?.path) suggested = scope.path + "." + suggested;
+        }
+      } else if (wave && "readAfter" in wave && !wave.closed) {
+        const viewer = getCurrent();
+        const view = viewer && await viewer.ui("clipContext") as { selected: Signal[] } | undefined;
+        const selected = view?.selected[0];
+        if (selected && !selected.definition) {
+          const name = selected.scope + "." + selected.name.replace(/\s+(?=\[-?\d+:)/, "");
+          suggested = vcsWaveSignalPath(name) ? name : undefined;
+        }
+      }
+      const input = await vscode.window.showInputBox({
+        title: "Change VCS HDL Signal Value",
+        prompt: "Enter a fully qualified signal path.",
+        value: suggested,
+        ignoreFocusOut: true,
+        validateInput: text => vcsWaveSignalPath(text.trim()) ? undefined : "Enter a fully qualified HDL signal path.",
+      });
+      if (input === undefined) return;
+      const choices = [
+        { label: "Freeze", mode: "freeze", detail: "Hold the signal at this value until released." },
+        { label: "Deposit", mode: "deposit", detail: "Set the signal until its next driver update." },
+        { label: "Release", mode: "release", detail: "Return control of the signal to its HDL drivers." },
+        { label: "Clock", mode: "clock", detail: "Generate a repeating signal with a chosen period and duty cycle." },
+        { label: "Timed Waveform", mode: "waveform", detail: "Apply a sequence of values at specific simulation times." },
+      ] as const;
+      const choice = await vscode.window.showQuickPick(choices, { title: "Change " + input.trim(), ignoreFocusOut: true });
+      if (!choice) return;
+      if (choice.mode === "clock" || choice.mode === "waveform") {
+        const settings = choice.mode === "clock" ? await forceClockSettings() : await forceWaveformSettings();
+        if (settings && vscode.debug.activeDebugSession === session)
+          await session.customRequest("waveVcsForceHdlValue", { path: input.trim(), ...settings });
+        return;
+      }
+      const value = choice.mode === "release" ? undefined : await vscode.window.showInputBox({
+        title: choice.label + " Value",
+        prompt: "Enter a Verilog integral literal.",
+        placeHolder: "8'h2a",
+        ignoreFocusOut: true,
+        validateInput: text => vcsForceValue.test(text.trim()) ? undefined : "Enter a Verilog integral literal.",
+      });
+      if (choice.mode !== "release" && value === undefined) return;
+      const timing = await vscode.window.showInputBox({
+        title: choice.label + " Time",
+        prompt: choice.mode === "release" ? "Enter a time with units. Prefix with + for a delay from this pause. Leave empty for now."
+          : "Enter a start time and optional release time separated by a comma. Prefix a time with + for a delay from this pause.",
+        placeHolder: choice.mode === "release" ? "+4 ns" : "+2 ns, +8 ns",
+        ignoreFocusOut: true,
+        validateInput: text => {
+          const times = text.trim().split(",").map(time => time.trim());
+          if (times.length > (choice.mode === "release" ? 1 : 2)) return "Enter one start time and at most one release time.";
+          try {
+            for (const time of times) if (time) parseForceTime(time);
+          } catch (error) { return (error as Error).message; }
+        },
+      });
+      if (timing === undefined || vscode.debug.activeDebugSession !== session) return;
+      const [start, cancel] = timing.split(",").map(time => time.trim());
+      await session.customRequest("waveVcsForceHdlValue", {
+        path: input.trim(), mode: choice.mode, value: value?.trim(),
+        timeFs: start ? parseForceTime(start) : undefined, cancelFs: cancel ? parseForceTime(cancel) : undefined,
+      });
+    } catch (error) { report(error); }
+  }
+
+  function parseForceTime(text: string, delayAllowed = true) {
+    if (!/^\+?\d{1,24}(?:\.\d{1,12})?\s*(?:fs|ps|ns|us|ms|s)$/i.test(text) ||
+        (!delayAllowed && text.startsWith("+"))) throw Error("Use a nonnegative time with units, such as 8 ns.");
+    const fs = parseTimeFs(text);
+    return text.startsWith("+") ? "+" + fs : fs;
+  }
+
+  async function forceClockSettings() {
+    const read = (text: string) => {
+      const [cycle, dutyText, startValue, start, cancel, ...extra] = text.split(",").map(part => part.trim());
+      const duty = /^(\d{1,3})(?:\.(\d{1,6}))?%$/.exec(dutyText ?? "");
+      if (!cycle || !duty || (startValue !== "0" && startValue !== "1") || extra.length)
+        throw Error("Enter a period or frequency, duty cycle, initial level 0 or 1, and optional start and release times.");
+      const frequency = /^(\d{1,15})(?:\.(\d{1,9}))?\s*([kmg]?hz)$/i.exec(cycle);
+      let periodFs = frequency ? 0n : BigInt(parseForceTime(cycle, false));
+      if (frequency) {
+        const [, integer, fraction = "", unit] = frequency;
+        const scale = { hz: 1n, khz: 1000n, mhz: 1000000n, ghz: 1000000000n };
+        const numerator = 10n ** BigInt(15 + fraction.length);
+        const denominator = BigInt(integer + fraction) * scale[unit.toLowerCase() as keyof typeof scale];
+        if (!denominator || numerator % denominator) throw Error("The frequency must give an integral femtosecond period.");
+        periodFs = numerator / denominator;
+      }
+      const fraction = duty[2] ?? "";
+      const denominator = 100n * 10n ** BigInt(fraction.length);
+      const percent = BigInt(duty[1] + fraction);
+      const high = periodFs * percent;
+      if (periodFs <= 0n || percent <= 0n || percent >= denominator || high % denominator)
+        throw Error("Choose a duty cycle between 0% and 100% that gives an integral femtosecond high time.");
+      return { mode: "freeze", clock: { periodFs: String(periodFs), highFs: String(high / denominator), startValue },
+        timeFs: start ? parseForceTime(start) : undefined, cancelFs: cancel ? parseForceTime(cancel) : undefined };
+    };
+    const input = await vscode.window.showInputBox({
+      title: "VCS Clock Force", prompt: "Enter period or frequency, duty cycle, initial level, and optional start and release times. Prefix times with + for delays.",
+      placeHolder: "250 MHz, 25%, 0, +2 ns, +18 ns", ignoreFocusOut: true,
+      validateInput: value => {
+        try { read(value); } catch (error) { return (error as Error).message; }
+      },
+    });
+    if (input !== undefined) return read(input);
+  }
+
+  async function forceWaveformSettings() {
+    const read = (text: string) => text.split(",").map(entry => {
+      const match = /^\s*(\S+)\s*@\s*(.+?)\s*$/.exec(entry);
+      if (!match || !vcsForceValue.test(match[1])) throw Error("Enter each value followed by @ and a time, such as 1 @ +2 ns.");
+      return { value: match[1], timeFs: parseForceTime(match[2]) };
+    });
+    const input = await vscode.window.showInputBox({
+      title: "VCS Force Waveform Values", prompt: "Enter comma-separated values and times. Prefix a time with + for a delay from this pause.",
+      placeHolder: "4'b1010 @ +2 ns, 4'b0011 @ +4 ns", ignoreFocusOut: true,
+      validateInput: value => {
+        try { read(value); } catch (error) { return (error as Error).message; }
+      },
+    });
+    if (input === undefined) return;
+    const [first, ...points] = read(input);
+    const mode = await vscode.window.showQuickPick(["Freeze", "Deposit"], { title: "VCS Force Waveform Mode", ignoreFocusOut: true });
+    if (!mode) return;
+    const timing = await vscode.window.showInputBox({
+      title: "VCS Force Waveform Repeat and Release",
+      prompt: "Enter an optional repeat period and release time separated by a comma. Prefix the release time with + for a delay.",
+      placeHolder: "6 ns, +13 ns", ignoreFocusOut: true,
+      validateInput: value => {
+        const times = value.split(",").map(part => part.trim());
+        if (times.length > 2) return "Enter at most one repeat period and one release time.";
+        try {
+          if (times[0]) parseForceTime(times[0], false);
+          if (times[1]) parseForceTime(times[1]);
+        } catch (error) { return (error as Error).message; }
+      },
+    });
+    if (timing === undefined) return;
+    const [repeat, cancel] = timing.split(",").map(part => part.trim());
+    return { mode: mode.toLowerCase(), ...first, points,
+      repeatFs: repeat ? parseForceTime(repeat, false) : undefined, cancelFs: cancel ? parseForceTime(cancel) : undefined };
+  }
+
+  async function findVcsHdlForces(useSource = false) {
+    try {
+      const session = reverseSession();
+      const active = useSource ? await session.customRequest("waveVcsActiveHdlScope") : undefined;
+      const input = await vscode.window.showInputBox({
+        title: "Find Active VCS Forces", prompt: "Enter a scope and optional hierarchy depth. Leave empty to search all scopes.",
+        placeHolder: "tb.dut, 1", value: active?.path, ignoreFocusOut: true,
+        validateInput: value => {
+          if (value.trim() && !/^[^,\s]+(?:\s*,\s*\d+)?$/.test(value.trim()))
+            return "Enter a scope and an optional nonnegative hierarchy depth.";
+        },
+      });
+      if (input === undefined || vscode.debug.activeDebugSession !== session) return;
+      const [scope, depth] = input.split(",").map(part => part.trim());
+      const adapter = liveDebugger;
+      const query = () => session.customRequest("waveVcsFindHdlForces", {
+        scope: scope || undefined, level: depth ? Number(depth) : undefined,
+      }) as Thenable<{ output: string; timeFs: string; forces: VcsActiveForce[]; other: string[] }>;
+      let result = await query();
+      if (vscode.debug.activeDebugSession !== session) return;
+      const title = "Active VCS Forces · " + (scope || "All scopes");
+      const picker = vscode.window.createQuickPick<vscode.QuickPickItem & { report?: string }>();
+      picker.title = title;
+      picker.ignoreFocusOut = true;
+      let matchCase = false;
+      let running = false;
+      let closed = false;
+      let revision = 0;
+      const save = { iconPath: new vscode.ThemeIcon("save"), tooltip: "Save visible forces" };
+      const caseButton = { iconPath: new vscode.ThemeIcon("case-sensitive"), tooltip: "Match case" };
+      picker.buttons = [caseButton, save];
+      const render = () => {
+        const filter = matchCase ? picker.value.trim() : picker.value.trim().toLowerCase();
+        picker.items = [
+          ...result.forces.map(force => ({ label: force.path, description: force.value + " · " + force.mode,
+            detail: force.origin === "Design" ? "HDL design" : "External", report: force.report, alwaysShow: true })),
+          ...result.other.map(report => ({ label: report, report, alwaysShow: true })),
+        ].filter(item => (matchCase ? item.report : item.report.toLowerCase()).includes(filter));
+        picker.title = title + " · " + result.timeFs + " fs";
+        if (!picker.items.length) picker.items = [{ label: filter ? "No matching forces" : "No active forces", alwaysShow: true }];
+        picker.placeholder = matchCase ? "Filter active forces (case sensitive)" : "Filter active forces";
+      };
+      const refresh = async () => {
+        const current = ++revision;
+        picker.busy = true;
+        try {
+          const snapshot = await query();
+          if (closed || current !== revision) return;
+          result = snapshot;
+          render();
+        } catch (error) {
+          if (!closed && current === revision) report(error);
+        } finally {
+          if (!closed && current === revision) picker.busy = false;
+        }
+      };
+      const subscription = adapter?.onDidSendMessage(message => {
+        if (!("event" in message)) return;
+        if (message.event === "continued") {
+          running = true;
+          revision++;
+          picker.busy = true;
+        } else if (message.event === "stopped") {
+          running = false;
+          void refresh();
+        } else if (message.event === "terminated") picker.hide();
+      });
+      picker.onDidChangeValue(render);
+      picker.onDidTriggerButton(async button => {
+        if (button === caseButton) {
+          matchCase = !matchCase;
+          render();
+        } else if (!running && !picker.busy) {
+          try {
+            const lines = picker.items.flatMap(item => item.report ? [item.report] : []);
+            const uri = await vscode.window.showSaveDialog({ saveLabel: "Save active forces", filters: { Text: ["txt"] } });
+            if (uri) await vscode.workspace.fs.writeFile(uri, Buffer.from(lines.length ? lines.join("\n") + "\n" : ""));
+          } catch (error) { report(error); }
+        }
+      });
+      picker.onDidHide(() => {
+        closed = true;
+        subscription?.dispose();
+        picker.dispose();
+      });
+      render();
+      picker.show();
+    } catch (error) { report(error); }
+  }
+
   context.subscriptions.push(
     ...[
       ["waveWorkbench.undoSimulation", "waveUndoSimulation"],
@@ -937,6 +1207,41 @@ export function createLiveDebugSession(
         await session.customRequest("waveReverseToObjectCreation", !selection.container && selection.variable?.type === "VCS object"
           ? { watchExpression: objectPath }
           : { objectPath, variablesReference });
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsDepositSelectedValue", async (selection?: {
+      sessionId?: string;
+      container?: { variablesReference?: number; expression?: string };
+      variable?: { evaluateName?: string; name?: string };
+      expression?: string;
+    }) => {
+      try {
+        const session = reverseSession();
+        if (selection?.sessionId !== session.id) return;
+        const memberPath = selection.variable?.evaluateName ?? selection.variable?.name;
+        const parentReference = selection.container?.variablesReference;
+        const watchParent = selection.container?.expression;
+        const target = parentReference || watchParent ? { parentReference, memberPath, watchParent }
+          : { watchExpression: selection.expression ?? memberPath };
+        const info = await session.customRequest("waveVcsDepositDebugValue", target) as {
+          path: string; value: string; pause: number; binding: string; kind: string; names: string[];
+        };
+        const value = await vscode.window.showInputBox({
+          title: "Deposit VCS Value · " + info.path, value: info.value,
+          prompt: "Enter the value to assign until the testbench writes it again.", ignoreFocusOut: true,
+          validateInput: text => {
+            const literal = text.trim();
+            if (info.kind === "real") return vcsDebugReal.test(literal) && Number.isFinite(Number(literal))
+              ? undefined : "Enter a finite real value.";
+            if (info.kind === "string") return vcsDebugString.test(literal) ? undefined : "Enter a double-quoted string literal.";
+            return vcsForceValue.test(literal) || info.names.includes(literal) ? undefined
+              : "Enter a Verilog integral literal or a declared enum name.";
+          },
+        });
+        if (value !== undefined && vscode.debug.activeDebugSession === session)
+          await session.customRequest("waveVcsDepositDebugValue", {
+            ...target, value: value.trim(), pause: info.pause, binding: info.binding,
+          });
       } catch (error) { report(error); }
     }),
     vscode.commands.registerCommand("waveWorkbench.vcsCaptureSelectedObject", async (selection?: {
@@ -1313,6 +1618,10 @@ export function createLiveDebugSession(
     vscode.commands.registerCommand("waveWorkbench.saveVcsWaveSignalList",
       (sourceId?: string) => vcsWaveSignalList("save", sourceId)),
     vscode.commands.registerCommand("waveWorkbench.captureVcsSourceSignal", captureVcsSourceSignal),
+    vscode.commands.registerCommand("waveWorkbench.changeVcsHdlValue", () => changeVcsHdlValue()),
+    vscode.commands.registerCommand("waveWorkbench.changeVcsSourceValue", () => changeVcsHdlValue(true)),
+    vscode.commands.registerCommand("waveWorkbench.findVcsHdlForces", () => findVcsHdlForces()),
+    vscode.commands.registerCommand("waveWorkbench.findVcsSourceForces", () => findVcsHdlForces(true)),
     ...(["captureVcsCollectionElements", "browseVcsCollectionElements"] as const).map(command =>
       vscode.commands.registerCommand("waveWorkbench." + command, async () => {
       try {
