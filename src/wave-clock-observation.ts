@@ -4,6 +4,7 @@ import { declaredSignalName, traceSignalScope, type VideTrace } from "./rtl-trac
 import { matchesObservedClockTrigger } from "./rtl-trace-candidates";
 import type { ObservedContext } from "./wave-analysis-observations";
 import type { applyClockSdc } from "./wave-clock-sdc";
+import { sampleClockTriState } from "./wave-clock-tristate";
 
 type ClockReport = ReturnType<typeof applyClockSdc>;
 export type ClockTrace = VideTrace & Pick<ObservedContext, "context">;
@@ -86,6 +87,7 @@ export function observeClockCrossings(
   const consistent = walk(false);
   const possible = walk(true);
   const observed = graph.nodes[anchor];
+  const triState = context && sampleClockTriState(trace, context, graph, anchor, operation);
   return {
     destination,
     observationTick: context?.tick,
@@ -100,7 +102,14 @@ export function observeClockCrossings(
       ...(observed.recordedWriter && { commitOrdinal: observed.recordedWriter.commitOrdinal }),
     },
     coverage: graph.coverage,
+    ...(triState && { triState: triState.evidence }),
     crossings: crossings.map(crossing => {
+      const sampledRoute = triState?.route(crossing.path);
+      if (sampledRoute) return {
+        ...crossing,
+        ...sampledRoute,
+        ...(sampledRoute.witness && { witness: [...sampledRoute.witness, points[anchor]] }),
+      };
       const found = consistent.endpoints.has(crossing.source) ? consistent : possible;
       let node = observed.initialSample || observed.sampleOnly ? undefined : found.endpoints.get(crossing.source);
       if (node === undefined) return { ...crossing, status: "unobserved" as const };

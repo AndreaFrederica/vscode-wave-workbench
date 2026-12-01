@@ -2587,6 +2587,18 @@ export function registerWaveCommands(
           possible: "Possible path with incomplete evidence",
           unobserved: "No path in the observed trace",
         };
+        const triStateStatus = {
+          released: "Tri-state net released",
+          singleDriver: "One active driver",
+          multipleDrivers: "Multiple active drivers",
+          opposedDrivers: "Opposing driver values",
+          strengthResolved: "Stronger drivers determine the value",
+          unknownDrive: "Unknown drive value",
+          ambiguousSameTick: "Multiple drive states fit the sample",
+          waveformMismatch: "Recording differs from inferred four-state resolution",
+        };
+        const triState = "triState" in observation ? observation.triState : undefined;
+        const strengthNames = ["highz", "weak", "pull", "strong", "supply"];
         const selected = await vscode.window.showQuickPick(observation.crossings.map(crossing => ({
           label: observation.heldAtClockEdge ? "Destination held at this clock edge" : status[crossing.status],
           description: source + " → " + (bit === undefined ? destination : destination + "[" + bit + "]"),
@@ -2597,6 +2609,22 @@ export function registerWaveCommands(
                 : observation.destinationPoint.sampling === "recordedSameValueWrite"
                   ? " · Same-value write recorded at " : " · Destination observed at ") + observation.destinationPoint.tick
               : "") +
+            (triState ? " · " + triStateStatus[triState.state] + " @" + triState.tick + " · " +
+              triState.signal + " = " + triState.value + " · " + triState.drivers.map(driver =>
+                driver.signal + (driver.possibleDrives
+                  ? " may drive " + driver.possibleDrives.join(" or ") : " drives " + driver.drive) +
+                (driver.strength ? " [" + driver.strength.map((rank, bit) => strengthNames[rank] + bit).join("/") + "]" : "") +
+                (driver.masked ? " (masked)" : "") +
+                (driver.observedPulse ? " · Pulse matched recorded net changes" : "") +
+                (driver.delay?.length
+                  ? (driver.delay[0].seeded ? " · Settled by " : " · Effective @") + driver.delay[0].effectiveTick +
+                    (driver.delay[0].pending
+                      ? ", pending " + driver.delay.map(lane => lane.pending?.value).join("") +
+                        " @" + driver.delay[0].pending.tick : "")
+                  : "")).join(", ") +
+              (triState.strengthModelOnly ? " · Drive strengths inferred from RTL" : "") +
+              (triState.timing && triState.state !== "ambiguousSameTick"
+                ? " · Same-tick state inferred from sampled value" : "") : "") +
             ("witness" in crossing && crossing.witness
               ? " · " + crossing.witness.map(point =>
                 point.signal + (point.bit === undefined ? "" : "[" + point.bit + "]") + " @" + point.tick).join(" → ")

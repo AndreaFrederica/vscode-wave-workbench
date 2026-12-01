@@ -8086,3 +8086,92 @@ VCS 录波沿用批次 797 的 `tb.window`。前期两组原版矩阵复验分�
 - [ ] **覆盖边界。** 整向量同值查询要求唯一的候选赋值覆盖整个目标。多个互不重叠的部分写入可逐位查询。三态端口跨域和原版的中间时间标记仍待对照。
 
 类型检查、构建、定向回归和空白检查通过。集中 Node 回归 345 项通过、534 项按夹具配置跳过，Chromium 44 项通过、9 项按夹具配置跳过。OpenTitan/Nova 对照及三项优先缺陷复验通过。证据见 `/tmp/ww-cdc-vector-932` 的 `vcs/final.jsonl`、`verilator/final.jsonl`、`vcs/active/`、`vcs/active-bus/`、`desktop/verified.json`、`held-desktop/verified.json`、`focused.log`、`node.log` 和 `playwright.log`。
+
+### 长期对齐批次 933
+
+- [x] **按目标采样时刻追踪三态跨域路径。** 对录波确认共用网线的双向端口，计算每个无延迟三态赋值的当前驱动值。命令 **Inspect Clock Crossing at Cursor** 和 MCP `wave_clock_domains` 支持标量、整向量和声明位。VCS FSDB 在 15 ns 仅保留右路，25 ns 总线释放时清空两路数据见证，35 ns 两路驱动 0/1 时保留两个可能来源，45 ns 两路同值时列出两路。55 ns 标量保持 1，仅剩左路，向量第 7 位正确对应左侧升序向量的第 0 位，第 6 位为高阻。65 ns 的采样槽内同时切换驱动，保留已有时序图证据和时间标记。
+- [x] **核对原版结构与实际录波。** Verdi nAnalyzer T-2022.06-SP2 将标量和向量的四条路径均识别为经过三态缓冲。原版 `fsdbreport` 的 24 项目标值、总线值及驱动输入对照全部一致。Verdi Temporal Flow 的采样寄存器活动扇入导出到 `bridge`，例如 55 ns 的总线标记为 54 ns。VNC 的 VS Code 命令在 25 ns 显示两路均释放，在 55 ns 显示单路同值采样及源码入口。
+- [x] **保留仿真器可见性差异。** Verilator 5.054 的这份 VCD 在 25 ns 记录 `0`、35 ns 记录 `1`，对应 VCS 的 `z`、`x`。MCP 和桌面保留录波值并标注其与四态驱动解析的差异。向量数据寄存器里的 `z` 在该 Verilator VCD 同样记录为 `0`。
+- [ ] **剩余覆盖。** 当前按稳定采样值估计驱动，支持直接双向网线及启用时驱动寄存器值的无延迟条件赋值。带延迟或强度的驱动、开关网络、同 tick 的求值次序，以及原版中间时间标记的对齐仍需核查。VIDE 测试确认显式延迟、显式强度和 wired-AND 排除在无延迟普通网线的标记之外。
+
+夹具为 `test/fixtures/trace/clock_tristate_observation_tb.sv`。VCS 使用 `-debug_access+all -kdb` 编译并用 `+fsdb+delta` 运行，Verilator 使用 `--timing --trace`，升序向量用 `-Wno-ASCRANGE` 保留原声明。分别将 `WAVE_TEST_VCS_CLOCK_TRISTATE_OBSERVATION` 和 `WAVE_TEST_VERILATOR_CLOCK_TRISTATE_OBSERVATION` 指向包含 `run.waveproj` 的录波目录。证据见 `/tmp/ww-cdc-tristate-933` 的 `vcs2/native/crossings.txt`、`vcs2/native.csv`、`vcs2/active/`、`native-compare.log`、两种仿真器的 `first.jsonl`、`desktop/25.json`、`desktop/55.json` 和 `vide-test-gcc14.log`。
+
+类型检查、构建和空白检查通过。集中回归通过 357 项 Node 和 44 项 Chromium，分别有 524 和 9 项按夹具配置跳过。35 项定向测试通过，覆盖 OpenTitan/Nova 和同 tick 毛刺、同 ID 重试、跨工作树归组三项优先缺陷。日志在同目录的 `node.log`、`playwright.log` 和 `focused.log`。
+
+### 长期对齐批次 934
+
+- [x] **三态跨域的驱动强度。** VIDE 按字面量的逻辑值后缀读取强度对，例如 `(weak1, strong0)` 对应 0 的 strong 和 1 的 weak。对无延迟的普通 `wire` 和 `tri` 网络，Workbench 逐位计算驱动强度，在 **Inspect Clock Crossing at Cursor** 和 MCP 保留驱动值、强度以及被遮蔽的来源。
+- [x] **原版和四态录波对照。** VCS T-2022.06-SP2 在 5 ns 的两位均由右侧决定，15 ns 的高位由左侧决定、低位由右侧决定，35 ns 的 `supply1` 遮蔽了左侧的 `x`，45 ns 两侧均释放。对原版 `fsdbreport` 校验了 15 项整向量和逐位结果。Verdi nAnalyzer 确认两条跨域路径均经过三态缓冲。Temporal Flow 在 15 ns 分别导出两位桥接信号，时间标记均为 14 ns。VNC 确认 VS Code 显示两路强度、被遮蔽的左路和右路见证，并跳到接收赋值。
+- [x] **Verilator 能力边界。** Verilator 5.054 在 5 ns 和 15 ns 分别记录 `11` 和 `01`，VCS 分别记录 `10` 和 `00`。Workbench 保留 VCD 值和 RTL 按强度推断的结果。35 ns 两种结果均为 `11`，Verilator 工程仍显示两路可能来源。
+- [ ] **剩余覆盖。** 带延迟的驱动、带衰减的开关网络、同 tick 求值顺序以及原版中间时间标记仍待对齐。
+
+带延迟驱动的 VCS 预检已复现 `#(2, 3, 4)` 的释放延迟和被滤掉的短脉冲。两侧使能在 15 ns 和 35 ns 均已关闭，桥接网仍分别保持 1 和 0，直到 17 ns 和 37 ns 才释放。Workbench 的基线返回历史路径候选。预检源码、原生录波导出和基线在 `/tmp/ww-cdc-delay-935`。
+
+夹具为 `test/fixtures/trace/clock_strength_observation_tb.sv`。分别将 `WAVE_TEST_VCS_CLOCK_STRENGTH_OBSERVATION` 和 `WAVE_TEST_VERILATOR_CLOCK_STRENGTH_OBSERVATION` 指向包含各自 `run.waveproj` 的目录。证据见 `/tmp/ww-cdc-strength-934` 的 `vcs/native.csv`、`vcs/native/crossings.txt`、`vcs/active-bit/`、`native-compare.log`、两种仿真器的 `final.jsonl`、`desktop/5.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归通过 360 项 Node、44 项 Chromium 和 256 项 VIDE IDE 测试，分别有 523、9 和 6 项跳过。38 项定向测试通过，覆盖既有 Trace X 强度分析、OpenTitan/Nova 和三项优先缺陷。完整日志为 `node.log`、`playwright.log` 和 `vide-ide-suite.log`。
+
+### 长期对齐批次 935
+
+- [x] **带延迟的三态跨域追踪。** VIDE 提供按模块时间精度换算的常量上升、下降和释放延迟。Workbench 用录波重建生效驱动和待生效事件，保留惯性延迟滤掉的短脉冲行为。在 VCS `#(2, 3, 4)` 夹具中，15 ns 左路仍驱动 1 并等待 17 ns 释放，35 ns 右路仍驱动 0 并等待 37 ns 释放，40–41 ns 的短使能脉冲不会影响 45 ns 的采样。VS Code 和 MCP 显示驱动生效时间及待释放事件。
+- [x] **真实 VCS、Verdi 和桌面验收。** 原生 `fsdbreport` 的 10 项核对通过，覆盖两种时间精度。模块改用 100 ps 精度后，`1.24ns` 和 `1.27` 按实际量化为 1.2 ns 和 1.3 ns。释放和采样发生在同一 tick 的两项保留原时序图候选。Verdi nAnalyzer 确认两条跨域结构路径，Temporal Flow 在 15 ns、35 ns 的总线标记为 17 ns 和 37 ns。VNC 确认 15 ns 的待释放事件及源码跳转。
+- [ ] **仿真器及证据边界。** Verilator 5.054 `--timing` 对此三态 `inout` 报错，并报告忽略第三个释放延迟。当前动态延迟表达式、混合零延迟及同 tick 求值次序仍待对齐。
+
+夹具为 `test/fixtures/trace/clock_delay_observation_tb.sv`，定向测试使用 `WAVE_TEST_VCS_CLOCK_DELAY_OBSERVATION` 指向录波工程。证据见 `/tmp/ww-cdc-delay-935` 的 `native-compare.log`、`vcs2/final.jsonl`、`vcs2/native/`、`vcs2/active/`、`fractional/final.jsonl`、`desktop/15.json` 和 `verilator/lint-delays.log`。
+
+集中回归通过 361 项 Node、44 项 Chromium 和 256 项 VIDE 测试，分别有 523、9 和 6 项跳过。修正分数延迟用例的初始 X 回放后，重新通过类型检查、构建和 39 项定向测试，覆盖跨域追踪、Trace X、OpenTitan/Nova 和三项优先缺陷。日志为 `node.log`、`playwright.log`、`vide-test.log` 和 `focused-final.log`。
+
+### 长期对齐批次 936
+
+- [x] **含零延迟的三态驱动。** 对 VCS `#(0, 0, 3)` 录波，Workbench 保留即时驱动、延迟释放、重叠驱动和对应的源寄存器。33 ns 记录两路冲突，右路在 35 ns 释放，左路继续驱动。
+- [x] **同 tick 的采样证据。** 15 ns 采到释放后的 `z`，49 ns 采到即时驱动的 `1`。当采样值只与一种驱动组合相符时，给出该组合和对应时刻。59 ns 的 `1` 同时符合右路为 `z` 和为 `1` 的两种组合，保留两路可能来源。分数延迟录波的 15 ns 和 35 ns 同刻释放也已核对。VNC 确认了 49 ns 的采样推断及 59 ns 的多个候选，并能跳到源文件。
+- [x] **原版对照。** 13 个采样点的值与原生 `fsdbreport` 一致。Verdi nAnalyzer 显示两条三态跨域路径。Temporal Flow 在采样时刻 15、33、49 ns 的桥接网时间标记分别为 15、32、46 ns。Workbench 同时保留自己的驱动生效时间。
+- [ ] **剩余覆盖。** Verilator 5.054 仍拒绝含延迟的三态 `inout`，并报告忽略第三个释放延迟。整向量在多个位同 tick 变化、多个操作数的求值次序以及动态延迟仍待对照。
+
+夹具为 `test/fixtures/trace/clock_zero_observation_tb.sv`。将 `WAVE_TEST_VCS_CLOCK_ZERO_OBSERVATION` 指向包含 `run.waveproj` 的录波目录。证据见 `/tmp/ww-cdc-zero-936` 的 `native-compare.log`、`vcs3/final.jsonl`、`vcs2/native/crossings.txt`、`vcs2/active/`、`desktop/49.json`、`desktop/59.json` 和 `verilator/lint.log`。
+
+集中回归通过 362 项 Node 和 44 项 Chromium，分别有 523 和 9 项按夹具配置跳过。补充多种驱动状态的显示后，类型检查、构建和 40 项定向复验通过，包含 OpenTitan/Nova、Trace X 和三项优先缺陷。日志为 `node.log`、`playwright.log` 和 `verified-focused.log`。
+
+### 长期对齐批次 937
+
+- [x] **整向量延迟事件。** 延迟连续赋值按完整目标向量调度和取消，逐位查询从同一个事件取值。VCS 在 15 ns 仍采到 `01`，Workbench 显示等待生效的 `10@16 ns`。17 ns 回溯到 13 ns 的源向量 `10`。26 ns 的两位同刻释放由采样到的 `zz` 约束。整向量及逐位合计 12 项与原生录波一致。
+- [x] **模拟器规则对照。** VCS T-2022.06-SP2 两组直接赋值探针的 34 次调度均符合按目标向量最低位选择延迟的行为。Workbench 在 FSDB 与 KDB 配对工程使用该回放规则并返回模型来源，其他设计采用 IEEE 向量规则。Verilator 5.054 的普通向量网线对照可运行，例如 `11→10` 在 30 ns 发起、32 ns 生效，VCS 同一探针在 33 ns 生效。Verilator 仍拒绝三态 `inout` 延迟夹具。
+- [x] **原版和桌面。** Verdi nAnalyzer 确认经过三态缓冲的结构路径。Temporal Flow 在 15、17、26 ns 查询中分别标记桥接网第 1 位的 16、16、26 ns。VS Code VNC 显示 15 ns 的整向量持有值和 16 ns 待生效值，并能跳转到接收赋值。
+- [ ] **剩余覆盖。** 多个操作数在同一 tick 改变时的求值顺序、动态延迟以及多个向量驱动同时竞争的原版验证仍待补。
+
+夹具为 `test/fixtures/trace/clock_vector_delay_tb.sv`，定向测试使用 `WAVE_TEST_VCS_CLOCK_VECTOR_DELAY`。证据位于 `/tmp/ww-cdc-vector-937`，含 `native-compare.log`、`vcs3/final.jsonl`、`vcs3/native/`、`vcs3/active/`、`desktop/15.json`、`verilator/lint.log` 和 `verilator-control/trace.vcd`。
+
+类型检查、构建和空白检查通过。集中回归通过 363 项 Node 和 44 项 Chromium，分别有 523 和 9 项按夹具配置跳过。41 项定向测试通过，含 OpenTitan/Nova、Trace X 和三项优先缺陷。日志为 `node.log`、`playwright.log` 和 `focused.log`。
+
+### 长期对齐批次 938
+
+- [x] **同 tick 多操作数变化。** 当所有可能的操作数更新顺序都产生相同的驱动转换时，Workbench 可继续回放延迟和跨域来源。VCS 用例中，两路选择信号同在 10 ns 接通，桥接网立即驱动 1。两路选择信号同在 16 ns 关闭，17 ns 仍采到 1，19 ns 释放。对于同在 10 ns 更新的数据和使能，可能出现额外的中间驱动值，Workbench 保留时序图中的可能来源。
+- [x] **录波及桌面对照。** 8 个采样点与原生 `fsdbreport` 一致。Verdi nAnalyzer 确认两条跨域路径。Temporal Flow 对 11 ns 和 17 ns 查询分别标记桥接网的 10 ns 和 19 ns。VNC 在 17 ns 显示 19 ns 待释放并跳到 RTL。Verilator 5.054 用 `-Wno-RISEFALLDLY` 运行同一模块后，在 16 ns 就将桥接网记为 0，17 ns 寄存器也采到 0。该版本明确报告忽略第三个延迟。
+- [ ] **剩余覆盖。** 当前四态回放可核对同一 tick 内最多六个各改变一次的操作数。需要区分具体求值顺序的历史事件、同一操作数的重复更新和动态延迟继续跟踪。
+
+夹具为 `test/fixtures/trace/clock_slot_observation_tb.sv`，用 `WAVE_TEST_VCS_CLOCK_OPERAND_SLOT` 设置录波工程目录。类型检查、构建和 42 项定向测试通过，含 OpenTitan/Nova、Trace X 和三项优先缺陷。证据见 `/tmp/ww-cdc-slot-938` 的 `native-compare.log`、`vcs2/report.jsonl`、`vcs2/native/`、`vcs2/active/`、`desktop/17.json`、`verilator/trace.vcd` 和 `focused.log`。
+
+### 长期对齐批次 939
+
+- [x] **同一操作数重复变化。** VCS 原生 FSDB 在 10 ns 保留 `data_q` 的 `0→1→0`。当所有可能的中间右值都需要正延迟、且时隙结束时右值回到已生效的值，Workbench 保留原驱动及来源。在 11 ns，正延迟接通的路径仍为 `z`，延迟释放的路径仍由 1 ns 开始驱动的 `high_q` 提供 `1`。
+- [x] **零延迟对照。** 同一脉冲使零延迟接通的桥接网在 10 ns 变为 `1`，并在 14 ns 释放。Workbench 保留 11 ns 的实际值和可能来源。Verilator 5.054 加 `-Wno-RISEFALLDLY` 后也采到 11 ns 的 `1`，其 VCD 在 13 ns 把网记录为 `0`，并且没有保存 `data_q` 的这两次变化。
+- [x] **原版和桌面对照。** 9 个采样点与原生 `fsdbreport` 一致。Verdi nAnalyzer 给出三条三态路径上的六组寄存器对。Temporal Flow 对 11 ns 查询给两条滤波路径标记 10 ns，给可见脉冲标记 14 ns。VNC 验证保持路径的历史来源和源码跳转。
+- [ ] **剩余覆盖。** 同刻顺序可能决定零延迟中间值时，仍需把运行事件或更强的录波顺序接入驱动回放。动态延迟继续跟踪。
+
+夹具为 `test/fixtures/trace/clock_repeat_observation_tb.sv`，回归使用 `WAVE_TEST_VCS_CLOCK_REPEATED_OPERAND`。类型检查、构建和 43 项定向测试通过，含 OpenTitan/Nova、Trace X 和三项优先缺陷。证据见 `/tmp/ww-cdc-repeat-939` 的 `vcs3/report.jsonl`、`vcs3/native.csv`、`vcs3/active/`、`native-compare.log`、`desktop/11.json` 和 `focused.log`。
+
+### 长期对齐批次 940
+
+- [x] **用 FSDB 网线事件核对零延迟脉冲。** 单驱动标量三态网的同一操作数在 10 ns 记录 `0→1→0`。Workbench 用有序网线变化排除与录波不一致的求值组合。11 ns 的采样保留 1 ns 的数据来源、10 ns 的生效时间和 14 ns 的待释放事件。17 ns 查询显示已在 14 ns 释放。VNC 确认 11 ns 的脉冲和时间显示，并跳到接收寄存器的 RTL。
+- [x] **关闭 delta 录制的对照。** 重跑同一 VCS 二进制后，FSDB 仍保留网线脉冲和 11 ns 的采样值，操作数仅有槽末值。Workbench 标出回放与录波不一致，保留结构候选。
+- [ ] **剩余覆盖。** 两路以上驱动或多个操作数改变时，需要更强的运行时证据来确定求值顺序。动态延迟继续跟踪。
+
+类型检查、构建和 44 项定向复验通过，含 OpenTitan/Nova、Trace X 和三项优先缺陷。带 delta 的原生录波及 Verdi 对照见批次 939。新增证据在 `/tmp/ww-cdc-pulse-940` 的 `report.jsonl`、`no-delta/native.csv`、`desktop/11.json` 和 `verified-focused.log`。
+
+### 长期对齐批次 941
+
+- [x] **变量延迟按调度时刻取值。** VIDE 将普通网线连续赋值的积分延迟信号和模块时间单位提供给 Workbench。VCS 实测 10 ns 接通时延迟为 4 ns，事件在 14 ns 生效。19 ns 关闭时延迟为 8 ns，事件在 27 ns 释放。11 ns 与 20 ns 更新延迟信号后，原事件仍按调度时的取值生效。Workbench 的 5 个采样点及待生效时间与原生 `fsdbreport` 一致。
+- [x] **原版和桌面。** Verdi nAnalyzer 确认一条经过三态缓冲的路径。Temporal Flow 在 12 ns、15 ns 和 24 ns 给桥接网标记 14 ns、14 ns 和 27 ns。VNC 确认 24 ns 的待释放时间及 RTL 跳转。Verilator 5.054 用 `--sched-zero-delay` 录得相同的接通及释放时间，其 VCD 将高阻记为 0。
+- [ ] **剩余覆盖。** Workbench 当期回放覆盖带明确模块时标的 VCS 单信号积分延迟。动态表达式、多项动态延迟、延迟值与调度同 tick 改变，以及 Verilator 回放仍待验证。
+
+夹具为 `test/fixtures/trace/clock_dynamic_observation_tb.sv`，回归使用 `WAVE_TEST_VCS_CLOCK_VARIABLE_DELAY`。类型检查、构建及 45 项定向测试通过，含 OpenTitan/Nova、Trace X 和三项优先缺陷。VIDE IDE 测试通过 256 项，另有 6 项跳过。证据见 `/tmp/ww-cdc-dynamic-941` 的 `native-compare.log`、`vcs2/report.jsonl`、`vcs2/active/`、`verilator/trace.vcd`、`desktop/24.json`、`focused.log` 和 `vide-test.log`。

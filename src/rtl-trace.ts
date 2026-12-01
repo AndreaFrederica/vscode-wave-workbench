@@ -80,6 +80,7 @@ export interface VideTrace {
     hasMoreHierarchicalModules?: true;
     instance?: string;
     signed?: boolean;
+    plainResolvedNet?: true;
     packedRange?: [number, number];
     packedDimensions?: [number, number][];
     packedDimensionCount?: number;
@@ -186,6 +187,9 @@ export interface VideTrace {
     triggerResolved?: boolean;
     latchProcess?: true;
     delayFreeContinuous?: true;
+    continuousDriveStrength?: [number, number];
+    continuousDelayFs?: [string, string, string];
+    continuousVariableDelay?: [signal: number, unitFs: string];
     initializationAtStart?: true;
     unresolvedControlOnly?: true;
     value?: AssignmentValue;

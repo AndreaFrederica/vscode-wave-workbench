@@ -189,6 +189,15 @@ function remapWaitPredicates(
   });
 }
 
+function remapVariableDelay(
+  delay: VideTrace["assignments"][number]["continuousVariableDelay"],
+  ids: ReadonlyMap<number, number>,
+): VideTrace["assignments"][number]["continuousVariableDelay"] {
+  if (!delay) return;
+  const signal = ids.get(delay[0]);
+  if (signal !== undefined) return [signal, delay[1]];
+}
+
 function componentKey(offset: number, component: number) {
   return offset + ":" + component;
 }
@@ -704,6 +713,7 @@ export async function expandInstanceTrace(
             mapping,
           ),
           value,
+          continuousVariableDelay: remapVariableDelay(assignment.continuousVariableDelay, mapping),
           wordRead: remapWordRead(assignment.wordRead, mapping),
           fieldRead: remapFieldRead(assignment.fieldRead, mapping),
           targetField: remapFieldRead(assignment.targetField, mapping),
@@ -1864,6 +1874,7 @@ async function bindGenerateAssignments(
         })),
         waitPredicates: remapWaitPredicates(assignment.waitPredicates, ids),
         value,
+        continuousVariableDelay: remapVariableDelay(assignment.continuousVariableDelay, ids),
         wordRead: remapWordRead(assignment.wordRead, ids, undefined, indices),
         fieldRead: remapFieldRead(assignment.fieldRead, ids),
         targetField: remapFieldRead(assignment.targetField, ids),
@@ -2722,6 +2733,7 @@ function bindHierarchicalOperands(
       targets,
       hierarchicalTargets,
       hasUnresolvedOperands: unresolved || assignment.hasUnresolvedOperands,
+      continuousVariableDelay: unresolved ? undefined : remapVariableDelay(assignment.continuousVariableDelay, localIds),
       unresolvedControlOnly: unresolved
         ? undefined
         : assignment.unresolvedControlOnly,

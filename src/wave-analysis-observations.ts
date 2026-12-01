@@ -1191,6 +1191,8 @@ export function createAnalysisObservations<V extends AnalysisView>(
                 : ("waveformChanges" as const),
             },
         mode: "observations" as const,
+        ...(design instanceof VerilatorDesign && { elaborationBackend: "verilator" as const }),
+        ...(design instanceof KdbSession && isFsdb(viewer.uri.fsPath) && { vcsFsdb: true as const }),
         sourceMatch: verification?.status ?? ("unverified" as const),
         sourceVerification: verification,
         ...(selectedTransition ? { selectedTransition } : {}),
