@@ -6186,8 +6186,9 @@ async function* planWaveformGroup(
           throw Error("Ordered condition changes on periodic strobe boundaries require Verdi nCompare.");
         return interrupted;
       });
+      let apertureStart = start;
       const clockWindows = (side: number, samples: ClockSamples | undefined, rule = rules[side]) =>
-        strobeWindows(rule, samples, scales[side], { start, end }, operation, conditions[side], interruptions[side]);
+        strobeWindows(rule, samples, scales[side], { start: apertureStart, end }, operation, conditions[side], interruptions[side]);
       let continuouslyEnabled = conditions.every(gates =>
         gates.length === 1 && gates[0].start === start && gates[0].end === end);
       let gateTransparent = false;
@@ -6201,7 +6202,7 @@ async function* planWaveformGroup(
       let apertureTiming = timing;
       let apertureShifts = [0n, 0n];
       let apertureOffset = offset;
-      let delayedPointReports: (TimeWindow & { advancesSecondary: boolean })[] | undefined;
+      let delayedPointReports: (TimeWindow & { advancesSecondary: boolean; goldenRead?: bigint })[] | undefined;
       let apertureFallback: TimeWindow | undefined;
       let clippedClockExhaustion: Omit<ConditionExhaustion, "pair"> | undefined;
       let rephasedApertures: ClockReplayWindow[] | undefined;
@@ -6209,6 +6210,7 @@ async function* planWaveformGroup(
       let independentlyGatedApertures: ClockReplayWindow[] | undefined;
       let secondaryHoldBoundary: { close: bigint; hold: bigint } | undefined;
       let retainedGoldenOpening: bigint | undefined;
+      let unpairedGoldenSample: bigint | undefined;
       let shiftedBoundary: {
         window?: ClockReplayWindow;
         seek?: bigint;
@@ -6472,9 +6474,44 @@ async function* planWaveformGroup(
           const lastFineGolden = fineGoldenEdges.at(-1);
           const fineGoldenExhausted = rephasedFineGolden && lastFineGolden! + delays[1] + fractionalShift <= end;
           const precedingGolden = edges[0].findLast(edge => edge < goldenSeek);
+          // The fine seek can pass the clock while the original shift still
+          // places the coarse seek in the preceding tick.
+          const secondarySeekLags = precedingGolden !== undefined &&
+            start < precedingGolden + fractionalShift &&
+            secondaryStart < floorToTick(precedingGolden - apertureOffset, candidateScale);
           const initialSeekExhaustion = rephasedFineGolden && finalGolden && !gateTransparent &&
-            precedingGolden !== undefined && goldenSeek > precedingGolden &&
-            start === precedingGolden + referenceScale && referenceScale <= fractionalShift;
+            precedingGolden !== undefined && goldenSeek === precedingGolden + referenceScale &&
+            (secondarySeekLags || start === goldenSeek && referenceScale <= fractionalShift);
+          const selectionOnGoldenEdge = !coarseGolden && selectedGolden[0] === goldenSeek && !gateTransparent;
+          const selectionInsideGoldenEdge = selectionOnGoldenEdge && start > goldenSeek;
+          const skippedSecondaryOpening = exactCoarseShift && selectionOnGoldenEdge &&
+            firstSecondaryEdge === goldenSeek && selectedGolden.length > secondaryEdges.length &&
+            precedingGolden !== undefined && precedingGolden + delays[1] === goldenSeek;
+          const retainedExactOpening = secondaryLeadsFineGolden && !gateTransparent &&
+            selectedGolden.length === 2 && secondaryEdges.length === 2 &&
+            firstSecondaryEdge + delays[1] === selectedGolden[0] && start < selectedGolden[0];
+          const lastSecondarySample = secondaryEdges.length ? secondaryEdges.at(-1)! + delays[1] : undefined;
+          if (apertureRules && exactCoarseShift && selectionInsideGoldenEdge &&
+              firstSecondaryEdge === goldenSeek && goldenSeek === edges[0][0] && common === 0n) {
+            // The first edge remains addressable throughout its golden tick.
+            // Rebuild the aperture when both gates also cover that seek.
+            const openings = await Promise.all(enable.openingBeforeSelection.map(read => read()));
+            if (openings.every(opening => opening <= goldenSeek)) {
+              apertureStart = goldenSeek;
+              conditions = [[{ start: apertureStart, end }], [{ start: apertureStart, end }]];
+            }
+          }
+          const pairedSecondaryTail = exactCoarseShift && apertureRules && !gateTransparent &&
+            selectedGolden.length === secondaryEdges.length + 1 && secondaryEdges.length >= 2 &&
+            firstSecondaryEdge === selectedGolden[0] &&
+            secondaryEdges.at(-1) === selectedGolden.at(-2) &&
+            secondaryEdges.at(-2)! + delays[1] === secondaryEdges.at(-1);
+          if (pairedSecondaryTail) {
+            // Keep the earlier apertures when the unpaired golden sample is
+            // reached. The exhaustion points to the last secondary sample.
+            unpairedGoldenSample = selectedGolden.at(-1)! + common;
+            clippedClockExhaustion = strobeExhaustion(1, lastSecondarySample!, end);
+          }
           const retainedSecondaryOpening = !coarseGolden && apertureOffset < 0n && !gateTransparent &&
             selectedGolden.length > 1 && selectedGolden[0] === firstSecondaryEdge &&
             firstSecondaryEdge > edges[1][0] &&
@@ -6615,9 +6652,17 @@ async function* planWaveformGroup(
               }
             }
           }
-          if (terminalSecondaryExhausted) {
+          if (skippedSecondaryOpening) {
+            clippedClockExhaustion = strobeExhaustion(1, firstSecondaryEdge + delays[1], end);
+            delayedPointReports = [];
+          } else if (terminalSecondaryExhausted) {
             clippedClockExhaustion = strobeExhaustion(1, secondaryStart + offset, end);
             delayedPointReports = [];
+          } else if (apertureRules && retainedExactOpening && holdWidth[1] > 0n) {
+            // The secondary strobe opens on the selected golden clock edge.
+            // Its own hold closes the difference before the next pair is read.
+            const opening = firstSecondaryEdge + delays[1];
+            delayedPointReports = [{ start: opening, end: min(end, opening + holdWidth[1]), advancesSecondary: false }];
           } else if (retainedSecondaryOpening && apertureRules) {
             const opening = floorToTick(selectedGolden[0] + delays[0] - setupWidth[0], candidateScale);
             const closing = firstSecondaryEdge + delays[1] + holdWidth[1];
@@ -6629,6 +6674,24 @@ async function* planWaveformGroup(
             delayedPointReports = secondaryHoldBoundary && selectedGolden[1] + delays[0] +
               secondaryHoldBoundary.hold > secondaryHoldBoundary.close
               ? [] : [{ start: sample, end: sample, advancesSecondary: false }];
+          } else if (apertureRules && selectionInsideGoldenEdge && exactCoarseShift &&
+              selectedGolden.length === 2 && secondaryEdges.length === 2 && firstSecondaryEdge === goldenSeek &&
+              lastSecondarySample !== undefined && end <= lastSecondarySample + holdWidth[1] &&
+              setupWidth[0] === setupWidth[1] && holdWidth[0] === holdWidth[1] && holdWidth[0] > 0n) {
+            // A sub-tick selection still shares the exact clock seek. Retain
+            // the last hold when the secondary aperture reaches the endpoint.
+            const firstGoldenSample = goldenSeek + delays[0];
+            const firstSecondarySample = firstSecondaryEdge + delays[1];
+            const lastGoldenEdge = selectedGolden.at(-1)!;
+            const goldenRead = lastGoldenEdge + delays[0];
+            const opening = floorToTick(lastGoldenEdge, candidateScale);
+            delayedPointReports = [];
+            if (floorToTick(firstGoldenSample, candidateScale) === goldenSeek &&
+                floorToTick(firstGoldenSample + holdWidth[0], candidateScale) === firstSecondarySample) {
+              delayedPointReports.push({ start: goldenSeek, end: goldenSeek, advancesSecondary: false });
+            }
+            delayedPointReports.push({ start: opening, end: min(end, floorToTick(goldenRead + holdWidth[0], candidateScale)),
+              goldenRead, advancesSecondary: false });
           } else if (pointRules || separated) {
             const advance = separated ? separatedWidth : 0n;
             const setup = separatedSetupOnly && separated ? separatedWidth : 0n;
@@ -6643,8 +6706,10 @@ async function* planWaveformGroup(
             const points = pointEdges.map((edge, index) => ({
               golden: floorToTick(edge + delays[0] - setup, candidateScale),
               secondary: (pairedSecondary?.[index] ?? edge) + delays[1] - setup,
+              goldenSample: edge + delays[0] - setup,
             })).filter(point => max(point.golden, point.secondary) <= end &&
-              (rephasedFineGolden || secondaryLeadsFineGolden || retainedSecondaryOpening ? point.golden :
+              (rephasedFineGolden ? point.goldenSample :
+                secondaryLeadsFineGolden || retainedSecondaryOpening ? point.golden :
                 positiveDelayedSecondary || seekOnGoldenTick ? point.secondary : min(point.golden, point.secondary)) +
                   advance >= start);
             delayedPointReports = points.flatMap((point, index) => {
@@ -6656,6 +6721,8 @@ async function* planWaveformGroup(
               return [{
                 start: max(point.golden, point.secondary),
                 end: min(end, (next ? min(next.golden, next.secondary) :
+                  initialSeekExhaustion && secondarySeekLags && retainedSecondary[1] !== undefined
+                    ? retainedSecondary[1] + delays[1] :
                   fineGoldenExhausted || exactFineGoldenExhausted || finalShiftedSample
                     ? point.golden : point.secondary) + advance),
                 advancesSecondary: point.golden > point.secondary,
@@ -7451,8 +7518,9 @@ async function* planWaveformGroup(
         const enabledPoints = retainedGoldenOpening === undefined ? left.enabled : [retainedGoldenOpening, ...left.enabled];
         for (const [index, point] of enabledPoints.entries()) {
           const opening = point - (index === 0 ? firstSetup : setup);
-          const previousClose = apertures.at(-1)?.end ?? start;
-          const from = max(start, opening);
+          if (point === unpairedGoldenSample) break;
+          const previousClose = apertures.at(-1)?.end ?? apertureStart;
+          const from = max(apertureStart, opening);
           const to = min(end, point + hold);
           if (from < to) {
             needsReplay ||= previousClose > from ||
@@ -7542,7 +7610,7 @@ async function* planWaveformGroup(
         multipleEnables: conditions.some(windows => windows.length > 1),
         sharedEnables, clockComparisonWindows, synchronizedAperture, clockReplayWindows, independentlyGatedApertures,
         delayedPointReports, apertureFallback, clippedClockExhaustion, apertureOffset,
-        earlierShiftedOpening, shiftedBoundary,
+        earlierShiftedOpening, shiftedBoundary, apertureStart,
         exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
         discarded, disjoint, disjointSampleTimes, filteredSide, shiftedWindows,
         skippedWindows, extendedStarts, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
@@ -7708,6 +7776,7 @@ async function* planWaveformGroup(
         const strobe = strobes?.[position];
         let clockComparisonWindows = nativePairLimit !== undefined
           ? strobe?.clockComparisonWindows : undefined;
+        const apertureStart = clockComparisonWindows && strobe ? strobe.apertureStart : windowStart;
         let clockReplayWindows = strobe?.clockReplayWindows;
         let delayedPointReports = strobe?.delayedPointReports;
         if (strobe?.apertureFallback && clockReplayWindows?.length) {
@@ -8237,7 +8306,7 @@ async function* planWaveformGroup(
           const reports = delayedPointReports;
           if (!reports.length) continue;
           const pointOffset = strobe.apertureOffset;
-          const leftTicks = reports.map(report => report.start / referenceScale);
+          const leftTicks = reports.map(report => (report.goldenRead ?? report.start) / referenceScale);
           const rightTicks = reports.map(report => (report.start - pointOffset) / candidateScale);
           const left = sampledValues(reference, leftSignal, leftTicks, 0, reports.length - 1, operation);
           const right = sampledValues(candidate, rightSignal, rightTicks, 0, reports.length - 1, operation);
@@ -8264,6 +8333,7 @@ async function* planWaveformGroup(
                 pair, ...windowIdentity, startFs: String(from), endFsExclusive: String(to),
                 candidateStartFs: String(report.start - pointOffset), candidateEndFsExclusive: String(report.end - pointOffset),
                 referenceTick: String(from / referenceScale), candidateTick: String((report.start - pointOffset) / candidateScale),
+                ...(report.goldenRead !== undefined && { referenceSampleFs: String(report.goldenRead) }),
                 referenceValue: a.value.value, candidateValue: b.value.value,
                 ...(report.end < report.start && { nativeCode: 510 as const }),
               });
@@ -10339,7 +10409,7 @@ async function* planWaveformGroup(
         const referenceEvents = physicalEvents(
           reference,
           leftSignal,
-          windowStart,
+          apertureStart,
           end,
           referenceScale,
           0n,
@@ -10349,7 +10419,7 @@ async function* planWaveformGroup(
         const right = physicalEvents(
           candidate,
           rightSignal,
-          replayCandidate ? min(start, candidateEnd) : start,
+          replayCandidate ? min(start, candidateEnd) : apertureStart,
           nativeTimeComparison && offset === 0n ? min(end, candidateEnd) : end,
           candidateScale,
           comparisonOffset,
@@ -10381,10 +10451,10 @@ async function* planWaveformGroup(
           const comparisonScales = { reference: referenceScale, candidate: candidateScale, offset: comparisonOffset };
           const replayAperture = clockReplayWindows && clockComparisonWindows && strobe?.synchronizedAperture;
           const edges = replayAperture
-            ? replayClockWindows(left, right, clockReplayWindows, start, comparisonScales,
+            ? replayClockWindows(left, right, clockReplayWindows, apertureStart, comparisonScales,
               options, orderedComparison, operation, replayAperture,
               Boolean(leftSignal.slice || rightSignal.slice || leftSignal.sourceWidth || rightSignal.sourceWidth))
-            : compareToleranceEdges(left, right, { start, end }, comparisonScales, options, orderedComparison,
+            : compareToleranceEdges(left, right, { start: clockComparisonWindows ? apertureStart : start, end }, comparisonScales, options, orderedComparison,
               operation, condition, orderedComparison && overlaps ? enable?.earlierOpeningSides : undefined,
               nativePairLimit !== undefined && !options.trigger && options.condition !== undefined && !enable?.exhausted,
               clockComparisonWindows && strobe?.synchronizedAperture?.setup ? strobe.synchronizedAperture : undefined);

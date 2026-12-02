@@ -9894,6 +9894,22 @@ VNC 从等价转调组打开候选接口源码第 9 行。类型检查、构建�
 
 - [x] **细时标基准的选区起点。** 分数正时移下，基准侧在首个已越过时钟沿后的录波 tick 启动查找时，可提前报告末次基准样点耗尽。负时移下，当粗时标待测窗能从选区起点所在的 tick 保留既有样点时，按该样点与首个基准窗口配对，并按待测 tick 闭合。
 - [x] **实录和桌面。** 576 条起点扫描由 570 条提升到全部匹配。两种 VCS FSDB 读法与 Verilator VCD 对起点扫描和扩展探针给出逐条一致的结果。VNC 核实保留基准 11 ns → 8 ns、待测 9 ns → 6 ns 的原版报告顺序，以及基准侧 11.5–12 ns 的 `533`。
-- [ ] **扩展范围。** 增加 180 条分数起点、时移及取样窗口探针，其中 164 条匹配。剩余 16 条继续按量化后的查找位置和终点耗尽核对。
+- [x] **扩展范围。** 本批 180 条分数起点、时移及取样窗口探针有 164 条匹配。剩余 16 条在批次 1131 修复。
 
 类型检查、构建和空白检查通过。2756 条既有规则全部复验通过，门控基础矩阵 192/192、正宽边界 42/42、零宽阈值 21/21。OpenTitan/Nova 集中回归 150 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-selection-threshold-1130-kwdh7B` 的 `*-all-verified.json`、`desktop/verified.json`、`desktop/mixed.png` 和 `regression-final.log`。
+
+### 长期对齐批次 1131
+
+- [x] **分数选区起点、精确时移与最后一个保持窗。** 细时标起点位于两个录波 tick 之间时，按各自的寻址精度保留首个匹配样点。跨过细时标时钟沿而粗侧仍处于前一 tick 时，保留粗侧关闭端点，并报告原版的 `533`。精确正时移使粗侧首个样点越过选区起点时，按粗侧录波坐标报告耗尽。两拍选区的最后保持窗保留原版的报告起点和实际取值时刻。
+- [x] **实录和桌面。** 180 条扩展探针全部匹配 Verdi。实际 VS Code 桌面用 +2.2 ns 时移和 5.15 ns 选区起点读取 VCS FSDB，显示基准 11 ns → 8 ns、待测 9 ns → 6 ns 的负宽度差异，以及基准侧 11.5–12 ns 的 `533`。
+- [x] **三拍选区。** 本批 36 条围绕首个时钟沿的正时移、取样偏移和选区终点探针有 29 条匹配。首拍保留和末拍耗尽的 7 条差异在批次 1132 修复。
+
+两种 VCS FSDB 读法和 Verilator VCD 的报告逐条一致。2756 条既有规则、576 条起点扫描、255 条门控规则和 180 条扩展探针均匹配 Verdi。类型检查、构建和空白检查通过。Node 集中回归包括 OpenTitan 多种子根因和 OpenTitan/Nova 原生事务关联，333 项通过、0 项失败、700 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-subtick-1131-q2WXMR` 的 `matrix-summary.json`、`longer-probes-new-independent-all-verified.json`、`desktop/verified.json`、`desktop/mixed.png` 和 `regression-final.log`。
+
+### 长期对齐批次 1132
+
+- [x] **首沿量化。** 精确正时移使两侧查找命中同一个首沿，且细时标的选区起点仍在该沿所在的录波 tick 内时，两侧门控都覆盖该时刻才按首沿重建窗口。保留首窗及后续已经配对的窗口。
+- [x] **末拍耗尽。** 待测侧末次采样越过结束点时，已配对的窗继续产生差异。末次基准沿无待测样点可配对时，从待测侧最后可用的样点报告 `533`。回归同时覆盖把选区延长到足以读到最后样点的情况。
+- [x] **实录和桌面。** 三拍选区的 36 条规则全部与 Verdi 一致。实际 VS Code 桌面从 VCS FSDB 读出基准 5 ns、待测 3 ns 的零宽差异，随后显示待测侧 6–10 ns 的 `533`。
+
+两种 VCS FSDB 读法和 Verilator VCD 各验证 3803 条规则，逐项与 Verdi 一致。类型检查、构建和空白检查通过。Node 集中回归通过 333 项，失败 0 项，700 项按夹具配置跳过。其中 OpenTitan/Nova 原生事务、OpenTitan 多种子根因以及同 tick 毛刺、同 ID 插入重试、跨工作树归组的三项优先回归通过。证据见 `/tmp/ww-ncompare-three-apertures-1132-fhBqGS` 中的 `matrix-summary.json`、`longer-probes-new-independent-all-verified.json`、`desktop/verified.json`、`desktop/mixed.png` 和 `regression-final.log`。
