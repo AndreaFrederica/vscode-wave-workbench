@@ -1845,6 +1845,82 @@ test("VCS clock crossing observations distinguish visible data and asynchronous 
   assert.ok(unsequenced.every(result => result.captureWrite === undefined));
 });
 
+const sharedCaptureMatching = process.env.WAVE_TEST_VCS_CLOCK_CAPTURE_MATCHING;
+test("VCS clock crossing observations isolate a write after an ambiguous capture", {
+  skip: !sharedCaptureMatching,
+}, () => {
+  const scope = "clock_capture_matching_tb.";
+  const observe = (changeOrder, bit) => ["wave_clock_domains", {
+    observation: { destination: scope + "sampled_q", tick: "14", changeOrder, bit },
+  }];
+  const read = mode => callTraceMcp(path.join(sharedCaptureMatching, mode), [
+    ["wave_open", { path: "run.waveproj" }],
+    observe(1), observe(2), observe(3), observe(1, 0), observe(2, 0),
+  ]).slice(1).map(result => result.observation);
+  const sequenced = read("sequence");
+  const unsequenced = read("no-sequence");
+  for (const reports of [sequenced, unsequenced])
+    assert.deepEqual(reports.map(result => result.destinationPoint.value), ["01", "10", "11", "1", "0"]);
+  for (const i of [0, 2, 3]) assert.equal(sequenced[i].captureWrite, undefined);
+  for (const i of [1, 4]) {
+    const result = sequenced[i];
+    assert.equal(result.captureWrite.clock, scope + "capture_b");
+    assert.equal(result.captureWrite.edge, "rising");
+    assert.deepEqual(result.captureWrite.waveformSequence, { clock: 7, destination: 9 });
+    assert.equal(result.captureWrite.location.range.start.line + 1, 15);
+    assert.deepEqual(result.crossings.filter(crossing => crossing.witness).map(crossing => crossing.source),
+      [scope + "right_q"]);
+  }
+  assert.ok(unsequenced.every(result => result.captureWrite === undefined));
+});
+
+const fourStateClockWave = process.env.WAVE_TEST_VCS_CLOCK_FOUR_STATE_WAVE;
+test("VCS clock crossing observations attribute four-state clock and reset transitions", {
+  skip: !fourStateClockWave,
+}, () => {
+  const scope = "clock_four_state_waveform_tb.";
+  const observe = (destination, count) => Array.from({ length: count }, (_, i) => [
+    "wave_clock_domains", { observation: { destination: scope + destination, tick: "14", changeOrder: i + 1 } },
+  ]);
+  const read = mode => callTraceMcp(path.join(fourStateClockWave, mode), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...observe("sampled_q", 5),
+    ...observe("dual_edge_q", 3),
+  ]).slice(1);
+  const sequenced = read("sequence");
+  const unsequenced = read("no-sequence");
+  assert.ok(sequenced[0].crossings.some(crossing => crossing.source === scope + "left_q" &&
+    crossing.to === scope + "capture_a:rising"));
+  for (const reports of [sequenced, unsequenced]) {
+    assert.deepEqual(reports.map(({ observation }) => observation.destinationPoint.value),
+      ["011", "110", "100", "001", "111", "011", "110", "100"]);
+  }
+  const expected = [
+    ["capture_a", "rising", 2, 4, 16],
+    ["capture_a", "rising", 14, 16, 16],
+    ["reset_n", "falling", 25, 27, 16],
+    ["reset_n", "falling", 29, 31, 15],
+    ["capture_b", "rising", 33, 35, 17],
+    ["capture_a", "rising", 2, 5, 18],
+    ["capture_a", "rising", 14, 17, 18],
+    ["capture_a", "falling", 37, 39, 18],
+  ];
+  for (const [i, [signal, edge, clock, destination, line]] of expected.entries()) {
+    const attribution = sequenced[i].observation.captureWrite;
+    assert.equal(attribution.clock, scope + signal);
+    assert.equal(attribution.edge, edge);
+    assert.deepEqual(attribution.waveformSequence, { clock, destination });
+    assert.equal(attribution.location.range.start.line + 1, line);
+    const unsequencedAttribution = unsequenced[i].observation.captureWrite;
+    if (i < 5) assert.equal(unsequencedAttribution, undefined);
+    else {
+      assert.equal(unsequencedAttribution.clock, attribution.clock);
+      assert.equal(unsequencedAttribution.edge, edge);
+      assert.equal(unsequencedAttribution.waveformSequence, undefined);
+    }
+  }
+});
+
 for (const [simulator, fixture, fourState] of [
   ["VCS", process.env.WAVE_TEST_VCS_CLOCK_TRISTATE_OBSERVATION, true],
   ["Verilator", process.env.WAVE_TEST_VERILATOR_CLOCK_TRISTATE_OBSERVATION, false],

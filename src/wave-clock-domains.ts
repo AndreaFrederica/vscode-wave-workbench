@@ -163,6 +163,21 @@ function singleBitGuard(guard: NonNullable<Assignment["guards"]>[number]) {
     return { signal: expression.args.args, high: !guard.takenWhenTrue };
 }
 
+function resetGuard(guard: NonNullable<Assignment["guards"]>[number], scalar: ReadonlySet<number>) {
+  const simple = singleBitGuard(guard);
+  if (simple) return simple;
+  const expression = guard.expression;
+  if (expression?.op !== "value" || expression.args.op !== "binary") return;
+  const [operator, left, right] = expression.args.args;
+  if (operator !== "equal" && operator !== "caseEqual") return;
+  const [input, constant] = left.op === "signal" ? [left, right] : [right, left];
+  if (input.op !== "signal" || !scalar.has(input.args)) return;
+  const bit = constant.op === "unsignedBit" || constant.op === "fillBit"
+    ? (constant.args ? "1" : "0")
+    : constant.op === "literal" ? constant.args[0] : undefined;
+  if (bit === "0" || bit === "1") return { signal: input.args, high: (bit === "1") === guard.takenWhenTrue };
+}
+
 function latchEnables(
   assignments: Assignment[],
   isScalar: (id: number) => boolean,
@@ -264,7 +279,7 @@ function directSample(
   const value = assignment.value;
   const guards = assignment.guards ?? [];
   const inReset = guards.some((guard) => {
-    const input = singleBitGuard(guard);
+    const input = resetGuard(guard, scalar);
     const event =
       input &&
       sensitivity(assignment).find(({ signal }) => signal === input.signal);
@@ -288,7 +303,7 @@ function directSample(
     assignment.targetElementIndex ||
     assignment.targetField ||
     guards.some((guard) => {
-      const input = singleBitGuard(guard);
+      const input = resetGuard(guard, scalar);
       return !input || !asynchronous?.has(input.signal);
     }) ||
     value?.op !== "signal" ||
@@ -656,21 +671,13 @@ export async function analyzeClockDomains(
         const key = processKey(assignment);
         const asynchronous =
           asynchronousByProcess.get(key) ?? new Set<number>();
-        for (const event of active)
-          for (const guard of assignment.guards ?? []) {
-            if (!guard.takenWhenTrue) continue;
-            const expression = guard.expression;
-            if (
-              (event.edge === "rising" &&
-                expression?.op === "signal" &&
-                expression.args === event.signal) ||
-              (event.edge === "falling" &&
-                expression?.op === "not" &&
-                expression.args.op === "signal" &&
-                expression.args.args === event.signal)
-            )
-              asynchronous.add(event.signal);
-          }
+        for (const guard of assignment.guards ?? []) {
+          if (!guard.takenWhenTrue) continue;
+          const input = resetGuard(guard, scalarSignals);
+          if (input && active.some(event => event.signal === input.signal &&
+              event.edge === (input.high ? "rising" : "falling")))
+            asynchronous.add(input.signal);
+        }
         if (asynchronous.size) asynchronousByProcess.set(key, asynchronous);
       }
       for (const assignment of trace.assignments) {

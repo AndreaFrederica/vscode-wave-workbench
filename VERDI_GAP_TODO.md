@@ -8560,3 +8560,96 @@ VIDE Release 构建、Workbench 类型检查和构建通过。141 项定向回�
 夹具为 `test/fixtures/trace/clock_async_waveform_tb.sv`。`WAVE_TEST_VCS_CLOCK_ASYNC_WAVE_ONLY` 指向含 `sequence` 和 `no-sequence` 的目录。MCP 响应、VNC、Verdi 和 Verilator 证据见 `/tmp/ww-cdc-async-wave-only-985-nMJowj` 的 `{sequence,no-sequence}/responses.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals-{14,24}.rc` 与 `verilator/trace.vcd`。
 
 类型检查、构建和 144 项定向回归通过，无跳过，涵盖 OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-async-wave-only-985-nMJowj/focused.log`。
+
+### 长期对齐批次 986
+
+- [x] **四态边沿与同 tick 写回。** CDC 归因复用 RTL Trace 的四态边沿判定。VCS 在 14 ns 记录五次 `sampled_q` 写回，依次追到 `capture_a` 的 `0→X`、`Z→1`，`reset_n` 的 `1→X`、`X→0`，以及 `capture_b` 的 `0→1`。`X→Z` 未产生额外捕获。双边沿过程还将 `1→Z` 匹配到下降沿写回。
+- [x] **异步复位分支。** 静态 CDC 识别与一位常量比较的复位条件，保留数据时钟域。本例 `reset_n === 1'b0` 在 `1→X` 的复位边沿走数据分支，在 `X→0` 时走复位赋值。VNC 选中第四次变化，显示 FSDB 序号 `29→31` 并跳到 RTL 第 15 行。
+- [x] **原版及仿真器对照。** 本机 Verdi Command Reference 的 Temporal Flow View → Trace Glitch 章节给出槽内毛刺的采集选项。使用同一 VCS FSDB 在 Verdi 导出 14 ns 活动扇入，包含两个捕获时钟和复位。逐次写回序号由 VCS FSDB 验证。去掉全局序号时，多信号归因保留不确定性，单一双边沿时钟仍可按各自完整变化计数匹配。Verilator 5.054 运行同一夹具时在 14 ns 的首次 `0→X` 等待处结束，VCD 未记录该边沿。
+- [ ] **剩余覆盖。** 多条可触发边沿与同一次可见写回无法唯一配对时仍需执行证据。复杂事件表达式和同值写回沿用既有能力限制。
+
+夹具为 `test/fixtures/trace/clock_four_state_waveform_tb.sv`。`WAVE_TEST_VCS_CLOCK_FOUR_STATE_WAVE` 指向含 `sequence` 和 `no-sequence` 的目录。证据见 `/tmp/ww-cdc-four-state-986-LuIqXs` 的 `{sequence,no-sequence}/responses.jsonl`、`sequence/sim.log`、`desktop/verified-bit-0.json`、`verdi/signals-14.rc` 和 `verilator/{sim.log,trace.vcd}`。
+
+类型检查、构建和 145 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。集中回归见 `/tmp/ww-cdc-four-state-986-LuIqXs/focused.log`。
+
+### 长期对齐批次 987
+
+- [x] **前次归因不唯一时定位后续写回。** 对同一过程中互斥的直接非阻塞赋值，用 FSDB 序号、分支条件和可确定的整向量右值建立边沿与写回的候选关系。一条边沿最多分配给一次可见写回。选中的写回只有在所有可行分配中都指向同一个边沿和赋值时才显示确认结果。
+- [x] **VCS 与桌面对照。** 14 ns 的三个可见值为 `01 → 10 → 11`。第一次的时钟与复位边沿均在写回前到达。旧版三次均保留候选。本轮第二次匹配 `capture_b` 上升沿，FSDB 序号 `7→9`，连接到 `right_q`。整向量与第 0 位查询一致，VNC 跳到 RTL 第 15 行。第一次和第三次仍保留候选。只录毛刺的 FSDB 保留三个值，三次均未确认边沿。
+- [x] **原版与 Verilator 对照。** Verdi Temporal Flow 导出的 14 ns 活动扇入包含两个时钟、复位和两路数据，逐次配对以有序 VCS FSDB 为证据。Verilator 5.054 夹具用整数时间步替代槽内等待，在 15、16、18 ns 依次得到同样的值。
+- [ ] **剩余覆盖。** 右值未知或在可能求值的区间内变化时仍保留该候选。组合事件存在未解析部分、同值提交、复杂的过程内调度及无法唯一匹配的写回仍需执行记录。
+
+夹具为 `test/fixtures/trace/clock_capture_matching_tb.sv`。`WAVE_TEST_VCS_CLOCK_CAPTURE_MATCHING` 指向含 `sequence` 和 `no-sequence` 的目录。证据见 `/tmp/ww-cdc-capture-matching-987-JUVDIu` 的 `sequence/before.jsonl`、`{sequence,no-sequence}/responses.jsonl`、`desktop/verified-bit-0.json`、`verdi/signals-14.rc` 和 `verilator/trace.vcd`。
+
+类型检查、构建和 146 项定向回归通过，无跳过，含 OpenTitan/Nova 和三项优先缺陷。边沿分配的唯一性判定与最多四次写回、四条边沿的 74,954 组穷举结果一致。见 `/tmp/ww-cdc-capture-matching-987-JUVDIu/focused.log` 与 `/tmp/ww-cdc-capture-matching-987-JUVDIu/matching-enumeration.log`。
+
+### 长期对齐批次 988
+
+- [x] **回归根因定位关联新增和移除的 RTL。** 对照本机《Regression Debug Automation User Guide》第 70 页的失败波形和设计变更工作流。基准与待测源码树均可访问时，报告将只存在于一侧的源码关联到该侧已追踪的驱动或条件。两个 VCS 构建将 `revision_logic` 从 `rtl/legacy_logic.sv` 替换为 `rtl/new_logic.sv`。种子 1 和 42 均在 2 ns 出现 `10 ↔ 01`，3 ns 的断言失败归为一组。两份记录都关联到这两个文件。旧版对相同源码位置返回 `sourceOrGitUnavailable`。
+- [x] **桌面和仿真器对照。** VNC 从失败条目的 *Open traced RTL changes* 分别直接打开两侧文件的第 2 行。Verilator 5.054 的基准运行到 6 ns 正常结束，待测在 3 ns 报同一断言失败。Verdi Temporal Flow 从两份 VCS FSDB 导出 2 ns 的信号视图。原生 DUTRCA 在校验配置时因缺少 `VERDI-APEX-RT` 许可停止。
+- [ ] **剩余覆盖。** 报告以当前提供的源码树为依据，断链或不可用目录保留证据缺口。文件移动仍表现为移除与新增两条，尚未验证原生 DUTRCA 的改名归并和排名。
+
+验收证据位于 `/tmp/ww-regression-added-rtl-988-XRBlor`，见 `regression.json`、`reference/rtl/`、`candidate/rtl/`、`baseline.json`、`reports.jsonl`、`desktop/verified.json`、`verdi/oracle.log`、`native-rda/oracle.log` 和两侧的 `verilator/sim.log`。
+
+类型检查、构建和空白检查通过。集中回归 105 项通过、497 项按夹具配置跳过，含 OpenTitan 双种子根因归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-added-rtl-988-XRBlor/regression.log`。
+
+### 长期对齐批次 989
+
+- [x] **同仓库工作树的 RTL 移动与编辑。** 回归使用两个 Git HEAD 的改名证据，核对当前两侧路径，再比较实际文件内容。真实 VCS 双种子用例将 `rtl/legacy_logic.sv` 移到 `rtl/new_logic.sv` 并修改赋值。Git 报告 68% 相似度，Workbench 将两笔失败关联到同一处 RTL 修改，VNC 从失败条目打开左右两侧并定位第 2 行。
+- [x] **纯移动和单侧追踪。** 无内容变化的移动保留路径对应关系。有一侧追踪证据时可复用 Git 对应关系。当前工作树重新创建旧文件后，保留相应的新增文件判断。
+- [x] **原版与仿真器对照。** Verilator 5.054 在待测侧于 3 ns 复现断言失败，基准在 6 ns 正常结束。原版 Verdi 导出了两边 2 ns 的 Temporal Flow 活动扇入。原生 DUTRCA 校验配置时未能签出 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 当前自动配对需要同一 Git 仓库下可读的提交级改名记录。独立仓库、未提交的移动以及 Git 无法检出的改名仍保留两侧各自的文件证据。原生 DUTRCA 的归并和排名仍待对照。
+
+验收证据在 `/tmp/ww-regression-rtl-renames-989-iJWTHO`，见 `reports.jsonl`、`desktop/verified.json`、`verdi/oracle.log`、`native-rda/oracle.log` 及两侧 `verilator/sim.log`。
+
+类型检查、构建和空白检查通过。集中回归 106 项通过，497 项按夹具配置跳过，包含 OpenTitan 双种子根因归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-rtl-renames-989-iJWTHO/regression.log`。
+
+### 长期对齐批次 990
+
+- [x] **独立归档的源码对应关系。** 每次候选运行可声明 `sourceFilePairs`。两个独立的 VCS 候选归档分别记录 `tb.sv` 和 `relocated_tb.sv` 第 7 行的同一断言失败。原先为两个失败组，声明路径后合为一组，原始路径仍可打开。两个候选分别修改了 `new_logic.sv` 和 `relocated_logic.sv`，根因汇总将共同改动归到基准 `legacy_logic.sv`，保留各次运行的真实候选路径。
+- [x] **桌面及仿真器对照。** VNC 从 `candidate-b` 的失败记录打开 `legacy_logic.sv` 和 `relocated_logic.sv` 对照，定位第 2 行。Verilator 5.054 在 3 ns 复现断言失败，Verdi 导出基准和候选的 2 ns Temporal Flow。原生 DUTRCA 许可仍未能签出。
+- [ ] **剩余覆盖。** 显式路径对应后的失败组仍按日志中的源码行号匹配。文件内行号偏移的归类和原生 DUTRCA 排名仍待对照。
+
+验收证据在 `/tmp/ww-regression-source-pairs-990-YsfNmF`，见 `regression.json`、`listing.jsonl`、`reports.jsonl`、`desktop/verified.json`、`verdi/oracle.log`、`native-rda/oracle.log` 和两侧 `verilator/sim.log`。
+
+类型检查、构建和空白检查通过。集中回归 107 项通过，497 项按夹具配置跳过，覆盖 OpenTitan 双种子根因归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-source-pairs-990-YsfNmF/regression.log`。
+
+### 长期对齐批次 991
+
+- [x] **配对源码的行号归组。** 对 `sourceFilePairs` 声明的文件，使用源码文本差异将候选侧未改动的行映射到基准侧。真实 VCS 候选分别在 `tb.sv:7` 和插入两行注释后的 `relocated_tb.sv:9` 报同一断言失败。现归为一个组，组内的共同 RTL 修改仍有两次运行支持。编辑区和超出文件的行保留候选位置。定向回归覆盖插入、删除、替换，以及分页保留原始行号。
+- [x] **桌面及仿真器对照。** VNC 从候选失败跳到 `relocated_tb.sv` 第 9 行，RTL 修改仍打开两侧文件的第 2 行。Verilator 5.054 在 3 ns 复现第 9 行断言失败。Verdi 导出两侧 2 ns 的 Temporal Flow，原生 DUTRCA 校验阶段仍未能签出 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 自动行号映射适用于已明确配对且可读取的源码。修改后语义等价的断言搬移仍需更强的对应证据。
+
+验收证据在 `/tmp/ww-regression-source-lines-991-4DxdCC`，见 `listing.jsonl`、`group.jsonl`、`desktop/source.json`、`desktop/verified.json`、`verdi/oracle.log`、`native-rda/oracle.log` 和 `candidate-b/verilator/sim.log`。
+
+类型检查、构建和空白检查通过。集中回归 108 项通过，497 项按夹具配置跳过，覆盖 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-source-lines-991-4DxdCC/regression.log`。
+
+### 长期对齐批次 992
+
+- [x] **相同相对路径的源码行号对齐。** 从 `referenceSourceRoot` 查找基准文件后，将候选未改动行映射到基准位置。真实 VCS 两次候选均报 `rtl/tb.sv`，分别在第 7 行和插入注释后的第 9 行。原先有两个失败组，本批合为同一组。两次运行的共同 RTL 修改仍可追踪。基准文件不可读时沿用按日志位置归组。
+- [x] **桌面及仿真器对照。** VNC 从候选失败定位原始第 9 行。Verilator 5.054 在 3 ns 复现该断言，Verdi 导出两侧 2 ns 的 Temporal Flow。原生 DUTRCA 仍缺少 `VERDI-APEX-RT` 许可证。
+- [ ] **剩余覆盖。** 行对齐仍依赖已知基准源码及未改动的文本。改写后语义等价的断言仍需要可核验的语义对应关系。
+
+验收证据在 `/tmp/ww-regression-same-path-lines-992-d0zl7p`，见 `before.jsonl`、`after.jsonl`、`group.jsonl`、`desktop/source.json`、`verdi/oracle.log`、`native-rda/oracle.log` 和 `candidate-b/verilator/sim.log`。
+
+类型检查、构建和空白检查通过。集中回归 108 项通过，497 项按夹具配置跳过，覆盖 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-same-path-lines-992-d0zl7p/regression.log`。
+
+### 长期对齐批次 993
+
+- [x] **Git 改名自动参与失败归组。** 同仓库工作树的提交级改名会用于确定基准路径，并由当前源码对齐未改动的行。真实 VCS 日志在 `tb.sv:7` 和 `relocated_tb.sv:9` 报同一断言，清单没有 `sourceFilePairs`。Git 报告该文件改名相似度 88%，两个失败组现合为一个。根因汇总仍找到两次运行共同的 RTL 赋值改动。
+- [x] **桌面及仿真器对照。** VNC 从候选失败打开 `relocated_tb.sv` 第 9 行，也能打开共同 RTL 改动的两侧源码。Verilator 5.054 在 3 ns 复现同一断言失败。Verdi 导出两侧 2 ns 的 Temporal Flow。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT` 许可。
+- [ ] **剩余覆盖。** 自动配对需要可读的 Git 改名记录和当前工作树路径一致。重建旧路径时保留独立记录。未提交或无法由 Git 识别的改名可用显式配对。
+
+验收证据在 `/tmp/ww-regression-git-groups-993-VJPc8Y`，见 `before.jsonl`、`after.jsonl`、`group.jsonl`、`desktop/source.json`、`verdi/oracle.log`、`native-rda/oracle.log` 和 `candidate-b/verilator/sim.log`。
+
+类型检查、构建和空白检查通过。集中回归 108 项通过，497 项按夹具配置跳过，覆盖 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-git-groups-993-VJPc8Y/regression.log`。
+
+### 长期对齐批次 994
+
+- [x] **按实际修改内容归组。** 改动区使用基准源码锚点、文本差异和区内行号。三份真实 VCS 日志的断言名称和失败时刻相同。第 7 行和第 8 行的相同断言改动现归为一组，另一份第 7 行的不同改动单独成组。两组的根因报告分别保留两次和一次运行的 RTL 证据。
+- [x] **桌面及仿真器对照。** VNC 从组列表的候选源码位置区分两组，并实测分别跳到原始第 8 行和第 7 行。Verilator 5.054 复现候选断言失败，Verdi 导出两侧 2 ns 的 Temporal Flow。原生 DUTRCA 需要 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 修改区归组依赖可读取的基准和候选源码。语义相同但文本不同的改写仍需可核验的等价证据。
+
+验收证据在 `/tmp/ww-regression-edited-sites-994-RRpjhx`，见 `before.jsonl`、`after.jsonl`、`groups.jsonl`、`desktop/verified.json`、`verdi/oracle.log`、`native-rda/oracle.log` 和 `candidate-c/verilator/sim.log`。
+
+类型检查、构建和空白检查通过。集中回归 109 项通过，497 项按夹具配置跳过，包含 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-edited-sites-994-RRpjhx/regression.log`。

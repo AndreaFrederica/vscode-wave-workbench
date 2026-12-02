@@ -1201,7 +1201,7 @@ function observedWaitCauses(
   return causes;
 }
 
-function matchesEdge(prior: string, next: string, edge: string | null) {
+export function matchesEdge(prior: string, next: string, edge: string | null) {
   const before = prior.toLowerCase();
   const after = next.toLowerCase();
   if (edge === "change" || edge === null) return before !== after;

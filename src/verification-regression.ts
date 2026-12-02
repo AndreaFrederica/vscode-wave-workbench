@@ -16,7 +16,9 @@ import { parseComparisonOptions, type ComparisonOptions } from "./wave-compare-p
 import { comparisonSettingsFor, nativeReportNeedsSample, type ComparisonResult, type createComparisonRunner } from "./wave-compare-run";
 import type { createComparisonTracer } from "./wave-divergence";
 import type { compareDutBoundary } from "./wave-dut-boundary";
-import { correlateRegressionChanges, mapRegressionSource, sourceWithinResolved } from "./regression-source-changes";
+import { correlateRegressionChanges, gitSourceRenames, mapGitRenameSourceLines,
+  mapRegressionSource, mapRegressionSourceLines, sourceWithinResolved,
+  type SourceFilePair, type SourceRename } from "./regression-source-changes";
 
 const referenceIssues = ["missingReferenceRun", "ambiguousReferenceRun", "unavailableReferenceWaveform"] as const;
 export type RegressionReferenceIssue = typeof referenceIssues[number];
@@ -42,6 +44,7 @@ interface RegressionRun {
   sourceRoot?: string;
   sourceWorkingDirectory?: string;
   sourcePathMappings?: Record<string, string>;
+  sourceFilePairs?: SourceFilePair[];
   traceFilelist?: string;
   rebuildUnavailable?: true;
   vcsDebug?: { program: string; cwd?: string; plusargs?: string[]; reverse?: boolean };
@@ -52,6 +55,7 @@ export type Group = {
   key: string;
   label: string;
   category?: "constraint" | "nullObject" | "assertion";
+  editedSource?: { run: string; file: string; line: number };
   failures: { run: string; file: string; event: VerificationEvent }[];
 };
 export type Triage = Awaited<ReturnType<typeof triageVerificationRegression>>;
@@ -205,7 +209,7 @@ export async function diagnoseRegressionFailure(
         reference: run.referenceSourcePathMappings ??
           (referenceProject === triage.reference ? triage.referenceSourcePathMappings : undefined),
         candidate: run.sourcePathMappings,
-      },
+      }, run.sourceFilePairs,
     );
     return { evidence, ...timing, coverage, selected, divergence, designChanges };
   } catch (error) {
@@ -250,6 +254,8 @@ export async function diagnoseRegressionGroup(
   const changes = new Map<string, {
     file: string;
     fingerprint: string;
+    fileChange?: "added" | "deleted";
+    rename?: SourceRename;
     reference: { start: number; count: number };
     reports: {
       run: string;
@@ -258,6 +264,7 @@ export async function diagnoseRegressionGroup(
       candidate: { start: number; count: number };
       paths: { reference: string; candidate: string };
       origins: string[];
+      rename?: SourceRename;
       instances: string[];
       dutLocation?: ReturnType<typeof dutLocation>;
     }[];
@@ -337,16 +344,19 @@ export async function diagnoseRegressionGroup(
         traceComplete: report.divergence.complete, traceIssues: report.divergence.issues,
         sourceCoverage, matchedChanges: matches.length,
       });
-      for (const { file, fingerprint, hunk, paths, evidence } of matches) {
+      for (const { file, fingerprint, hunk, paths, evidence, fileChange, rename } of matches) {
         // The reference anchor keeps identical changes at different source sites separate.
-        const key = JSON.stringify([file, hunk.reference.start, hunk.reference.count, fingerprint]);
-        const entry = changes.get(key) ?? { file, fingerprint, reference: hunk.reference, reports: [] };
+        const canonical = rename?.configured ? rename.reference : file;
+        const key = JSON.stringify([rename?.reference ?? file, canonical, hunk.reference.start, hunk.reference.count, fingerprint]);
+        const entry = changes.get(key) ?? { file: canonical, fingerprint, reference: hunk.reference, reports: [],
+          ...(fileChange && { fileChange }), ...(rename && !rename.configured && { rename }) };
         const instances = [...new Set(evidence.map(({ instance }) => instance))];
         const scope = run.dutScope ?? triage.dutScope;
         entry.reports.push({
           ...row, record: diagnosedRecord, candidate: hunk.candidate, paths,
           instances: instances.filter((instance): instance is string => instance !== undefined),
           origins: [...new Set(evidence.map(({ support }) => support))],
+          ...(rename?.configured && { rename }),
           dutLocation: dutLocation(scope, instances),
         });
         changes.set(key, entry);
@@ -550,6 +560,26 @@ export async function readRegressionManifest(
       return [resolve(from), file(to)];
     }));
   };
+  const sourceFilePairs = (value: unknown): SourceFilePair[] | undefined => {
+    if (value === undefined) return;
+    if (!Array.isArray(value)) throw Error("Specify sourceFilePairs as an array of reference and candidate paths.");
+    const path = (name: unknown) => {
+      if (typeof name !== "string" || /[\\:\0]/.test(name) ||
+          name.split("/").some(part => !part || part === "." || part === ".."))
+        throw Error("Source file pairs require checkout-relative paths with forward slashes.");
+      return name;
+    };
+    const pairs = value.map((pair) => {
+      const reference = path(pair?.reference);
+      const candidate = path(pair?.candidate);
+      if (reference === candidate) throw Error("Source file pairs require distinct paths.");
+      return { reference, candidate };
+    });
+    if (new Set(pairs.map(pair => pair.reference)).size !== pairs.length ||
+        new Set(pairs.map(pair => pair.candidate)).size !== pairs.length)
+      throw Error("Source file pairs must match each path at most once per side.");
+    return pairs;
+  };
   const optionalScope = (value: unknown) => {
     if (value === undefined) return;
     if (typeof value !== "string" || !value || value.includes("\0"))
@@ -606,6 +636,7 @@ export async function readRegressionManifest(
       sourceRoot: optionalFile(data.sourceRoot),
       sourceWorkingDirectory: optionalFile(data.sourceWorkingDirectory),
       sourcePathMappings: sourceMappings(data.sourcePathMappings),
+      sourceFilePairs: sourceFilePairs(data.sourceFilePairs),
       traceFilelist: optionalFile(data.traceFilelist),
       rebuildUnavailable: data.rebuildUnavailable,
       vcsDebug: vcsDebug(data.vcsDebug),
@@ -641,15 +672,36 @@ function classifyRegressionFailures(
   run: RegressionRun,
   eventsFile: string,
   findWorktree: ReturnType<typeof cachedWorktreeRoots>,
+  referenceRoot: string | undefined,
+  findRenames: (reference: string, candidate: string) => Promise<ReadonlyMap<string, SourceRename>>,
+  operation: AbortSignal,
 ) {
-  const sourceKeys = new Map<string, string>();
+  type SourceKey = string | [string, "reused" | "unmapped"];
+  type SourceIdentity = { path: SourceKey; mapLine?: Awaited<ReturnType<typeof mapRegressionSourceLines>>; local?: string };
+  const sourceKeys = new Map<string, SourceIdentity>();
+  const canonical = new Map(run.sourceFilePairs?.map(pair => [pair.candidate, pair.reference]));
+  const moved = new Set(canonical.values());
   return (event: VerificationEvent, accept: (group: GroupIdentity) => void) => {
     const label = failureLabel(event);
     const severity = event.severity?.replace(/^UVM_/, "");
     const category = event.diagnostic?.type ?? (event.kind === "assertion" ? "assertion" : undefined);
-    const classify = (sourceKey?: string) => {
-      const key = JSON.stringify([event.kind, event.path, event.result ?? severity, label, sourceKey, event.source?.line]);
-      accept({ key, label, category });
+    const classify = (source?: SourceIdentity) => {
+      let sourceKey = source?.path;
+      let line = event.source?.line;
+      let edit: { fingerprint: string; offset: number } | undefined;
+      if (source?.local && line && line > 0) {
+        const mapped = source.mapLine?.(line);
+        if (mapped === undefined) sourceKey = [source.local, "unmapped"];
+        else if (typeof mapped === "number") line = mapped;
+        else {
+          line = mapped.referenceStart;
+          edit = { fingerprint: mapped.fingerprint, offset: mapped.offset };
+        }
+      }
+      const key = JSON.stringify([event.kind, event.path, event.result ?? severity, label, sourceKey, line,
+        ...(edit ? [edit] : [])]);
+      const editedSource = edit && event.source && { run: run.name, ...event.source };
+      accept({ key, label, category, ...(editedSource && { editedSource }) });
     };
     const filename = event.source?.file;
     if (filename === undefined) return classify();
@@ -667,8 +719,28 @@ function classifyRegressionFailures(
             sourceRoot = await findWorktree(dirname(absolute));
         } else sourceRoot = fallback;
       }
-      const sourceKey = (sourceRoot && await sourceWithinResolved(sourceRoot, absolute)) ||
-        (run.sourceWorkingDirectory ? absolute : filename);
+      const within = sourceRoot && await sourceWithinResolved(sourceRoot, absolute);
+      const paired = within && canonical.get(within);
+      const path: SourceKey = paired || (within
+        ? moved.has(within) ? [within, "reused"] : within
+        : run.sourceWorkingDirectory ? absolute : filename);
+      const sourceKey: SourceIdentity = { path };
+      if (within && referenceRoot && (paired || !moved.has(within))) {
+        const mapLine = await mapRegressionSourceLines({
+          reference: resolve(referenceRoot, paired ?? within), candidate: absolute,
+        }, operation);
+        if (paired || mapLine) {
+          sourceKey.local = within;
+          sourceKey.mapLine = mapLine;
+        }
+      }
+      if (!sourceKey.mapLine && !paired && within && sourceRoot && referenceRoot && !moved.has(within)) {
+        const rename = (await findRenames(referenceRoot, sourceRoot)).get(within);
+        if (rename && !moved.has(rename.reference)) {
+          const mapLine = await mapGitRenameSourceLines({ reference: referenceRoot, candidate: sourceRoot }, rename, operation);
+          if (mapLine) Object.assign(sourceKey, { path: rename.reference, local: within, mapLine });
+        }
+      }
       sourceKeys.set(filename, sourceKey);
       classify(sourceKey);
     })();
@@ -739,6 +811,16 @@ async function scanRegression(
 ) {
   const manifest = await readRegressionManifest(filename, operation);
   const findWorktree = cachedWorktreeRoots();
+  const renameCache = new Map<string, Promise<ReadonlyMap<string, SourceRename>>>();
+  const findRenames = (reference: string, candidate: string) => {
+    const key = JSON.stringify([reference, candidate]);
+    const cached = renameCache.get(key);
+    if (cached) return cached;
+    const pending = gitSourceRenames({ reference, candidate }, operation)
+      .then(renames => new Map(renames.map(rename => [rename.candidate, rename])));
+    renameCache.set(key, pending);
+    return pending;
+  };
   const gaps = [];
   for (const run of manifest.runs) {
     operation.throwIfAborted();
@@ -751,7 +833,14 @@ async function scanRegression(
       continue;
     }
     try {
-      const result = await visitRun(run, eventsFile, classifyRegressionFailures(run, eventsFile, findWorktree),
+      const reference = run.reference ?? manifest.reference;
+      const referenceDirectory = reference && dirname(reference);
+      const referenceRoot = run.referenceSourceRoot ??
+        (reference === manifest.reference ? manifest.referenceSourceRoot : undefined) ??
+        (referenceDirectory && (await findWorktree(referenceDirectory) ??
+          (run.sourceFilePairs?.length ? referenceDirectory : undefined)));
+      const result = await visitRun(run, eventsFile,
+        classifyRegressionFailures(run, eventsFile, findWorktree, referenceRoot, findRenames, operation),
         (visitFailure, signal = operation, assertionRecords, textWindow) => readVerificationEvents(eventsFile, {
           scale: run.scale, backend, visitFailure, assertionRecords, textWindow,
           failuresOnly: true, limit: Infinity,

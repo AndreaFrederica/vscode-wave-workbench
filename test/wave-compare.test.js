@@ -5228,6 +5228,269 @@ test("regression grouping and change evidence accept aliased checkout roots", {
   assert.equal(report.matches[0].paths.candidate, path.join(roots.candidate, "rtl", "tb.sv"));
 });
 
+test("regression traces added and removed RTL while preserving unavailable source gaps", async t => {
+  const { pathToFileURL } = require("node:url");
+  const { correlateRegressionChanges } = require("../dist/regression-source-changes");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-whole-files-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const roots = {
+    reference: path.join(directory, "reference"),
+    candidate: path.join(directory, "candidate"),
+  };
+  await Promise.all(Object.values(roots).map(root => mkdir(root)));
+  const added = path.join(roots.candidate, "new", "datapath.sv");
+  const removed = path.join(roots.reference, "legacy.sv");
+  await mkdir(path.dirname(added));
+  await writeFile(added, "module datapath;\r\nendmodule");
+  await writeFile(removed, "module legacy;\nendmodule\n");
+  const site = (side, file, line) => ({
+    side,
+    location: { uri: pathToFileURL(file).href, range: { start: { line, character: 0 } } },
+  });
+  const missing = path.join(roots.candidate, "missing.sv");
+  const presentEvidence = [site("candidate", added, 1), site("reference", removed, 0)];
+  const sites = [...presentEvidence, site("reference", path.join(roots.reference, "new", "datapath.sv"), 1),
+    site("candidate", missing, 0)];
+  const report = await correlateRegressionChanges(roots, sites, operation());
+  assert.equal(report.comparedFiles, 2);
+  assert.deepEqual(report.issues, [{ file: "missing.sv", reason: "sourceOrGitUnavailable" }]);
+  const empty = { start: 0, count: 0 };
+  const whole = { start: 1, count: 2 };
+  assert.deepEqual(report.matches.map(({ file, fileChange, hunk, evidence }) => ({ file, fileChange, hunk, evidence })), [
+    { file: "new/datapath.sv", fileChange: "added", hunk: { reference: empty, candidate: whole },
+      evidence: [presentEvidence[0]] },
+    { file: "legacy.sv", fileChange: "deleted", hunk: { reference: whole, candidate: empty },
+      evidence: [presentEvidence[1]] },
+  ]);
+  const unavailable = await correlateRegressionChanges({ ...roots, reference: path.join(directory, "offline") },
+    [presentEvidence[0]], operation());
+  assert.deepEqual(unavailable.matches, []);
+  assert.deepEqual(unavailable.issues, [{ file: "new/datapath.sv", reason: "sourceOrGitUnavailable" }]);
+  if (process.platform !== "win32") {
+    await symlink(path.join(directory, "offline"), path.join(roots.reference, "new"), "dir");
+    const broken = await correlateRegressionChanges(roots, [presentEvidence[0]], operation());
+    assert.deepEqual(broken.issues, unavailable.issues);
+    assert.deepEqual(broken.matches, []);
+  }
+});
+
+test("regression compares moved RTL between linked worktrees at the actual source paths", async t => {
+  const { execFileSync } = require("node:child_process");
+  const { pathToFileURL } = require("node:url");
+  const { correlateRegressionChanges } = require("../dist/regression-source-changes");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-git-renames-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const roots = { reference: path.join(directory, "base"), candidate: path.join(directory, "next") };
+  const git = (root, ...args) => execFileSync("git", ["-C", root, "-c", "user.name=Regression Fixture",
+    "-c", "user.email=fixture@example.invalid", ...args], { stdio: "pipe" });
+  await mkdir(roots.reference);
+  git(roots.reference, "init", "-q");
+  const oldPath = "old datapath.sv";
+  const newPath = "new datapath.sv";
+  const changed = path.join(roots.reference, oldPath);
+  const unchanged = "module pipeline_unit(input logic data, output logic out);\n"
+    + "  logic [31:0] observed_a, observed_b, observed_c;\n";
+  await writeFile(changed, unchanged + "  assign out = data;\nendmodule\n");
+  await writeFile(path.join(roots.reference, "side.sv"), "module side(input clk);\nendmodule\n");
+  git(roots.reference, "add", ".");
+  git(roots.reference, "commit", "-qm", "Before move");
+  git(roots.reference, "worktree", "add", "-q", "--detach", roots.candidate);
+  git(roots.candidate, "mv", oldPath, newPath);
+  git(roots.candidate, "mv", "side.sv", "relocated.sv");
+  await writeFile(path.join(roots.candidate, newPath), unchanged + "  assign out = ~data;\nendmodule\n");
+  git(roots.candidate, "add", ".");
+  git(roots.candidate, "commit", "-qm", "Relocate RTL");
+  const site = (side, file, line) => ({
+    side,
+    location: { uri: pathToFileURL(path.join(roots[side], file)).href, range: { start: { line, character: 0 } } },
+  });
+  const evidence = [site("reference", oldPath, 2), site("candidate", newPath, 2)];
+  const pureMove = site("candidate", "relocated.sv", 0);
+  const report = await correlateRegressionChanges(roots, [...evidence, pureMove], operation());
+  assert.deepEqual(report.issues, []);
+  assert.equal(report.comparedFiles, 2);
+  assert.equal(report.matches.length, 1);
+  assert.deepEqual(report.matches[0].evidence, evidence);
+  assert.deepEqual(report.matches[0].paths, {
+    reference: path.join(roots.reference, oldPath), candidate: path.join(roots.candidate, newPath),
+  });
+  const { rename, hunk, fileChange } = report.matches[0];
+  assert.equal(rename.reference, oldPath);
+  assert.equal(rename.candidate, newPath);
+  assert.ok(rename.similarity >= 50 && rename.similarity < 100);
+  assert.deepEqual(hunk, { reference: { start: 3, count: 1 }, candidate: { start: 3, count: 1 } });
+  assert.equal(fileChange, undefined);
+  assert.deepEqual(report.renames.map(row => [row.candidate, row.changed]).sort(),
+    [[newPath, true], ["relocated.sv", false]]);
+  const candidateOnly = await correlateRegressionChanges(roots, [evidence[1]], operation());
+  assert.deepEqual(candidateOnly.matches[0].rename, rename);
+  assert.deepEqual(candidateOnly.matches[0].evidence, [evidence[1]]);
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const event = (side, file) => JSON.stringify({
+    kind: "assertion", path: "tb.check", result: "fail", attempt: "attempt",
+    source: { file: path.join(roots[side], file), line: 1 }, tick: "2", endTick: "2",
+  }) + "\n";
+  await writeFile(path.join(directory, "left.log"), event("reference", oldPath));
+  await writeFile(path.join(directory, "right.log"), event("candidate", newPath));
+  const manifest = path.join(directory, "regression.json");
+  await writeFile(manifest, JSON.stringify({ version: 1, reference: "base/run.waveproj", runs: [
+    { name: "left", sourceRoot: "base", events: "left.log", seed: "1" },
+    { name: "right", sourceRoot: "next", events: "right.log", seed: "2" },
+  ] }));
+  const summary = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(summary.groups.map(group => group.failureCount), [2]);
+  assert.equal(JSON.parse(summary.groups[0].key).at(-2), oldPath);
+  const index = await indexVerificationRegressionGroup(manifest, summary.groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 2, operation())).map(record => record.event.source.file),
+    [path.join(roots.reference, oldPath), path.join(roots.candidate, newPath)]);
+  await writeFile(path.join(roots.candidate, oldPath), unchanged);
+  const recreated = await correlateRegressionChanges(roots, [evidence[1]], operation());
+  assert.equal(recreated.renames, undefined);
+  assert.equal(recreated.matches[0].fileChange, "added");
+  const separated = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(separated.groups.map(group => group.failureCount), [1, 1]);
+});
+
+test("regression preserves archived file pairs through classification, paging and source correlation", async t => {
+  const { pathToFileURL } = require("node:url");
+  const { correlateRegressionChanges } = require("../dist/regression-source-changes");
+  const { indexVerificationRegressionGroup, readRegressionManifest, summarizeVerificationRegression } =
+    require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-archive-pair-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const roots = { reference: path.join(directory, "left"), candidate: path.join(directory, "right") };
+  await Promise.all(Object.values(roots).map(root => mkdir(root)));
+  const reference = "tb.sv";
+  const candidate = "moved.sv";
+  const oldFile = path.join(roots.reference, reference);
+  const newFile = path.join(roots.candidate, candidate);
+  const reused = path.join(roots.candidate, reference);
+  await writeFile(oldFile, "assign out = in;\n");
+  await writeFile(newFile, "assign out = ~in;\n");
+  await writeFile(reused, "assign out = other;\n");
+  const event = file => JSON.stringify({
+    kind: "assertion", path: "tb.check", result: "fail", attempt: "attempt",
+    source: { file, line: 1 }, tick: "2", endTick: "2",
+  }) + "\n";
+  await writeFile(path.join(directory, "left.log"), event(oldFile));
+  await writeFile(path.join(directory, "right.log"), event(newFile) + event(reused));
+  const filename = path.join(directory, "regression.json");
+  const sourceFilePairs = [{ reference, candidate }];
+  const manifest = {
+    version: 1, runs: [
+      { name: "left", sourceRoot: "left", events: "left.log", seed: "1" },
+      { name: "right", sourceRoot: "right", events: "right.log", seed: "2", sourceFilePairs },
+    ],
+  };
+  await writeFile(filename, JSON.stringify(manifest));
+  const summary = await summarizeVerificationRegression(filename, operation());
+  const full = await triageVerificationRegression(filename, operation());
+  assert.deepEqual(full.groups.map(({ key, failures }) => [key, failures.length]),
+    summary.groups.map(({ key, failureCount }) => [key, failureCount]));
+  assert.deepEqual(summary.groups.map(group => group.failureCount), [2, 1]);
+  const index = await indexVerificationRegressionGroup(filename, summary.groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 2, operation())).map(row => row.event.source.file), [oldFile, newFile]);
+  const site = (side, file) => ({
+    side, location: { uri: pathToFileURL(file).href, range: { start: { line: 0, character: 0 } } },
+  });
+  const sites = [site("reference", oldFile), site("candidate", newFile)];
+  const changed = await correlateRegressionChanges(roots, sites, operation(), undefined, sourceFilePairs);
+  assert.equal(changed.matches.length, 1);
+  assert.deepEqual(changed.matches[0].rename, { reference, candidate, configured: true });
+  assert.deepEqual(changed.matches[0].evidence, sites);
+  await rm(oldFile);
+  const missing = await correlateRegressionChanges(roots, sites, operation(), undefined, sourceFilePairs);
+  assert.deepEqual(missing.issues, [{ file: candidate, reason: "configuredSourcePairUnavailable" }]);
+  assert.deepEqual(missing.matches, []);
+  for (const pairs of [[{ reference: "../outside.sv", candidate }],
+    [...sourceFilePairs, { reference: "other.sv", candidate }]]) {
+    manifest.runs[1].sourceFilePairs = pairs;
+    await writeFile(filename, JSON.stringify(manifest));
+    await assert.rejects(readRegressionManifest(filename, operation()), /[Ss]ource file pairs/);
+  }
+});
+
+test("regression maps unchanged failure lines across edits in explicitly paired sources", async t => {
+  const { indexVerificationRegressionGroup, summarizeVerificationRegression } =
+    require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-archive-lines-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await Promise.all(["left", "right"].map(side => mkdir(path.join(directory, side))));
+  const reference = path.join(directory, "left", "tb.sv");
+  const candidate = path.join(directory, "right", "moved.sv");
+  await writeFile(reference, "module tb;\n  first_check();\n  unused();\n  second_check();\n  old_check();\nendmodule\n");
+  await writeFile(candidate, "// moved\nmodule tb;\n  first_check();\n  second_check();\n  new_check();\nendmodule\n");
+  const events = (file, lines) => lines.map(line => JSON.stringify({
+    kind: "assertion", path: "tb.check", result: "fail", attempt: String(line),
+    source: { file, line }, tick: "2", endTick: "2",
+  })).join("\n") + "\n";
+  await writeFile(path.join(directory, "left.log"), events(reference, [2, 4, 5]));
+  await writeFile(path.join(directory, "right.log"), events(candidate, [3, 4, 5, 12]));
+  const filename = path.join(directory, "regression.json");
+  await writeFile(filename, JSON.stringify({ version: 1, referenceSourceRoot: "left", runs: [
+    { name: "left", sourceRoot: "left", events: "left.log", seed: "1" },
+    { name: "right", sourceRoot: "right", events: "right.log", seed: "2",
+      sourceFilePairs: [{ reference: "tb.sv", candidate: "moved.sv" }] },
+  ] }));
+  const summary = await summarizeVerificationRegression(filename, operation());
+  assert.deepEqual(summary.groups.map(group => group.failureCount), [2, 2, 1, 1, 1]);
+  const full = await triageVerificationRegression(filename, operation());
+  assert.deepEqual(full.groups.map(({ key, failures }) => [key, failures.length]),
+    summary.groups.map(({ key, failureCount }) => [key, failureCount]));
+  for (const [index, expected] of [[0, [2, 3]], [1, [4, 4]]]) {
+    const group = await indexVerificationRegressionGroup(filename, summary.groups[index].key, operation());
+    assert.deepEqual((await group.page(0, 2, operation())).map(row => row.event.source.line), expected);
+  }
+  const samePath = path.join(directory, "right", "tb.sv");
+  await writeFile(samePath, await readFile(candidate));
+  await writeFile(path.join(directory, "right.log"), events(samePath, [3, 4, 5, 12]));
+  const manifest = JSON.parse(await readFile(filename, "utf8"));
+  delete manifest.runs[1].sourceFilePairs;
+  await writeFile(filename, JSON.stringify(manifest));
+  const implicit = await summarizeVerificationRegression(filename, operation());
+  assert.deepEqual(implicit.groups.map(group => group.failureCount), [2, 2, 1, 1, 1]);
+  const group = await indexVerificationRegressionGroup(filename, implicit.groups[0].key, operation());
+  assert.deepEqual((await group.page(0, 2, operation())).map(row => row.event.source.line), [2, 3]);
+  await rm(reference);
+  const missingReference = await summarizeVerificationRegression(filename, operation());
+  assert.deepEqual(missingReference.groups.map(group => group.failureCount), [2, 2, 1, 1, 1]);
+  assert.deepEqual(JSON.parse(missingReference.groups[1].key).slice(-2), ["tb.sv", 5]);
+});
+
+test("regression groups identical assertion edits across shifts and separates different edits", async t => {
+  const { indexVerificationRegressionGroup, summarizeVerificationRegression } =
+    require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-edited-lines-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "", "a", 3],
+    ["first", "", "b", 3],
+    ["different", "", "c", 3],
+    ["shifted", "// archive header\n", "b", 4],
+  ];
+  for (const [name, header, expression, line] of variants) {
+    await mkdir(path.join(directory, name));
+    const file = path.join(directory, name, "tb.sv");
+    await writeFile(file, header + "module tb;\n  logic a, b, c;\n  check: assert property (" + expression + ");\nendmodule\n");
+    await writeFile(path.join(directory, name + ".log"), JSON.stringify({
+      kind: "assertion", path: "tb.check", result: "fail", attempt: "attempt",
+      source: { file, line }, tick: "2", endTick: "2",
+    }) + "\n");
+  }
+  const filename = path.join(directory, "regression.json");
+  await writeFile(filename, JSON.stringify({
+    version: 1, referenceSourceRoot: "reference",
+    runs: variants.map(([name], seed) => ({ name, seed: String(seed), sourceRoot: name, events: name + ".log" })),
+  }));
+  const summary = await summarizeVerificationRegression(filename, operation());
+  assert.deepEqual(summary.groups.map(group => group.failureCount), [2, 1, 1]);
+  assert.equal(summary.groups[0].editedSource.run, "first");
+  const full = await triageVerificationRegression(filename, operation());
+  assert.deepEqual(full.groups.map(g => g.failures.map(f => f.run)), [["first", "shifted"], ["reference"], ["different"]]);
+  const index = await indexVerificationRegressionGroup(filename, summary.groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 2, operation())).map(f => f.event.source.line), [3, 4]);
+});
+
 test("regression remaps archived compiler paths for both failure groups and RTL evidence", async t => {
   const { pathToFileURL } = require("node:url");
   const { correlateRegressionChanges } = require("../dist/regression-source-changes");

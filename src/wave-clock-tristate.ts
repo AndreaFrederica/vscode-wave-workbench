@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { declaredSignalName, isDirectTracePort, traceSignalScope, type VideTrace } from "./rtl-trace";
-import { evaluateGuard, resolveTargetIndex } from "./rtl-trace-candidates";
+import { evaluateGuard, matchesEdge, resolveTargetIndex } from "./rtl-trace-candidates";
 import { evaluateTraceValue } from "./rtl-trace-values";
 import type { ClockTrace } from "./wave-clock-observation";
 import { replayClockDrive } from "./wave-clock-drive-delay";
@@ -214,11 +214,39 @@ function exclusiveCaptureBranches(a: Assignment, b: Assignment) {
       JSON.stringify(left.expression) === JSON.stringify(right.expression)));
 }
 
+function uniqueCaptureSource(windows: readonly ReadonlyMap<number, CaptureSource[]>[]) {
+  const selected = windows.length - 1;
+  const assigned = new Map<number, number>();
+  function assign(write: number, visited: Set<number>, excludedSelectedEdge?: number): boolean {
+    for (const edge of windows[write].keys()) {
+      if ((write === selected && edge === excludedSelectedEdge) || visited.has(edge)) continue;
+      visited.add(edge);
+      const previous = assigned.get(edge);
+      if (previous !== undefined && !assign(previous, visited, excludedSelectedEdge)) continue;
+      assigned.set(edge, write);
+      return true;
+    }
+    return false;
+  }
+  for (let write = 0; write <= selected; write++) {
+    if (!assign(write, new Set())) return;
+  }
+  const edge = [...assigned].find(([, write]) => write === selected)![0];
+  const sources = windows[selected].get(edge)!;
+  if (sources.length !== 1) return;
+  // Removing the selected edge from the matching lets an augmenting path
+  // find any alternative allocation for the selected write.
+  assigned.delete(edge);
+  if (assign(selected, new Set(), edge)) return;
+  return { edge, writer: sources[0].writer };
+}
+
 function orderedCaptureEdge(
   writers: readonly Assignment[], observations: ReadonlyMap<number, Observation>,
   tick: string, captures: Observation["history"], selected: number,
   guards: ReadonlyMap<Assignment, boolean | undefined>,
   mayWriteBit: (writer: Assignment, sampleOperand?: OperandSample) => boolean | undefined,
+  target: number, fullDestination: boolean,
 ) {
   if (!writers.length) return;
   const clocks = new Map<number, Map<CaptureEdge["edge"], CaptureSource[]>>();
@@ -254,9 +282,10 @@ function orderedCaptureEdge(
   let globalSequence = ordered(captures);
   for (const [signal, triggerEdges] of clocks) {
     const clock = observations.get(signal);
-    if (!clock || clock.width !== 1 || clock.projected || clock.historyTruncated) return;
+    if (!clock || clock.width !== 1 || clock.projected || clock.historyTruncated ||
+        clock.historyLimitedToTransition) return;
     let prior = (clock.history.findLast(event => BigInt(event.tick) < boundary) ?? clock.initial)?.value;
-    if (prior !== "0" && prior !== "1") return;
+    if (!prior || !/^[01xz]$/.test(prior)) return;
     const events = clock.history.filter(event => event.tick === tick);
     if (events.length) {
       const id = events[0].recordedEvent?.id;
@@ -265,10 +294,10 @@ function orderedCaptureEdge(
       recorded.push(...events);
     }
     for (const { value, recordedEvent } of events) {
-      if (value !== "0" && value !== "1") return;
-      const edge = value === "1" ? "rising" : "falling";
-      const capture = triggerEdges.get(edge);
-      if (value !== prior && capture) edges.push({ signal, edge, sources: capture, recordedEvent });
+      if (!value || !/^[01xz]$/.test(value)) return;
+      for (const [edge, sources] of triggerEdges) {
+        if (matchesEdge(prior, value, edge)) edges.push({ signal, edge, sources, recordedEvent });
+      }
       prior = value;
     }
   }
@@ -279,13 +308,13 @@ function orderedCaptureEdge(
     const sequenceOwners = new Map(recorded.map(({ recordedEvent }) => [recordedEvent!.sequence, recordedEvent!.id]));
     let conflictingOperandSequence = false;
     const qualifierWaveform: (WaveformQualification & { signal: number })[] = [];
-    const eligibleAt = (event: typeof edges[number], cutoff: number) => {
+    const eligibleAt = (event: typeof edges[number], cutoff: number, expected?: string) => {
       const sequence = event.recordedEvent!.sequence;
       const sampleOrdered = (observation: Observation | undefined, atTrigger: boolean) => {
+        if (observation?.historyLimitedToTransition) return;
         const stable = stableSample(observation, tick);
         if (stable || !observation || !observation.recordedSignal || observation.recordedSignal.text ||
-            observation.projected || observation.real || observation.historyTruncated ||
-            observation.historyLimitedToTransition)
+            observation.projected || observation.real || observation.historyTruncated)
           return stable;
         const slot = observation.history.filter(event => event.tick === tick);
         const id = slot[0]?.recordedEvent?.id;
@@ -324,28 +353,34 @@ function orderedCaptureEdge(
           if (qualifies !== 1) return false;
         }
         const enabled = guards.get(writer) === true || stableCaptureGuard(writer, observations, tick, sampleOperand) !== false;
-        return enabled && mayWriteBit(writer, sampleOperand) !== false;
+        if (!enabled || mayWriteBit(writer, sampleOperand) === false) return false;
+        if (!expected || !writer.value || !fullClockWrite(writer, target)) return true;
+        const computed = evaluateTraceValue(writer.value, expected.length, id => {
+          const observation = observations.get(id);
+          const sample = sampleOperand(observation, tick);
+          return observation && sample && { bits: sample.bits, width: observation.width,
+            range: observation.range, signed: observation.signed };
+        });
+        return !computed || !/^[01]+$/.test(computed.bits) || computed.bits === expected;
       });
     };
     const destination = captures[selected].recordedEvent!.sequence;
     if (sharedProcess) {
-      // An earlier write can consume an edge even when additional branches
-      // become possible before a later write. Count each edge only once.
-      const windows = captures.slice(0, selected + 1).map(({ recordedEvent }) =>
-        edges.flatMap(event => {
-          if (event.recordedEvent!.sequence >= recordedEvent!.sequence) return [];
-          const sources = eligibleAt(event, recordedEvent!.sequence);
-          return sources.length ? [{ event, sources }] : [];
-        }));
-      const prior = new Set(windows[selected - 1]?.map(({ event }) => event));
-      const current = windows[selected];
-      const fresh = current.filter(({ event }) => !prior.has(event));
-      if (conflictingOperandSequence || prior.size !== selected || current.length !== selected + 1 ||
-          windows.slice(0, selected).some((window, index) => window.length < index + 1) ||
-          fresh.length !== 1 || fresh[0].sources.length !== 1) return;
-      const [{ event, sources: [{ writer }] }] = fresh;
-      return { signal: event.signal, edge: event.edge, order: selected + 1, writer,
-        waveformSequence: { clock: event.recordedEvent!.sequence, destination }, qualifierWaveform };
+      const windows = captures.slice(0, selected + 1).map(({ value, recordedEvent }) => {
+        const candidates = new Map<number, CaptureSource[]>();
+        const expected = fullDestination && value && /^[01]+$/.test(value) ? value : undefined;
+        for (const [index, event] of edges.entries()) {
+          if (event.recordedEvent!.sequence >= recordedEvent!.sequence) break;
+          const sources = eligibleAt(event, recordedEvent!.sequence, expected);
+          if (sources.length) candidates.set(index, sources);
+        }
+        return candidates;
+      });
+      const match = !conflictingOperandSequence && uniqueCaptureSource(windows);
+      if (!match) return;
+      const { signal, edge, recordedEvent } = edges[match.edge];
+      return { signal, edge, order: selected + 1, writer: match.writer,
+        waveformSequence: { clock: recordedEvent!.sequence, destination }, qualifierWaveform };
     }
     const enabledEdges = edges.filter(event => eligibleAt(event, Number.POSITIVE_INFINITY).length);
     const possibleEdges = conflictingOperandSequence ? edges : enabledEdges;
@@ -478,11 +513,15 @@ export function clockCaptureWrite(trace: ClockTrace, context: Context, sample: G
       return lanes && bit >= Math.min(...lanes) && bit <= Math.max(...lanes);
     };
     possible = possible.filter(writer => mayWriteBit(writer) !== false);
-  } else if (writers.length < 2) return;
+  } else if (writers.length === 1) {
+    const triggers = writers[0].inputs.filter(input => input.kind === "trigger");
+    if (triggers.length < 2 && !triggers.some(trigger => trigger.edge === "either")) return;
+  }
   if (possible.some(writer => !directClockWrite(writer, trace.root) || writer.caseEntries?.length)) return;
   const slot = clockCaptureSlot(trace, context, sample, partial);
   if (!slot) return;
-  const edge = orderedCaptureEdge(possible, observations, sample.tick, slot.events, slot.selected, guards, mayWriteBit);
+  const edge = orderedCaptureEdge(possible, observations, sample.tick, slot.events, slot.selected, guards, mayWriteBit,
+    trace.root, !partial);
   if (!edge) return;
   const bus = clockCaptureBus(edge.writer, trace.root);
   if (!edge.waveformSequence && (partial || bus === undefined ||

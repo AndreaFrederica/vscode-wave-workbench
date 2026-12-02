@@ -2860,10 +2860,13 @@ export function registerWaveCommands(
           grouped.groups.map((group) => ({
             label: group.label,
             description: group.failureCount + " failures" + (group.category ? " · " + group.category : ""),
+            detail: group.editedSource && group.editedSource.run + " · " +
+              group.editedSource.file + ":" + group.editedSource.line,
             group,
           })),
           {
             title: "Regression failures",
+            matchOnDetail: true,
             placeHolder: grouped.gaps.length
               ? grouped.gaps.length + " evidence gaps"
               : "Select a failure group",
@@ -3097,7 +3100,10 @@ export function registerWaveCommands(
           const match = await vscode.window.showQuickPick(
             report.designChanges.matches.map((change) => ({
               label: change.file,
-              description: "Line " + Math.max(1, change.hunk.candidate.start),
+              description: change.fileChange === "added" ? "Added source"
+                : change.fileChange === "deleted" ? "Removed source"
+                : change.rename ? "Moved from " + change.rename.reference
+                : "Line " + Math.max(1, change.hunk.candidate.start),
               detail: change.evidence.every(({ support }) => support === "unobservedOperand")
                 ? "Static driver of an unsampled operand"
                 : "Driver or guard in the temporal trace",
@@ -3106,7 +3112,15 @@ export function registerWaveCommands(
             { title: "Traced RTL changes", matchOnDescription: true },
           );
           if (match) {
-            const { paths, hunk, file } = match.change;
+            const { paths, hunk, file, fileChange, evidence } = match.change;
+            if (fileChange) {
+              const side = fileChange === "added" ? "candidate" : "reference";
+              const point = evidence.find(site => site.side === side)?.location.range.start;
+              const document = await vscode.workspace.openTextDocument(paths[side]);
+              const selection = point && new vscode.Range(point.line, point.character, point.line, point.character);
+              await vscode.window.showTextDocument(document, { selection });
+              return;
+            }
             const line = Math.max(0, hunk.candidate.start - 1);
             await vscode.commands.executeCommand("vscode.diff",
               vscode.Uri.file(paths.reference), vscode.Uri.file(paths.candidate),
