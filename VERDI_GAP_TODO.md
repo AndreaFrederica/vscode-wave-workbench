@@ -10093,3 +10093,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [ ] **剩余 FSDB 边界。** accepted/disabled 的独立状态、property 子序列和局部变量仍需更完整的原生数据库夹具。当前入口对文本/VPI/FSDB 统一使用可读取的 `VerificationEvent` 字段，原生数据库没有字段时保留 unknown。
 
 类型检查、构建和空白检查通过。Node 集中回归上一批通过 388 项，失败 0 项，按夹具配置跳过 680 项。证据见 `/tmp/ww-log-track-1152-SR3lE3` 的 `regression-final.log`、`assertion-summary.json` 和本批 Assertion 汇总测试。
+
+### 长期对齐批次 1155
+
+- [x] **Assertion 源码回退。** 原生 FSDB attempt 没有 source 字段时，Assertion attempt 选择会用附加 VCS KDB 按 assertion path 解析 declaration。解析成功后打开 assertion 声明位置，解析失败仍保留波形和 attempt 信息。
+- [x] **真实 KDB 对照。** 对 `verification_timeline_tb.long_check` 使用本机 VCS `simv.daidir`，`wave_source` 返回 `probe.sv:22`，其余 property 通过同一索引可定位。该路径与原生 FSDB 的 12 个 attempt 汇总共用同一 assertion path。
+- [ ] **剩余源信息。** 原生 FSDB 的 property 表达式、局部变量和子序列仍没有通过当前接口暴露。KDB 回退只提供 declaration/definition 位置。
+
+类型检查、构建和空白检查通过。证据见 `/tmp/ww-verdi-sva.34a5tN/source-assertion.ndjson`、`fsdb-assertion-summary.json` 和 `verdi/statistics.txt`。

@@ -295,6 +295,7 @@ export function activate(context: vscode.ExtensionContext) {
     openWaveform: files.openWaveform,
     openRecent: files.openRecent,
     openProject: files.openProject,
+    openKdbSource: source.openKdbSource,
     saveActiveProject: files.saveActiveProject,
     applyDebugLayout: source.applyDebugLayout,
     chooseClipExport: clips.chooseClipExport,

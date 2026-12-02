@@ -148,6 +148,7 @@ export function registerWaveCommands(
     clockDomains,
     decodeWindow,
     openVcsFailure,
+    openKdbSource,
   }: {
     context: vscode.ExtensionContext;
     getCurrent: GetViewer;
@@ -194,6 +195,7 @@ export function registerWaveCommands(
     ) => Promise<ReturnType<typeof applyClockSdc>>;
     decodeWindow: ReturnType<typeof createWaveDecoders>["decodeWindow"];
     openVcsFailure: (path: string, run: string, record: number, operation: AbortSignal) => Promise<unknown>;
+    openKdbSource: ReturnType<typeof createWaveSourceNavigation>["openKdbSource"];
   },
 ) {
   const transactionSelections = new vscode.EventEmitter<TransactionSelection>();
@@ -4211,6 +4213,12 @@ export function registerWaveCommands(
         await vscode.window.showTextDocument(document, {
           selection: new vscode.Range(position, position),
         });
+      } else if (event.kind === "assertion" && viewer.kdb) {
+        try {
+          await openKdbSource(viewer, event.path, "declaration");
+        } catch {
+          // A native FSDB may omit a source location and the attached KDB may not index assertions.
+        }
       }
       if (event.result === "fail" && inWaveform && event.signals?.length) {
         const signal = await vscode.window.showQuickPick(event.signals, {
