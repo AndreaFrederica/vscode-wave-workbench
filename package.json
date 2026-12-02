@@ -705,6 +705,10 @@
         "title": "Wave Workbench: Browse Recorded UVM Sequences…"
       },
       {
+        "command": "waveWorkbench.browseAssertions",
+        "title": "Wave Workbench: Browse Assertion Attempts…"
+      },
+      {
         "command": "waveWorkbench.vcsUvmPhaseStates",
         "title": "Wave Workbench: Show Live UVM Phase States…"
       },

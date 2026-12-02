@@ -10084,3 +10084,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [ ] **桌面和原版限制。** VS Code 日志菜单已提供 **Collect related attribute messages…**，本轮桌面重启在验证进程退出阶段超时，尚未取得该菜单的稳定桌面证据。Verdi RDA 手册第 135–136 页限定原版自动关联为特定 Synopsys VIP 的属性格式，并受 `TBRCA_ENABLE_MA_UPWARD_TRACK_ANALYSIS=1` 控制。Workbench 当前实现只处理文本日志的 `NAME(value)` 结构，不宣称覆盖原版 VIP 识别器。
 
 类型检查、构建和空白检查通过。Node 集中回归通过 388 项，失败 0 项，按夹具配置跳过 680 项。证据见 `/tmp/ww-log-track-1152-SR3lE3` 的 `related.ndjson`、`real-log-results.ndjson`、`desktop/track-verified.json` 和 `regression-final.log`。
+
+### 长期对齐批次 1154
+
+- [x] **Assertion Tab 式 attempt 汇总。** 新增 **Browse Assertion Attempts…** 入口。按断言路径聚合 attempt，显示总数、pass/fail/vacuous/disabled/unknown 计数、首末物理时间和记录号，再进入单个 attempt。单个 attempt 继续复用现有波形游标、源码和失败信号追踪。
+- [x] **真实 VCS 对照。** 使用 OpenTitan 仲裁器 VCS 日志读取 259 个验证事件，汇总出 `rv32a_atomic_adapter_tb.dut.RoundRobinPointerWins_A` 的 129 次失败 attempt，首末时刻为 375 ns 和 17.585 us。汇总测试保留全部原始记录号。
+- [ ] **原版与 FSDB 边界。** Verdi Assertion Tab 的 accepted/disabled 状态、property 子序列和局部变量仍需用原生 FSDB attempt 数据对照。当前入口对文本/VPI/FSDB 统一使用可读取的 `VerificationEvent` 字段，原生数据库没有字段时保留 unknown。
+
+类型检查、构建和空白检查通过。Node 集中回归上一批通过 388 项，失败 0 项，按夹具配置跳过 680 项。证据见 `/tmp/ww-log-track-1152-SR3lE3` 的 `regression-final.log`、VCS 汇总输出和本批 Assertion 汇总测试。

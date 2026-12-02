@@ -35,6 +35,7 @@ import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
 import { regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
 import { showLogTrack } from "./wave-log-track";
+import { summarizeAssertionAttempts } from "./verification-assertion-summary";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
 import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
@@ -3946,10 +3947,13 @@ export function registerWaveCommands(
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-history"),
     browseUvmSequences: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-sequences"),
-    verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "uvm-history" | "uvm-sequences" | "native-table") => {
+    browseAssertions: (recordingUri?: vscode.Uri) =>
+      vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "assertions"),
+    verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "assertions" | "uvm-history" | "uvm-sequences" | "native-table") => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open the matching waveform first.");
       const windowed = mode === true;
+      const assertions = mode === "assertions";
       const uvm = mode === "uvm-history";
       const sequences = mode === "uvm-sequences";
       const nativeTable = mode === "native-table";
@@ -4104,7 +4108,32 @@ export function registerWaveCommands(
           await browseNativeTransaction(viewer, recording, event, undefined, transactionQuery, sequenceThreads, addToWaveform);
         return;
       }
-      const event = uvm ? await pickUvmHistoryEvent(viewer, events, "Recorded UVM history", coverageNotes,
+      let event: VerificationEvent | undefined;
+      if (assertions) {
+        const summaries = summarizeAssertionAttempts(events);
+        if (!summaries.length) {
+          void vscode.window.showInformationMessage("No assertion attempts in the selected recording.");
+          return;
+        }
+        const selected = await vscode.window.showQuickPick(summaries.map(summary => ({
+          label: summary.path,
+          description: summary.attempts + " attempts · " +
+            Object.entries(summary.results).map(([result, count]) => count + " " + result).join(", "),
+          detail: [summary.firstTimeFs && "First " + summary.firstTimeFs + " fs",
+            summary.lastTimeFs && "Last " + summary.lastTimeFs + " fs",
+            "Records " + summary.records.join(", ")].filter(Boolean).join(" · "),
+          summary,
+        })), { title: "Assertion attempts", matchOnDescription: true, matchOnDetail: true });
+        if (!selected || viewer.disposed) return;
+        event = (await vscode.window.showQuickPick(events.filter(candidate =>
+          candidate.kind === "assertion" && candidate.path === selected.summary.path).map(candidate => ({
+          label: (candidate.result ?? candidate.nativeStatus ?? "unknown") + " · " +
+            (candidate.endTick ?? candidate.tick ?? "Untimed"),
+          description: candidate.attempt && "Attempt " + candidate.attempt,
+          detail: ["Record " + candidate.record, candidate.offendingExpressions?.join(" | ")].filter(Boolean).join(" · "),
+          event: candidate,
+        })), { title: selected.summary.path + " · Assertion attempts", matchOnDetail: true }))?.event;
+      } else event = uvm ? await pickUvmHistoryEvent(viewer, events, "Recorded UVM history", coverageNotes,
         !truncated && !invalid, recording.filename, uvmStreams)
         : (await vscode.window.showQuickPick(
         events.map((event) => ({
