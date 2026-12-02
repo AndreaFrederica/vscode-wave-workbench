@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path";
 import { TclRunner } from "./tcl";
 import { femtosecondsPerTick, timeFs } from "./wave-time";
 import { compileNamePattern, parseNameCaptures, type NameCapture } from "./wave-compare-name-pattern";
-import { compileComparisonCondition, type ComparisonCondition } from "./wave-compare-condition";
+import { compileComparisonCondition, ncompareConditionExpression, type ComparisonCondition } from "./wave-compare-condition";
 import { ncompareDefaultMaxErrors, ncompareDefaultMaxErrorsPerSignal, ncompareZeroMaxErrors,
   parseComparisonOptions, parseNCompareTimeRanges, readComparisonProject, zeroPeriodCondition,
   type ComparisonGroup, type ComparisonOptions, type ComparisonProject, type ComparisonTrigger,
@@ -48,6 +48,7 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
   let noCase = false;
   let compared = false;
   let compareLine: number | undefined;
+  let unpairedTriggers = false;
   let maxErrors = ncompareDefaultMaxErrors;
   let appliedMaxErrors = maxErrors;
   let settings = defaults();
@@ -103,18 +104,32 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
       const selector = fields[0]?.toUpperCase();
       const source = selector === "G:" ? "reference" : selector === "S:" ? "candidate" : undefined;
       if (source) fields.shift();
-      const expression = fields.join(" ").trim();
+      const spelling = fields.join(" ");
+      const expression = ncompareConditionExpression(spelling.trim());
       const parsed = expression ? compileComparisonCondition(expression, timeUnit) : undefined;
-      if (expression && !parsed) throw Error("Unsupported nCompare -when expression.");
+      const error = !fields.length && source ? "Wrong number of args for option or command <-when>." :
+        fields.length && !parsed ? "Wrong logical expression: " + spelling + "." :
+        parsed?.operands.length && !waves.length ? "You must declare a waveform file first." : undefined;
+      if (error) {
+        ruleChecks.push({ error, line });
+        return;
+      }
       if (parsed && !parsed.operands.length)
-        ruleChecks.push({ error: "No signals in logical expression: " + expression + ".", line });
+        ruleChecks.push({ error: "No signals in logical expression: " + spelling + ".", line });
       for (const side of sides) {
         const owner = source === "reference" ? 0 : source === "candidate" ? 1 : side;
-        conditions[side] = parsed ? {
+        if (parsed) {
+          for (const { path } of parsed.operands) {
+            const conditionSignal = qualify(path, owner);
+            ruleChecks.push({ conditionSignal, spelling: path, side: owner === 0 ? "reference" : "candidate", noCase, line });
+          }
+        }
+        conditions[side] = parsed && expression ? {
           expression,
           signals: Object.fromEntries(parsed.operands.map(({ name, path }) => [name, qualify(path, owner)])),
           source,
           timeUnitFs: timeUnit?.toString(),
+          noCase,
         } : undefined;
       }
       return;
@@ -389,11 +404,17 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
           if (!cycle) return clock;
           return clock ? { ...cycle, clockFilter: clock } : cycle;
         });
-        const trigger = golden && secondary ? { reference: golden, candidate: secondary } : undefined;
+        let trigger = golden && secondary ? { reference: golden, candidate: secondary } : undefined;
         const [referenceCondition, candidateCondition] = conditions;
-        if (Boolean(golden || referenceCondition) !== Boolean(secondary || candidateCondition) &&
-            !ruleChecks.some(check => "error" in check))
-          throw Error("Specify comparison triggers on both waveforms.");
+        unpairedTriggers ||= Boolean(golden || referenceCondition) !== Boolean(secondary || candidateCondition);
+        const pairsWithCondition = (rule: ComparisonTrigger | undefined) =>
+          rule && ("clock" in rule || !rule.clockFilter && BigInt(rule.periodFs) > 0n);
+        const whenSide = referenceCondition && !candidateCondition && !golden && pairsWithCondition(secondary) ? "reference" :
+          candidateCondition && !referenceCondition && !secondary && pairsWithCondition(golden) ? "candidate" : undefined;
+        if (whenSide) {
+          const zero = { periodFs: "0", delayFs: "0", widthFs: "0" };
+          trigger = { reference: golden ?? zero, candidate: secondary ?? zero };
+        }
         execution.nativeOnly ||= Boolean(golden || secondary) && Boolean(referenceCondition || candidateCondition);
         const bothZeroCycles = cycleTriggers.every(cycle => cycle?.periodFs === "0");
         const orderedMixedCyclePoints = settings.digitalSampling === "ordered" &&
@@ -401,7 +422,7 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
           cycleTriggers.every(cycle => cycle && BigInt(cycle.widthFs ?? "0") === 0n) &&
           !clockTriggers.some(Boolean);
         let condition: ComparisonGroup["condition"] = referenceCondition && candidateCondition ? {
-          reference: { ...referenceCondition, noCase }, candidate: { ...candidateCondition, noCase },
+          reference: referenceCondition, candidate: candidateCondition,
           ...((bothZeroCycles || orderedMixedCyclePoints) && referenceCondition.source &&
             referenceCondition.source === candidateCondition.source && { declaredOnBoth: true }),
         } : undefined;
@@ -410,15 +431,16 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
           // nCompare applies a lone expression to both triggers and keeps
           // the expression bound to the waveform from its declaration.
           const declared = referenceCondition ? "reference" : "candidate";
-          const shared = { ...loneCondition, source: loneCondition.source ?? declared, noCase };
+          const shared = { ...loneCondition, source: loneCondition.source ?? declared };
           const inherited: NonNullable<ComparisonGroup["condition"]> = {
             reference: shared, candidate: shared,
             ...(loneCondition.source || !cycleTriggers.every(cycle => cycle?.periodFs === "0") ? { declaredOn: declared } : {}),
+            ...(whenSide && { conditionOnly: true }),
           };
           if (zeroPeriodCondition({ ...settings, trigger, condition: inherited }))
             condition = inherited;
         }
-        execution.mixedTriggers ||= Boolean(golden) !== Boolean(secondary) ||
+        execution.mixedTriggers ||= !whenSide && Boolean(golden) !== Boolean(secondary) ||
           Boolean(referenceCondition) !== Boolean(candidateCondition) && !condition;
         const current = { ...settings, candidateOffsetFs: offset, trigger, condition,
           nativeMaxErrorsPerSignal: Math.min(settings.nativeMaxErrorsPerSignal, maxErrors) };
@@ -516,6 +538,10 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
       if (clock) addBounds(clock, side);
       addCycleBounds(cycleTriggers[side], side);
     }
+    const triggered = [0, 1].map(side => Boolean(clockTriggers[side] || cycleTriggers[side] || conditions[side]));
+    if (unpairedTriggers || triggered[0] !== triggered[1])
+      ruleChecks.push({ error: "GOLDEN(SECONDARY) trigger must be setted if SECONDARY(GOLDEN) trigger has been setted.",
+        line: compareLine });
     const options = parseComparisonOptions({
       ...(groups.length === 1 ? groups[0] : groups.length ? { groups } : { pairs: [] }),
       nativeMaxErrors: appliedMaxErrors,

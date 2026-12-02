@@ -183,6 +183,7 @@ export interface ComparisonGroup {
     candidate: ComparisonCondition;
     declaredOn?: "reference" | "candidate";
     declaredOnBoth?: true;
+    conditionOnly?: true;
   };
   analog?: {
     sampleStepFs: string;
@@ -202,6 +203,12 @@ export function zeroPeriodCondition({ condition, trigger, digitalSampling }:
   Pick<ComparisonGroup, "condition" | "trigger" | "digitalSampling">) {
   if (!condition || !trigger) return;
   const { reference, candidate } = trigger;
+  if (condition.conditionOnly && isDeepStrictEqual(condition.reference, condition.candidate)) {
+    if (condition.declaredOn === "reference" && "periodFs" in reference && reference.periodFs === "0" && "clock" in candidate)
+      return { zeroSide: 0 as const, conditionSide: 0 as const, bothZero: false, independent: false };
+    if (condition.declaredOn === "candidate" && "periodFs" in candidate && candidate.periodFs === "0" && "clock" in reference)
+      return { zeroSide: 1 as const, conditionSide: 1 as const, bothZero: false, independent: false };
+  }
   if (!("periodFs" in reference) || !("periodFs" in candidate) || reference.clockFilter || candidate.clockFilter)
     return;
   const bothZero = reference.periodFs === "0" && candidate.periodFs === "0";
@@ -226,6 +233,11 @@ type NCompareSide = "reference" | "candidate";
 export type NCompareRuleCheck = ({
   clock: string;
   spelling?: string;
+  side: NCompareSide;
+  noCase: boolean;
+} | {
+  conditionSignal: string;
+  spelling: string;
   side: NCompareSide;
   noCase: boolean;
 } | {
@@ -366,7 +378,7 @@ export function parseComparisonOptions(
         };
       }
       if (value.error !== undefined) {
-        if (!signalName(value.error)) throw Error("Invalid nCompare clock error.");
+        if (!signalName(value.error)) throw Error("Invalid nCompare rule error.");
         return { error: value.error, ...line };
       }
       if (value.side !== "reference" && value.side !== "candidate")
@@ -384,6 +396,11 @@ export function parseComparisonOptions(
         for (const field of ["setupFs", "holdFs", "sampleFs"] as const)
           if (durations[field] !== undefined) parsed[field] = String(comparisonInteger(durations[field], field));
         return { durations: parsed, side: value.side, ...line };
+      }
+      if (value.conditionSignal !== undefined) {
+        if (!signalName(value.conditionSignal) || !signalName(value.spelling) || typeof value.noCase !== "boolean")
+          throw Error("Invalid nCompare condition signal.");
+        return { conditionSignal: value.conditionSignal, spelling: value.spelling, side: value.side, noCase: value.noCase, ...line };
       }
       if (!signalName(value.clock) || (value.spelling !== undefined && !signalName(value.spelling)) ||
           typeof value.noCase !== "boolean") throw Error("Invalid nCompare clock signal.");
@@ -696,7 +713,8 @@ export function parseComparisonOptions(
     const declaredOn = value?.declaredOn;
     result.condition = { reference: read(value?.reference), candidate: read(value?.candidate),
       ...(declaredOn === "reference" || declaredOn === "candidate" ? { declaredOn } : {}),
-      ...(value?.declaredOnBoth === true && { declaredOnBoth: true }) };
+      ...(value?.declaredOnBoth === true && { declaredOnBoth: true }),
+      ...(value?.conditionOnly === true && { conditionOnly: true }) };
   }
   if (data.analog !== undefined) {
     const analog = data.analog as Record<string, unknown> | null;

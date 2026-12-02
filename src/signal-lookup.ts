@@ -54,7 +54,10 @@ async function exactSignal(backend: Backend, fullname: string, noCase = false) {
       for (const signal of signals) {
         const name = normalName(signal.scope + "." + signal.name, ".");
         if (name === spelling) return signal;
-        if (noCase && name.toLowerCase() === query) folded.set(name, signal);
+        // FSDB includes the whitespace that terminates an escaped HDL name.
+        // A quoted nCompare operand can omit that terminator.
+        const escaped = /^\\\S+\s+$/.test(signal.name) ? name.trimEnd() : name;
+        if (escaped === spelling || noCase && escaped.toLowerCase() === query) folded.set(name, signal);
       }
       offset += signals.length;
       if (!noCase || !signals.length || offset >= total) break;

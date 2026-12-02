@@ -821,6 +821,7 @@ type SvaDefinition = SvaContext & {
 };
 type SvaPackedAggregate = {
   kind: "struct" | "union";
+  tagged?: boolean;
   signed: boolean;
   fields: ReadonlyMap<string, string | SvaPackedAggregate>;
 };
@@ -926,7 +927,7 @@ function svaPackedAggregate(declaration: string, depth = 0): {
   header: string; aggregate: SvaPackedAggregate; declarators: Record<string, string>[];
 } | undefined {
   if (depth > 32) return;
-  const match = /^(struct|union) packed(?: (signed|unsigned))? \{ (.+) ; \} (.+)$/.exec(declaration);
+  const match = /^(union tagged|struct|union) packed(?: (signed|unsigned))? \{ (.+) ; \} (.+)$/.exec(declaration);
   if (!match) return;
   const [, kind, sign, body, names] = match;
   const statements = parenthesizedArguments("( " + body + " )", 0, ";");
@@ -934,6 +935,12 @@ function svaPackedAggregate(declaration: string, depth = 0): {
   if (!statements || statements.end !== body.length + 4 || !declarators?.length) return;
   const fields = new Map<string, string | SvaPackedAggregate>();
   for (const statement of statements.args) {
+    const voidMember = kind === "union tagged" && /^void ([A-Za-z_][\w$]*)$/.exec(statement);
+    if (voidMember) {
+      if (fields.has(voidMember[1])) return;
+      fields.set(voidMember[1], "void");
+      continue;
+    }
     const nested = svaPackedAggregate(statement, depth + 1);
     const declaration = nested ? undefined : svaDataDeclaration(statement);
     const type = nested?.aggregate ?? declaration?.type;
@@ -945,11 +952,13 @@ function svaPackedAggregate(declaration: string, depth = 0): {
     }
   }
   return { header: kind + " packed " + (sign ?? "unsigned"),
-    aggregate: { kind: kind === "union" ? "union" : "struct", signed: sign === "signed", fields }, declarators };
+    aggregate: { kind: kind === "struct" ? "struct" : "union",
+      tagged: kind === "union tagged" || undefined, signed: sign === "signed", fields }, declarators };
 }
 
 function svaStructFieldValues(initializer: string, fields: SvaPackedAggregate["fields"],
   evaluateRepeat: (expression: string) => number | undefined,
+  matchesType?: (key: string, field: string | SvaPackedAggregate) => boolean | undefined,
 ) {
   if (!initializer.startsWith("' { ") || !initializer.endsWith(" }")) return;
   const pattern = initializer.slice(4, -2);
@@ -965,17 +974,36 @@ function svaStructFieldValues(initializer: string, fields: SvaPackedAggregate["f
   }
   const entries = parenthesizedArguments("( " + pattern + " )", 0);
   if (!entries || entries.end !== pattern.length + 4) return;
-  const keyed = entries.args.map(entry => /^([A-Za-z_][\w$]*) : (.+)$/.exec(entry));
+  const keyed = entries.args.map(entry => /^((?:[A-Za-z_][\w$]* :: )?[A-Za-z_][\w$]*) : (.+)$/.exec(entry));
   if (keyed.every(item => !item)) {
     if (entries.args.length !== fields.size || entries.args.some(entry => !entry)) return;
     return new Map([...fields.keys()].map((name, index) => [name, entries.args[index]]));
   }
   const values = new Map<string, string>();
+  const typedDefaults = new Map<string, string>();
   for (const item of keyed) {
-    if (!item || values.has(item[1]) || (item[1] !== "default" && !fields.has(item[1]))) return;
-    values.set(item[1], item[2]);
+    if (!item) return;
+    const [, name, value] = item;
+    const assignments = name === "default" || fields.has(name) ? values : typedDefaults;
+    if (assignments.has(name)) return;
+    assignments.set(name, value);
   }
-  return new Map([...fields.keys()].map(name => [name, values.get(name) ?? values.get("default")]));
+  const resolved = new Map<string, string | undefined>();
+  for (const [name, field] of fields) {
+    let value = values.get(name);
+    if (value === undefined) {
+      for (const [key, candidate] of typedDefaults) {
+        const matches = matchesType?.(key, field);
+        if (matches === undefined) return;
+        if (matches) {
+          value = candidate;
+          break;
+        }
+      }
+    }
+    resolved.set(name, value ?? values.get("default"));
+  }
+  return resolved;
 }
 
 const svaLiteralDigitWidths: Partial<Record<string, number>> = { b: 1, o: 3, h: 4 };
@@ -1033,6 +1061,25 @@ function svaPackedSelection(bits: string, [left, right]: [number, number], selec
     selected += start < 0 || start >= bits.length ? fill.repeat(stride) : bits.slice(start, start + stride);
   }
   return selected;
+}
+
+function svaSelectPackedLiteral(literal: string, layout: { width: number; ranges: [number, number][] },
+  selects: string[], evaluate: (expression: string) => number | undefined, verilator: boolean,
+) {
+  if (!selects.length || selects.length > layout.ranges.length) return;
+  let bits = literal.slice(-layout.width);
+  let stride = layout.width;
+  for (const [dimension, select] of selects.entries()) {
+    const range = layout.ranges[dimension];
+    stride /= Math.abs(range[0] - range[1]) + 1;
+    const result = svaPackedSelection(bits, range, select, stride, evaluate,
+      dimension === selects.length - 1, verilator && dimension > 0);
+    if (!result) return;
+    bits = result;
+  }
+  const ranges = layout.ranges.slice(selects.length);
+  if (/ (?:\+:|-:|:) /.test(selects.at(-1)!)) ranges.unshift([bits.length / stride - 1, 0]);
+  return { literal: bits.length + " ' b" + bits, ranges };
 }
 
 function svaPackedLiteral(value: string, member: { base: string; width: number; signed: boolean }, coerceTwoState: boolean) {
@@ -1438,7 +1485,7 @@ function namedAssertionProperties(
       let start = 0;
       let line = 1;
       let previousEnd = 0;
-      for (const match of clean.matchAll(/^[ \t]*(localparam|parameter|typedef)\s+/gm)) {
+      for (const match of clean.matchAll(/^[ \t]*(localparam|parameter|typedef|const)\s+/gm)) {
         if (match.index < previousEnd) continue;
         line += clean.slice(start, match.index).split("\n").length - 1;
         start = match.index;
@@ -1851,6 +1898,20 @@ function namedAssertionProperties(
     }
     return { base, layout: svaPackedVector(base, expression => packedInteger(expression, context)) };
   };
+  const matchesPackedFieldType = (key: string, keyContext: SvaContext,
+    field: string | SvaPackedAggregate, fieldContext: SvaContext,
+  ) => {
+    const defaultType = packedVectorType(key, keyContext).layout;
+    const fieldType = typeof field === "string" ? packedVectorType(field, fieldContext).layout : undefined;
+    if (!defaultType || !fieldType) return undefined;
+    if ((fieldType.base === "bit") !== (defaultType.base === "bit")) return false;
+    if (key === "bit" || key === "logic" || key === "reg") return true;
+    return fieldType.signed === defaultType.signed && fieldType.ranges.length === defaultType.ranges.length &&
+      fieldType.ranges.every(([left, right], index) => {
+        const [defaultLeft, defaultRight] = defaultType.ranges[index];
+        return Math.abs(left - right) === Math.abs(defaultLeft - defaultRight);
+      });
+  };
   const coerceTwoState = design.compiler !== "verilator";
   const packedInitializer = (expression: string, context: SvaContext,
     active = new Set<SvaDefinition>(), depth = 0,
@@ -1917,147 +1978,197 @@ function namedAssertionProperties(
     if (initializer === undefined) return;
     const literal = svaPackedLiteral(initializer, layout, coerceTwoState);
     if (!reference[3]) return literal;
-    const selects = [...reference[3].matchAll(/ \[ ([^\]]+) \]/g)];
-    if (!literal || selects.length > layout.ranges.length) return;
-    let bits = literal.slice(-layout.width);
-    let stride = layout.width;
-    for (const [dimension, select] of selects.entries()) {
-      const range = layout.ranges[dimension];
-      stride /= Math.abs(range[0] - range[1]) + 1;
-      const result = svaPackedSelection(bits, range, select[1], stride,
-        subscript => packedInteger(subscript, context), dimension === selects.length - 1,
-        design.compiler === "verilator" && dimension > 0);
-      if (!result) return;
-      bits = result;
-    }
-    return bits.length + " ' b" + bits;
+    const selects = [...reference[3].matchAll(/ \[ ([^\]]+) \]/g)].map(select => select[1]);
+    if (literal) return svaSelectPackedLiteral(literal, layout, selects,
+      subscript => packedInteger(subscript, context), design.compiler === "verilator")?.literal;
   };
-  const projectStruct = (constant: SvaDefinition, fields: string[]) => {
-    let type: string | SvaPackedAggregate | undefined = constant.aggregate ?? constant.dataType;
-    let context: SvaContext = constant;
-    let value = constant.body;
-    for (const field of fields) {
-      const structure = typeof type === "string" ? resolveAggregate(type, context) : undefined;
-      const aggregate = typeof type === "string" ? structure?.aggregate : type;
-      if (!aggregate) return;
-      type = aggregate.fields.get(field);
-      if (!type) return;
-      if (aggregate.kind === "union") {
-        if (typeof type !== "string") return;
-        context = structure ?? context;
-        const { base, layout } = packedVectorType(type, context);
-        const initializer = packedInitializer(value, constant);
-        // Verilator can preserve unknown digits when folding reads of a bit
-        // member. Keep them distinct from known zero in that compilation.
-        const normalized = layout && initializer !== undefined
-          ? svaPackedLiteral(initializer, layout, coerceTwoState) : undefined;
-        if (normalized !== undefined) {
-          value = normalized;
-          if (layout && type === base) type = layout.type;
-        } else if (!/^\d+ ' [bBoOdDhH] ?[0-9a-fA-F_]+$/.test(value)) return;
-        continue;
-      }
-      const initializer = svaStructFieldValues(value, aggregate.fields,
-        expression => packedInteger(expression, constant))?.get(field);
-      if (!initializer) return;
-      value = initializer;
-      if (structure) context = structure;
-    }
-    if (typeof type === "string") return { type, value, structure: context };
-  };
-  const packedUnionLayout = (aggregate: SvaPackedAggregate, context: SvaContext) => {
-    const fields = [];
-    let width: number | undefined;
-    let base = "bit";
-    for (const [name, field] of aggregate.fields) {
-      const layout = typeof field === "string" ? packedVectorType(field, context).layout : undefined;
-      if (!layout || (width !== undefined && width !== layout.width)) return;
-      width = layout.width;
-      if (layout.base !== "bit") base = "logic";
-      fields.push([name, layout.type]);
-    }
-    if (width !== undefined) return { width, base, signed: aggregate.signed, fields };
+  type PackedLayout = { base: string; width: number; signed: boolean; key: unknown };
+  type AggregateLayout = PackedLayout & {
+    declaration: SvaPackedAggregate;
+    context: SvaContext;
+    members: ReadonlyMap<string, PackedLayout | AggregateLayout>;
   };
   const packedAggregateLayout = (type: string | SvaPackedAggregate | undefined, context: SvaContext, depth = 0):
-    { key: unknown[]; twoState: boolean } | undefined => {
+    AggregateLayout | undefined => {
     if (!type || depth >= 16) return;
     const declaration = typeof type === "string" ? resolveAggregate(type, context) : undefined;
     const structure = typeof type === "string" ? declaration?.aggregate : type;
-    if (!structure) return;
+    if (!structure || structure.tagged) return;
     const fieldContext = declaration ?? context;
-    if (structure.kind === "union") {
-      const union = packedUnionLayout(structure, fieldContext);
-      if (union) return { key: ["union", union.signed, union.fields], twoState: union.base === "bit" };
-      return;
-    }
-    const fields = [];
-    let twoState = true;
+    const members = new Map<string, PackedLayout | AggregateLayout>();
+    let width = 0;
+    let base = "bit";
     for (const [name, field] of structure.fields) {
       const vector = typeof field === "string" ? packedVectorType(field, fieldContext).layout : undefined;
-      if (vector) {
-        twoState &&= vector.base === "bit";
-        fields.push([name, vector.type]);
+      const layout = vector ? { ...vector, key: vector.type } : packedAggregateLayout(field, fieldContext, depth + 1);
+      if (!layout) return;
+      if (structure.kind === "union") {
+        if (width && width !== layout.width) return;
+        width = layout.width;
       } else {
-        const layout = packedAggregateLayout(field, fieldContext, depth + 1);
-        if (!layout) return;
-        twoState &&= layout.twoState;
-        fields.push([name, layout.key]);
+        width += layout.width;
       }
+      if (width > 8192) return;
+      if (layout.base !== "bit") base = "logic";
+      members.set(name, layout);
     }
-    return { key: [structure.signed, fields], twoState };
+    if (!width) return;
+    const key = [structure.kind, structure.signed, [...members].map(([name, layout]) => [name, layout.key])];
+    return { width, base, signed: structure.signed, key, declaration: structure, context: fieldContext, members };
   };
-  const packedAggregateKey = (type: string | SvaPackedAggregate | undefined, value: string,
-    context: SvaContext, constant: SvaDefinition, depth = 0, coerceAggregate?: boolean,
-  ): unknown[] | undefined => {
-    if (!type || depth >= 16) return;
-    const declaration = typeof type === "string" ? resolveAggregate(type, context) : undefined;
-    const structure = typeof type === "string" ? declaration?.aggregate : type;
-    if (!structure) return;
-    const fieldContext = declaration ?? context;
-    // A four-state aggregate can retain unknowns in the bits backing a
-    // two-state member. Member reads still use the member's declared type.
-    coerceAggregate ??= coerceTwoState && packedAggregateLayout(type, context)?.twoState === true;
-    const reference = /^(?:([A-Za-z_][\w$]*) :: )?([A-Za-z_][\w$]*)$/.exec(value);
+  const packedAssignment = (layout: PackedLayout | AggregateLayout, value: string, constant: SvaDefinition,
+    coerce: boolean, depth: number, active: ReadonlySet<SvaDefinition>,
+  ): string | undefined => {
+    if (depth >= 32) return;
+    if ("declaration" in layout && layout.declaration.kind === "struct" && value.startsWith("' { ")) {
+      const initializers = svaStructFieldValues(value, layout.declaration.fields,
+        expression => packedInteger(expression, constant),
+        (key, field) => matchesPackedFieldType(key, constant, field, layout.context));
+      if (!initializers) return;
+      const chunks = [];
+      for (const [name, member] of layout.members) {
+        const initializer = initializers.get(name);
+        const literal = initializer === undefined ? undefined
+          : packedAssignment(member, initializer, constant, coerce, depth + 1, active);
+        if (literal === undefined) return;
+        chunks.push(literal.slice(-member.width));
+      }
+      value = layout.width + " ' b" + chunks.join("");
+    }
+    const operand = packedAggregateOperand(value, constant, depth + 1, active);
+    if (operand === undefined) return;
+    const decimal = /^(?:- )?\d[\d_]{0,10}$/.test(operand) && Number(operand.replace(/[ _]/g, ""));
+    const literal = typeof decimal === "number" && svaSignedInteger(decimal)
+      ? "32 ' sd" + Number(BigInt.asUintN(32, BigInt(decimal))) : operand;
+    return svaPackedLiteral(literal, layout, coerce);
+  };
+  const packedAggregateOperand = (expression: string, constant: SvaDefinition, depth: number,
+    active: ReadonlySet<SvaDefinition>,
+  ): string | undefined => {
+    if (depth >= 32) return;
+    const reference = /^(?:([A-Za-z_][\w$]*) :: )?([A-Za-z_][\w$]*)$/.exec(expression);
     if (reference) {
       const source = reference[1] ? fromPackage(reference[1], reference[2]) : find(reference[2], constant, "constant");
-      if (source?.kind !== "constant" || source === constant) return;
-      const sourceType = source.aggregate ?? source.dataType;
-      const sourceLayout = packedAggregateLayout(sourceType, source);
-      if (sourceLayout) {
-        const destinationLayout = packedAggregateLayout(type, context);
-        // Other assignments may reinterpret the packed bits using a different layout.
-        if (!destinationLayout || JSON.stringify(sourceLayout.key) !== JSON.stringify(destinationLayout.key)) return;
-        return packedAggregateKey(sourceType, source.body, source, source, depth + 1);
-      }
+      if (source?.kind !== "constant" || active.has(source)) return;
+      const layout = packedAggregateLayout(source.aggregate ?? source.dataType, source);
+      if (layout) return packedAssignment(layout, source.body, source, coerceTwoState && layout.base === "bit",
+        depth, new Set([...active, source]));
     }
-    if (structure.kind === "union") {
-      const layout = packedUnionLayout(structure, fieldContext);
-      const operand = packedInitializer(value, constant);
-      const normalized = layout && operand && svaPackedLiteral(operand, layout, coerceAggregate);
-      if (layout && normalized) return ["union", layout.signed, layout.fields, normalized];
+    const cast = /^(.+?) ' (?=\()/.exec(expression);
+    const type = cast && packedAggregateLayout(cast[1], constant);
+    if (type || expression.startsWith("(")) {
+      const group = parenthesizedArguments(expression, type ? cast![0].length : 0);
+      if (group?.end !== expression.length || group.args.length !== 1) return;
+      if (type) return packedAssignment(type, group.args[0], constant, coerceTwoState && type.base === "bit", depth, active);
+      return packedAggregateOperand(group.args[0], constant, depth + 1, active);
+    }
+    return packedInitializer(expression, constant);
+  };
+  const packedAggregateKey = (constant: SvaDefinition, context: SvaContext) => {
+    const declaration = resolveAggregate(constant.dataType, context);
+    const tagged = declaration?.aggregate ?? constant.aggregate;
+    if (tagged?.tagged) {
+      const fieldContext = declaration ?? context;
+      const members = [...tagged.fields].map(([name, field]) =>
+        [name, field === "void" ? "void" : typeof field === "string" && packedVectorType(field, fieldContext).layout?.type]);
+      if (members.some(([, type]) => !type)) return;
+      const match = /^tagged ([A-Za-z_][\w$]*)(?: (.+))?$/.exec(constant.body);
+      if (!match) return;
+      const [, name, payload] = match;
+      const field = tagged.fields.get(name);
+      if (field === "void" && payload === undefined) return ["tagged", tagged.signed, members, name];
+      const layout = typeof field === "string" && packedVectorType(field, fieldContext).layout;
+      const literal = layout && payload !== undefined
+        ? packedAssignment({ ...layout, key: layout.type }, payload, constant, false, 0, new Set([constant]))
+        : undefined;
+      if (literal !== undefined) return ["tagged", tagged.signed, members, name, literal];
       return;
     }
-    const initializers = svaStructFieldValues(value, structure.fields, expression => packedInteger(expression, constant));
-    if (!initializers) return;
-    const keys = [];
-    for (const [name, fieldType] of structure.fields) {
-      const initializer = initializers.get(name);
-      if (initializer === undefined) return;
-      const layout = typeof fieldType === "string" ? packedVectorType(fieldType, fieldContext).layout : undefined;
-      if (layout) {
-        const operand = packedInitializer(initializer, constant);
-        if (operand === undefined) return;
-        const decimal = /^\d{1,10}$/.test(operand) && svaSignedInteger(Number(operand));
-        const normalized = svaPackedLiteral(decimal ? "32 ' sd" + operand : operand, layout, coerceAggregate);
-        if (normalized === undefined) return;
-        keys.push([name, layout.type, normalized]);
+    const layout = packedAggregateLayout(constant.aggregate ?? constant.dataType, context);
+    if (!layout) return;
+    // A four-state aggregate retains the bits backing two-state members.
+    const literal = packedAssignment(layout, constant.body, constant,
+      coerceTwoState && layout.base === "bit", 0, new Set([constant]));
+    if (literal !== undefined) return [layout.key, literal];
+  };
+  const projectStruct = (constant: SvaDefinition, fields: string[], expression: string,
+    fieldStart: number, fieldEnd: number, reader: SvaContext,
+  ) => {
+    const rootType = constant.aggregate ?? constant.dataType;
+    let type: string | SvaPackedAggregate | undefined = rootType;
+    let context: SvaContext = constant;
+    let value = constant.body;
+    const active = new Set([constant]);
+    for (const field of fields) {
+      const declaration = typeof type === "string" ? resolveAggregate(type, context) : undefined;
+      const aggregate = typeof type === "string" ? declaration?.aggregate : type;
+      if (!aggregate) return;
+      const memberType = aggregate.fields.get(field);
+      if (!memberType) return;
+      const memberContext = declaration ?? context;
+
+      if (aggregate.kind === "struct" && value.startsWith("' { ")) {
+        const initializer = svaStructFieldValues(value, aggregate.fields,
+          expression => packedInteger(expression, constant),
+          (key, member) => matchesPackedFieldType(key, constant, member, memberContext))?.get(field);
+        if (initializer === undefined) return;
+        value = initializer;
       } else {
-        const nested = packedAggregateKey(fieldType, initializer, fieldContext, constant, depth + 1, coerceAggregate);
-        if (!nested) return;
-        keys.push([name, nested]);
+        const layout = packedAggregateLayout(type, context);
+        const member = layout?.members.get(field);
+        if (!layout || !member) return;
+        const packed = packedAssignment(layout, value, constant, false, 0, active);
+        if (packed === undefined) return;
+        let offset = 0;
+        if (aggregate.kind === "struct") {
+          for (const [name, other] of layout.members) {
+            if (name === field) break;
+            offset += other.width;
+          }
+        }
+        const start = packed.length - layout.width + offset;
+        value = member.width + " ' b" + packed.slice(start, start + member.width);
       }
+      type = memberType;
+      context = memberContext;
     }
-    return [structure.signed, keys];
+    const aggregate = packedAggregateLayout(type, context);
+    if (aggregate) {
+      // VCS can compare the backing bits of a two-state substructure inside
+      // a four-state parent, even when displaying that substructure coerces X/Z.
+      const coerce = coerceTwoState && aggregate.base === "bit" &&
+        packedAggregateLayout(rootType, constant)?.base === "bit";
+      const literal = packedAssignment(aggregate, value, constant, coerce, 0, active);
+      if (literal !== undefined) return { key: ["packed aggregate", aggregate.key, literal], end: fieldEnd };
+    }
+    if (typeof type !== "string") return;
+    const { layout } = packedVectorType(type, context);
+    const isUnknownCall = /(?<![\w$])\$isunknown((?: \()+) $/.exec(expression.slice(0, fieldStart));
+    const closing = isUnknownCall && " )".repeat(isUnknownCall[1].length / 2);
+    const coerce = coerceTwoState && layout?.base === "bit" &&
+      packedAggregateLayout(rootType, constant)?.base === "bit";
+    const literal = layout && packedAssignment({ ...layout, key: layout.type }, value, constant, coerce, 0, active);
+    if (layout && literal !== undefined) {
+      const valueAt = (bits: string, end: number) =>
+        coerceTwoState && layout.base === "bit" && closing && expression.startsWith(closing, end)
+          ? bits.replace(/[xz]/g, "0") : bits;
+      const suffix = /^(?: \[ [^\[\]]+ \])+/.exec(expression.slice(fieldEnd))?.[0];
+      if (suffix) {
+        const selects = [...suffix.matchAll(/ \[ ([^\]]+) \]/g)].map(select => select[1]);
+        const selected = svaSelectPackedLiteral(literal, layout, selects, subscript => {
+          for (const reference of subscript.matchAll(svaReference)) {
+            const { member, packageName } = reference.groups!;
+            if (member && !packageName && reader.constantShadowed?.(member, fieldEnd) !== false) return;
+          }
+          return packedInteger(subscript, reader);
+        }, design.compiler === "verilator");
+        const end = fieldEnd + suffix.length;
+        if (selected && !expression.startsWith(" [", end))
+          return { key: ["packed selection", layout.base, selected.ranges, valueAt(selected.literal, end)], end };
+      }
+      return { type: layout.type, value: valueAt(literal, fieldEnd), structure: context, end: fieldEnd };
+    }
+    return { type, value, structure: context, end: fieldEnd };
   };
   const resolveInvocation = (expression: string, identifier: RegExpMatchArray, context: SvaContext, typeHead = false) => {
     const { packageName, instancePath, member: name } = identifier.groups!;
@@ -2072,13 +2183,15 @@ function namedAssertionProperties(
       const qualifiedFields = packageName && /^(?: \. [A-Za-z_][\w$]*)+/.exec(expression.slice(after))?.[0];
       const constant = qualifiedFields ? fromPackage(packageName!, name) :
         local && context.constantShadowed?.(local, index) === false ? find(local, context, "constant") : undefined;
-      if (constant?.kind === "constant") {
+      if (constant?.kind === "constant" && (constant.aggregate || resolveAggregate(constant.dataType, constant))) {
         const fields = qualifiedFields ? qualifiedFields.slice(3).split(" . ") : [...parents, name];
-        const projection = projectStruct(constant, fields);
-        if (projection) return {
+        const fieldEnd = after + (qualifiedFields?.length ?? 0);
+        const projection = projectStruct(constant, fields, expression, index, fieldEnd, context);
+        return {
           definition: constant, definitionContext: constant, args: [],
-          end: after + (qualifiedFields ? qualifiedFields.length : 0),
+          end: projection?.end ?? fieldEnd,
           projection,
+          identity: projection ? undefined : ["packed field", fields],
         };
       }
     }
@@ -2134,10 +2247,13 @@ function namedAssertionProperties(
       const formals = definition.formals;
       const actuals = formals && bindSvaActuals(formals, args);
       const structure = definition.kind === "constant" && !invocation.projection
-        ? packedAggregateKey(definition.aggregate ?? definition.dataType, definition.body, definitionContext, definition)
+        ? packedAggregateKey(definition, definitionContext)
         : undefined;
-      if (invocation.projection) {
-        const { type, value, structure } = invocation.projection;
+      const { projection } = invocation;
+      if (projection?.key) {
+        key = projection.key;
+      } else if (projection) {
+        const { type, value, structure } = projection;
         key = ["struct field", resolveCalls(type, structure, next, true) ?? type, bindBody(value) ?? value];
       } else if (structure) {
         key = ["packed aggregate", structure];

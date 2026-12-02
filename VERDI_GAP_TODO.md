@@ -9498,3 +9498,94 @@ VNC 从等价转调组打开候选接口源码第 9 行。类型检查、构建�
 - [ ] **覆盖边界。** 本批核查等宽 packed 向量成员。不同布局的位重解释及字段类型默认赋值待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
 
 类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-whole-union-1081-Yq8jgs` 的 `grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`state-probes/`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1082
+
+- [x] **跨布局赋值与字段类型默认值。** SVA 整体读取 packed struct 或无标签 packed union 时，归组求出源值，再按目标宽度截断或扩展并保留目标布局。支持直接字面量、常量引用和显式 packed 聚合类型转换。结构赋值模式支持向量字段按内建位型或 typedef 取默认值，显式字段名优先。VCS 探针核对了源类型的符号扩展、typedef 的索引方向、维数、符号以及跨包类型键。
+- [x] **原生与桌面验收。** 十一个 VCS 版本的 30 条失败与 Verdi 导出的 22 份 FSDB 报告逐条匹配。归组从 22 组降为 8 组。每个实例内 7 个等价版本合组，`0x00`、`zz00` 和 `0000` 形成其余组。VNC 从合组结果打开显式类型转换版本的 `observer.sv` 第 5 行。
+- [ ] **仿真器与覆盖边界。** Verilator 5.054 可运行的十个版本，其聚合值和首条失败时刻与 VCS 一致。Verilator 拒绝将此处的 typedef 作为赋值模式类型键，报 `Assignment pattern key 'high_t' not found as member`。跨布局赋值后再读取单个字段、非向量类型键和有标签 union 的归组尚待核查。原生 DUTRCA 默认拒绝本次带 FSDB-Gate 的波形。按工具提示启用 FSDB-Gate 追踪后，DUTRCA 进入手工模式，随后因 `VERDI-APEX-RT` 许可签出失败而退出。
+
+类型检查、构建和空白检查通过。集中回归覆盖真实 OpenTitan/Nova 录波和三项优先缺陷，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-packed-layout-1082-Flvf2N` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志、`match-sim.log`、`qualified-default-sim.log`、`native-rda/oracle-gate.log` 和 `regression-final.log`。
+
+### 长期对齐批次 1083
+
+- [x] **跨布局赋值后的字段归组。** 支持从字面量、常量复制和类型转换后的 packed 值中读取单个向量字段。沿目标结构的字段顺序定位区间，沿无标签 union 读取共享位。等价的字段类型和值可以合组，未读取的字段可独立变化。无法求值的路径仍保留相关常量，防止只按原表达式拼写合组。
+- [x] **原生录波和桌面。** 十二个 VCS 版本的 32 条断言失败逐条匹配 Verdi 导出的 24 份报告。旧实现会混合读取 `xx`、`0x` 和 `zz` 的写法。现在左右实例各自把七个 `xx` 版本合组，`0x`、`zz` 和 `00` 可分开。VS Code VNC 从合组打开显式转换版本的 `observer.sv` 第 5 行。
+- [ ] **仿真器与覆盖边界。** 十二个 Verilator 5.054 版本的首条失败时刻都与 VCS 一致。嵌套 union 的二态成员打印值有区别，Verilator 折叠为 `xx`，VCS 读取为 `00`。选中字段后的位切片、整个子结构读值以及有标签 union 继续核查。原生 DUTRCA 的许可证限制见批次 1082。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-packed-projection-1083-8WTWpv` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json` 和 `regression.log`。
+
+### 长期对齐批次 1084
+
+- [x] **字段位选和子结构归组。** 支持常量下标、固定切片、递增或递减 indexed part-select 及逐维选位。比较选中的位和剩余维度。下标受局部声明遮蔽时保留原表达式。整个子结构比较自身布局和位值，容许外层字段独立变化。
+- [x] **原生与桌面验收。** 十七个 VCS 版本的 46 条断言失败逐条匹配 Verdi 导出的 34 份报告，归组从 34 组降至 18 组。固定和 indexed part-select 以及多维读取相同值的六个版本在每个实例内合组。VS Code VNC 从合组结果打开 `+:` 用例的 `observer.sv` 第 5 行。
+- [ ] **仿真器与覆盖边界。** 十七个 Verilator 5.054 版本的首条失败时刻均与 VCS 一致。四态父结构中的二态子结构在 VCS 打印 `0001`，在 Verilator 打印 `xz01`，两者在 9 ns 首次失败。对照的已知零用例在 13 ns 首次失败。将父结构改为全二态后，VCS 也在 13 ns 首次失败。依赖运行时变量的下标、有标签 union 和原生 DUTRCA 的对应验收仍待继续。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-packed-selected-1084-hAL6CD` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`all-bit-parent/sim.log` 和 `regression-final.log`。
+
+### 长期对齐批次 1085
+
+- [x] **二态字段按读取表达式归组。** VCS 的混合 packed struct 和无标签 union 保留 `===` 比较中的底层 X/Z。归组按相同规则处理字段与位切片。直接 `$isunknown` 按二态值处理，全二态父聚合也按二态赋值处理。十五个 VCS 版本的 50 条失败从 8 组修正为 14 组，逐条匹配 Verdi 导出的 30 份报告。
+- [x] **Packed tagged union 的活动标签。** 包级 `const` 比较成员布局、活动标签及对应向量载荷。六个 VCS 版本的 18 条失败逐条匹配 Verdi 导出的 12 份报告。三个等价输入分别在左右实例合组。改载荷、切换标签和 `void` 标签分别归组。VNC 在两套用例中均从合并后的失败项跳到 `observer.sv` 第 5 行。
+- [ ] **仿真器与覆盖边界。** Verilator 5.054 在二态字段的 15 个用例中有 4 个首次失败时刻比 VCS 晚 4 ns，涉及 `$isunknown` 在 X/Z 上的折叠和全二态父结构。VCS 使用 `-lca` 编译了 tagged `const` 与 `matches tagged`，对应 tagged `localparam` 报非恒定表达式。Verilator 拒绝本次 tagged union 构造。聚合载荷、更多二态转换表达式及原生 DUTRCA 仍待核查。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-bit-context-1085-a1P8EY` 的 `verdi/verified.json`、`desktop/verified.json`、`native-bit/`、`bit-select/`、`native-tag/`、`tagged/` 和 `regression.log`。
+
+### 长期对齐批次 1086
+
+- [x] **同步逻辑条件。** 支持手册附录 D 的按位同或写法 `~^` 和 `^~`，包含嵌套与时间偏移。匹配带连字符或点的转义信号名，包括 FSDB 尾部的 HDL 标识符终止空格。对于同步、无时钟或周期触发的槽末条件比较，选区终点已恢复相等时按启用区间分别报告。持续失配时保留原版的区间合并。
+- [x] **原生与桌面验收。** Verdi T-2022.06-SP2 对实际 VCS FSDB 输出的 12 条有效规则及 32 条选区和时移变体，与 Workbench 的独立和 SDK 两种 FSDB 读者逐条匹配。相同的 44 条有效规则用 Verilator VCD 重放也匹配。Verilator 将转义名写入 VCD 时省略了反斜杠，VCD 规则按实际记录名设置。VS Code VNC 从保存的比较工程显示 `tb.diff` 的 1–3 ns 和 7–11 ns 两段差异。
+- [ ] **剩余覆盖。** 同一 VCS 夹具未录出 packed 多维名，原生 nCompare 对两条对应条件报找不到信号。另有四条未将整个选位写在引号内的规则被原版判为非法，Workbench 的诊断内容仍待核对。异步条件、时钟或周期叠加的剩余规则继续按清单跟踪。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，143 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-verdi-condition-1086-UcpssD` 的 `workbench-new-independent-verified.json`、`workbench-sdk-verified.json`、`matrix-independent-verified.json`、`matrix-sdk-verified.json`、`vcd-verified.json`、`vcd-matrix-verified.json`、`desktop/verified.json` 和 `regression-final.log`。
+
+### 长期对齐批次 1087
+
+- [x] **数组元素与选位条件。** 按 nCompare 规则将相邻的未加引号单级选位绑定到录制信号。完整引号内的多维名称可选择已录制的 packed 行、unpacked 元素、元素位和切片。用 VCS `$fsdbDumpvars(0,tb,"+all")` 确认录波包含多维行与负下标。
+- [x] **条件规则诊断。** 非法表达式和缺失操作数返回 `101`，保留规则行号。缺失操作数使用原始拼写和 `GOLDEN` 或 `SECONDARY` 波形归属。VS Code VNC 显示了同一个有效数组规则的 1–3 ns 与 7–11 ns 差异，以及缺失元素规则的第 4 行诊断。
+- [x] **仿真对照。** 24 条主规则由 14 条匹配提升为 24 条匹配，9 条语法与缺失操作数变体也全部匹配本机 Verdi。独立和 SDK 两种 FSDB 读者均通过 33 条。Verilator VCD 中可对应的 29 条均匹配。
+- [ ] **覆盖边界。** 本次 Verilator 将二维 packed 信号写为单个 `[7:0]`，四条需要原始 packed 行的规则由 VCS FSDB 验收。运行时下标和 indexed part-select 在本机 Verdi 的条件规则中被当作录制名称查找，本批对照了缺失名称诊断。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，144 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-array-conditions-1087-XZInEA` 的 `before-verified.json`、`workbench-new-independent-verified.json`、`workbench-sdk-verified.json`、`syntax-independent-verified.json`、`syntax-sdk-verified.json`、`vcd-verified.json`、`vcd-syntax-verified.json`、`desktop/verified.json` 和 `regression.log`。
+
+### 长期对齐批次 1088
+
+- [x] **条件声明与清除。** `-when` 保留声明时的大小写设置和作用域。用无参数的 `-when` 清除条件。空表达式、缺少波形选择符后的表达式、打开波形前声明有效条件，分别返回原版的 `101` 和声明行号。
+- [x] **触发器诊断顺序。** 配对时或执行比较时发现只有单侧启用触发器，返回位于 `cmpCompare` 的 `101`。缺失信号、非一位数字时钟和周期范围错误可以优先报告。VNC 验证了关闭忽略大小写后仍按原条件比较，以及单侧触发在第 5 行报错。
+- [x] **仿真对照。** 用批次 1087 的实际 VCS FSDB 和 Verilator VCD 对照。25 条主规则从 15 条匹配提升至全部匹配。九条附加规则中有八条在两种 FSDB 读者上匹配。可独立重放的 33 条 Verilator VCD 规则全部匹配。
+- [ ] **剩余覆盖。** 一侧只有 `-when`、另一侧为非零周期采样的规则仍由原生 nCompare 执行。本次已得到原版报告，独立重放仍待实现。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，144 项通过、0 项失败、497 项按夹具配置跳过。前一批次的 33 条数组规则复验通过。证据见 `/tmp/ww-ncompare-condition-lifecycle-1088-a7gQbM` 的 `before-verified.json`、`workbench-new-independent-verified.json`、`workbench-sdk-verified.json`、`extras-independent-verified.json`、`extras-sdk-verified.json`、`vcd-verified.json`、`vcd-extras-verified.json`、`desktop/verified.json`、`previous/` 和 `regression-final.log`。
+
+### 长期对齐批次 1089
+
+- [x] **纯条件与非零周期独立重放。** 槽末比较支持一侧只使用 `-when`，另一侧使用非零周期。按出现顺序配对条件区间与周期窗，保留两侧端点。周期窗可检查稳定性，条件侧仅按配对状态报告耗尽。在多信号规则中保留后续差异的条件端点。
+- [x] **仿真和桌面验收。** 用实际 VCS FSDB 和 Verilator VCD，对照 Verdi T-2022.06-SP2 的 32 条主规则、12 条晚开启及重开规则、16 条双信号规则。独立 FSDB、SDK FSDB 和 VCD 的值差异、稳定性与耗尽记录均匹配。VNC 用保存的工程独立显示基准 3–7 ns、待测 0–1 ns 的差异和基准 3–15 ns 的 `533`。
+- [ ] **剩余覆盖。** 有序槽内变化模式、纯条件与时钟触发混用，以及更复杂的多窗口组合仍待独立对照。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，145 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-mixed-condition-1089-xugMsD` 的 `workbench-new-independent-implicit-verified.json`、`workbench-sdk-implicit-verified.json`、`extras-independent-all-verified.json`、`multiple-independent-all-verified.json`、`extras-sdk-all-verified.json`、`multiple-sdk-all-verified.json`、`vcd-rules-all-verified.json`、`vcd-extras-all-verified.json`、`vcd-multiple-all-verified.json`、`desktop/verified.json` 和 `regression.log`。
+
+### 长期对齐批次 1090
+
+- [x] **纯条件与非零周期的有序比较。** `-glitch T` 可独立重放。条件窗与周期窗按顺序配对，取各自采样 tick 的最后一笔值。差异详情保留同刻有序变化。纯条件侧恢复原值的毛刺不触发周期稳定性检查。宽度为 2 ns 的周期窗仍能检出其中的毛刺。
+- [x] **VCS、Verdi 与桌面。** 64 条规则在独立和 SDK 两种 FSDB 读者上均匹配原版差异、稳定性和耗尽记录。矩阵覆盖两侧互换、0–2 ns 周期窗、不同的门控开启时刻、时移和多信号。VNC 从保存的工程显示待测 3 ns 的 `01 → 10`，基准 9–12 ns、待测 3–4 ns 的差异，以及基准 9–15 ns 的 `533`。
+- [ ] **录波与覆盖边界。** Verilator VCD 重放 60/64 条匹配。剩余四条的差异限于 `tb.pulse`。VCD 只录到该信号的初始 0，VCS FSDB 保留窗内 `0 → 1 → 0`，原版因此报告 `532` 及后续 `533`。纯条件与时钟触发混用仍待独立验收。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，145 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-ordered-when-cycle-1090-Z58QVe` 的 `workbench-new-independent-all-verified.json`、`extras-independent-all-verified.json`、`rules-sdk-all-verified.json`、`extras-sdk-all-verified.json`、`vcd-rules-all-verified.json`、`vcd-extras-all-verified.json`、`desktop/verified.json` 和 `regression.log`。
+
+### 长期对齐批次 1091
+
+- [x] **纯条件与时钟触发独立重放。** 一侧仅声明 `-when`，另一侧可使用 `-clock`。复用波形时钟边沿读取，根据边沿和取样偏移按顺序与条件区间配对。报告保留两侧时刻，时钟侧按建立窗和保持窗报告 `530`、`531`，触发耗尽报告 `533`。
+- [x] **VCS、Verdi 与桌面。** 80 条主规则和变体均与 Verdi T-2022.06-SP2 的原版报告匹配，两种 FSDB 读者结论一致。覆盖上升沿、下降沿、双边沿、两侧互换、时移、采样偏移和保持窗毛刺。另有一条真实 FSDB 建立窗探针验证 `530`。VNC 从保存的工程显示条件侧 3–7 ns、9–12 ns 配对时钟侧 4–5 ns、8–9 ns，并显示基准 9–15 ns 的 `533`。
+- [ ] **录波与覆盖边界。** Verilator VCD 重放 78/80 条匹配。两条 VCD 缺少保持窗内的同 tick 毛刺，由 VCS FSDB 验收。更多跨波形时钟、时钟数不足时的边界，以及数组聚合仍待核对。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，145 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-condition-clock-1091-wGtKuf` 的 `workbench-new-independent-all-verified.json`、`extras-independent-all-verified.json`、`rules-sdk-all-verified.json`、`extras-sdk-all-verified.json`、`vcd-rules-all-verified.json`、`vcd-extras-all-verified.json`、`setup-check-all-verified.json`、`desktop/verified.json` 和 `regression.log`。
+
+### 长期对齐批次 1092
+
+- [x] **跨波形时钟与耗尽。** 用边沿分布不同的两侧录波核对 `-clock G:`、`-clock S:`、时移、选区错过末个边沿及无边沿时钟。64 条跨波形规则和 14 条标量耗尽变体匹配原版，保留双方的取样时刻以及 `533` 的侧别和区间。
+- [x] **数组聚合。** 复用已录制元素的聚合读取，支持纯条件与时钟组合中的数组比较。14 条数组规则及 16 条建立窗、保持窗和时移变体与 Verdi T-2022.06-SP2 一致。VNC 显示 `tb.lane[0:1]` 从 `0000` 到 `0111` 的差异，基准窗口为 3–7 ns，待测取样为 4 ns，待测耗尽为 4–15 ns。
+- [x] **多后端实录。** 108 条规则在独立 FSDB 读者、SDK 读者和 Verilator VCD 上均匹配原版。
+- [ ] **剩余覆盖。** 不同时间精度、条件与时钟同时引用对侧录波、以及跨多个比较选区的组合仍待扩展验收。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，145 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-cross-clock-1092-L8af10` 的 `rules-final-all-verified.json`、`extras-final-all-verified.json`、`widths-final-all-verified.json`、`*-sdk-final-all-verified.json`、`vcd-*-final-all-verified.json`、`desktop/verified.json` 和 `regression-final.log`。

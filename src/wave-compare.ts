@@ -885,7 +885,8 @@ function pairsSeparateGateAndCycle(options: ComparisonGroup, condition = zeroPer
   if (!condition || condition.bothZero || condition.independent ||
       condition.conditionSide !== condition.zeroSide || options.condition?.declaredOn === undefined) return false;
   const periodic = condition.zeroSide === 0 ? options.trigger?.candidate : options.trigger?.reference;
-  return periodic !== undefined && "periodFs" in periodic && BigInt(periodic.widthFs ?? "0") > 0n;
+  return periodic !== undefined && (options.condition?.conditionOnly === true ||
+    "periodFs" in periodic && BigInt(periodic.widthFs ?? "0") > 0n);
 }
 
 function reverseMixedZeroClockTies(options: ComparisonGroup, windowCount: number) {
@@ -5295,7 +5296,6 @@ async function* planWaveformGroup(
     const { zeroSide, conditionSide } = sharedZeroPeriod;
     const periodicSide = zeroSide === 0 ? 1 : 0;
     const periodic = periodicSide === 0 ? options.trigger!.reference : options.trigger!.candidate;
-    if (!("periodFs" in periodic)) throw Error("Expected a periodic trigger opposite the zero-period condition.");
     const { start, end } = window;
     const enable = enables[position]!;
     const gatesFor = (side: 0 | 1) => {
@@ -5309,6 +5309,37 @@ async function* planWaveformGroup(
     const final = enable.traces[conditionSide].at(-1);
     // A delayed operand can move the initial trigger phase before pairing begins.
     const phase = max(start, enable.recordedStarts[conditionSide] - offsets[conditionSide]);
+    if ("clock" in periodic || gateOnZeroSide) {
+      let times: bigint[];
+      let width: bigint;
+      if ("clock" in periodic) {
+        const history = orderedStrobes ? "native-ordered" : "native-last";
+        const samples = await triggerSamples(periodic, periodicSide, [reference, candidate], scales, offset, operation, history);
+        if (samples.truncated) throw Error("Combined trigger window exceeds 100000 strobes.");
+        times = samples.sampleTimes!.map(time => time + offsets[periodicSide]).filter(time => time >= start && time <= end);
+        width = BigInt(periodic.holdFs ?? "0");
+      } else {
+        const origin = phase + BigInt(periodic.delayFs ?? "0");
+        const schedule = periodicSampleTimes(BigInt(periodic.periodFs), origin, start, end, operation);
+        if (schedule.truncated) throw Error("Combined trigger window exceeds 100000 strobes.");
+        ({ times } = schedule);
+        width = BigInt(periodic.widthFs ?? "0");
+      }
+      // Each side has its own sequence of windows. Pair by occurrence, even
+      // when a gate opening and a strobe do not overlap in time.
+      const continuous = gates.length === 1 && gates[0].start === phase && gates[0].end === end && final?.active;
+      const opening = continuous ? await enable.openingBeforeSelection[zeroSide]() : phase;
+      const points = gates.slice(0, times.length).map((gate, index) => {
+        const time = times[index];
+        const gated = { time: gate.start, read: gate.start, end: gate.end };
+        const strobe = { time, read: time, end: min(end, time + width) };
+        return zeroSide === 0 ? [gated, strobe] as const : [strobe, gated] as const;
+      });
+      const exhausted = gates.length < times.length ? strobeExhaustion(zeroSide, gates.at(-1)?.start ?? phase, end)
+        : gates.length > times.length ? strobeExhaustion(periodicSide, times.at(-1) ?? phase, end) : undefined;
+      return { points, phase, exhausted, pairedGate: true,
+        earlierGateOpening: continuous && opening < phase ? opening : undefined };
+    }
     const period = BigInt(periodic.periodFs);
     const delay = BigInt(periodic.delayFs ?? "0");
     const width = BigInt(periodic.widthFs ?? "0");
@@ -5334,22 +5365,6 @@ async function* planWaveformGroup(
       const zeroWindows = gatesFor(zeroSide);
       const schedule = periodicSampleTimes(period, origin, start, end, operation);
       if (schedule.truncated) throw Error("Combined trigger window exceeds 100000 strobes.");
-      if (gateOnZeroSide) {
-        // Each side has its own sequence of windows. Pair by occurrence, even
-        // when a gate opening and a periodic window do not overlap in time.
-        const continuous = gates.length === 1 && gates[0].start === phase && gates[0].end === end && final?.active;
-        const opening = continuous ? await enable.openingBeforeSelection[zeroSide]() : phase;
-        const points = gates.slice(0, schedule.times.length).map((gate, index) => {
-          const time = schedule.times[index];
-          const gated = { time: gate.start, read: gate.start, end: gate.end };
-          const strobe = { time, read: time, end: min(end, time + width) };
-          return zeroSide === 0 ? [gated, strobe] as const : [strobe, gated] as const;
-        });
-        const exhausted = gates.length < schedule.times.length ? strobeExhaustion(zeroSide, gates.at(-1)?.start ?? phase, end)
-          : gates.length > schedule.times.length ? strobeExhaustion(periodicSide, schedule.times.at(-1) ?? phase, end) : undefined;
-        return { points, phase, exhausted, pairedGate: true,
-          earlierGateOpening: continuous && opening < phase ? opening : undefined };
-      }
       let gateIndex = 0;
       const enabled: { time: bigint; close: bigint; cycle: bigint; gate: TimeWindow }[] = [];
       for (const time of schedule.times) {
@@ -6629,7 +6644,7 @@ async function* planWaveformGroup(
               names.objectReferenceAnchors ? side => { unmapped.add(side); } : undefined) }
         : groupOptions;
       const aggregate = Boolean(leftSignal.members || rightSignal.members);
-      const requiresNativeAggregateTrigger = aggregate && !nativeClockPair && options.trigger &&
+      const requiresNativeAggregateTrigger = aggregate && !nativeClockPair && !gateOnZeroSide && options.trigger &&
         [options.trigger.reference, options.trigger.candidate].some(rule => "clock" in rule || rule.clockFilter) &&
         (!combined || orderedStrobes);
       if (aggregate) {
@@ -6940,7 +6955,7 @@ async function* planWaveformGroup(
           if (pairedGate && count) {
             for (const side of [0, 1] as const) {
               const gated = side === zeroSide;
-              if (gated && pair !== 0) continue;
+              if (gated && (pair !== 0 || options.condition?.conditionOnly)) continue;
               const source = side === 0 ? reference : candidate;
               const signal = side === 0 ? leftSignal : rightSignal;
               const local = samples.map(point => point[side].read - offsets[side]);
@@ -6994,7 +7009,7 @@ async function* planWaveformGroup(
               const candidateChanges = b.value.changes ?? [];
               const sameTickChanges = readOrder && (referenceChanges.length > 1 || candidateChanges.length > 1);
               if (index >= count && !sameTickChanges) continue;
-              if (pairedGate && orderedStrobes && pair === 0) {
+              if (pairedGate && orderedStrobes && pair === 0 && !options.condition?.conditionOnly) {
                 const gateSample = zeroSide === 0 ? a.value : b.value;
                 if ((gateSample.changes?.length ?? 0) > 1 && gateSample.before === gateSample.value) {
                   if (!reportedGatePulse) {
@@ -7054,10 +7069,12 @@ async function* planWaveformGroup(
               differences.push({
                 pair, ...windowIdentity,
                 startFs: String(golden.time),
-                endFsExclusive: String(pair > 0 && (firstAperture || independentZero || !periodicGate && zeroSide === 0 || bothZero && zeroSide === 1)
+                endFsExclusive: String(pair > 0 && (firstAperture || independentZero ||
+                  !periodicGate && zeroSide === 0 && !options.condition?.conditionOnly || bothZero && zeroSide === 1)
                   ? phase : retainedEnd ?? golden.end),
                 candidateStartFs: String(secondary.time - offset),
-                candidateEndFsExclusive: String((pair > 0 && (firstAperture || independentZero || !periodicGate && zeroSide === 1 || bothZero && zeroSide === 0)
+                candidateEndFsExclusive: String((pair > 0 && (firstAperture || independentZero ||
+                  !periodicGate && zeroSide === 1 && !options.condition?.conditionOnly || bothZero && zeroSide === 0)
                   ? phase : retainedEnd ?? secondary.end) - offset),
                 referenceTick: String(ticks[0][index]), candidateTick: String(ticks[1][index]),
                 referenceSampleFs: String(golden.read),
@@ -9246,12 +9263,25 @@ async function* planWaveformGroup(
         let rightValue: string | undefined;
         let missing = false;
         const gates = enables[position]?.traces;
+        // For synchronous nCompare enables, a mismatch still present at the
+        // selection end can span a closed interval. A recovered pair reports
+        // the enabled intervals separately.
+        let splitClosedIntervals = false;
         const gateIndex = [0, 0];
         const gateActive = [false, false];
         let anyEnabled = false;
         let bothEnabled = false;
         const pairDifferences: ComparisonDifference[] = [];
         try {
+          if (nativePairLimit !== undefined && !ordered && !options.trigger && enable?.synchronized &&
+              enable.traces[0].filter(change => change.active).length > 1) {
+            const [referenceEnd, candidateEnd] = await Promise.all([
+              heldValue(physicalEvents(reference, leftSignal, end, end, referenceScale, 0n, operation, false)),
+              heldValue(physicalEvents(candidate, rightSignal, end, end, candidateScale, offset, operation, false)),
+            ]);
+            splitClosedIntervals = referenceEnd !== undefined && candidateEnd !== undefined &&
+              sameValue(referenceEnd, candidateEnd, options);
+          }
           let [a, b] = await Promise.all([left.next(), right.next()]);
           let time = start;
           function flush() {
@@ -9312,7 +9342,10 @@ async function* planWaveformGroup(
               leftValue !== undefined &&
               rightValue !== undefined &&
               !sameValue(leftValue, rightValue, options);
-            if (!enabled && active) skippedWhileDifferent = true;
+            if (!enabled && active) {
+              if (splitClosedIntervals) flush();
+              else skippedWhileDifferent = true;
+            }
             if (different) {
               // Retain the interval through inactive gaps only when the values still match the last reported mismatch.
               if (skippedWhileDifferent && (leftValue !== lastComparedLeft || rightValue !== lastComparedRight)) flush();
@@ -9593,17 +9626,29 @@ export async function compareWaveforms(
         side: check.side, text: "<-" + invalid[0] + "> out of range." });
       continue;
     }
-    const key = JSON.stringify([check.side, check.clock, check.noCase]);
+    const condition = "conditionSignal" in check;
+    const signal = condition ? check.conditionSignal : check.clock;
+    const key = JSON.stringify([condition, check.side, signal, check.noCase]);
     if (validated.has(key)) continue;
     try {
-      await findSignal(sources[check.side].backend, check.clock, ".", check.noCase);
+      if (condition) await findComparisonSignal(sources[check.side].backend, signal, check.noCase);
+      else {
+        const clock = await findSignal(sources[check.side].backend, signal, ".", check.noCase);
+        if (check.line !== undefined && (clock.width !== 1 || clock.real || clock.text)) {
+          const spelling = check.spelling ?? signal;
+          return ruleFailure({ code: "101", line: check.line, side: check.side, clock: spelling,
+            text: "Clock <" + spelling + "> should be digital and should be only one-bit." });
+        }
+      }
     } catch (error) {
       operation.throwIfAborted();
-      if (!(error instanceof Error) || comparisonSignalIssue(error) !== "missingSignal") throw error;
-      const clock = check.spelling ?? check.clock;
+      const issue = error instanceof Error && comparisonSignalIssue(error);
+      if (issue !== "missingSignal" && !(condition && issue === "invalidSlice")) throw error;
+      const spelling = check.spelling ?? signal;
       const waveform = check.side === "reference" ? "GOLDEN" : "SECONDARY";
-      return ruleFailure({ code: "101", line: check.line, side: check.side, clock,
-        text: "Can't find signal <" + clock + "> in " + waveform + " waveform file." });
+      return ruleFailure({ code: "101", line: check.line, side: check.side,
+        ...(!condition && { clock: spelling }),
+        text: "Can't find signal <" + spelling + "> in " + waveform + " waveform file." });
     }
     validated.add(key);
   }

@@ -13,7 +13,8 @@ const unary: Record<string, Unary> = {
 };
 
 const binary: Record<string, [number, Binary]> = {
-  "||": [1, "or"], "&&": [2, "and"], "|": [3, "bitOr"], "^": [4, "bitXor"], "&": [5, "bitAnd"],
+  "||": [1, "or"], "&&": [2, "and"], "|": [3, "bitOr"],
+  "^": [4, "bitXor"], "~^": [4, "bitXor"], "^~": [4, "bitXor"], "&": [5, "bitAnd"],
   "==": [6, "equal"], "!=": [6, "notEqual"], "===": [6, "caseEqual"], "!==": [6, "caseNotEqual"],
   "<": [7, "less"], "<=": [7, "lessEqual"], ">": [7, "greater"], ">=": [7, "greaterEqual"],
   "<<": [8, "shiftLeft"], ">>": [8, "shiftRight"], ">>>": [8, "arithmeticShiftRight"],
@@ -268,7 +269,9 @@ export function parseAssertionExpression(text: string, timing?: {
       if (!operator || operator[0] < priority) break;
       cursor++;
       const right = expression(delay, operator[0] + 1);
-      left = { start: left.start, end: right.end, value: { op: "binary", args: [operator[1], left.value, right.value] } };
+      const value: AssignmentValue = { op: "binary", args: [operator[1], left.value, right.value] };
+      left = { start: left.start, end: right.end,
+        value: token === "~^" || token === "^~" ? { op: "unary", args: ["bitNot", value] } : value };
       operations.push(left);
     }
     return left;

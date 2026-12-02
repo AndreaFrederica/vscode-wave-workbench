@@ -12,6 +12,20 @@ export interface ComparisonCondition {
   noCase?: boolean;
 }
 
+export function ncompareConditionExpression(text: string) {
+  // nCompare binds an adjacent unquoted single select as part of the
+  // recorded signal name. Multiple subscripts must be quoted together.
+  let invalid = false;
+  const expression = text.replace(/"[^"]*"|@?[A-Za-z_$][\w$./]*(?:\[[^\[\]\r\n]+\]|\\\[[^\[\]\\\r\n]+\\\])+(?![\w$.\[])/g,
+    operand => {
+      if (operand.startsWith('"')) return operand;
+      if (operand.indexOf("[") !== operand.lastIndexOf("[")) invalid = true;
+      return '"' + operand + '"';
+    });
+  if (invalid || /[\[\]]/.test(expression.replace(/"[^"]*"/g, ""))) return;
+  return expression;
+}
+
 export function compileComparisonCondition(text: string, unit = 1000000000000000n) {
   if (text.length > 4096) return;
   const paths = new Map<string, string>();

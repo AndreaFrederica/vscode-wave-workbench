@@ -3630,6 +3630,166 @@ test("nCompare applies independent condition offsets and retains them when saved
   assert.deepEqual(await compare('"tb.a" || #-1500ps "tb.b"'), [["0", "38000000"]]);
 });
 
+test("nCompare replays XNOR and escaped condition operands across separate enable windows", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-condition-xnor-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const [reference, candidate] = await Promise.all(["reference", "candidate"].map(async (side, value) => {
+    const file = path.join(directory, side + ".vcd");
+    await writeFile(file, [
+      "$timescale 1ns $end", "$scope module tb $end",
+      "$var wire 1 a a $end", "$var wire 1 b b $end", "$var wire 1 e \\flag.dot $end",
+      "$var wire 1 d diff $end", "$var wire 1 h held $end",
+      "$upscope $end", "$enddefinitions $end", "#0", "0a", "0b", "0e", "0d", value + "h",
+      "#1", value + "d", "#3", "1b", "1e", "#7", "0b", "0e", "#11", "1b", "#15", "0d", "#16", "",
+    ].join("\n"));
+    const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"));
+    t.after(() => backend.dispose());
+    return { backend, meta: await backend.request("open", { path: file }) };
+  }));
+  const rule = path.join(directory, "compare.ncr");
+  for (const [expression, end, expected] of [
+    ['"tb.a" ~^ "tb.b"', 15, [[1, 3], [7, 11], [0, 11]]],
+    ['"tb.a" ~^ "tb.b"', 14, [[1, 11], [0, 11]]],
+    ['"tb.a" ^~ "tb.b"', 15, [[1, 3], [7, 11], [0, 11]]],
+    ['"tb.\\flag.dot"', 15, [[3, 7], [3, 7]]],
+  ]) {
+    await writeFile(rule, [
+      "cmpOpenFsdb reference.vcd candidate.vcd", `cmpSetCmpOption -time (0ns,${end}ns) -glitch F`,
+      "cmpSetCmpTrigger -when {" + expression + "}", "cmpSetSignalPair tb.diff", "cmpSetSignalPair tb.held",
+      "cmpCompare", "",
+    ].join("\n"));
+    const result = await compareWaveforms(reference, candidate, await readNCompareRule(rule), operation());
+    assert.equal(result.complete, true);
+    const windows = result.differences.map(row => [Number(row.startFs) / 1e6, Number(row.endFsExclusive) / 1e6]);
+    assert.deepEqual(windows.sort(), expected.sort());
+  }
+});
+
+test("nCompare binds array condition names and reports declaration diagnostics", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-array-condition-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const [reference, candidate] = await Promise.all(["reference", "candidate"].map(async (side, value) => {
+    const file = path.join(directory, side + ".vcd");
+    await writeFile(file, [
+      "$timescale 1ns $end", "$scope module tb $end",
+      "$var wire 4 a a [3:0] $end", "$var wire 4 m mem[-1][1] [3:0] $end", "$var wire 1 q q $end",
+      "$upscope $end", "$enddefinitions $end",
+      "#0", "b1000 a", "b0100 m", value + "q", "#5", "b0000 a", "b0000 m", "#10", "",
+    ].join("\n"));
+    const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"));
+    t.after(() => backend.dispose());
+    return { backend, meta: await backend.request("open", { path: file }) };
+  }));
+  const rule = path.join(directory, "compare.ncr");
+  const project = path.join(directory, "compare.waveproj");
+  const open = "cmpOpenFsdb reference.vcd candidate.vcd";
+  const compare = async commands => {
+    await writeFile(rule, [...commands, "cmpCompare", ""].join("\n"));
+    await saveComparisonProject(project, await readNCompareRule(rule));
+    return compareWaveforms(reference, candidate, await readComparisonProject(project), operation());
+  };
+  const run = trigger => compare([open, "cmpSetScopePath tb tb", "cmpSetCmpTrigger -when " + trigger, "cmpSetSignalPair q"]);
+  for (const trigger of ["{a[3]}", "{a[3:2] == 2'b10}", '{"mem[-1][1][2]"}']) {
+    const result = await run(trigger);
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.differences.map(row => [row.startFs, row.endFsExclusive]), [["0", "5000000"]]);
+  }
+  for (const [trigger, side, message] of [
+    ['{"a"[3]}', undefined, 'Wrong logical expression: "a"[3].'],
+    ["{mem[-1][1]}", undefined, "Wrong logical expression: mem[-1][1]."],
+    ['S: {"mem[-1][8]"}', "candidate", "Can't find signal <mem[-1][8]> in SECONDARY waveform file."],
+  ]) {
+    const result = await run(trigger);
+    assert.equal(result.complete, false);
+    assert.deepEqual(result.differences, []);
+    assert.deepEqual(result.ruleDiagnostics, [{ code: "101", line: 3, ...(side && { side }), text: message }]);
+  }
+  const declaredNoCase = await compare([open, "cmpSetScopePath tb tb", "cmpSetCmpOption -nocase T",
+    "cmpSetCmpTrigger -when {A[3]}", "cmpSetCmpOption -nocase F", "cmpSetSignalPair q"]);
+  assert.equal(declaredNoCase.complete, true);
+  assert.deepEqual(declaredNoCase.differences.map(row => [row.startFs, row.endFsExclusive]), [["0", "5000000"]]);
+
+  const noPeer = await compare([open, "cmpSetCmpTrigger GOLDEN -when {tb.a[3]}", "cmpSetSignalPair tb.q"]);
+  assert.deepEqual(noPeer.ruleDiagnostics, [{ code: "101", line: 4,
+    text: "GOLDEN(SECONDARY) trigger must be setted if SECONDARY(GOLDEN) trigger has been setted." }]);
+  for (const [directive, text] of [
+    ["cmpSetCmpTrigger -when {}", "Wrong logical expression: ."],
+    ["cmpSetCmpTrigger -when G:", "Wrong number of args for option or command <-when>."],
+  ]) {
+    const invalid = await compare([open, directive, "cmpSetSignalPair tb.q"]);
+    assert.deepEqual(invalid.ruleDiagnostics, [{ code: "101", line: 2, text }]);
+  }
+});
+
+test("nCompare pairs condition-only windows with periodic and clock strobes", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-condition-only-strobe-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = [
+    "$timescale 1ns $end", "$scope module tb $end", "$var wire 1 g gate $end",
+    "$var wire 1 d delayed $end", "$var wire 1 h held $end", "$var wire 1 a late $end",
+    "$var wire 1 p pulse $end", "$var wire 2 o ordered [1:0] $end", "$var wire 1 c clk $end",
+    "$var wire 2 x lane[0] [1:0] $end", "$var wire 2 y lane[1] [1:0] $end",
+    "$upscope $end", "$enddefinitions $end",
+  ].join("\n");
+  for (const [filename, values] of [
+    ["reference.vcd", "\n#0\n1g\n0d\n0h\n0a\n0p\nb00 o\n0c\nb00 x\nb00 y\n" +
+      "#2\n1c\n#3\n1a\n#4\n0c\n#6\n1c\n#7\n0g\n0a\n#16\n"],
+    ["candidate.vcd", "\n#0\n1g\n0d\n1h\n0a\n0p\nb00 o\n0c\nb01 x\nb10 y\n#1\n1d\n" +
+      "#3\n1a\n1p\nb01 o\n0p\nb10 o\n#4\n1c\n#6\n0c\n#7\n0g\n0a\n#15\n0d\n#16\n"],
+  ]) await writeFile(path.join(directory, filename), header + values);
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }), () => {},
+  );
+  const rule = path.join(directory, "compare.ncr");
+  for (const [gateSide, periodicSide, exhausted, width] of [
+    ["GOLDEN", "SECONDARY", "reference", 0],
+    ["SECONDARY", "GOLDEN", "candidate", 1],
+  ]) {
+    await writeFile(rule, [
+      "cmpOpenFsdb reference.vcd candidate.vcd", "cmpSetCmpOption -time (0ns,15ns) -glitch F",
+      "cmpSetCmpTrigger " + gateSide + ' -when {"tb.gate"}',
+      "cmpSetCmpTrigger " + periodicSide + " -cycle 4ns -width " + width + "ns",
+      "cmpSetSignalPair tb.delayed", "cmpSetSignalPair tb.held", "cmpCompare", "",
+    ].join("\n"));
+    const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.differences.map(row =>
+      [result.pairs[row.pair].reference, row.endFsExclusive, row.candidateEndFsExclusive]),
+    [["tb.held", exhausted === "reference" ? "7000000" : "1000000", exhausted === "candidate" ? "7000000" : "0"]]);
+    assert.deepEqual(result.stabilityViolations, []);
+    assert.deepEqual(result.conditionExhaustions.map(row => [result.pairs[row.pair].reference, row.side, row.startFs, row.endFs]),
+      [["tb.held", exhausted, "0", "15000000"]]);
+  }
+  await writeFile(rule, [
+    "cmpOpenFsdb reference.vcd candidate.vcd", "cmpSetCmpOption -time (0ns,15ns) -glitch T",
+    'cmpSetCmpTrigger SECONDARY -when {"tb.late"}', "cmpSetCmpTrigger GOLDEN -cycle 3ns -width 0ns",
+    "cmpSetSignalPair tb.pulse", "cmpSetSignalPair tb.ordered", "cmpCompare", "",
+  ].join("\n"));
+  const ordered = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+  assert.equal(ordered.complete, true);
+  assert.deepEqual(ordered.stabilityViolations, []);
+  assert.deepEqual(ordered.differences.map(row => [
+    ordered.pairs[row.pair].reference, row.referenceValue, row.candidateValue, row.candidateStartFs,
+  ]), [["tb.ordered", "00", "10", "3000000"]]);
+  const clockRule = (await readFile(rule, "utf8")).replace("GOLDEN -cycle 3ns -width 0ns",
+    "GOLDEN -clock tb.clk -setup 0ns -hold 1ns");
+  await writeFile(rule, clockRule);
+  const clock = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+  assert.equal(clock.complete, true);
+  assert.deepEqual(clock.stabilityViolations, []);
+  assert.deepEqual(clock.differences.map(row => [
+    clock.pairs[row.pair].reference, row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+  ]), [["tb.ordered", "2000000", "3000000", "3000000", "7000000"]]);
+  await writeFile(rule, clockRule.replace("-clock tb.clk", "-clock S: tb.clk")
+    .replace("cmpSetSignalPair tb.pulse\ncmpSetSignalPair tb.ordered", "cmpSetSignalPair tb.lane"));
+  const array = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+  assert.equal(array.complete, true);
+  assert.deepEqual(array.differences.map(row => [
+    row.startFs, row.endFsExclusive, row.referenceValue, row.candidateValue, row.candidateStartFs,
+  ]), [["4000000", "5000000", "0000", "0110", "3000000"]]);
+});
+
 test("saved scope rules pair renamed and nested signals with directional state maps", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-compare-scopes-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -7100,6 +7260,48 @@ test("regression follows package constants through assertion guard functions", a
     ["wholeUnionChanged", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, range: "1:0", spare: "logic", pattern: "control: 2'b00, spare: 1'b0" }],
     ["wholeUnionTwoState", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, type: "bit", range: "1:0", spare: "logic", pattern: "control: 2'bx0, spare: 1'b0" }],
     ["wholeUnionTwoStateZero", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, type: "bit", range: "1:0", spare: "logic", pattern: "control: 2'b00, spare: 1'b0" }],
+    ["layoutFields", 2, 1, 0, false, "layout", { initializer: "'{high:3'bxx0, spare:1'b0}" }],
+    ["layoutLiteral", 2, 1, 0, true, "layout", { initializer: "4'bxx00" }],
+    ["layoutSigned", 2, 1, 0, false, "layout", { initializer: "SOURCE", signed: true }],
+    ["layoutCast", 2, 1, 0, false, "layout", { initializer: "cfg_t'((SOURCE))", signed: true }],
+    ["layoutTypeDefault", 2, 1, 0, false, "layout", { initializer: "'{high_t:3'bxx0, default:'0}" }],
+    ["layoutCrossPackageDefault", 2, 1, 0, true, "layout", {
+      initializer: "'{high_t:3'bxx0, default:'0}", externalType: true,
+    }],
+    ["layoutBuiltinDefault", 2, 1, 0, false, "layout", { initializer: "'{high:3'bxx0, logic:'0, default:'1}" }],
+    ["layoutUnsigned", 2, 1, 0, false, "layout", { initializer: "SOURCE" }],
+    ["projectionNamed", 2, 1, 0, false, "projection", { initializer: "'{high:3'bxx0, spare:'0}" }],
+    ["projectionLiteral", 2, 1, 0, true, "projection", { initializer: "4'bxx01" }],
+    ["projectionSigned", 2, 1, 0, false, "projection", { initializer: "SOURCE", signed: true }],
+    ["projectionCast", 2, 1, 0, true, "projection", { initializer: "cfg_t'((SOURCE))", signed: true }],
+    ["projectionChanged", 2, 1, 0, false, "projection", { initializer: "SOURCE" }],
+    ["projectionOpaque", 2, 1, 0, false, "projection", { initializer: "4'b1100 & {MASK, 3'b000}" }],
+    ["projectionOpaqueChanged", 2, 0, 0, false, "projection", { initializer: "4'b1100 & {MASK, 3'b000}" }],
+    ["selectionFixed", 2, 1, 0, false, "selection", { initializer: "4'bxx00", select: "2:1" }],
+    ["selectionPlus", 2, 1, 0, true, "selection", { initializer: "4'bxx11", select: "options::INDEX+:2" }],
+    ["selectionMinus", 2, 1, 0, false, "selection", { initializer: "4'bxx01", select: "2-:2" }],
+    ["selectionChanged", 2, 0, 0, false, "selection", { initializer: "4'bxx00", select: "INDEX+:2" }],
+    ["selectionShadow", 2, 1, 0, false, "selection", { initializer: "4'bxx00", select: "INDEX+:2", localIndex: true }],
+    ["selectionShadowChanged", 2, 1, 0, false, "selection", { initializer: "4'bxx10", select: "INDEX+:2", localIndex: true }],
+    ["childPattern", 1, 1, 0, false, "wholeChild", { direct: true, pattern: "control: '{1, 0}, spare: 0" }],
+    ["childPacked", 1, 1, 0, true, "wholeChild", { direct: true, packed: "3'b101" }],
+    ["childChanged", 1, 1, 0, false, "wholeChild", { direct: true, packed: "3'b111" }],
+    ["childMixedUnknown", 1, 1, 0, false, "wholeChild", { direct: true, packed: "3'bx00", spare: "logic" }],
+    ["childMixedZero", 1, 1, 0, false, "wholeChild", { direct: true, packed: "3'b000", spare: "logic" }],
+    ["childAllBitUnknown", 1, 1, 0, false, "wholeChild", { direct: true, packed: "3'bx00" }],
+    ["bitContextEqualX", 2, 1, 0, false, "bitContextEqual", { initializer: "3'bx00", bitContext: true }],
+    ["bitContextEqualQualified", 2, 1, 0, true, "bitContextEqual", { initializer: "3'bx01", bitContext: true }],
+    ["bitContextEqualZ", 2, 1, 0, false, "bitContextEqual", { initializer: "3'bz00", bitContext: true }],
+    ["bitContextEqualZero", 2, 1, 0, false, "bitContextEqual", { initializer: "3'b000", bitContext: true }],
+    ["bitContextUnknownX", 2, 1, 0, false, "bitContextUnknown", { initializer: "3'bx00", bitContext: true }],
+    ["bitContextUnknownZero", 2, 1, 0, false, "bitContextUnknown", { initializer: "3'b000", bitContext: true }],
+    ["bitContextSelectX", 2, 1, 0, false, "bitContextSelect", { initializer: "3'bx00", bitContext: true }],
+    ["bitContextSelectZero", 2, 1, 0, false, "bitContextSelect", { initializer: "3'b000", bitContext: true }],
+    ["taggedAlpha", 2, 1, 0, false, "tagged", { tagged: "tagged alpha 2'b10" }],
+    ["taggedQualified", 2, 1, 0, true, "tagged", { tagged: "tagged alpha 2'h2" }],
+    ["taggedPayload", 2, 1, 0, false, "tagged", { tagged: "tagged alpha 2'b11" }],
+    ["taggedBeta", 2, 1, 0, false, "tagged", { tagged: "tagged beta 1'b1" }],
+    ["taggedVoid", 2, 1, 0, false, "tagged", { tagged: "tagged none" }],
   ];
   const runs = [];
   for (const [name, base, mask, unused, qualified, shadow, typeLayout, enumMember = "MASK_ON"] of variants) {
@@ -7156,11 +7358,48 @@ test("regression follows package constants through assertion guard functions", a
       unionUnknown: ["return !rst_n || ($isunknown(" + packagePrefix + "CFG.control.enable) && holdoff);"],
       wholeStruct: ["return !rst_n || ((" + packagePrefix + "CFG === 3'b100) && holdoff);"],
       wholeUnion: ["return !rst_n || ((" + packagePrefix + "CFG === 3'bx00) && holdoff);"],
+      layout: ["return !rst_n || ((" + packagePrefix + "CFG === 4'bxx00) && holdoff);"],
+      projection: ["return !rst_n || ((" + packagePrefix + "CFG.high === 3'bxx0) && holdoff);"],
+      selection: [
+        ...(structure?.localIndex ? ["int INDEX = 0;"] : []),
+        "return !rst_n || ((" + packagePrefix + "CFG.high[" + structure?.select + "] === 2'bxx) && holdoff);",
+      ],
+      wholeChild: ["return !rst_n || ((" + packagePrefix + "CFG.control === 2'b10) && holdoff);"],
+      bitContextEqual: ["return !rst_n || ((" + packagePrefix + "CFG.high === 2'bx0) && holdoff);"],
+      bitContextUnknown: ["return !rst_n || ($isunknown((" + packagePrefix + "CFG.high)) && holdoff);"],
+      bitContextSelect: ["return !rst_n || ($isunknown(" + packagePrefix + "CFG.high[1]) && holdoff);"],
+      tagged: [
+        "if (" + packagePrefix + "CFG matches tagged alpha .payload) return !rst_n || ((payload === 2'b10) && holdoff);",
+        "return !rst_n;",
+      ],
       enumValue: ["return !rst_n || (USE_HOLDOFF == 2 && holdoff);"],
       enumDirect: ["return !rst_n || (" + (qualified ? "gates::" : "") + "MASK_ON == 2 && holdoff);"],
     }[shadow] ?? ["return !rst_n || " + maskExpression + " && holdoff;"];
     const structureDeclarations = [];
-    if (structure) {
+    const layoutDeclarations = structure?.externalType ? [
+      "package layout_types;",
+      "typedef struct packed { logic [2:0] high; logic spare; } cfg_t;",
+      "endpackage",
+    ] : [];
+    if (structure?.tagged) {
+      structureDeclarations.push(
+        "typedef union tagged packed { logic [1:0] alpha; logic beta; void none; } cfg_t;",
+        "const cfg_t CFG = " + structure.tagged + ";",
+      );
+    } else if (structure?.initializer) {
+      const signed = structure.signed ? "signed " : "";
+      const cfgType = structure.externalType ? "layout_types::cfg_t" : "cfg_t";
+      structureDeclarations.push(
+        "typedef logic [0:2] high_t;",
+        ...(!structure.externalType ? [structure.bitContext
+          ? "typedef struct packed { bit [1:0] high; logic spare; } cfg_t;"
+          : "typedef struct packed { logic [2:0] high; logic spare; } cfg_t;"] : []),
+        "typedef struct packed " + signed + "{ logic [1:0] lead; logic last; } source_t;",
+        "localparam source_t SOURCE = '{2'bx0, 1'b0};",
+        "localparam int INDEX = " + mask + ";",
+        "localparam " + cfgType + " CFG = " + structure.initializer + ";",
+      );
+    } else if (structure) {
       structureDeclarations.push("typedef " + (structure.type ?? "bit") + " field_t;");
       if (structure.symbolic) structureDeclarations.push("localparam int STEP = 1;", "localparam int COUNT = STEP + 1;");
       const kind = structure.union ? "union" : "struct";
@@ -7170,7 +7409,7 @@ test("regression follows package constants through assertion guard functions", a
       if (structure.range) structureDeclarations.push("localparam int WIDTH = " + base + ";");
       structureDeclarations.push(...(structure.constants ?? []));
       const inlineType = "struct packed { " + flatType + " control; " + (structure.spare ?? "bit") + " spare; }";
-      const initializer = " CFG = '{" + structure.pattern + "};";
+      const initializer = " CFG = " + (structure.packed ?? "'{" + structure.pattern + "}") + ";";
       if (structure.direct) {
         const keyword = structure.parameter ? "parameter" : "localparam";
         structureDeclarations.push(keyword + " " + inlineType + initializer);
@@ -7189,6 +7428,7 @@ test("regression follows package constants through assertion guard functions", a
     }
     await Promise.all([
       writeFile(path.join(root, "options.sv"), [
+        ...layoutDeclarations,
         "package options;", "parameter bit BASE = " + base + ", MASK = " + mask + ";",
         "localparam int UNUSED = " + unused + ";",
         ...(typed ? ["localparam int WIDTH = " + typed[0] + ";", "typedef bit [WIDTH-1:0] mask_t;"] : []),
@@ -7229,19 +7469,26 @@ test("regression follows package constants through assertion guard functions", a
   }));
   assert.deepEqual(memberships.map(runs => runs.join(",")).sort(), [
     "afterLoop", "afterLoopChanged",
+    "bitContextEqualX,bitContextEqualQualified", "bitContextEqualZ", "bitContextEqualZero",
+    "bitContextSelectX,bitContextSelectZero", "bitContextUnknownX,bitContextUnknownZero",
     "block,blockChanged", "branch,branchQualified", "branchChanged",
     "caseChanged", "caseInside", "caseInsideChanged", "caseLabel", "caseLabelChanged",
     "caseSelect,caseQualified", "caseShadow,caseShadowChanged",
-    "changedFirst", "changedSecond", "enumChanged", "enumSymbolic,enumQualified", "enumSymbolicChanged",
+    "changedFirst", "changedSecond", "childChanged", "childMixedUnknown", "childMixedZero,childAllBitUnknown",
+    "childPattern,childPacked", "enumChanged", "enumSymbolic,enumQualified", "enumSymbolicChanged",
     "enumValue,enumImplicit,enumUnused,rangedCount,rangedExpanded,rangedAscending,rangedDescending,rangedFollowing",
+    "layoutFields,layoutLiteral,layoutSigned,layoutCast,layoutTypeDefault,layoutCrossPackageDefault,layoutBuiltinDefault", "layoutUnsigned",
     "loop,loopQualified", "loopChanged", "loopShadow,loopShadowChanged",
-    "packedUnion", "packedUnionChanged",
+    "projectionChanged", "projectionNamed,projectionLiteral,projectionSigned,projectionCast",
+    "projectionOpaque", "projectionOpaqueChanged",
     "rangedChanged", "rangedSymbolic", "rangedSymbolicChanged",
     "reference,qualified,unused",
+    "selectionChanged", "selectionFixed,selectionPlus,selectionMinus", "selectionShadow", "selectionShadowChanged",
     "shadowLocal,shadowLocalChanged", "shadowPort,shadowPortChanged",
     "sibling", "siblingChanged",
-    "struct,structUnused,structQualified,structDefault,structPositional,nested,nestedQualified,nestedPositional,nestedDefault,inlineNested,inlineQualified,directStruct,directParameter,directRepeated,symbolicRepeat,symbolicRepeatQualified",
-    "structChanged,structPositionalChanged,nestedChanged,inlineChanged,directChanged,symbolicRepeatChanged", "structTypeChanged",
+    "struct,structUnused,structQualified,structDefault,structPositional,nested,nestedQualified,nestedPositional,nestedDefault,inlineNested,inlineQualified,directStruct,directParameter,directRepeated,symbolicRepeat,symbolicRepeatQualified,packedUnion",
+    "structChanged,structPositionalChanged,nestedChanged,inlineChanged,directChanged,symbolicRepeatChanged,packedUnionChanged", "structTypeChanged",
+    "taggedAlpha,taggedQualified", "taggedBeta", "taggedPayload", "taggedVoid",
     "typed,typedQualified", "typedValue", "typedWidth",
     "unionBitX,unionBitZ,unionBitZero", "unionSignedSymbol,unionSignedExpanded,unionSignCast,unionReplicate",
     "unionSymbolChanged,unionNarrowCast,unionConcatChanged,unionSelectChanged,unionMultiChanged",
