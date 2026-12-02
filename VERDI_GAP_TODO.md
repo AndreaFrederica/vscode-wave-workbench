@@ -136,7 +136,7 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 - [x] **两级同步器候选。** 支持按 2–8 级查找同一目的时钟上的直接采样链。实际测试中的 `sync_first → sync_q` 符合规则，`tap_first` 的旁路扇出仍列为跨域候选。选择三级要求时两级链仍列为普通候选。
 - [x] **原生工具对照。** 相同 RTL 经 VCS 和 Verilator 5.054 实际运行。Verdi nAnalyzer T-2022.06-SP2 与 Workbench 都得到六个时钟组及相同存储信号数，包括三个锁存器。Verdi 的 Crossing Paths 界面显示参考寄存器到目的时钟的两个寄存器对。Verdi Tcl 文本转储早期尝试返回空文件，逐条报告与同步器模板的完整对照继续跟踪。
 - [x] **复跑。** Node 回归通过 165 项，夹具跳过 120 项。OpenTitan 原子适配器子树报告 1 个时钟组和 4 项缺口，Nova FPnew 双标签样本报告 10 个组、229 条结构候选和 49 项缺口。
-- [ ] **剩余范围。** 传统组合进程推断锁存器、带复杂条件的锁存器、库门控单元、多级时钟选择、SDC 约束和通用同步器模板仍待实现或复核。
+- [ ] **剩余范围。** 传统组合进程中的单比特使能锁存器见批次 1133。复合条件、按位写入、库门控单元、多级时钟选择、SDC 约束和通用同步器模板继续按各自的后续批次核查。
 
 本批证据位于 `/tmp/ww-verdi-clock-gating.dmVFUZ`。Verdi 计数见 `vcs/clock-summary.txt`，跨域界面见 `vcs/crossing-screen.png`，两种仿真器的 Workbench 结果见 `vcs/full.jsonl` 和 `verilator/full.jsonl`，实际工程与回归结果见 `opentitan.jsonl`、`nova.jsonl` 和 `node.log`。
 
@@ -9913,3 +9913,54 @@ VNC 从等价转调组打开候选接口源码第 9 行。类型检查、构建�
 - [x] **实录和桌面。** 三拍选区的 36 条规则全部与 Verdi 一致。实际 VS Code 桌面从 VCS FSDB 读出基准 5 ns、待测 3 ns 的零宽差异，随后显示待测侧 6–10 ns 的 `533`。
 
 两种 VCS FSDB 读法和 Verilator VCD 各验证 3803 条规则，逐项与 Verdi 一致。类型检查、构建和空白检查通过。Node 集中回归通过 333 项，失败 0 项，700 项按夹具配置跳过。其中 OpenTitan/Nova 原生事务、OpenTitan 多种子根因以及同 tick 毛刺、同 ID 插入重试、跨工作树归组的三项优先回归通过。证据见 `/tmp/ww-ncompare-three-apertures-1132-fhBqGS` 中的 `matrix-summary.json`、`longer-probes-new-independent-all-verified.json`、`desktop/verified.json`、`desktop/mixed.png` 和 `regression-final.log`。
+
+### 长期对齐批次 1133
+
+- [x] **隐式敏感列表的锁存器。** Vide 从语法树标识 `always @*`、`always @(*)` 和 `always_comb`。Workbench 在一个进程独占写入、整信号的所有写入都受同一个可解析的单比特条件约束时推断透明电平，并把这些锁存器计入时钟域。先赋默认值和写满 if/else 两个分支的对照用例仍归入组合逻辑。识别用作时钟门控的低电平锁存器 `gate_en`。
+- [x] **原版、录波和桌面。** 按本机 `nAnalyzer.pdf` 的时钟域提取流程，Verdi T-2022.06-SP2 将锁存器按透明电平归组。VCS KDB 与 Verilator 展开数据在 Workbench 均给出高、低电平各 3 位锁存器，与 Verdi 对 `clk` 两组的存储计数一致。5–24 ns 的 12 路 VCS FSDB 与 Verilator VCD 槽末值共 240 项一致。VS Code 的时钟域列表显示两组各 3 位，点击 `star_hi` 跳到赋值行。
+- [x] **复合使能。** Verdi 另为 `clk && en` 建立 `GEN0_qualified` 域并归入 1 个锁存器。复合谓词与固定部分位写入的后续实测见批次 1134。
+
+复跑实际 OpenTitan 原子适配器的 9 个模块以及 Nova FPnew 双标签的 58 个模块，分别得到 1 组和 10 组时钟。Vide Release 构建、Wave Workbench 构建和类型检查通过。Node 集中回归 347 项通过、0 项失败、688 项按夹具配置跳过。证据见 `/tmp/ww-implicit-latches-1133-CoLVvz` 的 `vcs/clock-summary.txt`、两种展开的 `after.ndjson`、`wave-parity.json`、`desktop/verified.json`、`desktop/clock-domains.png`、`opentitan.ndjson`、`nova.ndjson` 和 `regression-verified.log`。
+
+### 长期对齐批次 1134
+
+- [x] **复合使能。** 隐式敏感进程和 `always_latch` 的单比特 AND、OR、反相和嵌套谓词形成可查看的时钟域。报告保留布尔表达式、透明电平、输入和已识别的父时钟。按实际存储信号匹配 Verdi 生成的域名，五个复合域各计一个锁存器。
+- [x] **固定部分位写入。** 按同一进程实际写入的位段推断保持区间。其他使能或无条件写入重叠的位从该区间扣除。验收中 `slices[5:3]` 和 `slices[2:1]` 分属高、低电平透明域，`overlap[5:4]` 保留高电平锁存。主时钟的高、低电平域分别为 8 位与 5 位，与 Verdi 一致。VS Code 显示位段，并可打开源赋值。
+- [x] **仿真器对照。** VCS KDB 与 Verilator elaboration 在 Workbench 都得到与 Verdi 一致的 8 个域和存储计数。5–24 ns 的 240 项槽末对照中 229 项一致，11 项集中在 `overlap[5:4]`。Verilator 5.054 样本在这些时刻保留 0，VCS T-2022.06-SP2 记录 1。去掉赋值的重叠部分后，Verilator 仍复现这 11 项。
+- [ ] **覆盖边界。** 简单动态选择和混合位段的逐位路径见批次 1135。未解析谓词及同一位的多进程写入仍待对照。
+
+Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0 项失败、688 项按夹具配置跳过。实际 OpenTitan 原子适配器与 Nova FPnew 双标签续验分别报告 1 组和 10 组时钟。证据见 `/tmp/ww-latch-predicates-1134-UMKKco` 的 `vcs/clock-summary.txt`、`parity.json`、`parity-disjoint.json`、`desktop/latch-bits.png`、`regression-final.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1135
+
+- [x] **混合位段的 CDC。** 路径按实际锁存位停止，组合位继续沿扇入回溯。验收覆盖同一总线的高电平锁存位、低电平锁存位和组合位，经过升序重排进入降序采样总线。结构候选保留真实位号，例如 `mixed[2] → reordered[1] → capture_bus[1]`。实际 VS Code 可选中这条路径并打开采样赋值。
+- [x] **动态选择。** 单一动态索引与锁存使能独立且合法位范围可求出时，报告可能写入的各位。本轮 `dynamic_write[index]` 的三个合法位均计入使能域，越界索引没有生成额外位。读取 `mixed[index & 1]` 只连第 0 位与第 1 位。
+- [x] **结构对照。** VCS KDB 和 Verilator elaboration 均报告相同的 13 条 Workbench 位路径。两个后端的五个域及存储位数均与 Verdi nAnalyzer 短报表一致。实际 OpenTitan 原子适配器和 Nova FPnew 双标签的时钟域查询分别报告 1 组和 10 组。
+- [ ] **验收余项。** Verdi 路径导出与动态选择的后续对照见批次 1136。VCS FSDB 与 Verilator VCD 的 248 项槽末实录有 136 项已知值一致、98 项已知值不同、14 项含未知或缺失值。差异涉及混合锁存总线和相关采样，结构路径对照保留各后端的原始录波。同一位的多进程竞争仍待覆盖。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 351 项、0 项失败、688 项按夹具配置跳过。证据见 `/tmp/ww-mixed-latch-cdc-1135-qSflr4` 的 `verified.json`、`vcs/clock-summary.txt`、`vcs/oracle-paths.log`、`wave-parity.json`、`desktop/latch-bits.png`、`opentitan.ndjson`、`nova.ndjson` 和 `regression-final.log`。
+
+### 长期对齐批次 1136
+
+- [x] **原版路径导出。** 按本机 Verdi Tcl 手册先运行 `schCrossingPath`，再用 `schShowCrossingPath -includeMid -dumpFile` 导出。批次 1135 的六组 CDC 域对均出现。Verdi 导出 12 条存储对，Workbench 报告 13 条逐位路径。四组域对的条数一致。动态写入组在 Verdi 合为一条，Workbench 分为三个位。高电平锁存域至目的域的额外 Verdi 路径经过动态选择节点，Workbench 的掩码分析将该高位排除。
+- [x] **使能与索引的联合求值。** 在一维 packed 目标、可解析使能和有限四态输入组合下求出使能成立且索引合法的写入位。两种展开均将 `if (idx_bit) by_level[idx_bit]` 收敛至第 1 位，并覆盖低电平使能、掩码、拼接、无条件覆盖写入和越界。Workbench 四组锁存位数分别为 3、1、1、2。Verdi 在相应各组报告 7、8、4、4 位。VS Code 核实第 1 位并打开对应赋值。
+- [x] **实录边界。** VCS FSDB 和 Verilator VCD 的 312 个逐位样本中，VCS 已知的 88 个值都匹配，另有 224 个 VCS 未知值。其中越界目标在 VCS 始终保持未知，Verilator 5.054 在 3–6 ns 的第 1 位出现 1。
+- [ ] **覆盖边界。** 多维动态写入的位数和坐标见批次 1137。相关输入超过四位且无简单独立索引范围、依赖未知控制表达式及同一位的多进程写入仍待覆盖。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 353 项，失败 0 项，按夹具配置跳过 688 项。OpenTitan 原子适配器和 Nova FPnew 双标签时钟域查询分别得到 1 组和 10 组。证据见 `/tmp/ww-guarded-latch-1136-UPLLZa` 的 `oracle/all-crossings.txt`、`structural-comparison.json`、`vcs/clock-summary.txt`、`wave-parity.json`、`desktop/latch-bits.png`、`regression-final.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1137
+
+- [x] **多维动态写入的锁存位。** 联合计算使能条件和各维索引，保留索引之间共享的输入关系。夹具覆盖二维和三维 packed 目标、动态整行赋值、升序与降序维度、`+:` 和 `-:` 以及固定覆盖写入。同一位的重叠写入区间计数去重。VS Code 列出 `indexed_lane[1][1]` 和 `indexed_lane[1][3]` 并跳转到对应源赋值。
+- [x] **结构与录波。** VCS KDB 和 Verilator elaboration 在 Workbench 均得到 5 个域及 19 个锁存位，六个存储信号的坐标逐一相同。Verdi T-2022.06-SP2 的短报表只输出一个 `Floating Net` 组并计数为 6，原版的逐位归属缺少可比证据。VCS FSDB 的多维子段按声明顺序拼接后与 Verilator VCD 对照，840 个逐位样本中 258 个 VCS 已知位均匹配，582 个 VCS 位为未知值。
+- [ ] **覆盖边界。** 多维跨域路径的逐坐标传播见批次 1138。同一位的多进程写入和超出枚举能力的相关表达式仍待对照。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 355 项，失败 0 项，按夹具配置跳过 688 项。OpenTitan 原子适配器和 Nova FPnew 双标签续验分别报告 1 组和 10 组时钟。证据见 `/tmp/ww-packed-latch-1137-9jQ7sP` 的 `structural-comparison.json`、`vcs/clock-summary.txt`、`wave-parity.json`、`desktop/latch-bits.png`、`regression-final.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1138
+
+- [x] **多维 packed CDC。** 跨域回溯保留各维坐标并按端口声明方向映射。静态和可枚举的动态索引以及动态部分选择按目标位求依赖。各维共用的索引输入联合求值，结构路径的枚举范围最多四个输入位。组合位继续沿扇入回溯，锁存坐标作为独立的存储端点。
+- [x] **两种后端与桌面。** VCS KDB 和 Verilator elaboration 均给出相同的 13 条逐坐标结构路径。VS Code 中打开 `mixed[1][1]` 经 `relay.bus_in[0][2]` 到 `capture_bus[2]` 的路径，跳转到第 27 行的采样赋值。Workbench 报告 16 个目的触发器位、2 个源触发器位及高低电平各 1 个锁存位。
+- [ ] **Verdi 与实录对照。** Verdi T-2022.06-SP2 报告 15 个目的触发器位、2 个源触发器位和 1 个 `Floating Net`，本夹具的 `schCrossingPath` 返回空结果。VCS FSDB 和 Verilator VCD 的 756 个逐位样本中，VCS 已知值有 280 项匹配、104 项不同，另有 372 项为 X/Z。逐路径原版对照和动态路径的实录追踪仍待验收。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 357 项，失败 0 项，按夹具配置跳过 688 项。OpenTitan 原子适配器和 Nova FPnew 双标签续验分别报告 1 组和 10 组时钟。证据见 `/tmp/ww-packed-cdc-1138-Y1gAmk` 的 `structural-comparison.json`、`vcs/clock-summary.txt`、`vcs/oracle.log`、`wave-parity.json`、`desktop/verified.json`、`desktop/latch-bits.png`、`regression-final.log`、`opentitan.ndjson` 和 `nova.ndjson`。

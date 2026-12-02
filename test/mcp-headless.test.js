@@ -5579,6 +5579,192 @@ for (const [simulator, fixture] of [
     assert.equal(crossing(threeStages, "sync_first").synchronizer, undefined);
   });
 }
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_IMPLICIT_LATCHES],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_IMPLICIT_LATCHES],
+]) {
+  test(simulator + " groups implicit latches and marks a latch-held clock enable", {
+    skip: !fixture,
+  }, () => {
+    const scope = "latch_tb.dut.";
+    const [, report] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: ["latch_tb.clk"] }],
+    ]);
+    const groups = new Map(report.sourceGroups.map(group => [group.id, group]));
+    for (const edge of ["rising", "falling"]) {
+      const group = groups.get("latch_tb.clk:" + edge);
+      assert.equal(group.latchCount, 3);
+      assert.equal(group.latchBitCount, 3);
+    }
+    const members = edge => report.domains.find(domain => domain.id === scope + "clk:" + edge)
+      .members.map(member => member.signal.slice(scope.length)).sort();
+    assert.deepEqual(members("high"), ["comb_hi", "compare_hi", "star_hi"]);
+    assert.deepEqual(members("low"), ["explicit_lo", "gate_en", "paren_lo"]);
+    assert.equal(groups.get(scope + "gated_clk:rising").gates[0].kind, "latchHeldEnable");
+    assert.ok(report.domains.every(domain => domain.members.every(member =>
+      member.signal !== scope + "complete_mux" && member.signal !== scope + "defaulted")));
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_LATCH_PREDICATES],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_LATCH_PREDICATES],
+]) {
+  test(simulator + " groups compound latch enables and counts disjoint storage bits", {
+    skip: !fixture,
+  }, () => {
+    const scope = "latch_tb.dut.";
+    const [, report] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: ["latch_tb.clk"] }],
+    ]);
+    const groups = new Map(report.sourceGroups.map(group => [group.id, group]));
+    assert.equal(groups.get("latch_tb.clk:rising").latchBitCount, 8);
+    assert.equal(groups.get("latch_tb.clk:falling").latchBitCount, 5);
+    const member = (edge, signal) => report.domains.find(domain => domain.id === scope + "clk:" + edge)
+      .members.find(row => row.signal === scope + signal);
+    assert.deepEqual(member("high", "slices").latchBitRanges, [[3, 5]]);
+    assert.deepEqual(member("low", "slices").latchBitRanges, [[1, 2]]);
+    assert.deepEqual(member("high", "overlap").latchBitRanges, [[4, 5]]);
+    for (const [signal, level, parent, inputs] of [
+      ["qualified", "high", "rising", 2],
+      ["compound_explicit", "high", "rising", 2],
+      ["compound_inv", "low", "falling", 2],
+      ["compound_or", "high", "rising", 2],
+      ["compound_multi", "high", "rising", 3],
+    ]) {
+      const domain = report.domains.find(row => row.members.some(member => member.signal === scope + signal));
+      assert.equal(domain.edge, level);
+      assert.equal(domain.clockPredicateInputs.length, inputs);
+      const group = report.sourceGroups.find(row => row.clocks.includes(domain.id));
+      assert.equal(group.latchBitCount, 1);
+      assert.deepEqual(group.parentClockGroups, ["latch_tb.clk:" + parent]);
+    }
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_MIXED_LATCH_CDC],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_MIXED_LATCH_CDC],
+]) {
+  test(simulator + " resolves CDC through individual latch and combinational lanes", {
+    skip: !fixture,
+  }, () => {
+    const top = "mixed_latch_cdc_tb";
+    const scope = top + ".dut.";
+    const [, report] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: ["source_clk", "dest_clk", "latch_clk"].map(name => top + "." + name) }],
+    ]);
+    const names = crossings => crossings.map(({ path }) => path.map(name => name.slice(scope.length)).join(" -> ")).sort();
+    assert.deepEqual(names(report.crossings), [
+      "comb_launch -> mixed[0] -> capture_comb",
+      "comb_launch -> mixed[0] -> capture_selected",
+      "comb_launch -> mixed[0] -> reordered[0] -> capture_bus[2]",
+      "high_launch -> dynamic_write[0]",
+      "high_launch -> dynamic_write[1]",
+      "high_launch -> dynamic_write[2]",
+      "high_launch -> mixed[2]",
+      "low_launch -> mixed[1]",
+      "mixed[1] -> capture_lo",
+      "mixed[1] -> capture_selected",
+      "mixed[1] -> reordered[2] -> capture_bus[0]",
+      "mixed[2] -> capture_hi",
+      "mixed[2] -> reordered[1] -> capture_bus[1]",
+    ]);
+    const dynamic = report.domains.find(domain => domain.id === scope + "en:high");
+    assert.deepEqual(dynamic.members.map(member => member.latchBitRanges), [[[0, 2]]]);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_GUARDED_LATCH_SELECTOR],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_GUARDED_LATCH_SELECTOR],
+]) {
+  test(simulator + " derives latch lanes from the guard and selector together", {
+    skip: !fixture,
+  }, () => {
+    const top = "latch_selectors_tb";
+    const scope = top + ".dut.";
+    const [, report] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: ["enable", "idx_bit"].map(name => top + "." + name) }],
+    ]);
+    const ranges = report.domains.flatMap(domain => domain.members.map(member => [
+      member.signal.slice(scope.length), domain.edge,
+      member.latchBitRanges.flatMap(([first, last]) => Array.from({ length: last - first + 1 }, (_, i) => first + i))
+        .sort((a, b) => a - b),
+    ]));
+    assert.deepEqual(ranges.sort(), [
+      ["by_level", "high", [1]],
+      ["low_level", "low", [1]],
+      ["masked", "high", [0, 1]],
+      ["overlapping", "high", [1]],
+      ["paired", "high", [2, 3]],
+    ]);
+    assert.ok(!report.issues.some(issue => issue.reason === "unresolvedLatchWriteSelection"));
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_PACKED_LATCH],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_PACKED_LATCH],
+]) {
+  test(simulator + " retains correlated packed latch selectors and partial writes", {
+    skip: !fixture,
+  }, () => {
+    const top = "latch_packed_tb";
+    const scope = top + ".dut.";
+    const [, report] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: ["en", "row"].map(name => top + "." + name) }],
+    ]);
+    const members = Object.fromEntries(report.domains.flatMap(domain => domain.members.map(member => {
+      const { dimensions, offsets } = member.latchPackedRanges;
+      const bits = new Set(offsets.flatMap(([first, end]) =>
+        Array.from({ length: end - first }, (_, i) => first + i)));
+      return [member.signal.slice(scope.length), [domain.edge, dimensions, [...bits].sort((a, b) => a - b)]];
+    })));
+    assert.deepEqual(members, {
+      masked_lane: ["high", [[1, 0], [3, 0]], [0, 2, 5]],
+      correlated: ["high", [[1, 0], [1, 0], [3, 0]], [0, 2, 13, 15]],
+      minus_lane: ["high", [[0, 1], [0, 3]], [0, 1, 2]],
+      plus_lane: ["high", [[1, 0], [3, 0]], [4, 5, 6]],
+      indexed_lane: ["high", [[1, 0], [3, 0]], [5, 7]],
+      prefix_lane: ["low", [[1, 0], [3, 0]], [0, 1, 2, 3]],
+    });
+    assert.equal(report.sourceGroups.reduce((count, group) => count + group.latchBitCount, 0), 19);
+  });
+}
+for (const [simulator, fixture] of [
+  ["VCS", process.env.WAVE_TEST_VCS_PACKED_CDC],
+  ["Verilator", process.env.WAVE_TEST_VERILATOR_PACKED_CDC],
+]) {
+  test(simulator + " follows packed CDC coordinates through dynamic reads and ports", {
+    skip: !fixture,
+  }, () => {
+    const top = "packed_cdc_tb";
+    const scope = top + ".dut.";
+    const [, report] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      ["wave_clock_domains", { clockSources: ["src_clk", "dst_clk", "latch_clk"].map(name => top + "." + name) }],
+    ]);
+    const paths = report.crossings.map(({ path }) => path.map(name => name.slice(scope.length)).join(" -> ")).sort();
+    assert.deepEqual(paths, [
+      "comb_source -> mixed@{(0,0)} -> capture_comb",
+      "comb_source -> mixed@{(0,0)} -> capture_grid@{(0,0)}",
+      "comb_source -> mixed@{(0,0)} -> relay.bus_in@{(1,3)} -> relay.lanes[0] -> lanes[0] -> capture_bus[0]",
+      "mixed@{(0,2)} -> capture_grid@{(0,2)}",
+      "mixed@{(0,2)} -> capture_indexed",
+      "mixed@{(0,2)} -> capture_lo",
+      "mixed@{(0,2)} -> relay.bus_in@{(1,1)} -> relay.lanes[3] -> lanes[3] -> capture_bus[3]",
+      "mixed@{(1,1)} -> capture_grid@{(1,1)}",
+      "mixed@{(1,1)} -> capture_hi",
+      "mixed@{(1,1)} -> capture_indexed",
+      "mixed@{(1,1)} -> relay.bus_in@{(0,2)} -> relay.lanes[2] -> lanes[2] -> capture_bus[2]",
+      "whole_source -> mixed@{(0,2)}",
+      "whole_source -> mixed@{(1,1)}",
+    ]);
+    assert.ok(!report.issues.some(issue => issue.reason === "packedRtlBitCoverage"));
+  });
+}
 test("VCS X trace groups shared waveform causes and reports missing evidence", {
   skip: !traceXFixture,
 }, () => {

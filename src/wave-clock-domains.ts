@@ -3,17 +3,21 @@
 import type { DesignSession } from "./kdb";
 import { pathToFileURL } from "node:url";
 import type { LibertyCell } from "./wave-clock-liberty";
-import { packedDependencies, packedIndexAnalysis } from "./rtl-trace-bits";
+import { flattenCoordinateRanges, packedDependencies, packedIndexAnalysis } from "./rtl-trace-bits";
+import { evaluateGuard } from "./rtl-trace-candidates";
 import { remapValue } from "./rtl-trace-instances";
-import { convertTracePortValue } from "./rtl-trace-values";
+import { caseEntryOperandIds, convertTracePortValue, evaluateTraceValue, traceInteger, type TraceOperand } from "./rtl-trace-values";
 import {
+  coordinateEndpoint,
   packedBitCoverage,
   packedCoordinateRange,
   packedCoordinateSelectionWidth,
+  packedCoordinatesAtOffset,
 } from "./wave-compare-project";
 import {
   declaredSignalName,
   traceSignalScope,
+  type GuardExpression,
   type VideTrace,
 } from "./rtl-trace";
 import {
@@ -31,6 +35,8 @@ type Register = {
   clock: string;
   edge: Edge;
   location: Assignment["location"];
+  latchBitRanges?: [number, number][];
+  latchPackedRanges?: { dimensions: [number, number][]; offsets: [number, number][] };
 };
 type StorageCoverage = {
   ranges: [number, number][];
@@ -43,6 +49,7 @@ function storageWriteRange(
   dimensions: [number, number][],
   width: number,
   indexAnalysis: ReturnType<typeof packedIndexAnalysis>,
+  boundedPoints?: bigint[][],
 ): [number, number][] | undefined {
   if (assignment.targetField || assignment.targetElementIndex ||
       assignment.overlappingModportWrite || assignment.targets.length !== 1)
@@ -55,16 +62,19 @@ function storageWriteRange(
       const [target, selectors, described] = index.args;
       if (target !== assignment.targets[0] || assignment.targetIndexedPart ||
           (described && JSON.stringify(dimensions) !== JSON.stringify(described))) return;
-      return indexAnalysis.coordinateRanges(selectors, dimensions);
+      return boundedPoints ? boundedCoordinateWrites(dimensions, boundedPoints) :
+        indexAnalysis.coordinateRanges(selectors, dimensions);
     }
     if (index.op === "packedPartSelect") {
       const [target, prefix, described, base, part] = index.args;
       if (target !== assignment.targets[0] || assignment.targetIndexedPart ||
           (described && JSON.stringify(dimensions) !== JSON.stringify(described))) return;
-      return indexAnalysis.coordinateRanges([...prefix, base], dimensions, part);
+      return boundedPoints ? boundedCoordinateWrites(dimensions, boundedPoints, part) :
+        indexAnalysis.coordinateRanges([...prefix, base], dimensions, part);
     }
     if (dimensions.length !== 1) return;
-    const ranges = indexAnalysis.selectorRanges(index, true);
+    const ranges = boundedPoints?.map(([start]): [bigint, bigint] => [start, start]) ??
+      indexAnalysis.selectorRanges(index, true);
     if (!ranges) return;
     const part = assignment.targetIndexedPart;
     const extension = BigInt((part?.width ?? 1) - 1);
@@ -91,7 +101,8 @@ function storageWriteRange(
     if (assignment.hasUnresolvedOperands && !assignment.unresolvedControlOnly) return;
     return [[0, width]];
   }
-  if (dimensions.length > 1 && !assignment.targetCoordinates?.length) return;
+  // Vide reports constant selects in flattened bit offsets for packed arrays.
+  if (dimensions.length > 1 && assignment.writtenBits && !assignment.targetCoordinates?.length) return;
   const minimum = dimensions.length === 1 && !assignment.targetCoordinates?.length
     ? Math.min(...dimensions[0]) : 0;
   const offset = (first: number, last: number): [number, number] => [
@@ -102,6 +113,22 @@ function storageWriteRange(
     ? assignment.writtenBits.map(bit => offset(bit, bit))
     : range ? [offset(...range)] : [];
   return lanes.filter(([start, end]) => start < end);
+}
+
+function boundedCoordinateWrites(
+  dimensions: [number, number][],
+  points: bigint[][],
+  part?: Assignment["targetIndexedPart"],
+) {
+  const ranges = new Map<number, number>();
+  for (const point of points) {
+    if (!point.length || point.length > dimensions.length) return;
+    // Keep the selectors from the same valuation together.
+    const intervals = flattenCoordinateRanges(dimensions, point.map(index => [[index, index]]), part);
+    if (!intervals) return;
+    for (const [start, end] of intervals) ranges.set(start, Math.max(ranges.get(start) ?? end, end));
+  }
+  return [...ranges.entries()];
 }
 
 function countStorageBits(coverages: ReadonlyMap<string, StorageCoverage>) {
@@ -174,18 +201,171 @@ function resetGuard(guard: NonNullable<Assignment["guards"]>[number], scalar: Re
   if (input.op !== "signal" || !scalar.has(input.args)) return;
   const bit = constant.op === "unsignedBit" || constant.op === "fillBit"
     ? (constant.args ? "1" : "0")
-    : constant.op === "literal" ? constant.args[0] : undefined;
+    : constant.op === "literal" && /^0*[01]$/.test(constant.args[0])
+      ? constant.args[0].at(-1) : undefined;
   if (bit === "0" || bit === "1") return { signal: input.args, high: (bit === "1") === guard.takenWhenTrue };
+}
+
+type LatchPredicate = { signal: number; inverted?: true } |
+  { op: "and" | "or"; inputs: [LatchPredicate, LatchPredicate] };
+type LatchEnable = { predicate: LatchPredicate; high: boolean };
+type LatchWrite = { enable: LatchEnable; ranges?: [number, number][] };
+
+function latchPredicate(expression: GuardExpression | undefined | null, scalar: ReadonlySet<number>): LatchPredicate | undefined {
+  if (!expression) return;
+  if (expression.op === "signal") return scalar.has(expression.args) ? { signal: expression.args } : undefined;
+  if (expression.op === "not" && expression.args.op === "signal")
+    return scalar.has(expression.args.args) ? { signal: expression.args.args, inverted: true } : undefined;
+  const value = expression.op === "value" && expression.args;
+  if (value && value.op === "unary" && ["not", "bitNot"].includes(value.args[0]) && value.args[1].op === "signal")
+    return scalar.has(value.args[1].args) ? { signal: value.args[1].args, inverted: true } : undefined;
+  const operator = value && value.op === "binary" ? value.args[0] : expression.op;
+  const op = operator === "and" || operator === "bitAnd" ? "and" :
+    operator === "or" || operator === "bitOr" ? "or" : undefined;
+  if (!op) return;
+  const operands: [GuardExpression, GuardExpression] | undefined =
+    expression.op === "and" || expression.op === "or" ? expression.args :
+    value && value.op === "binary" ? [{ op: "value", args: value.args[1] }, { op: "value", args: value.args[2] }] : undefined;
+  if (!operands) return;
+  const read = (operand: GuardExpression) =>
+    operand.op === "value" && operand.args.op === "signal"
+      ? latchPredicate({ op: "signal", args: operand.args.args }, scalar)
+      : latchPredicate(operand, scalar);
+  const left = read(operands[0]);
+  const right = read(operands[1]);
+  if (!left || !right) return;
+  const order = JSON.stringify(left).localeCompare(JSON.stringify(right));
+  if (order === 0) return left;
+  return { op, inputs: order < 0 ? [left, right] : [right, left] };
+}
+
+function latchGuard(guard: NonNullable<Assignment["guards"]>[number], scalar: ReadonlySet<number>): LatchEnable | undefined {
+  const level = resetGuard(guard, scalar);
+  if (level && scalar.has(level.signal)) return { predicate: { signal: level.signal }, high: level.high };
+  const expression = guard.expression;
+  const inverted = expression?.op === "not";
+  const predicate = latchPredicate(inverted ? expression.args : expression, scalar);
+  if (!predicate) return;
+  const high = guard.takenWhenTrue !== inverted;
+  return "signal" in predicate
+    ? { predicate: { signal: predicate.signal }, high: high !== Boolean(predicate.inverted) }
+    : { predicate, high };
+}
+
+function latchPredicateReads(predicate: LatchPredicate, signal: number): boolean {
+  return "signal" in predicate ? predicate.signal === signal :
+    predicate.inputs.some(input => latchPredicateReads(input, signal));
+}
+
+function guardedSelectorPoints(
+  selectors: AssignmentValue[],
+  guard: NonNullable<Assignment["guards"]>[number],
+  operand: (id: number) => TraceOperand | undefined,
+): bigint[][] | undefined {
+  if (!selectors.length || !guard.expression) return;
+  const selectorReads = selectors.map(selector => caseEntryOperandIds(selector, true));
+  if (selectorReads.some(ids => !ids)) return;
+  const operands = new Map<number, TraceOperand>();
+  let bitCount = 0;
+  const resolve = (id: number) => {
+    let shape = operands.get(id);
+    if (!shape) {
+      shape = operand(id);
+      if (shape) {
+        shape.bits = "x".repeat(shape.width);
+        operands.set(id, shape);
+        bitCount += shape.width;
+      }
+    }
+    return shape;
+  };
+  if (!selectorReads.every(ids => ids?.every(id => resolve(id)))) return;
+  const collectGuard = (expression: GuardExpression): boolean => {
+    switch (expression.op) {
+      case "signal": return Boolean(resolve(expression.args));
+      case "value": return caseEntryOperandIds(expression.args, true)?.every(id => resolve(id)) ?? false;
+      case "not": return collectGuard(expression.args);
+      default: return expression.args.every(collectGuard);
+    }
+  };
+  if (!collectGuard(guard.expression) || bitCount > 4) return;
+  const points = new Map<string, bigint[]>();
+  for (let pattern = 0; pattern < 4 ** bitCount; pattern++) {
+    let digits = pattern;
+    for (const shape of operands.values()) {
+      let bits = "";
+      for (let bit = 0; bit < shape.width; bit++) {
+        bits = "01xz"[digits % 4] + bits;
+        digits = Math.floor(digits / 4);
+      }
+      shape.bits = bits;
+    }
+    const condition = evaluateGuard(guard.expression, id => operands.get(id));
+    if (condition === undefined) return;
+    if ((condition === 1) !== guard.takenWhenTrue) continue;
+    const results = selectors.map(selector => evaluateTraceValue(selector, undefined, id => operands.get(id)));
+    if (results.some(result => !result)) return;
+    const point = results.map(result => traceInteger(result!.bits, result!.signed));
+    if (point.every((index): index is bigint => index !== undefined))
+      points.set(point.join(","), point);
+  }
+  return [...points.values()];
+}
+
+function subtractWriteRanges(
+  ranges: [number, number][],
+  other: [number, number][],
+): [number, number][] {
+  const covered = packedBitCoverage(other, 0);
+  // missingOffsets describe the gaps before and between writes. Include all
+  // ranges beyond the last write so that overlap never creates storage bits.
+  const gaps = covered.missingOffsets.map(([start, end]) => [start, end + 1]);
+  gaps.push([covered.end, Number.MAX_SAFE_INTEGER]);
+  return ranges.flatMap(([first, last]) => gaps.flatMap(([start, end]) => {
+    const from = Math.max(first, start);
+    const to = Math.min(last, end);
+    return from < to ? [[from, to] as [number, number]] : [];
+  }));
 }
 
 function latchEnables(
   assignments: Assignment[],
-  isScalar: (id: number) => boolean,
+  scalar: ReadonlySet<number>,
+  writeRanges: (assignment: Assignment, enable?: LatchEnable) => [number, number][] | undefined,
 ) {
   const writes = new Map<
     string,
-    Map<number, Map<string, { signal: number; high: boolean }>>
+    Map<number, Map<string, LatchEnable>>
   >();
+  const implicitWriters = new Map<number, Assignment[]>();
+  const inferred = new Map<Assignment, LatchWrite>();
+  for (const assignment of assignments)
+    if (assignment.implicitSensitivityProcess)
+      for (const target of assignment.targets) implicitWriters.set(target, []);
+  for (const assignment of assignments) {
+    if (["initialization", "taskInput", "port"].includes(assignment.kind)) continue;
+    for (const target of assignment.targets) implicitWriters.get(target)?.push(assignment);
+  }
+  for (const group of implicitWriters.values()) {
+    if (!group.length || !group.every(assignment => assignment.implicitSensitivityProcess)) continue;
+    const owner = processKey(group[0]);
+    const candidates = group.map(assignment => {
+      if (processKey(assignment) !== owner ||
+          !["blocking", "nonblocking"].includes(assignment.kind) ||
+          assignment.hasUnresolvedOperands || assignment.inputs.some(input => input.kind === "trigger"))
+        return;
+      const guard = assignment.guards?.length === 1 ? latchGuard(assignment.guards[0], scalar) : undefined;
+      return { assignment, ranges: writeRanges(assignment, guard), guard, key: JSON.stringify(guard) };
+    });
+    if (!candidates.every(candidate => candidate?.ranges !== undefined)) continue;
+    const resolved = candidates as (NonNullable<(typeof candidates)[number]> & { ranges: [number, number][] })[];
+    for (const { assignment, ranges, guard, key } of resolved) {
+      if (!guard) continue;
+      const competing = resolved.flatMap(candidate => candidate.key === key ? [] : candidate.ranges);
+      const retained = competing.length ? subtractWriteRanges(ranges, competing) : ranges;
+      if (retained.length) inferred.set(assignment, { enable: guard, ranges: retained });
+    }
+  }
   for (const assignment of assignments) {
     if (!assignment.latchProcess) continue;
     const key = processKey(assignment);
@@ -193,10 +373,8 @@ function latchEnables(
     writes.set(key, targets);
     const guards = new Map(
       (assignment.guards ?? []).flatMap((guard) => {
-        const enable = singleBitGuard(guard);
-        return enable && isScalar(enable.signal)
-          ? [[JSON.stringify(enable), enable] as const]
-          : [];
+        const enable = latchGuard(guard, scalar);
+        return enable ? [[JSON.stringify(enable), enable] as const] : [];
       }),
     );
     for (const target of assignment.targets) {
@@ -209,7 +387,7 @@ function latchEnables(
       );
     }
   }
-  return writes;
+  return { explicit: writes, inferred };
 }
 
 function invertEdge(edge: Edge): Edge {
@@ -319,15 +497,19 @@ const edgeLimit = 250000;
 const packedPortWidthLimit = 4096;
 const packedLogicWorkLimit = 250000;
 
-type PackedSignal = { name: string; range: [number, number] | null };
+type PackedSignal = { name: string; range: [number, number] | null; dimensions?: [number, number][] };
 type PackedAssignment = {
   scope: string;
   signals: ReadonlyMap<number, PackedSignal>;
   assignment: Assignment;
   readsAt: ReturnType<typeof packedDependencies>;
+  sequential: boolean;
+  writeRanges?: [number, number][];
 };
 
 function packedSignalName(signal: PackedSignal, bit: number) {
+  if (signal.dimensions)
+    return coordinateEndpoint(signal.name, undefined, [packedCoordinatesAtOffset(signal.dimensions, bit)]);
   return signal.range ? signal.name + "[" + bit + "]" : signal.name;
 }
 
@@ -335,11 +517,11 @@ function endpointName({ instance, signal }: DesignPortEndpoint) {
   return instance + "." + signal;
 }
 
-function packedBits(name: string, [left, right]: [number, number]) {
+function packedBits(signal: PackedSignal, [left, right]: [number, number]) {
   const width = Math.abs(left - right) + 1;
   if (width > packedPortWidthLimit) return;
   const step = left <= right ? 1 : -1;
-  return Array.from({ length: width }, (_, index) => name + "[" + (left + step * index) + "]");
+  return Array.from({ length: width }, (_, index) => packedSignalName(signal, left + step * index));
 }
 
 export async function analyzeClockDomains(
@@ -349,7 +531,6 @@ export async function analyzeClockDomains(
   operation: AbortSignal,
   knownSources: readonly string[] = [],
   synchronizerStages = 2,
-  bindLibertyBuses = false,
 ) {
   const issues: { scope: string; reason: string; message?: string }[] = [];
   const issueKeys = new Set<string>();
@@ -364,8 +545,11 @@ export async function analyzeClockDomains(
   const storageDimensions = new Map<string, [number, number][]>();
   const scalarStorage = new Set<string>();
   const packedStorage = new Set<string>();
+  const mixedLatchSignals = new Set<string>();
+  const projectedRegisterBits = new Map<string, Set<string>>();
   const unresolvedStorage = new Set<string>();
   const gates = new Map<string, Gate | null>();
+  const predicateClocks = new Map<string, GateInput[]>();
   const samples = new Map<string, string | null>();
   const exposedOutputs = new Set<string>();
   const drivers = new Map<string, Map<string, Driver>>();
@@ -389,16 +573,19 @@ export async function analyzeClockDomains(
   };
   const resolvedShapes = new Map<
     string,
-    Promise<{ range: [number, number] | null; signed?: boolean } | undefined>
+    Promise<Omit<PackedSignal, "name"> & { signed?: boolean } | undefined>
   >();
   const packedShape = (name: string) => {
     const found = resolvedShapes.get(name);
     if (found) return found;
     const shape = resolveLocation(name).then(
       (signal) => {
-        if (!signal || (signal.packedDimensions?.length ?? 0) > 1) return;
+        if (!signal) return;
+        const dimensions = (signal.packedDimensions?.length ?? 0) > 1 ? signal.packedDimensions : undefined;
         return {
-          range: signal.packedRange ?? signal.packedDimensions?.[0] ?? null,
+          range: dimensions ? [packedCoordinateSelectionWidth(dimensions, 0) - 1, 0] as [number, number] :
+            signal.packedRange ?? signal.packedDimensions?.[0] ?? null,
+          dimensions,
           signed: signal.packedSigned,
         };
       },
@@ -409,13 +596,15 @@ export async function analyzeClockDomains(
   const portBits = async (endpoint: DesignPortEndpoint) => {
     const name = endpointName(endpoint);
     if (endpoint.field) return;
-    if (endpoint.bit !== undefined) return [name + "[" + endpoint.bit + "]"];
-    if (endpoint.range) return packedBits(name, endpoint.range);
-    const range = (await packedShape(name))?.range;
+    const shape = await packedShape(name);
+    const range = shape?.range;
+    if (endpoint.bit !== undefined) return packedBits({ name, range: range ?? [endpoint.bit, endpoint.bit], dimensions: shape?.dimensions },
+      [endpoint.bit, endpoint.bit]);
+    if (endpoint.range) return packedBits({ name, range: range ?? endpoint.range, dimensions: shape?.dimensions }, endpoint.range);
     // KDB also reports [0:0] for unindexed scalar ports.
     if (range === null || (range?.every((bound) => bound === 0) && !libraryBuses.has(name)))
       return [name];
-    return range && packedBits(name, range);
+    return range && packedBits({ name, range, dimensions: shape?.dimensions }, range);
   };
   const userSources = new Set<string>();
   for (const source of knownSources) {
@@ -475,10 +664,9 @@ export async function analyzeClockDomains(
       operation.throwIfAborted();
       moduleCount++;
       if (portGaps) issue(scope.fullname, "portCoverage");
-      if (bindLibertyBuses)
-        for (const gap of packedPortGaps ?? [])
-          if (gap.signal !== null)
-            unresolvedPackedPorts.add(gap.instance + "." + gap.signal);
+      for (const gap of packedPortGaps ?? [])
+        if (gap.signal !== null)
+          unresolvedPackedPorts.add(gap.instance + "." + gap.signal);
       for (const reason of trace?.diagnostics ?? [])
         if (
           reason === "unresolvedOperands" ||
@@ -509,12 +697,11 @@ export async function analyzeClockDomains(
               ? "alias"
               : "logic",
           );
-        if (bindLibertyBuses)
-          for (const name of new Set([destination, ...sources.map(endpointName)])) {
-            const links = packedLinks.get(name) ?? new Set();
-            links.add(link);
-            packedLinks.set(name, links);
-          }
+        for (const name of new Set([destination, ...sources.map(endpointName)])) {
+          const links = packedLinks.get(name) ?? new Set();
+          links.add(link);
+          packedLinks.set(name, links);
+        }
       }
 
       if (liberty) {
@@ -529,7 +716,7 @@ export async function analyzeClockDomains(
         for (const { pin, range } of liberty.buses) {
           const name = fullname(pin);
           const actual = (await packedShape(name))?.range;
-          const lanes = packedBits(name, range) ?? [];
+          const lanes = packedBits({ name, range }, range) ?? [];
           if (!actual ||
               Math.min(...actual) !== Math.min(...range) ||
               Math.max(...actual) !== Math.max(...range)) {
@@ -625,27 +812,34 @@ export async function analyzeClockDomains(
       const scalarSignals = new Set(
         trace.signals
           .filter(
-            ({ packedRange }) =>
-              !packedRange || packedRange[0] === packedRange[1],
+            ({ packedRange, packedDimensions }) =>
+              packedDimensions?.every(([left, right]) => left === right) ??
+                (!packedRange || packedRange[0] === packedRange[1]),
           )
           .map(({ id }) => id),
       );
       const packedSignals = new Map<number, PackedSignal>();
       const signed = new Map<number, boolean | undefined>();
-      if (bindLibertyBuses) {
+      const packedShapes = new Map<number, [number, number][]>();
+      {
         for (const signal of trace.signals) {
           const name = signals.get(signal.id);
           const dimensions = signal.packedDimensionCount ??
             signal.packedDimensions?.length ?? 0;
-          if (!name || !signal.declaration || signal.packedStruct || dimensions > 1)
+          if (!name || !signal.declaration || signal.packedStruct ||
+              dimensions > 1 && dimensions !== signal.packedDimensions?.length)
             continue;
-          const range = signal.packedDimensions?.[0] ??
+          const packedDimensions = dimensions > 1 ? signal.packedDimensions : undefined;
+          const range: [number, number] | null = packedDimensions
+            ? [packedCoordinateSelectionWidth(packedDimensions, 0) - 1, 0]
+            : signal.packedDimensions?.[0] ??
             (signal.packedRange?.some((bound) => bound !== 0) ? signal.packedRange : null);
-          packedSignals.set(signal.id, { name, range });
+          packedSignals.set(signal.id, { name, range, dimensions: packedDimensions });
+          if (packedDimensions) packedShapes.set(signal.id, packedDimensions);
           signed.set(signal.id, signal.signed);
         }
       }
-      const readsAt = bindLibertyBuses && packedDependencies(
+      const readsAt = packedDependencies(
         (id) => {
           const signal = packedSignals.get(id);
           return signal && (signal.range ?? [0, 0]);
@@ -653,9 +847,77 @@ export async function analyzeClockDomains(
         (id) => signed.get(id),
         true,
       );
-      const latches = latchEnables(trace.assignments, (id) =>
-        scalarSignals.has(id),
-      );
+      const boundedWrites = new Map<Assignment, [number, number][]>();
+      const latches = latchEnables(trace.assignments, scalarSignals, (assignment, enable) => {
+        if (assignment.hierarchicalTargets?.length ||
+            assignment.inputs.some(input => input.hierarchical || input.interfacePath)) return;
+        const selector = assignment.targetIndex;
+        if (selector?.op === "packedCoordinateSelect") return;
+        const selectors = selector?.op === "packedIndexedSelect" ? selector.args[1] :
+          selector?.op === "packedPartSelect" ? [...selector.args[1], selector.args[3]] : selector && [selector];
+        let points: bigint[][] | undefined;
+        const restrictedSelector = selectors?.some(index => !storageIndices.constantValue(index) &&
+          (!enable || index.op !== "signal" || latchPredicateReads(enable.predicate, index.args)));
+        if (restrictedSelector) {
+          if (!enable || !assignment.guards?.[0] || !selectors) return;
+          points = guardedSelectorPoints(selectors, assignment.guards[0], id => {
+            const signal = packedSignals.get(id);
+            if (!signal) return;
+            const range = signal.range ?? [0, 0] as [number, number];
+            const width = Math.abs(range[0] - range[1]) + 1;
+            if (width > 4) return;
+            return { range, width, signed: signed.get(id) };
+          });
+          if (!points) return;
+        }
+        const id = assignment.targets[0];
+        const description = descriptions.get(id);
+        const dimensions = description?.packedDimensions ??
+          (description?.packedRange ? [description.packedRange] :
+            description?.packedDimensionCount === 0 || scalarSignals.has(id) ? [] : undefined);
+        if (!dimensions || description?.packedStruct ||
+            (description?.packedDimensionCount ?? dimensions.length) !== dimensions.length) return;
+        const width = packedCoordinateSelectionWidth(dimensions, 0);
+        if (Number.isSafeInteger(width) && width > 0) {
+          const ranges = storageWriteRange(assignment, dimensions, width, storageIndices, points);
+          if (points && ranges) boundedWrites.set(assignment, ranges);
+          return ranges;
+        }
+      });
+      function predicateClock(target: string, predicate: LatchPredicate) {
+        const operands = new Map<string, GateInput>();
+        function render(node: LatchPredicate): string | undefined {
+          if ("signal" in node) {
+            const name = signals.get(node.signal);
+            if (name) {
+              operands.set((node.inverted ? "!" : "") + name, { signal: name, inverted: Boolean(node.inverted) });
+              return (node.inverted ? "!" : "") + name;
+            }
+            return;
+          }
+          const left = render(node.inputs[0]);
+          const right = render(node.inputs[1]);
+          if (left && right) return "(" + left + (node.op === "and" ? " && " : " || ") + right + ")";
+        }
+        if ("signal" in predicate) return signals.get(predicate.signal);
+        const expression = render(predicate);
+        if (!expression) return;
+        const clock = target + " enable " + expression;
+        if (!predicateClocks.has(clock)) {
+          predicateClocks.set(clock, [...operands.values()]);
+          for (const { signal } of operands.values()) connect(clock, signal, "logic");
+          const input = (value: LatchPredicate): GateInput | undefined => {
+            if (!("signal" in value)) return;
+            const signal = signals.get(value.signal);
+            if (signal) return { signal, inverted: Boolean(value.inverted) };
+          };
+          const first = input(predicate.inputs[0]);
+          const second = input(predicate.inputs[1]);
+          if (first && second && first.signal !== second.signal)
+            gates.set(clock, { op: predicate.op, inputs: [first, second] });
+        }
+        return clock;
+      }
       const asynchronousByProcess = new Map<string, Set<number>>();
       for (const assignment of trace.assignments) {
         const active = sensitivity(assignment);
@@ -707,14 +969,30 @@ export async function analyzeClockDomains(
           ({ kind, signal }) =>
             kind !== "trigger" && !asynchronous?.has(signal),
         );
-        if (readsAt && !active.length && !assignment.latchProcess &&
-            assignment.kind !== "port") {
+        const explicitLatches = assignment.latchProcess ? latches.explicit.get(processKey(assignment)) : undefined;
+        const inferredLatch = latches.inferred.get(assignment);
+        if (assignment.kind !== "port") {
           const endpoints = [
             ...assignment.targets,
             ...data.map(({ signal }) => signal),
           ];
           if (endpoints.some((id) => packedSignals.get(id)?.range)) {
-            const projected = { scope: scope.fullname, signals: packedSignals, assignment, readsAt };
+            const projected = {
+              scope: scope.fullname, signals: packedSignals,
+              assignment: {
+                ...assignment,
+                inputs: active.length ? data : assignment.inputs,
+                value: assignment.value && packedShapes.size
+                  ? remapValue(assignment.value, { get: id => id }, undefined, undefined, packedShapes)
+                  : assignment.value,
+                targetIndex: assignment.targetIndex && packedShapes.size
+                  ? remapValue(assignment.targetIndex, { get: id => id }, undefined, undefined, packedShapes)
+                  : assignment.targetIndex,
+              },
+              readsAt,
+              sequential: Boolean(active.length || assignment.latchProcess || inferredLatch),
+              writeRanges: boundedWrites.get(assignment),
+            };
             for (const id of new Set(endpoints)) {
               const name = signals.get(id);
               if (!name) continue;
@@ -740,18 +1018,20 @@ export async function analyzeClockDomains(
               : undefined;
           // Every assignment counts as a writer, even if its value cannot be lowered.
           gates.set(target, gates.has(target) ? null : (gate ?? null));
-          if (active.length || assignment.latchProcess) {
-            const enables = assignment.latchProcess
-              ? latches.get(processKey(assignment))?.get(id)
-              : undefined;
-            const enable =
-              enables?.size === 1 ? enables.values().next().value : undefined;
-            const clock = assignment.latchProcess
-              ? enable && signals.get(enable.signal)
+          const enables = explicitLatches?.get(id);
+          const latchProcess = assignment.latchProcess || inferredLatch !== undefined;
+          if (assignment.implicitSensitivityProcess && assignment.targetIndex &&
+              assignment.guards?.length && !inferredLatch && !boundedWrites.has(assignment))
+            issue(scope.fullname, "unresolvedLatchWriteSelection", target);
+          if (active.length || latchProcess) {
+            const enable = inferredLatch?.enable ??
+              (enables?.size === 1 ? enables.values().next().value : undefined);
+            const clock = latchProcess
+              ? enable && predicateClock(target, enable.predicate)
               : clocks.length === 1 && signals.get(clocks[0].signal);
             if (
               !clock ||
-              (assignment.latchProcess
+              (latchProcess
                 ? active.length > 0
                 : !(
                     assignment.triggerResolved ??
@@ -762,7 +1042,7 @@ export async function analyzeClockDomains(
               unresolvedStorage.add(target);
               issue(
                 scope.fullname,
-                assignment.latchProcess
+                latchProcess
                   ? "ambiguousLatchEnable"
                   : "ambiguousSequentialEvent",
                 target,
@@ -807,8 +1087,21 @@ export async function analyzeClockDomains(
               const width = packedCoordinateSelectionWidth(dimensions, 0);
               if (Number.isSafeInteger(width) && width > 0) {
                 coverage.width = width;
-                const lanes = storageWriteRange(assignment, dimensions, width, storageIndices);
-                if (lanes) coverage.ranges.push(...lanes);
+                const lanes = inferredLatch?.ranges ?? storageWriteRange(assignment, dimensions, width, storageIndices);
+                if (lanes) {
+                  coverage.ranges.push(...lanes);
+                  if (inferredLatch && dimensions.length > 1) {
+                    mixedLatchSignals.add(target);
+                    member.latchPackedRanges ??= { dimensions, offsets: coverage.ranges };
+                  }
+                  if (inferredLatch && dimensions.length === 1 && width > 1) {
+                    mixedLatchSignals.add(target);
+                    const base = Math.min(...dimensions[0]);
+                    member.latchBitRanges ??= [];
+                    member.latchBitRanges.push(...lanes.map(([first, end]): [number, number] =>
+                      [base + first, base + end - 1]));
+                  }
+                }
                 else coverage.unresolved = true;
               } else coverage.unresolved = true;
             } else coverage.unresolved = true;
@@ -829,7 +1122,9 @@ export async function analyzeClockDomains(
               samples.set(target, samples.has(target) ? null : source);
             }
             for (const input of data) {
-              if (input.signal === enable?.signal) continue;
+              if (enable && "signal" in enable.predicate && enable.predicate.signal === input.signal) continue;
+              if (input.kind === "control" &&
+                  predicateClocks.get(clock)?.some(operand => operand.signal === signals.get(input.signal))) continue;
               // Keep register inputs for crossing discovery. Traversal from
               // another register stops at the first sequential boundary.
               const source = signals.get(input.signal);
@@ -872,7 +1167,7 @@ export async function analyzeClockDomains(
   // connect across each port boundary, including opposite vector directions.
   const visitedLinks = new Set<DesignPortLink>();
   const visitedAssignments = new Set<PackedAssignment>();
-  const packedNets = [...libraryBuses];
+  const packedNets = [...new Set([...libraryBuses, ...mixedLatchSignals])];
   const scannedNets = new Set(packedNets);
   let packedLogicWork = packedLogicWorkLimit;
   const spendPackedLogic = (work: number) => {
@@ -892,13 +1187,15 @@ export async function analyzeClockDomains(
       if (inputPins.has(name)) inputPins.add(bit);
     }
   };
-  const projectAssignment = ({ scope, assignment, signals, readsAt }: PackedAssignment) => {
+  const projectAssignment = ({ scope, assignment, signals, readsAt, sequential, writeRanges }: PackedAssignment) => {
     const [id, ...otherTargets] = assignment.targets;
     const target = signals.get(id);
-    const targetRange = assignment.targetRange ?? target?.range ?? [0, 0];
-    const gap = () => issue(scope, "libertyRtlBitCoverage", target?.name);
-    if (!target || otherTargets.length || assignment.targetField ||
-        assignment.targetElementIndex || assignment.targetCoordinates?.length ||
+    const targetRange = assignment.targetCoordinates?.length
+      ? packedCoordinateRange(target?.dimensions, assignment.targetCoordinates)
+      : assignment.targetRange ?? target?.range ?? [0, 0];
+    const gap = () => issue(scope, mixedLatchSignals.size ? "packedRtlBitCoverage" : "libertyRtlBitCoverage", target?.name);
+    if (!target || !targetRange || otherTargets.length || assignment.targetField ||
+        assignment.targetElementIndex ||
         (assignment.targetIndex && assignment.targetRange) || assignment.overlappingModportWrite ||
         assignment.hasUnresolvedOperands || !assignment.value) {
       gap();
@@ -928,6 +1225,10 @@ export async function analyzeClockDomains(
       operation.throwIfAborted();
       const bit = right + offset * step;
       if (writes && !writes.has(bit)) continue;
+      if (writeRanges && !writeRanges.some(([start, end]) => {
+        const lane = bit - Math.min(...(target.range ?? [0, 0]));
+        return start <= lane && lane < end;
+      })) continue;
       const reads = readsAt(assignment, offset, undefined, width, (cost) => {
         if (spendPackedLogic(cost)) return true;
         issue(scope, "libertyRtlBitLimit", target.name);
@@ -957,6 +1258,11 @@ export async function analyzeClockDomains(
         reads.set(signal, selected);
       }
       const output = packedSignalName(target, bit);
+      if (sequential && target.range && packedStorage.has(target.name) && mixedLatchSignals.size) {
+        const bits = projectedRegisterBits.get(target.name) ?? new Set<string>();
+        bits.add(output);
+        projectedRegisterBits.set(target.name, bits);
+      }
       markPackedEndpoint(target.name, [output]);
       if (target.range) enqueuePackedNet(target.name);
       for (const [source, bits] of reads) {
@@ -965,7 +1271,7 @@ export async function analyzeClockDomains(
         const names = [...bits].map((index) => packedSignalName(input, index));
         for (const name of names) connect(output, name, relation);
         // Preserve the bit in the witness and stop at the vector register.
-        if (input.range && packedStorage.has(input.name))
+        if (input.range && packedStorage.has(input.name) && !mixedLatchSignals.has(input.name))
           for (const name of names) connect(name, input.name, "alias");
         markPackedEndpoint(input.name, names);
         if (input.range) enqueuePackedNet(input.name);
@@ -987,7 +1293,7 @@ export async function analyzeClockDomains(
       if (!shape) return;
       const range = shape.range?.every(bound => bound === 0) &&
         !libraryBuses.has(name) ? null : shape.range;
-      return { name, range, signed: shape.signed };
+      return { name, range, dimensions: shape.dimensions, signed: shape.signed };
     }));
     const signals = new Map<number, PackedSignal>();
     for (const [id, binding] of bindings.entries()) {
@@ -1005,7 +1311,8 @@ export async function analyzeClockDomains(
     const identity = new Map(operands.map((_, id) => [id, id]));
     const index = { op: "signal", args: 1 } as const;
     let value: AssignmentValue | undefined;
-    if (expression) value = remapValue(expression.value, identity);
+    if (expression) value = remapValue(expression.value, identity, undefined, undefined,
+      new Map([...signals].flatMap(([id, signal]) => signal.dimensions ? [[id, signal.dimensions] as const] : [])));
     else if (selectIndex)
       value = selectIndex.part
         ? { op: "indexedPartSelect", args: [0, index, selectIndex.part] }
@@ -1038,6 +1345,7 @@ export async function analyzeClockDomains(
       scope: to.instance,
       assignment,
       signals,
+      sequential: false,
       readsAt: packedDependencies(
         (id) => signals.has(id) ? signals.get(id)?.range ?? [0, 0] : undefined,
         (id) => bindings[id]?.signed,
@@ -1052,6 +1360,7 @@ export async function analyzeClockDomains(
       issue(net.slice(0, net.lastIndexOf(".")), "libertyPortCoverage", net);
     for (const assignment of packedAssignments.get(net) ?? []) {
       if (visitedAssignments.has(assignment)) continue;
+      if (assignment.sequential && !mixedLatchSignals.size) continue;
       visitedAssignments.add(assignment);
       projectAssignment(assignment);
     }
@@ -1116,11 +1425,17 @@ export async function analyzeClockDomains(
         | "undriven";
       sourcePath: string[];
       gate?: GateEvidence;
+      clockPredicateInputs?: GateInput[];
       sourceClockCandidates?: string[];
       members: Register[];
     }
   >();
   const domainsByRegister = new Map<string, Set<string>>();
+  const addRegisterDomain = (signal: string, domain: string) => {
+    const ids = domainsByRegister.get(signal) ?? new Set<string>();
+    ids.add(domain);
+    domainsByRegister.set(signal, ids);
+  };
   for (const [signal, memberships] of registers) {
     operation.throwIfAborted();
     for (const entry of memberships) {
@@ -1170,13 +1485,33 @@ export async function analyzeClockDomains(
           resolveType,
           sourcePath,
           members: [],
+          ...(predicateClocks.has(entry.clock) && { clockPredicateInputs: predicateClocks.get(entry.clock) }),
         };
         domainsByKey.set(id, domain);
       }
       domain.members.push(entry);
-      const ids = domainsByRegister.get(signal) ?? new Set<string>();
-      ids.add(id);
-      domainsByRegister.set(signal, ids);
+      if (mixedLatchSignals.has(signal) && entry.latchPackedRanges) {
+        const { dimensions, offsets } = entry.latchPackedRanges;
+        for (const [first, end] of offsets) {
+          if (end - first > packedPortWidthLimit) {
+            issue(signal, "packedRtlBitLimit");
+            continue;
+          }
+          for (let bit = first; bit < end; bit++)
+            addRegisterDomain(coordinateEndpoint(signal, undefined, [packedCoordinatesAtOffset(dimensions, bit)]), id);
+        }
+      } else if (mixedLatchSignals.has(signal) && entry.latchBitRanges) {
+        for (const [first, last] of entry.latchBitRanges) {
+          if (last - first >= packedPortWidthLimit) {
+            issue(signal, "packedRtlBitLimit");
+            continue;
+          }
+          for (let bit = first; bit <= last; bit++)
+            addRegisterDomain(packedSignalName({ name: signal, range: [last, first] }, bit), id);
+        }
+      } else if (projectedRegisterBits.has(signal)) {
+        for (const bit of projectedRegisterBits.get(signal)!) addRegisterDomain(bit, id);
+      } else addRegisterDomain(signal, id);
     }
   }
 
@@ -1206,8 +1541,15 @@ export async function analyzeClockDomains(
     operation.throwIfAborted();
     if (domain.resolveType !== "combinational") continue;
     const gate = gates.get(domain.source);
-    if (!gate || drivers.get(domain.source)?.size !== gate.inputs.length)
+    if (!gate || drivers.get(domain.source)?.size !== gate.inputs.length) {
+      if (domain.clockPredicateInputs) {
+        domain.sourceClockCandidates = [...new Set(domain.clockPredicateInputs.flatMap(input => {
+          const parent = resolveAliases(input.signal, input.inverted ? invertEdge(domain.sourceEdge) : domain.sourceEdge);
+          return sources.has(parent.signal) ? [clockGroup(parent.signal, parent.edge)] : [];
+        }))];
+      }
       continue;
+    }
     const inputs = gate.inputs.map((input) => ({
       input,
       parent: resolveAliases(
@@ -1388,6 +1730,7 @@ export async function analyzeClockDomains(
           }
         continue;
       }
+      if (index > 0 && (mixedLatchSignals.has(source) || projectedRegisterBits.has(source))) continue;
       if (index > 0 && unresolvedStorage.has(source)) continue;
       for (const driver of drivers.get(source)?.values() ?? []) {
         if (downstream.has(driver.signal)) continue;
@@ -1436,6 +1779,7 @@ export async function analyzeClockDomains(
             !active.has(signal) &&
             (signal === crossing.source ||
               (!domainsByRegister.has(signal) &&
+                !mixedLatchSignals.has(signal) && !projectedRegisterBits.has(signal) &&
                 !unresolvedStorage.has(signal)))
           )
             push(signal);
@@ -1481,6 +1825,8 @@ export async function analyzeClockDomains(
         .filter((parent) => parent !== id),
     };
     group.clocks.push(domain.id);
+    if (domain.clockPredicateInputs && domain.sourceClockCandidates?.length)
+      group.parentClockGroups.push(...domain.sourceClockCandidates);
     if (domain.gate) {
       group.gates.push(domain.gate);
       group.parentClockGroups.push(domain.gate.parentClockGroup);

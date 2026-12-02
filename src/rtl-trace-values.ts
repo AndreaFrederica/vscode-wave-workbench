@@ -71,6 +71,9 @@ export function caseEntryOperandIds(expression: AssignmentValue, fourState = fal
     case "unary":
       parts = [expression.args[1]];
       break;
+    case "cast":
+      parts = [expression.args[3]];
+      break;
     case "binary": {
       const [operator, left, right] = expression.args;
       allowFourStateOperands = operator === "caseEqual" || operator === "caseNotEqual";

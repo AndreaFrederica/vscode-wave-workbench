@@ -187,6 +187,7 @@ export interface VideTrace {
     hasUnresolvedOperands: boolean;
     triggerResolved?: boolean;
     latchProcess?: true;
+    implicitSensitivityProcess?: true;
     delayFreeContinuous?: true;
     continuousDriveStrength?: [number, number];
     continuousDelayFs?: [string, string, string];

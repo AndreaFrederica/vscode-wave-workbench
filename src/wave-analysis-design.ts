@@ -407,7 +407,6 @@ export function createAnalysisDesign<V extends AnalysisView>(
             ]),
           ],
           args.synchronizerStages as number | undefined,
-          [...cells.values()].some(({ buses }) => buses.length > 0),
         );
         return applyClockSdc(result, constraints);
       } finally {

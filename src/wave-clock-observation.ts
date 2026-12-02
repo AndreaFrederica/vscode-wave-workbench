@@ -5,7 +5,7 @@ import { matchesObservedClockTrigger, observeTrigger, stableOperand } from "./rt
 import type { ObservedContext } from "./wave-analysis-observations";
 import type { applyClockSdc } from "./wave-clock-sdc";
 import { clockCaptureWrite, sampleClockTriState } from "./wave-clock-tristate";
-import { comparisonSelection, coordinateEndpoint } from "./wave-compare-project";
+import { comparisonSelection, coordinateEndpoint, packedCoordinateLayouts } from "./wave-compare-project";
 
 type ClockReport = ReturnType<typeof applyClockSdc>;
 export type ClockTrace = VideTrace & Pick<ObservedContext, "context">;
@@ -28,8 +28,12 @@ export function clockObservationSignal(destination: string, bit?: number, coordi
 }
 
 export function destinationClockEdges(report: ClockReport, destination: string) {
+  const selection = comparisonSelection(destination);
   return report.domains.flatMap(({ clock, edge, members }) =>
-    (edge === "rising" || edge === "falling" || edge === "either") && members.some(member => member.signal === destination)
+    (edge === "rising" || edge === "falling" || edge === "either") &&
+      members.some(member => member.signal === destination ||
+        (selection.coordinates?.points.length === 1 || selection.range && selection.range[0] === selection.range[1]) &&
+          member.signal === selection.name)
       ? [{ clock, edge }] : []);
 }
 
@@ -168,6 +172,14 @@ export function observeClockCrossings(
       tick: node.tick, value: node.value, changeOrder: node.orderAtTick };
   });
   const storage = new Set(report.domains.flatMap(domain => domain.members.map(member => member.signal)));
+  const packedStorage = new Map<string, NonNullable<ClockReport["domains"][number]["members"][number]["latchPackedRanges"]>[]>();
+  for (const domain of report.domains)
+    for (const { signal, latchPackedRanges } of domain.members) {
+      if (!latchPackedRanges) continue;
+      const ranges = packedStorage.get(signal) ?? [];
+      ranges.push(latchPackedRanges);
+      packedStorage.set(signal, ranges);
+    }
   const observed = graph.nodes[anchor];
   const capture = context && clockCaptureWrite(trace, context, observed);
   const writer = selectedWrite?.assignment ?? capture?.assignment;
@@ -185,9 +197,18 @@ export function observeClockCrossings(
     const stack = [anchor];
     for (const node of stack) {
       operation.throwIfAborted();
-      const { signal, binding } = points[node];
-      if (node !== anchor && (signal && storage.has(signal) || binding && storage.has(binding))) {
-        for (const name of [signal, binding]) {
+      const { signal, binding, coordinates } = points[node];
+      const name = signal ?? binding;
+      const lane = coordinates && name && coordinateEndpoint(name, undefined, [coordinates]);
+      const ranges = name && packedStorage.get(name);
+      const isStorage = ranges && coordinates
+        ? ranges.some(({ dimensions, offsets }) => {
+            const bit = packedCoordinateLayouts(dimensions, coordinates)?.[0]?.offset;
+            return bit !== undefined && offsets.some(([start, end]) => start <= bit && bit < end);
+          })
+        : signal && storage.has(signal) || binding && storage.has(binding);
+      if (node !== anchor && isStorage) {
+        for (const name of [signal, binding, lane]) {
           if (name && !endpoints.has(name)) endpoints.set(name, node);
         }
         continue;

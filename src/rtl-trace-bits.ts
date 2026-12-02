@@ -10,6 +10,7 @@ import {
 import { tracePackedSelection } from "./rtl-trace-observations";
 import { packedCoordinateSelectionWidth } from "./wave-compare-project";
 import {
+  caseEntryOperandIds,
   convertTracePortValue,
   evaluateTraceValue,
   isTraceArithmetic,
@@ -72,7 +73,7 @@ function mergeIntegerRanges(ranges: IntegerRange[], exact: boolean): IntegerRang
   return { ranges: [[merged[0][0], merged.at(-1)![1]]], exact: false };
 }
 
-function flattenCoordinateRanges(
+export function flattenCoordinateRanges(
   dimensions: [number, number][],
   selectors: IntegerRange[][],
   part?: IndexedPartSelect,
@@ -398,6 +399,9 @@ export function packedDependencies(
 ) {
   const { shape, constantValue, selectorRanges } = packedIndexAnalysis(rangeOf, signedness);
   const selectorStarts = new Map<AssignmentValue, ReadonlySet<bigint> | undefined>();
+  type PackedSelect = Extract<AssignmentValue, { op: "packedIndexedSelect" | "packedPartSelect" }>;
+  type PackedWindow = { range?: Range; empty?: boolean; after?: number };
+  const packedWindows = new Map<PackedSelect, PackedWindow[] | undefined>();
   return function dependencies(
     assignment: Parameters<typeof directPortValue>[0] &
       Pick<Assignment, "value" | "unresolvedControlOnly" | "targetIndex" | "targetIndexedPart">,
@@ -483,6 +487,55 @@ export function packedDependencies(
       selectorStarts.set(index, starts);
       return starts;
     }
+    function packedSelectors(node: PackedSelect) {
+      return node.op === "packedIndexedSelect"
+        ? node.args[1] : [...node.args[1], node.args[3]];
+    }
+    function structuralWindows(node: PackedSelect) {
+      const selectors = packedSelectors(node);
+      if (!selectors.every(visitTruth)) return;
+      if (packedWindows.has(node)) return packedWindows.get(node);
+      const operands = new Map<number, TraceOperand>();
+      let count = 0;
+      for (const selector of selectors) {
+        const ids = caseEntryOperandIds(selector, true);
+        if (!ids) return;
+        for (const id of ids) {
+          if (operands.has(id)) continue;
+          const range = rangeOf(id);
+          if (!range) return;
+          const width = Math.abs(range[0] - range[1]) + 1;
+          count += width;
+          if (count > 4) {
+            packedWindows.set(node, undefined);
+            return;
+          }
+          operands.set(id, { range, width, signed: signedness(id) });
+        }
+      }
+      const combinations = 4 ** count;
+      if (!spend(combinations)) return;
+      const windows = new Map<string, PackedWindow>();
+      for (let pattern = 0; pattern < combinations; pattern++) {
+        let digits = pattern;
+        for (const operand of operands.values()) {
+          let bits = "";
+          for (let bit = 0; bit < operand.width; bit++) {
+            bits = "01xz"[digits % 4] + bits;
+            digits = Math.floor(digits / 4);
+          }
+          operand.bits = bits;
+        }
+        const read = (selector: AssignmentValue) => evaluateTraceValue(selector, undefined, id => operands.get(id));
+        const window = node.op === "packedIndexedSelect"
+          ? resolvePackedSelection(node, read) : resolvePackedPartSelection(node, read);
+        if (!window) return;
+        if (window.range) windows.set(JSON.stringify(window), window);
+      }
+      const result = [...windows.values()];
+      packedWindows.set(node, result);
+      return result;
+    }
     function visit(
       node: AssignmentValue,
       slot: number,
@@ -514,21 +567,19 @@ export function packedDependencies(
           record(id, indexFromRight([left, right], slot), [left, right]);
           return true;
         }
-        case "packedIndexedSelect": {
-          const selected = resolvePackedSelection(node, selector =>
-            constantValue(selector) ?? resolveSelector?.(selector, "packedIndex"));
-          if (!selected) return false;
-          if (selected.range) record(node.args[0], indexFromRight(selected.range, slot));
-          return true;
-        }
+        case "packedIndexedSelect":
         case "packedPartSelect": {
-          const selected = resolvePackedPartSelection(node, selector =>
-            constantValue(selector) ?? resolveSelector?.(selector, "packedIndex"));
-          if (!selected) return false;
-          if (!selected.empty) {
-            const bit = selected.range[1] + slot - selected.after;
-            if (bit >= selected.range[1] && bit <= selected.range[0])
-              record(node.args[0], bit);
+          const read = (selector: AssignmentValue) =>
+            constantValue(selector) ?? resolveSelector?.(selector, "packedIndex");
+          const selected = node.op === "packedIndexedSelect"
+            ? resolvePackedSelection(node, read) : resolvePackedPartSelection(node, read);
+          const windows: PackedWindow[] | undefined = selected ? [selected] :
+            structural ? structuralWindows(node) : undefined;
+          if (!windows) return false;
+          for (const { range, after } of windows) {
+            if (!range) continue;
+            const bit = range[1] + slot - (after ?? 0);
+            if (bit >= range[1] && bit <= range[0]) record(node.args[0], bit);
           }
           return true;
         }
@@ -563,6 +614,15 @@ export function packedDependencies(
           if (!structural) return false;
           const ranges = selectorRanges(index);
           if (!ranges || !visitTruth(index)) return false;
+          const starts = index.op === "signal" ? undefined : possibleStarts(index);
+          if (starts) {
+            for (const start of starts) {
+              const selected = start + offset;
+              if (selected >= BigInt(Math.min(...range)) && selected <= BigInt(Math.max(...range)))
+                record(id, Number(selected));
+            }
+            return true;
+          }
           for (const [low, high] of ranges) {
             const first = Math.max(Math.min(...range), Number(low + offset));
             const last = Math.min(Math.max(...range), Number(high + offset));
@@ -712,10 +772,20 @@ export function packedDependencies(
     const result = shape(value);
     if (!result) return;
     const index = assignment.targetIndex;
-    if (index) {
+    if (index?.op === "packedIndexedSelect" || index?.op === "packedPartSelect") {
+      const windows = structuralWindows(index);
+      const type = shape(index);
+      if (!windows || !type) return;
+      let reachesBit = false;
+      for (const { range, after } of windows) {
+        if (!range || ordinal < range[1] || ordinal > range[0]) continue;
+        reachesBit = true;
+        if (!visit(value, ordinal - range[1] + (after ?? 0), result.signed, Math.max(type.width, result.width))) return;
+      }
+      if (!reachesBit) return null;
+    } else if (index) {
       const range = rangeOf(assignment.targets[0]);
-      if (!range || index.op === "packedIndexedSelect" ||
-          index.op === "packedPartSelect" || index.op === "packedCoordinateSelect")
+      if (!range || index.op === "packedCoordinateSelect")
         return;
       const partWidth = assignment.targetIndexedPart?.width ?? 1;
       const up = assignment.targetIndexedPart?.ascendingIndices ?? true;

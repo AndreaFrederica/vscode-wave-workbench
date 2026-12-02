@@ -37,7 +37,7 @@ import { rerunRegressionGroups, rerunVerificationRegression } from "./regression
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
 import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
-import { coordinateEndpoint, packedCoordinateLayouts, parseComparisonOptions, type ComparisonOptions } from "./wave-compare-project";
+import { comparisonSelection, coordinateEndpoint, packedCoordinateLayouts, packedCoordinatesAtOffset, parseComparisonOptions, type ComparisonOptions } from "./wave-compare-project";
 import { createComparisonTracer } from "./wave-divergence";
 import { scanDutPorts } from "./wave-dut-boundary";
 import { firstUnknown } from "./wave-trace-unknown";
@@ -2507,11 +2507,16 @@ export function registerWaveCommands(
       for (const id of domain.group.clocks)
         for (const member of domainsById.get(id)?.members ?? [])
           members.set(member.signal, member);
+      const crossingLabel = (name: string) => {
+        const selection = comparisonSelection(name);
+        const point = selection.coordinates?.points[0];
+        return point ? selection.name + point.map(index => "[" + index + "]").join("") : name;
+      };
       const target = await vscode.window.showQuickPick(
         [
           ...result.crossings.filter(({ from, to }) => domainIds.has(from) || domainIds.has(to))
             .map(({ source, destination, from, to, path, synchronizer, sdc }) => ({
-              label: source + " → " + destination,
+              label: crossingLabel(source) + " → " + crossingLabel(destination),
               description: (synchronizer
                 ? synchronizer.stages.length + "-stage synchronizer candidate"
                 : "Crossing candidate") +
@@ -2542,18 +2547,29 @@ export function registerWaveCommands(
                   ...(!complete ? ["Rule " + rule + " path search limit reached"] : []),
                 ]),
                 ...(sdc?.relations ?? []),
-                [...path, ...(synchronizer?.stages.slice(1) ?? [])].join(" → "),
+                [...path, ...(synchronizer?.stages.slice(1) ?? [])].map(crossingLabel).join(" → "),
               ].join(" · "),
-              member: domainsById.get(to)?.members.find(member => member.signal === destination),
+              member: domainsById.get(to)?.members.find(member => member.signal === destination) ??
+                domainsById.get(to)?.members.find(member => member.signal === comparisonSelection(destination).name),
               crossing: { source, destination, from, to },
             })),
-          ...[...members.values()].map((member) => ({
-            label: member.signal,
-            description: "Register signal",
-            detail: member.location.uri,
-            member,
-            crossing: undefined,
-          })),
+          ...[...members.values()].map((member) => {
+            const packed = member.latchPackedRanges;
+            const coordinates = (offset: number) =>
+              packedCoordinatesAtOffset(packed!.dimensions, offset).map(index => "[" + index + "]").join("");
+            const lanes = packed?.offsets.map(([start, end]) =>
+              end === start + 1 ? coordinates(start) : coordinates(end - 1) + "–" + coordinates(start));
+            const bits = member.latchBitRanges?.map(([low, high]) =>
+              low === high ? "[" + low + "]" : "[" + high + ":" + low + "]");
+            const ranges = lanes ?? bits;
+            return {
+              label: member.signal,
+              description: ranges?.length ? "Latch bits " + ranges.join(", ") : "Register signal",
+              detail: member.location.uri,
+              member,
+              crossing: undefined,
+            };
+          }),
         ],
         { title: domain.label, matchOnDetail: true, matchOnDescription: true },
       );
@@ -2567,8 +2583,20 @@ export function registerWaveCommands(
         let bit: number | undefined;
         let bitOffset: number | undefined;
         let coordinates: number[] | undefined;
+        const destinationSelection = comparisonSelection(destination);
+        const hasCoordinates = destinationSelection.coordinates?.points.length === 1;
+        const lane = destinationSelection.range?.[0] === destinationSelection.range?.[1]
+          ? destinationSelection.range?.[0] : undefined;
+        if (!signal && (hasCoordinates || lane !== undefined)) {
+          signal = await findComparisonSignal(viewer.backend,
+            hasCoordinates ? destination : clockObservationSignal(destinationSelection.name, lane))
+            .catch(error => {
+              if (!String(error).includes("Dumped signal not found:")) throw error;
+              return undefined;
+            });
+        }
         const dimensions = viewer.kdb && (await viewer.kdb.resolve(destination).catch(() => undefined))?.packedDimensions;
-        if (dimensions && dimensions.length > 1) {
+        if (dimensions && dimensions.length > 1 && !hasCoordinates) {
           const layout = dimensions.map(([left, right]) => "[" + left + ":" + right + "]").join("");
           const parse = (value: string) => value.trim().split(/\s*,\s*/).map(Number);
           const input = await vscode.window.showInputBox({
