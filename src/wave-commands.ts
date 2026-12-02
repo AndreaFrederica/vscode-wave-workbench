@@ -33,7 +33,7 @@ import {
 } from "./verification-uvm-history";
 import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
-import { rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
+import { regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
 import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
@@ -2584,19 +2584,21 @@ export function registerWaveCommands(
         let bitOffset: number | undefined;
         let coordinates: number[] | undefined;
         const destinationSelection = comparisonSelection(destination);
-        const hasCoordinates = destinationSelection.coordinates?.points.length === 1;
+        const destinationPoint = destinationSelection.coordinates?.points[0];
         const lane = destinationSelection.range?.[0] === destinationSelection.range?.[1]
           ? destinationSelection.range?.[0] : undefined;
-        if (!signal && (hasCoordinates || lane !== undefined)) {
-          signal = await findComparisonSignal(viewer.backend,
-            hasCoordinates ? destination : clockObservationSignal(destinationSelection.name, lane))
-            .catch(error => {
-              if (!String(error).includes("Dumped signal not found:")) throw error;
-              return undefined;
-            });
-        }
-        const dimensions = viewer.kdb && (await viewer.kdb.resolve(destination).catch(() => undefined))?.packedDimensions;
-        if (dimensions && dimensions.length > 1 && !hasCoordinates) {
+        const dimensions = destinationSelection.coordinates?.dimensions ??
+          (viewer.kdb && (await viewer.kdb.resolve(destinationSelection.name).catch(() => undefined))?.packedDimensions);
+        const selectCoordinate = (point: number[]) =>
+          findComparisonSignal(viewer.backend, coordinateEndpoint(destinationSelection.name, dimensions, [point]));
+        const useProjection = ({ sourceWidth, slice, bitOffset: offset, ...raw }: Awaited<ReturnType<typeof findComparisonSignal>>) => {
+          bitOffset = offset ?? (slice && "offset" in slice ? slice.offset : undefined);
+          signal = { ...raw, width: sourceWidth ?? slice?.width ?? raw.width };
+        };
+        if (destinationPoint && dimensions || lane !== undefined) {
+          useProjection(destinationPoint && dimensions ? await selectCoordinate(destinationPoint)
+            : await findComparisonSignal(viewer.backend, clockObservationSignal(destinationSelection.name, lane)));
+        } else if (dimensions && dimensions.length > 1 && !destinationPoint) {
           const layout = dimensions.map(([left, right]) => "[" + left + ":" + right + "]").join("");
           const parse = (value: string) => value.trim().split(/\s*,\s*/).map(Number);
           const input = await vscode.window.showInputBox({
@@ -2611,7 +2613,7 @@ export function registerWaveCommands(
           if (input === undefined || viewer.disposed) return;
           if (input.trim()) {
             coordinates = parse(input);
-            signal = await findComparisonSignal(viewer.backend, coordinateEndpoint(destination, dimensions, [coordinates]));
+            useProjection(await selectCoordinate(coordinates));
           }
         } else if (signal?.supported && !signal.real && !signal.text && signal.width > 1) {
           const [left, right] = tracePackedSelection(signal).range ?? [signal.width - 1, 0];
@@ -2678,9 +2680,13 @@ export function registerWaveCommands(
             }
           },
         );
-        const trace = await readTrace();
+        let trace = await readTrace();
         if (viewer.disposed) return;
-        let observation = observeClockCrossings(result, destination, source, trace, AbortSignal.timeout(30000), target.crossing);
+        let commitOrdinal: number | undefined;
+        const observe = (through?: readonly string[]) => observeClockCrossings(result, destination,
+          commitOrdinal === undefined ? source : undefined, trace, AbortSignal.timeout(30000),
+          commitOrdinal === undefined ? target.crossing : undefined, commitOrdinal, through);
+        let observation = observe();
         type RecordedWrite = NonNullable<Extract<typeof observation, { coverage: unknown }>["recordedWrite"]>;
         const describeTriggers = (write: RecordedWrite) => {
           const processEntry = write.processEntryOrdinal === undefined ? "" : " · Process entry #" + write.processEntryOrdinal +
@@ -2710,17 +2716,16 @@ export function registerWaveCommands(
             commitOrdinal: recorded.commitOrdinal,
           })), { title: "Clock crossing destination write", matchOnDescription: true, matchOnDetail: true });
           if (!write || viewer.disposed) return;
-          observation = observeClockCrossings(result, destination, undefined, trace, AbortSignal.timeout(30000),
-            undefined, write.commitOrdinal);
+          commitOrdinal = write.commitOrdinal;
+          observation = observe();
         } else if (executionLog && changes.length) {
           const choice = await pickChange();
           if (!choice || viewer.disposed) return;
           changeOrder = choice.order;
           if (changeOrder !== undefined) {
-            const selectedTrace = await readTrace();
+            trace = await readTrace();
             if (viewer.disposed) return;
-            observation = observeClockCrossings(result, destination, source, selectedTrace,
-              AbortSignal.timeout(30000), target.crossing);
+            observation = observe();
           }
         }
         const status = {
@@ -2738,73 +2743,117 @@ export function registerWaveCommands(
           ambiguousSameTick: "Multiple drive states fit the sample",
           waveformMismatch: "Recording differs from inferred four-state resolution",
         };
-        const triState = "triState" in observation ? observation.triState : undefined;
-        const capture = "captureWrite" in observation ? observation.captureWrite : undefined;
-        const recorded = "recordedWrite" in observation ? observation.recordedWrite : undefined;
-        const recordedTriggers = recorded && describeTriggers(recorded);
-        observedWrite = recorded?.location ?? capture?.location;
         const strengthNames = ["highz", "weak", "pull", "strong", "supply"];
-        const observedCrossings = observation.crossings.filter(crossing => crossing.status !== "unobserved");
-        const selected = await vscode.window.showQuickPick(
-          (recorded && observedCrossings.length ? observedCrossings : observation.crossings).map(crossing => ({
-          label: observation.heldAtClockEdge ? "Destination held at this clock edge" : status[crossing.status],
-          description: crossing.source + " → " + destination +
-            (coordinates ?? (bit === undefined ? [] : [bit])).map(index => "[" + index + "]").join(""),
-          detail: "Cursor " + observationTick +
-            (changeOrder === undefined ? "" : " · Change " + changeOrder) +
-            (observation.destinationPoint
-              ? (observation.destinationPoint.sampling === "inferredClockEdge"
-                ? " · Same-value sample inferred at "
-                : observation.destinationPoint.sampling === "recordedSameValueWrite"
-                  ? " · Same-value write recorded at " : " · Destination observed at ") + observation.destinationPoint.tick
-              : "") +
-            (capture ? " · " + capture.clock + " " + capture.edge + " edge #" + capture.order +
-              (capture.waveformSequence ? " · FSDB sequence " + capture.waveformSequence.clock +
-                " → " + capture.waveformSequence.destination : "") +
-              (capture.qualifierWaveform ?? []).map(({ clock, sequence, enabled }) =>
-                " · " + clock + " " + (enabled ? "enabled" : "masked") + " by iff at FSDB sequence #" + sequence).join("") : "") +
-            (recorded ? " · Execution commit #" + recorded.commitOrdinal +
-              (recordedTriggers ? " · " + recordedTriggers : "") +
-              (recorded.evaluationOrdinal === undefined ? "" : " · Evaluated @" + recorded.evaluationTick +
-                " #" + recorded.evaluationOrdinal) : "") +
-            (triState ? " · " + triStateStatus[triState.state] + " @" + triState.tick + " · " +
-              triState.signal + " = " + triState.value + " · " + triState.drivers.map(driver =>
-                driver.signal + (driver.possibleDrives
-                  ? " may drive " + driver.possibleDrives.join(" or ") : " drives " + driver.drive) +
-                (driver.strength ? " [" + driver.strength.map((rank, bit) => strengthNames[rank] + bit).join("/") + "]" : "") +
-                (driver.masked ? " (masked)" : "") +
-                (driver.observedPulse ? " · Pulse matched recorded net changes" : "") +
-                (driver.delay?.length
-                  ? (driver.delay[0].seeded ? " · Settled by " : " · Effective @") + driver.delay[0].effectiveTick +
-                    (driver.delay[0].observedDelay ? " (matched recorded net change)" : "") +
-                    (driver.delay[0].collision ? " · Due drive " + driver.delay[0].collision.outcome +
-                      " @" + driver.delay[0].collision.tick : "") +
-                    (driver.delay[0].highImpedanceRecordedAsZero ? " · VCD records high impedance as 0" : "") +
-                    (driver.delay[0].unknownDelayAsZero ? " · VCS applied zero delay for an unknown delay value" : "") +
-                    ("requestedTick" in driver.delay[0]
-                      ? " · Release recorded outside modeled delay after request @" + driver.delay[0].requestedTick : "") +
-                    (driver.delayModel === "verilatorRiseFall" ? " · Verilator rise/fall delays" :
-                      driver.delayModel === "verilatorSingleDelay" ? " · Verilator single delay" : "") +
-                    (driver.delay[0].pending
-                      ? ", pending " + driver.delay.map(lane => lane.pending?.value).join("") +
-                        " @" + ("possibleTicks" in driver.delay[0].pending
-                          ? driver.delay[0].pending.possibleTicks.join(" or ") : driver.delay[0].pending.tick) : "")
-                  : "")).join(", ") +
-              (triState.strengthModelOnly ? " · Drive strengths inferred from RTL" : "") +
-              (triState.matchedOrderedDrivers ? " · Drive order matched recorded net changes" : "") +
-              (triState.matchedWholeSample ? " · Matched the recorded destination vector" : "") +
-              (triState.matchedOrderedCaptures ? " · Capture order matched recorded net changes" : "") +
-              (triState.timing && triState.state !== "ambiguousSameTick"
-                ? " · Same-tick state inferred from sampled value" : "") : "") +
-            ("witness" in crossing && crossing.witness
-              ? " · " + crossing.witness.map(point =>
-                point.signal + ("coordinates" in point && point.coordinates
-                  ? point.coordinates.map(index => "[" + index + "]").join("")
-                  : point.bit === undefined ? "" : "[" + point.bit + "]") + " @" + point.tick +
-                (point.changeOrder === undefined ? "" : " #" + point.changeOrder)).join(" → ")
-              : ""),
-        })), { title: "Clock crossing observation", matchOnDetail: true });
-        if (!selected) return;
+        const showObservation = (current: typeof observation) => {
+          const triState = "triState" in current ? current.triState : undefined;
+          const capture = "captureWrite" in current ? current.captureWrite : undefined;
+          const packedSample = "packedSampleSequence" in current ? current.packedSampleSequence : undefined;
+          const recorded = "recordedWrite" in current ? current.recordedWrite : undefined;
+          const recordedTriggers = recorded && describeTriggers(recorded);
+          const observedCrossings = current.crossings.filter(crossing => crossing.status !== "unobserved");
+          const paths = (current.through || recorded && observedCrossings.length ? observedCrossings : current.crossings)
+            .flatMap(crossing => "witnesses" in crossing && crossing.witnesses
+              ? crossing.witnesses.map(({ status, points }) => ({ ...crossing, status, witness: points }))
+              : [crossing]);
+          const items: (vscode.QuickPickItem & { filter?: true; location?: typeof observedWrite })[] = paths.map(crossing => ({
+            location: recorded?.location ?? capture?.location,
+            label: current.heldAtClockEdge ? "Destination held at this clock edge" : status[crossing.status],
+            description: crossingLabel(crossing.source) + " → " + crossingLabel(destination) +
+              (coordinates ?? (bit === undefined ? [] : [bit])).map(index => "[" + index + "]").join(""),
+            detail: "Cursor " + observationTick +
+              (changeOrder === undefined ? "" : " · Change " + changeOrder) +
+              (current.destinationPoint
+                ? (current.destinationPoint.sampling === "inferredClockEdge"
+                  ? " · Same-value sample inferred at "
+                  : current.destinationPoint.sampling === "recordedSameValueWrite"
+                    ? " · Same-value write recorded at " : " · Destination observed at ") + current.destinationPoint.tick
+                : "") +
+              ("witnessesTruncated" in crossing && crossing.witnessesTruncated ? " · Additional paths omitted" : "") +
+              (capture ? " · " + capture.clock + " " + capture.edge + " edge #" + capture.order +
+                (capture.waveformSequence ? " · FSDB sequence " + capture.waveformSequence.clock +
+                  " → " + capture.waveformSequence.destination : "") +
+                (capture.qualifierWaveform ?? []).map(({ clock, sequence, enabled }) =>
+                  " · " + clock + " " + (enabled ? "enabled" : "masked") + " by iff at FSDB sequence #" + sequence).join("") : "") +
+              (packedSample && !capture?.waveformSequence ? " · FSDB capture sequence " + packedSample.clock +
+                (packedSample.destination === undefined ? " (clock edge)" : " → " + packedSample.destination) : "") +
+              (recorded ? " · Execution commit #" + recorded.commitOrdinal +
+                (recordedTriggers ? " · " + recordedTriggers : "") +
+                (recorded.evaluationOrdinal === undefined ? "" : " · Evaluated @" + recorded.evaluationTick +
+                  " #" + recorded.evaluationOrdinal) : "") +
+              (triState ? " · " + triStateStatus[triState.state] + " @" + triState.tick + " · " +
+                triState.signal + " = " + triState.value + " · " + triState.drivers.map(driver =>
+                  driver.signal + (driver.possibleDrives
+                    ? " may drive " + driver.possibleDrives.join(" or ") : " drives " + driver.drive) +
+                  (driver.strength ? " [" + driver.strength.map((rank, bit) => strengthNames[rank] + bit).join("/") + "]" : "") +
+                  (driver.masked ? " (masked)" : "") +
+                  (driver.observedPulse ? " · Pulse matched recorded net changes" : "") +
+                  (driver.delay?.length
+                    ? (driver.delay[0].seeded ? " · Settled by " : " · Effective @") + driver.delay[0].effectiveTick +
+                      (driver.delay[0].observedDelay ? " (matched recorded net change)" : "") +
+                      (driver.delay[0].collision ? " · Due drive " + driver.delay[0].collision.outcome +
+                        " @" + driver.delay[0].collision.tick : "") +
+                      (driver.delay[0].highImpedanceRecordedAsZero ? " · VCD records high impedance as 0" : "") +
+                      (driver.delay[0].unknownDelayAsZero ? " · VCS applied zero delay for an unknown delay value" : "") +
+                      ("requestedTick" in driver.delay[0]
+                        ? " · Release recorded outside modeled delay after request @" + driver.delay[0].requestedTick : "") +
+                      (driver.delayModel === "verilatorRiseFall" ? " · Verilator rise/fall delays" :
+                        driver.delayModel === "verilatorSingleDelay" ? " · Verilator single delay" : "") +
+                      (driver.delay[0].pending
+                        ? ", pending " + driver.delay.map(lane => lane.pending?.value).join("") +
+                          " @" + ("possibleTicks" in driver.delay[0].pending
+                            ? driver.delay[0].pending.possibleTicks.join(" or ") : driver.delay[0].pending.tick) : "")
+                    : "")).join(", ") +
+                (triState.strengthModelOnly ? " · Drive strengths inferred from RTL" : "") +
+                (triState.matchedOrderedDrivers ? " · Drive order matched recorded net changes" : "") +
+                (triState.matchedWholeSample ? " · Matched the recorded destination vector" : "") +
+                (triState.matchedOrderedCaptures ? " · Capture order matched recorded net changes" : "") +
+                (triState.timing && triState.state !== "ambiguousSameTick"
+                  ? " · Same-tick state inferred from sampled value" : "") : "") +
+              ("witness" in crossing && crossing.witness
+                ? " · " + crossing.witness.map(point =>
+                  point.signal + ("coordinates" in point && point.coordinates
+                    ? point.coordinates.map(index => "[" + index + "]").join("")
+                    : point.bit === undefined ? "" : "[" + point.bit + "]") + " @" + point.tick +
+                  (point.changeOrder === undefined ? "" : " #" + point.changeOrder)).join(" → ")
+                : ""),
+          }));
+          const truncated = current.crossings.some(crossing => "witnessesTruncated" in crossing && crossing.witnessesTruncated);
+          items.push({
+            label: current.through ? "Edit intermediate signals…" : "Filter by intermediate signals…",
+            description: current.through?.map(crossingLabel).join(" → "),
+            detail: current.through && !paths.length
+              ? truncated ? "Path search limit reached" : "No observed path matches the filter"
+              : undefined,
+            alwaysShow: true,
+            filter: true,
+          });
+          return vscode.window.showQuickPick(items, {
+            title: "Clock crossing observation", matchOnDetail: true, matchOnDescription: true,
+          });
+        };
+        const parseThrough = (input: string) => input.trim().split(/\s*(?:→|->)\s*/);
+        while (!viewer.disposed) {
+          const selected = await showObservation(observation);
+          if (!selected || viewer.disposed) return;
+          if (!selected.filter) {
+            observedWrite = selected.location;
+            break;
+          }
+          const input = await vscode.window.showInputBox({
+            title: "Clock crossing intermediate signals",
+            value: observation.through?.join(" → "),
+            prompt: "Enter full signal paths in source-to-destination order, separated by → or ->. Clear to reset.",
+            validateInput: value => {
+              if (!value.trim()) return undefined;
+              const paths = parseThrough(value);
+              if (paths.length > 16 || paths.some(path => !path))
+                return "Enter 1–16 nonempty intermediate signal paths.";
+            },
+          });
+          if (input !== undefined && !viewer.disposed)
+            observation = observe(input.trim() ? parseThrough(input) : undefined);
+        }
+        if (viewer.disposed) return;
       }
       const location = observedWrite ?? target?.member?.location;
       if (!location) return;
@@ -2890,25 +2939,61 @@ export function registerWaveCommands(
         AbortSignal.timeout(60000),
         createVerificationBackend,
       );
-      const selectedGroup = (
-        await vscode.window.showQuickPick(
-          grouped.groups.map((group) => ({
-            label: group.label,
-            description: group.failureCount + " failures" + (group.category ? " · " + group.category : ""),
-            detail: group.editedSource && group.editedSource.run + " · " +
-              group.editedSource.file + ":" + group.editedSource.line,
-            group,
-          })),
-          {
-            title: "Regression failures",
-            matchOnDetail: true,
-            placeHolder: grouped.gaps.length
-              ? grouped.gaps.length + " evidence gaps"
-              : "Select a failure group",
-          },
-        )
-      )?.group;
-      if (!selectedGroup) return;
+      const groupItems = grouped.groups.map((group) => ({
+        label: group.label,
+        description: group.failureCount + " failures" + (group.category ? " · " + group.category : ""),
+        detail: group.editedSource && group.editedSource.run + " · " +
+          group.editedSource.file + ":" + group.editedSource.line,
+        group,
+      }));
+      const bulkRerun = { label: "Rerun representatives of failure groups…", bulk: true as const };
+      const selection = await vscode.window.showQuickPick(
+        [...groupItems, ...(groupItems.length > 1 && vscode.workspace.isTrusted &&
+          grouped.runs.some(run => run.rerun) ? [bulkRerun] : [])],
+        {
+          title: "Regression failures",
+          matchOnDetail: true,
+          placeHolder: grouped.gaps.length
+            ? grouped.gaps.length + " evidence gaps"
+            : "Select a failure group",
+        },
+      );
+      if (!selection) return;
+      if ("bulk" in selection) {
+        const groups = await vscode.window.showQuickPick(groupItems, {
+          title: "Choose failure groups to rerun", canPickMany: true,
+          matchOnDetail: true, matchOnDescription: true,
+        });
+        if (!groups?.length) return;
+        const report = await vscode.window.withProgress({
+          location: vscode.ProgressLocation.Notification,
+          title: "Rerunning regression representatives",
+          cancellable: true,
+        }, async (_progress, token) => {
+          const controller = new AbortController();
+          const listener = token.onCancellationRequested(() => controller.abort());
+          try {
+            if (token.isCancellationRequested) return;
+            return await regressionRerunTool(dirname(uri.fsPath), {
+              path: uri.fsPath, groups: groups.map(({ group }) => group.key),
+            }, controller.signal, createVerificationBackend);
+          } catch (error) {
+            if (!controller.signal.aborted) throw error;
+          } finally {
+            listener.dispose();
+          }
+        });
+        if (!report || !("groups" in report)) return;
+        const document = await vscode.workspace.openTextDocument(report.statusFile);
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+        if (!report.cancelled && report.manifest) {
+          const open = "Open collected regression";
+          if (await vscode.window.showInformationMessage("Regression reruns finished.", open) === open)
+            await vscode.commands.executeCommand("waveWorkbench.regressionTriage", vscode.Uri.file(report.manifest));
+        }
+        return;
+      }
+      const selectedGroup = selection.group;
       const result = await indexVerificationRegressionGroup(
         uri.fsPath, selectedGroup.key, AbortSignal.timeout(60000), createVerificationBackend,
       );

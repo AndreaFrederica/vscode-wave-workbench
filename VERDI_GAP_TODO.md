@@ -9961,6 +9961,93 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **多维 packed CDC。** 跨域回溯保留各维坐标并按端口声明方向映射。静态和可枚举的动态索引以及动态部分选择按目标位求依赖。各维共用的索引输入联合求值，结构路径的枚举范围最多四个输入位。组合位继续沿扇入回溯，锁存坐标作为独立的存储端点。
 - [x] **两种后端与桌面。** VCS KDB 和 Verilator elaboration 均给出相同的 13 条逐坐标结构路径。VS Code 中打开 `mixed[1][1]` 经 `relay.bus_in[0][2]` 到 `capture_bus[2]` 的路径，跳转到第 27 行的采样赋值。Workbench 报告 16 个目的触发器位、2 个源触发器位及高低电平各 1 个锁存位。
-- [ ] **Verdi 与实录对照。** Verdi T-2022.06-SP2 报告 15 个目的触发器位、2 个源触发器位和 1 个 `Floating Net`，本夹具的 `schCrossingPath` 返回空结果。VCS FSDB 和 Verilator VCD 的 756 个逐位样本中，VCS 已知值有 280 项匹配、104 项不同，另有 372 项为 X/Z。逐路径原版对照和动态路径的实录追踪仍待验收。
+- [ ] **Verdi 与实录对照。** Verdi T-2022.06-SP2 报告 15 个目的触发器位、2 个源触发器位和 1 个 `Floating Net`，本夹具的 `schCrossingPath` 返回空结果。VCS FSDB 和 Verilator VCD 的 756 个逐位样本中，VCS 已知值有 280 项匹配、104 项不同，另有 372 项为 X/Z。动态路径的实录追踪见批次 1139，原版的逐坐标路径仍缺少可比证据。
 
 类型检查、构建和空白检查通过。Node 集中回归通过 357 项，失败 0 项，按夹具配置跳过 688 项。OpenTitan 原子适配器和 Nova FPnew 双标签续验分别报告 1 组和 10 组时钟。证据见 `/tmp/ww-packed-cdc-1138-Y1gAmk` 的 `structural-comparison.json`、`vcs/clock-summary.txt`、`vcs/oracle.log`、`wave-parity.json`、`desktop/verified.json`、`desktop/latch-bits.png`、`regression-final.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1139
+
+- [x] **录波中的锁存位与跨端口路径。** 使用完整声明偏移来确认多维坐标是否属于锁存区间。VCS FSDB 和 Verilator VCD 均可从 `mixed[1][1]` 经升序端口 `relay.bus_in[0][2]` 追到 `capture_bus[2]`，也可直接追到 `capture_grid[1][1]`。VS Code 在 5 ns 观察后者并显示 VCS 记录的 3 ns 源值。
+- [x] **动态读与同值采样。** 用与目的值相容的录波样本组合联合求各维坐标。两种录波在 5 ns 和 25 ns 仅保留 `mixed[0][2]`。15 ns 时选择器和采样时钟同拍变化，两个坐标的值均相容，两个候选均标记为可能。25 ns 无可见值变化，按时钟沿推断同值采样。
+- [ ] **原版对照。** 按本机 Verdi Tcl 手册运行 Temporal Flow View。Verdi T-2022.06-SP2 在 5、15、25 ns 的动态读取都能导出包含 `capture_indexed`、`dst_clk`、`mixed[1:0]` 和 `row` 的活动输入。直接请求 `capture_grid[1][1]` 未能选中追踪目录，按展平坐标请求 `capture_grid[5]` 也未建立追踪。原版逐坐标路径和同拍顺序仍待验收。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 365 项，失败 0 项，按夹具配置跳过 682 项。OpenTitan 原子适配器检查 9 个模块和 1 个时钟组，Nova FPnew 双标签检查 58 个模块和 10 个时钟组。证据见 `/tmp/ww-observed-packed-cdc-1139-XqwTPK` 的 `vcs-after.ndjson`、`verilator-after.ndjson`、`desktop/verified.json`、`desktop/packed-observation.png`、`oracle/gui/oracle.log`、`regression-complete.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1140
+
+- [x] **同 tick 的动态 packed 读取。** 对唯一时钟沿和唯一可见写入，用 FSDB 的全局序号界定 RHS 可能取值的区间。时钟前更新的索引采用更新值，写入后更新的索引采用先前值，区间内更新保留相容候选。多个索引按序重建共同状态。20 ns 的双索引夹具保留 `grid[0][2]`、`grid[1][2]`、`grid[1][1]`，排除在实际事件流中从未出现的 `grid[0][1]`。
+- [x] **录波格式与桌面。** VCS T-2022.06-SP2 的 delta 和 delta 加 sequential 两种 FSDB 均提供本夹具的全局序号。逐项验证了 Verdi SDK、独立 FSDB 后端、VCS 默认录波和 Verilator 5.054 VCD。默认 FSDB 和 VCD 的同拍对照保留所有四个相容坐标。VS Code 显示 20 ns 路径的 FSDB 序号 2 → 6 和中间位 `grid[1][2]`。
+- [ ] **原版对照与时序边界。** Verdi T-2022.06-SP2 对四个目的寄存器均可生成 Temporal Flow View，导出的活动输入包含 `grid[0][3:0]` 与各自索引，nAnalyzer 未导出本夹具的跨域路径。原版逐位报告和写入前后排序仍缺少可比证据。单写进程的多采样沿、多写入和同值采样见批次 1141。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 370 项，失败 0 项，按夹具配置跳过 682 项。OpenTitan 原子适配器检查 9 个模块和 1 组时钟，Nova FPnew 双标签检查 58 个模块和 10 组时钟。证据见 `/tmp/ww-ordered-packed-cdc-1140-tgS2Wn` 的 `*-final.ndjson`、`desktop/verified.json`、`desktop/capture-order.png`、`oracle/oracle.log`、`regression.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1141
+
+- [x] **同 tick 的多次写入。** 对单一写进程的非阻塞赋值，将可见写入按序与更早的合格时钟沿配对。仅在可选时钟沿唯一时用其约束采样。25 ns 的两次写入分别使用 FSDB 序号 4 → 7 和 11 → 13，追到 `repeat_grid[1][1]` 和 `repeat_grid[0][2]`。默认观察选择末次可见写入，VS Code 可按变化序号分别观察。
+- [x] **同值采样的顺序证据。** 30 ns 的目的值保持为 1，有序 FSDB 仅提供时钟沿序号 3。该沿之前的索引值把候选收敛至 `grid[1][1]`，桌面保留“推断采样”状态。VCS 默认 FSDB 和 Verilator VCD 在本夹具中丢失 25 ns 的中间状态，30 ns 的两个相容坐标均保留。
+- [ ] **原版对照与多写进程。** Verdi T-2022.06-SP2 的 Temporal Flow View 导出 25 ns 的 `repeat_grid[0][3:0]` 与索引，以及 30 ns 的 `grid[0][3:0]` 与索引。此次原版导出只到总线层级，逐事件与逐位对照仍待验收。多个无条件写进程的可见变化见批次 1142。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 375 项，失败 0 项，按夹具配置跳过 682 项。OpenTitan 原子适配器检查 9 个模块与 1 组时钟，Nova FPnew 双标签检查 58 个模块与 10 组时钟。证据见 `/tmp/ww-multi-capture-1141-u1zZA0` 的 `vcs.ndjson`、`no-sequence.ndjson`、`settled.ndjson`、`verilator.ndjson`、`desktop/verified.json`、`oracle/oracle.log`、`regression.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1142
+
+- [x] **多个写进程的可见变化。** 对无条件、整信号的非阻塞写入，结合可见写入序列、此前的时钟沿和 RHS 相容值。每笔可见写入都必须能配到独立的进程激活，只有所有可行配对都指向同一激活时才报告来源。35 ns 的两次变化分别由 `first_clk` 与 `second_clk` 触发，FSDB 序号为 3 → 5 与 8 → 10。VS Code 能分别展示 `repeat_grid[1][1]` 与 `repeat_grid[0][2]`。
+- [x] **有序与无序对照。** Verdi SDK、独立读者和 delta FSDB 的结果一致。40 ns 时两个进程由同一沿触发，两路数据候选均保留。VCS 默认 FSDB 与 Verilator VCD 在 35 ns 的槽末值一致，缺少两次中间写入的来源证据。
+- [ ] **原版与剩余边界。** Verdi T-2022.06-SP2 的 Temporal Flow View 在 35 ns 导出两路时钟、`repeat_grid[0][3:0]` 和索引，在 40 ns 导出 `grid` 两行和索引。逐事件写入归属仍缺少原版对照。多写进程的同值提交用执行记录验收，见批次 1143。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 380 项，失败 0 项，按夹具配置跳过 682 项。OpenTitan 原子适配器检查 9 个模块与 1 组时钟，Nova FPnew 双标签检查 58 个模块与 10 组时钟。证据见 `/tmp/ww-competing-capture-1142-ccJJiv` 的 `vcs.ndjson`、`settled.ndjson`、`verilator.ndjson`、`desktop/verified.json`、`oracle/oracle.log`、`regression.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1143
+
+- [x] **执行探针采集动态 packed 读取。** 操作数映射识别多维选择中的条件表达式和带基数的整数字面量。插入探针时保留字面量，从当前求值一次性采集 packed 总线和索引。VCS 的两次求值均记录 `grid = 00100100`，各自的 `row` 为 0 和 1。执行记录使用完整写入覆盖和匹配的 FSDB 封存。
+- [x] **按提交切换同值路径。** 14 ns 的两笔提交均保持 1。提交 11 从 `capture_a` 经 `grid[0][2]` 追到 `right_q`，提交 13 从 `capture_b` 经 `grid[1][1]` 追到 `left_q`。VS Code 可分别查看并跳到第 12 和 14 行。自动观察选择末次提交。
+- [ ] **原版和纯波形边界。** Verdi T-2022.06-SP2 的 Temporal Flow View 在 14 ns 导出两路时钟、索引和 `grid[0][3:0]`。同值提交的逐笔证据来自 VCS 探针。Verilator VCD 上该查询锚定到最近的可见变化 4 ns，原版逐提交对照仍待验收。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 382 项，失败 0 项，按夹具配置跳过 681 项。OpenTitan 原子适配器检查 9 个模块与 1 组时钟，Nova FPnew 双标签检查 58 个模块与 10 组时钟。证据见 `/tmp/ww-recorded-packed-1143-LhxzpB` 的 `map-fixed.ndjson`、`recording/raw-fixed.jsonl`、`recording/sealed-covered.jsonl`、`trace-covered.ndjson`、`desktop/verified.json`、`oracle/oracle.log`、`regression-final.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1144
+
+- [x] **执行探针采集多维部分选择。** 对最内层维度的 `+:` 和 `-:` 定宽读取，采集总线和各维运行时索引。VCS 封存的两笔同值提交均为 `2'b10`，分别记录 `row, offset` 为 `0, 0` 和 `1, 1`。
+- [x] **逐位与桌面验收。** 升序内层声明 `[0:3]` 下，提交 12 的目的位 0、1 分别追到 `grid[0][1]`、`grid[0][0]`，提交 14 分别追到 `grid[1][3]`、`grid[1][2]`。VS Code 实测提交 12 的位 0 和提交 14 的位 1，并跳转到第 13、15 行。
+- [ ] **原版和纯波形对照。** Verdi T-2022.06-SP2 对目的位 0、位 1 和向量 `[1:0]` 均生成 Temporal Flow View，导出两路时钟、`grid[0][0:3]` 及两个索引。原版逐提交归因仍待验收。Verilator 5.054 VCD 的位 1 查询锚定到 4 ns 的可见变化。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 383 项，失败 0 项，按夹具配置跳过 681 项。OpenTitan 原子适配器和 Nova FPnew 双标签分别复验 9 个和 58 个模块、1 组和 10 组时钟。证据见 `/tmp/ww-recorded-packed-parts-1144-tfejdO` 的 `map.ndjson`、`recording/raw.jsonl`、`recording/sealed-covered.jsonl`、`trace.ndjson`、`desktop/verified.json`、`oracle/lanes/oracle.log`、`verilator.ndjson`、`regression.log`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1145
+
+- [x] **整向量 CDC 的逐坐标路径。** 一次查询可返回同一源寄存器经不同 packed 坐标的多条路径，各条保留自己的证据状态。VCS 执行记录的提交 12 展开为 `grid[0][0]` 和 `grid[0][1]`，提交 14 展开为 `grid[1][2]` 和 `grid[1][3]`。VS Code 两笔提交各显示两条路径并可跳到对应赋值。另验收同一个源位经过两条坐标不同、证据状态不同的路径。
+- [x] **接口与显示边界。** 多条结果通过 `witnesses` 返回，原有 `witness` 仍提供主路径。每路源的附加路径收集上限为 64 条，超过时标记截断。
+- [ ] **原版与波形对照。** Verdi T-2022.06-SP2 的整向量 Temporal Flow View 导出两路时钟、两个索引及 `grid[0][0:3]`，逐提交路径仍待对照。Verilator 5.054 VCD 在请求 14 ns 时仍锚定到 4 ns 的整向量变化。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 383 项，失败 0 项，按夹具配置跳过 681 项。随后新增的共享源位测试与动态部分选择测试共 2 项复验通过。OpenTitan 原子适配器和 Nova FPnew 双标签分别检查 9 个和 58 个模块、1 组和 10 组时钟。证据见 `/tmp/ww-vector-cdc-witness-1145-sY8OKi` 的 `trace.ndjson`、`desktop/verified.json`、`oracle/oracle.log`、`regression.log`、`focused.log`、`verilator.ndjson`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1146
+
+- [x] **分支重汇合后的逐坐标路径。** 逐路径记录经过的节点，允许不同分支共用同一个中间节点，并在当前路径遇到反馈时停止。回归用例在共享节点两侧各有两个坐标，四种组合均可见，其中两条与录波一致、两条因证据不足标为可能。达到单源路径数或全局搜索上限时报告截断。
+- [x] **VCS 和桌面复验。** 同值提交 12 与 14 的整向量查询分别保留两个坐标。桌面每笔提交显示两条路径，选择后跳转到对应赋值。
+- [ ] **原版与波形对照。** Verdi T-2022.06-SP2 的整向量追踪导出两路时钟、`grid[0][0:3]` 和两个索引，原版逐提交路径仍待对照。Verilator 5.054 的同一查询锚定在 4 ns 的可见变化。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 384 项，失败 0 项，按夹具配置跳过 681 项。OpenTitan 原子适配器和 Nova FPnew 双标签分别复验 9 个和 58 个模块、1 组和 10 组时钟。证据见 `/tmp/ww-multipath-cdc-1146-ronusT` 的 `desktop/verified.json`、`oracle/oracle.log`、`regression.log`、`focused.log`、`verilator.ndjson`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1147
+
+- [x] **按实际经过的中间节点筛选 CDC。** MCP 的 `wave_clock_domains` 支持 `observation.through`，按源到目的顺序指定 1–16 项中间信号或位。支持 HDL 坐标 `grid[0][0]` 以及坐标形式 `grid@{(0,0)}`。同一个共享节点两侧的约束必须在同一条见证路径上成立。测试覆盖反序、错误坐标及误把源寄存器当作中间节点。
+- [x] **实录按提交筛选。** VCS 的提交 12 通过 `grid[0][0]` 返回 `right_q`，提交 14 通过 `grid@{(1,3)}` 返回 `left_q`。交换至另一提交的坐标时无匹配证据。MCP 在本批验收，VS Code 筛选入口见批次 1148。
+- [ ] **原版与纯波形对照。** Verdi T-2022.06-SP2 的整向量追踪导出两路时钟、两维索引和 `grid[0][0:3]`。逐提交、逐中间坐标的路径仍缺少原版对照。Verilator VCD 在相同查询中锚定 4 ns，并保留可解释该时点的两个时钟域候选。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 385 项，失败 0 项，按夹具配置跳过 681 项。OpenTitan 原子适配器和 Nova FPnew 双标签分别复验 9 个和 58 个模块、1 组和 10 组时钟。证据见 `/tmp/ww-cdc-through-1147-9nW8YA` 的 `vcs.ndjson`、`desktop/verified.json`、`oracle/oracle.log`、`regression.log`、`verilator.ndjson`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1148
+
+- [x] **VS Code 中间节点筛选。** CDC 观察结果提供 **Filter by intermediate signals…**。输入从源到目的的完整信号路径，使用箭头分隔。筛选复用当前游标处的时间图、目的位和已选提交。可编辑或清空筛选。没有匹配路径时显示无匹配，搜索达到上限时显示截断状态。
+- [x] **桌面操作。** 在 VCS 录波及同值执行记录上，先验证错误坐标无匹配，再清空恢复两条路径。提交 12 筛选至 `grid[0][1]`，提交 14 筛选至 `grid[1][2]`，对应跳到赋值第 13、15 行。
+- [ ] **原版与纯波形对照。** Verdi T-2022.06-SP2 的整向量追踪再次导出两路时钟、`grid[0][0:3]` 和两个索引，逐提交的筛选结果仍待原版对照。Verilator VCD 仍以 4 ns 的最近可见变化为观察锚点。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 385 项，失败 0 项，按夹具配置跳过 681 项。OpenTitan 原子适配器和 Nova FPnew 双标签分别复验 9 个和 58 个模块、1 组和 10 组时钟。证据见 `/tmp/ww-cdc-desktop-through-1148-TeSSf1` 的 `desktop/verified.json`、`desktop/filtered-12.png`、`desktop/filtered-14.png`、`oracle/oracle.log`、`regression.log`、`verilator.ndjson`、`opentitan.ndjson` 和 `nova.ndjson`。
+
+### 长期对齐批次 1149
+
+- [x] **批量重跑失败组代表。** MCP 的 `wave_regression_rerun` 支持显式选择多个失败组。重复选择只运行一次，未知组在启动任何重跑前报错。VS Code 的回归失败列表提供多选入口，结果可打开本次收集的回归。
+- [ ] **真实重跑与原版对照。** 已用 VCS、Verilator 和 OpenTitan 的日志生成 4 个失败组。仍需在 VS Code 验证组选、重跑与结果打开，并和本机 Verdi RDA 的代表运行及归类结果对照。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 385 项，失败 0 项，按夹具配置跳过 681 项。同 tick 毛刺、同 ID 插入重试与跨工作树失败归类三项专项回归均通过。证据见 `/tmp/ww-rda-bulk-groups-1149-YrviIB` 的 `regression.log` 和 `triage.ndjson`。

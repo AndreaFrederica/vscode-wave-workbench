@@ -541,13 +541,16 @@ export function createAnalysisTools<V extends AnalysisView>(
     await ensureDesign(viewer);
     if (name === "wave_clock_domains" && args.observation !== undefined) {
       const observation = args.observation as
-        { destination?: string; source?: string; tick?: string; bit?: number; coordinates?: number[]; changeOrder?: number;
+        { destination?: string; source?: string; through?: string[]; tick?: string; bit?: number; coordinates?: number[]; changeOrder?: number;
           executionLog?: string; buildManifest?: string; commitOrdinal?: number } | null;
       if (!observation?.destination || typeof observation.destination !== "string" ||
           typeof observation.tick !== "string" || !/^\d{1,20}$/.test(observation.tick)) {
         throw Error("Clock crossing observation requires a destination and a decimal waveform tick.");
       }
-      const { destination, source, tick, bit, coordinates, changeOrder, executionLog, buildManifest, commitOrdinal } = observation;
+      const { destination, source, through, tick, bit, coordinates, changeOrder, executionLog, buildManifest, commitOrdinal } = observation;
+      if (through !== undefined && (!Array.isArray(through) || !through.length || through.length > 16 ||
+          through.some(path => typeof path !== "string" || !path.trim())))
+        throw Error("Specify 1–16 intermediate signal paths for the clock crossing.");
       if (bit !== undefined && !Number.isSafeInteger(bit))
         throw Error("Clock crossing bit must be a declared integer HDL index.");
       if (coordinates !== undefined && (bit !== undefined || !Array.isArray(coordinates) ||
@@ -560,14 +563,14 @@ export function createAnalysisTools<V extends AnalysisView>(
       if (!report.crossings.some(crossing => crossing.destination === destination &&
           (source === undefined || crossing.source === source))) {
         if (commitOrdinal !== undefined) throw Error("No clock crossing matches the observation destination and source.");
-        return { ...report, observation: { destination, observationTick: tick, crossings: [] } };
+        return { ...report, observation: { destination, ...(through && { through }), observationTick: tick, crossings: [] } };
       }
       const trace = await request("wave_trace_context", {
         waveform: args.waveform, signal: clockObservationSignal(destination, bit, coordinates),
         tick, changeOrder, executionLog, buildManifest,
         historyStart: "auto", output: "trace", clockSample: destinationClockEdges(report, destination),
       }, operation, requestProject) as UnknownTrace;
-      return { ...report, observation: observeClockCrossings(report, destination, source, trace, operation, undefined, commitOrdinal) };
+      return { ...report, observation: observeClockCrossings(report, destination, source, trace, operation, undefined, commitOrdinal, through) };
     }
     if (
       name === "wave_source" ||

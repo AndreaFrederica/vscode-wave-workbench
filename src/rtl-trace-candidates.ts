@@ -588,6 +588,7 @@ function compareSampleCombinations(
   order?: {
     valueAtEvaluation?: (signal: number) => string | undefined;
     valuesBeforeOutput?: (signal: number) => readonly string[] | undefined;
+    captureSnapshots?: readonly ReadonlyMap<number, string>[];
   },
 ) {
   const alternatives: {
@@ -597,6 +598,8 @@ function compareSampleCombinations(
   }[] = [];
   const matchingCombinations: { signal: number; bits: string }[][] = [];
   const orderedStableSamples = new Map<number, string>();
+  const captureSnapshots = order?.captureSnapshots;
+  const orderedInputs = captureSnapshots?.[0];
   let combinations = 1;
   const inputs = new Set(
     assignment.inputs
@@ -625,6 +628,7 @@ function compareSampleCombinations(
       (evidence === "recorded" && !/^[01]+$/.test(before))
     )
       return;
+    if (orderedInputs?.has(signal)) continue;
     const evaluated = order?.valueAtEvaluation?.(signal);
     if (evaluated !== undefined) {
       if (!/^[01]+$/.test(evaluated)) return;
@@ -650,16 +654,17 @@ function compareSampleCombinations(
     if (combinations > 32) return;
     alternatives.push({ signal, values, matching: new Set() });
   }
-  if (!alternatives.length) return;
+  if (!alternatives.length && !captureSnapshots?.length || combinations * (captureSnapshots?.length ?? 1) > 32) return;
 
   const sampled = new Map<number, string>();
+  let captureSample: ReadonlyMap<number, string> | undefined;
   const read = (signal: number) => {
     const operand = stableOperand(observations.get(signal), tick);
     if (!operand) return;
     return {
       ...operand,
       bits:
-        sampled.get(signal) ?? orderedStableSamples.get(signal) ?? operand.bits,
+        sampled.get(signal) ?? captureSample?.get(signal) ?? orderedStableSamples.get(signal) ?? operand.bits,
     };
   };
   function visit(index: number): boolean {
@@ -674,13 +679,13 @@ function compareSampleCombinations(
     const comparison = compare(read);
     if (!comparison) return false;
     if (comparison.match) {
-      if (evidence !== "procedural")
-        matchingCombinations.push(
-          alternatives.map(({ signal }) => ({
-            signal,
-            bits: sampled.get(signal)!,
-          })),
-        );
+      matchingCombinations.push([
+        ...[...(captureSample ?? [])].map(([signal, bits]) => ({ signal, bits })),
+        ...alternatives.map(({ signal }) => ({
+          signal,
+          bits: sampled.get(signal)!,
+        })),
+      ]);
       for (const { signal, values, matching } of alternatives) {
         if (comparison.inputs.includes(signal))
           matching.add(sampled.get(signal)!);
@@ -689,14 +694,209 @@ function compareSampleCombinations(
     }
     return true;
   }
-  if (!visit(0)) return;
+  for (const snapshot of captureSnapshots ?? [undefined]) {
+    captureSample = snapshot;
+    if (!visit(0)) return;
+  }
+  const orderedSamples = [...(orderedInputs?.keys() ?? [])].map(signal => {
+    const values = new Set(captureSnapshots!.map(snapshot => snapshot.get(signal)!));
+    const matching = new Set(matchingCombinations.map(samples => samples.find(entry => entry.signal === signal)!.bits));
+    return { signal, values: [...values].map(bits => ({ bits, match: matching.has(bits) })) };
+  });
   return {
-    samples: alternatives.map(({ signal, values, matching }) => ({
+    samples: [...orderedSamples, ...alternatives.map(({ signal, values, matching }) => ({
       signal,
       values: [...values].map((bits) => ({ bits, match: matching.has(bits) })),
-    })),
+    }))],
     matchingCombinations,
   };
+}
+
+function captureTrigger(assignment: VideTrace["assignments"][number]) {
+  const triggers = assignment.inputs.filter(input => input.kind === "trigger");
+  if (triggers.length !== 1 || assignment.triggerResolved === false || assignment.guards?.length ||
+      assignment.waitEntries?.length || assignment.standaloneWaitEntries?.length ||
+      assignment.caseEntries?.length || assignment.hasUnresolvedOperands) return;
+  const { edge, triggerQualifier } = triggers[0];
+  if (triggerQualifier !== undefined || edge !== "rising" && edge !== "falling" && edge !== "either") return;
+  return { signal: triggers[0].signal, edge };
+}
+
+function captureChanges(observation: Observation, tick: string) {
+  const slot = sequencedSlot(observation, tick);
+  let prior = observedBits(previousValue(observation, tick), observation);
+  if (!slot || prior === undefined) return;
+  const changes = slot.flatMap(event => {
+    const previous = prior!;
+    prior = event.value;
+    return previous === event.value ? [] : [{ ...event, previous }];
+  });
+  return { changes, slot };
+}
+
+function addCaptureSequences(
+  sequences: Map<number, string>,
+  slot: readonly { sequence: number; id: string }[],
+) {
+  for (const { sequence, id } of slot) {
+    const owner = sequences.get(sequence);
+    if (owner !== undefined && owner !== id) return false;
+    sequences.set(sequence, id);
+  }
+  return true;
+}
+
+function packedCaptureSamples(
+  assignment: VideTrace["assignments"][number],
+  observations: ReadonlyMap<number, Observation>,
+  tick: string,
+  clock: number,
+  destination: number | undefined,
+  sequenceOwners: Map<number, string>,
+) {
+  const valuesAtClock = new Map<number, string>();
+  const changesInWindow: { signal: number; sequence: number; value: string }[] = [];
+  const inputIds = new Set(assignment.inputs.filter(({ kind }) => kind === "data").map(({ signal }) => signal));
+  for (const id of inputIds) {
+    const operand = observations.get(id);
+    if (!operand || stableOperand(operand, tick)?.bits !== undefined) continue;
+    const slot = sequencedSlot(operand, tick);
+    if (!slot?.length) continue;
+    if (!addCaptureSequences(sequenceOwners, slot)) return;
+    const first = slot.findLast(event => event.sequence <= clock)?.value ??
+      observedBits(previousValue(operand, tick), operand);
+    if (first === undefined) continue;
+    // An update between the clock and the write may precede the RHS evaluation.
+    valuesAtClock.set(id, first);
+    for (const { sequence, value } of slot)
+      if (sequence > clock && (destination === undefined || sequence < destination))
+        changesInWindow.push({ signal: id, sequence, value });
+  }
+  if (changesInWindow.length >= 32) return;
+  changesInWindow.sort((left, right) => left.sequence - right.sequence);
+  const captureSnapshots = [new Map(valuesAtClock)];
+  for (const [index, { signal, value, sequence }] of changesInWindow.entries()) {
+    valuesAtClock.set(signal, value);
+    if (changesInWindow[index + 1]?.sequence !== sequence) captureSnapshots.push(new Map(valuesAtClock));
+  }
+  return { clock, destination, captureSnapshots };
+}
+
+function packedCaptureWindow(
+  assignment: VideTrace["assignments"][number],
+  observations: ReadonlyMap<number, Observation>,
+  destination: Observation,
+  tick: string,
+  order: number | undefined,
+  inferredSample: boolean,
+) {
+  const trigger = captureTrigger(assignment);
+  const clock = trigger && observations.get(trigger.signal);
+  if (!trigger || clock?.width !== 1 || clock.recordedSignal?.id === destination.recordedSignal?.id) return;
+  const clockEvents = captureChanges(clock, tick);
+  const destinationEvents = captureChanges(destination, tick);
+  if (!clockEvents || !destinationEvents) return;
+  const edges = clockEvents.changes.filter(({ previous, value }) => matchesEdge(previous, value, trigger.edge));
+  const writes = destinationEvents.changes;
+  const writeIndex = (order ?? 1) - 1;
+  const write = writes[writeIndex];
+  const sequenceOwners = new Map<number, string>();
+  if (!addCaptureSequences(sequenceOwners, clockEvents.slot) || !addCaptureSequences(sequenceOwners, destinationEvents.slot)) return;
+  if (inferredSample) {
+    if (writes.length || edges.length !== 1) return;
+  } else {
+    if (!write || edges.length < writes.length || edges[writeIndex].sequence >= write.sequence) return;
+    // Visible NBA writes are an ordered subsequence of the eligible edges.
+    // Equal earliest and latest matches establish a unique edge for this write.
+    let cursor = edges.length - 1;
+    let lastPossible: number | undefined;
+    for (let index = writes.length - 1; index >= 0; index--) {
+      while (cursor >= 0 && edges[cursor].sequence >= writes[index].sequence) cursor--;
+      if (cursor < 0) return;
+      if (index === writeIndex) lastPossible = cursor;
+      cursor--;
+    }
+    if (lastPossible !== writeIndex) return;
+  }
+  const window = packedCaptureSamples(assignment, observations, tick, edges[writeIndex].sequence, write?.sequence, sequenceOwners);
+  if (window?.captureSnapshots[0].size) return window;
+}
+
+export function uniqueCaptureEvent(windows: readonly (readonly number[])[], selected: number) {
+  const assigned = new Map<number, number>();
+  function assign(write: number, visited: Set<number>, excluded?: number): boolean {
+    for (const edge of windows[write]) {
+      if (visited.has(edge) || write === selected && excluded === edge) continue;
+      visited.add(edge);
+      const previous = assigned.get(edge);
+      if (previous !== undefined && !assign(previous, visited, excluded)) continue;
+      assigned.set(edge, write);
+      return true;
+    }
+    return false;
+  }
+  for (const write of windows.keys())
+    if (!assign(write, new Set())) return;
+  const edge = [...assigned].find(([, write]) => write === selected)?.[0];
+  if (edge === undefined) return;
+  assigned.delete(edge);
+  if (!assign(selected, new Set(), edge)) return edge;
+}
+
+function competingPackedCapture(
+  drivers: readonly IndexedAssignment[],
+  observations: ReadonlyMap<number, Observation>,
+  destination: Observation,
+  tick: string,
+  order: number | undefined,
+) {
+  if (!drivers.some(({ assignment }) => hasPackedSelection(assignment.value, true))) return;
+  const destinationEvents = captureChanges(destination, tick);
+  const writes = destinationEvents?.changes;
+  const selected = (order ?? 1) - 1;
+  if (!writes?.[selected] || writes.length > 32) return;
+  const sequences = new Map<number, string>();
+  if (!addCaptureSequences(sequences, destinationEvents.slot)) return;
+  const processes = new Set<string>();
+  const edges = [];
+  for (const { assignment, id } of drivers) {
+    if (assignment.kind !== "nonblocking" || assignment.targets.length !== 1 || !assignment.value ||
+        assignment.targetIndex || assignment.targetRange || assignment.targetCoordinates?.length ||
+        assignment.targetField || assignment.targetElementIndex || !assignment.process) return;
+    const process = JSON.stringify([assignment.instance, assignment.process.uri, assignment.process.range]);
+    if (processes.has(process)) return;
+    processes.add(process);
+    const trigger = captureTrigger(assignment);
+    const clock = trigger && observations.get(trigger.signal);
+    if (!trigger || clock?.width !== 1 || clock.recordedSignal?.id === destination.recordedSignal?.id) return;
+    const recording = captureChanges(clock, tick);
+    if (!recording || !addCaptureSequences(sequences, recording.slot)) return;
+    for (const input of assignment.inputs) {
+      const operand = input.kind === "data" && observations.get(input.signal);
+      const slot = operand && sequencedSlot(operand, tick);
+      if (slot && !addCaptureSequences(sequences, slot)) return;
+    }
+    for (const { sequence, previous, value } of recording.changes) {
+      if (!matchesEdge(previous, value, trigger.edge)) continue;
+      const edge = matchesEdge(previous, value, "rising") ? "rising" as const : "falling" as const;
+      edges.push({ assignment, id, signal: trigger.signal, edge, sequence });
+      if (edges.length > 32) return;
+    }
+  }
+  const samples = writes.map(write => edges.map(edge => {
+    if (edge.sequence >= write.sequence) return;
+    const window = packedCaptureSamples(edge.assignment, observations, tick, edge.sequence, write.sequence, sequences);
+    const rhs = window && compareSampleCombinations(edge.assignment, observations, tick, read =>
+      compareAssignmentValue(edge.assignment, destination, { tick, value: write.value }, read), "procedural", window);
+    // Missing operand evidence leaves this edge eligible for the write.
+    if (rhs && !rhs.matchingCombinations.length) return;
+    return { window, rhs };
+  }));
+  const choices = samples.map(row => row.flatMap((sample, index) => sample ? [index] : []));
+  const match = uniqueCaptureEvent(choices, selected);
+  if (match === undefined) return;
+  const { id, signal, edge, sequence } = edges[match];
+  return { id, signal, edge, clock: sequence, destination: writes[selected].sequence, ...samples[selected][match] };
 }
 
 function samplesMatchingRecordedRhs(
@@ -1606,7 +1806,7 @@ export function traceCursorWriters(trace: VideTrace, evidence: Evidence) {
         ? "writersExcluded"
         : candidates.some(
               candidate => candidate.status !== "contradictedByObservations" &&
-                (candidate.value?.match || projectedCopyMatches(trace, root, candidate)),
+                (candidate.value?.match || sampledRhsMatches(trace, root, candidate)),
             )
           ? "sameValueWritePossible"
           : "inconclusive";
@@ -1618,16 +1818,18 @@ export function traceCursorWriters(trace: VideTrace, evidence: Evidence) {
   };
 }
 
-function projectedCopyMatches(
+function sampledRhsMatches(
   trace: VideTrace,
   root: Observation,
   candidate: ReturnType<typeof evaluateCandidates>[number],
 ) {
   const assignment = trace.assignments[candidate.assignment];
-  if (!root.projected || root.bit === undefined || candidate.value ||
-      assignment?.kind !== "nonblocking" || assignment.value?.op !== "signal" ||
-      assignment.targetRange || assignment.targetIndex || assignment.targetField || assignment.targetElementIndex)
+  if (candidate.value || assignment?.kind !== "nonblocking" || assignment.targetRange ||
+      assignment.targetIndex || assignment.targetField || assignment.targetElementIndex)
     return false;
+  if (hasPackedSelection(assignment.value, true))
+    return candidate.rhsSamples?.some(({ values }) => values.some(({ match }) => match)) ?? false;
+  if (!root.projected || root.bit === undefined || assignment.value?.op !== "signal") return false;
   return candidate.rhsSamples?.length === 1 &&
     candidate.rhsSamples[0].signal === assignment.value.args &&
     candidate.rhsSamples[0].values.some(({ match }) => match);
@@ -1868,6 +2070,8 @@ export function buildTemporalTrace(
     executionOnly?: true;
     sameValueWrite?: true;
     inferredClockSample?: true;
+    packedSampleSequence?: { clock: number; destination?: number };
+    sequencedPackedWriter?: { assignment: number; signal: number; edge: "rising" | "falling"; clock: number; destination: number };
     recordedRhsCombinations?: { signal: number; bits: string }[][];
     valueChangeOrdinal?: number;
     restoredFromCallbacks?: true;
@@ -2271,7 +2475,7 @@ export function buildTemporalTrace(
     sampleWriter?.status === "consistentWithObservations" && rootView &&
     ((sampleWriter.value?.match === true &&
       (rootView.projected || sampleWriter.value.expected.length === cursorSample.value.length)) ||
-      projectedCopyMatches(trace, rootView, sampleWriter)) &&
+      sampledRhsMatches(trace, rootView, sampleWriter)) &&
     trace.assignments[sampleWriter.assignment]?.kind === "nonblocking" &&
     matchesObservedClockTrigger(trace.signals, sampleWriter.triggers, limits?.clockSample ?? [])
     ? cursorSample : undefined;
@@ -2491,6 +2695,18 @@ export function buildTemporalTrace(
     const writers: RecordedWordWriter[] | undefined =
       event.recordedWordWriters ??
       (event.recordedWriter ? [event.recordedWriter] : undefined);
+    const driven = view(event.signal, event.bit);
+    const drivers = byTarget.get(event.signal);
+    const sequencedCapture = !writers && !event.initialSample && !event.inferredClockSample && driven &&
+      drivers && drivers.length > 1 && !incompleteDrivers.has(event.signal)
+      ? competingPackedCapture(drivers, observations, driven, event.tick, event.orderAtTick)
+      : undefined;
+    if (sequencedCapture && candidates.some(candidate => candidate.assignment === sequencedCapture.id)) {
+      const { id, signal, edge, clock, destination } = sequencedCapture;
+      event.sequencedPackedWriter = { assignment: id, signal, edge, clock, destination };
+      event.packedSampleSequence = { clock, destination };
+      candidates = candidates.filter(candidate => candidate.assignment === id);
+    }
     const component =
       !writers && modportComponents?.get(temporalTransitionKey(event));
     if (
@@ -2599,7 +2815,6 @@ export function buildTemporalTrace(
           ({ signal, values }) => [signal, values] as const,
         ),
       );
-      const driven = view(event.signal, event.bit);
       const change = { tick: event.tick, value: event.value };
       const undelayedDriver =
         !writer &&
@@ -2635,15 +2850,25 @@ export function buildTemporalTrace(
               outputCallback,
               outputCallbacks[outputIndex - 1],
             );
-      const observedRhs = undelayedDriver
+      const packedRead = !writer && driven && !event.initialSample && assignment.kind === "nonblocking" &&
+        assignment.targets.length === 1 && !assignment.targetIndex && !assignment.targetElementIndex &&
+        !assignment.targetField && hasPackedSelection(assignment.value, true);
+      const packedWindow = event.sequencedPackedWriter ? sequencedCapture?.window
+        : packedRead && drivers?.length === 1 &&
+        !incompleteDrivers.has(event.signal)
+        ? packedCaptureWindow(assignment, observations, driven, event.tick, event.orderAtTick, !!event.inferredClockSample)
+        : undefined;
+      const packedSample = packedRead && (packedWindow || candidate.status === "consistentWithObservations");
+      const observedRhs = event.sequencedPackedWriter ? sequencedCapture?.rhs
+        : undelayedDriver || packedSample
         ? compareSampleCombinations(
             assignment,
             observations,
             event.tick,
             (read) => compareAssignmentValue(assignment, driven, change, read),
-            "continuous",
+            undelayedDriver ? "continuous" : "procedural",
             outputCallback === undefined
-              ? undefined
+              ? packedWindow
               : { valuesBeforeOutput: (signal) =>
                   callbacksAt(signal, undefined, event.tick)
                     ?.filter(({ ordinal }) => ordinal < outputCallback)
@@ -2949,6 +3174,31 @@ export function buildTemporalTrace(
         const selectedAssignment = assignment.targetIndex
           ? { ...assignment, targetIndex: undefined }
           : assignment;
+        const readDependencies = (slot: number) => {
+          const stable = dependencies(selectedAssignment, slot, resolveSelector, evaluationWidth);
+          const combinations = packedSample && observedRhs?.matchingCombinations;
+          if (stable || !combinations || !combinations.length) return stable;
+          const reads = new Map<number, Set<number>>();
+          for (const samples of combinations) {
+            const bitsAtTick = new Map(samples.map(({ signal, bits }) => [signal, bits]));
+            const selected = dependencies(selectedAssignment, slot, selector =>
+              evaluateTraceValue(selector, undefined, id => {
+                indexSignals.add(id);
+                const operand = stableOperand(observations.get(id), sampleTick);
+                return operand && { ...operand, bits: bitsAtTick.get(id) ?? operand.bits };
+              }), evaluationWidth);
+            if (!selected) return;
+            for (const [signal, bits] of selected) {
+              const all = reads.get(signal) ?? new Set<number>();
+              for (const bit of bits) all.add(bit);
+              reads.set(signal, all);
+            }
+          }
+          selectorUsesSameTickSamples = true;
+          if (packedWindow)
+            event.packedSampleSequence = { clock: packedWindow.clock, destination: packedWindow.destination };
+          return reads;
+        };
         const hasFixedModportMapping =
           assignment.inputs.some(
             (input) =>
@@ -2959,12 +3209,7 @@ export function buildTemporalTrace(
             (target) => target.interfaceComponent,
           );
         if (event.bit !== undefined) {
-          bitReads = dependencies(
-            selectedAssignment,
-            Math.abs(event.bit - rhsRight) + (trim?.after ?? 0),
-            resolveSelector,
-            evaluationWidth,
-          );
+          bitReads = readDependencies(Math.abs(event.bit - rhsRight) + (trim?.after ?? 0));
         } else if (
           contributingRanges ||
           attempted ||
@@ -2991,12 +3236,7 @@ export function buildTemporalTrace(
                 )
               )
                 continue;
-              const reads = dependencies(
-                selectedAssignment,
-                Math.abs(bit - rhsRight) + (trim?.after ?? 0),
-                resolveSelector,
-                evaluationWidth,
-              );
+              const reads = readDependencies(Math.abs(bit - rhsRight) + (trim?.after ?? 0));
               if (!reads) {
                 resolved = false;
                 break;
@@ -3683,6 +3923,7 @@ export function buildTemporalTrace(
                 : {}),
               confidence:
                 (input.kind === "trigger" && inputTick !== sampleTick) ||
+                (packedSample && selectorUsesSameTickSamples && !!bitReads && input.kind === "data") ||
                 (concurrent && (input.kind !== "trigger" || timing))
                   ? ("possible" as const)
                   : candidate.status,

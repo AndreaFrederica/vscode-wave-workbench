@@ -688,7 +688,7 @@ export async function vcsExecutionStatements(
         end >= 0
           ? vscOperandExpression(text.slice(offset + token.length, end))
           : undefined;
-      if (expression) {
+      if (expression?.names.length) {
         const inputs = assignment.inputs.filter(
           (input) => {
             if (input.kind !== "data" || (!dynamic && !packedTarget))

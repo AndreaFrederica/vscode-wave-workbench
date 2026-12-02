@@ -97,6 +97,7 @@ export function observeClockCrossings(
   operation: AbortSignal,
   domains?: { from: string; to: string },
   commitOrdinal?: number,
+  through?: readonly string[],
 ) {
   const crossings = report.crossings.filter(crossing =>
     crossing.destination === destination && (source === undefined || crossing.source === source) &&
@@ -152,6 +153,7 @@ export function observeClockCrossings(
       matchesObservedClockTrigger(trace.signals, candidate.triggers, clocks));
   if (!graph || anchor < 0) return {
     destination,
+    ...(through && { through }),
     observationTick: context?.tick,
     destinationPoint: undefined,
     ...(heldAtClockEdge && { heldAtClockEdge: true as const }),
@@ -171,18 +173,46 @@ export function observeClockCrossings(
     return { signal, binding, bit: node.bit, ...(coordinates && { coordinates }),
       tick: node.tick, value: node.value, changeOrder: node.orderAtTick };
   });
-  const storage = new Set(report.domains.flatMap(domain => domain.members.map(member => member.signal)));
-  const packedStorage = new Map<string, NonNullable<ClockReport["domains"][number]["members"][number]["latchPackedRanges"]>[]>();
+  const waypoints = [...(through ?? [])].reverse().map(name => {
+    const selection = comparisonSelection(name);
+    const selected = selection.coordinates?.points;
+    if (selected?.length === 1) return coordinateEndpoint(selection.name, undefined, selected);
+    const range = selection.range;
+    return range && range[0] === range[1] ? selection.name + "[" + range[0] + "]" : name;
+  });
+  const matchesWaypoint = (node: number, waypoint: string | undefined) => {
+    if (!waypoint) return false;
+    const { signal, binding, bit, coordinates } = points[node];
+    if (!signal) return waypoint === binding;
+    if (waypoint === signal || waypoint === binding) return true;
+    if (coordinates) return waypoint === coordinateEndpoint(signal, undefined, [coordinates]) ||
+      waypoint === signal + coordinates.map(index => "[" + index + "]").join("");
+    return bit !== undefined && waypoint === signal + "[" + bit + "]";
+  };
+  type StorageMember = ClockReport["domains"][number]["members"][number];
+  const storage = new Map<string, StorageMember[]>();
   for (const domain of report.domains)
-    for (const { signal, latchPackedRanges } of domain.members) {
-      if (!latchPackedRanges) continue;
-      const ranges = packedStorage.get(signal) ?? [];
-      ranges.push(latchPackedRanges);
-      packedStorage.set(signal, ranges);
+    for (const member of domain.members) {
+      const members = storage.get(member.signal) ?? [];
+      members.push(member);
+      storage.set(member.signal, members);
     }
   const observed = graph.nodes[anchor];
   const capture = context && clockCaptureWrite(trace, context, observed);
-  const writer = selectedWrite?.assignment ?? capture?.assignment;
+  const packedWriter = observed.sequencedPackedWriter;
+  const packedClock = packedWriter && declarations.get(packedWriter.signal);
+  const packedScope = packedClock && traceSignalScope(packedClock);
+  const packedName = packedClock && declaredSignalName(packedClock.name);
+  const packedCapture: (NonNullable<typeof capture>["captureEdge"] & {
+    location: VideTrace["assignments"][number]["location"];
+  }) | undefined = packedWriter && packedName ? {
+    clock: packedScope ? packedScope + "." + packedName : packedName,
+    edge: packedWriter.edge,
+    order: observed.orderAtTick ?? 1,
+    waveformSequence: { clock: packedWriter.clock, destination: packedWriter.destination },
+    location: trace.assignments[packedWriter.assignment].location,
+  } : undefined;
+  const writer = selectedWrite?.assignment ?? packedWriter?.assignment ?? capture?.assignment;
   const incoming = new Map<number, typeof graph.edges>();
   for (const edge of graph.edges) {
     if (edge.kind === "trigger" || writer !== undefined && edge.target === anchor &&
@@ -191,26 +221,33 @@ export function observeClockCrossings(
     edges.push(edge);
     incoming.set(edge.target, edges);
   }
+  const storageNames = points.map(({ signal, binding, bit, coordinates }, node) => {
+    const name = signal ?? binding;
+    if (!name || node === anchor) return undefined;
+    const lane = coordinates ? coordinateEndpoint(name, undefined, [coordinates])
+      : bit === undefined ? undefined : name + "[" + bit + "]";
+    const isStorage = (storage.get(name) ?? (binding ? storage.get(binding) : undefined))
+        ?.some(({ latchPackedRanges, latchBitRanges }) => {
+          if (latchPackedRanges) {
+            if (!coordinates) return false;
+            const { dimensions, offsets } = latchPackedRanges;
+            const offset = packedCoordinateLayouts(dimensions, coordinates)?.at(-1)?.offset;
+            return offset !== undefined && offsets.some(([start, end]) => start <= offset && offset < end);
+          }
+          return !latchBitRanges || bit !== undefined && latchBitRanges.some(([low, high]) => low <= bit && bit <= high);
+      });
+    if (isStorage) return [signal, binding, lane];
+  });
   const walk = (allowPossible: boolean) => {
     const parents = new Map<number, number | null>([[anchor, null]]);
     const endpoints = new Map<string, number>();
     const stack = [anchor];
     for (const node of stack) {
       operation.throwIfAborted();
-      const { signal, binding, coordinates } = points[node];
-      const name = signal ?? binding;
-      const lane = coordinates && name && coordinateEndpoint(name, undefined, [coordinates]);
-      const ranges = name && packedStorage.get(name);
-      const isStorage = ranges && coordinates
-        ? ranges.some(({ dimensions, offsets }) => {
-            const bit = packedCoordinateLayouts(dimensions, coordinates)?.[0]?.offset;
-            return bit !== undefined && offsets.some(([start, end]) => start <= bit && bit < end);
-          })
-        : signal && storage.has(signal) || binding && storage.has(binding);
-      if (node !== anchor && isStorage) {
-        for (const name of [signal, binding, lane]) {
+      const names = storageNames[node];
+      if (names) {
+        for (const name of names)
           if (name && !endpoints.has(name)) endpoints.set(name, node);
-        }
         continue;
       }
       for (const edge of incoming.get(node) ?? []) {
@@ -223,10 +260,98 @@ export function observeClockCrossings(
   };
   const consistent = walk(false);
   const possible = walk(true);
+  const pathToRoot = (node: number, parents: typeof possible.parents) => {
+    const path = [node];
+    for (let parent = parents.get(node); parent != null; parent = parents.get(parent))
+      path.push(parent);
+    return path;
+  };
+  const packedPathKey = (path: number[]) => JSON.stringify(path.flatMap(node => {
+    const { signal, bit, coordinates } = points[node];
+    return coordinates ? [[signal, ...coordinates]] : waypoints.length ? [[signal, bit]] : [];
+  }));
+  const requestedSources = new Set(crossings.map(crossing => crossing.source));
+  const witnessLimit = 64;
+  type PackedWitness = { path: number[]; status: "consistentWithObservations" | "possible" };
+  const packedPaths = new Map<string, Map<string, PackedWitness>>();
+  const packedPathsTruncated = new Set<string>();
+  if (!observed.initialSample && !observed.sampleOnly &&
+      (waypoints.length || observed.bit === undefined &&
+        [...possible.parents.keys()].some(node => points[node].coordinates))) {
+    // Prune branches that cannot reach a requested storage node. Edges into a
+    // storage endpoint are omitted because a witness stops there.
+    const outgoing = new Map<number, number[]>();
+    for (const [target, edges] of incoming) {
+      if (!possible.parents.has(target) || storageNames[target]) continue;
+      for (const { source } of edges) {
+        const targets = outgoing.get(source) ?? [];
+        targets.push(target);
+        outgoing.set(source, targets);
+      }
+    }
+    const endpointNames = storageNames.map(names => names?.filter(
+      (name): name is string => name !== undefined && requestedSources.has(name)));
+    const reachesStorage = new Set<number>();
+    const reachesPacked = new Set<number>();
+    const endpoints = endpointNames.flatMap((names, node) => names?.length ? [node] : []);
+    for (const node of endpoints) reachesStorage.add(node);
+    for (const node of reachesStorage)
+      for (const target of outgoing.get(node) ?? []) reachesStorage.add(target);
+    for (const node of reachesStorage)
+      if (points[node].coordinates) reachesPacked.add(node);
+    for (const node of reachesPacked)
+      for (const target of outgoing.get(node) ?? []) reachesPacked.add(target);
+
+    // An intermediate node can belong to several branches. Track visited
+    // nodes per path so all feasible coordinate combinations can reach it.
+    const onPath = new Set<number>();
+    const reversed: number[] = [];
+    let budget = Math.max(4096, graph.edges.length * witnessLimit);
+    function collect(node: number, packed: boolean, allowPossible: boolean, waypoint: number) {
+      if (!(packed || waypoints.length ? reachesStorage : reachesPacked).has(node) ||
+          onPath.has(node) || budget <= 0) return;
+      operation.throwIfAborted();
+      budget--;
+      onPath.add(node);
+      reversed.push(node);
+      const hasCoordinates = packed || !!points[node].coordinates;
+      const endpoint = storageNames[node];
+      if (node !== anchor && !endpoint && matchesWaypoint(node, waypoints[waypoint])) waypoint++;
+      if (endpoint && (hasCoordinates || waypoints.length) && waypoint === waypoints.length && endpointNames[node]?.length) {
+        const path = reversed.slice().reverse();
+        const key = packedPathKey(path);
+        for (const source of endpointNames[node]) {
+          const witnesses = packedPaths.get(source) ?? new Map<string, PackedWitness>();
+          if (witnesses.has(key)) continue;
+          if (witnesses.size >= witnessLimit) {
+            packedPathsTruncated.add(source);
+            continue;
+          }
+          witnesses.set(key, { path, status: allowPossible || observed.inferredClockSample
+            ? "possible" : "consistentWithObservations" });
+          packedPaths.set(source, witnesses);
+        }
+      } else if (!endpoint) {
+        for (const edge of incoming.get(node) ?? []) {
+          if (!allowPossible && edge.confidence === "possible") continue;
+          collect(edge.source, hasCoordinates, allowPossible, waypoint);
+          if (budget <= 0) break;
+        }
+      }
+      reversed.pop();
+      onPath.delete(node);
+    }
+    collect(anchor, false, false, 0);
+    collect(anchor, false, true, 0);
+    if (budget <= 0)
+      for (const source of requestedSources)
+        if (possible.endpoints.has(source)) packedPathsTruncated.add(source);
+  }
   const triState = context && sampleClockTriState(trace, context, graph, anchor, operation, capture);
-  const captureEdge = selectedWrite?.details.captureClock ?? capture?.captureEdge;
+  const captureEdge = selectedWrite?.details.captureClock ?? packedCapture ?? capture?.captureEdge;
   return {
     destination,
+    ...(through && { through }),
     observationTick: context?.tick,
     ...(heldAtClockEdge && { heldAtClockEdge: true as const }),
     destinationPoint: {
@@ -239,7 +364,9 @@ export function observeClockCrossings(
       ...(observed.recordedWriter && { commitOrdinal: observed.recordedWriter.commitOrdinal }),
     },
     coverage: graph.coverage,
-    ...(capture && { captureWrite: { ...capture.captureEdge, location: capture.location } }),
+    ...(packedCapture ? { captureWrite: packedCapture }
+      : capture && { captureWrite: { ...capture.captureEdge, location: capture.location } }),
+    ...(observed.packedSampleSequence && { packedSampleSequence: observed.packedSampleSequence }),
     ...(selectedWrite && { recordedWrite: selectedWrite.details }),
     ...(writes.length > 1 && { recordedWrites: writes.map(write => write.details) }),
     ...(triState && { triState: triState.evidence }),
@@ -249,6 +376,26 @@ export function observeClockCrossings(
           (domain && captureEdge && (domain.clock !== captureEdge.clock ||
             (domain.edge !== captureEdge.edge && domain.edge !== "either"))))
         return { ...crossing, status: "unobserved" as const };
+      const alternate = packedPaths.get(crossing.source);
+      if (waypoints.length) {
+        const truncated = packedPathsTruncated.has(crossing.source);
+        const witnesses = [...(alternate?.values() ?? [])].flatMap(({ path, status }) => {
+          const witness = path.map(node => points[node]);
+          const measured = triState?.route(witness.map(point => point.signal ?? point.binding ?? ""));
+          if (measured?.status === "unobserved") return [];
+          return [{ points: witness, status: measured?.status === "possible" ? "possible" as const : status }];
+        });
+        const first = witnesses.find(witness => witness.status === "consistentWithObservations") ?? witnesses[0];
+        if (!first) return {
+          ...crossing, status: "unobserved" as const,
+          ...(truncated && { witnessesTruncated: true as const }),
+        };
+        return {
+          ...crossing, status: first.status, witness: first.points,
+          ...(witnesses.length > 1 && { witnesses }),
+          ...(truncated && { witnessesTruncated: true as const }),
+        };
+      }
       const sampledRoute = triState?.route(crossing.path);
       if (sampledRoute) return {
         ...crossing,
@@ -256,15 +403,23 @@ export function observeClockCrossings(
         ...(sampledRoute.witness && { witness: [...sampledRoute.witness, points[anchor]] }),
       };
       const found = consistent.endpoints.has(crossing.source) ? consistent : possible;
-      let node = observed.initialSample || observed.sampleOnly ? undefined : found.endpoints.get(crossing.source);
+      const node = observed.initialSample || observed.sampleOnly ? undefined : found.endpoints.get(crossing.source);
       if (node === undefined) return { ...crossing, status: "unobserved" as const };
-      const witness = [];
-      while (node !== undefined) {
-        witness.push(points[node]);
-        node = found.parents.get(node) ?? undefined;
-      }
-      return { ...crossing, witness, status: found === consistent && !observed.inferredClockSample
-        ? "consistentWithObservations" as const : "possible" as const };
+      const path = pathToRoot(node, found.parents);
+      const status = found === consistent && !observed.inferredClockSample
+        ? "consistentWithObservations" as const : "possible" as const;
+      const key = packedPathKey(path);
+      const witnesses = alternate && [
+        { path, status },
+        ...[...alternate].flatMap(([candidate, item]) => candidate === key ? [] : [item]),
+      ];
+      return {
+        ...crossing, witness: path.map(node => points[node]), status,
+        ...(witnesses && witnesses.length > 1 && { witnesses: witnesses.map(({ path, status }) => ({
+          points: path.map(node => points[node]), status,
+        })) }),
+        ...(packedPathsTruncated.has(crossing.source) && { witnessesTruncated: true as const }),
+      };
     }),
   };
 }

@@ -158,6 +158,10 @@ export const toolDefinitions = [
         properties: {
           destination: { type: "string", description: "Exact destination register path." },
           source: { type: "string", description: "Optional exact source register path." },
+          through: {
+            type: "array", minItems: 1, maxItems: 16, items: { type: "string" },
+            description: "Ordered intermediate signals or HDL bits that the observed path must traverse, from source to destination.",
+          },
           tick: { type: "string", description: "Observation tick in the open recording." },
           bit: { type: "integer", description: "Optional declared HDL bit index of the destination register." },
           coordinates: {
@@ -398,6 +402,10 @@ export const toolDefinitions = [
       path: { type: "string" },
       run: { type: "string" },
       group: { type: "string", description: "Exact group key from the regression triage report." },
+      groups: {
+        type: "array", minItems: 1, items: { type: "string" },
+        description: "Rerun representatives of these exact group keys.",
+      },
       allGroups: { type: "boolean", description: "Rerun representatives of all failure groups." },
       checkpoints: { type: "boolean", description: "Save VCS checkpoints for group reruns where configured." },
       checkpointRecord: { type: "integer", minimum: 1, description: "Save a VCS checkpoint before this failure record." },

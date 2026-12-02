@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { declaredSignalName, isDirectTracePort, traceSignalScope, type VideTrace } from "./rtl-trace";
-import { evaluateGuard, matchesEdge, resolveTargetIndex } from "./rtl-trace-candidates";
+import { evaluateGuard, matchesEdge, resolveTargetIndex, uniqueCaptureEvent } from "./rtl-trace-candidates";
 import { evaluateTraceValue } from "./rtl-trace-values";
 import type { ClockTrace } from "./wave-clock-observation";
 import { replayClockDrive } from "./wave-clock-drive-delay";
@@ -216,29 +216,10 @@ function exclusiveCaptureBranches(a: Assignment, b: Assignment) {
 
 function uniqueCaptureSource(windows: readonly ReadonlyMap<number, CaptureSource[]>[]) {
   const selected = windows.length - 1;
-  const assigned = new Map<number, number>();
-  function assign(write: number, visited: Set<number>, excludedSelectedEdge?: number): boolean {
-    for (const edge of windows[write].keys()) {
-      if ((write === selected && edge === excludedSelectedEdge) || visited.has(edge)) continue;
-      visited.add(edge);
-      const previous = assigned.get(edge);
-      if (previous !== undefined && !assign(previous, visited, excludedSelectedEdge)) continue;
-      assigned.set(edge, write);
-      return true;
-    }
-    return false;
-  }
-  for (let write = 0; write <= selected; write++) {
-    if (!assign(write, new Set())) return;
-  }
-  const edge = [...assigned].find(([, write]) => write === selected)![0];
+  const edge = uniqueCaptureEvent(windows.map(window => [...window.keys()]), selected);
+  if (edge === undefined) return;
   const sources = windows[selected].get(edge)!;
-  if (sources.length !== 1) return;
-  // Removing the selected edge from the matching lets an augmenting path
-  // find any alternative allocation for the selected write.
-  assigned.delete(edge);
-  if (assign(selected, new Set(), edge)) return;
-  return { edge, writer: sources[0].writer };
+  if (sources.length === 1) return { edge, writer: sources[0].writer };
 }
 
 function orderedCaptureEdge(

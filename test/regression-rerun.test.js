@@ -908,6 +908,15 @@ test("group reruns share a representative and distinguish reproduced and unavail
     "tb.returned": "reproduced", "tb.gone": "notObserved", "tb.unavailable": "missingRecipe",
   });
   assert.equal((await triageVerificationRegression(report.manifest, AbortSignal.timeout(5000))).groups.length, 1);
+  const keys = report.groups.filter(({ label }) => label !== "tb.unavailable").map(({ key }) => key);
+  const selected = await regressionRerunTool(directory, { path: "regression.json", groups: [...keys, keys[0]] },
+    AbortSignal.timeout(5000));
+  assert.equal(selected.runs.length, 1);
+  assert.deepEqual(selected.groups.map(({ key, status }) => [key, status]),
+    report.groups.filter(({ key }) => keys.includes(key)).map(({ key, status }) => [key, status]));
+  for (const groups of [[], [keys[0], "missing group"]])
+    await assert.rejects(regressionRerunTool(directory, { path: "regression.json", groups },
+      AbortSignal.timeout(5000)), /exact failure group keys|failure group not found/);
 });
 
 test("VCS regression checkpoint opens in a new native debug session before the failure", {

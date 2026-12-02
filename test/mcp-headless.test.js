@@ -1520,6 +1520,175 @@ test("VCS clock crossing observations select individual same-tick same-value com
   assert.ok(otherSource.crossings.every(crossing => crossing.status === "unobserved"));
 });
 
+const recordedPackedReads = process.env.WAVE_TEST_VCS_CLOCK_RECORDED_PACKED_READS;
+test("VCS records dynamic packed operands for individual same-value commits", {
+  skip: !recordedPackedReads,
+}, () => {
+  const instance = "clock_recorded_packed_reads_tb";
+  const destination = instance + ".capture_q";
+  const query = commitOrdinal => ["wave_clock_domains", {
+    observation: { destination, tick: "14", executionLog: "sealed-covered.jsonl", commitOrdinal },
+  }];
+  const [, mapping, automatic, first, second] = callTraceMcp(path.resolve(recordedPackedReads), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_execution_map", { instance, signal: "capture_q", captureOperands: true }],
+    query(), query(11), query(13),
+  ]);
+  assert.deepEqual(mapping.statements.map(({ sampleOperands }) => sampleOperands),
+    [["grid", "row"], ["grid", "row"]]);
+  const writes = automatic.observation.recordedWrites;
+  assert.deepEqual(writes.map(({ commitOrdinal, evaluationOrdinal }) => [commitOrdinal, evaluationOrdinal]),
+    [[11, 8], [13, 12]]);
+  assert.equal(automatic.observation.recordedWrite.commitOrdinal, 13);
+  for (const [result, clock, source, coordinates] of [
+    [first, "capture_a", "right_q", [0, 2]],
+    [second, "capture_b", "left_q", [1, 1]],
+  ]) {
+    const { destinationPoint, recordedWrite, crossings } = result.observation;
+    assert.equal(destinationPoint.sampling, "recordedSameValueWrite");
+    assert.equal(destinationPoint.value, "1");
+    assert.equal(recordedWrite.captureClock.clock, instance + "." + clock);
+    const selected = crossings.filter(crossing => crossing.status !== "unobserved");
+    assert.deepEqual(selected.map(({ source }) => source), [instance + "." + source]);
+    assert.deepEqual(selected[0].witness.find(point => point.signal === instance + ".grid").coordinates, coordinates);
+  }
+});
+
+const recordedPackedParts = process.env.WAVE_TEST_VCS_CLOCK_RECORDED_PACKED_PARTS;
+test("VCS records both directions of a dynamic packed part read per commit and HDL bit", {
+  skip: !recordedPackedParts,
+}, () => {
+  const scope = "clock_recorded_packed_parts_tb.";
+  const cases = [
+    { commit: 12, clock: "capture_a", source: "right_q", coordinates: [[0, 1], [0, 0]] },
+    { commit: 14, clock: "capture_b", source: "left_q", coordinates: [[1, 3], [1, 2]] },
+  ];
+  const [, mapping, ...traces] = callTraceMcp(path.resolve(recordedPackedParts), [
+    ["wave_open", { path: "run.waveproj" }],
+    ["wave_execution_map", { instance: scope.slice(0, -1), signal: "capture_q", captureOperands: true }],
+    ...cases.flatMap(({ commit }) => [0, 1].map(bit => ["wave_clock_domains", {
+      observation: { destination: scope + "capture_q", tick: "14",
+        executionLog: "sealed-covered.jsonl", commitOrdinal: commit, bit },
+    }])),
+    ...cases.map(({ commit }) => ["wave_clock_domains", {
+      observation: { destination: scope + "capture_q", tick: "14",
+        executionLog: "sealed-covered.jsonl", commitOrdinal: commit },
+    }]),
+  ]);
+  assert.deepEqual(mapping.statements.map(({ sampleOperands }) => sampleOperands),
+    [["grid", "row", "offset"], ["grid", "row", "offset"]]);
+  for (const [index, { observation }] of traces.slice(0, 4).entries()) {
+    const expected = cases[Math.floor(index / 2)];
+    const bit = index % 2;
+    assert.equal(observation.destinationPoint.sampling, "recordedSameValueWrite");
+    assert.equal(observation.destinationPoint.value, String(bit));
+    assert.equal(observation.recordedWrite.commitOrdinal, expected.commit);
+    assert.equal(observation.recordedWrite.captureClock.clock, scope + expected.clock);
+    const selected = observation.crossings.filter(crossing => crossing.status !== "unobserved");
+    assert.deepEqual(selected.map(({ source }) => source), [scope + expected.source]);
+    assert.deepEqual(selected[0].witness.find(point => point.signal === scope + "grid").coordinates,
+      expected.coordinates[bit]);
+  }
+  for (const [index, { observation }] of traces.slice(4).entries()) {
+    const expected = cases[index];
+    assert.equal(observation.destinationPoint.value, "10");
+    assert.equal(observation.recordedWrite.commitOrdinal, expected.commit);
+    const selected = observation.crossings.filter(crossing => crossing.status !== "unobserved");
+    assert.deepEqual(selected.map(({ source }) => source), [scope + expected.source]);
+    assert.deepEqual(selected[0].witnesses[0].points, selected[0].witness);
+    assert.deepEqual(selected[0].witnesses.map(({ points }) => {
+      const source = points[0];
+      const grid = points.find(point => point.signal === scope + "grid");
+      return { bit: source.bit, coordinates: grid.coordinates };
+    }).sort((left, right) => left.bit - right.bit), expected.coordinates.map((coordinates, bit) => ({ bit, coordinates })));
+  }
+});
+
+test("VCS filters a packed CDC observation by the requested intermediate lane", {
+  skip: !recordedPackedParts,
+}, () => {
+  const scope = "clock_recorded_packed_parts_tb.";
+  const query = (commitOrdinal, intermediate) => ["wave_clock_domains", {
+    observation: { destination: scope + "capture_q", tick: "14",
+      executionLog: "sealed-covered.jsonl", commitOrdinal, through: [scope + intermediate] },
+  }];
+  const [, right, left, wrongRow, wrongCommit] = callTraceMcp(path.resolve(recordedPackedParts), [
+    ["wave_open", { path: "run.waveproj" }],
+    query(12, "grid[0][0]"), query(14, "grid@{(1,3)}"),
+    query(12, "grid[1][2]"), query(14, "grid[0][1]"),
+  ]).map(result => result.observation ?? result);
+  for (const [observation, signal, coordinates] of [
+    [right, "right_q", [0, 0]], [left, "left_q", [1, 3]],
+  ]) {
+    const matched = observation.crossings.filter(crossing => crossing.witness);
+    assert.deepEqual(matched.map(({ source }) => source), [scope + signal]);
+    assert.deepEqual(matched[0].witness.find(point => point.signal === scope + "grid").coordinates, coordinates);
+    assert.equal(matched[0].witnesses, undefined);
+  }
+  assert.deepEqual(right.through, [scope + "grid[0][0]"]);
+  for (const observation of [wrongRow, wrongCommit])
+    assert.ok(observation.crossings.every(crossing => crossing.status === "unobserved"));
+});
+
+test("a shared storage bit preserves both sides of reconverging packed coordinates", () => {
+  const { observeClockCrossings } = require("../dist/wave-clock-observation");
+  const report = {
+    domains: [
+      { id: "launch", clock: "clk_a", edge: "rising", members: [{ signal: "tb.q" }] },
+      { id: "capture", clock: "clk_b", edge: "rising", members: [{ signal: "tb.sampled" }] },
+    ],
+    crossings: [{
+      source: "tb.q", destination: "tb.sampled", from: "launch", to: "capture",
+      path: ["tb.q", "tb.launchGrid", "tb.relay", "tb.grid", "tb.sampled"],
+    }],
+  };
+  const nodes = [
+    { signal: 0, tick: "2", value: "11" },
+    { signal: 1, bit: 0, tick: "1", value: "1" },
+    { signal: 1, bit: 1, tick: "1", value: "1" },
+    { signal: 2, tick: "1", value: "1" },
+    { signal: 3, bit: 0, tick: "1", value: "1" },
+    { signal: 3, bit: 1, tick: "1", value: "1" },
+    { signal: 4, bit: 0, tick: "1", value: "1" },
+  ];
+  const edges = [[1, 0], [2, 0], [3, 1], [3, 2], [4, 3], [5, 3], [6, 4], [6, 5], [1, 3]]
+    .map(([source, target]) => ({
+    source, target, kind: "data", assignment: 0,
+    confidence: source === 2 ? "possible" : "consistentWithObservations",
+  }));
+  const trace = {
+    root: 0, scope: "source", assignments: [],
+    signals: ["sampled", "grid", "relay", "launchGrid", "q"].map((name, id) => ({ name, id, instance: "tb" })),
+    context: {
+      tick: "2", temporalTrace: { nodes, edges, coverage: { status: "resolvedWithinWindow", reasons: [] } },
+      waveformCoordinates: {
+        "1:0": "tb.grid@{(0,0)}", "1:1": "tb.grid@{(0,1)}",
+        "3:0": "tb.launchGrid@{(1,0)}", "3:1": "tb.launchGrid@{(1,1)}",
+      },
+    },
+  };
+  const [{ witness, witnesses }] = observeClockCrossings(report, "tb.sampled",
+    undefined, trace, new AbortController().signal).crossings;
+  assert.deepEqual(witnesses[0].points, witness);
+  assert.equal(witnesses.length, 4);
+  assert.deepEqual(witnesses.map(({ points, status }) => [
+    points[0].bit, points[1].coordinates, points[3].coordinates, status,
+  ]).sort(), [
+    [0, [1, 0], [0, 0], "consistentWithObservations"],
+    [0, [1, 0], [0, 1], "possible"],
+    [0, [1, 1], [0, 0], "consistentWithObservations"],
+    [0, [1, 1], [0, 1], "possible"],
+  ]);
+  const observeThrough = (...through) => observeClockCrossings(report, "tb.sampled", undefined,
+    trace, new AbortController().signal, undefined, undefined, through).crossings[0];
+  const matched = observeThrough("tb.launchGrid@{(1,1)}", "tb.relay", "tb.grid[0][1]");
+  assert.equal(matched.status, "possible");
+  assert.deepEqual(matched.witness.filter(point => point.coordinates).map(point => point.coordinates),
+    [[1, 1], [0, 1]]);
+  assert.equal(observeThrough("tb.grid[0][1]", "tb.relay", "tb.launchGrid[1][1]").status, "unobserved");
+  assert.equal(observeThrough("tb.q[0]").status, "unobserved");
+});
+
 const mixedRecordedClockWrites = process.env.WAVE_TEST_VCS_CLOCK_MIXED_RECORDED_WRITES;
 test("VCS clock crossing observations select visible and same-value commits in the same tick", {
   skip: !mixedRecordedClockWrites,
@@ -5763,6 +5932,141 @@ for (const [simulator, fixture] of [
       "whole_source -> mixed@{(1,1)}",
     ]);
     assert.ok(!report.issues.some(issue => issue.reason === "packedRtlBitCoverage"));
+  });
+  test(simulator + " observes packed CDC at stable and changing selector ticks", {
+    skip: !fixture,
+  }, () => {
+    const top = "packed_cdc_tb";
+    const scope = top + ".dut.";
+    const clockSources = ["src_clk", "dst_clk", "latch_clk"].map(name => top + "." + name);
+    const sample = (destination, tick) => ["wave_clock_domains", {
+      clockSources, observation: { destination: scope + destination, tick },
+    }];
+    const [, stable, unordered, held, relay, grid] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj" }],
+      sample("capture_indexed", "5"), sample("capture_indexed", "15"), sample("capture_indexed", "25"),
+      sample("capture_bus[2]", "5"), sample("capture_grid@{(1,1)}", "5"),
+    ]).map(result => result.observation ?? result);
+    const observedLanes = observation => observation.crossings.filter(({ witness }) => witness)
+      .map(({ witness }) => witness[0].coordinates);
+    assert.deepEqual(observedLanes(stable), [[0, 2]]);
+    assert.deepEqual(observedLanes(unordered), [[0, 2], [1, 1]]);
+    assert.ok(unordered.crossings.every(({ status }) => status === "possible"));
+    assert.deepEqual(observedLanes(held), [[0, 2]]);
+    assert.equal(held.destinationPoint.sampling, "inferredClockEdge");
+    assert.equal(held.destinationPoint.tick, "25");
+    assert.deepEqual(observedLanes(grid), [[1, 1]]);
+    assert.deepEqual(grid.destinationPoint.coordinates, [1, 1]);
+    assert.deepEqual(relay.crossings[0].witness.map(({ signal, bit, coordinates }) =>
+      [signal.slice(scope.length), coordinates ?? bit]), [
+      ["mixed", [1, 1]], ["relay.bus_in", [0, 2]], ["relay.lanes", 2], ["lanes", 2], ["capture_bus", 2],
+    ]);
+  });
+}
+for (const [mode, fixture, backend, sequenced] of [
+  ["VCS sequential FSDB", process.env.WAVE_TEST_VCS_PACKED_SAMPLE_ORDER, "verdi", true],
+  ["VCS sequential FSDB with the independent reader", process.env.WAVE_TEST_VCS_PACKED_SAMPLE_ORDER, "independent", true],
+  ["VCS delta FSDB", process.env.WAVE_TEST_VCS_PACKED_SAMPLE_DELTA, "verdi", true],
+  ["VCS settled FSDB", process.env.WAVE_TEST_VCS_PACKED_SAMPLE_SETTLED, "verdi", false],
+  ["Verilator VCD", process.env.WAVE_TEST_VERILATOR_PACKED_SAMPLE_ORDER, undefined, false],
+]) {
+  test(mode + " constrains same-tick packed reads to the recorded capture window", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_packed_sample_order_tb.";
+    const destinations = ["before_q", "between_q", "after_q", "correlated_q"];
+    const [, ...samples] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj", backend }],
+      ...destinations.map((name, index) => ["wave_clock_domains", {
+        observation: { destination: scope + name, tick: String((index + 1) * 5) },
+      }]),
+    ]);
+    const expected = sequenced
+      ? [["high_q"], ["high_q", "low_q"], ["low_q"], ["extra_q", "high_q", "low_q"]]
+      : [["high_q", "low_q"], ["high_q", "low_q"], ["high_q", "low_q"],
+        ["extra_q", "high_q", "low_q", "unreachable_q"]];
+    const coordinates = { high_q: [1, 1], low_q: [0, 2], extra_q: [1, 2], unreachable_q: [0, 1] };
+    for (const [index, { observation }] of samples.entries()) {
+      const { packedSampleSequence, destinationPoint, crossings } = observation;
+      assert.equal(destinationPoint.value, "1");
+      assert.equal(destinationPoint.tick, String((index + 1) * 5));
+      if (sequenced) assert.ok(packedSampleSequence.clock < packedSampleSequence.destination);
+      else assert.equal(packedSampleSequence, undefined);
+      const selected = crossings.filter(({ status }) => status !== "unobserved")
+        .map(({ source, witness }) => [source.slice(scope.length), witness.find(point => point.signal === scope + "grid")])
+        .filter(([name]) => name in coordinates);
+      assert.deepEqual(selected.map(([name]) => name), expected[index]);
+      for (const [name, point] of selected) assert.deepEqual(point.coordinates, coordinates[name]);
+    }
+  });
+  test(mode + " distinguishes repeated packed writes and a held capture", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_packed_sample_order_tb.";
+    const capture = (name, tick, changeOrder) => ["wave_clock_domains", {
+      observation: { destination: scope + name, tick, changeOrder },
+    }];
+    const [, held, automatic, ...changes] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj", backend }],
+      capture("hold_q", "30"), capture("repeat_q", "25"),
+      ...(sequenced ? [capture("repeat_q", "25", 1), capture("repeat_q", "25", 2)] : []),
+    ]).map(result => result.observation ?? result);
+    const dataSources = observation => observation.crossings.filter(({ source, witness }) =>
+      witness?.some(point => point.coordinates) && source.startsWith(scope)).map(({ source }) => source.slice(scope.length));
+    assert.equal(held.destinationPoint.sampling, "inferredClockEdge");
+    assert.equal(held.destinationPoint.value, "1");
+    assert.deepEqual(dataSources(held), sequenced ? ["high_q"] : ["high_q", "low_q"]);
+    assert.equal(automatic.destinationPoint.tick, "25");
+    assert.equal(automatic.destinationPoint.value, "0");
+    if (!sequenced) {
+      assert.equal(automatic.destinationPoint.sampling, "inferredClockEdge");
+      assert.equal(held.packedSampleSequence, undefined);
+      return;
+    }
+    assert.ok(Number.isSafeInteger(held.packedSampleSequence.clock));
+    assert.equal(held.packedSampleSequence.destination, undefined);
+    const [first, second] = changes;
+    assert.equal(first.destinationPoint.value, "1");
+    assert.equal(second.destinationPoint.value, "0");
+    assert.deepEqual(dataSources(first), ["high_q"]);
+    assert.deepEqual(dataSources(second), ["zero_q"]);
+    assert.ok(first.packedSampleSequence.clock < first.packedSampleSequence.destination);
+    assert.ok(first.packedSampleSequence.destination < second.packedSampleSequence.clock);
+    assert.ok(second.packedSampleSequence.clock < second.packedSampleSequence.destination);
+    assert.deepEqual(automatic.packedSampleSequence, second.packedSampleSequence);
+  });
+  test(mode + " attributes competing packed writes only with a unique matching edge", {
+    skip: !fixture,
+  }, () => {
+    const scope = "clock_packed_sample_order_tb.";
+    const capture = (name, tick, changeOrder) => ["wave_clock_domains", {
+      observation: { destination: scope + name, tick, changeOrder },
+    }];
+    const [, ambiguous, automatic, ...changes] = callTraceMcp(path.resolve(fixture), [
+      ["wave_open", { path: "run.waveproj", backend }],
+      capture("ambiguous_q", "40"), capture("competing_q", "35"),
+      ...(sequenced ? [capture("competing_q", "35", 1), capture("competing_q", "35", 2)] : []),
+    ]).map(result => result.observation ?? result);
+    const dataSources = observation => observation.crossings.filter(({ witness }) =>
+      witness?.some(point => point.coordinates)).map(({ source }) => source.slice(scope.length));
+    assert.equal(ambiguous.captureWrite, undefined);
+    assert.equal(ambiguous.packedSampleSequence, undefined);
+    assert.deepEqual(dataSources(ambiguous), ["high_q", "low_q"]);
+    if (!sequenced) {
+      assert.equal(automatic.captureWrite, undefined);
+      assert.equal(automatic.packedSampleSequence, undefined);
+      return;
+    }
+    const [first, second] = changes;
+    assert.equal(first.destinationPoint.value, "1");
+    assert.equal(second.destinationPoint.value, "0");
+    assert.equal(first.captureWrite.clock, scope + "first_clk");
+    assert.equal(second.captureWrite.clock, scope + "second_clk");
+    assert.equal(automatic.captureWrite.clock, second.captureWrite.clock);
+    assert.deepEqual(dataSources(first), ["high_q"]);
+    assert.deepEqual(dataSources(second), ["zero_q"]);
+    for (const capture of changes)
+      assert.deepEqual(capture.captureWrite.waveformSequence, capture.packedSampleSequence);
   });
 }
 test("VCS X trace groups shared waveform causes and reports missing evidence", {

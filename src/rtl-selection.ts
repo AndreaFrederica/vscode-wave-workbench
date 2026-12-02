@@ -116,7 +116,7 @@ export function simpleAssignmentMacro(
   };
 }
 
-export function vscOperandExpression(text: string) {
+export function vscOperandExpression(text: string, packedIndex = false): { code: string; names: string[] } | undefined {
   const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (comment) =>
     comment.replace(/[^\r\n]/g, " "),
   );
@@ -127,17 +127,24 @@ export function vscOperandExpression(text: string) {
   if (fixedSelection && !KEYWORDS.has(fixedSelection[1]))
     return { code, names: [fixedSelection[1]] };
   const packedSelection =
-    /^\s*([A-Za-z_][\w$]{0,63})((?:\s*\[\s*(?:-?\d+|[A-Za-z_][\w$]{0,63})\s*\]){2,8})\s*$/.exec(code);
+    /^\s*([A-Za-z_][\w$]{0,63})((?:\s*\[[^\[\]]+\]){2,8})\s*$/.exec(code);
   if (packedSelection) {
-    const selectors = Array.from(
-      packedSelection[2].matchAll(/\[\s*([A-Za-z_][\w$]*)\s*\]/g),
-      ([, name]) => name,
-    );
-    const names = [...new Set([packedSelection[1], ...selectors])];
-    if (names.length <= 8 && names.every(name => !KEYWORDS.has(name))) return { code, names };
+    const indices = [...packedSelection[2].matchAll(/\[([^\[\]]+)\]/g)].map(([, selector]) => selector);
+    const base = packedSelection[1];
+    if (KEYWORDS.has(base)) return;
+    const names = new Set([base]);
+    for (const [index, selector] of indices.entries()) {
+      const part = /^(.+?)[+-]:\s*(.+)$/s.exec(selector);
+      if (part && index !== indices.length - 1) return;
+      const operands = vscOperandExpression(part ? part[1] : selector, true);
+      if (!operands || part && vscOperandExpression(part[2], true)?.names.length !== 0) return;
+      for (const name of operands.names) names.add(name);
+      if (names.size > 8) return;
+    }
+    return { code, names: [...names] };
   }
   const tokens = code.match(
-    /<<<|>>>|<<|>>|&&|\|\||~[&|^]|\^~|[A-Za-z_][\w$]*|[^\s]/g,
+    /(?:\d[\d_]*)?'[sS]?[bBoOdDhH][0-9a-fA-FxXzZ?_]+|\d[\d_]*|<<<|>>>|<<|>>|&&|\|\||\+\+|--|~[&|^]|\^~|[A-Za-z_][\w$]*|[^\s]/g,
   );
   if (!tokens) return;
   const names = new Set<string>();
@@ -148,7 +155,9 @@ export function vscOperandExpression(text: string) {
     if (expectOperand) {
       if (token === "(") {
         depth++;
-      } else if (!/^(?:~[&|^]?|\^~|[&|^])$/.test(token)) {
+      } else if (packedIndex && /^(?:\d[\d_]*|(?:\d[\d_]*)?'[sS]?[bBoOdDhH][0-9a-fA-FxXzZ?_]+)$/.test(token)) {
+        expectOperand = false;
+      } else if (!/^(?:~[&|^]?|\^~|[&|^])$/.test(token) && !(packedIndex && /^[!+-]$/.test(token))) {
         if (
           !/^[A-Za-z_][\w$]{0,63}$/.test(token) ||
           KEYWORDS.has(token) ||

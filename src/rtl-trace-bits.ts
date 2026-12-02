@@ -146,32 +146,34 @@ export function directPortValue(
 
 export function hasPackedSelection(
   value: AssignmentValue | undefined,
+  multidimensionalOnly = false,
 ): boolean {
   switch (value?.op) {
     case "select":
     case "slice":
     case "bitSelect":
     case "indexedPartSelect":
+      return !multidimensionalOnly;
     case "packedIndexedSelect":
     case "packedPartSelect":
       return true;
     case "concat":
-      return value.args.some(hasPackedSelection);
+      return value.args.some(part => hasPackedSelection(part, multidimensionalOnly));
     case "repeat":
     case "unary":
-      return hasPackedSelection(value.args[1]);
+      return hasPackedSelection(value.args[1], multidimensionalOnly);
     case "binary":
       return (
-        value.args[0] === "shiftLeft" ||
+        !multidimensionalOnly && (value.args[0] === "shiftLeft" ||
         value.args[0] === "shiftRight" ||
-        value.args[0] === "arithmeticShiftRight" ||
-        hasPackedSelection(value.args[1]) ||
-        hasPackedSelection(value.args[2])
+        value.args[0] === "arithmeticShiftRight") ||
+        hasPackedSelection(value.args[1], multidimensionalOnly) ||
+        hasPackedSelection(value.args[2], multidimensionalOnly)
       );
     case "conditional":
-      return true;
+      return !multidimensionalOnly || value.args.some(part => hasPackedSelection(part, true));
     case "cast":
-      return hasPackedSelection(value.args[3]);
+      return hasPackedSelection(value.args[3], multidimensionalOnly);
     default:
       return false;
   }

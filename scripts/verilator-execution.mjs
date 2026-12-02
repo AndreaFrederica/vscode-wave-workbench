@@ -915,8 +915,8 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
           );
         for (const [index, name] of expression.names.entries())
           operandLocals.set(name, name === targetIndex ? savedIndex : sample + "_operand_" + index);
-        rhs = expression.code.replace(/[A-Za-z_][\w$]*/g, (name) =>
-          operandLocals.get(name),
+        rhs = expression.code.replace(/(?:\d[\d_]*)?'[sS]?[bBoOdDhH][0-9a-fA-FxXzZ?_]+|[A-Za-z_][\w$]*/g, (token) =>
+          operandLocals.get(token) ?? token,
         );
       }
       if (targetIndex && sampleOperands) operandLocals.set(targetIndex, savedIndex);

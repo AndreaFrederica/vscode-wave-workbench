@@ -737,8 +737,13 @@ export async function regressionRerunTool(
 ) {
   const path = resolve(workspace, String(args.path));
   const all = args.allGroups === true;
-  if (Number(args.run !== undefined) + Number(args.group !== undefined) + Number(all) !== 1)
-    throw Error("Select a run, a failure group, or all failure groups.");
+  const selected = args.groups;
+  if (Number(args.run !== undefined) + Number(args.group !== undefined) +
+      Number(selected !== undefined) + Number(all) !== 1)
+    throw Error("Select a run, one or more failure groups, or all failure groups.");
+  if (selected !== undefined && (!Array.isArray(selected) || !selected.length ||
+      selected.some(key => typeof key !== "string" || !key.trim())))
+    throw Error("Provide one or more exact failure group keys.");
   if (args.run !== undefined) {
     if (args.checkpoints !== undefined) throw Error("Use checkpointRecord for a single run.");
     return rerunVerificationRegression(path, String(args.run), operation,
@@ -750,7 +755,9 @@ export async function regressionRerunTool(
   if (args.assertionRecord !== undefined)
     throw Error("Select a run to rerun a specific assertion failure.");
   const triage = await triageVerificationRegression(path, operation, backend);
-  const groups = all ? triage.groups : triage.groups.filter(({ key }) => key === args.group);
-  if (!all && !groups.length) throw Error("Regression failure group not found.");
+  const keys = new Set<string>(Array.isArray(selected) ? selected :
+    typeof args.group === "string" ? [args.group] : []);
+  const groups = all ? triage.groups : triage.groups.filter(({ key }) => keys.has(key));
+  if (!all && (!keys.size || groups.length !== keys.size)) throw Error("Regression failure group not found.");
   return rerunRegressionGroups(triage, groups, operation, backend, args.checkpoints === true);
 }
