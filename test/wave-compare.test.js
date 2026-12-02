@@ -199,6 +199,26 @@ test("nCompare signed widths preserve report endpoints and fit both in the wavef
     assert.ok(plot.start < BigInt(end));
     assert.ok(plot.end > BigInt(start));
   }
+  await writeFile(file, [
+    '201 1 "The time unit of golden waveform file is different from the time unit of secondary waveform file."',
+    "010 3 T F 1000 100 T T 0ns 0ns 500ps 2 0ns 15ns 18ns 25ns 2 2",
+    '500 "reference.fsdb" "candidate.fsdb" 100p 1n 1 1 2',
+    "510 190x100ps 19ns -170x100ps -17ns `/tb/q` `/tb/q` 3 1 2 0 1",
+    "510 200x100ps 20ns 5x100ps 0ns `/tb/q` `/tb/q` 3 1 2 0 1",
+    "533 4x100ps 10.5x100ps F `/tb/q` 3 1 2",
+  ].join("\n"));
+  const mixed = await readNCompareReport(file, operation());
+  assert.equal(mixed.complete, true);
+  assert.deepEqual(mixed.differences.map(row => [
+    row.window, row.startFs, row.endFsExclusive, row.referenceTick,
+    row.candidateStartFs, row.candidateEndFsExclusive, row.candidateTick,
+  ]), [
+    [0, "19000000", "2000000", "190", "19000000", "2000000", "19"],
+    [1, "20000000", "20500000", "200", "20000000", "20000000", "20"],
+  ]);
+  assert.deepEqual(mixed.conditionExhaustions.map(row => [
+    row.window, row.side, row.startFs, row.endFs, row.startTick,
+  ]), [[0, "candidate", "4000000", "14500000", "4"]]);
 });
 
 const operation = () => new AbortController().signal;
@@ -3788,6 +3808,159 @@ test("nCompare pairs condition-only windows with periodic and clock strobes", as
   assert.deepEqual(array.differences.map(row => [
     row.startFs, row.endFsExclusive, row.referenceValue, row.candidateValue, row.candidateStartFs,
   ]), [["4000000", "5000000", "0000", "0110", "3000000"]]);
+});
+
+test("nCompare projects condition and clock triggers to each paired waveform's precision", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-condition-clock-precision-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = scale => [
+    "$timescale " + scale + " $end", "$scope module tb $end", "$var wire 1 g gate $end",
+    "$var wire 1 h held $end", "$var wire 1 c clk $end", "$upscope $end", "$enddefinitions $end",
+  ].join("\n");
+  await Promise.all([
+    writeFile(path.join(directory, "reference.vcd"), header("1ns") +
+      "\n#0\n0g\n0h\n0c\n#2\n1c\n#3\n1g\n0c\n#5\n1c\n#6\n0c\n#7\n0g\n#9\n1g\n#10\n1c\n#11\n0c\n#12\n0g\n#16\n"),
+    writeFile(path.join(directory, "candidate.vcd"), header("100ps") +
+      "\n#0\n0g\n1h\n0c\n#34\n1g\n#45\n1c\n#66\n0c\n#74\n0g\n#94\n1g\n#124\n0g\n#164\n"),
+  ]);
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }), () => {},
+  );
+  const rule = path.join(directory, "compare.ncr");
+  for (const [recordings, gateSide, gateOwner, clockSide, clockOwner, difference, exhaustion] of [
+    ["reference.vcd candidate.vcd", "GOLDEN", "S", "SECONDARY", "S",
+      [3000000, 7000000, 4500000, 5000000], ["candidate", 7500000, 14500000]],
+    ["reference.vcd candidate.vcd", "SECONDARY", "G", "GOLDEN", "S",
+      [4000000, 4000000, 2500000, 6500000], ["reference", 8000000, 15000000]],
+    ["candidate.vcd reference.vcd", "GOLDEN", "S", "SECONDARY", "G",
+      [3000000, 7000000, 4000000, 4000000], ["candidate", 7000000, 14500000]],
+  ]) {
+    await writeFile(rule, [
+      "cmpOpenFsdb " + recordings,
+      "cmpSetCmpOption -time (0ns,7ns) (8ns,15ns) -glitch T",
+      `cmpSetCmpTrigger ${gateSide} -when ${gateOwner}: {"tb.gate"}`,
+      `cmpSetCmpTrigger ${clockSide} -clock ${clockOwner}: tb.clk -setup 500ps -hold 500ps -sample 0ps`,
+      "cmpSetSignalPair tb.held -shift 500ps", "cmpCompare", "",
+    ].join("\n"));
+    const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    ]), [difference.map(String)]);
+    assert.deepEqual(result.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]), [exhaustion.map(String)]);
+  }
+  for (const [delay, samples, exhaustion] of [
+    ["900ps", ["2900000", "5900000"], []],
+    ["1100ps", ["3100000"], [["candidate", "3100000", "15000000"]]],
+    ["1400ps", [], [["candidate", "0", "15000000"]]],
+  ]) {
+    await writeFile(rule, [
+      "cmpOpenFsdb reference.vcd candidate.vcd", "cmpSetCmpOption -time (0ns,15ns) -glitch T",
+      'cmpSetCmpTrigger GOLDEN -when {"tb.gate"}',
+      "cmpSetCmpTrigger SECONDARY -clock G: tb.clk -setup 0ns -hold 0ns -sample " + delay,
+      "cmpSetSignalPair tb.held", "cmpCompare", "",
+    ].join("\n"));
+    const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.differences.map(row => row.candidateSampleFs), samples);
+    assert.deepEqual(result.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]), exhaustion);
+  }
+  await writeFile(rule, [
+    "cmpOpenFsdb reference.vcd candidate.vcd", "cmpSetCmpOption -time (0ns,15ns) -glitch T",
+    'cmpSetCmpTrigger GOLDEN -clock G: tb.clk -setup 0ns -hold 500ps -when G: {"tb.gate"}',
+    "cmpSetCmpTrigger SECONDARY -clock G: tb.clk -setup 0ns -hold 500ps",
+    "cmpSetSignalPair tb.held", "cmpCompare", "",
+  ].join("\n"));
+  const combined = await runner.fromTool(directory, { project: rule }, operation());
+  assert.equal(combined.complete, true);
+  assert.deepEqual(combined.differences.map(row => [
+    row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+  ]), [
+    ["5000000", "5000000", "2000000", "2500000"],
+    ["10000000", "10000000", "5000000", "5500000"],
+  ]);
+  assert.deepEqual(combined.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]),
+    [["reference", "10000000", "15000000"]]);
+  assert.deepEqual(combined.differences.map(row => [row.referenceSampleFs, row.candidateSampleFs]),
+    [["5000000", "2000000"], ["10000000", "5000000"]]);
+});
+
+test("nCompare uses the coarser hold resolution for synchronized condition-gated clocks", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-synchronized-clock-aperture-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = (scale, value) => [
+    "$timescale " + scale + " $end", "$scope module tb $end",
+    "$var wire 1 c clk $end", "$var wire 1 g gate $end", "$var wire 1 q data $end",
+    "$upscope $end", "$enddefinitions $end", "#0", "0c", "1g", value + "q", "",
+  ].join("\n");
+  await Promise.all([
+    writeFile(path.join(directory, "reference.vcd"), header("1ns", "0") + "#2\n1c\n#4\n0c\n#6\n"),
+    writeFile(path.join(directory, "candidate.vcd"), header("100ps", "0") + "#20\n1c\n#22\n1q\n#40\n0c\n#60\n"),
+  ]);
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }), () => {},
+  );
+  const rule = path.join(directory, "compare.ncr");
+  for (const [files, referenceHold, candidateHold, expected] of [
+    ["reference.vcd candidate.vcd", "500ps", "500ps", []],
+    ["reference.vcd candidate.vcd", "1ns", "1ns", [["2000000", "3000000", "2200000", "3000000"]]],
+    ["reference.vcd candidate.vcd", "1ns", "500ps", [["2000000", "2000000", "2200000", "2500000"]]],
+    ["candidate.vcd reference.vcd", "500ps", "1ns", []],
+    ["candidate.vcd reference.vcd", "1ns", "1ns", [["2000000", "3000000", "2000000", "3000000"]]],
+  ]) {
+    await writeFile(rule, [
+      "cmpOpenFsdb " + files, "cmpSetCmpOption -time (0ns,6ns) -glitch T",
+      `cmpSetCmpTrigger GOLDEN -clock G: tb.clk -setup 0ns -hold ${referenceHold} -when G: {"tb.gate"}`,
+      `cmpSetCmpTrigger SECONDARY -clock S: tb.clk -setup 0ns -hold ${candidateHold} -when S: {"tb.gate"}`,
+      "cmpSetSignalPair tb.data", "cmpCompare", "",
+    ].join("\n"));
+    const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    ]), expected);
+  }
+});
+
+test("nCompare condition-gated clocks qualify stability events and retain the reported aperture", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-clock-condition-stability-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = scale => [
+    "$timescale " + scale + " $end", "$scope module tb $end",
+    "$var wire 1 c clk $end", "$var wire 1 g gate $end",
+    "$var wire 1 a before $end", "$var wire 1 b during $end", "$var wire 1 p pulse $end",
+    "$upscope $end", "$enddefinitions $end",
+  ].join("\n");
+  await Promise.all([
+    writeFile(path.join(directory, "reference.vcd"), header("1ns") +
+      "\n#0\n0c\n0g\n0a\n0b\n0p\n#7\n1c\n#10\n0c\n"),
+    writeFile(path.join(directory, "candidate.vcd"), header("100ps") +
+      "\n#0\n0c\n0g\n0a\n0b\n0p\n#40\n1a\n#50\n1g\n#70\n1c\n1p\n0p\n1p\n#75\n1b\n#80\n0g\n#100\n0c\n"),
+  ]);
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }), () => {},
+  );
+  const rule = path.join(directory, "compare.ncr");
+  await writeFile(rule, [
+    "cmpOpenFsdb reference.vcd candidate.vcd", "cmpSetCmpOption -time (0ns,10ns) -glitch T",
+    "cmpSetCmpTrigger GOLDEN -clock tb.clk -setup 4ns -hold 2ns",
+    'cmpSetCmpTrigger SECONDARY -clock tb.clk -setup 4ns -hold 2ns -when {"tb.gate"}',
+    "cmpSetSignalPair tb.before", "cmpSetSignalPair tb.during", "cmpSetSignalPair tb.pulse", "cmpCompare", "",
+  ].join("\n"));
+  const result = await runner.fromTool(directory, { project: rule }, operation());
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.differences.map(row => result.pairs[row.pair].candidate), ["tb.before"]);
+  assert.deepEqual(result.stabilityViolations.map(row => [
+    result.pairs[row.pair].candidate, row.kind, row.startFs, row.endFs, row.changeFs,
+  ]), [
+    ["tb.pulse", "setup", "3000000", "7000000", "7000000"],
+    ["tb.during", "hold", "7000000", "9000000", "7500000"],
+  ]);
 });
 
 test("saved scope rules pair renamed and nested signals with directional state maps", async (t) => {

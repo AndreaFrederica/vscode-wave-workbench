@@ -9589,3 +9589,83 @@ VNC 从等价转调组打开候选接口源码第 9 行。类型检查、构建�
 - [ ] **剩余覆盖。** 不同时间精度、条件与时钟同时引用对侧录波、以及跨多个比较选区的组合仍待扩展验收。
 
 类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan、Nova 和三项优先缺陷，145 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-cross-clock-1092-L8af10` 的 `rules-final-all-verified.json`、`extras-final-all-verified.json`、`widths-final-all-verified.json`、`*-sdk-final-all-verified.json`、`vcd-*-final-all-verified.json`、`desktop/verified.json` 和 `regression-final.log`。
+
+### 长期对齐批次 1093
+
+- [x] **混合精度的跨波形门控与时钟。** `-when` 和 `-clock` 分别按使用触发器一侧的 tick 投影。保持窗、建立窗、取样偏移及差异端点按该侧精度处理。`533` 的开始时刻使用该侧最近一次可配取样或选区起点。原版报告可保留未对齐到本侧 tick 的耗尽终点。
+- [x] **VCS、Verilator 与桌面。** 用 1 ns 与 100 ps 实录互换基准侧和待测侧。96 条含本侧或对侧信号、0 或 500 ps 时移、单选区或双选区的规则，与 Verdi T-2022.06-SP2 逐条匹配。两种 FSDB 读者及 Verilator VCD 结果一致。VNC 从保存的工程独立显示基准 4 ns 的零宽取样、待测 2.5–6.5 ns 的条件窗口，以及第二个选区基准 8–15 ns 的 `533`。
+- [x] **跨精度取样偏移余项。** 本批录得附加矩阵 43/48 条和专项探针 12/24 条匹配，余下 17 条的复现与修复见批次 1094。
+
+类型检查、构建和空白检查通过。集中回归 146 项通过、0 项失败、497 项按夹具配置跳过，覆盖真实 OpenTitan/Nova 录波和三项优先缺陷。补充互换录波方向的用例单独复验通过。证据见 `/tmp/ww-ncompare-cross-precision-1093-JRZPYu` 的 `before-all-verified.json`、`final-all-verified.json`、`reversed-final-all-verified.json`、`extra-final-all-verified.json`、`aperture-final-all-verified.json`、`sdk-*-all-verified.json`、`vcd-*-all-verified.json`、`desktop/verified.json`、`focused-final.log` 和 `regression.log`。
+
+### 长期对齐批次 1094
+
+- [x] **粗时标时钟的取样边界。** 细时标一侧引用对侧粗时标时钟时，仅遍历源选区起点之后的边沿。检查源选区末端时，按粗时标换算 `-sample` 的 tick 数，配对和报告仍按细时标计算取样时刻。保留了 Verdi 的 `533` 侧别和耗尽窗口。批次 1093 的 17 条剩余探针全部匹配。
+- [x] **原生对照。** 复验前一批的 168 条规则，再覆盖 355 条时钟形状、门控区间、选区两端、互换录波、正负时移和边沿方向变体。523 条规则在独立 FSDB、SDK FSDB 和 Verilator VCD 上均与 Verdi T-2022.06-SP2 的差异和耗尽记录匹配。VNC 从保存的工程显示基准 3–7 ns 的条件窗口、待测 3.1 ns 的取样和待测侧 3.1–15 ns 的 `533`。
+- [ ] **覆盖边界。** 本批验收一侧纯 `-when` 与另一侧 `-clock`。同一侧同时启用条件和时钟时的混合精度、复杂多选区状态仍由各自的清单项跟踪。
+
+类型检查、构建和空白检查通过。集中回归 146 项通过、0 项失败、497 项按夹具配置跳过，覆盖真实 OpenTitan/Nova 录波和三项优先缺陷。证据见 `/tmp/ww-ncompare-sample-1094-0XFrZn` 的 `*-all-verified.json`、`desktop/verified.json`、`desktop/mixed.png` 和 `regression.log`。
+
+### 长期对齐批次 1095
+
+- [x] **两侧时钟加单侧条件。** 保留原规则的条件声明侧，只在该侧筛选时钟边沿，再按顺序配对。混合时标下，跨波形条件按原版时钟游标的 tick 查找，差异端点按实际门控关闭时刻和该侧精度计算。耗尽保留对应侧的末次取样或可用边沿。VCD 规则可直接使用 Workbench 引擎。
+- [x] **实录与多选区。** 用 1 ns 与 100 ps 的 VCS FSDB 互换两侧。覆盖门控声明侧、信号所属录波、双选区和三选区、500 ps 时移及 0–4 ns 的保持窗。170 条有效规则在独立 FSDB、SDK FSDB 和 Verilator VCD 上均匹配 Verdi T-2022.06-SP2。两条重叠选区同样返回第 2 行的 `101`。VNC 显示基准 5 ns 对待测 2–2.5 ns、基准 10 ns 对待测 5–5.5 ns，以及基准 10–15 ns 的 `533`。
+- [ ] **覆盖边界。** 两侧分别声明 `-when` 的混合时标规则、采样偏移与建立窗的组合、条件切换时的数据毛刺仍待原生对照。
+
+类型检查、构建和空白检查通过。集中回归包含 OpenTitan、Nova 及三项优先缺陷，146 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-combined-1095-LYBM9x` 的 `*-all-verified.json`、`all-disjoint-workbench.json`、`desktop/verified.json`、`desktop/mixed.png`、`prior-regression.log` 和 `regression.log`。
+
+### 长期对齐批次 1096
+
+- [x] **单侧门控的稳定性。** 建立检查忽略条件开启前的数据变化，保持检查忽略条件关闭后的变化。`530` 和 `531` 报告配置的时间窗。`-glitch T` 按保存的同 tick 变化识别取样处的脉冲，可继续比较后续边沿。
+- [x] **实录和桌面。** 1 ns 和 100 ps 的 VCS 录波互换两侧，覆盖单侧条件、0 或 500 ps 取样偏移、建立窗、保持窗和同 tick 毛刺。192 条规则从 156 条匹配提升至 192 条，两种 FSDB 读法均通过。原版共报告 64 条 `530` 和 16 条 `531`。前一批的 170 条规则复验通过。VNC 显示待测 7.5 ns 发生变化，保持违例报告为 7–9 ns。
+- [ ] **录波与双侧条件边界。** Verilator VCD 匹配 160/192 条。本夹具中的 32 条剩余规则均依赖 VCD 未保留的同 tick 中间变化。双侧条件单独运行 128 条原版规则和 32 条延后门控探针。将单侧算法扩展到两侧的试验分别匹配 76 条和 20 条。原版还可报告 19 ns 的选区外锚点及带符号的结束区间，部分同步取样则不产生差异。试验结果保存在临时目录，双侧条件的独立回放仍需实现相应配对规则。
+
+类型检查、构建和空白检查通过。集中回归包含 OpenTitan、Nova 及三项优先缺陷，147 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-dual-1096-8lHRC4` 的 `stability-first-all-verified.json`、`stability-next-all-verified.json`、`stability-sdk-all-verified.json`、`vcd-stability-new-independent-all-verified.json`、`first-all-verified.json`、`cross-first-all-verified.json`、`desktop/verified.json`、`desktop/mixed.png`、`prior-combined.log` 和 `regression.log`。
+
+### 长期对齐批次 1097
+
+- [x] **混合时标原生报告导入。** `.nce` 读取器支持 `-170x100ps` 等有符号 tick 宽度。混合时标 `53x` 的小数 tick 按报告侧波形时标换算，例 `10.5x100ps` 在 1 ns 侧可表示 10.5 ns。时间换算保持整数飞秒。
+- [x] **原生报告与桌面。** 来自本机 Verdi T-2022.06-SP2 的 256 份报告逐项匹配，包括 160 份双侧条件报告和 96 份混合时标触发报告。此前无法打开的 7 份均可导入。VNC 从归档报告打开选区外的 19 ns 锚点，显示有符号区间 19 ns → 2 ns。两侧 A 游标分别定位到 `190 × 100 ps` 和 `19 × 1 ns`。
+- [ ] **覆盖边界。** 本批验收归档 `.nce` 的导入、显示和定位。双侧条件规则的独立重放继续按批次 1096 跟踪。
+
+类型检查、构建和空白检查通过。集中回归 147 项通过、0 项失败、497 项按夹具配置跳过，包含 OpenTitan、Nova 及三项优先缺陷。证据见 `/tmp/ww-ncompare-signed-report-1097-fkgP6g` 的 `*-all-verified.json`、`desktop/verified.json`、`desktop/signed.png` 和 `regression.log`。
+
+### 长期对齐批次 1098
+
+- [x] **原版单侧门控报告补齐取样证据。** 独立重放保留双方的实际取样时刻，并核对该信号对的差异、稳定性和耗尽记录后再绑定。扇入回放可继续处理原规则已经报告的混合时标与时钟参数精度提示。对进入取样槽时已经持有的值，回溯到实际记录该值的变化。
+- [x] **实录追踪和失败归类。** 1 ns 对 100 ps 的 VCS FSDB 中，从原始 `.ncr` 和归档 `.nce` 均核实基准 5 ns、待测 2 ns 的取样。追踪定位到 `tb.u.drive`，待测 1 ns 记录的值保持到 2 ns。以待测 2 ns 和 5 ns 为失败时间时，回归排名分别计入 1 对和 2 对取样，两种入口结果相同。Verilator VCD 复现两笔取样配对。
+- [ ] **覆盖边界。** 该追踪夹具的时序覆盖仍标为部分覆盖，包含缺少观测和静态追踪边界。双侧分别声明条件的报告在尚未能重放时仍保留原生报告锚点。
+
+类型检查、构建和空白检查通过。集中回归 147 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 及三项优先缺陷。证据见 `/tmp/ww-ncompare-clock-trace-1098-kDKgxe` 的 `before.json`、`after.json`、`new-independent-*.json`、`fanin-independent.json` 和 `regression-final.log`。
+
+### 长期对齐批次 1099
+
+- [x] **跨选区的保持值来源。** 具有已核实取样时刻的原版报告默认读取取样槽进入值的上一笔记录，即使该变化早于当前比较选区。显式指定的追踪起点继续生效。差异和回归排名仍使用选区与失败时间的边界。
+- [x] **混合时标与双选区。** 用 1 ns 与 100 ps 的 VCS FSDB，对照四个正负时移、单双选区及 500 ps 取样偏移。12 条比较规则匹配 Verdi T-2022.06-SP2，12 份归档报告均核实取样并定位到 `tb.u.drive`。双选区用例从第二个选区的待测 8.5 ns 取样追到 1 ns 的输入变化。该用例的 `.ncr` 和 `.nce` 失败排名均只计入截至失败的 1 对取样。Verilator VCD 的 12 条比较规则匹配。
+- [ ] **覆盖边界。** 此批回溯以可见的录波变化和已核实的取样为依据。双侧分别声明条件的独立重放继续跟踪。
+
+类型检查、构建和空白检查通过。集中回归 147 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 及三项优先缺陷。证据见 `/tmp/ww-ncompare-shift-trace-1099-lznbAK` 的 `trace-*ps.json`、`final-trace-*ps.json`、`ranking.json`、`portable-all-verified.json`、`vcd-final-all-verified.json` 和 `regression.log`。
+
+### 长期对齐批次 1100
+
+- [x] **双侧门控重开后的原报告选区。** 原生报告的两侧宽度都为负，且两个结束点唯一落在早于锚点的同一比较选区时，按结束点恢复该选区。即使 19 ns 的重开锚点同时落在第二或第三选区，差异仍可从第一选区展开追踪。
+- [x] **原生与追踪验收。** VCS 的 1 ns 与 100 ps 录波互换两侧，对照 96 份 Verdi T-2022.06-SP2 报告，覆盖分段边界、单双及三选区、正负时移。修正 48 条记录的选区。两个归档报告验证可显式从 0 ns 开始追踪，仍显示原生 19 ns 锚点及未核实取样状态。
+- [ ] **覆盖边界。** 双侧时钟和条件的独立重放仍待实现。选区定位使用报告的可判定端点。
+
+类型检查、构建和空白检查通过。OpenTitan/Nova 集中回归 147 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-reopen-window-1100-zaFrFF` 的 `before-full.json`、`after.json`、`verified.json`、`trace.json` 和 `regression.log`。
+
+### 长期对齐批次 1101
+
+- [x] **双侧条件持续启用时的同步零宽窗。** 时钟边沿同步、时移为零，且规则没有建立时间和取样偏移时，保持窗不足所属录波的一个 tick 即折为零宽。两侧持续为真的条件按原版结果处理，无共同正宽度的取样窗不产生差异。
+- [x] **混合时标和录波方向。** 用 1 ns 与 100 ps 的实录交换两侧，覆盖本地或跨录波条件、槽末及有序模式、0–2 ns 的保持时间。数据在后续时钟处变化的 48 条规则由 36 条匹配提升至全部匹配。另一组 72 条规则由 27 条提升至 45 条。两种 FSDB 读法和 Verilator VCD 得到相同结果。
+- [ ] **剩余配对规则。** 192 条探针中 128 条匹配。余下 64 条涉及带时移的窗、独立的建立时间与取样偏移，以及不等保持窗。实测不等保持窗矩阵有两个不一致方向，分别为基准 1 ns、待测 500 ps 的保持时间及基准 500 ps、待测 1 ns 的保持时间。两个门控分别重开并改变配对顺序的规则继续跟踪。
+
+类型检查、构建和空白检查通过。集中回归含 OpenTitan 和 Nova，148 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-dual-clock-1101-DfYzkk` 的 `*-all-verified.json`、`regression-final.log` 和两个仿真器的录波。
+
+### 长期对齐批次 1102
+
+- [x] **同步双侧条件的不等保持窗。** 两侧先按各自波形 tick 量化保持时间，再在待测波形的时间精度上截取共同窗。报告按两侧各自可表示的时刻输出端点。基准 1 ns、待测 100 ps 的用例中，2.2 ns 的变化显示为基准 2–2 ns、待测 2.2–2.5 ns。
+- [x] **实录对照。** 98 条保持窗矩阵、32 条窗内非对齐变化、18 条上批不等保持窗规则全部匹配本机 Verdi T-2022.06-SP2。两种 VCS FSDB 读法和 Verilator VCD 都得到相同结论。
+- [ ] **覆盖边界。** 本批覆盖双侧条件持续启用、边沿同步、零时移、无建立时间和无取样偏移的比较。带时移、建立时间或取样偏移的余项，以及两侧条件重开后的配对仍待跟踪。
+
+类型检查、构建和空白检查通过。OpenTitan/Nova 集中回归 148 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-ncompare-asym-hold-1102-Ni1ZXL` 的 `*-all-verified.json` 和 `regression.log`。

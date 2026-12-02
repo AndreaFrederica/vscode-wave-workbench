@@ -199,6 +199,14 @@ export interface ComparisonOptions extends ComparisonGroup {
   ncompareRuleChecks?: NCompareRuleCheck[];
 }
 
+export function declaredNCompareClockGate(group: Pick<ComparisonGroup,
+  "nativeMaxErrorsPerSignal" | "trigger" | "condition">) {
+  const { nativeMaxErrorsPerSignal, trigger, condition } = group;
+  if (nativeMaxErrorsPerSignal !== undefined && trigger &&
+      "clock" in trigger.reference && "clock" in trigger.candidate)
+    return condition?.declaredOn;
+}
+
 export function zeroPeriodCondition({ condition, trigger, digitalSampling }:
   Pick<ComparisonGroup, "condition" | "trigger" | "digitalSampling">) {
   if (!condition || !trigger) return;

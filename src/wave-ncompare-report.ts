@@ -5,6 +5,8 @@ import { dirname, resolve } from "node:path";
 import type { ComparisonResult } from "./wave-compare-run";
 import { femtosecondsPerTick, timeFs } from "./wave-time";
 
+export const ncompareMixedTimeUnitsWarning = "The time unit of golden waveform file is different from the time unit of secondary waveform file.";
+
 export interface NCompareReportSummary {
   path: string;
   rule?: string;
@@ -29,18 +31,18 @@ type Options = {
   lateFs: string;
 };
 const time = (field: string) => {
-  const ticks = /^(\d+)x(.+)$/i.exec(field);
-  return ticks ? BigInt(ticks[1]) * BigInt(timeFs(ticks[2])) : BigInt(timeFs(field));
+  const ticks = /^([+-]?\d+(?:\.\d+)?)x(.+)$/i.exec(field);
+  return ticks ? BigInt(timeFs(ticks[1], BigInt(timeFs(ticks[2])))) : BigInt(timeFs(field));
 };
 function oneSidedTime(field: string, referenceScale: bigint, sideScale: bigint) {
   if (sideScale !== referenceScale) {
     // Verdi 2.0 mixed-scale 53x records can print the side's tick count
     // with the golden waveform's time unit.
-    const stamped = /^([+-]?\d+)(x)?((?:\d+)?(?:fs|ps|ns|us|ms|s))$/i.exec(field);
+    const stamped = /^([+-]?\d+(?:\.\d+)?)(x)?((?:\d+)?(?:fs|ps|ns|us|ms|s))$/i.exec(field);
     if (stamped) {
       const [, count, separator, unit] = stamped;
       if (BigInt(timeFs(separator ? unit : "1" + unit)) === referenceScale)
-        return BigInt(count) * sideScale;
+        return BigInt(timeFs(count, sideScale));
     }
   }
   return time(field);
@@ -119,7 +121,7 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
           const message = strip(fields[1]);
           summary.messages.push({ code, line: Number(fields[0]), text: message });
           if (code === "201" && message === "Maximum of total errors reached.") truncated = true;
-          if (code === "201" && message === "The time unit of golden waveform file is different from the time unit of secondary waveform file.")
+          if (code === "201" && message === ncompareMixedTimeUnitsWarning)
             nativeMixedTimeUnits = true;
           break;
         case "010": {
@@ -169,8 +171,9 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
             const windows = options.get(fields[6])?.windows;
             let window = windows?.find(({ reference }) =>
               start >= BigInt(reference.startFs) && start <= BigInt(reference.endFs))?.index;
-            if (window === undefined && duration < 0n && candidateDuration < 0n) {
-              // Gate-restart mismatches can begin after their comparison range.
+            if (duration < 0n && candidateDuration < 0n) {
+              // A reopened gate can put both anchors in a later selection
+              // while both signed endpoints still identify the originating selection.
               const endingWithin = ({ startFs, endFs }: Range, end: bigint, anchor: bigint) =>
                 end >= BigInt(startFs) && end <= BigInt(endFs) && anchor > BigInt(endFs);
               const matches = windows?.filter(item => endingWithin(item.reference, start + duration, start) &&

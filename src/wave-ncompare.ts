@@ -437,7 +437,8 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
             ...(loneCondition.source || !cycleTriggers.every(cycle => cycle?.periodFs === "0") ? { declaredOn: declared } : {}),
             ...(whenSide && { conditionOnly: true }),
           };
-          if (zeroPeriodCondition({ ...settings, trigger, condition: inherited }))
+          if (golden && "clock" in golden && secondary && "clock" in secondary ||
+              zeroPeriodCondition({ ...settings, trigger, condition: inherited }))
             condition = inherited;
         }
         execution.mixedTriggers ||= !whenSide && Boolean(golden) !== Boolean(secondary) ||

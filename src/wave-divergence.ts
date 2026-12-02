@@ -532,7 +532,16 @@ export async function traceComparisonDivergence(
           operation.throwIfAborted();
           const at = BigInt(tick);
           const traceTick = changeOrder === 0 && at > floor ? at - 1n : at;
-          const traceStart = lower < floor ? floor : lower > traceTick ? traceTick : lower;
+          let traceStart = lower < floor ? floor : lower > traceTick ? traceTick : lower;
+          if (seedSampleSource === "verifiedSample" && options.startFs === undefined && changeOrder === 0 && traceStart > floor) {
+            // Recover the held seed's provenance even when its last change
+            // precedes the selected comparison window or shifted run start.
+            // The comparison and ranking still use historyStart.
+            const descriptor = await findComparisonSignal(sources[side].backend, signal);
+            for await (const [recorded] of readSignalEvents(sources[side], descriptor, traceTick, traceTick, operation)) {
+              if (recorded >= floor && recorded < traceStart) traceStart = recorded;
+            }
+          }
           const reply = (await trace(
             side,
             {
@@ -844,7 +853,9 @@ export async function traceComparisonDivergence(
       if (native && difference.nativeCode === 510 || heldAnalog || strobePoint ||
           measuredStrobes?.strobeDurations?.has(index)) {
         for (const side of sides) {
-          if (evidence.some(row => row.side === side) || difference.changeOrders?.[side] !== undefined) continue;
+          const changeOrder = difference.changeOrders?.[side];
+          const heldBeforeSample = verifiedNativeSample && changeOrder === 0;
+          if (evidence.some(row => row.side === side) || changeOrder !== undefined && !heldBeforeSample) continue;
           const sideTick = side === "reference" ? difference.referenceTick : difference.candidateTick;
           const tick = BigInt(sideTick);
           const value = side === "reference" ? difference.referenceValue : difference.candidateValue;
@@ -856,7 +867,8 @@ export async function traceComparisonDivergence(
           try {
             const descriptor = await findComparisonSignal(sources[side].backend, item.pair[side]);
             let last: [bigint, string] | undefined;
-            for await (const event of readSignalEvents(sources[side], descriptor, tick, tick, operation)) last = event;
+            const heldTick = heldBeforeSample ? tick - 1n : tick;
+            for await (const event of readSignalEvents(sources[side], descriptor, heldTick, heldTick, operation)) last = event;
             if (last && (heldAnalog && descriptor.real ? sameReal(last[1]) : digitalValue(last[1], descriptor) === value)) {
               const previousTick = String(last[0]);
               const held = prior.find(row => row.tick === previousTick);

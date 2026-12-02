@@ -6,7 +6,7 @@ import type { Metadata, Signal } from "./shared/protocol";
 import { unavailableTextSample } from "./shared/live-wave";
 import { label, project } from "./shared/signals";
 import {
-  comparisonSelection, ncompareDefaultMaxErrorsPerSignal, packedCoordinateLayouts, packedCoordinateSelectionWidth,
+  comparisonSelection, declaredNCompareClockGate, ncompareDefaultMaxErrorsPerSignal, packedCoordinateLayouts, packedCoordinateSelectionWidth,
   parseNCompareTimeRanges, zeroPeriodCondition,
   type AlignmentSide, type ComparisonGroup, type ComparisonOptions, type ComparisonTrigger, type NCompareRuleCheck,
 } from "./wave-compare-project";
@@ -645,6 +645,11 @@ function max(a: bigint, b: bigint) {
   return a > b ? a : b;
 }
 
+function floorToTick(time: bigint, scale: bigint) {
+  const remainder = time % scale;
+  return time - (remainder < 0n ? remainder + scale : remainder);
+}
+
 type DigitalMatchOptions = Pick<
   ComparisonOptions,
   "ignoreX" | "ignoreZ" | "stateMap"
@@ -937,6 +942,7 @@ async function triggerSamples(
   offset: bigint,
   operation: AbortSignal,
   history: ClockHistory = "stable",
+  nativeWindow?: TimeWindow,
 ): Promise<ClockSamples> {
   const scale = scales[side];
   const begin = BigInt(sources[side].meta.start) * scale;
@@ -946,11 +952,23 @@ async function triggerSamples(
     const owner = rule.source === "reference" ? 0 : rule.source === "candidate" ? 1 : side;
     const source = sources[owner];
     const { ticks, truncated } = await clockTicks(source, rule, BigInt(source.meta.start), operation, history);
-    const projected = BigInt(owner - side) * offset;
+    const sourceOffset = BigInt(owner - side) * offset;
+    // Candidate shifts have to fit both its tick and the consuming waveform's tick.
+    const shiftScale = max(scale, scales[1]);
+    const projected = nativeWindow ? sourceOffset / shiftScale * shiftScale : sourceOffset;
     const shift = BigInt(rule.sampleFs ?? "0");
+    const ownerOffset = owner === 1 ? offset : 0n;
+    // A cross-recording cursor on the coarser clock uses the sample offset's
+    // tick count in its own units when checking the source selection.
+    const sourceWindow = nativeWindow && scales[owner] > scale ? {
+      start: nativeWindow.start - ownerOffset,
+      end: nativeWindow.end - ownerOffset - shift / scale * scales[owner],
+    } : undefined;
     const edgeTimes = history === "native-last" || history === "native-ordered" ? [] as bigint[] : undefined;
     for (const tick of ticks) {
-      const edge = tick * scales[owner] + projected;
+      const recorded = tick * scales[owner];
+      if (sourceWindow && (recorded <= sourceWindow.start || recorded > sourceWindow.end)) continue;
+      const edge = (nativeWindow ? floorToTick(recorded, scale) : recorded) + projected;
       const time = edge + shift;
       edgeTimes?.push(edge);
       if (time >= begin && time <= end) sampleTimes.push(time);
@@ -4418,6 +4436,7 @@ async function* sampledStability(
   operation: AbortSignal,
   clockGlitches = false,
   cycleEnds?: readonly bigint[],
+  conditionStarts?: readonly bigint[],
 ): AsyncGenerator<Omit<StabilityViolation, "pair" | "side" | "window">[], undefined> {
   const before = BigInt(rule && "clock" in rule ? rule.setupFs ?? "0" : "0");
   const after = zeroPeriod(rule) ? max(0n, selected.end - clockSampleTime(clock, first, scale)) :
@@ -4463,7 +4482,10 @@ async function* sampledStability(
         kind, sampleFs: String(sample), startFs: String(start), endFs: String(endTime),
         changeFs: String(change), changeTick: String(change / scale),
       });
-      const setupChange = last !== undefined && last > sample - before && last < sample ? last : undefined;
+      // A declared condition limits which changes can violate stability.
+      // The report keeps the configured setup or hold aperture.
+      const setupChange = last !== undefined && last > sample - before && last < sample &&
+        (conditionStarts?.[index] === undefined || last >= conditionStarts[index]) ? last : undefined;
       const firstAtSample = next?.time === sample ? next : undefined;
       let sampleChanges = 0;
       let final = firstAtSample?.prior;
@@ -4480,8 +4502,10 @@ async function* sampledStability(
         violations.push(violation("setup", begin, sample, sample));
       else if (setupChange !== undefined)
         violations.push(violation("setup", begin, sample, setupChange));
-      if (next && next.time < holdEnd && next.time <= queryEnd)
-        violations.push(violation(rule && "clock" in rule ? "hold" : "cycle", sample, end, next.time));
+      if (next && next.time < holdEnd && next.time <= queryEnd) {
+        const reportedEnd = conditionStarts ? min(waveEnd, sample + after) : end;
+        violations.push(violation(rule && "clock" in rule ? "hold" : "cycle", sample, reportedEnd, next.time));
+      }
       yield violations;
     }
   } finally {
@@ -4565,6 +4589,10 @@ async function* planWaveformGroup(
 ) {
   const referenceScale = femtosecondsPerTick(reference.meta.scale);
   const candidateScale = femtosecondsPerTick(candidate.meta.scale);
+  const declaredClockGate = declaredNCompareClockGate(options);
+  const conditionClockPair = options.trigger && options.condition?.conditionOnly &&
+    ("clock" in options.trigger.reference || "clock" in options.trigger.candidate);
+  const mixedPrecisionGate = referenceScale !== candidateScale && conditionClockPair && zeroPeriodCondition(options);
   const zeroClock = [options.trigger?.reference, options.trigger?.candidate]
     .map(rule => rule && "periodFs" in rule && zeroPeriod(rule) && Boolean(rule.clockFilter));
   if (options.trigger) {
@@ -4574,14 +4602,20 @@ async function* planWaveformGroup(
         setupFs: rule.setupFs ?? String(20n * referenceScale),
         holdFs: rule.holdFs ?? String(20n * referenceScale),
       } : rule;
-    const triggerDefaults = (rule: ComparisonTrigger) => {
-      if ("clock" in rule) return clockDefaults(rule);
+    const triggerDefaults = (rule: ComparisonTrigger, scale: bigint) => {
+      if ("clock" in rule) {
+        const clock = clockDefaults(rule);
+        if (!mixedPrecisionGate && !declaredClockGate) return clock;
+        const duration = (value?: string) => value === undefined ? value : String(BigInt(value) / scale * scale);
+        return { ...clock, setupFs: duration(clock.setupFs), holdFs: duration(clock.holdFs),
+          sampleFs: duration(clock.sampleFs) };
+      }
       if (rule.clockFilter && zeroPeriod(rule)) return clockDefaults(rule.clockFilter);
       return rule.clockFilter?.useReferenceClockDefaults ? { ...rule, clockFilter: clockDefaults(rule.clockFilter) } : rule;
     };
     const trigger = {
-      reference: triggerDefaults(options.trigger.reference),
-      candidate: triggerDefaults(options.trigger.candidate),
+      reference: triggerDefaults(options.trigger.reference, referenceScale),
+      candidate: triggerDefaults(options.trigger.candidate, candidateScale),
     };
     options = { ...options, trigger };
   }
@@ -5120,25 +5154,40 @@ async function* planWaveformGroup(
         const owner = rule.source === "reference" ? 0 : rule.source === "candidate" ? 1 : side;
         const source = owner ? candidate : reference;
         const scale = owner ? candidateScale : referenceScale;
-        const delay = (owner ? offset : 0n) + BigInt(rule.delayFs ?? "0");
+        const targetScale = scales[side];
+        const crossGate = mixedPrecisionGate && mixedPrecisionGate.conditionSide === side && owner !== side;
+        const quantized = crossGate && scale < targetScale;
+        const shiftScale = max(targetScale, candidateScale);
+        const projection = crossGate
+          ? offsets[side] + (offsets[owner] - offsets[side]) / shiftScale * shiftScale
+          : offsets[owner];
+        const delay = projection + BigInt(rule.delayFs ?? "0");
+        const project = (time: bigint) => quantized ? projection + floorToTick(time - projection, targetScale) : time;
         const compiled = compileComparisonCondition(rule.expression, BigInt(rule.timeUnitFs ?? scale));
         if (!compiled) throw Error("Unsupported waveform comparison condition for the selected time unit.");
-        const delays = compiled.operands.map(({ delay: operandDelay }) => {
-          // Verdi rounds signed condition offsets down to a tick of the selected waveform.
-          const remainder = operandDelay % scale;
-          return delay + operandDelay - (remainder < 0n ? remainder + scale : remainder);
-        });
+        // Verdi rounds signed condition offsets down to a tick of the selected waveform.
+        const delays = compiled.operands.map(({ delay: operandDelay }) => delay + floorToTick(operandDelay, scale));
         const sourceStart = BigInt(source.meta.start) * scale;
         const sourceEnd = BigInt(source.meta.end) * scale;
         const recordedStart = delays.length
-          ? delays.reduce((begin, delay) => max(begin, sourceStart + delay), sourceStart + delays[0])
+          ? project(delays.reduce((begin, delay) => max(begin, sourceStart + delay), sourceStart + delays[0]))
           : start;
         const first = max(start, recordedStart);
-        const last = delays.reduce((end, delay) => min(end, sourceEnd + delay), end);
+        const last = delays.reduce((end, delay) => min(end, project(sourceEnd + delay)), end);
+        const history = async function* (from: bigint, through: bigint, ordered = false) {
+          if (from > through) return;
+          // Include the entire source bucket so an event inside the target tick
+          // at the selection end is visible at that tick.
+          const end = quantized ? project(through) + targetScale - scale : through;
+          for await (const row of conditionEvents(rule, source, scale, compiled, delays,
+            project(from), end, operation, ordered)) {
+            yield quantized ? { ...row, time: max(from, project(row.time)) } : row;
+          }
+        };
         const rows: ConditionChange[] = [];
         let count = 0;
         let lastEnable = first;
-        for await (const row of conditionEvents(rule, source, scale, compiled, delays, first, last, operation, orderedStrobes)) {
+        for await (const row of history(first, last, orderedStrobes)) {
           if (rows.length === 100000) throw Error("Comparison condition history exceeds 100000 changes.");
           rows.push(row);
           if (row.active) {
@@ -5148,21 +5197,21 @@ async function* planWaveformGroup(
         }
         if (last < end && rows.at(-1)?.active) rows.push({ time: last, active: false });
         const enableAt = async (time: bigint) => {
-          const through = delays.reduce((limit, delay) => min(limit, sourceEnd + delay), time);
+          const through = delays.reduce((limit, delay) => min(limit, project(sourceEnd + delay)), time);
           if (through < time) return undefined;
           let opening: bigint | false = false;
-          for await (const edge of conditionEvents(rule, source, scale, compiled, delays, end, through, operation)) {
+          for await (const edge of history(end, through)) {
             opening = edge.active ? edge.time : false;
           }
           return opening;
         };
         const conditionAfterSelection = async (): Promise<FutureCondition> => {
           const through = delays.length
-            ? delays.reduce((limit, delay) => min(limit, sourceEnd + delay), sourceEnd + delays[0])
+            ? project(delays.reduce((limit, delay) => min(limit, sourceEnd + delay), sourceEnd + delays[0]))
             : end;
           let closes: bigint | undefined;
           if (through <= end) return {};
-          for await (const edge of conditionEvents(rule, source, scale, compiled, delays, end, through, operation)) {
+          for await (const edge of history(end, through)) {
             if (!edge.active) closes = edge.time;
             else if (closes !== undefined) return { closes, opens: edge.time };
           }
@@ -5171,11 +5220,11 @@ async function* planWaveformGroup(
         const openingBeforeSelection = async () => {
           // The initial state is seeded at the query boundary. Expand the query
           // until the transition that opened this interval is inside the history.
-          for (let distance = max(end - start, scale); ; distance *= 2n) {
+          for (let distance = max(end - start, quantized ? targetScale : scale); ; distance *= 2n) {
             const from = max(recordedStart, start - distance);
             let opening = from;
             let changes = 0;
-            for await (const edge of conditionEvents(rule, source, scale, compiled, delays, from, start, operation)) {
+            for await (const edge of history(from, start)) {
               if (++changes > 100000) throw Error("Comparison condition history exceeds 100000 changes.");
               if (edge.active) opening = edge.time;
             }
@@ -5314,7 +5363,8 @@ async function* planWaveformGroup(
       let width: bigint;
       if ("clock" in periodic) {
         const history = orderedStrobes ? "native-ordered" : "native-last";
-        const samples = await triggerSamples(periodic, periodicSide, [reference, candidate], scales, offset, operation, history);
+        const samples = await triggerSamples(periodic, periodicSide, [reference, candidate], scales, offset, operation,
+          history, mixedPrecisionGate ? window : undefined);
         if (samples.truncated) throw Error("Combined trigger window exceeds 100000 strobes.");
         times = samples.sampleTimes!.map(time => time + offsets[periodicSide]).filter(time => time >= start && time <= end);
         width = BigInt(periodic.holdFs ?? "0");
@@ -5329,14 +5379,18 @@ async function* planWaveformGroup(
       // when a gate opening and a strobe do not overlap in time.
       const continuous = gates.length === 1 && gates[0].start === phase && gates[0].end === end && final?.active;
       const opening = continuous ? await enable.openingBeforeSelection[zeroSide]() : phase;
+      const localBoundary = (time: bigint, side: 0 | 1) => mixedPrecisionGate
+        ? floorToTick(time - offsets[side], scales[side]) + offsets[side] : time;
       const points = gates.slice(0, times.length).map((gate, index) => {
         const time = times[index];
-        const gated = { time: gate.start, read: gate.start, end: gate.end };
-        const strobe = { time, read: time, end: min(end, time + width) };
+        const gated = { time: gate.start, read: gate.start, end: max(gate.start, localBoundary(gate.end, zeroSide)) };
+        const strobe = { time, read: time, end: min(localBoundary(end, periodicSide), time + width) };
         return zeroSide === 0 ? [gated, strobe] as const : [strobe, gated] as const;
       });
-      const exhausted = gates.length < times.length ? strobeExhaustion(zeroSide, gates.at(-1)?.start ?? phase, end)
-        : gates.length > times.length ? strobeExhaustion(periodicSide, times.at(-1) ?? phase, end) : undefined;
+      const exhausted = gates.length < times.length
+        ? strobeExhaustion(zeroSide, gates.at(-1)?.start ?? localBoundary(phase, zeroSide), end)
+        : gates.length > times.length
+          ? strobeExhaustion(periodicSide, times.at(-1) ?? localBoundary(phase, periodicSide), end) : undefined;
       return { points, phase, exhausted, pairedGate: true,
         earlierGateOpening: continuous && opening < phase ? opening : undefined };
     }
@@ -5677,7 +5731,89 @@ async function* planWaveformGroup(
     return { points, exhausted, exhaustedOpening, phase, lateOrderedOpening, retainBeforeOpening,
       ambiguousOrderedOpening, nativeCandidateTail, advanceRetainedOpening, referencePoint, shiftedCandidateAperture };
   }));
-  const strobes = !sharedZeroPeriod && combined && options.trigger && await (async () => {
+  const declaredClockPlans = declaredClockGate && options.trigger && await Promise.all(windows.map(async (window, index) => {
+    const declaredSide = declaredClockGate === "reference" ? 0 : 1;
+    const history = orderedStrobes ? "native-ordered" : "native-last";
+    const samples = await Promise.all(([0, 1] as const).map(async side => {
+      const rule = side === 0 ? options.trigger!.reference : options.trigger!.candidate;
+      const clock = await triggerSamples(rule, side, [reference, candidate], scales, offset, operation,
+        history, referenceScale !== candidateScale ? window : undefined);
+      if (clock.truncated) throw Error("Combined trigger clock history exceeds 100000 samples.");
+      const sideOffset = offsets[side];
+      const raw = clock.sampleTimes!.filter(time => time + sideOffset >= window.start && time + sideOffset <= window.end);
+      if (side !== declaredSide) {
+        const clock: ClockSamples = { ticks: raw.map(time => time / scales[side]), sampleTimes: raw, truncated: false };
+        return { raw, clock, count: raw.length, gateStarts: undefined, gateEnds: undefined };
+      }
+      const condition = side === 0 ? options.condition!.reference : options.condition!.candidate;
+      const owner = condition.source === "reference" ? 0 : condition.source === "candidate" ? 1 : side;
+      const gateStarts: bigint[] = [];
+      const gateEnds: bigint[] = [];
+      let sampleTimes: bigint[];
+      if (scales[owner] !== scales[side] && raw.length) {
+        const source = owner === 0 ? reference : candidate;
+        const sourceScale = scales[owner];
+        const parsed = compileComparisonCondition(condition.expression, BigInt(condition.timeUnitFs ?? sourceScale));
+        if (!parsed) throw Error("Unsupported waveform comparison condition for the selected time unit.");
+        const delays = parsed.operands.map(operand =>
+          BigInt(condition.delayFs ?? "0") + floorToTick(operand.delay, sourceScale));
+        const sourceEnd = BigInt(source.meta.end) * sourceScale;
+        const through = min(sourceEnd, max(window.end - offsets[owner], raw.at(-1)! / scales[side] * sourceScale));
+        // The native clock cursor tests a cross-recording condition in raw
+        // ticks. The report still clips against the physical gate close.
+        const active: ConditionChange[] = [];
+        for await (const change of conditionEvents(condition, source, sourceScale, parsed,
+          delays, BigInt(source.meta.start) * sourceScale, through, operation, orderedStrobes)) {
+          if (active.length === 100000) throw Error("Comparison condition history exceeds 100000 changes.");
+          active.push(change);
+        }
+        const sourceGates = conditionWindows(active, through);
+        if (active.at(-1)?.active && active.at(-1)?.time === through)
+          sourceGates.push({ start: through, end: through });
+        let gateIndex = 0;
+        sampleTimes = raw.filter(time => {
+          const tick = time / scales[side] * sourceScale;
+          while (sourceGates[gateIndex] && sourceGates[gateIndex].end <= tick &&
+                 !(sourceGates[gateIndex].end === through && active.at(-1)?.active)) gateIndex++;
+          const gate = sourceGates[gateIndex];
+          if (!gate || gate.start > tick) return false;
+          gateStarts.push(floorToTick(gate.start + offsets[owner] - sideOffset, scales[side]));
+          gateEnds.push(floorToTick(gate.end + offsets[owner] - sideOffset, scales[side]));
+          return true;
+        });
+      } else {
+        const changes = enables[index]!.traces[side];
+        const gates = conditionWindows(changes, window.end);
+        const terminal = changes.at(-1);
+        if (terminal?.active && terminal.time === window.end) gates.push({ start: window.end, end: window.end });
+        let gateIndex = 0;
+        sampleTimes = raw.filter(time => {
+          const at = time + sideOffset;
+          while (gates[gateIndex] && gates[gateIndex].end <= at && gates[gateIndex].start !== at) gateIndex++;
+          const gate = gates[gateIndex];
+          if (!gate || gate.start > at) return false;
+          gateStarts.push(gate.start - sideOffset);
+          gateEnds.push(gate.end - sideOffset);
+          return true;
+        });
+      }
+      const filtered: ClockSamples = { ticks: sampleTimes.map(time => time / scales[side]), sampleTimes, truncated: false };
+      return { raw, clock: filtered, count: sampleTimes.length, gateStarts, gateEnds };
+    }));
+    const [left, right] = samples.map(({ count }) => count);
+    const exhaustedSampleSide = left === right ? undefined : left < right ? 0 as const : 1 as const;
+    const shorter = exhaustedSampleSide === undefined ? undefined : samples[exhaustedSampleSide];
+    return {
+      sampleClocks: [samples[0].clock, samples[1].clock] as const,
+      gateStarts: [samples[0].gateStarts, samples[1].gateStarts] as const,
+      gateEnds: [samples[0].gateEnds, samples[1].gateEnds] as const,
+      firstCycle: 0, lastCycle: Math.min(left, right) - 1, candidateFirst: 0, exhaustedSampleSide,
+      exhaustedClockTime: exhaustedSampleSide === undefined ? undefined :
+        shorter!.clock.sampleTimes?.at(-1) ?? shorter!.raw.at(-1) ??
+        floorToTick(window.start - offsets[exhaustedSampleSide], scales[exhaustedSampleSide]),
+    };
+  }));
+  const strobes = !declaredClockGate && !sharedZeroPeriod && combined && options.trigger && await (async () => {
     const triggers = [options.trigger.reference, options.trigger.candidate] as const;
     const filteredSide = "periodFs" in triggers[0] && triggers[0].clockFilter ? 0 :
       "periodFs" in triggers[1] && triggers[1].clockFilter ? 1 : undefined;
@@ -5750,9 +5886,9 @@ async function* planWaveformGroup(
           throw Error("Ordered condition changes on periodic strobe boundaries require Verdi nCompare.");
         return interrupted;
       });
-      const clockWindows = (side: number, samples: ClockSamples | undefined) =>
-        strobeWindows(rules[side], samples, scales[side], { start, end }, operation, conditions[side], interruptions[side]);
-      const unfiltered = rules.map((_, side) => clockWindows(side, timing[side]));
+      const clockWindows = (side: number, samples: ClockSamples | undefined, rule = rules[side]) =>
+        strobeWindows(rule, samples, scales[side], { start, end }, operation, conditions[side], interruptions[side]);
+      let unfiltered = rules.map((_, side) => clockWindows(side, timing[side]));
       const pointCounts = unfiltered.map(({ points }) => points.length);
       const missingClockSide: 0 | 1 = pointCounts[0] < pointCounts[1] ? 0 : 1;
       const commonPoints = unfiltered[missingClockSide].points;
@@ -5763,6 +5899,21 @@ async function* planWaveformGroup(
       const emptyClockSide = retainedPoints?.length === 0 ? filteredSide : undefined;
       const continuouslyEnabled = conditions.every(gates =>
         gates.length === 1 && gates[0].start === start && gates[0].end === end);
+      let synchronizedHold = false;
+      if (nativePairLimit !== undefined && filteredSide === undefined && matchingPoints && continuouslyEnabled &&
+          offset === 0n && referenceScale !== candidateScale &&
+          rules.every(rule => "clock" in rule && !BigInt(rule.setupFs ?? "0") && !BigInt(rule.sampleFs ?? "0"))) {
+        const holds = rules.map(rule => BigInt("clock" in rule ? rule.holdFs ?? "0" : "0"));
+        // Each recording first quantizes its own hold. The shared aperture
+        // advances on the secondary timeline and may be shorter than a golden tick.
+        const width = floorToTick(min(floorToTick(holds[0], referenceScale),
+          floorToTick(holds[1], candidateScale)), candidateScale);
+        synchronizedHold = true;
+        if (holds.some(hold => hold !== width)) {
+          unfiltered = rules.map((rule, side) =>
+            clockWindows(side, timing[side], { ...rule, holdFs: String(width) }));
+        }
+      }
       const periods = unequal && [BigInt(unequal.reference.periodFs), BigInt(unequal.candidate.periodFs)] as const;
       const widths = unequal && [BigInt(unequal.reference.widthFs!), BigInt(unequal.candidate.widthFs!)] as const;
       const selectedOpening = requestedStart === undefined ? start : BigInt(requestedStart);
@@ -6492,7 +6643,7 @@ async function* planWaveformGroup(
         left.intervals.length === right.intervals.length &&
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
       const clockComparisonWindows = overlappingClockEnable ? sharedIntervals :
-        orderedStrobes && synchronizedClockWindows ? intervals : undefined;
+        (orderedStrobes || synchronizedHold) && synchronizedClockWindows ? intervals : undefined;
       const terminalPeriodicOpening = nativePairLimit !== undefined && !orderedStrobes && !unequalPeriods &&
         continuouslyEnabled && !shiftedWindows && enable.traces.every(trace => trace.at(-1)?.active) &&
         left.points.at(-1) === end && right.points.at(-1) === end &&
@@ -6503,7 +6654,7 @@ async function* planWaveformGroup(
         closingTimes: orderedClosing ? [conditions[0][0].end, conditions[1][0].end] as const : undefined,
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
-        sharedEnables, clockComparisonWindows, exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
+        sharedEnables, clockComparisonWindows, synchronizedHold, exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
         discarded, disjoint, disjointSampleTimes, filteredSide, shiftedWindows,
         skippedWindows, extendedStarts, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
         separatedClock, narrowClock,
@@ -6644,7 +6795,7 @@ async function* planWaveformGroup(
               names.objectReferenceAnchors ? side => { unmapped.add(side); } : undefined) }
         : groupOptions;
       const aggregate = Boolean(leftSignal.members || rightSignal.members);
-      const requiresNativeAggregateTrigger = aggregate && !nativeClockPair && !gateOnZeroSide && options.trigger &&
+      const requiresNativeAggregateTrigger = aggregate && !declaredClockGate && !nativeClockPair && !gateOnZeroSide && options.trigger &&
         [options.trigger.reference, options.trigger.candidate].some(rule => "clock" in rule || rule.clockFilter) &&
         (!combined || orderedStrobes);
       if (aggregate) {
@@ -6655,7 +6806,9 @@ async function* planWaveformGroup(
       const stabilityViolations: StabilityViolation[] = nativePairLimit === undefined ? allStabilityViolations : [];
       const conditionExhaustions: ConditionExhaustion[] = nativePairLimit === undefined ? allConditionExhaustions : [];
       let measuredStrobeWindows = 0;
-      for (const [position, window] of windows.entries()) {
+      for (const [position, selection] of windows.entries()) {
+        const clockPlan = declaredClockPlans && declaredClockPlans[position];
+        const window = clockPlan ? { ...selection, ...clockPlan } : selection;
         const { index, start: windowStart, end, firstCycle, lastCycle, candidateFirst, candidateStart, candidateStop,
           exhaustedSampleSide, exhaustedClockTime } = window;
         const replayCandidate = "replayCandidate" in window && window.replayCandidate;
@@ -6673,7 +6826,7 @@ async function* planWaveformGroup(
         const overlaps = aggregate || nativePairLimit !== undefined ? enable?.independentOverlaps : undefined;
         const conditionSamples = aggregate || nativePairLimit !== undefined ? enable?.conditionSamples : undefined;
         const emptyCondition = aggregate || nativePairLimit !== undefined ? enable?.emptyCondition : undefined;
-        if (aggregate && ordered && enable && !enable.synchronized && !overlaps && !conditionSamples && !emptyCondition) {
+        if (aggregate && ordered && enable && !declaredClockGate && !enable.synchronized && !overlaps && !conditionSamples && !emptyCondition) {
           issues.push({ pair, reason: "Ordered array comparison with independently timed condition windows requires Verdi nCompare." });
           continue;
         }
@@ -8819,7 +8972,7 @@ async function* planWaveformGroup(
             if (exhaustedSampleSide !== undefined && exhaustedClockTime !== undefined) {
               const at = exhaustedClockTime + offsets[exhaustedSampleSide];
               conditionExhaustions.push({ pair, ...windowIdentity, ...strobeExhaustion(exhaustedSampleSide, at, end) });
-              if ((hasClockFilter || nativeClockPair) && nativePairLimit !== undefined) break;
+              if ((hasClockFilter || nativeClockPair || declaredClockGate) && nativePairLimit !== undefined) break;
             }
             continue;
           }
@@ -8828,7 +8981,7 @@ async function* planWaveformGroup(
           const candidateRule = options.trigger?.candidate;
           const width = (rule?: ComparisonTrigger) => BigInt(
             !rule ? "0" : "periodFs" in rule ? rule.widthFs ?? "0" :
-              mixedSampleTriggers || nativeClockPair ? rule.holdFs ?? "0" : "0",
+              mixedSampleTriggers || nativeClockPair || declaredClockGate ? rule.holdFs ?? "0" : "0",
           );
           const referenceWidth = singlePeriod?.[0] ? end - start : width(referenceRule);
           const candidateWidth = singlePeriod?.[1] ? candidateStop - candidateStart : width(candidateRule);
@@ -8857,13 +9010,19 @@ async function* planWaveformGroup(
           const candidateCycles = clocks[1].filteredCycles;
           const primaryRule = (rule: ComparisonTrigger | undefined) =>
             rule && "periodFs" in rule ? rule.clockFilter ?? rule : rule;
+          const holdEnds = (side: 0 | 1, width: bigint) => clockPlan && clockPlan.gateEnds[side]?.map((close, cycle) =>
+            min(close, clockSampleTime(clocks[side], cycle, scales[side]) + width));
+          const referenceHoldEnds = holdEnds(0, referenceWidth);
+          const candidateHoldEnds = holdEnds(1, candidateWidth);
           const setupHold = [
             sampledStability(reference, leftSignal, clocks[0], firstCycle, count,
               referenceScale, primaryRule(referenceRule), { start, end }, operation,
-              Boolean(nativeClockPair && options.digitalSampling === "ordered")),
+              Boolean((nativeClockPair || clockPlan) && options.digitalSampling === "ordered"),
+              referenceHoldEnds || undefined, clockPlan ? clockPlan.gateStarts[0] : undefined),
             sampledStability(candidate, rightSignal, clocks[1], candidateFirst, count,
               candidateScale, primaryRule(candidateRule), { start: candidateStart, end: candidateStop }, operation,
-              Boolean(nativeClockPair && options.digitalSampling === "ordered")),
+              Boolean((nativeClockPair || clockPlan) && options.digitalSampling === "ordered"),
+              candidateHoldEnds || undefined, clockPlan ? clockPlan.gateStarts[1] : undefined),
           ];
           const cycleChecks = [
             referenceCycles && sampledStability(reference, leftSignal, referenceCycles.periodSamples, firstCycle, count,
@@ -8878,6 +9037,13 @@ async function* planWaveformGroup(
           try {
             for (let cycle = firstCycle; cycle <= lastCycle; cycle++) {
               operation.throwIfAborted();
+              const candidateCycle = candidateFirst + cycle - firstCycle;
+              const referenceTime = clockSampleTime(clocks[0], cycle, referenceScale);
+              const candidateTime = clockSampleTime(clocks[1], candidateCycle, candidateScale);
+              const measured = counts &&
+                (measurements?.referenceStartFs === undefined || referenceTime >= measurements.referenceStartFs) &&
+                (measurements?.candidateCutoffFs === undefined || candidateTime <= measurements.candidateCutoffFs)
+                ? counts : undefined;
               const [a, b, leftClock, rightClock, leftPeriod, rightPeriod] = await Promise.all([
                 left.next(), right.next(), setupHold[0].next(), setupHold[1].next(),
                 cycleChecks[0]?.next(), cycleChecks[1]?.next(),
@@ -8900,7 +9066,7 @@ async function* planWaveformGroup(
                 }
               }
               if (leftStability.length || rightStability.length) {
-                if (counts) counts.unstable++;
+                if (measured) measured.unstable++;
                 terminalMismatch = cycle === lastCycle;
                 for (const row of leftStability)
                   stabilityViolations.push({ ...row, pair, ...windowIdentity, side: "reference" });
@@ -8920,18 +9086,18 @@ async function* planWaveformGroup(
                 b.value.value === undefined
               ) {
                 missing = true;
-                if (counts) counts.missing++;
+                if (measured) measured.missing++;
                 continue;
               }
-              if (counts) counts.compared++;
+              if (clockPlan && ((clockPlan.gateEnds[0]?.[cycle] ?? end) < start ||
+                  (clockPlan.gateEnds[1]?.[candidateCycle] ?? candidateStop) < candidateStart))
+                continue;
+              if (measured) measured.compared++;
               if (sameValue(a.value.value, b.value.value, options)) continue;
-              if (counts) counts.mismatched++;
+              if (measured) measured.mismatched++;
               terminalMismatch = cycle === lastCycle;
               const referenceTick = clocks[0].ticks[cycle];
-              const candidateCycle = candidateFirst + cycle - firstCycle;
               const candidateTick = clocks[1].ticks[candidateCycle];
-              const referenceTime = clockSampleTime(clocks[0], cycle, referenceScale);
-              const candidateTime = clockSampleTime(clocks[1], candidateCycle, candidateScale);
               // The period selects eligible clock edges and limits the hold interval.
               const referenceSpan = referenceCycles && referenceRule && "periodFs" in referenceRule
                 ? min(referenceCycles.widths[cycle], BigInt(referenceRule.clockFilter?.holdFs ?? "0")) : referenceWidth;
@@ -8949,17 +9115,18 @@ async function* planWaveformGroup(
                 window.candidatePastEnd && nativePurePeriod && offset < 0n ? candidateEnd + offset : end;
               const candidateClose = window.candidatePastEnd && nativePurePeriod && offset === 0n ? candidateTime :
                 candidateChangedAtOpening ? candidateStart :
-                  min(candidateStop, candidateTime + candidateSpan);
+                  min(candidateStop, candidateHoldEnds?.[candidateCycle] ?? candidateTime + candidateSpan);
               differences.push({
                 pair,
                 ...windowIdentity,
                 cycle,
                 startFs: String(referenceTime),
                 endFsExclusive: String(options.trigger
-                  ? min(referenceStop, referenceTime + referenceSpan)
+                  ? min(referenceStop, referenceHoldEnds?.[cycle] ?? referenceTime + referenceSpan)
                   : referenceTime + 1n),
                 ...(options.trigger && { candidateSampleFs: String(candidateTime) }),
-                ...((hasWidth || window.candidatePastEnd || (nativeClockPair || nativeFilteredPeriods) &&
+                ...(clockPlan && { referenceSampleFs: String(referenceTime) }),
+                ...((hasWidth || declaredClockGate || window.candidatePastEnd || (nativeClockPair || nativeFilteredPeriods) &&
                   candidateTime > candidateStop) &&
                   { candidateStartFs: String(candidateTime), candidateEndFsExclusive: String(candidateClose) }),
                 referenceTick: String(referenceTick),
@@ -9005,7 +9172,7 @@ async function* planWaveformGroup(
             ]);
           }
           if (missing) issues.push({ pair, reason: "missingSample" });
-          if ((hasClockFilter || nativeClockPair || nativePurePeriod) && nativePairLimit !== undefined && reportedExhaustion)
+          if ((hasClockFilter || nativeClockPair || nativePurePeriod || declaredClockGate) && nativePairLimit !== undefined && reportedExhaustion)
             break;
           continue;
         }
@@ -9235,7 +9402,20 @@ async function* planWaveformGroup(
                 if (entry.value) issues.push({ pair, reason: "missingSample" });
                 break;
               }
-              differences.push({ pair, ...windowIdentity, ...entry.value });
+              const row = entry.value;
+              if (clockComparisonWindows && strobe?.synchronizedHold) {
+                const referenceReportScale = max(referenceScale, candidateScale);
+                const referenceTime = floorToTick(BigInt(row.startFs), referenceReportScale);
+                const candidateTime = floorToTick(BigInt(row.candidateStartFs ?? row.startFs), candidateScale);
+                const candidateEnd = floorToTick(BigInt(row.candidateEndFsExclusive ?? row.endFsExclusive), candidateScale);
+                row.startFs = String(referenceTime);
+                row.endFsExclusive = String(floorToTick(BigInt(row.endFsExclusive), referenceReportScale));
+                row.referenceTick = String(referenceTime / referenceScale);
+                row.candidateStartFs = String(candidateTime);
+                row.candidateEndFsExclusive = String(candidateEnd);
+                row.candidateTick = String(candidateTime / candidateScale);
+              }
+              differences.push({ pair, ...windowIdentity, ...row });
               if (differences.length > maxDifferences) {
                 differences.sort(compareDifferences);
                 const latest = differences.pop()!;

@@ -19,11 +19,12 @@ import {
   comparisonWaveform,
   comparisonSelection,
   coordinateEndpoint,
+  declaredNCompareClockGate,
   zeroPeriodCondition,
   type ComparisonProject,
 } from "./wave-compare-project";
 import { compileNCompareRule, readComparisonInput } from "./wave-ncompare";
-import { readNCompareReport, type NCompareReportSummary } from "./wave-ncompare-report";
+import { ncompareMixedTimeUnitsWarning, readNCompareReport, type NCompareReportSummary } from "./wave-ncompare-report";
 import { withNativeNCompareReport, withNCompareRuleFile } from "./wave-ncompare-native";
 
 export function createComparisonRunner(
@@ -147,9 +148,9 @@ export function createComparisonRunner(
       const actual = await Promise.all(filenames.map(file => realpath(file)));
       if (expected.some((file, index) => file !== actual[index]))
         throw Error("The native rule and comparison project name different waveforms.");
-      const portableZeroPeriodRule = (native.project.groups ?? [native.project])
-        .every(group => zeroPeriodCondition(group));
-      if (engine === "workbench" || portableZeroPeriodRule && filenames.some(file => !isFsdb(file))) {
+      const portableRule = (native.project.groups ?? [native.project])
+        .every(group => zeroPeriodCondition(group) || declaredNCompareClockGate(group));
+      if (engine === "workbench" || portableRule && filenames.some(file => !isFsdb(file))) {
         if (native.mixedTriggers || project.startFs !== undefined || project.endFs !== undefined)
           throw Error("Mixed condition and strobe assignments or overridden range require Verdi nCompare.");
         const { ncompareRule: _rule, ...rules } = native.project;
@@ -456,7 +457,7 @@ export function createComparisonRunner(
         if (reportOccurrences.get(key) !== 1 || verifiedPair === undefined) return row;
         const sample = rows.get(key);
         if (!sample || sample.candidateSampleFs === undefined || sample.referenceSampleFs === undefined) return row;
-        if (!replay.complete) {
+        if (!replay.complete || declaredNCompareClockGate(comparisonSettingsFor(replay, sample.pair).options)) {
           const pairKey = `${row.pair}/${verifiedPair}/${sample.pair}`;
           if (!checkedPairs.has(pairKey)) checkedPairs.set(pairKey, canVerifyReplayPair(replay, sample.pair) &&
             sameFanInRecords(result, pair => pair === row.pair, replay, sample.pair) &&
@@ -693,8 +694,14 @@ export function createComparisonRunner(
               return names.reference === requested.reference && names.candidate === requested.candidate && sameSettings(result, index);
             };
             probes.set(pair, { result, includes, commands });
-            for (const message of result.nativeReport?.messages ?? [])
-              if (message.code === "101" || message.code === "201") issues.push({ pair, reason: message.text });
+            for (const message of result.nativeReport?.messages ?? []) {
+              // The same clock options are replayed for each fan-in pair.
+              const inheritedResolutionWarning = /^The time unit of <[^>]+> is smaller than the time unit <[^>]+> of <(?:golden|secondary)> waveform file\.$/.test(message.text) &&
+                native.messages.some(prior => prior.code === "201" && prior.text === message.text);
+              if (message.code === "101" || message.code === "201" &&
+                  message.text !== ncompareMixedTimeUnitsWarning && !inheritedResolutionWarning)
+                issues.push({ pair, reason: message.text });
+            }
           }
           await Promise.all(pairs.slice(first, first + 4).map(async (_, position) => {
             const pair = first + position;
@@ -734,7 +741,8 @@ export function createComparisonRunner(
               row.reference === names.reference && row.candidate === names.candidate ? [firstPair + index] : []);
             if (targets.length !== 1 || !canVerifyReplayPair(portable, targets[0]) || measurements?.conditionHistoryGap)
               return { reason: "nativeSamplingReplayMismatch" } as const;
-            return { portable, target: targets[0], zeroPeriod: zeroPeriodCondition(target), measurements } as const;
+            return { portable, target: targets[0], zeroPeriod: zeroPeriodCondition(target),
+              pairedClockSamples: Boolean(declaredNCompareClockGate(target)), measurements } as const;
           } catch (error) {
             signal.throwIfAborted();
             log("Unable to replay native fan-in samples: " + String(error));
@@ -753,7 +761,7 @@ export function createComparisonRunner(
               measured.push({ pair, reason: replay?.reason ?? "incompleteNativeFanIn" });
               continue;
             }
-            const { portable, target, zeroPeriod, measurements } = replay;
+            const { portable, target, zeroPeriod, pairedClockSamples, measurements } = replay;
             const completeDuration = measurements.completeStrobeDurations?.has(target);
             const durations = zeroPeriod || completeDuration
               ? measurements.strobeDurations?.get(target) : undefined;
@@ -762,7 +770,7 @@ export function createComparisonRunner(
               measured.push({ pair, reason: "nativeSamplingReplayMismatch" });
               continue;
             }
-            const samples = zeroPeriod ? measurements.samples.get(target) : undefined;
+            const samples = zeroPeriod || pairedClockSamples ? measurements.samples.get(target) : undefined;
             if (samples?.compared && durations?.compared)
               measured.push({ pair, reason: "mixedNativeSampleMeasures" });
             else if (samples?.compared) measured.push({ pair, measure: samples.measure, total: BigInt(samples.compared),
