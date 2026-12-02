@@ -30,6 +30,7 @@ import { inspectStateMachine } from "./wave-fsm";
 import { regressionTriageTool } from "./verification-regression";
 import { importDvsimRegressionTool } from "./regression-dvsim";
 import { regressionRerunTool } from "./regression-rerun";
+import { verificationLogTrackTool } from "./verification-log-track";
 import {
   runWaveMath,
   type Operation,
@@ -248,6 +249,8 @@ export function registerWaveForegroundTools(
               if (!vscode.workspace.isTrusted) throw Error("Regression reruns require a trusted workspace.");
               return regressionRerunTool(workspace, args, operation, createVerificationBackend);
             }
+            if (name === "wave_log_track")
+              return verificationLogTrackTool(workspace, args, operation);
             if (name === "wave_decoder_compare")
               return compareTransactions(
                 args,

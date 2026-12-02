@@ -877,7 +877,7 @@ test("group reruns share a representative and distinguish reproduced and unavail
     kind: "log", severity: "ERROR", path: "tb." + name, tick,
   });
   await fs.writeFile(file("previous.jsonl"), [
-    event("returned", "18"), event("gone", "14"), event("returned", "9"), "",
+    event("returned", "18"), event("gone", "14"), event("returned", "9"), event("shifted", "10"), "",
   ].join("\n"));
   await fs.writeFile(file("unavailable.jsonl"), event("unavailable", "3") + "\n");
   await fs.writeFile(file("candidate.waveproj"), JSON.stringify({
@@ -894,7 +894,7 @@ test("group reruns share a representative and distinguish reproduced and unavail
       run("available", "previous.jsonl", {
         waveform: "fresh.vcd",
         run: { program: process.execPath, args: ["-e",
-          `require("node:fs").writeFileSync("fresh.vcd", "$enddefinitions $end\\n#0\\n#9\\n"); console.log(${JSON.stringify(event("returned", "9"))});`,
+          `require("node:fs").writeFileSync("fresh.vcd", "$enddefinitions $end\\n#0\\n#9\\n"); console.log(${JSON.stringify(event("returned", "9"))}); console.log(${JSON.stringify(event("shifted", "8"))});`,
         ] },
       }),
     ],
@@ -905,9 +905,19 @@ test("group reruns share a representative and distinguish reproduced and unavail
   assert.equal(report.runs[0].status, "collected");
   assert.equal(report.groups.find(x => x.label === "tb.returned").record, 3);
   assert.deepEqual(Object.fromEntries(report.groups.map(x => [x.label, x.status])), {
-    "tb.returned": "reproduced", "tb.gone": "notObserved", "tb.unavailable": "missingRecipe",
+    "tb.returned": "reproduced", "tb.gone": "notObserved", "tb.unavailable": "missingRecipe", "tb.shifted": "reproduced",
   });
-  assert.equal((await triageVerificationRegression(report.manifest, AbortSignal.timeout(5000))).groups.length, 1);
+  const timing = report.groups.map(({ label, representativeTimeFs, rerunFirstTimeFs, representativeTiming }) =>
+    [label, representativeTimeFs, rerunFirstTimeFs, representativeTiming]);
+  assert.deepEqual(timing.find(([label]) => label === "tb.returned"), ["tb.returned", "9000000", "9000000", "sameTime"]);
+  assert.deepEqual(timing.find(([label]) => label === "tb.shifted"), ["tb.shifted", "10000000", "8000000", "differentTime"]);
+  const returned = report.groups.find(({ label }) => label === "tb.returned");
+  assert.equal(returned.original.file, file("previous.jsonl"));
+  assert.equal(returned.original.event.record, 3);
+  assert.equal(returned.rerun.event.record, 1);
+  assert.equal(path.basename(returned.rerun.project), "collected.waveproj");
+  assert.equal(report.groups.find(({ label }) => label === "tb.gone").rerun, undefined);
+  assert.equal((await triageVerificationRegression(report.manifest, AbortSignal.timeout(5000))).groups.length, 2);
   const keys = report.groups.filter(({ label }) => label !== "tb.unavailable").map(({ key }) => key);
   const selected = await regressionRerunTool(directory, { path: "regression.json", groups: [...keys, keys[0]] },
     AbortSignal.timeout(5000));

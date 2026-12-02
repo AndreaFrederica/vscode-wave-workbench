@@ -414,6 +414,23 @@ export const toolDefinitions = [
     ["path"],
   ),
   tool(
+    "wave_log_track",
+    "Search backwards from a line in a simulator text log using literal keywords, or collect related messages by shared NAME(value) attributes.",
+    {
+      path: { type: "string" },
+      related: { type: "boolean", description: "Collect lines sharing attributes with the anchor message." },
+      startLine: { type: "integer", minimum: 1, description: "Inclusive line number. Defaults to the last line." },
+      anchorLine: { type: "integer", minimum: 1, description: "Anchor line for related attribute collection." },
+      lookback: { type: "integer", minimum: 1, maximum: 4096, description: "Lines to inspect before the anchor in related mode." },
+      attributeKeys: { type: "array", maxItems: 64, items: { type: "string" }, description: "Optional attribute names to use in related mode." },
+      include: { type: "array", maxItems: 64, items: { type: "string" } },
+      exclude: { type: "array", maxItems: 64, items: { type: "string" } },
+      includeMode: { type: "string", enum: ["any", "all"], description: "How to match include keywords. Defaults to any." },
+      limit: { type: "integer", minimum: 1, maximum: 500 },
+    },
+    ["path"],
+  ),
+  tool(
     "wave_events",
     "Read native FSDB assertions or transactions with recorded relations, VPI assertions, structured verification events, or VCS/UVM text logs.",
     {

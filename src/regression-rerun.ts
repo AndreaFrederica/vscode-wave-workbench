@@ -11,6 +11,7 @@ import {
   failureTime,
   readRegressionManifest,
   regressionGroupRepresentatives,
+  resolveRegressionSource,
   triageVerificationRegression,
   type Group,
   type Triage,
@@ -632,6 +633,16 @@ export async function rerunRegressionGroups(
   backend?: VerificationBackend,
   checkpoints = false,
 ) {
+  const evidence = (failure: Group["failures"][number], run?: Run) => {
+    const { file, event } = failure;
+    const source = event.source;
+    return {
+      file, event, project: run?.project,
+      source: failure.physicalSource ?? (run && source && {
+        file: resolveRegressionSource(run, source.file, dirname(run.project ?? file)), line: source.line,
+      }),
+    };
+  };
   operation.throwIfAborted();
   const root = resolve(dirname(triage.filename), "reruns");
   await mkdir(root, { recursive: true });
@@ -656,10 +667,14 @@ export async function rerunRegressionGroups(
       (!plan.checkpoint || time < plan.checkpoint.time))
       plan.checkpoint = { record, time };
     planned.set(run.name, plan);
-    return { key, label, run: run.name, seed: run.seed, record };
+    const original = evidence(failure, run);
+    return { key, label, run: run.name, seed: run.seed, record, time, original };
   });
 
-  const outcomes = new Map<string, { status: string; statusFile?: string; error?: string }>();
+  type Collected = Extract<Awaited<ReturnType<typeof rerunRegressionRun>>, { status: "collected" }>;
+  const outcomes = new Map<string, {
+    status: string; statusFile?: string; error?: string; checkpoint?: Collected["checkpoint"];
+  }>();
   const collected: Run[] = [];
   for (const { run, checkpoint, failureLogs } of planned.values()) {
     if (operation.aborted) break;
@@ -668,6 +683,7 @@ export async function rerunRegressionGroups(
       outcomes.set(run.name, {
         status: result.status, statusFile: result.statusFile,
         error: "error" in result && typeof result.error === "string" ? result.error : undefined,
+        checkpoint: result.status === "collected" ? result.checkpoint : undefined,
       });
       if ("manifest" in result && typeof result.manifest === "string") {
         const manifest = await readRegressionManifest(result.manifest, operation);
@@ -697,6 +713,7 @@ export async function rerunRegressionGroups(
     }
   }
   const observedGroups = new Map(observed?.groups.map(group => [group.key, group]));
+  const collectedRuns = new Map(collected.map(run => [run.name, run]));
   const gaps = new Set(observed?.gaps
     .filter(({ reason }) => reason !== "missingWaveformProject")
     .map(({ run }) => run));
@@ -711,17 +728,30 @@ export async function rerunRegressionGroups(
       run: run.name, seed: run.seed, checkpointRecord: checkpoint?.record,
       ...(outcomes.get(run.name) ?? { status: "notStarted" }),
     })),
-    groups: selections.map(selection => {
+    groups: selections.map(({ time, ...selection }): {
+      key: string; label: string; run?: string; seed?: string; record?: number; status: string;
+      original?: ReturnType<typeof evidence>; rerun?: ReturnType<typeof evidence>;
+      occurrences?: number; representativeTimeFs?: string; rerunFirstTimeFs?: string;
+      representativeTiming?: "sameTime" | "differentTime";
+    } => {
       const { run } = selection;
       if (!run) return { ...selection, status: "missingRecipe" };
+      const representativeTimeFs = time?.toString();
       const outcome = outcomes.get(run)?.status;
       if (outcome !== "collected")
-        return { ...selection, status: outcome ?? "notStarted" };
-      const count = observedGroups.get(selection.key)?.failures.filter(failure => failure.run === run).length ?? 0;
+        return { ...selection, representativeTimeFs, status: outcome ?? "notStarted" };
+      const group = observedGroups.get(selection.key);
+      const count = group?.failures.filter(failure => failure.run === run).length ?? 0;
+      const first = observed && group ? regressionGroupRepresentatives(observed, group).get(run) : undefined;
+      const firstTime = first?.time;
+      const rerun = first && evidence(first.failure, collectedRuns.get(run));
       return {
-        ...selection,
+        ...selection, representativeTimeFs, rerun,
         status: count ? "reproduced" : !observed || gaps.has(run) ? "evidenceIncomplete" : "notObserved",
         occurrences: count,
+        rerunFirstTimeFs: firstTime?.toString(),
+        representativeTiming: firstTime === undefined || time === undefined ? undefined
+          : firstTime === time ? "sameTime" : "differentTime",
       };
     }),
   };

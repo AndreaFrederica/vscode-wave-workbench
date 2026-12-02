@@ -725,6 +725,10 @@
         "title": "Wave Workbench: Triage Regression Failures…"
       },
       {
+        "command": "waveWorkbench.trackVerificationLog",
+        "title": "Wave Workbench: Track Simulator Log…"
+      },
+      {
         "command": "waveWorkbench.assertionOperations",
         "title": "Wave Workbench: Inspect Assertion Operations…"
       },

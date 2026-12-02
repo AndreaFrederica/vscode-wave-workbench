@@ -32,8 +32,9 @@ import {
   uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
 } from "./verification-uvm-history";
 import { liveDebugType } from "./live-debug";
-import { diagnoseRegressionFailure, diagnoseRegressionGroup, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
+import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
 import { regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
+import { showLogTrack } from "./wave-log-track";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
 import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
@@ -97,20 +98,21 @@ import type { createWaveSchematics } from "./wave-schematics";
 
 type VSCodeApi = typeof vscode;
 
+function waveformTickAtTime(viewer: Parameters<typeof editWaveView>[0], time: bigint) {
+  const scale = femtosecondsPerTick(viewer.meta.scale);
+  const tick = time / scale;
+  if (time % scale === 0n && Number.isSafeInteger(Number(tick)) &&
+      tick >= BigInt(viewer.meta.start) && tick <= BigInt(viewer.meta.end))
+    return String(tick);
+}
+
 async function revealAssertionAttempt(
   viewer: Parameters<typeof editWaveView>[0],
   event: VerificationEvent,
 ) {
   const { nativeTime } = event;
   if (!nativeTime?.end) return;
-  const scale = femtosecondsPerTick(viewer.meta.scale);
-  const toTick = (value: string) => {
-    const time = BigInt(value) * BigInt(nativeTime.scaleFs);
-    const tick = time / scale;
-    if (time % scale === 0n && Number.isSafeInteger(Number(tick)) &&
-        tick >= BigInt(viewer.meta.start) && tick <= BigInt(viewer.meta.end))
-      return String(tick);
-  };
+  const toTick = (value: string) => waveformTickAtTime(viewer, BigInt(value) * BigInt(nativeTime.scaleFs));
   const start = toTick(nativeTime.start);
   const end = toTick(nativeTime.end);
   const operation = AbortSignal.timeout(30000);
@@ -2926,6 +2928,17 @@ export function registerWaveCommands(
         AbortSignal.timeout(60000), createVerificationBackend);
       await vscode.commands.executeCommand("waveWorkbench.regressionTriage", vscode.Uri.file(result.manifest));
     },
+    trackVerificationLog: async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (editor?.document.uri.scheme === "file" && /\.(?:log|txt|jsonl)(?:\.\d+)?$/i.test(editor.document.fileName)) {
+        const selection = editor.document.getText(editor.selection);
+        await showLogTrack(vscode, editor.document.fileName, editor.selection.active.line + 1,
+          selection && !/[\r\n]/.test(selection) ? selection : undefined);
+        return;
+      }
+      const file = (await vscode.window.showOpenDialog({ title: "Choose a simulator text log" }))?.[0];
+      if (file) await showLogTrack(vscode, file.fsPath);
+    },
     regressionTriage: async (manifest?: vscode.Uri) => {
       const uri = manifest ?? (
         await vscode.window.showOpenDialog({
@@ -2934,6 +2947,37 @@ export function registerWaveCommands(
         })
       )?.[0];
       if (!uri) return;
+      const openLine = async (file: string, line: number) => {
+        const document = await vscode.workspace.openTextDocument(file);
+        const position = new vscode.Position(line - 1, 0);
+        await vscode.window.showTextDocument(document, { selection: new vscode.Range(position, position) });
+      };
+      const openFailureRecords = async (file: string, event: VerificationEvent) => {
+        if (!isFsdb(file)) return openLine(file, event.record);
+        const viewer = await openWaveform(file);
+        const time = failureTime(event);
+        if (viewer && event.kind === "assertion") await revealAssertionAttempt(viewer, event);
+        else if (viewer && time !== undefined) {
+          const tick = waveformTickAtTime(viewer, time);
+          if (tick !== undefined)
+            await editWaveView(viewer, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(30000));
+        }
+        const document = await vscode.workspace.openTextDocument({
+          language: "json", content: JSON.stringify(event, null, 2),
+        });
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+      };
+      const openFailureWaveform = async (project: string, event: VerificationEvent, time?: string) => {
+        const viewer = await openProject(project);
+        if (!viewer) return;
+        if (event.kind === "assertion" && event.nativeTime?.end) {
+          await revealAssertionAttempt(viewer, event);
+          return;
+        }
+        const tick = time === undefined ? undefined : waveformTickAtTime(viewer, BigInt(time));
+        if (tick !== undefined)
+          await editWaveView(viewer, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(30000));
+      };
       const grouped = await summarizeVerificationRegression(
         uri.fsPath,
         AbortSignal.timeout(60000),
@@ -2946,10 +2990,15 @@ export function registerWaveCommands(
           group.editedSource.file + ":" + group.editedSource.line,
         group,
       }));
-      const bulkRerun = { label: "Rerun representatives of failure groups…", bulk: true as const };
+      const bulkRerun = { label: "Rerun representatives of failure groups…", checkpoints: false };
+      const bulkCheckpoint = { label: "Rerun representatives and save VCS checkpoints…", checkpoints: true };
+      const bulkActions = groupItems.length > 1 && vscode.workspace.isTrusted && grouped.runs.some(run => run.rerun)
+        ? [bulkRerun] : [];
+      if (bulkActions.length && grouped.runs.some(({ rerun }) =>
+        typeof rerun === "object" && rerun !== null && "vcsCheckpointLeadFs" in rerun))
+        bulkActions.push(bulkCheckpoint);
       const selection = await vscode.window.showQuickPick(
-        [...groupItems, ...(groupItems.length > 1 && vscode.workspace.isTrusted &&
-          grouped.runs.some(run => run.rerun) ? [bulkRerun] : [])],
+        [...groupItems, ...bulkActions],
         {
           title: "Regression failures",
           matchOnDetail: true,
@@ -2959,7 +3008,7 @@ export function registerWaveCommands(
         },
       );
       if (!selection) return;
-      if ("bulk" in selection) {
+      if ("checkpoints" in selection) {
         const groups = await vscode.window.showQuickPick(groupItems, {
           title: "Choose failure groups to rerun", canPickMany: true,
           matchOnDetail: true, matchOnDescription: true,
@@ -2975,7 +3024,7 @@ export function registerWaveCommands(
           try {
             if (token.isCancellationRequested) return;
             return await regressionRerunTool(dirname(uri.fsPath), {
-              path: uri.fsPath, groups: groups.map(({ group }) => group.key),
+              path: uri.fsPath, groups: groups.map(({ group }) => group.key), checkpoints: selection.checkpoints,
             }, controller.signal, createVerificationBackend);
           } catch (error) {
             if (!controller.signal.aborted) throw error;
@@ -2986,10 +3035,68 @@ export function registerWaveCommands(
         if (!report || !("groups" in report)) return;
         const document = await vscode.workspace.openTextDocument(report.statusFile);
         await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
-        if (!report.cancelled && report.manifest) {
+        if (!report.cancelled) {
           const open = "Open collected regression";
-          if (await vscode.window.showInformationMessage("Regression reruns finished.", open) === open)
+          const inspect = "Inspect rerun results";
+          const restore = "Restore a VCS checkpoint";
+          const checkpoints = report.runs.flatMap(({ run, seed, checkpoint }) => checkpoint?.debugConfiguration ? [{
+            label: run,
+            description: "Seed " + seed + " · Record " + checkpoint.record,
+            detail: checkpoint.timeFs + " fs · Failure at " + checkpoint.failureFs + " fs",
+            configuration: checkpoint.debugConfiguration,
+          }] : []);
+          const action = await vscode.window.showInformationMessage("Regression reruns finished.", inspect,
+            ...(report.manifest ? [open] : []),
+            ...(checkpoints.length ? [restore] : []));
+          if (action === open && report.manifest)
             await vscode.commands.executeCommand("waveWorkbench.regressionTriage", vscode.Uri.file(report.manifest));
+          if (action === inspect) {
+            const selected = await vscode.window.showQuickPick(report.groups.map(group => ({
+              label: group.label,
+              description: group.status === "reproduced" ? "Reproduced"
+                : group.status === "notObserved" ? "Failure absent from rerun"
+                : group.status === "missingRecipe" ? "No rerun recipe" : group.status,
+              detail: group.run && [group.run, group.representativeTimeFs && "Original " + group.representativeTimeFs + " fs",
+                group.rerunFirstTimeFs && "Rerun " + group.rerunFirstTimeFs + " fs"].filter(Boolean).join(" · "),
+              group,
+            })), { title: "Regression rerun results", matchOnDescription: true, matchOnDetail: true });
+            if (!selected) return;
+            const { group } = selected;
+            const choices = [
+              { label: "Original", evidence: group.original, time: group.representativeTimeFs },
+              { label: "Rerun", evidence: group.rerun, time: group.rerunFirstTimeFs },
+            ].flatMap(({ label, evidence, time }) => {
+              if (!evidence) return [];
+              const { file, event, source, project } = evidence;
+              return [
+                { label: label + " failure record", description: file + ":" + event.record,
+                  open: () => openFailureRecords(file, event) },
+                ...(!isFsdb(file) ? [{ label: "Track " + label.toLowerCase() + " log…",
+                  description: "From line " + event.record,
+                  open: () => showLogTrack(vscode, file, event.record) }] : []),
+                ...(source ? [{ label: label + " failure source", description: source.file + ":" + source.line,
+                  open: () => openLine(source.file, source.line) }] : []),
+                ...(project ? [{ label: label + " waveform", description: project,
+                  open: () => openFailureWaveform(project, event, time) }] : []),
+              ];
+            });
+            const run = report.runs.find(run => run.run === group.run);
+            if (run?.statusFile) {
+              const file = run.statusFile;
+              choices.push({ label: "Run report", description: file, open: () => openLine(file, 1) });
+            }
+            if (choices.length) {
+              const choice = await vscode.window.showQuickPick(choices, {
+                title: group.label, matchOnDescription: true,
+              });
+              await choice?.open();
+            }
+          }
+          if (action === restore) {
+            const checkpoint = await vscode.window.showQuickPick(checkpoints, { title: "Restore a VCS checkpoint" });
+            if (checkpoint && !await vscode.debug.startDebugging(undefined, checkpoint.configuration))
+              throw Error("VS Code could not restore the VCS checkpoint.");
+          }
         }
         return;
       }
@@ -3100,9 +3207,10 @@ export function registerWaveCommands(
       const source = failure.failure.physicalSource ?? failure.failure.event.source;
       const choices: {
         label: string; file?: string; line?: number; diff?: true; rerun?: true; checkpoint?: true;
-        vcs?: true; assertionRerun?: true;
+        vcs?: true; assertionRerun?: true; waveAtFailure?: true; evidence?: true; trackLog?: true;
       }[] = [
         ...(failure.run.project ? [{ label: "Open candidate", file: failure.run.project }] : []),
+        ...(failure.run.project ? [{ label: "Open candidate waveform at failure", waveAtFailure: true as const }] : []),
         ...((failure.run.reference ?? result.reference)
           ? [{ label: "Open reference", file: failure.run.reference ?? result.reference }] : []),
         ...(failure.run.comparison
@@ -3115,9 +3223,9 @@ export function registerWaveCommands(
           : []),
         {
           label: "Open failure evidence",
-          file: failure.failure.file,
-          line: failure.failure.event.record,
+          evidence: true,
         },
+        ...(!isFsdb(failure.failure.file) ? [{ label: "Track log from failure…", trackLog: true as const }] : []),
       ];
       const diagnostic = failure.failure.event.diagnostic;
       const assertion = failure.failure.event.kind === "assertion";
@@ -3155,6 +3263,13 @@ export function registerWaveCommands(
         },
       );
       if (!choice) return;
+      if (choice.evidence) return openFailureRecords(failure.failure.file, failure.failure.event);
+      if (choice.trackLog) return showLogTrack(vscode, failure.failure.file, failure.failure.event.record);
+      if (choice.waveAtFailure && failure.run.project) {
+        const { scale } = failure.run;
+        const time = failureTime(failure.failure.event, scale ? femtosecondsPerTick(scale) : undefined);
+        return openFailureWaveform(failure.run.project, failure.failure.event, time?.toString());
+      }
       if (choice.vcs) {
         const details = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: choice.label, cancellable: true },
@@ -3258,29 +3373,8 @@ export function registerWaveCommands(
         await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
         return;
       }
-      if (choice.line !== undefined && isFsdb(choice.file)) {
-        const viewer = await openWaveform(choice.file);
-        const event = failure.failure.event;
-        const end = event.nativeTime?.end;
-        if (viewer && event.kind === "assertion")
-          await revealAssertionAttempt(viewer, event);
-        else if (viewer && end !== undefined && Number.isSafeInteger(Number(end)) &&
-            BigInt(end) >= BigInt(viewer.meta.start) && BigInt(end) <= BigInt(viewer.meta.end))
-          await editWaveView(viewer, { action: "cursor", tick: end, reveal: true }, AbortSignal.timeout(30000));
-        const document = await vscode.workspace.openTextDocument({
-          language: "json",
-          content: JSON.stringify(event, null, 2),
-        });
-        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
-      }
-      else if (choice.line === undefined) await openProject(choice.file);
-      else {
-        const document = await vscode.workspace.openTextDocument(choice.file);
-        const position = new vscode.Position(choice.line - 1, 0);
-        await vscode.window.showTextDocument(document, {
-          selection: new vscode.Range(position, position),
-        });
-      }
+      if (choice.line === undefined) await openProject(choice.file);
+      else await openLine(choice.file, choice.line);
     },
     protocolTransactionTable: async (withVerification?: boolean) => {
       const viewer = getCurrent();

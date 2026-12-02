@@ -96,7 +96,7 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 | Temporal Flow、Trace X 和 Clock Analyzer，`verdi.pdf` 第 733–734、749–753、775–781、1046 页 | Workbench 有按拍、按变化的证据图、首次 X、多信号 X 汇总、按 elaboration 展开时钟域和结构跨域候选。时钟域支持直连、反相、寄存器派生时钟、显式时钟源、简单门控、显式锁存器及直接单比特同步器结构。SDC 已支持绑定命名和派生时钟、标注时钟组及路径例外。双运行支持从选中差异沿有采样证据的扇入回溯。原生 Behavior Trace 逐路径对照、复杂 SDC、通用门控和同步器模板、X 悲观传播识别仍待补。 |
 | 语句列、回退与约束调试，`Verdi_SVTB_Interactive_Debug.pdf` 第 42–43、97–111、130–153 页 | VCS UCLI 可查看线程、栈、局部变量，支持受构建和许可证约束的回退及求解统计。VS Code 同一调试会话已能按时刻、信号事件、源码行和检查点回退。指定对象创建点的回退见批次 329–332。 |
 | SVA、UVM、事务关系，`verdi.pdf` 的 Assertion Tab 和第 1675–1677 页，`UVMDebugUserGuide.pdf` 第 55–76 页，`Verdi_Transaction_and_Protocol_Debug.pdf` 第 12–13、146–147 页 | 已能导入结构化 attempt、原生 FSDB 断言结果、VCS VPI 断言回调、UVM 事务及日志。原生 FSDB 支持读取事务流、属性和显式关系，可跨流导航并按属性关联 AXI/TileLink。Assertion 子序列、接受状态及局部变量，UVM phase、factory 与对象历史待补。 |
-| SmartLog、回归归类和 DUT 根因，`RDA_UserGuide.pdf` 第 18–23、70 页起 | 已可归组并打开失败记录、两侧工程。带比较工程的失败可以自动选择差异并回溯双运行的扇入证据和相关源码改动。自动收集和重跑、失败前生成可恢复检查点、比较两侧 elaboration 及 DUT/TB 归因仍待补。 |
+| SmartLog、回归归类和 DUT 根因，`RDA_UserGuide.pdf` 第 18–23、44–52 页及第 70 页起 | 已可归组并打开失败记录和双运行工程。带比较工程的失败可以自动选择差异并回溯扇入证据和相关源码改动。可批量收集所选失败组的代表运行，并按配方保存和恢复 VCS 检查点。原版 RDA 逐组对照、elaboration 比较和 DUT/TB 归因的剩余范围见后续记录。 |
 
 ### 2026-11-24 复核
 
@@ -10048,6 +10048,39 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1149
 
 - [x] **批量重跑失败组代表。** MCP 的 `wave_regression_rerun` 支持显式选择多个失败组。重复选择只运行一次，未知组在启动任何重跑前报错。VS Code 的回归失败列表提供多选入口，结果可打开本次收集的回归。
-- [ ] **真实重跑与原版对照。** 已用 VCS、Verilator 和 OpenTitan 的日志生成 4 个失败组。仍需在 VS Code 验证组选、重跑与结果打开，并和本机 Verdi RDA 的代表运行及归类结果对照。
+- [x] **真实重跑。** 从 VCS、Verilator 和 OpenTitan 的初始日志得到四个失败组。VS Code 选中 UVM 超时和 SVA 失败，仅启动一个共享的 VCS 代表运行，两组均复现。通过通知打开收集结果，确认列表只显示该次运行的两个失败组。独立运行 Verilator 复现 UVM 文本日志中的超时。
+- [ ] **原版对照。** 本机 Verdi T-2022.06-SP2 按 `RDA_UserGuide.pdf` 第 16–17 页，使用相同日志运行 `autorca -cfg binning.yaml`。Apex/Ultra 许可证签出失败，工具留下空对象报告。原版归类与代表选择仍待对照。
 
 类型检查、构建和空白检查通过。Node 集中回归通过 385 项，失败 0 项，按夹具配置跳过 681 项。同 tick 毛刺、同 ID 插入重试与跨工作树失败归类三项专项回归均通过。证据见 `/tmp/ww-rda-bulk-groups-1149-YrviIB` 的 `regression.log` 和 `triage.ndjson`。
+
+### 长期对齐批次 1150
+
+- [x] **批量结果接入 VCS 调试。** VS Code 可在批量重跑时请求保存检查点。带可启动配置的结果提供恢复入口，可按代表运行、种子和记录选择。恢复配置复用单次重跑的 VCS UCLI 适配器。
+- [x] **检查点恢复及失败时刻对照。** 用原 OpenTitan 仲裁仿真参数保存 370 ns 的检查点，VS Code 恢复后继续运行，在 375 ns 重现 `RoundRobinPointerWins_A`。省略 `+rv32a_random_delay=3` 的对照重跑在 275 ns 首次出现同组断言，报告仍能识别同组复现，同时标记首次失败时刻偏移。两个时刻均以飞秒保存，无可比较时间时保留已有的失败组状态。
+- [ ] **原版与仿真器边界。** 本轮验证的是 VCS 保存的失败前状态。Verilator 样本用日志确认复现结果。本机 RDA 的原版检查点和交互行为仍待在 Apex/Ultra 许可可用时对照。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 386 项，失败 0 项，按夹具配置跳过 680 项。Nova FPnew 双标签录波复验 58 个模块和 10 个时钟源组。证据见 `/tmp/ww-rda-bulk-groups-1149-YrviIB` 的 `desktop/verified.json`、`desktop/checkpoint-verified.json`、`desktop/checkpoint-restored.png`、`timing-shift.ndjson`、`verilator-explicit.ndjson`、`oracle/oracle.log`、`nova.ndjson` 和 `regression-final.log`。
+
+### 长期对齐批次 1151
+
+- [x] **按失败记录定位。** 批量报告保留所选组的原始代表和同一运行首次复现的记录，包括各自的日志、来源和波形工程。VS Code 在重跑完成后可直接打开这些证据，并把波形游标放在所选记录的实际时刻。常规失败详情也提供按失败时刻打开候选波形的入口。
+- [x] **OpenTitan 与 Verdi SmartLog 对照。** 省略延时参数的 VCS 重跑把首次失败从 375 ns 移到 275 ns。VS Code 实测定位到重跑日志第 6 行、`rv32a_atomic_adapter.sv` 第 917 行和波形 275 ns。用同一 VCS 重跑的波形转成 FSDB，按本机 `tcl.pdf` 第 1139、1145、1148–1149 页调用 SmartLog，原版 Tcl 接受日志行和 RTL 行跳转，并在显式同步 nWave 后把游标放到 275000 ps。
+- [ ] **其余 SmartLog 流程。** 本轮核对的是记录、源码和波形定位。Upward Track 的组合过滤与汇总，以及从原版 RDA 分组直接进入 SmartLog 的流程仍待核查。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 386 项，失败 0 项，按夹具配置跳过 680 项。Verilator 重跑记录指向日志第 1 行，Nova FPnew 双标签录波复验两次响应时刻的源码追踪。证据见 `/tmp/ww-rda-evidence-1151-AKJtDZ` 的 `desktop/evidence-verified.json`、`oracle/oracle.log`、`oracle/smartlog.png`、`verilator.ndjson`、`nova.ndjson` 和 `regression.log`。
+
+### 长期对齐批次 1152
+
+- [x] **日志向前追查。** VS Code 可从原始或重跑失败行进入日志搜索，也可从当前文本日志的游标行进入。支持包含任一或全部关键词、排除关键词、变更起点及恢复起点历史。结果按实际行号倒序分页。从多次搜索选出的行可合并到同一摘要，支持删除、复制和回跳。MCP 的 `wave_log_track` 复用相同的文本过滤和分页规则。
+- [x] **桌面和真实日志。** OpenTitan VCS 日志从断言第 6 行开始，组合搜索保留第 6 行。切换起点到第 9 行后搜索断言摘要，合并第 6、9 行并从摘要跳回第 6 行。独立 MCP 在 OpenTitan、Verilator 和 Nova 日志上分别匹配第 8、6 行，第 2、1 行及第 8、7 行。
+- [ ] **原版与输入边界。** 按 `RDA_UserGuide.pdf` 第 19–20 页核对起点、关键词组合和多次搜索摘要。Verdi T-2022.06-SP2 SmartLog 能打开同一 OpenTitan 日志并定位第 9 行，原版 Upward Track 的组合结果尚未取到。当前 Workbench 搜索使用未压缩文本和字面关键词，摘要保留在本次查看期间。RDA 第 135 页的基于 VIP 属性自动收集相关消息仍待核查。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 387 项，失败 0 项，按夹具配置跳过 680 项。证据见 `/tmp/ww-log-track-1152-SR3lE3` 的 `desktop/track-verified.json`、`desktop/summary.png`、`real-log-results.ndjson`、`oracle/smartlog.png` 和 `regression.log`。
+
+### 长期对齐批次 1153
+
+- [x] **错误相关属性消息。** 新增 `wave_log_track` 的 related 模式，从错误锚点向上解析 `NAME(value)` 属性，支持限定属性名，返回共享属性的前序日志行和原始行号。普通关键词搜索仍使用独立路径。
+- [x] **真实格式与 MCP。** 用 OpenTitan 风格的 `SRC(...)`、`ID(...)`、`ADDR(...)` 记录，MCP 从错误行返回同一 `ID/ADDR` 的前序接受消息。单元测试覆盖嵌套括号、限定属性和窗口边界。
+- [ ] **桌面和原版限制。** VS Code 日志菜单已提供 **Collect related attribute messages…**，本轮桌面重启在验证进程退出阶段超时，尚未取得该菜单的稳定桌面证据。Verdi RDA 手册第 135–136 页限定原版自动关联为特定 Synopsys VIP 的属性格式，并受 `TBRCA_ENABLE_MA_UPWARD_TRACK_ANALYSIS=1` 控制。Workbench 当前实现只处理文本日志的 `NAME(value)` 结构，不宣称覆盖原版 VIP 识别器。
+
+类型检查、构建和空白检查通过。Node 集中回归通过 388 项，失败 0 项，按夹具配置跳过 680 项。证据见 `/tmp/ww-log-track-1152-SR3lE3` 的 `related.ndjson`、`real-log-results.ndjson`、`desktop/track-verified.json` 和 `regression-final.log`。

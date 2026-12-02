@@ -67,6 +67,7 @@ import { VcsUcliSession } from "./vcs-ucli";
 import { regressionTriageTool } from "./verification-regression";
 import { importDvsimRegressionTool } from "./regression-dvsim";
 import { regressionRerunTool } from "./regression-rerun";
+import { verificationLogTrackTool } from "./verification-log-track";
 import type { ClipContext, Metadata, WaveState } from "./shared/protocol";
 import { restoreView } from "./view-state";
 import {
@@ -559,6 +560,8 @@ async function main(workspace: string) {
       return importDvsimRegressionTool(workspace, args, signal, createVerificationBackend);
     if (name === "wave_regression_rerun")
       return regressionRerunTool(workspace, args, signal, createVerificationBackend);
+    if (name === "wave_log_track")
+      return verificationLogTrackTool(workspace, args, signal);
     if (name === "wave_vcs_ucli")
       return args.action === "openFailure"
         ? openRegressionVcsFailure(vcsUcli, workspace, args, signal, createVerificationBackend)
