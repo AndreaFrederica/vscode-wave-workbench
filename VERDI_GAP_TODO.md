@@ -8755,3 +8755,122 @@ VIDE Release 构建、Workbench 类型检查和构建通过。141 项定向回�
 证据见 `/tmp/ww-transaction-packed-layout-1005-6UxMrW` 的 `verdi/packed.flt`、`verdi/workbench-final.flt`、`desktop-verified/verified.json`、`verdi-reopen/imported-table.png` 和 `verdi-reopen/imported-relation.png`。
 
 事务表接入后，集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，包含 OpenTitan、Nova 和三项优先缺陷。关系导航器打包接入后，类型检查、构建、两个定向回归和对应桌面测试通过。见 `/tmp/ww-transaction-packed-layout-1005-6UxMrW/regression.log` 与 `/tmp/ww-transaction-packed-layout-1005-6UxMrW/focused-final.log`。
+
+### 长期对齐批次 1006
+
+- [x] **HDL 空白调整后的失败归组。** 已配对的 Verilog 或 SystemVerilog 文件中，归组可识别仅缩进或连续水平空白变化的同一行，也可归并排版不同的同一处源码修改。比较保留分隔符边界、字符串、转义标识符及预处理文本。带续行的文件沿用原文本匹配。
+- [x] **真实模拟器和桌面。** 三次 VCS 运行在 3 ns 报同一断言路径。旧版分成三组，新版将第 7 行和只调整空白的第 8 行归在一起，另一条断言表达式差异保留为独立组。VNC 实测分别打开候选源码第 8 行和第 7 行。Verilator 5.054 重新编译候选后也在 3 ns 报第 8 行。
+- [ ] **剩余覆盖。** 跨行重排和语义等价改写仍待提供更强的对应证据。原生 DUTRCA 此流程仍受已有的 `VERDI-APEX-RT` 许可缺口限制，见批次 994。
+
+证据见 `/tmp/ww-regression-hdl-spacing-1006-BAFyY2` 的 `baseline.json`、`grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-hdl-spacing-1006-BAFyY2/regression.log`。
+
+### 长期对齐批次 1007
+
+- [x] **跨行断言排版后的失败归组。** 在已配对源码的单个修改区内，两侧均为完整且同名的独立 `assert property` 语句时，使用断言名和保留分隔符的语句文本对齐。仅换行映射回基准。相同的表达式改动即使分行也可归组，原始诊断行继续用于源码跳转。
+- [x] **VCS、Verilator 和桌面。** 三次 VCS 运行均在 3 ns 报错，关闭跨行匹配时分成三组，开启后第 7 行和第 8 行的同一处断言修改合组。比较常量不同的记录单独成组。VNC 跳转确认第 8 行和第 7 行。Verilator 5.054 也在候选第 8 行报出同一断言失败。
+- [ ] **剩余覆盖。** 带 action block、预处理、注释或字符串的修改继续按现有文本证据归组。跨修改区和语义等价改写仍待对齐。
+
+证据见 `/tmp/ww-regression-assertion-wrap-1007-WIITEn` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json` 和 `focused.log`。原生 DUTRCA 许可约束见批次 994。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-wrap-1007-WIITEn/regression.log`。
+
+### 长期对齐批次 1008
+
+- [x] **跨修改区的断言移动。** 配对源码中，完整的独立 `assert property` 分别出现在删除和插入区，且标签在两侧各只出现一次时，关联到基准声明。移动前后文本相同可沿用基准位置。断言有改写时，使用基准位置和断言文本差异归组。重复标签沿用各自的修改区证据。
+- [x] **VCS、Verilator 和桌面。** 三次 VCS 运行在 3 ns 报错。关闭移动匹配时分成三组，开启后第 7 行和移到第 20 行的同一处改动合组。比较常量不同的记录单独成组。VNC 验证原始第 7、20 行跳转。Verilator 5.054 也在 3 ns 报第 20 行。
+- [ ] **剩余覆盖。** 同一文件内的重复标签、跨文件移动和语义等价改写仍需额外证据。原生 DUTRCA 的许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-assertion-move-1008-tLQcPY` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-move-1008-tLQcPY/regression.log`。
+
+### 长期对齐批次 1009
+
+- [x] **按模块区分重复断言标签。** 跨修改区移动的候选按模块声明和断言标签对应。两侧各自要求模块名唯一、标签在模块内唯一。注释和字符串内的文本不参与计数。同一模块内存在重复标签时，保留各自的源码修改区证据。
+- [x] **同文件的两个同名断言。** 三次 VCS 运行各在 3 ns 报两条失败。按模块匹配后，移动前第 8 行和移动后第 21 行合为一组。另一个模块实例的三条同名失败独立成组，比较常量不同的失败也单独成组。VNC 验证原始第 8、21 行跳转，Verilator 5.054 在 3 ns 复现第 21 行。
+- [ ] **剩余覆盖。** 同一模块内的生成作用域、跨文件移动和语义等价改写仍需额外证据。原生 DUTRCA 的许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-assertion-scope-1009-YZ700e` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-scope-1009-YZ700e/regression.log`。
+
+### 长期对齐批次 1010
+
+- [x] **命名 generate 内的断言移动。** 配对源码按模块、显式命名生成块和断言标签识别跨修改区移动。运行路径核对生成块名称，同一条源码声明展开为多个下标时，各实例仍沿用完整路径分别归组。
+- [x] **同模块的同名断言。** 三次 VCS 运行在 3 ns 共记录九条失败。开启移动匹配后，从七组收敛到五组。`lane[0]` 和 `lane[1]` 各自归并原始第 9 行和候选第 13 行的同一修改。`sibling` 分支的三条同名失败单独成组，比较常量不同的记录也保留各自的位置。VNC 跳转验证第 9、13 行。Verilator 5.054 在 3 ns 复现第 13 行的 `lane[0]` 失败。
+- [ ] **剩余覆盖。** 隐式和未命名生成作用域、跨文件移动以及语义等价改写仍需额外证据。原生 DUTRCA 的许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-assertion-generate-1010-wls2NY` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-generate-1010-wls2NY/regression.log`。
+
+### 长期对齐批次 1011
+
+- [x] **隐式命名与未命名生成块。** 识别模块内简单 `if` 和 `for` 隐式生成块。命名块沿用源码名。未命名块按同一父作用域内唯一的生成头对应，并核对失败路径中的 `genblkN`。诊断的完整实例路径继续用于归组和源码跳转。
+- [x] **真实模拟器、VIDE 和桌面。** 三次 VCS 运行中，`lane[0]` 和 `lane[1]` 分别归并第 8 行与第 12 行，比较常量不同的记录独立成组。未命名 `genblk2` 的三条记录归在一起，包含移动后的第 18 行。VIDE 的 document symbol 查询分别识别 `lane` 和 `unnamed`。VNC 验证第 8、12 行源码跳转，Verilator 5.054 在 3 ns 复现第 12 行的 `lane[0]` 失败。
+- [ ] **剩余覆盖。** 自动生成的实例路径发生重编号、复杂生成语法、跨文件移动以及语义等价改写仍需额外证据。原生 DUTRCA 许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-implicit-generate-1011-h6OsHI` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`candidate-c/vide-symbols.json`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-implicit-generate-1011-h6OsHI/regression.log`。
+
+### 长期对齐批次 1012
+
+- [x] **未命名生成块重编号。** 基准和候选的源码对应到同一个唯一生成块及断言声明时，失败归组识别 `genblkN` 的数字变化。层次前缀和数组下标参与归组，各失败记录保留实际实例名及源码跳转位置。
+- [x] **同一修改区包含多条源码变更。** 能从插入和删除区提取完整断言，处理 Git 将移动断言和另一条源码改动放到同一区间的情况。该区间内其他行继续使用原行号证据。
+- [x] **真实 VCS 和桌面。** 在目标前加入命名生成块，VCS 将未命名块从 `genblk2` 改为 `genblk3`。三条失败归在一起，分别保留原始第 14、14、21 行及实例名。两个 `lane` 实例仍分别归组。VNC 验证第 21 行跳转。
+- [ ] **剩余覆盖。** 本路径匹配以唯一生成头和可核验的声明位置为依据。复杂生成语法、对应生成头本身改写和跨文件移动仍待补齐。原生 DUTRCA 的许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-renumbered-genblk-1012-B1I4Yt` 的 `grouped-final.json`、`candidate-*/sim.log`、`desktop/verified.json` 和 `focused-final.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-renumbered-genblk-1012-B1I4Yt/regression.log`。
+
+### 长期对齐批次 1013
+
+- [x] **按断言建立跨文件对应。** 回归清单的 `assertionSourcePairs` 可把同一基准源文件的多个断言对应到不同候选文件。匹配核对完整诊断路径、候选行号和两侧源码中的断言声明。失效对应沿用原位置，改写后的断言保留独立的文本差异证据。
+- [x] **文件拆分的 VCS、Verilator 和桌面对照。** 三次 VCS 运行共六条失败。配置对应关系后由四组变成三组。`check_ready` 的三条记录合组，`check_accept` 的原始写法归为两条，改写的一条保留独立组。分页保留各自的文件路径。VNC 验证打开 `check_ready.svh` 第 2 行，Verilator 5.054 在 3 ns 复现 `check_accept.svh` 第 2 行的失败。
+- [ ] **剩余覆盖。** 自动识别跨文件断言移动、宏和 action block、语义等价证明仍待对齐。原生 DUTRCA 的许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-assertion-file-split-1013-oH0enH` 的 `regression.json`、`grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 111 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-file-split-1013-oH0enH/regression-final.log`。
+
+### 长期对齐批次 1014
+
+- [x] **自动识别直接 include 的断言迁移。** 诊断指向新增头文件时，查找源码中的唯一直接包含位置。核对基准修改区、标签、作用域和候选声明，再沿用基准位置归组。显式的 `assertionSourcePairs` 优先。定向测试覆盖同一变化区的两条断言、多个包含位置和过期映射。
+- [x] **真实 VCS 和桌面复验。** 复用批次 1013 的三次 VCS 运行，去掉清单中的手工断言对应。六条记录仍得到三组，改写的 `check_accept` 保持独立。VNC 从 `check_ready` 组打开候选头文件第 2 行。
+- [ ] **剩余覆盖。** 自动识别覆盖直接字面量 `include` 的相对路径。宏展开包含、编译器搜索目录和无包含关系的跨文件迁移仍需编译证据。原生 DUTRCA 许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-include-inference-1014-mtwQKZ` 的 `regression.json`、`grouped.json`、`desktop/verified.json` 和 `focused.log`。模拟器原始产物见批次 1013。
+
+类型检查、构建和空白检查通过。集中回归 111 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-include-inference-1014-mtwQKZ/regression.log`。
+
+### 长期对齐批次 1015
+
+- [x] **按实际编译文件列表解析头文件。** 复用 `traceFilelist` 的工作目录和有序包含目录，支持从独立目录加载的字面量头文件。候选诊断和首个命中的文件一致后，再核对源码变更、作用域及断言声明。定向测试覆盖搜索顺序反转导致的路径冲突。
+- [x] **VCS 与 VNC 对照。** VCS 搜索探针分别命中工作目录和首个 `+incdir+`，后者优先于源码目录中的同名文件。三次 VCS 运行共六条失败，加入文件列表证据后从四组收敛到三组。VNC 从失败组打开 `headers/check_ready.svh` 第 2 行。
+- [ ] **剩余覆盖。** 宏展开的包含目标和历史构建中无法访问的目录仍需编译证据。原生 DUTRCA 的许可限制见批次 994。
+
+证据见 `/tmp/ww-regression-include-search-1015-29CnWN` 的 `regression.json`、`grouped.json`、`candidate-*/sim.log`、`order-probe/sim*.log`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 111 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-include-search-1015-29CnWN/regression.log`。
+
+### 长期对齐批次 1016
+
+- [x] **宏展开的断言 include 迁移。** 复用源码宏解析与编译文件列表，按全局和编译单元定义处理条件分支、对象宏别名和带参数的路径宏。失败归组仍要求展开路径命中诊断文件，并核对断言声明和作用域。
+- [x] **真实 VCS 和桌面。** 三次 VCS 运行共六条失败。对象宏别名展开到 `check_accept.svh`，文件列表的定义启用带参数宏展开到 `check_ready.svh`。归组得到三组，VNC 跳转验证 `headers/check_ready.svh` 第 2 行。
+- [ ] **剩余覆盖。** 其他源文件或头文件向当前文件传递的宏状态仍需按编译输入顺序回放。原生 DUTRCA 许可约束见批次 994。
+
+证据见 `/tmp/ww-regression-include-macros-1016-HemFdv` 的 `regression.json`、`grouped.json`、`candidate-*/sim.log`、`desktop/verified.json` 和 `focused-final.log`。
+
+类型检查、构建和空白检查通过。集中回归 111 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-include-macros-1016-HemFdv/regression.log`。
+
+### 长期对齐批次 1017
+
+- [x] **按编译输入顺序回放宏状态。** 按编译单元依次扫描源文件和实际命中的头文件。同一单元里的先前定义可用于后续 `include`，显式划分的编译单元分别维护宏状态。归组仍要求头文件路径和包含位置唯一，并核对断言标签及作用域。
+- [x] **VCS 和桌面验收。** 三次 VCS 运行在 3 ns 共报六条失败。前一个源文件提供 `check_accept.svh` 的路径宏，先前包含的头文件提供 `check_ready.svh` 的带参数路径宏。归组得到大小为 3、2、1 的三组，VNC 从 `check_ready` 组打开 `headers/check_ready.svh` 第 2 行。
+- [ ] **剩余覆盖。** 无包含关系的跨文件迁移和复杂预处理语法仍需补齐。原生 DUTRCA 的许可约束见批次 994。
+
+类型检查、构建和空白检查通过。定向测试 6 项通过，集中回归 111 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。证据见 `/tmp/ww-regression-include-units-1017-1YeuGZ` 的 `regression.log`、`focused.log`、`grouped.json`、`candidate-*/sim.log`、`probe/sim.log` 和 `desktop/verified.json`。

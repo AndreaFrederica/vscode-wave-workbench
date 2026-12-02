@@ -4,6 +4,7 @@ import { access, readFile, realpath, stat } from "node:fs/promises";
 import type { BigIntStats } from "node:fs";
 import { indexLogLines, logRecordWindows, type LogCheckpoint, type LogWindow } from "./verification-log-index";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { readSimulationFilelist } from "./vide-project-config";
 import {
   readVerificationEvents,
   isVerificationFailure,
@@ -16,9 +17,9 @@ import { parseComparisonOptions, type ComparisonOptions } from "./wave-compare-p
 import { comparisonSettingsFor, nativeReportNeedsSample, type ComparisonResult, type createComparisonRunner } from "./wave-compare-run";
 import type { createComparisonTracer } from "./wave-divergence";
 import type { compareDutBoundary } from "./wave-dut-boundary";
-import { correlateRegressionChanges, gitSourceRenames, mapGitRenameSourceLines,
-  mapRegressionSource, mapRegressionSourceLines, sourceWithinResolved,
-  type SourceFilePair, type SourceRename } from "./regression-source-changes";
+import { correlateRegressionChanges, findIncludedAssertionPair, gitSourceRenames, mapGitRenameSourceLines,
+  mapRegressionSource, mapRegressionSourceLines, readAssertionSourcePair, sourceWithinResolved,
+  type AssertionSourcePair, type SourceFilePair, type SourceRename } from "./regression-source-changes";
 
 const referenceIssues = ["missingReferenceRun", "ambiguousReferenceRun", "unavailableReferenceWaveform"] as const;
 export type RegressionReferenceIssue = typeof referenceIssues[number];
@@ -45,6 +46,7 @@ interface RegressionRun {
   sourceWorkingDirectory?: string;
   sourcePathMappings?: Record<string, string>;
   sourceFilePairs?: SourceFilePair[];
+  assertionSourcePairs?: AssertionSourcePair[];
   traceFilelist?: string;
   rebuildUnavailable?: true;
   vcsDebug?: { program: string; cwd?: string; plusargs?: string[]; reverse?: boolean };
@@ -560,24 +562,46 @@ export async function readRegressionManifest(
       return [resolve(from), file(to)];
     }));
   };
+  const sourceRelativePath = (name: unknown) => {
+    if (typeof name !== "string" || /[\\:\0]/.test(name) ||
+        name.split("/").some(part => !part || part === "." || part === ".."))
+      throw Error("Source file pairs require checkout-relative paths with forward slashes.");
+    return name;
+  };
   const sourceFilePairs = (value: unknown): SourceFilePair[] | undefined => {
     if (value === undefined) return;
     if (!Array.isArray(value)) throw Error("Specify sourceFilePairs as an array of reference and candidate paths.");
-    const path = (name: unknown) => {
-      if (typeof name !== "string" || /[\\:\0]/.test(name) ||
-          name.split("/").some(part => !part || part === "." || part === ".."))
-        throw Error("Source file pairs require checkout-relative paths with forward slashes.");
-      return name;
-    };
     const pairs = value.map((pair) => {
-      const reference = path(pair?.reference);
-      const candidate = path(pair?.candidate);
+      const reference = sourceRelativePath(pair?.reference);
+      const candidate = sourceRelativePath(pair?.candidate);
       if (reference === candidate) throw Error("Source file pairs require distinct paths.");
       return { reference, candidate };
     });
     if (new Set(pairs.map(pair => pair.reference)).size !== pairs.length ||
         new Set(pairs.map(pair => pair.candidate)).size !== pairs.length)
       throw Error("Source file pairs must match each path at most once per side.");
+    return pairs;
+  };
+  const assertionSourcePairs = (value: unknown): AssertionSourcePair[] | undefined => {
+    if (value === undefined) return;
+    if (!Array.isArray(value) || value.length > 512)
+      throw Error("Specify up to 512 assertion source pairs per run.");
+    const point = (entry: unknown) => {
+      const { file, line } = (entry ?? {}) as { file?: unknown; line?: unknown };
+      if (typeof line !== "number" || !Number.isSafeInteger(line) || line < 1)
+        throw Error("Assertion source pairs require a positive declaration line.");
+      return { file: sourceRelativePath(file), line };
+    };
+    const pairs = value.map(pair => {
+      const path = pair?.path;
+      if (typeof path !== "string" || !path || /[\0\r\n]/.test(path))
+        throw Error("Assertion source pairs require the complete recorded assertion path.");
+      return { path, reference: point(pair.reference), candidate: point(pair.candidate) };
+    });
+    for (const side of ["reference", "candidate"] as const) {
+      if (new Set(pairs.map(pair => JSON.stringify([pair.path, pair[side]]))).size !== pairs.length)
+        throw Error("Duplicate assertion source location on the " + side + " side.");
+    }
     return pairs;
   };
   const optionalScope = (value: unknown) => {
@@ -637,6 +661,7 @@ export async function readRegressionManifest(
       sourceWorkingDirectory: optionalFile(data.sourceWorkingDirectory),
       sourcePathMappings: sourceMappings(data.sourcePathMappings),
       sourceFilePairs: sourceFilePairs(data.sourceFilePairs),
+      assertionSourcePairs: assertionSourcePairs(data.assertionSourcePairs),
       traceFilelist: optionalFile(data.traceFilelist),
       rebuildUnavailable: data.rebuildUnavailable,
       vcsDebug: vcsDebug(data.vcsDebug),
@@ -677,20 +702,40 @@ function classifyRegressionFailures(
   operation: AbortSignal,
 ) {
   type SourceKey = string | [string, "reused" | "unmapped"];
-  type SourceIdentity = { path: SourceKey; mapLine?: Awaited<ReturnType<typeof mapRegressionSourceLines>>; local?: string };
+  type SourceIdentity = {
+    path: SourceKey;
+    mapLine?: Awaited<ReturnType<typeof mapRegressionSourceLines>>;
+    local?: string;
+    root?: string;
+    relative?: string;
+  };
   const sourceKeys = new Map<string, SourceIdentity>();
+  const assertionPairs = new Map(run.assertionSourcePairs?.map(pair =>
+    [JSON.stringify([pair.candidate.file, pair.candidate.line, pair.path]), pair]));
+  const verifiedPairs = new Map<AssertionSourcePair, ReturnType<typeof readAssertionSourcePair>>();
+  const inferredPairs = new Map<string, ReturnType<typeof findIncludedAssertionPair>>();
+  let candidateCompilation: ReturnType<typeof readSimulationFilelist> | undefined;
   const canonical = new Map(run.sourceFilePairs?.map(pair => [pair.candidate, pair.reference]));
   const moved = new Set(canonical.values());
   return (event: VerificationEvent, accept: (group: GroupIdentity) => void) => {
     const label = failureLabel(event);
     const severity = event.severity?.replace(/^UVM_/, "");
     const category = event.diagnostic?.type ?? (event.kind === "assertion" ? "assertion" : undefined);
-    const classify = (source?: SourceIdentity) => {
+    const emit = (source?: SourceIdentity, relocation?: Awaited<ReturnType<typeof readAssertionSourcePair>>) => {
       let sourceKey = source?.path;
       let line = event.source?.line;
+      let groupPath = event.path;
       let edit: { fingerprint: string; offset: number } | undefined;
-      if (source?.local && line && line > 0) {
-        const mapped = source.mapLine?.(line);
+      if (relocation) {
+        sourceKey = relocation.file;
+        line = relocation.line;
+        if (relocation.fingerprint) edit = { fingerprint: relocation.fingerprint, offset: 0 };
+      } else if (source?.local && line && line > 0) {
+        const mapped = source.mapLine?.(line, event.kind === "assertion" ? event.path : undefined);
+        if (mapped !== undefined && event.kind === "assertion") {
+          const referenceLine = typeof mapped === "number" ? mapped : mapped.referenceStart;
+          groupPath = source.mapLine?.assertionGroupPath(line, referenceLine, event.path) ?? event.path;
+        }
         if (mapped === undefined) sourceKey = [source.local, "unmapped"];
         else if (typeof mapped === "number") line = mapped;
         else {
@@ -698,10 +743,43 @@ function classifyRegressionFailures(
           edit = { fingerprint: mapped.fingerprint, offset: mapped.offset };
         }
       }
-      const key = JSON.stringify([event.kind, event.path, event.result ?? severity, label, sourceKey, line,
+      const key = JSON.stringify([event.kind, groupPath, event.result ?? severity,
+        event.kind === "assertion" ? groupPath : label, sourceKey, line,
         ...(edit ? [edit] : [])]);
-      const editedSource = edit && event.source && { run: run.name, ...event.source };
+      const editedSource = (edit || relocation) && event.source && { run: run.name, ...event.source };
       accept({ key, label, category, ...(editedSource && { editedSource }) });
+    };
+    const classify = (source?: SourceIdentity) => {
+      const line = event.source?.line;
+      if (event.kind !== "assertion" || !source?.root || !referenceRoot || !source.relative || !line) return emit(source);
+      const key = JSON.stringify([source.relative, line, event.path]);
+      const pair = assertionPairs.get(key);
+      const roots = { reference: referenceRoot, candidate: source.root };
+      if (pair) {
+        let verified = verifiedPairs.get(pair);
+        if (!verified) {
+          verified = readAssertionSourcePair(roots, pair, operation);
+          verifiedPairs.set(pair, verified);
+        }
+        return verified.then(relocation => emit(source, relocation));
+      }
+      if (source.mapLine || canonical.has(source.relative) || !/\.(?:svh|vh)$/i.test(source.relative))
+        return emit(source);
+      let inferred = inferredPairs.get(key);
+      if (!inferred) {
+        const file = source.relative;
+        const compilation = run.traceFilelist;
+        if (compilation) {
+          candidateCompilation ??= readSimulationFilelist(compilation,
+            run.sourceWorkingDirectory ?? dirname(compilation));
+          inferred = candidateCompilation.then(
+            manifest => findIncludedAssertionPair(roots, file, line, event.path, operation, manifest),
+            () => findIncludedAssertionPair(roots, file, line, event.path, operation),
+          );
+        } else inferred = findIncludedAssertionPair(roots, file, line, event.path, operation);
+        inferredPairs.set(key, inferred);
+      }
+      return inferred.then(relocation => emit(source, relocation));
     };
     const filename = event.source?.file;
     if (filename === undefined) return classify();
@@ -724,7 +802,7 @@ function classifyRegressionFailures(
       const path: SourceKey = paired || (within
         ? moved.has(within) ? [within, "reused"] : within
         : run.sourceWorkingDirectory ? absolute : filename);
-      const sourceKey: SourceIdentity = { path };
+      const sourceKey: SourceIdentity = { path, root: sourceRoot, relative: within || undefined };
       if (within && referenceRoot && (paired || !moved.has(within))) {
         const mapLine = await mapRegressionSourceLines({
           reference: resolve(referenceRoot, paired ?? within), candidate: absolute,
@@ -742,7 +820,7 @@ function classifyRegressionFailures(
         }
       }
       sourceKeys.set(filename, sourceKey);
-      classify(sourceKey);
+      return classify(sourceKey);
     })();
   };
 }
@@ -838,7 +916,7 @@ async function scanRegression(
       const referenceRoot = run.referenceSourceRoot ??
         (reference === manifest.reference ? manifest.referenceSourceRoot : undefined) ??
         (referenceDirectory && (await findWorktree(referenceDirectory) ??
-          (run.sourceFilePairs?.length ? referenceDirectory : undefined)));
+          (run.sourceFilePairs?.length || run.assertionSourcePairs?.length ? referenceDirectory : undefined)));
       const result = await visitRun(run, eventsFile,
         classifyRegressionFailures(run, eventsFile, findWorktree, referenceRoot, findRenames, operation),
         (visitFailure, signal = operation, assertionRecords, textWindow) => readVerificationEvents(eventsFile, {

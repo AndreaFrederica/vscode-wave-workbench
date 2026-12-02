@@ -5472,15 +5472,22 @@ test("regression groups identical assertion edits across shifts and separates di
   const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-edited-lines-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const variants = [
-    ["reference", "", "a", 3],
-    ["first", "", "b", 3],
-    ["different", "", "c", 3],
-    ["shifted", "// archive header\n", "b", 4],
+    ["reference", "", "  check: assert property (a);", 3],
+    ["first", "", "  check: assert property (b);", 3],
+    ["different", "", "  check: assert property (c);", 3],
+    ["shifted", "// archive header\n", "\tcheck:  assert property\n    (b);  ", 5],
+    ["reference-spacing", "", "\tcheck:  assert property\n    (a);  ", 4],
+    ["moved-and-edited", "", "  check: assert property\n    (b);", 7, true],
+    ["moved-reference", "", "  check: assert property (a);", 6, true],
+    ["string-one", "", '  check: assert property (a) else $error("a b");', 3],
+    ["string-two", "", '  check: assert property (a) else $error("a  b");', 3],
   ];
-  for (const [name, header, expression, line] of variants) {
+  for (const [name, header, statement, line, moved] of variants) {
     await mkdir(path.join(directory, name));
     const file = path.join(directory, name, "tb.sv");
-    await writeFile(file, header + "module tb;\n  logic a, b, c;\n  check: assert property (" + expression + ");\nendmodule\n");
+    const context = "  initial begin\n    a = 0;\n  end\n";
+    await writeFile(file, header + "module tb;\n  logic a, b, c;\n" +
+      (moved ? context + statement + "\n" : statement + "\n" + context) + "endmodule\n");
     await writeFile(path.join(directory, name + ".log"), JSON.stringify({
       kind: "assertion", path: "tb.check", result: "fail", attempt: "attempt",
       source: { file, line }, tick: "2", endTick: "2",
@@ -5492,12 +5499,141 @@ test("regression groups identical assertion edits across shifts and separates di
     runs: variants.map(([name], seed) => ({ name, seed: String(seed), sourceRoot: name, events: name + ".log" })),
   }));
   const summary = await summarizeVerificationRegression(filename, operation());
-  assert.deepEqual(summary.groups.map(group => group.failureCount), [2, 1, 1]);
-  assert.equal(summary.groups[0].editedSource.run, "first");
+  assert.deepEqual(summary.groups.map(group => group.failureCount), [3, 3, 1, 1, 1]);
+  assert.equal(summary.groups[1].editedSource.run, "first");
   const full = await triageVerificationRegression(filename, operation());
-  assert.deepEqual(full.groups.map(g => g.failures.map(f => f.run)), [["first", "shifted"], ["reference"], ["different"]]);
-  const index = await indexVerificationRegressionGroup(filename, summary.groups[0].key, operation());
-  assert.deepEqual((await index.page(0, 2, operation())).map(f => f.event.source.line), [3, 4]);
+  assert.deepEqual(full.groups.map(g => g.failures.map(f => f.run)),
+    [["reference", "reference-spacing", "moved-reference"], ["first", "shifted", "moved-and-edited"],
+      ["different"], ["string-one"], ["string-two"]]);
+  const index = await indexVerificationRegressionGroup(filename, summary.groups[1].key, operation());
+  assert.deepEqual((await index.page(0, 3, operation())).map(f => f.event.source.line), [3, 5, 7]);
+  const { mapRegressionSourceLines } = require("../dist/regression-source-changes");
+  const reference = path.join(directory, "reference", "tb.sv");
+  const moved = path.join(directory, "moved-and-edited", "tb.sv");
+  const sibling = "module sibling;\n  check: assert property (a);\nendmodule\n";
+  for (const file of [reference, moved])
+    await writeFile(file, await readFile(file, "utf8") + sibling);
+  const scoped = await mapRegressionSourceLines({ reference, candidate: moved }, operation());
+  assert.equal(scoped(7, "tb.check").referenceStart, 3);
+  const duplicate = "  if (1) begin : nested\n    check: assert property (a);\n  end\n";
+  for (const file of [reference, moved]) {
+    const source = await readFile(file, "utf8");
+    await writeFile(file, source.replace("endmodule\n", duplicate + "endmodule\n"));
+  }
+  const implicit = await mapRegressionSourceLines({ reference, candidate: moved }, operation());
+  assert.equal(implicit(7, "tb.check").referenceStart, 3);
+
+  const block = "    initial begin\n      a = 0;\n    end\n";
+  const prefix = "module tb;\n  logic a, b;\n  generate\n    if (1) begin : lane\n";
+  const suffix = "    end\n    if (1) begin : sibling\n      check: assert property (a);\n    end\n  endgenerate\nendmodule\n";
+  await writeFile(reference, prefix + "      check: assert property (a);\n" + block + suffix);
+  await writeFile(moved, prefix + block + "      check: assert property\n        (b);\n" + suffix);
+  const generated = await mapRegressionSourceLines({ reference, candidate: moved }, operation());
+  assert.equal(generated(8, "tb.lane.check").referenceStart, 5);
+  assert.equal(generated(8, "tb.lane[3].check").referenceStart, 5);
+  assert.notEqual(generated(8, "tb.sibling.check").referenceStart, 5);
+  for (const file of [reference, moved]) {
+    const text = await readFile(file, "utf8");
+    await writeFile(file, text.replace("  generate\n", "").replace("  endgenerate\n", "").replace("begin : lane", "begin"));
+  }
+  const unnamed = await mapRegressionSourceLines({ reference, candidate: moved }, operation());
+  assert.equal(unnamed(7, "tb.genblk1.check").referenceStart, 4);
+  assert.notEqual(unnamed(7, "tb.sibling.check").referenceStart, 4);
+  assert.equal(unnamed.assertionGroupPath(7, 4, "tb.genblk3[2].check"), "tb.genblk[2].check");
+  assert.equal(unnamed.assertionGroupPath(6, 4, "tb.genblk3[2].check"), undefined);
+  assert.equal(unnamed.assertionGroupPath(7, 4, "tb.sibling.check"), undefined);
+});
+
+test("regression pairs individual assertions after one source file splits into two", async t => {
+  const { indexVerificationRegressionGroup, summarizeVerificationRegression } =
+    require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-assertion-pairs-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const left = path.join(directory, "left");
+  const right = path.join(directory, "right");
+  await Promise.all([mkdir(left), mkdir(right)]);
+  const labels = ["check_a", "check_b"];
+  const statement = label => label + ": assert property (ready);\n";
+  await writeFile(path.join(left, "tb.sv"), "module tb;\n" + labels.map(statement).join("") + "endmodule\n");
+  await writeFile(path.join(right, "tb.sv"), "module tb;\n" +
+    labels.map(label => '`include "' + label + '.svh"\n').join("") + "endmodule\n");
+  for (const label of labels) await writeFile(path.join(right, label + ".svh"), statement(label));
+  const pairs = labels.map((label, index) => ({
+    path: "tb." + label,
+    reference: { file: "tb.sv", line: index + 2 },
+    candidate: { file: label + ".svh", line: 1 },
+  }));
+  for (const side of ["reference", "candidate"]) {
+    const root = side === "reference" ? left : right;
+    const records = pairs.map(pair => JSON.stringify({
+      kind: "assertion", path: pair.path, result: "fail", attempt: pair.path, tick: "2", endTick: "2",
+      source: { file: path.join(root, pair[side].file), line: pair[side].line },
+    }));
+    await writeFile(path.join(directory, side + ".log"), records.join("\n") + "\n");
+  }
+  const manifest = path.join(directory, "regression.json");
+  await writeFile(manifest, JSON.stringify({ version: 1, referenceSourceRoot: "left", runs: [
+    { name: "left", seed: "1", sourceRoot: "left", events: "reference.log" },
+    { name: "right", seed: "2", sourceRoot: "right", events: "candidate.log", assertionSourcePairs: pairs },
+  ] }));
+  const summary = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(summary.groups.map(group => group.failureCount), [2, 2]);
+  const result = await indexVerificationRegressionGroup(manifest, summary.groups[1].key, operation());
+  assert.deepEqual((await result.page(0, 2, operation())).map(row => row.event.source.file),
+    [path.join(left, "tb.sv"), path.join(right, "check_b.svh")]);
+  const automatic = JSON.parse(await readFile(manifest, "utf8"));
+  delete automatic.runs[1].assertionSourcePairs;
+  await writeFile(manifest, JSON.stringify(automatic));
+  const inferred = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(inferred.groups, summary.groups);
+  const conflicting = path.join(right, "alternate.sv");
+  await writeFile(conflicting, 'module alternate;\n`include "check_b.svh"\nendmodule\n');
+  const ambiguous = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(ambiguous.groups.map(group => group.failureCount), [2, 1, 1]);
+  await rm(conflicting);
+  await writeFile(path.join(right, "check_b.svh"), statement("different"));
+  const stale = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(stale.groups.map(group => group.failureCount), [2, 1, 1]);
+  await rm(path.join(right, "check_b.svh"));
+  for (const folder of ["active", "shadow"]) {
+    await mkdir(path.join(right, folder));
+    await writeFile(path.join(right, folder, "check_b.svh"), statement("check_b"));
+  }
+  const candidateLog = path.join(directory, "candidate.log");
+  await writeFile(candidateLog, (await readFile(candidateLog, "utf8"))
+    .replace(path.join(right, "check_b.svh"), path.join(right, "active", "check_b.svh")));
+  automatic.runs[1].traceFilelist = "right/sources.f";
+  await writeFile(manifest, JSON.stringify(automatic));
+  const filelist = path.join(right, "sources.f");
+  await writeFile(filelist, "+incdir+active+shadow\ntb.sv\n");
+  const compiled = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(compiled.groups.map(group => group.failureCount), [2, 2]);
+  await writeFile(filelist, "+incdir+shadow+active\ntb.sv\n");
+  const wrongOrder = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(wrongOrder.groups.map(group => group.failureCount), [2, 1, 1]);
+  await writeFile(filelist, "+define+USE_SPLIT_HEADER\n+incdir+active+shadow\ntb.sv\n");
+  await writeFile(path.join(right, "tb.sv"), [
+    "module tb;",
+    '`include "check_a.svh"',
+    '`define MAKE_HEADER(NAME) `"NAME.svh`"',
+    "`ifdef USE_SPLIT_HEADER",
+    "`include `MAKE_HEADER(check_b)",
+    "`else",
+    '`include "check_b.svh"',
+    "`endif",
+    "endmodule",
+    "",
+  ].join("\n"));
+  const preprocessed = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(preprocessed.groups, summary.groups);
+  await writeFile(path.join(right, "prefix.sv"), '`define SPLIT_MACROS "macros.svh"\n');
+  await writeFile(path.join(right, "active", "macros.svh"), '`define MAKE_HEADER(NAME) `"NAME.svh`"\n');
+  const fileWithIncludes = path.join(right, "tb.sv");
+  await writeFile(fileWithIncludes, (await readFile(fileWithIncludes, "utf8"))
+    .replace('`define MAKE_HEADER(NAME) `"NAME.svh`"', "`include `SPLIT_MACROS"));
+  await writeFile(filelist, "+define+USE_SPLIT_HEADER\n+incdir+active+shadow\nprefix.sv\ntb.sv\n");
+  const compiledMacros = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(compiledMacros.groups, summary.groups);
 });
 
 test("regression remaps archived compiler paths for both failure groups and RTL evidence", async t => {

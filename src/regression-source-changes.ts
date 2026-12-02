@@ -2,11 +2,13 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { DivergenceSource } from "./wave-divergence";
+import type { SimulationManifest } from "./vide-project-config";
+import { compiledHdlIncludes } from "./verification-uvm-history";
 
 type Side = DivergenceSource["side"];
 type Files = Record<Side, string>;
@@ -15,6 +17,7 @@ type Hunk = Record<Side, Span>;
 type FileChange = "added" | "deleted";
 type FileHunk = { hunk: Hunk; fingerprint: string; fileChange?: FileChange };
 export type SourceFilePair = Record<Side, string>;
+export type AssertionSourcePair = Record<Side, { file: string; line: number }> & { path: string };
 export type SourceRename = SourceFilePair & ({ similarity: number; configured?: never } | { configured: true });
 type SourceMatch = FileHunk & { file: string; paths: Files; rename?: SourceRename; evidence: DivergenceSource[] };
 type SourceFile = { file: string; paths: Files; locations: DivergenceSource[]; reference?: string; candidate?: string };
@@ -167,31 +170,368 @@ async function sourceFiles(paths: Files) {
   return info.every(entry => entry.isFile() && entry.size <= sourceFileLimit);
 }
 
+function hdlSpacingKey(line: string) {
+  // Preserve quoted text, escaped identifiers, and preprocessor lines verbatim.
+  return /["\\`]/.test(line) ? line : line.replace(/^[ \t]+|[ \t]+$/g, "").replace(/[ \t]+/g, " ");
+}
+
+function standaloneAssertion(lines: string[]) {
+  const text = lines.join(" ").trim().replace(/[ \t]+/g, " ");
+  const match = /^([a-zA-Z_][\w$]*): assert property (\([^;]*\));$/.exec(text);
+  if (!match || /["\\`]|\/\/|\/\*/.test(text)) return;
+  let depth = 0;
+  const expression = match[2];
+  for (let index = 0; index < expression.length; index++) {
+    if (expression[index] === "(") depth++;
+    if (expression[index] === ")") {
+      depth--;
+      if (depth === 0 && index !== expression.length - 1) return;
+    }
+  }
+  if (depth === 0) return { name: match[1], text };
+}
+
+function assertionsInSpan(source: string[], span: Span) {
+  const assertions: { assertion: NonNullable<ReturnType<typeof standaloneAssertion>>; span: Span }[] = [];
+  for (let index = 0; index < source.length; index++) {
+    if (!/^\s*[a-zA-Z_][\w$]*\s*:\s*assert\s+property\b/.test(source[index])) continue;
+    const start = index;
+    while (index + 1 < source.length && !source[index].includes(";")) index++;
+    const statement = standaloneAssertion(source.slice(start, index + 1));
+    if (statement) assertions.push({ assertion: statement, span: { start: span.start + start, count: index - start + 1 } });
+  }
+  return assertions;
+}
+
+function assertionFingerprint(reference: string, candidate: string) {
+  return reference === candidate ? undefined :
+    createHash("sha256").update(JSON.stringify([reference, candidate])).digest("hex");
+}
+
+export async function readAssertionSourcePair(roots: Files, pair: AssertionSourcePair, signal: AbortSignal) {
+  const files = { reference: resolve(roots.reference, pair.reference.file),
+    candidate: resolve(roots.candidate, pair.candidate.file) };
+  try {
+    if (!await sourceFiles(files)) return;
+    const read = async (side: Side) => {
+      const content = await readFile(files[side], { signal, encoding: "utf8" });
+      if (/\\\r?\n|\uFFFD/.test(content)) return;
+      const label = pair.path.split(".").at(-1);
+      const { line } = pair[side];
+      const lines = content.split(/\r?\n/);
+      const first = lines[line - 1];
+      if (!first || !/^\s*[a-zA-Z_][\w$]*\s*:\s*assert\s+property\b/.test(first)) return;
+      let end = line;
+      while (end < lines.length && !lines[end - 1].includes(";")) end++;
+      const assertion = standaloneAssertion(lines.slice(line - 1, end));
+      if (assertion?.name === label) return assertion;
+    };
+    const [reference, candidate] = await Promise.all([read("reference"), read("candidate")]);
+    if (reference && candidate)
+      return { file: pair.reference.file, line: pair.reference.line,
+        fingerprint: assertionFingerprint(reference.text, candidate.text) };
+  } catch {
+    signal.throwIfAborted();
+  }
+}
+
+export async function findIncludedAssertionPair(
+  roots: Files, file: string, line: number, path: string, signal: AbortSignal,
+  compilation?: SimulationManifest,
+) {
+  const budget = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+  const label = path.split(".").at(-1);
+  const header = resolve(roots.candidate, file);
+  const physicalHeader = await realpath(header).catch(() => header);
+  const includePattern = /^[ \t]*`include[ \t]+"([^"\r\n]+)"[ \t]*$/gm;
+  const resolveInclude = async (argument: string, directories: readonly string[]) => {
+    for (const directory of new Set(directories)) {
+      budget.throwIfAborted();
+      const target = resolve(directory, argument);
+      const information = await stat(target).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+        return undefined;
+      });
+      if (information?.isFile()) return await realpath(target);
+    }
+  };
+  const read = async (candidate: string) => {
+    const info = await stat(candidate);
+    if (!info.isFile() || info.size > sourceFileLimit) return;
+    return readFile(candidate, { encoding: "utf8", signal: budget });
+  };
+  async function* archivedIncludes() {
+    const directories = [roots.candidate];
+    for (const directory of directories) {
+      budget.throwIfAborted();
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        budget.throwIfAborted();
+        const candidate = resolve(directory, entry.name);
+        if (entry.isDirectory() && entry.name !== ".git") {
+          directories.push(candidate);
+          continue;
+        }
+        if (!entry.isFile() || !/\.(?:svh?|vh?)$/i.test(entry.name) || candidate === header) continue;
+        const content = await read(candidate);
+        if (content === undefined) continue;
+        const code = content.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\[^\r\n])*"/g,
+          fragment => fragment.startsWith('"') ? fragment : fragment.replace(/[^\r\n]/g, " "));
+        for (const match of code.matchAll(includePattern)) {
+          if (resolve(directory, match[1]) === header)
+            yield { parent: candidate, offset: match.index };
+        }
+      }
+    }
+  }
+  try {
+    let matches: AsyncIterable<{ parent: string; offset: number }> | { parent: string; offset: number }[];
+    if (compilation) {
+      const units = (compilation.compilationUnits ?? [compilation.sources.map(({ path }) => path)]).map((files, index) => ({
+        files,
+        defines: [...compilation.defines, ...(compilation.compilationUnitOptions?.[index]?.defines ?? [])],
+        includeDirectories: [compilation.workingDirectory, ...compilation.includeDirectories,
+          ...(compilation.compilationUnitOptions?.[index]?.include_dirs ?? [])],
+      }));
+      const includes = await compiledHdlIncludes(units, read, resolveInclude, budget);
+      if (!includes) return;
+      matches = includes.filter(include => include.child === physicalHeader);
+    } else matches = archivedIncludes();
+    let match: { parent: string; offset: number } | undefined;
+    for await (const candidate of matches) {
+      if (match) return;
+      match = candidate;
+    }
+    if (!match || !label) return;
+    const { parent: candidate, offset } = match;
+    const parent = sourceWithin(roots.candidate, candidate);
+    if (!parent) return;
+    const reference = resolve(roots.reference, parent);
+    const referenceText = await read(reference);
+    const candidateText = await read(candidate);
+    if (referenceText === undefined || candidateText === undefined) return;
+    const before = referenceText.split(/\r?\n/);
+    const includeLine = candidateText.slice(0, offset).split("\n").length;
+    const changes = await diffLines({ reference, candidate }, budget);
+    const replacement = changes.find(({ hunk }) => includeLine >= hunk.candidate.start &&
+      includeLine < hunk.candidate.start + hunk.candidate.count);
+    if (!replacement) return;
+    const span = replacement.hunk.reference;
+    const declarations = assertionsInSpan(before.slice(span.start - 1, span.start - 1 + span.count), span)
+      .filter(({ assertion }) => assertion.name === label);
+    if (declarations.length !== 1) return;
+    const declaration = declarations[0];
+    const scope = assertionScopes(referenceText)?.(declaration.span.start, label, true);
+    const parentLines = candidateText.split(/\r?\n/);
+    parentLines[includeLine - 1] = declaration.assertion.text;
+    const candidateScope = assertionScopes(parentLines.join("\n"))?.(includeLine, label, true);
+    if (!scope || !candidateScope || JSON.stringify(scope) !== JSON.stringify(candidateScope) ||
+      !assertionPathInScope(path.split("."), scope.slice(1))) return;
+    return await readAssertionSourcePair(roots, {
+      path, reference: { file: parent, line: declaration.span.start }, candidate: { file, line },
+    }, budget);
+  } catch {
+    signal.throwIfAborted();
+  }
+}
+
+function assertionScopes(text: string) {
+  // Keep line numbers while excluding keywords and labels inside comments or strings.
+  const source = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\[^\r\n])*"|\\[^\s]+/g,
+    fragment => fragment.replace(/[^\r\n]/g, " "));
+  type Scope = { path: string[]; labels: Map<string, number>; declarations: Map<string, number> };
+  const lines: (Scope | undefined)[] = [undefined];
+  const scopeCounts = new Map<string, number>();
+  const blocks: (Scope | undefined)[] = [];
+  let module: Scope | undefined;
+  let generate = false;
+  let procedure = false;
+  let subprogram = false;
+  const addScope = (path: string[]) => {
+    const key = JSON.stringify(path);
+    scopeCounts.set(key, (scopeCounts.get(key) ?? 0) + 1);
+    return { path, labels: new Map<string, number>(), declarations: new Map<string, number>() };
+  };
+  for (const line of source.split(/\r?\n/)) {
+    if (/^\s*(?:module|macromodule)\b/.test(line)) {
+      const name = /^\s*(?:module|macromodule)\s+(?:(?:automatic|static)\s+)?([a-zA-Z_][\w$]*)/.exec(line)?.[1];
+      if (!name || module) return;
+      module = addScope([name]);
+    } else if (/^\s*endmodule\b/.test(line)) {
+      if (!module || generate || blocks.length) return;
+      module = undefined;
+    }
+    if (/^\s*(?:initial|final|always(?:_comb|_ff|_latch)?)\b/.test(line))
+      procedure = true;
+    if (/^\s*(?:function|task)\b/.test(line)) subprogram = true;
+    if (/^\s*(?:endfunction|endtask)\b/.test(line)) subprogram = false;
+    let scope = blocks.length ? blocks.at(-1) : module;
+    for (const token of line.matchAll(/(?<![\w$`])(endgenerate|generate|end|begin)(?![\w$])(?:\s*:\s*([a-zA-Z_][\w$]*))?/g)) {
+      const [, keyword, name] = token;
+      if (keyword === "generate") {
+        if (!module || generate) return;
+        generate = true;
+      } else if (keyword === "endgenerate") {
+        if (!generate || blocks.length) return;
+        generate = false;
+      } else if (module && keyword === "begin") {
+        const header = line.slice(0, token.index).trim().replace(/[ \t]+/g, " ");
+        const conditional = /^(?:if|for)\s*\(.+\)$/.test(header);
+        const generated = !procedure && !subprogram && (generate || conditional);
+        // The simulator assigns genblkN. Match unnamed blocks by their unique
+        // source header and verify the generated suffix in the diagnostic.
+        const part = name ?? (conditional && !/[`\\]/.test(header) ? "@" + header : undefined);
+        scope = scope && generated && part ? addScope([...scope.path, part]) : undefined;
+        blocks.push(scope);
+        procedure = false;
+      } else if (module && keyword === "end") {
+        if (!blocks.length) return;
+        blocks.pop();
+        scope = blocks.length ? blocks.at(-1) : module;
+      }
+    }
+    if (procedure && /;\s*$/.test(line)) procedure = false;
+    if (scope) {
+      for (const [, label] of line.matchAll(/\b([a-zA-Z_][\w$]*)\s*:(?!:)/g))
+        scope.labels.set(label, (scope.labels.get(label) ?? 0) + 1);
+      const declaration = /^\s*([a-zA-Z_][\w$]*)\s*:\s*assert\s+property\b/.exec(line);
+      if (declaration) scope.declarations.set(declaration[1], lines.length);
+    }
+    lines.push(scope);
+  }
+  if (module || generate) return;
+  return (line: number, name: string, requireDeclaration = false) => {
+    const scope = lines[line];
+    if (scope && (!requireDeclaration || scope.declarations.get(name) === line) &&
+      scope.labels.get(name) === 1 && scope.path.every((_, index) =>
+      scopeCounts.get(JSON.stringify(scope.path.slice(0, index + 1))) === 1))
+      return scope.path;
+  };
+}
+
+function assertionPathInScope(path: string[], scope: string[]) {
+  return scope.every((part, index) => {
+    const component = path.at(index - scope.length - 1);
+    const name = component?.replace(/\[-?\d+\]$/, "");
+    return part.startsWith("@") ? name !== undefined && /^genblk\d+$/.test(name) : name === part;
+  });
+}
+
 export async function mapRegressionSourceLines(paths: Files, signal: AbortSignal) {
   try {
     const [reference, candidate] = await Promise.all([realpath(paths.reference), realpath(paths.candidate)]);
     if (!await sourceFiles({ reference, candidate })) return;
     const [left, right] = await Promise.all([readFile(reference, { signal }), readFile(candidate, { signal })]);
-    const changes = left.equals(right) ? [] : await diffLines({ reference, candidate }, signal);
+    let changes = left.equals(right) ? [] : await diffLines({ reference, candidate }, signal);
+    const assertions = new Map<Hunk, { name: string; referenceStart: number; candidate: Span; fingerprint?: string; scope?: string[] }[]>();
+    const hdl = /\.(?:svh?|vh?)$/i;
+    const referenceText = hdl.test(paths.reference) ? left.toString("utf8") : undefined;
+    const candidateText = hdl.test(paths.candidate) ? right.toString("utf8") : undefined;
+    let scopes: { reference: ReturnType<typeof assertionScopes>; candidate: ReturnType<typeof assertionScopes> } | undefined;
+    const getScopes = () => {
+      if (scopes) return scopes;
+      if (referenceText === undefined || candidateText === undefined ||
+        /\\\r?\n|\uFFFD/.test(referenceText) || /\\\r?\n|\uFFFD/.test(candidateText)) return;
+      return scopes = {
+        reference: assertionScopes(referenceText),
+        candidate: assertionScopes(candidateText),
+      };
+    };
+    if (changes.length && referenceText !== undefined && candidateText !== undefined) {
+      // A continued string or macro can make spacing on the next line significant.
+      if (!/\\\r?\n|\uFFFD/.test(referenceText) && !/\\\r?\n|\uFFFD/.test(candidateText)) {
+        const referenceSource = referenceText.split(/\r?\n/);
+        const candidateSource = candidateText.split(/\r?\n/);
+        type Assertion = NonNullable<ReturnType<typeof standaloneAssertion>>;
+        const removed: { assertion: Assertion; span: Span }[] = [];
+        const inserted: { assertion: Assertion; span: Span; hunk: Hunk }[] = [];
+        const pair = (
+          reference: Assertion, candidate: Assertion, hunk: Hunk, referenceStart: number,
+          candidateSpan: Span, scope?: string[],
+        ) => {
+          const fingerprint = assertionFingerprint(reference.text, candidate.text);
+          const entries = assertions.get(hunk) ?? [];
+          entries.push({ name: candidate.name, referenceStart, candidate: candidateSpan, fingerprint, scope });
+          assertions.set(hunk, entries);
+        };
+        changes = changes.flatMap(change => {
+          const { hunk } = change;
+          const normalize = (source: string[], span: Span) => span.count
+            ? source.slice(span.start - 1, span.start - 1 + span.count).map(hdlSpacingKey)
+            : [];
+          const before = normalize(referenceSource, hunk.reference);
+          const after = normalize(candidateSource, hunk.candidate);
+          if (before.length === after.length && before.every((line, index) => line === after[index])) return [];
+          const referenceAssertion = standaloneAssertion(before);
+          const candidateAssertion = standaloneAssertion(after);
+          if (referenceAssertion && candidateAssertion?.name === referenceAssertion.name)
+            pair(referenceAssertion, candidateAssertion, hunk, hunk.reference.start, hunk.candidate);
+          else if (hunk.candidate.count === 0)
+            removed.push(...assertionsInSpan(before, hunk.reference));
+          else if (hunk.reference.count === 0)
+            inserted.push(...assertionsInSpan(after, hunk.candidate).map(entry => ({ ...entry, hunk })));
+          const fingerprint = createHash("sha256").update(JSON.stringify([before, after])).digest("hex");
+          return [{ ...change, fingerprint }];
+        });
+        if (removed.length && inserted.length) {
+          const pairScopes = getScopes();
+          const deletedByScope = new Map<string, (typeof removed)[number]>();
+          for (const entry of removed) {
+            const { name } = entry.assertion;
+            const scope = pairScopes?.reference?.(entry.span.start, name, true);
+            if (scope) deletedByScope.set(JSON.stringify([scope, name]), entry);
+          }
+          for (const added of inserted) {
+            const { name } = added.assertion;
+            const scope = pairScopes?.candidate?.(added.span.start, name, true);
+            const deleted = scope && deletedByScope.get(JSON.stringify([scope, name]));
+            if (deleted && scope)
+              pair(deleted.assertion, added.assertion, added.hunk, deleted.span.start, added.span, scope.slice(1));
+          }
+        }
+      }
+    }
     const referenceLines = sourceLineCount(left);
     const candidateLines = sourceLineCount(right);
-    return (line: number) => {
+    const mapLine = (line: number, assertionPath?: string) => {
       if (line > candidateLines) return;
       let shift = 0;
       for (const { hunk, fingerprint } of changes) {
         const { start, count } = hunk.candidate;
         const first = count === 0 ? start + 1 : start;
         if (line < first) break;
-        if (line < first + count) return {
-          referenceStart: hunk.reference.start,
-          offset: line - first,
-          fingerprint,
-        };
+        if (line < first + count) {
+          const assertion = assertions.get(hunk)?.find(({ candidate }) =>
+            line >= candidate.start && line < candidate.start + candidate.count);
+          const path = assertionPath?.split(".");
+          if (assertion && path?.at(-1) === assertion.name && assertionPathInScope(path, assertion.scope ?? []))
+            return assertion.fingerprint === undefined ? assertion.referenceStart : {
+              referenceStart: assertion.referenceStart, offset: 0, fingerprint: assertion.fingerprint,
+            };
+          return { referenceStart: hunk.reference.start, offset: line - first, fingerprint };
+        }
         shift += hunk.reference.count - count;
       }
       const mapped = line + shift;
       if (mapped > 0 && mapped <= referenceLines) return mapped;
     };
+    function assertionGroupPath(line: number, referenceLine: number, path: string) {
+      if (!/\.genblk\d+(?:\[-?\d+\])?\./.test(path)) return;
+      const parts = path.split(".");
+      const name = parts.at(-1)!;
+      const pairScopes = getScopes();
+      const candidate = pairScopes?.candidate?.(line, name, true);
+      const reference = pairScopes?.reference?.(referenceLine, name, true);
+      if (!candidate || !reference || JSON.stringify(candidate) !== JSON.stringify(reference)) return;
+      const scope = candidate.slice(1);
+      if (!scope.some(part => part.startsWith("@")) || !assertionPathInScope(parts, scope)) return;
+      const start = parts.length - scope.length - 1;
+      for (const [index, part] of scope.entries()) {
+        if (part.startsWith("@"))
+          parts[start + index] = parts[start + index].replace(/^genblk\d+/, "genblk");
+      }
+      return parts.join(".");
+    }
+    return Object.assign(mapLine, { assertionGroupPath });
   } catch {
     signal.throwIfAborted();
   }

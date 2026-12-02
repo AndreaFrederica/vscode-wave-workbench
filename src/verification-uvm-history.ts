@@ -191,7 +191,7 @@ export function recordedUvmClassDeclarations(source: string, qualifiedClass: str
   const scope = enclosing.map(name => ({ kind: "", name }));
   const offsets: number[] = [];
   for (const token of scanUvmClassSource(source, qualifiedClass, scope, new Map()))
-    if ("offset" in token) offsets.push(token.offset);
+    if (!("file" in token)) offsets.push(token.offset);
   return offsets;
 }
 
@@ -249,10 +249,10 @@ function expandClassMacro(value: string, macros: ClassMacro, expanded: ReadonlyS
 }
 
 function* scanUvmClassSource(
-  source: string, qualifiedClass: string, scopes: ClassScope[], macros: ClassMacro, depth = 0,
-): Generator<{ file: string } | { offset: number }> {
-  const scope = qualifiedClass.replace(/#\(-?\d+\)$/, "").split(/::|\./);
-  if (!scope.every(name => /^[A-Za-z_$][\w$]*$/.test(name))) return;
+  source: string, qualifiedClass: string | undefined, scopes: ClassScope[], macros: ClassMacro, depth = 0,
+): Generator<{ file: string; offset: number } | { offset: number }> {
+  const scope = qualifiedClass?.replace(/#\(-?\d+\)$/, "").split(/::|\./);
+  if (scope && !scope.every(name => /^[A-Za-z_$][\w$]*$/.test(name))) return;
   const frames: { parent: boolean; taken: boolean }[] = [];
   let active = true;
   let consumed = 0;
@@ -297,11 +297,11 @@ function* scanUvmClassSource(
         macros.delete(name);
       } else if (active && directive === "`include") {
         const file = /^"([^"\r\n\0]+)"/.exec(expandClassMacro(argument, macros))?.[1];
-        if (file) yield { file };
+        if (file) yield { file, offset: token.index + raw.indexOf(directive) };
       }
       continue;
     }
-    if (!active) continue;
+    if (!active || !scope) continue;
     const macroName = standalone ?? (rawName?.startsWith("`") ? rawName : undefined);
     const tokenEnd = token.index + token[0].length;
     const invocation = macroName && macros.get(macroName.slice(1))?.parameters
@@ -335,6 +335,50 @@ export type RecordedUvmCompilationUnit = {
   includeDirectories?: readonly string[];
 };
 
+function macrosFromDefines(defines: readonly string[]): ClassMacro {
+  const macros: ClassMacro = new Map();
+  for (const define of defines) {
+    const equal = define.indexOf("=");
+    macros.set(equal < 0 ? define : define.slice(0, equal), { body: equal < 0 ? "" : define.slice(equal + 1) });
+  }
+  return macros;
+}
+
+export async function compiledHdlIncludes(
+  units: readonly RecordedUvmCompilationUnit[],
+  read: (file: string) => Promise<string | undefined>,
+  resolveInclude: (file: string, directories: readonly string[]) => Promise<string | undefined>,
+  operation: AbortSignal,
+) {
+  const includes: { parent: string; child: string; offset: number }[] = [];
+  for (const unit of units) {
+    const macros = macrosFromDefines(unit.defines ?? []);
+    const ancestors = new Set<string>();
+    const visit = async (parent: string): Promise<boolean> => {
+      operation.throwIfAborted();
+      const source = await read(parent);
+      if (source === undefined) return false;
+      if (ancestors.has(parent)) return true;
+      ancestors.add(parent);
+      try {
+        for (const token of scanUvmClassSource(source, undefined, [], macros)) {
+          if (!("file" in token)) continue;
+          const child = await resolveInclude(token.file, unit.includeDirectories ?? []);
+          if (!child) return false;
+          includes.push({ parent, child, offset: token.offset });
+          if (!await visit(child)) return false;
+        }
+        return true;
+      } finally {
+        ancestors.delete(parent);
+      }
+    };
+    for (const file of unit.files)
+      if (!await visit(file)) return;
+  }
+  return includes;
+}
+
 export async function recordedUvmClassSourceLocations(
   files: readonly string[],
   qualifiedClass: string,
@@ -359,7 +403,7 @@ export async function recordedUvmClassSourceLocations(
     ancestors.add(file);
     sourceChain.files.add(file);
     for (const token of scanUvmClassSource(source, qualifiedClass, scopes, macros)) {
-      if ("offset" in token) {
+      if (!("file" in token)) {
         const sourceFiles = [...sourceChain.files];
         const unresolvedIncludes = [...sourceChain.unresolved];
         locations.set(JSON.stringify([file, token.offset, sourceFiles, unresolvedIncludes]), {
@@ -380,12 +424,8 @@ export async function recordedUvmClassSourceLocations(
   for (const unit of selectedUnits) for (const file of unit.files) roots.delete(file);
   const work: RecordedUvmCompilationUnit[] = [...selectedUnits, ...[...roots].map(file => ({ files: [file] }))];
   for (const unit of work) {
-    const macros: ClassMacro = new Map();
+    const macros = macrosFromDefines([...defines, ...(unit.defines ?? [])]);
     const sourceChain: SourceChain = { files: new Set(), unresolved: new Set() };
-    for (const define of [...defines, ...(unit.defines ?? [])]) {
-      const equal = define.indexOf("=");
-      macros.set(equal < 0 ? define : define.slice(0, equal), { body: equal < 0 ? "" : define.slice(equal + 1) });
-    }
     for (const file of unit.files)
       await visit(file, [], macros, new Set(), unit.includeDirectories ?? [], sourceChain);
   };
