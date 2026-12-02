@@ -5,6 +5,7 @@ import type { BigIntStats } from "node:fs";
 import { indexLogLines, logRecordWindows, type LogCheckpoint, type LogWindow } from "./verification-log-index";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { readSimulationFilelist } from "./vide-project-config";
+import type { HdlSourceCompiler } from "./verification-uvm-history";
 import {
   readVerificationEvents,
   isVerificationFailure,
@@ -17,7 +18,8 @@ import { parseComparisonOptions, type ComparisonOptions } from "./wave-compare-p
 import { comparisonSettingsFor, nativeReportNeedsSample, type ComparisonResult, type createComparisonRunner } from "./wave-compare-run";
 import type { createComparisonTracer } from "./wave-divergence";
 import type { compareDutBoundary } from "./wave-dut-boundary";
-import { correlateRegressionChanges, findIncludedAssertionPair, gitSourceRenames, mapGitRenameSourceLines,
+import { compiledRegressionAssertions, correlateRegressionChanges, findCompiledAssertionPair, findIncludedAssertionPair, findLogicalAssertionSource,
+  gitSourceRenames, mapGitRenameSourceLines,
   mapRegressionSource, mapRegressionSourceLines, readAssertionSourcePair, sourceWithinResolved,
   type AssertionSourcePair, type SourceFilePair, type SourceRename } from "./regression-source-changes";
 
@@ -44,10 +46,16 @@ interface RegressionRun {
   comparisonOptions?: ComparisonOptions;
   sourceRoot?: string;
   sourceWorkingDirectory?: string;
+  sourceCompiler?: HdlSourceCompiler;
+  sourceEnvironment?: Record<string, string>;
   sourcePathMappings?: Record<string, string>;
   sourceFilePairs?: SourceFilePair[];
   assertionSourcePairs?: AssertionSourcePair[];
   traceFilelist?: string;
+  referenceTraceFilelist?: string;
+  referenceSourceWorkingDirectory?: string;
+  referenceSourceCompiler?: HdlSourceCompiler;
+  referenceSourceEnvironment?: Record<string, string>;
   rebuildUnavailable?: true;
   vcsDebug?: { program: string; cwd?: string; plusargs?: string[]; reverse?: boolean };
   rerun?: unknown;
@@ -58,7 +66,7 @@ export type Group = {
   label: string;
   category?: "constraint" | "nullObject" | "assertion";
   editedSource?: { run: string; file: string; line: number };
-  failures: { run: string; file: string; event: VerificationEvent }[];
+  failures: { run: string; file: string; event: VerificationEvent; physicalSource?: VerificationEvent["source"] }[];
 };
 export type Triage = Awaited<ReturnType<typeof triageVerificationRegression>>;
 type Failure = Group["failures"][number];
@@ -552,6 +560,21 @@ export async function readRegressionManifest(
   };
   const optionalFile = (value: unknown) =>
     value === undefined ? undefined : file(value);
+  const sourceCompiler = (value: unknown): HdlSourceCompiler | undefined => {
+    if (value === undefined) return;
+    if (value === "vcs" || value === "verilator") return value;
+    throw Error("Specify vcs or verilator as the regression source compiler.");
+  };
+  const sourceEnvironment = (value: unknown) => {
+    if (value === undefined) return;
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw Error("Specify source environment variables as an object.");
+    const entries = Object.entries(value);
+    if (entries.some(([name, text]) => !/^[A-Za-z_]\w*$/.test(name) ||
+        typeof text !== "string" || text.includes("\0")))
+      throw Error("Specify source environment names and string values.");
+    return Object.fromEntries(entries) as Record<string, string>;
+  };
   const sourceMappings = (value: unknown) => {
     if (value === undefined) return;
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -659,10 +682,16 @@ export async function readRegressionManifest(
         : parseComparisonOptions({ ...data.comparisonOptions }),
       sourceRoot: optionalFile(data.sourceRoot),
       sourceWorkingDirectory: optionalFile(data.sourceWorkingDirectory),
+      sourceCompiler: sourceCompiler(data.sourceCompiler),
+      sourceEnvironment: sourceEnvironment(data.sourceEnvironment),
       sourcePathMappings: sourceMappings(data.sourcePathMappings),
       sourceFilePairs: sourceFilePairs(data.sourceFilePairs),
       assertionSourcePairs: assertionSourcePairs(data.assertionSourcePairs),
       traceFilelist: optionalFile(data.traceFilelist),
+      referenceTraceFilelist: optionalFile(data.referenceTraceFilelist),
+      referenceSourceWorkingDirectory: optionalFile(data.referenceSourceWorkingDirectory),
+      referenceSourceCompiler: sourceCompiler(data.referenceSourceCompiler),
+      referenceSourceEnvironment: sourceEnvironment(data.referenceSourceEnvironment),
       rebuildUnavailable: data.rebuildUnavailable,
       vcsDebug: vcsDebug(data.vcsDebug),
       inputs: data.inputs?.map(file),
@@ -698,6 +727,12 @@ function classifyRegressionFailures(
   eventsFile: string,
   findWorktree: ReturnType<typeof cachedWorktreeRoots>,
   referenceRoot: string | undefined,
+  referenceCompilation: { filelist: string; directory?: string; mappings?: Record<string, string>;
+    compiler?: HdlSourceCompiler; environment?: Record<string, string> } | undefined,
+  declarationsFor: (
+    root: string, filelist: string, directory: string, mappings?: Record<string, string>, compiler?: HdlSourceCompiler,
+    environment?: Record<string, string>,
+  ) => ReturnType<typeof compiledRegressionAssertions>,
   findRenames: (reference: string, candidate: string) => Promise<ReadonlyMap<string, SourceRename>>,
   operation: AbortSignal,
 ) {
@@ -717,18 +752,23 @@ function classifyRegressionFailures(
   let candidateCompilation: ReturnType<typeof readSimulationFilelist> | undefined;
   const canonical = new Map(run.sourceFilePairs?.map(pair => [pair.candidate, pair.reference]));
   const moved = new Set(canonical.values());
-  return (event: VerificationEvent, accept: (group: GroupIdentity) => void) => {
+  return (event: VerificationEvent, accept: (group: GroupIdentity, physicalSource?: VerificationEvent["source"]) => void) => {
+    let physicalSource: VerificationEvent["source"];
     const label = failureLabel(event);
     const severity = event.severity?.replace(/^UVM_/, "");
     const category = event.diagnostic?.type ?? (event.kind === "assertion" ? "assertion" : undefined);
-    const emit = (source?: SourceIdentity, relocation?: Awaited<ReturnType<typeof readAssertionSourcePair>>) => {
+    const emit = (
+      source?: SourceIdentity,
+      relocation?: NonNullable<Awaited<ReturnType<typeof readAssertionSourcePair>>> & { groupPath?: string },
+    ) => {
       let sourceKey = source?.path;
-      let line = event.source?.line;
+      let line = physicalSource?.line ?? event.source?.line;
       let groupPath = event.path;
       let edit: { fingerprint: string; offset: number } | undefined;
       if (relocation) {
         sourceKey = relocation.file;
         line = relocation.line;
+        groupPath = relocation.groupPath ?? event.path;
         if (relocation.fingerprint) edit = { fingerprint: relocation.fingerprint, offset: 0 };
       } else if (source?.local && line && line > 0) {
         const mapped = source.mapLine?.(line, event.kind === "assertion" ? event.path : undefined);
@@ -747,10 +787,10 @@ function classifyRegressionFailures(
         event.kind === "assertion" ? groupPath : label, sourceKey, line,
         ...(edit ? [edit] : [])]);
       const editedSource = (edit || relocation) && event.source && { run: run.name, ...event.source };
-      accept({ key, label, category, ...(editedSource && { editedSource }) });
+      accept({ key, label, category, ...(editedSource && { editedSource }) }, physicalSource);
     };
     const classify = (source?: SourceIdentity) => {
-      const line = event.source?.line;
+      const line = physicalSource?.line ?? event.source?.line;
       if (event.kind !== "assertion" || !source?.root || !referenceRoot || !source.relative || !line) return emit(source);
       const key = JSON.stringify([source.relative, line, event.path]);
       const pair = assertionPairs.get(key);
@@ -763,31 +803,63 @@ function classifyRegressionFailures(
         }
         return verified.then(relocation => emit(source, relocation));
       }
-      if (source.mapLine || canonical.has(source.relative) || !/\.(?:svh|vh)$/i.test(source.relative))
+      if (canonical.has(source.relative) || (source.mapLine && source.path !== source.relative))
+        return emit(source);
+      const file = source.relative;
+      const header = !source.mapLine && /\.(?:svh|vh)$/i.test(file);
+      const compilation = run.traceFilelist;
+      const compiledSource = compilation && /\.(?:svh?|vh?)$/i.test(file);
+      const sameCheckout = roots.reference === roots.candidate;
+      const compareCompilations = compiledSource && referenceCompilation && !sameCheckout;
+      const normalizeInvocation = compiledSource && sameCheckout &&
+        (event.attempt?.startsWith("verilator:") || /\.genblk\d+(?:\[-?\d+\])?\./.test(event.path));
+      if (!header && !compareCompilations && !normalizeInvocation)
         return emit(source);
       let inferred = inferredPairs.get(key);
       if (!inferred) {
-        const file = source.relative;
-        const compilation = run.traceFilelist;
-        if (compilation) {
-          candidateCompilation ??= readSimulationFilelist(compilation,
-            run.sourceWorkingDirectory ?? dirname(compilation));
-          inferred = candidateCompilation.then(
-            manifest => findIncludedAssertionPair(roots, file, line, event.path, operation, manifest),
-            () => findIncludedAssertionPair(roots, file, line, event.path, operation),
-          );
-        } else inferred = findIncludedAssertionPair(roots, file, line, event.path, operation);
+        inferred = (async () => {
+          if (!compilation) return findIncludedAssertionPair(roots, file, line, event.path, operation);
+          const candidateDirectory = run.sourceWorkingDirectory ?? dirname(compilation);
+          const compiler = run.sourceCompiler ?? (event.attempt?.startsWith("verilator:") ? "verilator" :
+            event.attempt?.startsWith("log:") ? "vcs" : undefined);
+          if (header) {
+            candidateCompilation ??= readSimulationFilelist(compilation, candidateDirectory, undefined, undefined,
+              undefined, undefined, compiler, run.sourceEnvironment);
+            const manifest = await candidateCompilation.catch(() => undefined);
+            const included = await findIncludedAssertionPair(roots, file, line, event.path, operation,
+              manifest && { manifest, mappings: run.sourcePathMappings });
+            if (included) return included;
+          }
+          if (normalizeInvocation) {
+            const declarations = await declarationsFor(roots.candidate, compilation, candidateDirectory,
+              run.sourcePathMappings, compiler, run.sourceEnvironment);
+            const location = findCompiledAssertionPair(declarations, declarations, file, line, event.path);
+            if (location && (location.line !== line || location.groupPath)) return location;
+            return;
+          }
+          if (!compareCompilations || !referenceCompilation) return;
+          const { filelist, directory, mappings } = referenceCompilation;
+          const [referenceIndex, candidateIndex] = await Promise.all([
+            declarationsFor(roots.reference, filelist, directory ?? dirname(filelist), mappings,
+              referenceCompilation.compiler, referenceCompilation.environment),
+            declarationsFor(roots.candidate, compilation, candidateDirectory, run.sourcePathMappings, compiler, run.sourceEnvironment),
+          ]);
+          return findCompiledAssertionPair(referenceIndex, candidateIndex, file, line, event.path);
+        })();
         inferredPairs.set(key, inferred);
       }
       return inferred.then(relocation => emit(source, relocation));
     };
     const filename = event.source?.file;
     if (filename === undefined) return classify();
-    const cached = sourceKeys.get(filename);
-    if (cached !== undefined) return classify(cached);
     const fallback = dirname(run.project ?? eventsFile);
-    const absolute = resolveRegressionSource(run, filename, fallback);
+    const recorded = resolveRegressionSource(run, filename, fallback);
+    if (event.kind !== "assertion" || !run.traceFilelist) {
+      const cached = sourceKeys.get(recorded);
+      if (cached !== undefined) return classify(cached);
+    }
     return (async () => {
+      let absolute = recorded;
       let sourceRoot = run.sourceRoot;
       if (sourceRoot === undefined) {
         if (isAbsolute(filename) || run.sourceWorkingDirectory) {
@@ -797,6 +869,21 @@ function classifyRegressionFailures(
             sourceRoot = await findWorktree(dirname(absolute));
         } else sourceRoot = fallback;
       }
+      if (event.kind === "assertion" && event.source && sourceRoot && run.traceFilelist && (referenceCompilation ||
+          !await access(recorded).then(() => true, () => false))) {
+        const directory = run.sourceWorkingDirectory ?? dirname(run.traceFilelist);
+        const compiler = run.sourceCompiler ?? (event.attempt?.startsWith("verilator:") ? "verilator" :
+          event.attempt?.startsWith("log:") ? "vcs" : undefined);
+        const declarations = await declarationsFor(sourceRoot, run.traceFilelist, directory,
+          run.sourcePathMappings, compiler, run.sourceEnvironment);
+        const location = findLogicalAssertionSource(declarations, filename, event.source.line, event.path, directory, compiler);
+        if (location) {
+          absolute = resolve(sourceRoot, location.file);
+          physicalSource = { file: absolute, line: location.line };
+        }
+      }
+      const cached = sourceKeys.get(absolute);
+      if (cached !== undefined) return classify(cached);
       const within = sourceRoot && await sourceWithinResolved(sourceRoot, absolute);
       const paired = within && canonical.get(within);
       const path: SourceKey = paired || (within
@@ -819,7 +906,7 @@ function classifyRegressionFailures(
           if (mapLine) Object.assign(sourceKey, { path: rename.reference, local: within, mapLine });
         }
       }
-      sourceKeys.set(filename, sourceKey);
+      sourceKeys.set(absolute, sourceKey);
       return classify(sourceKey);
     })();
   };
@@ -890,6 +977,22 @@ async function scanRegression(
   const manifest = await readRegressionManifest(filename, operation);
   const findWorktree = cachedWorktreeRoots();
   const renameCache = new Map<string, Promise<ReadonlyMap<string, SourceRename>>>();
+  const declarationCache = new Map<string, ReturnType<typeof compiledRegressionAssertions>>();
+  const declarationsFor = (root: string, filelist: string, directory: string, mappings?: Record<string, string>,
+    compiler?: HdlSourceCompiler, environment?: Record<string, string>) => {
+    const key = JSON.stringify([root, filelist, directory, mappings, compiler, environment]);
+    const cached = declarationCache.get(key);
+    if (cached) return cached;
+    const sourceSpellings = new Map<string, string | null>();
+    const includeSpellings = new Map<string, string | null>();
+    const pending = readSimulationFilelist(filelist, directory, undefined, undefined, sourceSpellings, includeSpellings,
+      compiler, environment).then(
+      manifest => compiledRegressionAssertions(root, { manifest, mappings, compiler, sourceSpellings, includeSpellings }, operation),
+      () => undefined,
+    );
+    declarationCache.set(key, pending);
+    return pending;
+  };
   const findRenames = (reference: string, candidate: string) => {
     const key = JSON.stringify([reference, candidate]);
     const cached = renameCache.get(key);
@@ -917,8 +1020,19 @@ async function scanRegression(
         (reference === manifest.reference ? manifest.referenceSourceRoot : undefined) ??
         (referenceDirectory && (await findWorktree(referenceDirectory) ??
           (run.sourceFilePairs?.length || run.assertionSourcePairs?.length ? referenceDirectory : undefined)));
+      const matchingReferences = manifest.runs.filter(entry => entry !== run && entry.traceFilelist &&
+        (run.referenceRun ? entry.name === run.referenceRun :
+          reference ? entry.project === reference : referenceRoot && entry.sourceRoot === referenceRoot));
+      const referenceRun = matchingReferences.length === 1 ? matchingReferences[0] : undefined;
+      const filelist = run.referenceTraceFilelist ?? referenceRun?.traceFilelist;
+      const referenceCompilation = filelist ? {
+        filelist, directory: run.referenceSourceWorkingDirectory ?? referenceRun?.sourceWorkingDirectory,
+        mappings: run.referenceSourcePathMappings ?? referenceRun?.sourcePathMappings ?? manifest.referenceSourcePathMappings,
+        compiler: run.referenceSourceCompiler ?? referenceRun?.sourceCompiler,
+        environment: run.referenceSourceEnvironment ?? referenceRun?.sourceEnvironment,
+      } : undefined;
       const result = await visitRun(run, eventsFile,
-        classifyRegressionFailures(run, eventsFile, findWorktree, referenceRoot, findRenames, operation),
+        classifyRegressionFailures(run, eventsFile, findWorktree, referenceRoot, referenceCompilation, declarationsFor, findRenames, operation),
         (visitFailure, signal = operation, assertionRecords, textWindow) => readVerificationEvents(eventsFile, {
           scale: run.scale, backend, visitFailure, assertionRecords, textWindow,
           failuresOnly: true, limit: Infinity,
@@ -999,6 +1113,7 @@ export async function indexVerificationRegressionGroup(
     snapshot: BigIntStats;
     sampled: boolean;
     checkpoints?: LogCheckpoint[];
+    physicalSources: Map<number, NonNullable<VerificationEvent["source"]>>;
   };
   const indexed: IndexedRun[] = [];
   let identity: GroupIdentity | undefined;
@@ -1009,8 +1124,10 @@ export async function indexVerificationRegressionGroup(
     const positions: FailurePosition[] = [];
     const diagnostics = new Map<string, FailurePosition[]>();
     let first: { position: FailurePosition; group: GroupIdentity } | undefined;
-    const evidence = await read(event => classify(event, group => {
+    const physicalSources = new Map<number, NonNullable<VerificationEvent["source"]>>();
+    const evidence = await read(event => classify(event, (group, physicalSource) => {
       if (group.key !== groupKey) return;
+      if (physicalSource) physicalSources.set(event.record, physicalSource);
       const position = failurePosition(event, fsdb);
       if (!first || compareFailurePosition(position, first.position) < 0)
         first = { position, group };
@@ -1038,7 +1155,7 @@ export async function indexVerificationRegressionGroup(
     if (positions.length) {
       positions.sort(compareFailurePosition);
       const records = Float64Array.from(positions, position => position.record);
-      indexed.push({ run: run.name, file, records, read, snapshot, sampled, checkpoints });
+      indexed.push({ run: run.name, file, records, read, snapshot, sampled, checkpoints, physicalSources });
       identity ??= first?.group;
       total += positions.length;
     }
@@ -1071,7 +1188,10 @@ export async function indexVerificationRegressionGroup(
     }
     if (!sameEvidenceFile(run.snapshot, await stat(run.file, { bigint: true })) || events.size !== records.size)
       throw Error("The regression evidence changed. Reopen the failure group.");
-    return Array.from(pageRecords, record => ({ run: run.run, file: run.file, event: events.get(record)! }));
+    return Array.from(pageRecords, record => {
+      const physicalSource = run.physicalSources.get(record);
+      return { run: run.run, file: run.file, event: events.get(record)!, ...(physicalSource && { physicalSource }) };
+    });
   };
   return {
     ...manifest, ...identity, total, groupRuns: runs,
@@ -1128,10 +1248,10 @@ export async function triageVerificationRegression(
       if (!isVerificationFailure(event)) continue;
       const duplicate = duplicateDiagnosticKey(event);
       if (duplicate !== undefined && assertionFailures.has(duplicate)) continue;
-      const classified = classify(event, identity => {
+      const classified = classify(event, (identity, physicalSource) => {
         if (groupKey !== undefined && identity.key !== groupKey) return;
         const group = groups.get(identity.key) ?? { ...identity, failures: [] };
-        group.failures.push({ run: run.name, file: eventsFile, event });
+        group.failures.push({ run: run.name, file: eventsFile, event, ...(physicalSource && { physicalSource }) });
         groups.set(group.key, group);
       });
       if (classified) await classified;

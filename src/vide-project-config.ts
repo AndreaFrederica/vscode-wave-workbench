@@ -5,6 +5,7 @@ import type { BigIntStats } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { normalizeRtlTimescale } from "./shared/time";
+import type { HdlSourceCompiler } from "./verification-uvm-history";
 
 export interface SimulationManifest {
   schemaVersion: 1;
@@ -351,6 +352,10 @@ export async function readSimulationFilelist(
   workingDirectory: string,
   librarySources?: ElaboratedLibrarySources,
   rebuild?: VcsRebuildInputs,
+  sourceSpellings?: Map<string, string | null>,
+  includeSpellings?: Map<string, string | null>,
+  sourceCompiler?: HdlSourceCompiler,
+  sourceEnvironment?: Readonly<Record<string, string>>,
 ) {
   const manifest: SimulationManifest = {
     schemaVersion: 1,
@@ -382,23 +387,45 @@ export async function readSimulationFilelist(
   const libraryDirectories: string[] = [];
   const libraryExtensions = new Set<string>();
 
-  function resolveInputPath(argument: string, base: string, filelist: string) {
+  function expandInputPath(argument: string, filelist?: string) {
     let missing = false;
     const expanded = argument.replace(
       /\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\}|\(([A-Za-z_]\w*)\))/g,
       (_match, bare, braced, parenthesized) => {
         const name = bare ?? braced ?? parenthesized;
-        const value = process.env[name];
+        if (parenthesized && sourceCompiler === "vcs") {
+          if (filelist) diagnostics.add("VCS filelist does not expand $(...) in " + filelist);
+          missing = true;
+          return "";
+        }
+        const environment = sourceEnvironment ?? process.env;
+        const value = Object.hasOwn(environment, name) ? environment[name] : undefined;
         if (value) return value;
-        diagnostics.add("Missing path variable " + name + " in " + filelist);
+        if (filelist) diagnostics.add("Missing path variable " + name + " in " + filelist);
         missing = true;
         return "";
       },
     );
-    return missing ? undefined : path.resolve(base, expanded);
+    return missing ? undefined : expanded;
+  }
+  function resolveInputPath(argument: string, base: string, filelist: string) {
+    const expanded = expandInputPath(argument, filelist);
+    return expanded === undefined ? undefined : path.resolve(base, expanded);
   }
 
   let sourceCount = 0;
+  const spelledPath = (name: string, prefix: string | null) => {
+    const expanded = name.includes("$") && !sourceCompiler ? undefined : expandInputPath(name);
+    if (expanded === undefined || expanded.includes("$")) return null;
+    if (path.isAbsolute(expanded) || prefix === "") return expanded;
+    return prefix === null ? null : prefix + "/" + expanded;
+  };
+  const recordSpelling = (map: Map<string, string | null> | undefined, absolute: string, name: string, prefix: string | null) => {
+    if (!map) return;
+    const spelling = spelledPath(name, prefix);
+    const previous = map.get(absolute);
+    map.set(absolute, previous === undefined || previous === spelling ? spelling : null);
+  };
   let workLibrary = "work";
   const sourceLibraries = new Map<string, string>();
   const libraryMaps = new Map<string, string>();
@@ -440,6 +467,7 @@ export async function readSimulationFilelist(
     filename: string,
     base: string,
     unit?: (typeof listedUnits)[number],
+    prefix: string | null = null,
   ) {
     if (++filesRead > 128)
       throw Error(
@@ -543,12 +571,19 @@ export async function readSimulationFilelist(
             });
           }
         } else if (!unit && (arg === "-f" || arg === "-F")) {
-          const nested = resolveInputPath(option(arg), base, filename);
-          if (nested)
-            await readList(
-              nested,
-              arg === "-F" ? path.dirname(nested) : manifest.workingDirectory,
-            );
+          const name = option(arg);
+          const nested = resolveInputPath(name, base, filename);
+          if (!nested) continue;
+          if (arg === "-F") {
+            const spelled = spelledPath(name, prefix);
+            const directory = spelled === null ? null : path.dirname(spelled);
+            await readList(nested, path.dirname(nested), undefined,
+              sourceCompiler && directory === "." ? "" : sourceCompiler ? directory : null);
+          } else if (sourceCompiler === "vcs") {
+            await readList(nested, base, undefined, prefix);
+          } else {
+            await readList(nested, manifest.workingDirectory, undefined, "");
+          }
         } else if (!unit && arg === "-C") {
           const name = resolveInputPath(option(arg), base, filename);
           if (!name) continue;
@@ -558,15 +593,18 @@ export async function readSimulationFilelist(
         } else if (arg.startsWith("+incdir+")) {
           for (const name of arg.slice(8).split("+").filter(Boolean)) {
             const directory = resolveInputPath(name, base, filename);
-            if (directory) preprocess.includeDirectories.push(directory);
+            if (directory) {
+              preprocess.includeDirectories.push(directory);
+              recordSpelling(includeSpellings, directory, name, prefix);
+            }
           }
         } else if (arg === "-I" || arg.startsWith("-I")) {
-          const directory = resolveInputPath(
-            arg.length === 2 ? option(arg) : arg.slice(2),
-            base,
-            filename,
-          );
-          if (directory) preprocess.includeDirectories.push(directory);
+          const name = arg.length === 2 ? option(arg) : arg.slice(2);
+          const directory = resolveInputPath(name, base, filename);
+          if (directory) {
+            preprocess.includeDirectories.push(directory);
+            recordSpelling(includeSpellings, directory, name, prefix);
+          }
         } else if (arg.startsWith("+define+")) {
           preprocess.defines.push(...arg.slice(8).split("+").filter(Boolean));
         } else if (arg === "-D" || arg.startsWith("-D")) {
@@ -574,8 +612,12 @@ export async function readSimulationFilelist(
             arg.length === 2 ? option(arg) : arg.slice(2),
           );
         } else if (unit && arg === "--include-directory") {
-          const directory = resolveInputPath(option(arg), base, filename);
-          if (directory) unit.includeDirectories.push(directory);
+          const name = option(arg);
+          const directory = resolveInputPath(name, base, filename);
+          if (directory) {
+            unit.includeDirectories.push(directory);
+            recordSpelling(includeSpellings, directory, name, prefix);
+          }
         } else if (unit && arg === "--define-macro") {
           unit.defines.push(option(arg));
         } else if (
@@ -638,6 +680,7 @@ export async function readSimulationFilelist(
             diagnostics.add(arg);
             continue;
           }
+          recordSpelling(sourceSpellings, source, arg, prefix);
           await addSource(
             source,
             unit?.files ?? manifest.sources,
@@ -650,7 +693,7 @@ export async function readSimulationFilelist(
     }
   }
 
-  await readList(manifest.filelist, manifest.workingDirectory);
+  await readList(manifest.filelist, manifest.workingDirectory, undefined, "");
   if (manifest.vcsTraceLibrary) diagnostics.delete("+vpi");
   if (rebuild?.topModules && !manifest.topModules.length)
     manifest.topModules.push(...rebuild.topModules);

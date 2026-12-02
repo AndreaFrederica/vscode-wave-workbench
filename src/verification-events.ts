@@ -173,6 +173,10 @@ function structured(value: unknown, record: number): VerificationEvent {
 export const vcsLogHeader =
   /^(Error|Fatal|Warning):\s*"([^"]+)",\s*(\d+):\s+(\S+):\s+at time (\d+(?:\.\d+)?)\s*(fs|ps|ns|us|ms|s)\b/;
 
+const verilatorAssertionHeader =
+  /^\[\s*(\d{1,20}(?:\.\d{1,12})?)\s*(fs|ps|ns|us|ms|s)?\]\s+%(?:Error|Fatal):\s+(.+):([1-9]\d{0,8}):\s+Assertion failed in ([^\s:]+)(?::\s*(.*))?$/;
+const verilatorStop = /^%Error:\s+(.+):([1-9]\d{0,8}):\s+Verilog \$stop$/;
+
 function logEvent(
   line: string,
   record: number,
@@ -183,6 +187,7 @@ function logEvent(
       line,
     );
   const vcs = vcsLogHeader.exec(line);
+  const verilator = verilatorAssertionHeader.exec(line);
   const uvm =
     /^(UVM_\w+)\s+(\S+?)\((\d+)\)\s+@\s+(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|ms|s)?\s*:\s*(\S+)\s*(?:\[([^\]]+)\]\s*)?(.*)$/.exec(
       line.trim(),
@@ -191,7 +196,7 @@ function logEvent(
     /^(?:\[([0-9.]+)\s*(fs|ps|ns|us|ms|s)?\]\s*)?(ERROR|FATAL|WARNING|WARN|INFO|DEBUG)\b\s*:?[ \t]*(.*)$/i.exec(
       line.trim(),
     );
-  if (!uvm && !general && !attempt && !vcs) return undefined;
+  if (!uvm && !general && !attempt && !vcs && !verilator) return undefined;
   const convert = (time: string | undefined, unit: string | undefined) => {
     if (!time) return undefined;
     if (!unit) return tick(time) ? time : undefined;
@@ -201,6 +206,19 @@ function logEvent(
       ? String(physical / scaleFs)
       : undefined;
   };
+  if (verilator) {
+    const [, timestamp, unit, file, lineNumber, path, message] = verilator;
+    const reported = unit || scaleFs !== undefined ? convert(timestamp, unit) : undefined;
+    const point = unit
+      ? { tick: Number(timestamp) === 0 ? "0" : String(femtosecondsPerTick(timestamp + unit)), scale: "1" }
+      : reported !== undefined && scaleFs !== undefined ? { tick: reported, scale: String(scaleFs) } : undefined;
+    return {
+      kind: "assertion", path, result: "fail", attempt: "verilator:" + record,
+      tick: reported, endTick: reported,
+      nativeTime: point && { start: point.tick, end: point.tick, scaleFs: point.scale },
+      source: { file, line: Number(lineNumber) }, message, record,
+    };
+  }
   if (attempt)
     return {
       kind: "assertion" as const,
@@ -334,6 +352,14 @@ export async function readVerificationEvents(
           continue;
         }
       }
+      if (logFailure?.attempt === "verilator:" + (record - 1) && logFailure.source) {
+        const stop = verilatorStop.exec(line);
+        if (stop && Number(stop[2]) === logFailure.source.line &&
+            stop[1].split(/[\\/]/).at(-1) === logFailure.source.file) {
+          logFailure.source.file = stop[1];
+          continue;
+        }
+      }
       if (selected !== undefined && record > selected) break;
       if (lastRequested !== undefined && record > lastRequested + vcsDiagnosticTail) break;
       logFailure = undefined;
@@ -404,7 +430,8 @@ export async function readVerificationEvents(
         const entry = line.startsWith("{")
           ? structured(object, record)
           : vcsFailures.read(line, record) ?? logEvent(line, record, scaleFs);
-        if (entry?.kind === "assertion" && entry.result === "fail" && entry.attempt === "log:" + record)
+        if (entry?.kind === "assertion" && entry.result === "fail" &&
+            (entry.attempt === "log:" + record || entry.attempt === "verilator:" + record))
           logFailure = entry;
         if (native) {
           if (

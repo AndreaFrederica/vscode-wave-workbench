@@ -197,8 +197,11 @@ export function recordedUvmClassDeclarations(source: string, qualifiedClass: str
 
 type ClassScope = { kind: string; name: string };
 type MacroParameter = { name: string; defaultValue?: string };
-type ClassMacro = Map<string, { body: string; parameters?: MacroParameter[] }>;
-const classToken = /(?:^|\n)[ \t]*(`(?:ifdef|ifndef|elsif|else|endif|define|undef|include)\b)(?:[^\\\r\n]|\\[^\r\n]|\\\r?\n)*|\b(?:typedef\s+class|virtual\s+interface)\b|\b(endclass|endpackage|endmodule|endinterface|endprogram)\b|\b(module|program|package|interface\s+class|interface|class)\s+(?:(?:automatic|static)\s+)?(`?[A-Za-z_$][\w$]*)|(`[A-Za-z_$][\w$]*)/g;
+type MacroDefinition = { body: string; parameters?: MacroParameter[] };
+type ClassMacro = Map<string, MacroDefinition>;
+export type HdlSourceCompiler = "vcs" | "verilator";
+type MacroLocation = { file?: string; firstLine: number; lastLine: number; compiler?: HdlSourceCompiler };
+const classToken = /(?:^|\n)[ \t]*(`(?:ifdef|ifndef|elsif|else|endif|define|undef|undefineall|include|line)\b)(?:[^\\\r\n]|\\[^\r\n]|\\\r?\n)*|\b(?:typedef\s+class|virtual\s+interface)\b|\b(endclass|endpackage|endmodule|endinterface|endprogram)\b|\b(module|program|package|interface\s+class|interface|class)\s+(?:(?:automatic|static)\s+)?(`?[A-Za-z_$][\w$]*)|(`[A-Za-z_$][\w$]*)/g;
 
 function macroArguments(source: string, start: number) {
   const open = /^[ \t]*\(/.exec(source.slice(start));
@@ -248,14 +251,74 @@ function expandClassMacro(value: string, macros: ClassMacro, expanded: ReadonlyS
   return expandClassMacro(body, macros, chain);
 }
 
+function expandHdlMacro(
+  source: string, start: number, name: string, macros: ClassMacro, active: ReadonlySet<string> = new Set(),
+  budget = { remaining: 1024 * 1024 },
+  locate?: (end: number) => MacroLocation,
+): { text: string; end: number } | undefined {
+  let end = start + name.length + 1;
+  if (locate && (name === "__LINE__" || name === "__FILE__")) {
+    const { file, firstLine, lastLine, compiler } = locate(end);
+    if (name === "__FILE__") return file !== undefined ? { text: JSON.stringify(file), end } : undefined;
+    if (firstLine === lastLine || compiler === "vcs") return { text: String(firstLine), end };
+    if (compiler === "verilator") return { text: String(lastLine), end };
+    return;
+  }
+  const macro = macros.get(name);
+  if (!macro || active.has(name) || active.size >= 32) return;
+  budget.remaining -= macro.body.length + name.length + 1;
+  if (budget.remaining < 0) return;
+  const chain = new Set(active).add(name);
+  const invocation = macro.parameters && macroArguments(source, end);
+  if (macro.parameters && (!invocation || invocation.arguments.length > macro.parameters.length)) return;
+  if (invocation) end = invocation.end;
+  const location = locate?.(end);
+  const expand = (text: string) => {
+    let end = 0;
+    let result = "";
+    for (const match of text.matchAll(/"(?:[^"\\\r\n]|\\[^\r\n])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|`([A-Za-z_$][\w$]*)/g)) {
+      if (match.index < end || !match[1]) continue;
+      const expanded = expandHdlMacro(text, match.index, match[1], macros, chain, budget, location && (() => location));
+      if (!expanded) continue;
+      result += text.slice(end, match.index) + expanded.text;
+      end = expanded.end;
+    }
+    return result + text.slice(end);
+  };
+  let text = macro.body;
+  if (macro.parameters && invocation) {
+    const arguments_ = new Map<string, string>();
+    for (const [index, parameter] of macro.parameters.entries()) {
+      const argument = invocation.arguments[index] || parameter.defaultValue;
+      if (argument === undefined) return;
+      arguments_.set(parameter.name, expand(argument));
+    }
+    let macroQuote = false;
+    text = text.replace(/`"|"(?:[^"\\\r\n]|\\[^\r\n])*"|[A-Za-z_$][\w$]*/g, token => {
+      if (token === '`"') {
+        macroQuote = !macroQuote;
+        return '"';
+      }
+      if (token.startsWith('"') && !macroQuote) return token;
+      return arguments_.get(token) ?? token;
+    });
+  }
+  text = expand(text.replaceAll("``", ""));
+  return { text, end };
+}
+
 function* scanUvmClassSource(
   source: string, qualifiedClass: string | undefined, scopes: ClassScope[], macros: ClassMacro, depth = 0,
+  rewrite?: (start: number, end: number, expansion?: string) => void,
+  locate?: (start: number, end: number) => MacroLocation,
+  setLogicalLine?: (line: number, file: string) => void,
 ): Generator<{ file: string; offset: number } | { offset: number }> {
   const scope = qualifiedClass?.replace(/#\(-?\d+\)$/, "").split(/::|\./);
   if (scope && !scope.every(name => /^[A-Za-z_$][\w$]*$/.test(name))) return;
   const frames: { parent: boolean; taken: boolean }[] = [];
   let active = true;
   let consumed = 0;
+  let previousDirectiveEnd = 0;
   // Keep line boundaries when masking a block comment.
   const lexical = codeOnly(source).replace(/[^\S\r\n]/g, (space, index) =>
     source[index] === "\n" || source[index] === "\r" ? source[index] : space);
@@ -263,6 +326,11 @@ function* scanUvmClassSource(
     if (token.index < consumed) continue;
     const [, directive, end, kind, rawName, standalone] = token;
     if (directive) {
+      if (rewrite) {
+        const directiveEnd = token.index + token[0].length;
+        rewrite(active ? token.index : previousDirectiveEnd, directiveEnd);
+        previousDirectiveEnd = directiveEnd;
+      }
       const raw = source.slice(token.index, token.index + token[0].length);
       const argument = raw.slice(raw.indexOf(directive) + directive.length).replace(/\\\r?\n/g, "\n").trim();
       const name = /^[A-Za-z_$][\w$]*/.exec(argument)?.[0] ?? "";
@@ -295,15 +363,30 @@ function* scanUvmClassSource(
         }
       } else if (active && directive === "`undef") {
         macros.delete(name);
+      } else if (active && directive === "`undefineall") {
+        macros.clear();
       } else if (active && directive === "`include") {
         const file = /^"([^"\r\n\0]+)"/.exec(expandClassMacro(argument, macros))?.[1];
         if (file) yield { file, offset: token.index + raw.indexOf(directive) };
+      } else if (active && directive === "`line" && setLogicalLine) {
+        const location = /^(\d{1,9})[ \t]+"((?:[^"\\\r\n\0]|\\\\)+)"[ \t]+[012](?:[ \t]|$)/.exec(argument);
+        if (location && Number(location[1]) > 0) setLogicalLine(Number(location[1]), location[2]);
       }
       continue;
     }
-    if (!active || !scope) continue;
+    if (!active || (!scope && !rewrite)) continue;
     const macroName = standalone ?? (rawName?.startsWith("`") ? rawName : undefined);
     const tokenEnd = token.index + token[0].length;
+    if (rewrite && macroName) {
+      const start = tokenEnd - macroName.length;
+      const expanded = expandHdlMacro(source, start, macroName.slice(1), macros, undefined, undefined,
+        locate && (end => locate(start, end)));
+      if (expanded) {
+        rewrite(start, expanded.end, expanded.text);
+        consumed = expanded.end;
+      }
+    }
+    if (!scope) continue;
     const invocation = macroName && macros.get(macroName.slice(1))?.parameters
       ? macroArguments(source, tokenEnd) : undefined;
     const expanded = macroName ? expandClassMacro(macroName +
@@ -327,6 +410,7 @@ function* scanUvmClassSource(
       yield { offset: token.index };
     scopes.push({ kind: normalized, name });
   }
+  if (!active) rewrite?.(previousDirectiveEnd, source.length);
 }
 
 export type RecordedUvmCompilationUnit = {
@@ -344,37 +428,124 @@ function macrosFromDefines(defines: readonly string[]): ClassMacro {
   return macros;
 }
 
+function separateExpandedAssertions(expansion: string) {
+  if (!/\bassert\s+property\b/.test(expansion)) return expansion;
+  const lexical = codeOnly(expansion).replace(/\\\S+/g, identifier => " ".repeat(identifier.length));
+  let start = 0;
+  const parts: string[] = [];
+  for (const match of lexical.matchAll(/;[ \t]*(?=endmodule\b|[A-Za-z_][\w$]*[ \t]*:[ \t]*assert[ \t]+property\b)/g)) {
+    const end = match.index + 1;
+    parts.push(expansion.slice(start, end), "\n");
+    start = end;
+  }
+  return parts.join("") + expansion.slice(start);
+}
+
 export async function compiledHdlIncludes(
   units: readonly RecordedUvmCompilationUnit[],
   read: (file: string) => Promise<string | undefined>,
-  resolveInclude: (file: string, directories: readonly string[]) => Promise<string | undefined>,
+  resolveInclude: (file: string, directories: readonly string[]) => Promise<{ path: string; spelling?: string } | undefined>,
   operation: AbortSignal,
+  visitSource?: (projection: {
+    source: string; sourceLines: readonly number[]; sourceFiles: readonly string[]; expandedLines: ReadonlyMap<number, number>;
+    logicalLocations: ReadonlyMap<number, { file: string; line: number }>;
+  }) => void,
+  compiler?: HdlSourceCompiler,
+  sourceSpellings?: ReadonlyMap<string, string | null>,
 ) {
   const includes: { parent: string; child: string; offset: number }[] = [];
   for (const unit of units) {
     const macros = macrosFromDefines(unit.defines ?? []);
     const ancestors = new Set<string>();
-    const visit = async (parent: string): Promise<boolean> => {
+    type Projection = Parameters<NonNullable<typeof visitSource>>[0];
+    const visit = async (parent: string, spelling?: string): Promise<boolean | Projection> => {
       operation.throwIfAborted();
       const source = await read(parent);
       if (source === undefined) return false;
       if (ancestors.has(parent)) return true;
       ancestors.add(parent);
       try {
-        for (const token of scanUvmClassSource(source, undefined, [], macros)) {
+        const activeParts: string[] = [];
+        const expandedLines = new Map<number, number>();
+        const sourceLines = [0, 1];
+        const sourceFiles = ["", parent];
+        const logicalLocations = new Map<number, { file: string; line: number }>();
+        let logical: { file?: string; offset: number } | undefined;
+        let cursor = 0;
+        let sourceLine = 1;
+        const appendLocation = (line: number) => {
+          if (logical?.file) logicalLocations.set(sourceLines.length, { file: logical.file, line: line + logical.offset });
+          sourceLines.push(line);
+          sourceFiles.push(parent);
+        };
+        const appendOriginal = (text: string) => {
+          activeParts.push(text);
+          for (const _ of text.matchAll(/\n/g)) {
+            appendLocation(++sourceLine);
+          }
+        };
+        const rewrite = visitSource && ((start: number, end: number, expansion?: string) => {
+          appendOriginal(source.slice(cursor, start));
+          const original = source.slice(start, end);
+          if (expansion === undefined) {
+            appendOriginal(original.replace(/[^\r\n]/g, " "));
+          } else {
+            const text = separateExpandedAssertions(expansion);
+            activeParts.push(text);
+            const lastInvocationLine = sourceLine + (original.match(/\n/g)?.length ?? 0);
+            expandedLines.set(sourceLines.length - 1, lastInvocationLine);
+            for (const _ of text.matchAll(/\n/g)) {
+              expandedLines.set(sourceLines.length, lastInvocationLine);
+              appendLocation(sourceLine);
+            }
+            appendOriginal(original.replace(/[^\r\n]/g, ""));
+          }
+          cursor = end;
+        });
+        const locate = visitSource && ((start: number, end: number): MacroLocation => {
+          const firstLine = sourceLine + (source.slice(cursor, start).match(/\n/g)?.length ?? 0);
+          const lastLine = firstLine + (source.slice(start, end).match(/\n/g)?.length ?? 0);
+          const offset = logical?.offset ?? 0;
+          return { file: logical ? logical.file : spelling, firstLine: firstLine + offset, lastLine: lastLine + offset, compiler };
+        });
+        const setLogicalLine = visitSource && ((line: number, file: string) => {
+          const filename = compiler === "verilator" ? file.replaceAll("\\\\", "\\")
+            : compiler === "vcs" || !file.includes("\\") ? file : undefined;
+          logical = { file: filename, offset: line - sourceLine - 1 };
+        });
+        for (const token of scanUvmClassSource(source, undefined, [], macros, 0, rewrite, locate, setLogicalLine)) {
           if (!("file" in token)) continue;
           const child = await resolveInclude(token.file, unit.includeDirectories ?? []);
           if (!child) return false;
-          includes.push({ parent, child, offset: token.offset });
-          if (!await visit(child)) return false;
+          includes.push({ parent, child: child.path, offset: token.offset });
+          const included = await visit(child.path, child.spelling);
+          if (included === false) return false;
+          if (included !== true) {
+            activeParts.push("\n", included.source);
+            for (let line = 1; line < included.sourceLines.length; line++) {
+              const invocationEnd = included.expandedLines.get(line);
+              if (invocationEnd !== undefined) expandedLines.set(sourceLines.length, invocationEnd);
+              const logicalLocation = included.logicalLocations.get(line);
+              if (logicalLocation) logicalLocations.set(sourceLines.length, logicalLocation);
+              sourceLines.push(included.sourceLines[line]);
+              sourceFiles.push(included.sourceFiles[line]);
+            }
+          }
+        }
+        if (visitSource) {
+          appendOriginal(source.slice(cursor));
+          return { source: activeParts.join(""), sourceLines, sourceFiles, expandedLines, logicalLocations };
         }
         return true;
       } finally {
         ancestors.delete(parent);
       }
     };
-    for (const file of unit.files)
-      if (!await visit(file)) return;
+    for (const file of unit.files) {
+      const projection = await visit(file, sourceSpellings?.get(file) ?? undefined);
+      if (projection === false) return;
+      if (projection !== true) visitSource?.(projection);
+    }
   }
   return includes;
 }

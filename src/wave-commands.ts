@@ -2984,7 +2984,7 @@ export function registerWaveCommands(
         }
         return;
       }
-      const source = failure.failure.event.source;
+      const source = failure.failure.physicalSource ?? failure.failure.event.source;
       const choices: {
         label: string; file?: string; line?: number; diff?: true; rerun?: true; checkpoint?: true;
         vcs?: true; assertionRerun?: true;
@@ -3017,7 +3017,8 @@ export function registerWaveCommands(
       if (source)
         choices.push({
           label: "Open failure source",
-          file: resolveRegressionSource(failure.run, source.file, dirname(failure.run.project ?? failure.failure.file)),
+          file: failure.failure.physicalSource?.file ??
+            resolveRegressionSource(failure.run, source.file, dirname(failure.run.project ?? failure.failure.file)),
           line: source.line,
         });
       const diagnostics: typeof choices = [

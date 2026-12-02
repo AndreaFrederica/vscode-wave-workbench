@@ -8874,3 +8874,220 @@ VIDE Release 构建、Workbench 类型检查和构建通过。141 项定向回�
 - [ ] **剩余覆盖。** 无包含关系的跨文件迁移和复杂预处理语法仍需补齐。原生 DUTRCA 的许可约束见批次 994。
 
 类型检查、构建和空白检查通过。定向测试 6 项通过，集中回归 111 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。证据见 `/tmp/ww-regression-include-units-1017-1YeuGZ` 的 `regression.log`、`focused.log`、`grouped.json`、`candidate-*/sim.log`、`probe/sim.log` 和 `desktop/verified.json`。
+
+### 长期对齐批次 1018
+
+- [x] **独立编译文件中的断言迁移。** 模块从原文件拆到单独编译的文件后，使用两侧文件列表里的活动源码核对唯一的模块、命名生成作用域和断言声明。相同断言沿用基准位置归组，表达式改动仍单独保留。两侧各自保留原始诊断位置。测试覆盖未启用的同名声明、不同模块的同名标签，以及基准出现两个同作用域声明的歧义。
+- [x] **VCS、Verilator 和桌面。** 三次 VCS 运行在 3 ns 共报六条失败，使用基准文件列表后从四组收敛到三组。VNC 从归并组跳到候选 `rtl/monitor.sv` 第 5 行。Verilator 5.054 在 3 ns 复现第 4 行的 `check_accept`，随即停止。
+- [x] **Verdi 录波对照。** T-2022.06-SP2 的 `fsdbreport` 核对原文件和拆分候选的 `/dual_tb/request`，均在 2 ns 置位、4 ns 清零。按本机《Regression Debug Automation User Guide》第 70–73 页尝试原生 DUTRCA。用 `FSDB_GATE=0` 重录通过录波格式检查，随后配置校验仍无法签出 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 跨文件的未命名生成块重编号、宏生成的断言、带 action block 的声明和等价表达式改写仍需补齐。
+
+类型检查和构建通过。集中回归 112 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。证据见 `/tmp/ww-regression-moved-module-1018-OHZWM5` 的 `regression.log`、`grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle-nogate.log`。
+
+### 长期对齐批次 1019
+
+- [x] **带 action block 的断言归组。** 读取完整属性和通过、失败动作，覆盖命名块和嵌套条件。排版与注释可独立变化，字符串内容按字面保留。单独修改动作体时，归组也会识别日志仍指向原声明行的失败。
+- [x] **VCS、Verilator 和桌面。** 三次 VCS 运行在 3 ns 各报两次失败。移动声明的相同失败归并，仅改写失败动作的记录单独成组，三组大小为 3、2、1。VNC 从合并组打开候选 `tb.sv` 第 15 行。Verilator 5.054 在 3 ns 输出两条失败动作，并继续运行到 6 ns。
+- [x] **Verdi 录波对照。** `fsdbreport` 导出的三份 `/action_tb/request` 波形一致。原生 DUTRCA 配置校验仍缺少 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 动作体里的 `case`、`fork`、宏生成断言和等价表达式改写继续跟踪。
+
+证据见 `/tmp/ww-regression-assertion-actions-1019-WLVDyr` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv`、`native-rda/oracle.log` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。定向测试 8 项通过。集中回归 113 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-actions-1019-WLVDyr/regression.log`。
+
+### 长期对齐批次 1020
+
+- [x] **归组识别动作块中的控制结构。** 读取完整的 `case` 分支、`fork` 并行块和 `do … while` 循环。测试覆盖范围标签、三元表达式中的冒号、`join_any`、`disable fork` 和 `wait fork`，并核对分支体编辑的归组指纹。
+- [x] **VCS、Verilator 和桌面。** 三次 VCS 运行在 3 ns 共报六次失败。归组得到大小为 3、2、1 的三组，只有改动并行分支中输出字符串的失败单独成组。VNC 跳到候选 `tb.sv` 第 21 行。Verilator 5.054 在 3 ns 执行两条失败动作并运行至 6 ns。
+- [x] **Verdi 录波对照。** `fsdbreport` 核对三份请求波形一致，原生 DUTRCA 配置校验仍缺 `VERDI-APEX-RT`。VCS 编译日志记录 `cfs_ident_exec` 异常退出，以及随后成功生成 KDB。三次仿真均生成了可读的日志和 FSDB。
+- [ ] **剩余覆盖。** 宏生成的断言、跨文件未命名生成块重编号和等价表达式仍需继续核查。
+
+证据见 `/tmp/ww-regression-assertion-control-1020-jGtnVW` 的 `grouped.json`、`candidate-*/compile.log`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 113 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-control-1020-jGtnVW/regression.log`。
+
+### 长期对齐批次 1021
+
+- [x] **按宏展开结果归组。** 复用编译文件列表和有序的宏状态，识别带参数和嵌套的并发断言宏，保留原始调用行。定向测试覆盖跨文件移动、跨行参数，以及调用行不变而头文件中的表达式变化。
+- [x] **真实 VCS、Verilator 和 VNC 验收。** 三次 VCS 运行在 3 ns 共报六条失败。配置基准文件列表后，组数由四组收敛到三组，大小分别为 3、2、1。VNC 跳到候选 `monitor.sv` 第 5 行的宏调用。Verilator 5.054 在同一时刻报第 3 行的 `check_accept`，随即停止。VCS 编译日志仍记录 `cfs_ident_exec` 异常退出，三次仿真均产出已核对的失败日志和 FSDB。
+- [x] **Verdi 录波对照。** 三份 `/macro_tb/request` 波形一致。原生 DUTRCA 配置校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 单次宏调用展开成多条声明或完整模块、编译器内置宏、跨文件未命名生成块重编号和等价表达式仍需核查。
+
+证据见 `/tmp/ww-regression-assertion-macros-1021-b2LMZC` 的 `baseline-grouped.json`、`grouped.json`、`candidate-*/sim.log`、`candidate-*/compile.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv`、`native-rda/oracle.log` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。定向测试 9 项通过。集中回归 114 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-macros-1021-b2LMZC/regression.log`。
+
+### 长期对齐批次 1022
+
+- [x] **同一宏调用生成模块和多条断言。** 保留宏展开后的声明边界，并将展开行映射到调用行。位于同一调用点的断言按各自的模块作用域、标签和表达式归组。定向测试覆盖单行定义、跨行调用及后续宏调用的行号。
+- [x] **VCS、Verilator 和 VNC。** 三次 VCS 运行在 3 ns 共报六条失败。两条断言共用调用行，仍各自归组，改写的一条失败单独保留。VNC 从 `check_ready` 组跳到候选 `monitor.sv` 第 3 行。Verilator 5.054 同在 3 ns 报 `check_accept`，诊断指向参数续行第 4 行。
+- [x] **Verdi 录波对照。** `fsdbreport` 核对三份请求波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。VCS 编译仍记录 `cfs_ident_exec` 异常，实际运行生成可读日志和 FSDB。
+- [ ] **剩余覆盖。** Verilator 原始断言日志的导入和续行归组、编译器内置宏、跨文件未命名生成块重编号和等价表达式仍需核查。
+
+证据见 `/tmp/ww-regression-assertion-projection-1022-zSPwoW` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-*/compile.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv`、`native-rda/oracle.log` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。定向测试 10 项通过。集中回归 115 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-assertion-projection-1022-zSPwoW/regression.log`。
+
+### 长期对齐批次 1023
+
+- [x] **直接导入 Verilator 断言失败。** 识别带时间戳的断言失败诊断。相邻的 `Verilog $stop` 若提供相同文件名和行号，可补全源路径。时间没有打印单位时使用运行清单的 `scale`。
+- [x] **宏续行归组及桌面跳转。** 使用同一个宏调用的行范围、断言标签和编译作用域核对声明。三份 VCS 原始日志与两份 Verilator 原始日志共八次失败，归为 3、3、2 条。VNC 从同组打开 VCS 的 `monitor.sv` 第 3 行和 Verilator 的第 4 行，两条都在 3 ns 失败。
+- [ ] **剩余覆盖。** Verilator 默认遇到该失败后即停止，原始日志只提供已报告的失败和时刻。原生 DUTRCA 仍缺 `VERDI-APEX-RT`，VCS 录波的 Verdi 对照沿用批次 1022。编译器内置宏、跨文件未命名生成块重编号和等价表达式继续核查。
+
+证据见 `/tmp/ww-regression-verilator-1023-j2RNNE` 的 `grouped.json`、`desktop/verified.json`、`verilator-b.log` 和 `focused.log`。其余模拟器原始日志和录波见 `/tmp/ww-regression-assertion-projection-1022-zSPwoW`。
+
+类型检查、构建和空白检查通过。集中回归 116 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-verilator-1023-j2RNNE/regression.log`。
+
+### 长期对齐批次 1024
+
+- [x] **跨文件归组与未命名生成块重编号。** 使用两份编译清单匹配唯一的生成块声明和断言标签。按实例下标归组，保留失败记录中的实际层次路径。定向测试还覆盖用户显式命名的 `genblk5`。
+- [x] **VCS、Verilator 和 VNC。** VCS 三次运行在 3 ns 共九次失败。拆分模块并插入生成块后，编号从 `genblk1` 变为 `genblk2`。配置基准文件列表后从六组收敛为五组，按下标保留两组表达式改写。Verilator 复现的首个失败也归入对应改写组。VNC 从基准实例组跳到候选 `monitor.sv` 第 8 行。
+- [x] **Verdi 录波对照。** 三份 `/gen_tb/request` 波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。VCS 的 `cfs_ident_exec` 仍报告异常，三次仿真均产出已验证的日志和 FSDB。
+- [ ] **剩余覆盖。** 复杂或重复生成块的对应、编译器内置宏，以及断言表达式等价性仍需核查。
+
+证据见 `/tmp/ww-regression-genblk-1024-dCYzQK` 的 `baseline.json`、`grouped.json`、`combined.json`、`candidate-*/compile.log`、`candidate-*/sim.log`、`candidate-c/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 117 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-genblk-1024-dCYzQK/regression.log`。
+
+### 长期对齐批次 1025
+
+- [x] **归组比较断言中的源位置宏。** 识别作为断言属性、动作或嵌套宏参数的 `__LINE__` 和 `__FILE__`。实测 VCS 在跨行宏调用中使用首行并保留顶层输入的 `./`，Verilator 5.054 使用结束行并规范化拼写。定向测试核对两种展开值，以及编译器不明确时的跨行行为。
+- [x] **真实 VCS、Verilator 和桌面。** VCS 的六条失败归成四组。三条普通断言合组，三个位置宏动作因报告值不同分别保留。候选 B 在 VCS 打印 `./tb.sv 8`，同一输入在 Verilator 打印 `tb.sv 9`。VNC 核对了回归组的候选源码跳转。
+- [x] **Verdi 录波对照。** 三份 `/loc_tb/request` 波形一致。原生 DUTRCA 仍缺 `VERDI-APEX-RT`。VCS 日志继续记录 `cfs_ident_exec` 异常，三次仿真均生成可读日志和 FSDB。
+- [ ] **剩余覆盖。** 头文件路径拼写、`line` 指令、未核实的编译器方言和断言表达式等价性继续核查。
+
+证据见 `/tmp/ww-regression-builtins-1025-VRI0R9` 的 `vcs-probe.log`、`verilator-probe.log`、`probe-inc`、`grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`desktop/verified.json` 和 `verdi/*-request.csv`。
+
+类型检查、构建和空白检查通过。集中回归 118 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-builtins-1025-VRI0R9/regression.log`。
+
+### 长期对齐批次 1026
+
+- [x] **头文件中的断言位置宏。** 在包含位置保留头文件断言的模块和生成块作用域，同时记录头文件的物理行号。按实际命中的目录解析相对或绝对 `+incdir` 下的 `__FILE__`。VCS 与 Verilator 探针覆盖工作目录、相对目录和绝对目录。
+- [x] **VCS、Verilator 和桌面验收。** 三次 VCS 在 3 ns 共报六条失败。相同相对路径的头文件断言合组，绝对路径展开的动作单独保留。Verilator 5.054 实测相对目录的展开去掉前导 `./`。VNC 从回归组打开候选 `include/checks.svh` 第 1 行。
+- [x] **Verdi 录波对照。** 三份 `/loc_tb/request` 波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。VCS 编译仍记录 `cfs_ident_exec` 异常，三次仿真均生成可读日志和 FSDB。
+- [ ] **剩余覆盖。** `line` 指令、特殊文件列表的路径拼写和断言表达式等价性继续核查。
+
+证据见 `/tmp/ww-regression-header-builtins-1026-DlZ17M` 的 `default`、`relative` 和 `absolute` 探针，及 `grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 118 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-header-builtins-1026-DlZ17M/regression.log`。
+
+### 长期对齐批次 1027
+
+- [x] **逻辑位置和物理源码对应。** 跟踪活动的 `line` 指令，按逻辑文件、行号、断言标签和作用域核对唯一声明。宏展开使用逻辑位置。回归失败详情保留原始诊断并提供独立的物理跳转位置。
+- [x] **VCS、Verilator 和桌面验收。** 三次 VCS 在 3 ns 共报六条失败，归为 3、2、1 条。两条 `generated/spec.sv:410` 失败分别来自实际头文件第 2、4 行，动作值不变时合组，打印值改为 99 的失败单独保留。VNC 从回归组打开候选头文件第 4 行，Verilator 5.054 打印相同的逻辑位置。
+- [x] **Verdi 录波对照。** 三份 `/loc_tb/request` 波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 特殊文件列表路径拼写、续行诊断对应逻辑区间、转义逻辑路径以及断言表达式等价性继续核查。
+
+证据见 `/tmp/ww-regression-line-directive-1027-N4Ju2A` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 119 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-line-directive-1027-N4Ju2A/regression.log`。
+
+### 长期对齐批次 1028
+
+- [x] **宏调用逻辑行区间。** 用编译后声明的调用区间匹配 `line` 之后的首行和续行，带空格的路径可直接核对。Verilator 只报告文件名时，在同一断言标签和调用区间里核对唯一声明。双反斜杠的处理按本机 VCS 和 Verilator 实测区分。
+- [x] **VCS、Verilator 和桌面验收。** 四份原始日志共七条失败，归为 3、3、1 条。两种模拟器分别报告 `generated/spec view.sv` 第 410、411 行。VNC 核对候选头文件的第 5、6 行，表达式改写的失败单独保留。
+- [x] **Verdi 录波对照。** 三份 `/loc_tb/request` 波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 其他路径转义、特殊文件列表拼写和断言表达式等价性继续核查。
+
+证据见 `/tmp/ww-regression-logical-macro-1028-SxaOsa` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`escaped`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 119 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-logical-macro-1028-SxaOsa/regression.log`。
+
+### 长期对齐批次 1029
+
+- [x] **嵌套文件列表的源码和包含路径。** VCS、Verilator 探针覆盖相对及绝对 `-F`、普通 `-f`、`-F` 嵌套 `-f` 与嵌套 `-F`。回归按已识别的编译器选择输入，并保留用于 `__FILE__` 的路径拼写。定向测试核对两种模拟器选中的物理输入和目录。
+- [x] **真实 VCS、Verilator 和桌面。** 三份 VCS 日志共六条失败，归为 3、2、1 条。相同相对路径的头文件断言形成一组，绝对路径导致的动作差异独立成组。Verilator 5.054 从同一份嵌套列表选中工作目录中的头文件。VNC 从 VCS 失败组打开 `cfg/inc/checks.svh` 第 1 行。
+- [x] **Verdi 录波对照。** 三份 `/loc_tb/request` 波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 环境变量和更复杂文件列表的原始拼写、其他路径转义和断言表达式等价性仍需核查。
+
+证据见 `/tmp/ww-regression-filelist-1029-7Vlbq7` 下五种文件列表探针，及 `grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 120 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-filelist-1029-7Vlbq7/regression.log`。
+
+### 长期对齐批次 1030
+
+- [x] **编译环境与路径拼写。** 按候选和基准的环境值展开文件列表路径，保留模拟器用于 `__FILE__` 的拼写。实测 VCS 支持 `$VAR` 和 `${VAR}`，Verilator 5.054 也支持 `$(VAR)`。
+- [x] **简单 SVA 布尔谓词等价。** 对相同采样时钟、动作和信号集合，枚举逻辑非、与、或的四态真值。真实 VCS 在 1 ns 和 3 ns 各复现两种德摩根写法的同一失败，四条记录合组。定向测试核对四态真值不同的改写和动作差异分别保留。
+- [x] **VCS、Verilator、VNC 和 Verdi 验收。** 三次 VCS 共八条失败，归组大小为 4、2、1、1。Verilator 实测展开了头文件路径。VNC 打开实际头文件第 1 行，Verdi 核对了三份请求波形。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 时序运算符、谓词函数调用、不同采样条件和复杂路径转义继续核查。
+
+证据见 `/tmp/ww-regression-environment-1030-dn4tRB` 的 `bare`、`brace`、`paren` 探针，及 `grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`desktop/verified.json`、`verdi/*-request.csv` 和 `native-rda/oracle.log`。
+
+集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。最终修订通过类型检查、构建及 3 项定向测试。见 `/tmp/ww-regression-environment-1030-dn4tRB/regression.log` 和 `/tmp/ww-regression-environment-1030-dn4tRB/focused-final.log`。
+
+### 长期对齐批次 1031
+
+- [x] **固定周期的 SVA 时序蕴含等价。** 在相同显式时钟下，分别核对布尔前件、后件、`disable iff` 和动作。单周期前后件的 `|=>` 与 `|-> ##1` 可按相同采样周期归组。定向测试覆盖周期、禁止条件和四态谓词变化。
+- [x] **VCS、Verilator 和 VNC。** VCS 的两次等价写法均于 3 ns 启动、5 ns 失败，`##2` 在 7 ns 失败。加入 Verilator 5.054 的 5 ns 失败后，两组大小为 3 和 1。VNC 从等价组打开候选第 6 行。
+- [x] **Verdi 录波对照。** 三份请求和应答波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 范围延迟、复合序列、采样函数及多时钟关系继续核查。
+
+证据见 `/tmp/ww-regression-temporal-1031-q8qK7Q` 的 `grouped.json`、`combined.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`desktop/verified.json`、`verdi/*.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-temporal-1031-q8qK7Q/regression.log`。
+
+### 长期对齐批次 1032
+
+- [x] **SVA 范围延迟与串接顺序。** 对单时钟布尔采样序列，核对前件和后件内每步的谓词、固定延迟和范围边界。支持将 `|=>` 的一拍偏移计入后件首段范围。定向测试覆盖同一周期的范围写法、延迟上界和采样顺序的变化。
+- [x] **VCS 和 VNC。** 四次 VCS 各报一次失败，归为 2、1、1 条。两种等价写法都在 11 ns 失败。扩大上界后在 13 ns 失败，交换采样顺序的版本在 11 ns 失败且独立成组。VNC 打开候选断言第 6 行。
+- [x] **Verilator 和 Verdi 对照。** Verilator 5.054 拒绝序列前缀中的有界范围延迟，固定延迟版本在 9 ns 报失败。Verdi 核对四份录波的请求、发出、应答和完成信号一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 重复、分支组合、带匹配副作用的序列和多时钟关系继续核查。
+
+证据见 `/tmp/ww-regression-sequences-1032-BGa2HC` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-compile.log`、`verilator-fixed/sim.log`、`desktop/verified.json`、`verdi/*-*.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-sequences-1032-BGa2HC/regression.log`。
+
+### 长期对齐批次 1033
+
+- [x] **连续重复等价。** 单时钟序列中，固定正次数重复可与相同谓词的逐拍串接合组。归组核对重复范围和采样间隔。定向测试覆盖 `[*2]`、`[*2:2]` 和两次相隔一拍的采样等价，以及 `[*2:3]` 和间隔两拍的独立分组。
+- [x] **VCS 和 Verilator。** 四次 VCS 共七条失败，归为 4、2、1 条。固定重复及其等价串接均在 7 ns 和 9 ns 失败。范围扩大后，虽然这组激励下的失败时刻相同，仍保留独立组。Verilator 5.054 对固定重复和范围重复均在 7 ns 报首个失败，并各自归入对应组。
+- [x] **VNC 和 Verdi。** VNC 从等价组打开候选 `tb.sv` 第 5 行。Verdi 核对四份录波的请求和应答一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 零次重复、非连续重复、分支组合、采样函数和多时钟关系继续核查。
+
+证据见 `/tmp/ww-regression-sva-repeat-1033-hmEVzk` 的 `grouped.json`、`combined.json`、`candidate-*/sim.log`、`candidate-{a,c}/verilator-sim.log`、`desktop/verified.json`、`verdi/*-*.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-sva-repeat-1033-hmEVzk/regression.log`。
+
+### 长期对齐批次 1034
+
+- [x] **SVA 分支组合。** 在单时钟、无匹配副作用的采样序列中比较 `or`、`and`、`intersect`，按优先级和括号核对结构。定向测试覆盖三种运算符的分支互换，以及运算符改变产生的差异。
+- [x] **VCS、Verilator 和 VNC。** 交换 `or` 的两次 VCS 运行都在 7 ns 失败，Verilator 5.054 的同一失败也归入该组。`and` 在 9 ns 失败并独立成组，`intersect` 在该激励下运行至 14 ns 且未报断言失败。VNC 已从等价组打开候选第 5 行。
+- [x] **Verdi 录波对照。** 四份录波的请求、发出、忙和应答信号一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 串接内部的分支组合、非连续重复、采样函数和多时钟关系继续核查。
+
+证据见 `/tmp/ww-regression-sva-branches-1034-GtGWYS` 的 `grouped.json`、`combined.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`desktop/verified.json`、`verdi/*-*.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-sva-branches-1034-GtGWYS/regression.log`。
+
+### 长期对齐批次 1035
+
+- [x] **串接内部的分支和非连续重复。** 维护括号分支在串接中的顺序和延迟。分别匹配 `[*N]`、`[=N]` 与 `[->N]`，并把固定次数和相同上下界的写法对应。相邻断言合成一个源码改动区间时，归组按完整声明分别核对。
+- [x] **VCS、Verilator 和 VNC。** 四次 VCS 共六条失败，归为 2、2、1、1 条。串接中的分支互换合组，改变运算符独立成组。另一组尾随空档激励中，`[=2]` 在 15 ns 失败，`[->2]` 未报该断言失败。Verilator 5.054 拒绝 `[=2:2]` 的范围重复，移除该断言后，嵌套分支的 9 ns 失败归入对应组。VNC 打开候选第 5 行。
+- [x] **Verdi 录波对照。** 四份录波的相关信号一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 空匹配、采样函数、带匹配副作用的序列和多时钟关系继续核查。
+
+证据见 `/tmp/ww-regression-nested-sequence-1035-AYc2Xe` 的 `grouped.json`、`combined.json`、`candidate-*/sim.log`、`candidate-b/verilator-compile.log`、`verilator-branch/sim.log`、`trailing-gap/*/sim.log`、`desktop/verified.json`、`verdi/*-*.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-nested-sequence-1035-AYc2Xe/regression.log`。
+
+### 长期对齐批次 1036
+
+- [x] **SVA 采样函数。** 显式时钟下，简单信号的采样调用可作为四态谓词参与归组。`$past(signal)` 和 `$past(signal, 1)` 等价，拍数、门控、边沿或指定采样事件变化保留为独立证据。
+- [x] **VCS、Verilator 和 VNC。** 四次 VCS 共七条失败，归为 4、2、1 条。隐式和显式一拍的版本都在 7 ns 和 11 ns 失败。两拍版本仅在 11 ns 失败，带门控版本独立归组。Verilator 5.054 的无门控版本在 7 ns 报首个失败并归入对应组。该版本编译器拒绝 `$past` 的门控参数。VNC 打开候选源码第 5 行。
+- [x] **Verdi 录波对照。** 四份录波的请求、授权和门控信号一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 采样函数的复杂参数、多个采样时钟的相互关系、空匹配和带副作用的序列继续核查。
+
+证据见 `/tmp/ww-regression-sampled-sva-1036-tTFRMO` 的 `grouped.json`、`combined.json`、`candidate-*/sim.log`、`candidate-b/verilator-sim.log`、`candidate-d/verilator-compile.log`、`desktop/verified.json`、`verdi/*-*.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-sampled-sva-1036-tTFRMO/regression.log`。
+
+### 长期对齐批次 1037
+
+- [x] **复杂采样参数。** 支持层次信号、常量索引和选位，以及无副作用的布尔表达式。采样表达式按结构比较，门控按四态真值比较。定向测试覆盖门控改写、不同向量位和指定采样边沿。
+- [x] **VCS、Verilator 和 VNC。** VCS 的六条失败归为 4、2 条。等价门控的两个版本分别在 7 ns、11 ns 失败。改用逻辑或的门控虽然在相同时刻失败，仍独立成组。改用另一向量位后跑至 16 ns，未报该断言失败。Verilator 5.054 拒绝门控参数，无门控版本在 7 ns 报失败。VNC 打开候选第 6 行。
+- [x] **Verdi 录波对照。** 四份请求、授权和门控信号波形一致。原生 DUTRCA 校验仍缺 `VERDI-APEX-RT`。
+- [ ] **剩余覆盖。** 多个时钟的实际切换、复杂采样事件、空匹配和带副作用的序列继续核查。
+
+证据见 `/tmp/ww-regression-sampled-expressions-1037-veaSOK` 的 `grouped.json`、`candidate-*/sim.log`、`candidate-b/verilator-compile.log`、`verilator-ungated/sim.log`、`desktop/verified.json`、`verdi/*-*.csv` 和 `native-rda/oracle.log`。
+
+类型检查、构建和空白检查通过。集中回归 121 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-regression-sampled-expressions-1037-veaSOK/regression.log`。

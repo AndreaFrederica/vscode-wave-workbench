@@ -201,6 +201,7 @@ export async function importDvsimRegression(
       version: 1, reference: options.reference,
       runs: imported.map(({ issues, waveform, originalKdb, ...run }) => ({
         ...run, scale: options.scale, traceFilelist: options.filelist,
+        referenceTraceFilelist: options.referenceFilelist,
         sourceRoot: options.sourceRoot ?? (options.filelist && dirname(options.filelist)),
         referenceSourceRoot: options.referenceSourceRoot ?? (options.referenceFilelist && dirname(options.referenceFilelist)),
       })),
