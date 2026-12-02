@@ -6,6 +6,7 @@ export type AssertionAttemptSummary = {
   path: string;
   attempts: number;
   results: Record<string, number>;
+  nativeStatuses: Record<string, number>;
   firstTimeFs?: string;
   lastTimeFs?: string;
   records: number[];
@@ -25,11 +26,13 @@ export function summarizeAssertionAttempts(events: readonly VerificationEvent[])
   for (const event of events) {
     if (event.kind !== "assertion") continue;
     const summary = summaries.get(event.path) ?? {
-      path: event.path, attempts: 0, results: {}, records: [],
+      path: event.path, attempts: 0, results: {}, nativeStatuses: {}, records: [],
     };
     summary.attempts++;
     const result = event.result ?? event.nativeStatus ?? "unknown";
     summary.results[result] = (summary.results[result] ?? 0) + 1;
+    if (event.nativeStatus)
+      summary.nativeStatuses[event.nativeStatus] = (summary.nativeStatuses[event.nativeStatus] ?? 0) + 1;
     summary.records.push(event.record);
     const time = eventTime(event);
     if (time !== undefined) {

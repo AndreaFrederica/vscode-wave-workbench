@@ -4121,6 +4121,8 @@ export function registerWaveCommands(
             Object.entries(summary.results).map(([result, count]) => count + " " + result).join(", "),
           detail: [summary.firstTimeFs && "First " + summary.firstTimeFs + " fs",
             summary.lastTimeFs && "Last " + summary.lastTimeFs + " fs",
+            Object.keys(summary.nativeStatuses).length &&
+              "Native " + Object.entries(summary.nativeStatuses).map(([status, count]) => count + " " + status).join(", "),
             "Records " + summary.records.join(", ")].filter(Boolean).join(" · "),
           summary,
         })), { title: "Assertion attempts", matchOnDescription: true, matchOnDetail: true });
