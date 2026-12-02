@@ -8,7 +8,7 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 | **nWave / nState** 有值、转换和通配查询、同刻变化显示、多窗联动、状态转移图和状态序列搜索。显示能力依赖 dump 中保存的数据。 | 已有跳边沿、A/B、标记、分组、虚拟信号和事务行。全时间范围的条件查找、同刻变化视图及 FSM 搜索待补。见 **波形**。来源 `verdi.pdf` pp. 504–505、553–555、669–671，`tcl.pdf` pp. 485–486、633–638。 |
 | **OneTrace / Temporal Flow View** 有静态 Driver/Load、按当前值回溯、按拍和按变化时刻展开、活动输入和触发 X 的路径。交互模式下还可用 TB 调用帧。 | 已有跨实例、跨 DUT/TB 的静态和时间追踪，能够利用分支、求值、提交和回调记录。候选与证据缺口已在报告中保留，待补交互中的拍/事件切换、跨窗统一定位、X 来源和带帧的动态 TB 证据。见 **追踪**。来源 `verdi.pdf` pp. 142–153、749–753、775–781，`Verdi_SVTB_Interactive_Debug.pdf` pp. 170–184。 |
 | **交互仿真** 有按实例和语句列定位的条件断点、调用栈和线程、局部变量、运行中加采、检查点、状态恢复和反向单步。部分能力依赖仿真器和编译选项。 | 已验证 VS Code 启动 VCS、源码断点、按拍单步、实时波形和 RTL/TB 目标切换。当前实时查看器用已配置的时间槽末采样。缺运行中加采、语句级状态、真实线程栈和状态回退。见 **调试**。来源 `Verdi_SVTB_Interactive_Debug.pdf` pp. 10–20、41–49、76–93、97–111、138–167。 |
-| **断言、日志和事务** 有 SVA attempt 及时间轴、日志定位、UVM phase/factory/sequence、事务属性、关系、事务表和事务比较。 | 已有从引脚解码的 AXI/TileLink 事务和桥接关联。TB/UVM 自带的事务、断言及日志尚未形成一个数据入口。见 **验证事件**。来源 `verdi.pdf` pp. 1118–1141，`UVMDebugUserGuide.pdf` pp. 55–73，`Verdi_Transaction_and_Protocol_Debug.pdf` pp. 70–100、115–158，`RDA_UserGuide.pdf` pp. 18–23。 |
+| **断言、日志和事务** 有 SVA attempt 及时间轴、日志定位、UVM phase/factory/sequence、事务属性、关系、事务表和事务比较。 | 已有结构化/VPI/Verdi FSDB assertion 入口、VCS UVM phase/objection/factory/sequence 录制、调用帧和源码跳转，以及 AXI/TileLink 事务关联与比较。剩余范围是原生 FSDB 未暴露的 property 子序列和局部变量，以及未插桩会话的在线 factory 全量枚举和对象生命周期。见 **验证事件**。来源 `verdi.pdf` pp. 1118–1141，`UVMDebugUserGuide.pdf` pp. 55–73，`Verdi_Transaction_and_Protocol_Debug.pdf` pp. 70–100、115–158，`RDA_UserGuide.pdf` pp. 18–23。 |
 
 ## P0 · 两次仿真的首个差异
 
@@ -95,7 +95,7 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 | nWave 大库与 nCompare 映射规则，`verdi.pdf` 第 782–783 页及附录 D | 双运行支持显式路径、固定时移、按拍对齐和首差异定位。已支持按实例相对路径配对、前缀或后缀映射、方向性四态位规则。类型变量捕获和索引表达式见批次 87。仍需核查多维数组映射及大库容量。独立 FSDB 读者对窗口标志和有序记录的兼容性、查看器超大 tick 精确定位仍有差距。 |
 | Temporal Flow、Trace X 和 Clock Analyzer，`verdi.pdf` 第 733–734、749–753、775–781、1046 页 | Workbench 有按拍、按变化的证据图、首次 X、多信号 X 汇总、按 elaboration 展开时钟域和结构跨域候选。时钟域支持直连、反相、寄存器派生时钟、显式时钟源、简单门控、显式锁存器及直接单比特同步器结构。SDC 已支持绑定命名和派生时钟、标注时钟组及路径例外。双运行支持从选中差异沿有采样证据的扇入回溯。原生 Behavior Trace 逐路径对照、复杂 SDC、通用门控和同步器模板、X 悲观传播识别仍待补。 |
 | 语句列、回退与约束调试，`Verdi_SVTB_Interactive_Debug.pdf` 第 42–43、97–111、130–153 页 | VCS UCLI 可查看线程、栈、局部变量，支持受构建和许可证约束的回退及求解统计。VS Code 同一调试会话已能按时刻、信号事件、源码行和检查点回退。指定对象创建点的回退见批次 329–332。 |
-| SVA、UVM、事务关系，`verdi.pdf` 的 Assertion Tab 和第 1675–1677 页，`UVMDebugUserGuide.pdf` 第 55–76 页，`Verdi_Transaction_and_Protocol_Debug.pdf` 第 12–13、146–147 页 | 已能导入结构化 attempt、原生 FSDB 断言结果、VCS VPI 断言回调、UVM 事务及日志。原生 FSDB 支持读取事务流、属性和显式关系，可跨流导航并按属性关联 AXI/TileLink。Assertion 子序列、接受状态及局部变量，UVM phase、factory 与对象历史待补。 |
+| SVA、UVM、事务关系，`verdi.pdf` 的 Assertion Tab 和第 1675–1677 页，`UVMDebugUserGuide.pdf` 第 55–76 页，`Verdi_Transaction_and_Protocol_Debug.pdf` 第 12–13、146–147 页 | 已能导入结构化 attempt、原生 FSDB 断言结果、VCS VPI 断言回调、UVM phase/objection/factory/sequence 及日志。原生 FSDB 支持读取事务流、属性和显式关系，可跨流导航并按属性关联 AXI/TileLink。原生 FSDB 当前接口未提供 property 子序列和局部变量，在线 factory 全量注册表及对象生命周期依赖 VCS UCLI 与仿真插桩。 |
 | SmartLog、回归归类和 DUT 根因，`RDA_UserGuide.pdf` 第 18–23、44–52 页及第 70 页起 | 已可归组并打开失败记录和双运行工程。带比较工程的失败可以自动选择差异并回溯扇入证据和相关源码改动。可批量收集所选失败组的代表运行，并按配方保存和恢复 VCS 检查点。原版 RDA 逐组对照、elaboration 比较和 DUT/TB 归因的剩余范围见后续记录。 |
 
 ### 2026-11-24 复核
@@ -10101,3 +10101,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [ ] **剩余源信息。** 原生 FSDB 的 property 表达式、局部变量和子序列仍没有通过当前接口暴露。KDB 回退只提供 declaration/definition 位置。
 
 类型检查、构建和空白检查通过。证据见 `/tmp/ww-verdi-sva.34a5tN/source-assertion.ndjson`、`fsdb-assertion-summary.json` 和 `verdi/statistics.txt`。
+
+### 长期对齐批次 1156
+
+- [x] **UVM 录制能力矩阵复核。** 真实 Verdi FSDB 的 phase 流返回 32 条记录，包含 common phase 的排队、开始和完成事件，保留 inst_id、domain、phase、时间和调用帧。factory 流返回 5 条记录，包含全局和实例 override 后的 SET/CREATE 事件及调用帧。
+- [x] **VCS/OpenTitan 工作流入口复核。** 现有 VS Code 和 MCP 入口可以分别浏览 phase、objection、factory、sequence 及对象来源帧。UVM 事件与事务时间线使用相同 FSDB backend 和 coverage 字段。
+- [ ] **剩余在线限制。** 未插桩在线会话的 factory 全量注册表、对象创建/销毁历史和自定义 phase 的完整枚举仍受 VCS UCLI 对关联数组和基类句柄的可见性限制。已有 factory.print 解析和 UCLI 局部对象查询继续作为能力边界内的回退。
+
+证据见 /tmp/ww-fsdb-scale.jCzoQk/uvm-history/factory-history 的 uvm-summary.ndjson、uvm-summary.log，以及清单批次 321–330 的 VCS UCLI 和桌面记录。
