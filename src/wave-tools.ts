@@ -455,6 +455,16 @@ export const toolDefinitions = [
     ["path"],
   ),
   tool(
+    "wave_assertion_summary",
+    "Summarize assertion attempts by property path, including normalized and native result statuses, physical time range, records, and native coverage.",
+    {
+      path: { type: "string" },
+      scale: { type: "string" },
+      limit: { type: "integer", minimum: 1, maximum: 10000 },
+    },
+    ["path"],
+  ),
+  tool(
     "wave_compare",
     "Run a comparison .waveproj or Verdi .ncr, or read a Verdi .nce report. Times are in femtoseconds and cursors in each original waveform's ticks.",
     {

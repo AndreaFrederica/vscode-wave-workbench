@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type { VerificationEvent } from "./verification-events";
+import { readVerificationEvents, type VerificationBackend } from "./verification-events";
+import { resolve } from "node:path";
 
 export type AssertionAttemptSummary = {
   path: string;
@@ -45,4 +47,26 @@ export function summarizeAssertionAttempts(events: readonly VerificationEvent[])
     summaries.set(event.path, summary);
   }
   return [...summaries.values()].sort((left, right) => left.path.localeCompare(right.path));
+}
+
+export async function assertionSummaryTool(
+  workspace: string,
+  args: Record<string, unknown>,
+  operation: AbortSignal,
+  backend: VerificationBackend,
+) {
+  if (typeof args.path !== "string" || !args.path) throw Error("Choose an assertion recording.");
+  const recording = await readVerificationEvents(resolve(workspace, args.path), {
+    scale: typeof args.scale === "string" ? args.scale : undefined,
+    limit: typeof args.limit === "number" ? args.limit : undefined,
+    kind: "assertion",
+    backend,
+  }, operation);
+  return {
+    filename: recording.filename,
+    summaries: summarizeAssertionAttempts(recording.events),
+    coverage: recording.coverage,
+    truncated: recording.truncated,
+    invalid: recording.invalid,
+  };
 }

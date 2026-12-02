@@ -10109,3 +10109,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [ ] **剩余在线限制。** 未插桩在线会话的 factory 全量注册表、对象创建/销毁历史和自定义 phase 的完整枚举仍受 VCS UCLI 对关联数组和基类句柄的可见性限制。已有 factory.print 解析和 UCLI 局部对象查询继续作为能力边界内的回退。
 
 证据见 /tmp/ww-fsdb-scale.jCzoQk/uvm-history/factory-history 的 uvm-summary.ndjson、uvm-summary.log，以及清单批次 321–330 的 VCS UCLI 和桌面记录。
+
+### 长期对齐批次 1157
+
+- [x] **Assertion 汇总接入后台。** 新增 MCP/前台工具 wave_assertion_summary，和 VS Code Assertion Attempts 入口使用同一汇总逻辑，返回 property 路径、归一化结果、原生状态、物理时间范围、记录号和 FSDB coverage。
+- [x] **真实后台对照。** 对本机 Verdi evaluate_result.fsdb 返回 4 个 property 汇总和 complete=true coverage。long_check 与 short_check 各有 3 次 attempt，其中 2 次 vacuous-success、1 次 failure。后台输出与桌面汇总一致。
+- [ ] **剩余字段。** property 子序列、局部变量和原生 accepted/disabled 独立字段仍受当前 FSDB/NPI 接口限制。
+
+证据见 /tmp/ww-verdi-sva.34a5tN/summary.ndjson、fsdb-assertion-summary.json 和 verdi/statistics.txt。

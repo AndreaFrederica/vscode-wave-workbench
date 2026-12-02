@@ -31,6 +31,7 @@ import { regressionTriageTool } from "./verification-regression";
 import { importDvsimRegressionTool } from "./regression-dvsim";
 import { regressionRerunTool } from "./regression-rerun";
 import { verificationLogTrackTool } from "./verification-log-track";
+import { assertionSummaryTool } from "./verification-assertion-summary";
 import {
   runWaveMath,
   type Operation,
@@ -251,6 +252,8 @@ export function registerWaveForegroundTools(
             }
             if (name === "wave_log_track")
               return verificationLogTrackTool(workspace, args, operation);
+            if (name === "wave_assertion_summary")
+              return assertionSummaryTool(workspace, args, operation, createVerificationBackend);
             if (name === "wave_decoder_compare")
               return compareTransactions(
                 args,
