@@ -226,6 +226,14 @@ export interface ConditionExhaustion {
 }
 
 type TimedValue = { time: bigint; value: string | undefined };
+type ClockSetupReplay = {
+  hold: bigint;
+  secondarySetup: bigint;
+  initialWindowEmpty: boolean;
+  readFirstOpening?: boolean;
+  readLaterOpenings?: boolean;
+};
+type ClockReplayWindow = TimeWindow & { sample: bigint };
 
 export function digitalValue(raw: string | undefined, descriptor: CompareSignal) {
   if (descriptor.slice) {
@@ -411,6 +419,8 @@ async function* compareToleranceEdges(
   condition?: ConditionChange[],
   earlierOpeningSides?: ReadonlyMap<bigint, 0 | 1>,
   retainAcrossConditions = false,
+  clockSetup?: ClockSetupReplay,
+  readOpeningPredecessor = false,
 ) {
   const early = BigInt(options.edgeTolerance?.earlyFs ?? "0");
   const late = BigInt(options.edgeTolerance?.lateFs ?? "0");
@@ -439,6 +449,10 @@ async function* compareToleranceEdges(
     candidateValue: state.right,
     ...(state.changeOrders && { changeOrders: state.changeOrders }),
   });
+  const deferred: ReturnType<typeof row>[] = [];
+  let firstWindowMismatch: { left: string; right: string } | undefined;
+  let comparedMismatch = false;
+  let recoveredMismatch = false;
   try {
     let [a, b] = await Promise.all([reference.next(), candidate.next()]);
     // Keep the first in-window transition when a predecessor supplies the initial value.
@@ -455,6 +469,8 @@ async function* compareToleranceEdges(
     let atWindowEntry = true;
     let gateIndex = 0;
     let gateActive = false;
+    let gateOpening = start;
+    let gateCount = Number(clockSetup?.initialWindowEmpty ?? false);
     let suspendedAt: bigint | undefined;
     let advanceEarlierSide: 0 | 1 | undefined;
     for (;;) {
@@ -465,10 +481,59 @@ async function* compareToleranceEdges(
       const candidateEdge = b.done ? undefined : b.value;
       const aTime: bigint = referenceEdge?.time ?? end + 1n;
       const bTime: bigint = candidateEdge?.time ?? end + 1n;
-      while (condition && gateIndex < condition.length && condition[gateIndex].time <= time)
-        gateActive = condition[gateIndex++].active;
+      const wasEnabled = gateActive;
+      const previousOpening = gateOpening;
+      const previousGateCount = gateCount;
+      let gateClosed = false;
+      while (condition && gateIndex < condition.length && condition[gateIndex].time <= time) {
+        const gate = condition[gateIndex++];
+        gateActive = gate.active;
+        if (gateActive) {
+          gateOpening = gate.time;
+          gateCount++;
+        } else gateClosed = true;
+      }
       const gateTime = condition?.[gateIndex]?.time ?? end + 1n;
       const enabled = !condition || gateActive;
+      if (clockSetup && comparedMismatch && !recoveredMismatch && left !== undefined && right !== undefined &&
+          sameValue(left, right, options)) recoveredMismatch = true;
+      if (firstWindowMismatch && (firstWindowMismatch.left !== left || firstWindowMismatch.right !== right))
+        firstWindowMismatch = undefined;
+      if (deferred.length) {
+        const first = deferred[0];
+        if (first.referenceValue !== left || first.candidateValue !== right) {
+          yield* deferred;
+          deferred.length = 0;
+        }
+      }
+      if (active && clockSetup && wasEnabled && gateClosed) {
+        // Keep the original spans until recovery or the final close. A run
+        // that is still mismatched at the final close can use one report row.
+        const terminal = !enabled && gateTime > end;
+        const unchanged = active.left === left && active.right === right;
+        const anchored = active.leftTime === previousOpening && active.rightTime === previousOpening;
+        const carry = unchanged && (clockSetup.hold > 0n || ordered && anchored);
+        const firstWindow = previousGateCount === 1;
+        const changedInFirstWindow = firstWindow && max(leftTime, rightTime) >= previousOpening;
+        if (!ordered && firstWindow && unchanged && max(leftTime, rightTime) > start)
+          firstWindowMismatch = { left: active.left, right: active.right };
+        if (terminal && unchanged && deferred.length) {
+          yield { ...deferred[0], endFsExclusive: String(time), candidateEndFsExclusive: String(time - scales.offset) };
+          deferred.length = 0;
+          active = undefined;
+        } else {
+          const canCarry = carry && !recoveredMismatch && !terminal && (!enabled || ordered) &&
+            !firstWindowMismatch && !changedInFirstWindow;
+          const difference = row(active, time);
+          if (canCarry) deferred.push(difference);
+          else {
+            yield* deferred;
+            deferred.length = 0;
+            yield difference;
+          }
+          active = undefined;
+        }
+      }
       if (active && suspendedAt !== undefined && (enabled || time !== suspendedAt &&
           (active.left !== left || active.right !== right))) {
         if (active.left !== left || active.right !== right) {
@@ -478,10 +543,15 @@ async function* compareToleranceEdges(
         suspendedAt = undefined;
       }
       // At the window boundary, compare the state after the first recorded transition.
-      if (!ordered || !atWindowEntry || min(aTime, bTime) > start) {
+      if (!ordered || !atWindowEntry || min(aTime, bTime) > start || readOpeningPredecessor) {
         if (enabled && (left === undefined || right === undefined)) missing = true;
         if (enabled && left !== undefined && right !== undefined && !sameValue(left, right, options)) {
-          if (!active) {
+          // With no hold, the first seek and the next zero-setup secondary
+          // clock can report changes within the setup interval. Later windows
+          // compare the values held at the projected opening.
+          if (!active && (!clockSetup || clockSetup.hold > 0n || time === gateOpening ||
+              gateCount === 1 || gateCount === 2 && clockSetup.secondarySetup === 0n)) {
+            comparedMismatch = true;
             const changeOrders = {
               reference: leftTime >= time ? leftOrder : 0,
               candidate: rightTime >= time ? rightOrder : 0,
@@ -526,10 +596,223 @@ async function* compareToleranceEdges(
         b = await candidate.next();
       }
     }
+    yield* deferred;
     if (active) yield row(active, suspendedAt ?? end);
     return missing;
   } finally {
     await Promise.all([reference.return(undefined), candidate.return(undefined)]);
+  }
+}
+
+async function* replayClockWindows(
+  reference: AsyncGenerator<TimedValue>,
+  candidate: AsyncGenerator<TimedValue>,
+  windows: ClockReplayWindow[],
+  selectionStart: bigint,
+  scales: { reference: bigint; candidate: bigint; offset: bigint },
+  options: ComparisonOptions & DigitalMatchOptions,
+  ordered: boolean,
+  operation: AbortSignal,
+  clockSetup: ClockSetupReplay,
+  readsPackedRecord: boolean,
+) {
+  const sources = [reference, candidate];
+  const buffers: TimedValue[][] = [[], []];
+  const reportScale = max(scales.reference, scales.candidate);
+  const orderedPackedSetupOnly = ordered && readsPackedRecord && clockSetup.hold === 0n;
+  type EdgeDifference = Omit<ComparisonDifference, "pair">;
+  let preceding: { rows: EdgeDifference[]; recovered: EdgeDifference[]; unreadChanges: boolean } | undefined;
+  let missing = false;
+  try {
+    const next = await Promise.all(sources.map(source => source.next()));
+    for (const [index, bounds] of windows.entries()) {
+      operation.throwIfAborted();
+      // Retain one predecessor and the events still visible to the next
+      // aperture. A change in the overlap is compared in both clock windows.
+      const previousBounds = windows[index - 1];
+      const preserveGap = ordered && readsPackedRecord && clockSetup.hold > 0n &&
+        previousBounds && previousBounds.end < bounds.start;
+      const keepFrom = min(preserveGap ? previousBounds.end : bounds.start, windows[index + 1]?.start ?? bounds.start);
+      const cycle = index + Number(clockSetup.initialWindowEmpty);
+      const heldOnly = (cycle === 0 ? clockSetup.readFirstOpening : clockSetup.readLaterOpenings) ||
+        clockSetup.hold === 0n && (cycle > 1 || cycle === 1 && clockSetup.secondarySetup > 0n);
+      const through = heldOnly ? bounds.start : bounds.end;
+      const checkOpeningPulse = heldOnly && orderedPackedSetupOnly;
+      const readThrough = checkOpeningPulse ? bounds.end : through;
+      const events = await Promise.all(sources.map(async (source, side) => {
+        const buffer = buffers[side];
+        let first = 0;
+        while (buffer[first + 1]?.time < keepFrom) first++;
+        buffer.splice(0, first);
+        while (!next[side].done && next[side].value.time <= readThrough) {
+          const event = next[side].value;
+          if (event.time < keepFrom) buffer[0] = event;
+          else buffer.push(event);
+          next[side] = await source.next();
+        }
+        return (async function* () {
+          for (const event of buffer) {
+            if (event.time > through) break;
+            yield event;
+          }
+        })();
+      }));
+      const opensAfterUnreadPulse = preserveGap && buffers.some(buffer => {
+        const opening = buffer.findLast(event => event.time < bounds.start);
+        return opening && buffer.some(event => event.time === previousBounds.end && event.value === opening.value) &&
+          buffer.some(event => event.time === bounds.start && event.value !== opening.value);
+      });
+      const readOpeningPredecessor = readsPackedRecord && !heldOnly && previousBounds && bounds.start > selectionStart &&
+        (previousBounds.end > bounds.start || opensAfterUnreadPulse);
+      const condition = [{ time: bounds.start, active: true }, { time: bounds.end, active: false }];
+      const rows = compareToleranceEdges(events[0], events[1], bounds, scales, options, ordered, operation,
+        condition, undefined, false, undefined, readOpeningPredecessor);
+      try {
+        const nextReportTick = floorToTick(bounds.start, reportScale) + reportScale;
+        const advancesInOpeningTick = () => buffers.some(buffer =>
+          buffer.some(event => bounds.start < event.time && event.time < nextReportTick));
+        const current = {
+          rows: [] as EdgeDifference[],
+          recovered: [] as EdgeDifference[],
+          unreadChanges: next.some(event => !event.done) || buffers.some(buffer => buffer.at(-1)?.time === bounds.end),
+        };
+        let row = await rows.next();
+        if (row.done !== true && row.value.startFs === String(bounds.start) && row.value.endFsExclusive === row.value.startFs &&
+            row.value.candidateEndFsExclusive === row.value.candidateStartFs) {
+          const opening = row.value;
+          row = await rows.next();
+          // Keep the opening record when the following mismatch recovers in
+          // the window or the packed cursor advances again inside this tick.
+          if (opensAfterUnreadPulse || row.done !== true &&
+              (advancesInOpeningTick() || BigInt(row.value.endFsExclusive) < bounds.end))
+            current.rows.push(opening);
+        }
+        const lastWindow = index === windows.length - 1;
+        let openingPulse: EdgeDifference | undefined;
+        while (row.done !== true) {
+          const difference = row.value;
+          const closingOpeningPulse = checkOpeningPulse && difference.changeOrders &&
+            buffers.some((buffer, side) => {
+              const previous = buffer.findLast(event => event.time < bounds.start);
+              if (previous?.value === undefined) return false;
+              const otherValue = side === 0 ? difference.candidateValue : difference.referenceValue;
+              if (buffers[1 - side].some(event =>
+                event.time > bounds.start && event.time <= bounds.end && event.value !== otherValue)) return false;
+              return sameValue(previous.value, otherValue, options) && buffer.some(event =>
+                event.value !== undefined && event.time > bounds.start && event.time <= bounds.end &&
+                sameValue(event.value, otherValue, options));
+            });
+          if (closingOpeningPulse) openingPulse = difference;
+          else current.rows.push(difference);
+          row = await rows.next();
+        }
+        missing ||= row.value;
+        if (preceding) {
+          const precedingBounds = windows[index - 1];
+          const held = preceding.rows.at(-1);
+          const followsOverlappingSetup = checkOpeningPulse && index > 1 &&
+            windows[index - 2].end > precedingBounds.start && precedingBounds.end < bounds.start;
+          if (held && followsOverlappingSetup && held.endFsExclusive === String(precedingBounds.end)) {
+            const values = [held.referenceValue, held.candidateValue];
+            if (openingPulse?.referenceValue === values[0] && openingPulse.candidateValue === values[1]) {
+              preceding.rows.pop();
+            } else if (current.rows.length === 0 && buffers.some((buffer, side) => {
+              const before = buffer.findLast(event => event.time < bounds.start);
+              const at = buffer.findLast(event => event.time === bounds.start);
+              const peer = buffers[1 - side];
+              const resumes = buffer.findIndex(event => event.time > bounds.start &&
+                event.time <= bounds.end && event.value === values[side]);
+              return before?.value === values[side] && at?.value !== undefined &&
+                sameValue(at.value, values[1 - side], options) &&
+                peer.findLast(event => event.time <= bounds.start)?.value === values[1 - side] &&
+                !peer.some(event => event.time > bounds.start && event.time <= bounds.end &&
+                  event.value !== values[1 - side]) && resumes >= 0 &&
+                (advancesInOpeningTick() || buffer.some((event, at) => at > resumes && event.time <= bounds.end &&
+                  event.value !== undefined && sameValue(event.value, values[1 - side], options)));
+            })) {
+              // The held difference belongs to the next clock when that
+              // opening samples the recovery immediately before a new pulse.
+              preceding.rows.pop();
+              current.rows.push({ ...held, startFs: String(bounds.start), endFsExclusive: String(bounds.end),
+                candidateStartFs: String(bounds.start - scales.offset), candidateEndFsExclusive: String(bounds.end - scales.offset),
+                referenceTick: String(bounds.start / scales.reference), candidateTick: String((bounds.start - scales.offset) / scales.candidate),
+                changeOrders: undefined });
+            }
+          }
+          // An aperture can reread several already completed transitions.
+          // Discard only the prefix that the preceding read resolved.
+          const orderedPackedRecovery = ordered && readsPackedRecord && clockSetup.hold > 0n &&
+            current.rows.length > 0 && BigInt(current.rows.at(-1)!.candidateEndFsExclusive) < precedingBounds.end;
+          const canReuseRecovery = lastWindow || index > 1 && (!readsPackedRecord && !preceding.unreadChanges ||
+            ordered && readsPackedRecord && current.rows.length === 1) || orderedPackedRecovery;
+          let recoveredPrefix = 0;
+          let previousRow = 0;
+          if (canReuseRecovery) {
+            const resolved = preceding.recovered.concat(preceding.rows);
+            for (const opening of current.rows) {
+              const startsAtOpening = opening.startFs === String(bounds.start) &&
+                opening.candidateStartFs === String(bounds.start);
+              const match = resolved.findIndex((previous, at) =>
+                at >= previousRow &&
+                previous.referenceValue === opening.referenceValue && previous.candidateValue === opening.candidateValue &&
+                previous.endFsExclusive === opening.endFsExclusive &&
+                previous.candidateEndFsExclusive === opening.candidateEndFsExclusive &&
+                BigInt(previous.candidateEndFsExclusive) < precedingBounds.end &&
+                (startsAtOpening && BigInt(previous.startFs) < bounds.start ||
+                  !lastWindow && previous.startFs === opening.startFs && previous.candidateStartFs === opening.candidateStartFs));
+              if (match < 0) break;
+              recoveredPrefix++;
+              previousRow = match + 1;
+            }
+          }
+          current.recovered = current.rows.splice(0, recoveredPrefix);
+          const previous = preceding.rows.at(-1);
+          const opening = current.rows[0];
+          if (previous && opening && previous.referenceValue === opening.referenceValue &&
+              previous.candidateValue === opening.candidateValue) {
+            const sameStart = previous.startFs === opening.startFs &&
+              previous.candidateStartFs === opening.candidateStartFs;
+            const startsAtOpening = opening.startFs === String(bounds.start) &&
+              opening.candidateStartFs === String(bounds.start);
+            const reachesPreviousClose = previous.endFsExclusive === String(precedingBounds.end);
+            const reachesCurrentClose = opening.endFsExclusive === String(bounds.end);
+            if (!preceding.unreadChanges && reachesPreviousClose && reachesCurrentClose) {
+              if (startsAtOpening && (lastWindow || index > 1)) {
+                // No recording event distinguishes the terminal spans.
+                // A single recovery of an opening held value can retain
+                // that opening as the anchor of a continuing packed report.
+                const earlier = preceding.rows[0];
+                const sameValues = (row: EdgeDifference) => row.referenceValue === previous.referenceValue &&
+                  row.candidateValue === previous.candidateValue;
+                const heldOpening = preceding.rows.length === 2 &&
+                  !earlier.changeOrders && earlier.startFs === String(precedingBounds.start) &&
+                  earlier.candidateStartFs === String(precedingBounds.start) && sameValues(earlier);
+                const usesEarlierAnchor = ordered && readsPackedRecord &&
+                  (heldOpening || precedingBounds.end >= bounds.sample && preceding.rows.every(sameValues));
+                const anchor = usesEarlierAnchor ? earlier : previous;
+                current.rows[0] = { ...anchor, endFsExclusive: opening.endFsExclusive,
+                  candidateEndFsExclusive: opening.candidateEndFsExclusive };
+                if (usesEarlierAnchor) preceding.rows.length = 0;
+                else preceding.rows.pop();
+              } else if (sameStart && BigInt(previous.startFs) > precedingBounds.start &&
+                  precedingBounds.end < bounds.end) {
+                // Both windows saw the same final transition. Keep the
+                // longer report before checking the next aperture.
+                preceding.rows.pop();
+              }
+            }
+          }
+          yield* preceding.rows;
+        }
+        if ((clockSetup.hold > 0n || orderedPackedSetupOnly) && !lastWindow) preceding = current;
+        else yield* current.rows;
+      } finally {
+        await rows.return(false);
+      }
+    }
+    return missing;
+  } finally {
+    await Promise.all(sources.map(source => source.return(undefined)));
   }
 }
 
@@ -5888,7 +6171,106 @@ async function* planWaveformGroup(
       });
       const clockWindows = (side: number, samples: ClockSamples | undefined, rule = rules[side]) =>
         strobeWindows(rule, samples, scales[side], { start, end }, operation, conditions[side], interruptions[side]);
-      let unfiltered = rules.map((_, side) => clockWindows(side, timing[side]));
+      const continuouslyEnabled = conditions.every(gates =>
+        gates.length === 1 && gates[0].start === start && gates[0].end === end);
+      const clockRules = rules.every(rule => "clock" in rule);
+      const sampleDelays = rules.map(rule => "clock" in rule ? BigInt(rule.sampleFs ?? "0") : 0n);
+      const shiftedClockRules = offset !== 0n && sampleDelays.every(delay => delay === 0n);
+      const mixedClockAperture = nativePairLimit !== undefined && filteredSide === undefined && continuouslyEnabled &&
+        referenceScale !== candidateScale && clockRules;
+      const projectedSampleDelays = sampleDelays.map((delay, side) => floorToTick(delay, scales[side]));
+      let apertureTiming = timing;
+      let apertureShifts = [0n, 0n];
+      let apertureOffset = offset;
+      let delayedPointReports: (TimeWindow & { advancesSecondary: boolean })[] | undefined;
+      let shiftedBoundary: {
+        window?: ClockReplayWindow;
+        seek?: bigint;
+        held: boolean;
+        exhaustion?: Omit<ConditionExhaustion, "pair">;
+      } | undefined;
+      if (mixedClockAperture && (shiftedClockRules || sampleDelays.some(delay => delay > 0n))) {
+        const edges = timing.map((samples, side) =>
+          samples!.sampleTimes!.map(time => time - sampleDelays[side] - offsets[side]));
+        const pointRules = rules.every(rule => "clock" in rule &&
+          !BigInt(rule.setupFs ?? "0") && !BigInt(rule.holdFs ?? "0"));
+        const apertureRules = rules.every(rule => "clock" in rule &&
+          (BigInt(rule.setupFs ?? "0") || BigInt(rule.holdFs ?? "0")));
+        if ((pointRules || apertureRules) && edges[0].length === edges[1].length &&
+            edges[0].every((edge, index) => edge === edges[1][index])) {
+          apertureOffset = offset / candidateScale * candidateScale;
+          const delays = [projectedSampleDelays[0], projectedSampleDelays[1] + apertureOffset];
+          // Aperture bounds advance on the secondary grid. Keep the
+          // fractional part in the side's phase when the earlier clock is finer.
+          const common = floorToTick(min(delays[0], delays[1]), candidateScale);
+          apertureShifts = delays.map(time => time - common);
+          apertureTiming = timing.map((samples, side) => {
+            const sampleTimes = edges[side].map(edge => edge + common);
+            return { ...samples!, sampleTimes, ticks: sampleTimes.map(time => time / scales[side]) };
+          });
+          const setupWidth = rules.map((rule, side) =>
+            "clock" in rule ? floorToTick(BigInt(rule.setupFs ?? "0"), scales[side]) : 0n);
+          const holdWidth = rules.map((rule, side) =>
+            "clock" in rule ? floorToTick(BigInt(rule.holdFs ?? "0"), scales[side]) : 0n);
+          const separatedWidth = setupWidth[0] + holdWidth[0];
+          const separatedSetupOnly = setupWidth.every(width => width === separatedWidth) && holdWidth.every(width => width === 0n);
+          const separatedHoldOnly = holdWidth.every(width => width === separatedWidth) && setupWidth.every(width => width === 0n);
+          const separated = shiftedClockRules && -apertureOffset > separatedWidth &&
+            (separatedSetupOnly || separatedHoldOnly) && edges[0][0] !== undefined &&
+            edges[0][0] + apertureOffset >= start;
+          const goldenStart = max(referenceStart, BigInt(requestedStart ?? referenceStart));
+          const selectedEdges = edges[0].filter(edge => edge >= goldenStart && edge < end);
+          if (shiftedClockRules && separatedWidth > 0n && (separatedSetupOnly || separatedHoldOnly) &&
+              selectedEdges.length > 1) {
+            const [first, second] = selectedEdges;
+            const last = selectedEdges.at(-1)!;
+            const setup = setupWidth[0];
+            const hold = holdWidth[0];
+            if (referenceScale > candidateScale && first + apertureOffset < start) {
+              const shiftedSecond = second + apertureOffset;
+              const from = max(first - setup, shiftedSecond - setup);
+              const to = min(first + hold, shiftedSecond + hold);
+              if (from < to) {
+                shiftedBoundary = { window: { start: from, end: to, sample: first }, held: false,
+                  exhaustion: strobeExhaustion(1, last + offset, candidateEnd + offset) };
+              }
+            } else if (offset > second - first - separatedWidth && apertureOffset > separatedWidth &&
+                first + apertureOffset < second) {
+              if (referenceScale > candidateScale) {
+                shiftedBoundary = { window: { start: second - setup, end: min(end, second + hold), sample: second },
+                  seek: first + apertureOffset - setup, held: true };
+              } else if (offset !== apertureOffset) {
+                shiftedBoundary = {
+                  window: hold > 0n ? { start: last, end: min(end, last + hold), sample: last } : undefined,
+                  held: true, exhaustion: strobeExhaustion(0, last, end),
+                };
+              }
+            }
+          }
+          if (pointRules || separated) {
+            const advance = separated ? separatedWidth : 0n;
+            const setup = separatedSetupOnly && separated ? separatedWidth : 0n;
+            const points = edges[0].map(edge => ({
+              golden: floorToTick(edge + delays[0] - setup, candidateScale),
+              secondary: edge + delays[1] - setup,
+            })).filter(point => max(point.golden, point.secondary) <= end &&
+              min(point.golden, point.secondary) + advance >= start);
+            delayedPointReports = points.flatMap((point, index) => {
+              const next = points[index + 1];
+              // A later secondary point uses the initial seek only. A later
+              // golden point can close against a secondary point already read.
+              if (point.golden === point.secondary ||
+                  point.golden < point.secondary && (index !== 0 || !next)) return [];
+              return [{
+                start: max(point.golden, point.secondary),
+                end: min(end, (next ? min(next.golden, next.secondary) : point.secondary) + advance),
+                advancesSecondary: point.golden > point.secondary,
+              }];
+            });
+          }
+        }
+      }
+      let unfiltered = rules.map((_, side) => clockWindows(side, apertureTiming[side]));
       const pointCounts = unfiltered.map(({ points }) => points.length);
       const missingClockSide: 0 | 1 = pointCounts[0] < pointCounts[1] ? 0 : 1;
       const commonPoints = unfiltered[missingClockSide].points;
@@ -5897,21 +6279,36 @@ async function* planWaveformGroup(
       const retainedPoints = filteredSide === undefined ? undefined :
         unfiltered[filteredSide].points.filter(point => accepted!.has(point));
       const emptyClockSide = retainedPoints?.length === 0 ? filteredSide : undefined;
-      const continuouslyEnabled = conditions.every(gates =>
-        gates.length === 1 && gates[0].start === start && gates[0].end === end);
-      let synchronizedHold = false;
-      if (nativePairLimit !== undefined && filteredSide === undefined && matchingPoints && continuouslyEnabled &&
-          offset === 0n && referenceScale !== candidateScale &&
-          rules.every(rule => "clock" in rule && !BigInt(rule.setupFs ?? "0") && !BigInt(rule.sampleFs ?? "0"))) {
+      let synchronizedAperture: (ClockSetupReplay & { setup: bigint; firstSetup: bigint }) | undefined;
+      if (mixedClockAperture && matchingPoints && (offset === 0n || apertureTiming !== timing) &&
+          (sampleDelays.every(delay => delay === 0n) || apertureTiming !== timing)) {
         const holds = rules.map(rule => BigInt("clock" in rule ? rule.holdFs ?? "0" : "0"));
+        const setups = rules.map(rule => BigInt("clock" in rule ? rule.setupFs ?? "0" : "0"));
         // Each recording first quantizes its own hold. The shared aperture
         // advances on the secondary timeline and may be shorter than a golden tick.
-        const width = floorToTick(min(floorToTick(holds[0], referenceScale),
-          floorToTick(holds[1], candidateScale)), candidateScale);
-        synchronizedHold = true;
-        if (holds.some(hold => hold !== width)) {
+        const hold = floorToTick(min(apertureShifts[0] + floorToTick(holds[0], referenceScale),
+          apertureShifts[1] + floorToTick(holds[1], candidateScale)), candidateScale);
+        const setup = -floorToTick(apertureShifts[0] - floorToTick(setups[0], referenceScale), candidateScale);
+        const secondarySetup = floorToTick(setups[1], candidateScale) - apertureShifts[1];
+        const firstSetup = min(setup, secondarySetup);
+        const fineSide = referenceScale < candidateScale ? 0 : 1;
+        const coarseScale = scales[1 - fineSide];
+        const delayedFineClock = hold > 0n && apertureShifts[1 - fineSide] === 0n &&
+          apertureShifts[fineSide] >= coarseScale;
+        // The first seek can land on a coarse tick either on the comparison
+        // timeline or after translating back to the secondary recording.
+        const alignedSecondaryOpening = apertureShifts[1] % coarseScale === 0n ||
+          (apertureShifts[1] - apertureOffset) % coarseScale === 0n;
+        const readFirstOpening = delayedFineClock &&
+          (fineSide === 0 || alignedSecondaryOpening) ||
+          hold === 0n && fineSide === 1 && apertureShifts[1] > 0n && firstSetup > coarseScale;
+        const readLaterOpenings = delayedFineClock ||
+          hold === 0n && projectedSampleDelays.every(delay => delay > 0n);
+        synchronizedAperture = { setup, secondarySetup, firstSetup, hold, initialWindowEmpty: false,
+          readFirstOpening, readLaterOpenings };
+        if (holds.some(value => value !== hold) || setups.some(value => value !== firstSetup)) {
           unfiltered = rules.map((rule, side) =>
-            clockWindows(side, timing[side], { ...rule, holdFs: String(width) }));
+            clockWindows(side, apertureTiming[side], { ...rule, setupFs: String(firstSetup), holdFs: String(hold) }));
         }
       }
       const periods = unequal && [BigInt(unequal.reference.periodFs), BigInt(unequal.candidate.periodFs)] as const;
@@ -6642,8 +7039,53 @@ async function* planWaveformGroup(
         left.enabled.length === right.enabled.length &&
         left.intervals.length === right.intervals.length &&
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
-      const clockComparisonWindows = overlappingClockEnable ? sharedIntervals :
-        (orderedStrobes || synchronizedHold) && synchronizedClockWindows ? intervals : undefined;
+      let clockComparisonWindows = overlappingClockEnable ? sharedIntervals :
+        (orderedStrobes || synchronizedAperture) && synchronizedClockWindows ? intervals : undefined;
+      let clockReplayWindows: ClockReplayWindow[] | undefined;
+      let earlierShiftedOpening: bigint | undefined;
+      if (synchronizedClockWindows && synchronizedAperture &&
+          (synchronizedAperture.setup !== 0n || synchronizedAperture.firstSetup !== 0n ||
+            synchronizedAperture.readFirstOpening || synchronizedAperture.readLaterOpenings)) {
+        const { setup, firstSetup, hold } = synchronizedAperture;
+        const apertures: ClockReplayWindow[] = [];
+        // A delayed setup-only cursor keeps the value read at each later
+        // opening through the displaced sampling point.
+        let needsReplay = Boolean(synchronizedAperture.readFirstOpening || synchronizedAperture.readLaterOpenings);
+        // The first pair seeks both setup bounds before replay starts. Later
+        // pairs reopen on the golden setup bound projected to secondary ticks.
+        for (const [index, point] of left.enabled.entries()) {
+          const opening = point - (index === 0 ? firstSetup : setup);
+          const previousClose = apertures.at(-1)?.end ?? start;
+          const from = max(start, opening);
+          const to = min(end, point + hold);
+          if (from < to) {
+            needsReplay ||= previousClose > from ||
+              hold === 0n && index > 0 && left.enabled[index - 1] >= from;
+            apertures.push({ start: from, end: to, sample: point });
+          }
+          else if (index === 0) synchronizedAperture.initialWindowEmpty = true;
+        }
+        clockComparisonWindows = apertures;
+        if (needsReplay) clockReplayWindows = apertures;
+        const secondaryLag = apertureShifts[1] - apertureShifts[0];
+        if (offset > 0n && (sampleDelays.some(delay => delay > 0n) || (setup === 0n) !== (hold === 0n)) &&
+            secondaryLag > setup + hold && apertures.length && left.enabled.length > 1 &&
+            apertures[0].sample === left.enabled[1]) {
+          const seek = left.enabled[0] + apertureShifts[1] - setup;
+          if (seek >= start && seek < apertures[0].start &&
+              (candidateScale < referenceScale || seek + setup + hold >= apertures[0].start))
+            earlierShiftedOpening = seek;
+        }
+      }
+      if (shiftedBoundary && synchronizedAperture) {
+        clockComparisonWindows = shiftedBoundary.window ? [shiftedBoundary.window] : [];
+        earlierShiftedOpening = shiftedBoundary.seek;
+        clockReplayWindows = shiftedBoundary.held && shiftedBoundary.window ? [shiftedBoundary.window] : undefined;
+        if (shiftedBoundary.held) {
+          synchronizedAperture.readFirstOpening = true;
+          synchronizedAperture.readLaterOpenings = true;
+        }
+      }
       const terminalPeriodicOpening = nativePairLimit !== undefined && !orderedStrobes && !unequalPeriods &&
         continuouslyEnabled && !shiftedWindows && enable.traces.every(trace => trace.at(-1)?.active) &&
         left.points.at(-1) === end && right.points.at(-1) === end &&
@@ -6654,7 +7096,9 @@ async function* planWaveformGroup(
         closingTimes: orderedClosing ? [conditions[0][0].end, conditions[1][0].end] as const : undefined,
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
-        sharedEnables, clockComparisonWindows, synchronizedHold, exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
+        sharedEnables, clockComparisonWindows, synchronizedAperture, clockReplayWindows, delayedPointReports, apertureOffset,
+        earlierShiftedOpening, shiftedBoundary,
+        exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
         discarded, disjoint, disjointSampleTimes, filteredSide, shiftedWindows,
         skippedWindows, extendedStarts, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
         separatedClock, narrowClock,
@@ -6817,8 +7261,33 @@ async function* planWaveformGroup(
         const windowIdentity = explicitWindow ? { window: index } : {};
         const enable = enables[position];
         const strobe = strobes?.[position];
-        const clockComparisonWindows = nativePairLimit !== undefined
+        let clockComparisonWindows = nativePairLimit !== undefined
           ? strobe?.clockComparisonWindows : undefined;
+        let clockReplayWindows = strobe?.clockReplayWindows;
+        if (strobe?.shiftedBoundary?.exhaustion) {
+          conditionExhaustions.push({ ...strobe.shiftedBoundary.exhaustion, pair, ...windowIdentity });
+        }
+        if (clockComparisonWindows?.length && strobe?.earlierShiftedOpening !== undefined) {
+          const seek = strobe.earlierShiftedOpening;
+          const left = sampledValues(reference, leftSignal, [seek / referenceScale], 0, 0, operation);
+          const right = sampledValues(candidate, rightSignal, [(seek - strobe.apertureOffset) / candidateScale], 0, 0, operation);
+          try {
+            const [a, b] = await Promise.all([left.next(), right.next()]);
+            if (a.done !== true && b.done !== true && a.value.value !== undefined && b.value.value !== undefined &&
+                !sameValue(a.value.value, b.value.value, options)) {
+              clockComparisonWindows = [{ start: seek, end: clockComparisonWindows[0].end }, ...clockComparisonWindows.slice(1)];
+              if (clockReplayWindows?.length) {
+                clockReplayWindows = [{ ...clockReplayWindows[0], start: seek }, ...clockReplayWindows.slice(1)];
+              }
+            }
+          } catch (error) {
+            operation.throwIfAborted();
+            issues.push({ pair, reason: error instanceof Error ? error.message : String(error) });
+            continue;
+          } finally {
+            await Promise.all([left.return(undefined), right.return(undefined)]);
+          }
+        }
         if (requiresNativeAggregateTrigger && !clockComparisonWindows) {
           issues.push({ pair, reason: "Array aggregate edge triggers require Verdi nCompare for these sampling options." });
           continue;
@@ -7293,6 +7762,54 @@ async function* planWaveformGroup(
             }
             conditionExhaustions.push({ ...record, pair, ...windowIdentity });
             break;
+          }
+          continue;
+        }
+        if (strobe?.delayedPointReports) {
+          const reports = strobe.delayedPointReports;
+          if (!reports.length) continue;
+          const pointOffset = strobe.apertureOffset;
+          const leftTicks = reports.map(report => report.start / referenceScale);
+          const rightTicks = reports.map(report => (report.start - pointOffset) / candidateScale);
+          const left = sampledValues(reference, leftSignal, leftTicks, 0, reports.length - 1, operation);
+          const right = sampledValues(candidate, rightSignal, rightTicks, 0, reports.length - 1, operation);
+          try {
+            let skipFollowing = false;
+            for (const report of reports) {
+              const [a, b] = await Promise.all([left.next(), right.next()]);
+              if (a.done === true || b.done === true || a.value.value === undefined || b.value.value === undefined) {
+                issues.push({ pair, reason: "missingSample" });
+                break;
+              }
+              if (skipFollowing) {
+                // A golden-led mismatch closes at the next secondary point
+                // and consumes that point for this signal pair.
+                skipFollowing = false;
+                continue;
+              }
+              if (sameValue(a.value.value, b.value.value, options)) continue;
+              skipFollowing = report.advancesSecondary;
+              const reportScale = max(referenceScale, candidateScale);
+              const from = floorToTick(report.start, reportScale);
+              const to = floorToTick(report.end, reportScale);
+              differences.push({
+                pair, ...windowIdentity, startFs: String(from), endFsExclusive: String(to),
+                candidateStartFs: String(report.start - pointOffset), candidateEndFsExclusive: String(report.end - pointOffset),
+                referenceTick: String(from / referenceScale), candidateTick: String((report.start - pointOffset) / candidateScale),
+                referenceValue: a.value.value, candidateValue: b.value.value,
+                ...(report.end < report.start && { nativeCode: 510 as const }),
+              });
+              if (differences.length > maxDifferences) {
+                differences.pop();
+                truncated = true;
+                break;
+              }
+            }
+          } catch (error) {
+            operation.throwIfAborted();
+            issues.push({ pair, reason: error instanceof Error ? error.message : String(error) });
+          } finally {
+            await Promise.all([left.return(undefined), right.return(undefined)]);
           }
           continue;
         }
@@ -9329,6 +9846,7 @@ async function* planWaveformGroup(
           continue;
         }
         const orderedComparison = ordered || Boolean(clockComparisonWindows && orderedStrobes);
+        const comparisonOffset = clockComparisonWindows && strobe?.synchronizedAperture ? strobe.apertureOffset : offset;
         let candidateSeed: TimedValue | undefined;
         if (replayCandidate) {
           const previous = windows[position - 1];
@@ -9365,7 +9883,7 @@ async function* planWaveformGroup(
           replayCandidate ? min(start, candidateEnd) : start,
           nativeTimeComparison && offset === 0n ? min(end, candidateEnd) : end,
           candidateScale,
-          offset,
+          comparisonOffset,
           operation,
           orderedComparison,
         );
@@ -9391,10 +9909,16 @@ async function* planWaveformGroup(
           ? clippedWindows.flatMap(({ start, end }) => [{ time: start, active: true }, { time: end, active: false }])
           : ordered && enable?.synchronized && (aggregate || nativePairLimit !== undefined) ? enable.traces[0] : undefined;
         if (options.edgeTolerance || condition) {
-          const edges = compareToleranceEdges(left, right, { start, end },
-            { reference: referenceScale, candidate: candidateScale, offset }, options, orderedComparison,
-            operation, condition, orderedComparison && overlaps ? enable?.earlierOpeningSides : undefined,
-            nativePairLimit !== undefined && !options.trigger && options.condition !== undefined && !enable?.exhausted);
+          const comparisonScales = { reference: referenceScale, candidate: candidateScale, offset: comparisonOffset };
+          const replayAperture = clockReplayWindows && clockComparisonWindows && strobe?.synchronizedAperture;
+          const edges = replayAperture
+            ? replayClockWindows(left, right, clockReplayWindows, start, comparisonScales,
+              options, orderedComparison, operation, replayAperture,
+              Boolean(leftSignal.slice || rightSignal.slice || leftSignal.sourceWidth || rightSignal.sourceWidth))
+            : compareToleranceEdges(left, right, { start, end }, comparisonScales, options, orderedComparison,
+              operation, condition, orderedComparison && overlaps ? enable?.earlierOpeningSides : undefined,
+              nativePairLimit !== undefined && !options.trigger && options.condition !== undefined && !enable?.exhausted,
+              clockComparisonWindows && strobe?.synchronizedAperture?.setup ? strobe.synchronizedAperture : undefined);
           try {
             for (;;) {
               const entry = await edges.next();
@@ -9403,7 +9927,7 @@ async function* planWaveformGroup(
                 break;
               }
               const row = entry.value;
-              if (clockComparisonWindows && strobe?.synchronizedHold) {
+              if (clockComparisonWindows && strobe?.synchronizedAperture) {
                 const referenceReportScale = max(referenceScale, candidateScale);
                 const referenceTime = floorToTick(BigInt(row.startFs), referenceReportScale);
                 const candidateTime = floorToTick(BigInt(row.candidateStartFs ?? row.startFs), candidateScale);
@@ -9420,7 +9944,7 @@ async function* planWaveformGroup(
                 differences.sort(compareDifferences);
                 const latest = differences.pop()!;
                 truncated = true;
-                if (BigInt(latest.startFs) <= BigInt(entry.value.startFs)) break;
+                if (!replayAperture && BigInt(latest.startFs) <= BigInt(row.startFs)) break;
               }
             }
           } catch (error) {

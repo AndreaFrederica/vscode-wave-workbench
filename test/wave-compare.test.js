@@ -3925,6 +3925,118 @@ test("nCompare uses the coarser hold resolution for synchronized condition-gated
   }
 });
 
+test("nCompare reopens synchronized mixed-timescale setup windows on the golden clock", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-synchronized-clock-setup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = scale => [
+    "$timescale " + scale + " $end", "$scope module tb $end",
+    "$var wire 1 c clk $end", "$var wire 1 g gate $end", "$var wire 1 q data $end",
+    "$upscope $end", "$enddefinitions $end", "#0", "0c", "1g", "0q", "",
+  ].join("\n");
+  const candidateClock = "#10\n1q\n#20\n1c\n#30\n0c\n#50\n1c\n";
+  const candidateTail = "#60\n0c\n#100\n1c\n#110\n0c\n#160\n";
+  await Promise.all([
+    writeFile(path.join(directory, "reference.vcd"), header("1ns") + "#2\n1c\n#3\n0c\n#5\n1c\n#6\n0c\n#10\n1c\n#11\n0c\n#16\n"),
+    writeFile(path.join(directory, "recovers.vcd"), header("100ps") + candidateClock + "0q\n" + candidateTail),
+    writeFile(path.join(directory, "persists.vcd"), header("100ps") + candidateClock + candidateTail),
+    writeFile(path.join(directory, "delayed.vcd"), header("100ps") +
+      "#20\n1c\n#22\n1q\n#30\n0c\n#50\n1c\n#52\n0q\n#60\n0c\n#100\n1c\n#104\n1q\n#110\n0c\n#160\n"),
+  ]);
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }), () => {},
+  );
+  const rule = path.join(directory, "compare.ncr");
+  for (const [candidate, secondarySetup, hold, glitch, expected, goldenSetup = "2ns",
+    sample = "0ns", secondarySample = sample, shift = "0ns", exhaustion = [], swap = false] of [
+    ["recovers", "0ns", "0ns", "T", [[3, 5, 3, 5]]],
+    ["recovers", "0ns", "1ns", "T", [[2, 3, 2, 3], [3, 5, 3, 5]]],
+    ["persists", "1ns", "1ns", "T", [[1, 3, 1, 3], [3, 11, 3, 11]]],
+    ["persists", "1ns", "1ns", "F", [[1, 3, 1, 3], [3, 6, 3, 6], [8, 11, 8, 11]]],
+    ["delayed", "0ns", "1ns", "T", [[2, 3, 2.5, 3], [5, 5, 5, 5.2], [10, 11, 10.4, 11]], "0ns", "500ps"],
+    ["delayed", "0ns", "0ns", "T", [[3, 5, 3, 5], [11, 10, 11, 10]], "0ns", "1ns", "0ns"],
+    ["delayed", "0ns", "0ns", "T", [], "0ns", "0ns", "100ps"],
+    ["delayed", "1ns", "0ns", "T", [[2, 3, 2.2, 3], [5, 6, 5, 6]], "1ns", "1ns"],
+    ["delayed", "1ns", "1ns", "T", [[4, 6, 4, 6]], "1ns", "0ns", "1ns"],
+    ["delayed", "1ns", "1ns", "T", [[2, 3, 2.2, 2.5], [4, 5, 3.5, 5.2], [10, 11, 10.4, 10.5]], "1ns", "0ns", "0ns", "500ps"],
+    ["delayed", "0ns", "0ns", "T", [[2, 4, 3, 5], [10, 9, 11, 10]], "0ns", "0ns", "0ns", "-1ns"],
+    ["delayed", "1ns", "0ns", "T", [[1, 3, 3, 5], [9, 8, 11, 10]], "1ns", "0ns", "0ns", "-2ns"],
+    ["recovers", "1ns", "0ns", "T", [[3, 5, 1, 3]], "1ns", "0ns", "0ns", "2ns"],
+    ["delayed", "0ns", "1ns", "T", [[2, 3, 5, 5.1]], "0ns", "0ns", "0ns", "-2100ps",
+      [["candidate", "10000000", "16000000"]]],
+    ["recovers", "1ns", "0ns", "T", [[3, 5, 1, 2.9]], "1ns", "0ns", "0ns", "2100ps"],
+    ["delayed", "1ns", "1ns", "T", [[3, 4, 2.5, 3], [5, 7, 4, 6]], "1ns", "1500ps", "1500ps", "1ns"],
+    ["delayed", "1ns", "1ns", "T", [[3, 4, 2, 3], [5, 5, 4, 4], [10, 12, 9, 11]],
+      "1ns", "1500ps", "1500ps", "1ns", [], true],
+  ]) {
+    const recordings = swap ? `${candidate}.vcd reference.vcd` : `reference.vcd ${candidate}.vcd`;
+    await writeFile(rule, [
+      `cmpOpenFsdb ${recordings}`, `cmpSetCmpOption -time (0ns,15ns) -glitch ${glitch}`,
+      `cmpSetCmpTrigger GOLDEN -clock G: tb.clk -setup ${goldenSetup} -hold ${hold} -sample ${sample} -when G: {"tb.gate"}`,
+      `cmpSetCmpTrigger SECONDARY -clock S: tb.clk -setup ${secondarySetup} -hold ${hold} -sample ${secondarySample} -when S: {"tb.gate"}`,
+      `cmpSetSignalPair tb.data -shift ${shift}`, "cmpCompare", "",
+    ].join("\n"));
+    const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    ]), expected.map(row => row.map(ns => String(ns * 1000000))));
+    assert.deepEqual(result.conditionExhaustions.map(row => [row.side, row.startFs, row.endFs]), exhaustion);
+  }
+});
+
+test("nCompare retains a data change in both overlapping clock windows", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-overlapping-clock-setup-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = scale => [
+    "$timescale " + scale + " $end", "$scope module tb $end",
+    "$var wire 1 c clk $end", "$var wire 1 g gate $end",
+    "$var wire 1 a pulse $end", "$var wire 1 b held $end", "$var wire 1 p persistent $end",
+    "$var wire 2 v packed [1:0] $end",
+    "$upscope $end", "$enddefinitions $end", "#0", "0c", "1g", "0a", "0b", "0p", "b00 v", "",
+  ].join("\n");
+  await Promise.all([
+    writeFile(path.join(directory, "reference.vcd"), header("1ns") +
+      "#2\n1c\n#3\n0c\n#5\n1c\n#6\n0c\n#10\n1c\n#11\n0c\n#15\n1c\n#16\n0c\n#21\n1c\n#22\n0c\n#27\n"),
+    writeFile(path.join(directory, "wide.vcd"), header("100ps") +
+      "#10\nb11 v\n#20\n1c\n#30\n0c\n#50\n1c\n#59\nb01 v\n#60\n0c\nb10 v\n#61\nb10 v\n#70\nb01 v\n" +
+      "#80\nb00 v\n#90\nb01 v\n#100\n1c\n#110\n0c\n#150\n1c\n#160\n0c\n#210\n1c\n#220\n0c\n#270\n"),
+    writeFile(path.join(directory, "candidate.vcd"), header("100ps") +
+      "#10\nb11 v\n#20\n1c\n#30\n0c\n#31\n1a\n#50\n1c\n0a\n#60\n0c\nb00 v\n#70\n1p\nb11 v\n#81\n1b\n" +
+      "#100\n1c\nb01 v\n#110\n0c\n#121\n0b\n#150\n1c\n#160\n0c\n#210\n1c\n#220\n0c\n#270\n"),
+  ]);
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }), () => {},
+  );
+  const rule = path.join(directory, "compare.ncr");
+  for (const [signal, hold, expected, end = 20, glitch = "F", goldenSetup = "3ns", recording = "candidate"] of [
+    ["pulse", "2ns", [[3, 4, 3.1, 4], [3, 5, 3.1, 5]]],
+    ["held", "0ns", [[12, 15, 12, 15]]],
+    ["persistent", "2ns", [[7, 17, 7, 17]]],
+    ["persistent", "3ns", [[7, 18, 7, 18]]],
+    ["persistent", "3ns", [[7, 24, 7, 24]], 25],
+    ["packed[0]", "0ns", [[1, 2, 1, 2], [2, 5, 2, 5], [7, 10, 7, 10], [12, 15, 12, 15]], 20, "T"],
+    ["packed[1]", "0ns", [[1, 2, 1, 2], [2, 5, 2, 5]], 20, "T"],
+    ["packed[0]", "0ns", [[1, 2, 1, 2], [1, 5, 1, 5], [11, 15, 11, 15]], 20, "T", "4ns"],
+    ["packed[1]", "0ns", [[1, 2, 1, 2], [6, 10, 6, 10]], 20, "T", "4ns"],
+    ["packed[0]", "5ns", [[1, 6, 1, 6], [2, 6, 2, 6], [7, 8, 7, 8], [7, 20, 7, 20], [9, 10, 9, 10]],
+      20, "T", "3ns", "wide"],
+  ]) {
+    await writeFile(rule, [
+      `cmpOpenFsdb reference.vcd ${recording}.vcd`, `cmpSetCmpOption -time (0ns,${end}ns) -glitch ${glitch}`,
+      `cmpSetCmpTrigger GOLDEN -clock G: tb.clk -setup ${goldenSetup} -hold ${hold} -when G: {"tb.gate"}`,
+      `cmpSetCmpTrigger SECONDARY -clock S: tb.clk -setup 1ns -hold ${hold} -when S: {"tb.gate"}`,
+      `cmpSetSignalPair {tb.${signal}}`, "cmpCompare", "",
+    ].join("\n"));
+    const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.differences.map(row => [
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+    ]), expected.map(row => row.map(ns => String(ns * 1000000))));
+  }
+});
+
 test("nCompare condition-gated clocks qualify stability events and retain the reported aperture", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-clock-condition-stability-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
