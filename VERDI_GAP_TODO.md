@@ -8653,3 +8653,45 @@ VIDE Release 构建、Workbench 类型检查和构建通过。141 项定向回�
 验收证据在 `/tmp/ww-regression-edited-sites-994-RRpjhx`，见 `before.jsonl`、`after.jsonl`、`groups.jsonl`、`desktop/verified.json`、`verdi/oracle.log`、`native-rda/oracle.log` 和 `candidate-c/verilator/sim.log`。
 
 类型检查、构建和空白检查通过。集中回归 109 项通过，497 项按夹具配置跳过，包含 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-regression-edited-sites-994-RRpjhx/regression.log`。
+
+### 长期对齐批次 995
+
+- [x] **共享事务端点的关系搜索。** 对照本机《Verdi Transaction and Protocol Debug User Guide》的关系导航搜索说明。VCS 录制中的 `Endpoint` 同时通过父子关系、自定义 `cross_link` 与另一分支的 `annotate-to` 可达。旧版因先访问到该端点，搜索 `Annotation · annotate-to` 返回零项。修复后同一标签对每个事务只返回一项，点击关系命中会展开对应分支。搜索支持原始关系名，隐藏关系仍按显示范围过滤。
+- [x] **真实录波和桌面对照。** VNC 验证搜索注解后展开 Branch B 并选中 Endpoint，搜索原始 `cross_link` 和事务名称各返回一项。Verdi T-2022.06-SP2 在同一录波打开关系导航器，显示 Origin、两个分支和 Endpoint。Verdi 本轮核对关系图，Workbench 的关系名搜索用 VNC 验收。
+
+证据在 `/tmp/ww-transaction-multi-edge-search-995-AUayum`，见 `multi.sv`、`sim.log`、`desktop/baseline.json`、`desktop/verified.json` 和 `verdi/relation-recheck.png`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过，497 项按夹具配置跳过，包含 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。VNC 大录波复验搜索 1,800 项，取消、分页和第二页定位均通过。见 `/tmp/ww-transaction-multi-edge-search-995-AUayum/regression.log` 和 `/tmp/ww-transaction-multi-edge-search-995-AUayum/large/results.json`。
+
+### 长期对齐批次 996
+
+- [x] **高亮搜索命中的关系路径。** 共享端点在 Branch A 的父子关系已展开时，旧版点击 Branch B 的注解结果会高亮 Branch A。真实 VCS FSDB 的 VNC 对照确认现已高亮 Branch B 的 `Annotation · annotate-to`，共享记录的完整详情只展开一次。同一端点通过根节点的自定义关系命中时，定向测试验证选中 Other relations 下的对应条目。
+- [x] **复验大录波导航。** 1,800 个结果的 VNC 复验通过取消、分页与第二页定位。本批录波与批次 995 的 Verdi 关系图对照使用同一份 FSDB。
+
+验收证据在 `/tmp/ww-transaction-relation-route-996-LzH4fC`，见 `desktop/baseline.json`、`desktop/verified.json`、`large/results.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过，497 项按夹具配置跳过，包含 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-transaction-relation-route-996-LzH4fC/regression.log`。
+
+### 长期对齐批次 997
+
+- [x] **按指定层数展开事务关系。** 按本机《Verdi Transaction and Protocol Debug User Guide》的 Expand Tree by Level 说明增加多层展开。单层和多层展开均从当前可见分支继续，包含 Other relations 中已显示的端点。隐藏关系保留过滤状态，共享端点按事务 ID 去重。
+- [x] **真实 VCS 录波及桌面验收。** 根事务经自定义关系连接 Side，后面有三层父子事务。原 Workbench 点击展开一层后仍显示 2 笔。新版本单层展开显示 3 笔，再展开两层显示 5 笔。折叠后隐藏 Other relations，再执行展开只显示根。Verdi 在同一 FSDB 的关系导航器显示 Origin 和 Other Relations 下的 Side。
+
+验收证据见 `/tmp/ww-transaction-expand-levels-997-BxN6zF` 的 `sim.log`、`desktop/baseline.json`、`desktop/verified.json`、`verdi/relation.png` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过，497 项按夹具配置跳过，包含 OpenTitan、Nova 和三项优先缺陷。1,800 个匹配项的桌面复验也通过了取消、分页和定位。见 `/tmp/ww-transaction-expand-levels-997-BxN6zF/regression.log` 与 `/tmp/ww-transaction-expand-levels-997-BxN6zF/large/results.json`。
+
+### 长期对齐批次 998
+
+- [x] **取消并继续展开事务关系。** 多层展开可取消当前读取。面板保留已完成的层，从该位置继续展开。定向测试在下一层读取阻塞时执行取消，验证未完成的层仍折叠，并可重新读取。
+- [x] **真实 VCS 录波及桌面验收。** 181 笔事务的长链初始显示 2 笔，取消多层展开后显示 3 笔，再展开一层显示 4 笔。Verdi T-2022.06-SP2 在同一 FSDB 打开了关系导航器。取消和继续由 Workbench 的 VNC 实测验证。
+
+验收证据见 `/tmp/ww-transaction-cancel-expand-998-Lahz6y` 的 `sim.log`、`desktop/verified.json`、`focused-final.log` 与 `verdi/relation-final.png`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过，497 项按夹具配置跳过，包含 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-transaction-cancel-expand-998-Lahz6y/regression.log`。
+
+### 长期对齐批次 999
+
+- [x] **复制及关闭事务关系标签页。** 按 Verdi T-2022.06-SP2《Transaction and Protocol Debug User Guide》第 148 页说明，双击当前标签可复制，初始标签保留。复制后可独立展开或折叠关系，关闭后回到相邻标签。
+- [x] **从关系命中跳转到事务边界。** 点击开始、结束或选中事务时保留此前命中的关系路径，共享端点仍高亮所选分支。
+- [ ] **桌面与集中回归。** 当前检查点已通过类型检查、构建及关系搜索定向测试。待用 VCS FSDB 验证桌面标签操作，并执行集中回归。定向结果见 `/tmp/ww-transaction-relation-tabs-999-WOqkdq/focused.log`。

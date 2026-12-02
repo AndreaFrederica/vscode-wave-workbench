@@ -5607,6 +5607,118 @@ test("transaction conditions retain wide integers, physical time and Verdi list 
   assert.deepEqual(readTransactionConditions(writeTransactionConditions(saved)), saved);
 });
 
+test("transaction relation search follows all visible edges to a shared endpoint", async t => {
+  const { showTransactionRelations } = require("../dist/wave-transaction-relations");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-relation-search-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "graph.fsdb");
+  await writeFile(file, "");
+  const relations = [
+    { name: "parent-child", master: "0", slave: "1" },
+    { name: "parent-child", master: "0", slave: "2" },
+    { name: "parent-child", master: "1", slave: "3" },
+    { name: "annotate-to", master: "2", slave: "3" },
+    { name: "cross_link", master: "0", slave: "3" },
+    { name: "side_link", master: "0", slave: "4" },
+    { name: "parent-child", master: "4", slave: "5" },
+    { name: "parent-child", master: "5", slave: "6" },
+    { name: "parent-child", master: "6", slave: "7" },
+    { name: "parent-child", master: "7", slave: "8" },
+  ];
+  let receive;
+  const webview = {
+    html: "",
+    onDidReceiveMessage(handler) {
+      receive = handler;
+      return { dispose() {} };
+    },
+    postMessage: async () => true,
+  };
+  const code = { ViewColumn: { Beside: 2 },
+    window: { createWebviewPanel: () => ({ webview, onDidDispose() {} }) } };
+  let blocked = false;
+  let notifyBlocked;
+  const waiting = new Promise(resolve => { notifyBlocked = resolve; });
+  const backend = () => ({
+    dispose() { this.abortRequest?.(); },
+    async request(method, { transactionQuery }) {
+      assert.equal(method, "fsdbTransactions");
+      const ids = new Set(transactionQuery.ids ?? [transactionQuery.id]);
+      if (blocked && ids.has("8")) {
+        await new Promise((_resolve, reject) => {
+          this.abortRequest = () => reject(Error("Backend disposed"));
+          notifyBlocked();
+        });
+      }
+      const labels = ["Origin", "Branch A", "Branch B", "Endpoint", "Side", "First", "Second", "Third", "Fourth"];
+      return { scale: "1ns", finalized: true, idBatchApplied: true,
+        transactions: [...ids].map(id => ({ id, label: labels[Number(id)], stream: "test",
+          category: "transaction", start: id, end: id, attributes: [] })),
+        relations: relations.filter(edge => ids.has(edge.master) || ids.has(edge.slave)) };
+    },
+  });
+  const selections = { event: () => ({ dispose() {} }), fire() {} };
+  const jumps = [];
+  await showTransactionRelations(code, file, "0", "1ns", backend, async (event, boundary) => {
+    jumps.push([event.nativeTransaction.id, boundary]);
+  },
+    error => { throw error; }, selections);
+  await receive({ action: "expand", id: "1" });
+  assert.match(webview.html, /data-transaction="3">\s*<div class="record-title"><span class="role">Child · parent-child/);
+  await receive({ action: "find", query: "Annotation · annotate-to" });
+  assert.match(webview.html, /1 matches/);
+  await receive({ action: "finding", index: 0 });
+  assert.match(webview.html, /data-transaction="3" aria-current="true">\s*<div class="record-title"><span class="role">Annotation · annotate-to/);
+  assert.equal([...webview.html.matchAll(/data-transaction="3"/g)].length, 1);
+  assert.match(webview.html, /Child · parent-child<\/span> Endpoint · #3 · Already shown/);
+  await receive({ action: "end", id: "3" });
+  assert.deepEqual(jumps, [["3", "end"]]);
+  assert.match(webview.html, /data-transaction="3" aria-current="true">\s*<div class="record-title"><span class="role">Annotation · annotate-to/);
+  await receive({ action: "find", query: "cross_link" });
+  assert.match(webview.html, /1 matches/);
+  await receive({ action: "finding", index: 0 });
+  assert.match(webview.html, /Other relations<\/summary>.*data-transaction="3" aria-current="true"/s);
+  await receive({ action: "find", query: "Endpoint" });
+  assert.match(webview.html, /1 matches/);
+  await receive({ action: "visibility", hiddenRelations: ["Annotation · annotate-to"], columns: [], showOther: true });
+  await receive({ action: "find", query: "annotate-to" });
+  assert.match(webview.html, /No matches/);
+  await receive({ action: "visibility", hiddenRelations: [], columns: [], showOther: false });
+  await receive({ action: "expandLevels", levels: 2 });
+  assert.doesNotMatch(webview.html, /data-transaction="4"/);
+  await receive({ action: "visibility", hiddenRelations: [], columns: [], showOther: true });
+  await receive({ action: "expandLevel" });
+  assert.match(webview.html, /data-transaction="5"/);
+  assert.doesNotMatch(webview.html, /data-transaction="6"/);
+  await receive({ action: "collapse" });
+  await receive({ action: "expandLevels", levels: 2 });
+  assert.match(webview.html, /data-transaction="6"/);
+  await showTransactionRelations(code, file, "0", "1ns", backend, async () => {},
+    error => { throw error; }, selections);
+  await receive({ action: "expandLevels", levels: 2 });
+  blocked = true;
+  const expanding = receive({ action: "expandLevels", levels: 2 });
+  await waiting;
+  await receive({ action: "cancelExpansion" });
+  await expanding;
+  assert.match(webview.html, /Expansion canceled/);
+  assert.match(webview.html, /data-transaction="7"/);
+  assert.doesNotMatch(webview.html, /data-transaction="8"/);
+  blocked = false;
+  await receive({ action: "expandLevel" });
+  assert.doesNotMatch(webview.html, /Expansion canceled/);
+  assert.match(webview.html, /data-transaction="8"/);
+  await receive({ action: "duplicateTab" });
+  assert.match(webview.html, /data-index="1" aria-pressed="true"/);
+  assert.match(webview.html, /data-transaction="8"/);
+  await receive({ action: "collapse" });
+  assert.doesNotMatch(webview.html, /data-transaction="8"/);
+  await receive({ action: "closeTab" });
+  assert.match(webview.html, /data-index="0" aria-pressed="true"/);
+  assert.match(webview.html, /data-action="closeTab" disabled/);
+  assert.match(webview.html, /data-transaction="8"/);
+});
+
 test("native FSDB relation predicates report each endpoint even when only one stream is selected", {
   skip: !process.env.WAVE_TEST_VCS_TRANSACTION_MULTI_RELATION,
 }, async t => {

@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import { stat } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import {
   readVerificationEvents,
   type VerificationBackend,
@@ -28,7 +29,7 @@ type Link = {
   role: string;
   hierarchical: boolean;
 };
-type Finding = { tab: number; id: string; parents: string[] };
+type Finding = { tab: number; id: string; path: Link[] };
 type ViewOptions = {
   hiddenRelations: Set<string>;
   columns: Set<string>;
@@ -38,7 +39,9 @@ type ViewOptions = {
   findings: Finding[];
   findingPage: number;
   searchStatus?: string;
+  expansionStatus?: string;
   selected?: string;
+  selectedPath?: Link[];
   synchronize: boolean;
 };
 
@@ -135,6 +138,7 @@ export async function showTransactionRelations(
         continue;
       }
       const latest = await stat(file, { bigint: true });
+      operation.throwIfAborted();
       if (
         latest.ino !== snapshot.ino ||
         latest.dev !== snapshot.dev ||
@@ -191,6 +195,7 @@ export async function showTransactionRelations(
   let active = 0;
   let busy = false;
   let search: AbortController | undefined;
+  let expansion: AbortController | undefined;
   let pendingSelection: string | undefined;
   const tabRoot = (index: number) => tabs[index].history[tabs[index].position];
   const visible = (id: string) =>
@@ -200,22 +205,32 @@ export async function showTransactionRelations(
   const hierarchy = (id: string) =>
     visible(id).filter((link) => link.hierarchical);
 
-  async function expandLevel() {
+  async function expandLevels(levels: number, operation: AbortSignal) {
     const current = tabs[active];
-    const frontier = new Set<string>();
+    const root = tabRoot(active);
+    let frontier: string[] = [];
     const visited = new Set<string>();
-    const queue = [tabRoot(active)];
-    for (const id of queue) {
-      if (visited.has(id) || !records.has(id)) continue;
-      visited.add(id);
-      if (current.expanded.has(id))
-        queue.push(...hierarchy(id).map((link) => link.id));
-      else if (hierarchy(id).length) frontier.add(id);
+    const children = (id: string) => hierarchy(id).map(link => link.id);
+    const otherRoots = options.showOther ? visible(root).filter(link => !link.hierarchical).map(link => link.id) : [];
+    const walkExpanded = (queue: string[]) => {
+      frontier = [];
+      for (const id of queue) {
+        if (visited.has(id) || !records.has(id)) continue;
+        visited.add(id);
+        if (current.expanded.has(id)) queue.push(...children(id));
+        else if (children(id).length) frontier.push(id);
+      }
+    };
+    walkExpanded([root, ...otherRoots]);
+    for (let level = 0; level < levels && frontier.length; level++) {
+      operation.throwIfAborted();
+      const next = frontier.flatMap(children);
+      await load(next, operation);
+      operation.throwIfAborted();
+      for (const id of frontier) current.expanded.add(id);
+      walkExpanded(next);
+      if (frontier.length && level + 1 < levels) await setImmediate(undefined, { signal: operation });
     }
-    await load(
-      [...frontier].flatMap((id) => hierarchy(id).map((link) => link.id)),
-    );
-    for (const id of frontier) current.expanded.add(id);
   }
 
   async function find(query: string, allTabs: boolean, operation: AbortSignal) {
@@ -226,12 +241,14 @@ export async function showTransactionRelations(
     for (const tab of allTabs ? tabs.map((_, index) => index) : [active]) {
       const root = tabRoot(tab);
       const visited = new Set([root]);
-      let layer = [{ id: root, parents: [] as string[], relation: "" }];
+      const matches = new Map<string, Finding>();
+      const matchesRelation = new Set<string>();
+      let layer = [{ id: root, path: [] as Link[] }];
       while (layer.length) {
         await load(layer.map(({ id }) => id), operation);
         operation.throwIfAborted();
         const next: typeof layer = [];
-        for (const { id, parents, relation } of layer) {
+        for (const { id, path } of layer) {
           const record = records.get(id)?.nativeTransaction;
           partial ||= !record || incomplete.has(id);
           if (!record) continue;
@@ -239,25 +256,31 @@ export async function showTransactionRelations(
             id,
             record.label,
             record.stream,
-            relation,
             ...record.attributes.flatMap((attr) => [attr.name, attr.value]),
           ];
-          if (values.some((value) => value.toLowerCase().includes(match)))
-            findings.push({ tab, id, parents });
+          if (!matches.has(id) && values.some((value) => value.toLowerCase().includes(match)))
+            matches.set(id, { tab, id, path });
           const links =
             id === root && options.showOther ? visible(id) : hierarchy(id);
           for (const link of links) {
+            if (!matchesRelation.has(link.id) &&
+                (relationKey(link).toLowerCase().includes(match) || link.name.toLowerCase().includes(match))) {
+              // A shared endpoint may have another discovery path. Keep the
+              // path containing the matching relationship for navigation.
+              matchesRelation.add(link.id);
+              matches.set(link.id, { tab, id: link.id, path: [...path, link] });
+            }
             if (visited.has(link.id)) continue;
             visited.add(link.id);
             next.push({
               id: link.id,
-              parents: [...parents, id],
-              relation: relationKey(link),
+              path: [...path, link],
             });
           }
         }
         layer = next;
       }
+      for (const [id, finding] of matches) if (records.has(id)) findings.push(finding);
     }
     return { findings, partial };
   }
@@ -308,7 +331,7 @@ export async function showTransactionRelations(
         current.position++;
       }
       tabs[active].expanded.add(id);
-      Object.assign(options, { selected: id, query: "", findings: [] });
+      Object.assign(options, { selected: id, selectedPath: undefined, query: "", findings: [] });
       render();
     } catch (error) {
       if (!controller.signal.aborted) report(error);
@@ -333,6 +356,10 @@ export async function showTransactionRelations(
       search?.abort();
       return;
     }
+    if (message.action === "cancelExpansion") {
+      expansion?.abort();
+      return;
+    }
     if (busy || controller.signal.aborted) return;
     const current = tabs[active];
     const { action, id, index } = message;
@@ -348,7 +375,7 @@ export async function showTransactionRelations(
         try {
           const { findings, partial } = await find(query, allTabs,
             AbortSignal.any([controller.signal, operation.signal]));
-          Object.assign(options, { query, allTabs, findings, findingPage: 0, selected: undefined,
+          Object.assign(options, { query, allTabs, findings, findingPage: 0, selected: undefined, selectedPath: undefined,
             searchStatus: partial ? "Some related records could not be searched." : undefined });
         } catch (error) {
           if (!operation.signal.aborted) throw error;
@@ -366,8 +393,11 @@ export async function showTransactionRelations(
       ) {
         const finding = options.findings[index];
         active = finding.tab;
-        for (const id of finding.parents) tabs[active].expanded.add(id);
+        const ancestors = tabs[active].expanded;
+        if (finding.path.length) ancestors.add(tabRoot(active));
+        for (const link of finding.path.slice(0, -1)) ancestors.add(link.id);
         options.selected = finding.id;
+        options.selectedPath = finding.path;
         if (options.synchronize)
           selectTransaction(selections, recording, finding.id, origin);
       } else if (
@@ -388,10 +418,29 @@ export async function showTransactionRelations(
         options.findings = [];
         options.searchStatus = undefined;
         options.selected = undefined;
-      } else if (action === "expandLevel") await expandLevel();
-      else if (action === "switch" && Number.isInteger(index) && tabs[index])
+        options.selectedPath = undefined;
+      } else if (action === "expandLevel" ||
+          (action === "expandLevels" && Number.isSafeInteger(message.levels) && message.levels > 0)) {
+        const operation = expansion = new AbortController();
+        options.expansionStatus = undefined;
+        try {
+          await expandLevels(action === "expandLevel" ? 1 : message.levels,
+            AbortSignal.any([controller.signal, operation.signal]));
+        } catch (error) {
+          if (!operation.signal.aborted) throw error;
+          options.expansionStatus = "Expansion canceled.";
+        } finally {
+          expansion = undefined;
+        }
+      } else if (action === "switch" && Number.isInteger(index) && tabs[index])
         active = index;
-      else if (action === "back" && current.position > 0) current.position--;
+      else if (action === "duplicateTab") {
+        tabs.push({ history: [...current.history], position: current.position, expanded: new Set(current.expanded) });
+        active = tabs.length - 1;
+      } else if (action === "closeTab" && active > 0) {
+        tabs.splice(active, 1);
+        active = Math.min(active, tabs.length - 1);
+      } else if (action === "back" && current.position > 0) current.position--;
       else if (
         action === "forward" &&
         current.position + 1 < current.history.length
@@ -405,6 +454,7 @@ export async function showTransactionRelations(
         records.has(id)
       ) {
         if (["select", "start", "end"].includes(action)) {
+          if (options.selected !== id) options.selectedPath = undefined;
           options.selected = id;
           if (options.synchronize)
             selectTransaction(selections, recording, id, origin);
@@ -445,15 +495,21 @@ export async function showTransactionRelations(
         action === "back" ||
         action === "forward" ||
         action === "tab" ||
+        action === "duplicateTab" ||
+        action === "closeTab" ||
         (action === "switch" && !options.allTabs)
       ) {
         options.findings = [];
         options.query = "";
         options.selected = undefined;
+        options.selectedPath = undefined;
         options.searchStatus = undefined;
       }
+      if (action === "switch") options.selectedPath = undefined;
+      if (["root", "back", "forward", "tab", "switch", "duplicateTab", "closeTab", "collapse", "visibility"].includes(action))
+        options.expansionStatus = undefined;
       if (
-        ["root", "tab", "switch", "back", "forward"].includes(action) &&
+        ["root", "tab", "switch", "duplicateTab", "closeTab", "back", "forward"].includes(action) &&
         options.synchronize
       )
         selectTransaction(selections, recording, tabRoot(active), origin);
@@ -509,6 +565,23 @@ function relationView(
     (edges.get(id) ?? []).filter(
       (link) => !options.hiddenRelations.has(relationKey(link)),
     );
+  const preferred = new Map<string, number>();
+  const path = options.selectedPath;
+  let visiblePath = !!path;
+  if (path) {
+    let parent = root;
+    preferred.set(root, 0);
+    for (const [index, link] of path.entries()) {
+      const linkVisible = link.hierarchical ? expanded.has(parent) : index === 0 && options.showOther;
+      if (!linkVisible || !visible(parent).includes(link)) {
+        visiblePath = false;
+        preferred.clear();
+        break;
+      }
+      if (!preferred.has(link.id)) preferred.set(link.id, index + 1);
+      parent = link.id;
+    }
+  }
   const attributeNames = [
     ...new Set(
       [...records.values()].flatMap(({ nativeTransaction }) =>
@@ -522,7 +595,7 @@ function relationView(
   const columnNames = [...options.columns];
   const firstFinding = options.findingPage * findingsPerPage;
   const lastFinding = Math.min(firstFinding + findingsPerPage, options.findings.length);
-  function renderNode(id: string, link?: Link): string {
+  function renderNode(id: string, link?: Link, pathDepth = -1): string {
     const event = records.get(id);
     const title = escape(label(id) + " · #" + id);
     const role = link
@@ -530,14 +603,20 @@ function relationView(
       : "";
     if (!event)
       return `<li>${role} ${title} · ${unavailable.has(id) ? "Record unavailable" : "Expand its parent to load"}</li>`;
-    if (seen.has(id))
+    const selected = options.selected === id && (!visiblePath || pathDepth === path?.length);
+    const current = selected ? ' aria-current="true"' : "";
+    const reserved = preferred.get(id);
+    if (seen.has(id) || (reserved !== undefined && reserved !== pathDepth)) {
+      if (selected)
+        return `<li class="record"${current}><div class="record-title">${role} ${title}</div>
+          ${button("root", id, "Set as root")}</li>`;
       return `<li>${role} ${title} · Already shown ${button("root", id, "Set as root")}</li>`;
+    }
     seen.add(id);
     const { stream, attributes } = event.nativeTransaction;
     const descendants = visible(id).filter((item) => item.hierarchical);
     const isExpanded = expanded.has(id);
-    const selected = options.selected === id;
-    return `<li class="record" data-transaction="${escape(id)}"${selected ? ' aria-current="true"' : ""}>
+    return `<li class="record" data-transaction="${escape(id)}"${current}>
       <div class="record-title">${role} ${button("select", id, title)} <span>${escape(stream)}</span></div>
       ${
         columnNames.length
@@ -576,10 +655,11 @@ function relationView(
               .join("")}</dl></details>`
           : ""
       }
-      ${isExpanded && descendants.length ? "<ul>" + descendants.map((item) => renderNode(item.id, item)).join("") + "</ul>" : ""}
+      ${isExpanded && descendants.length ? "<ul>" + descendants.map(item =>
+        renderNode(item.id, item, pathDepth >= 0 && path?.[pathDepth] === item ? pathDepth + 1 : -1)).join("") + "</ul>" : ""}
     </li>`;
   }
-  const hierarchy = renderNode(root);
+  const hierarchy = renderNode(root, undefined, 0);
   const other = options.showOther
     ? visible(root).filter((link) => !link.hierarchical)
     : [];
@@ -594,7 +674,7 @@ function relationView(
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
     <style nonce="${nonce}">
       body { padding:1rem; color:var(--vscode-foreground); }
-      .actions, nav { display:flex; align-items:center; flex-wrap:wrap; gap:.35rem; }
+      .actions, nav, #expand-levels { display:flex; align-items:center; flex-wrap:wrap; gap:.35rem; }
       nav { margin:.6rem 0; }
       button { font:inherit; padding:.25rem .45rem; color:var(--vscode-button-secondaryForeground);
         background:var(--vscode-button-secondaryBackground); border:1px solid transparent; cursor:pointer; }
@@ -609,7 +689,8 @@ function relationView(
       .columns code { display:block; margin-top:.25rem; }
       fieldset { border:1px solid var(--vscode-panel-border); margin:.35rem 0; }
       fieldset label { display:inline-block; margin:.25rem .6rem .25rem 0; }
-      input[type=search] { font:inherit; color:var(--vscode-input-foreground); background:var(--vscode-input-background); padding:.3rem; }
+      input[type=search], input[type=number] { font:inherit; color:var(--vscode-input-foreground); background:var(--vscode-input-background); padding:.3rem; }
+      input[type=number] { width:5em; }
       #find { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin:.75rem 0; }
       .findings { max-height:15rem; overflow:auto; }
       strong { margin-inline-end:.35rem; }
@@ -631,7 +712,16 @@ function relationView(
       <button type="button" data-action="forward" ${forward ? "" : "disabled"}>Forward</button>
       <button type="button" data-action="expandLevel">Expand one level</button>
       <button type="button" data-action="collapse">Collapse all</button>
+      <button type="button" data-action="duplicateTab">Duplicate tab</button>
+      <button type="button" data-action="closeTab" ${active === 0 ? "disabled" : ""}>Close tab</button>
     </nav>
+    <form id="expand-levels">
+      <label for="levels">Levels</label>
+      <input id="levels" name="levels" type="number" min="1" step="1" value="2" required>
+      <button type="submit">Expand levels</button>
+      <button type="button" id="cancelExpansion" hidden>Cancel expansion</button>
+    </form>
+    ${options.expansionStatus ? `<p role="status">${options.expansionStatus}</p>` : ""}
     <form id="find">
       <input name="query" type="search" aria-label="Find transaction or attribute" placeholder="Find transaction or attribute" value="${escape(options.query)}">
       ${check("allTabs", "yes", options.allTabs, "All tabs")}
@@ -678,25 +768,38 @@ function relationView(
     ${
       other.length
         ? "<details open><summary>Other relations</summary><ul>" +
-          other.map((link) => renderNode(link.id, link)).join("") +
+          other.map(link => renderNode(link.id, link, path?.[0] === link ? 1 : -1)).join("") +
           "</ul></details>"
         : ""
     }
     <script nonce="${nonce}">
       const host = acquireVsCodeApi();
       const cancelFind = document.getElementById('cancelFind');
+      const cancelExpansion = document.getElementById('cancelExpansion');
       let busy = false;
       function send(message) {
         if (busy) return;
         busy = true;
+        if (message.action === 'expandLevels' || message.action === 'expandLevel') {
+          cancelExpansion.hidden = false;
+          cancelExpansion.disabled = false;
+        }
         host.postMessage(message);
       }
       document.addEventListener('click', event => {
         const button = event.target.closest('button[data-action]');
+        if (button?.dataset.action === 'switch' && button.getAttribute('aria-pressed') === 'true') return;
         if (button) send({ action:button.dataset.action, id:button.dataset.id, index:Number(button.dataset.index) });
+      });
+      document.querySelector('nav[aria-label="Root transactions"]').addEventListener('dblclick', event => {
+        if (event.target.closest('button[aria-pressed="true"]')) send({ action:'duplicateTab' });
       });
       document.querySelector('[name=synchronize]').addEventListener('change', event =>
         send({ action:'synchronize', enabled:event.target.checked }));
+      document.getElementById('expand-levels').addEventListener('submit', event => {
+        event.preventDefault();
+        send({ action:'expandLevels', levels:Number(new FormData(event.target).get('levels')) });
+      });
       document.getElementById('find').addEventListener('submit', event => {
         event.preventDefault();
         if (busy) return;
@@ -709,6 +812,10 @@ function relationView(
         cancelFind.disabled = true;
         host.postMessage({ action:'cancelFind' });
       });
+      cancelExpansion.addEventListener('click', () => {
+        cancelExpansion.disabled = true;
+        host.postMessage({ action:'cancelExpansion' });
+      });
       document.getElementById('visibility').addEventListener('submit', event => {
         event.preventDefault();
         const data = new FormData(event.target);
@@ -720,6 +827,7 @@ function relationView(
         if (event.data.ready) {
           busy = false;
           cancelFind.hidden = true;
+          cancelExpansion.hidden = true;
         }
       });
     </script></body></html>`;
