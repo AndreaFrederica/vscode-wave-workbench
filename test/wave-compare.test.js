@@ -272,6 +272,15 @@ test("transaction column layouts retain packed order and lossless radix choices"
   assert.equal(formatTransactionAttribute({ format: "binary", value: "100000000000000000000000000000000000000000000000000001" }, "Hex"),
     "0x20000000000001");
   assert.equal(formatTransactionAttribute({ format: "binary", value: "10xz" }, "Decimal"), "10xz");
+  const { readVerdiTransactionColumns, visibleVerdiColumnGroups, writeVerdiTransactionColumns } =
+    require("../dist/wave-verdi-transaction-columns");
+  const native = readVerdiTransactionColumns("-file sample.fsdb\n-name $label -visible\n" +
+    "-name class_name -id 256 -visible -packIdx 3\n-name serial -id 257 -visible -packIdx 3\n");
+  const groups = visibleVerdiColumnGroups(native.entries);
+  assert.deepEqual(groups, [["$label"], ["class_name", "serial"]]);
+  const exported = writeVerdiTransactionColumns(native.recording, groups.flat(), new Set(groups.flat()),
+    new Map([["class_name", "256"], ["serial", "257"]]), groups);
+  assert.deepEqual(visibleVerdiColumnGroups(readVerdiTransactionColumns(exported).entries), groups);
 });
 
 test("transaction table sorting preserves exact ticks, wide attributes and ties", () => {
@@ -5635,7 +5644,14 @@ test("transaction relation search follows all visible edges to a shared endpoint
     postMessage: async () => true,
   };
   const code = { ViewColumn: { Beside: 2 },
-    window: { createWebviewPanel: () => ({ webview, onDidDispose() {} }) } };
+    Uri: { file: filename => filename },
+    workspace: { fs: { writeFile, readFile: uri => readFile(uri.fsPath) } },
+    window: {
+      createWebviewPanel: () => ({ webview, onDidDispose() {} }),
+      showSaveDialog: async ({ defaultUri }) => defaultUri,
+      showOpenDialog: async () => [{ fsPath: layoutFile }],
+    } };
+  let layoutFile = path.join(directory, "transaction-relations.json");
   let blocked = false;
   let notifyBlocked;
   const waiting = new Promise(resolve => { notifyBlocked = resolve; });
@@ -5653,16 +5669,24 @@ test("transaction relation search follows all visible edges to a shared endpoint
       const labels = ["Origin", "Branch A", "Branch B", "Endpoint", "Side", "First", "Second", "Third", "Fourth"];
       return { scale: "1ns", finalized: true, idBatchApplied: true,
         transactions: [...ids].map(id => ({ id, label: labels[Number(id)], stream: "test",
-          category: "transaction", start: id, end: id, attributes: [] })),
+          category: "transaction", start: id, end: id,
+          attributes: id === "3" ? [
+            { name: "class_name", format: "text", value: "pkg::endpoint" },
+            { name: "serial", format: "integer", value: "47" },
+          ]
+            : id === "2" ? [{ name: "class_name", format: "unavailable", value: "" }] : [] })),
         relations: relations.filter(edge => ids.has(edge.master) || ids.has(edge.slave)) };
     },
   });
   const selections = { event: () => ({ dispose() {} }), fire() {} };
   const jumps = [];
+  const classes = [];
   await showTransactionRelations(code, file, "0", "1ns", backend, async (event, boundary) => {
     jumps.push([event.nativeTransaction.id, boundary]);
   },
-    error => { throw error; }, selections);
+    error => { throw error; }, selections, async (event, className) => {
+      classes.push([event.nativeTransaction.id, className]);
+    });
   await receive({ action: "expand", id: "1" });
   assert.match(webview.html, /data-transaction="3">\s*<div class="record-title"><span class="role">Child · parent-child/);
   await receive({ action: "find", query: "Annotation · annotate-to" });
@@ -5671,6 +5695,11 @@ test("transaction relation search follows all visible edges to a shared endpoint
   assert.match(webview.html, /data-transaction="3" aria-current="true">\s*<div class="record-title"><span class="role">Annotation · annotate-to/);
   assert.equal([...webview.html.matchAll(/data-transaction="3"/g)].length, 1);
   assert.match(webview.html, /Child · parent-child<\/span> Endpoint · #3 · Already shown/);
+  assert.match(webview.html, /data-action="classDefinition" data-id="3"/);
+  assert.doesNotMatch(webview.html, /data-action="classDefinition" data-id="2"/);
+  await receive({ action: "classDefinition", id: "2" });
+  await receive({ action: "classDefinition", id: "3" });
+  assert.deepEqual(classes, [["3", "pkg::endpoint"]]);
   await receive({ action: "end", id: "3" });
   assert.deepEqual(jumps, [["3", "end"]]);
   assert.match(webview.html, /data-transaction="3" aria-current="true">\s*<div class="record-title"><span class="role">Annotation · annotate-to/);
@@ -5678,6 +5707,17 @@ test("transaction relation search follows all visible edges to a shared endpoint
   assert.match(webview.html, /1 matches/);
   await receive({ action: "finding", index: 0 });
   assert.match(webview.html, /Other relations<\/summary>.*data-transaction="3" aria-current="true"/s);
+  await receive({ action: "visibility", hiddenRelations: [], showOther: true,
+    relationOrder: ["Slave · side-link", "Slave · cross-link"],
+    columns: ["class_name", "serial"], columnOrder: ["serial", "class_name"] });
+  const other = webview.html.split("<summary>Other relations</summary>")[1];
+  assert.match(other, /Side · #4.*Endpoint · #3/s);
+  assert.match(other, /data-transaction="3" aria-current="true".*<b>serial<\/b><code>47<\/code>.*<b>class_name<\/b><code>pkg::endpoint<\/code>/s);
+  assert.match(webview.html, /1 matches/);
+  await receive({ action: "saveDisplay", hiddenRelations: ["Annotation · annotate-to"],
+    columns: ["serial", "class_name"], columnOrder: ["serial", "class_name"],
+    columnRadices: [["serial", "Hex"]], showOther: true });
+  assert.equal(webview.html.split("<summary>Other relations</summary>")[1], other);
   await receive({ action: "find", query: "Endpoint" });
   assert.match(webview.html, /1 matches/);
   await receive({ action: "visibility", hiddenRelations: ["Annotation · annotate-to"], columns: [], showOther: true });
@@ -5695,6 +5735,15 @@ test("transaction relation search follows all visible edges to a shared endpoint
   assert.match(webview.html, /data-transaction="6"/);
   await showTransactionRelations(code, file, "0", "1ns", backend, async () => {},
     error => { throw error; }, selections);
+  await receive({ action: "restoreDisplay" });
+  const restored = webview.html.split("<summary>Other relations</summary>")[1];
+  assert.match(restored, /Side · #4.*Endpoint · #3/s);
+  assert.match(restored, /<b>serial<\/b><code>0x2f<\/code>.*<b>class_name<\/b><code>pkg::endpoint<\/code>/s);
+  assert.match(webview.html, /value="Annotation · annotate-to" > /);
+  await writeFile(path.join(directory, "transaction-relations.json"), '{"version":2}');
+  const beforeInvalidRestore = webview.html;
+  await assert.rejects(receive({ action: "restoreDisplay" }), /Invalid transaction relation display layout/);
+  assert.equal(webview.html, beforeInvalidRestore);
   await receive({ action: "expandLevels", levels: 2 });
   blocked = true;
   const expanding = receive({ action: "expandLevels", levels: 2 });
@@ -5717,6 +5766,35 @@ test("transaction relation search follows all visible edges to a shared endpoint
   assert.match(webview.html, /data-index="0" aria-pressed="true"/);
   assert.match(webview.html, /data-action="closeTab" disabled/);
   assert.match(webview.html, /data-transaction="8"/);
+  layoutFile = path.join(directory, "native.flt");
+  await writeFile(layoutFile, "; columns\n-file graph.fsdb\n-name $stream -invisible\n-name $label -visible\n-name serial -id 257 -visible\n");
+  await receive({ action: "restoreDisplay" });
+  assert.match(webview.html, /<b>\$label<\/b><code>Endpoint<\/code>.*<b>serial<\/b><code>0x2f<\/code>/s);
+  await receive({ action: "select", id: "3" });
+  await receive({ action: "toggleQuickFilter" });
+  await receive({ action: "applyQuickFilter", expression: "$label == $R.$label && serial == 47" });
+  assert.match(webview.html, /data-transaction="0"/);
+  assert.match(webview.html, /data-transaction="3"/);
+  assert.doesNotMatch(webview.html, /data-transaction="4"/);
+  await receive({ action: "clearQuickFilter" });
+  assert.match(webview.html, /data-transaction="4"/);
+  await receive({ action: "applyQuickFilter", expression: 'has_relation("cross_link_fr")' });
+  assert.match(webview.html, /data-transaction="3"/);
+  assert.doesNotMatch(webview.html, /data-transaction="4"/);
+  await receive({ action: "applyQuickFilter", expression: 'has_relation("cross_link_to")' });
+  assert.doesNotMatch(webview.html, /data-transaction="[34]"/);
+  await receive({ action: "applyQuickFilter", expression: 'has_relation("side_link_fr")' });
+  assert.match(webview.html, /data-transaction="4"/);
+  assert.doesNotMatch(webview.html, /data-transaction="3"/);
+  await receive({ action: "exportVerdiColumns", hiddenRelations: [], showOther: true,
+    columns: ["serial", "$label"], columnOrder: ["serial", "$label"] });
+  const output = await readFile(path.join(directory, "transaction-columns.flt"), "utf8");
+  assert.match(output, /-name serial -id 257 -visible\n-name \$label -visible/);
+  await writeFile(layoutFile, "-file graph.fsdb\n-name class_name -id 256 -visible -packIdx 1\n" +
+    "-name serial -id 257 -visible -packIdx 1\n");
+  await receive({ action: "restoreDisplay" });
+  await receive({ action: "clearQuickFilter" });
+  assert.match(webview.html, /<b>class_name \/ serial<\/b><code>pkg::endpoint \/ 0x2f<\/code>/);
 });
 
 test("native FSDB relation predicates report each endpoint even when only one stream is selected", {

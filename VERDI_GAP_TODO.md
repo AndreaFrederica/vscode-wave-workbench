@@ -8694,4 +8694,64 @@ VIDE Release 构建、Workbench 类型检查和构建通过。141 项定向回�
 
 - [x] **复制及关闭事务关系标签页。** 按 Verdi T-2022.06-SP2《Transaction and Protocol Debug User Guide》第 148 页说明，双击当前标签可复制，初始标签保留。复制后可独立展开或折叠关系，关闭后回到相邻标签。
 - [x] **从关系命中跳转到事务边界。** 点击开始、结束或选中事务时保留此前命中的关系路径，共享端点仍高亮所选分支。
-- [ ] **桌面与集中回归。** 当前检查点已通过类型检查、构建及关系搜索定向测试。待用 VCS FSDB 验证桌面标签操作，并执行集中回归。定向结果见 `/tmp/ww-transaction-relation-tabs-999-WOqkdq/focused.log`。
+- [x] **桌面与集中回归。** VCS FSDB 在 Workbench VNC 实测复制、独立折叠、返回原标签和关闭。Verdi 在同结构的 VCS FSDB 上也实测双击复制和关闭，首个标签保留。类型检查、构建和集中回归通过，110 项通过、497 项按夹具配置跳过。覆盖 OpenTitan 双种子归组、Nova 原生 FSDB 及三项优先缺陷。
+
+证据见 `/tmp/ww-transaction-relation-tabs-999-WOqkdq` 的 `final-desktop/verified.json`、`regression.log`、`class-fixture/verdi-final/duplicate-native.png` 和 `class-fixture/verdi-final/close-native.png`。
+
+### 长期对齐批次 1000
+
+- [x] **从事务关系和事务详情定位类声明。** 对照本机《Verdi Transaction and Protocol Debug User Guide》第 150 页，读取原生 FSDB 的文本 `class_name`。复用录制类声明解析，支持构建清单和调用栈源码。不存在、为空或无法读取的属性不会提供跳转操作。VNC 实测含 `trace_class_pkg::endpoint_record` 的 VCS 录波，点击后打开同次构建源码中的声明，第 3 行。
+- [ ] **Verdi 原生类跳转对照。** 同一份 FSDB 在 Verdi T-2022.06-SP2 打开关系导航器，右键显示 `Display Class Definition`，本次录制与启动配置下该命令为灰色。手册要求导入设计并激活源码窗。本次已通过 Workbench 桌面操作，原生类跳转仍待用启用该命令的录制和会话核对。
+
+类型检查、构建和关系导航定向测试通过。证据见 `/tmp/ww-transaction-relation-tabs-999-WOqkdq` 的 `focused-class-final.log`、`class-fixture/sim.log`、`class-fixture/desktop/verified.json` 和 `class-fixture/verdi-final/menu-full.png`。
+
+### 长期对齐批次 1001
+
+- [x] **事务关系行与属性列顺序。** 对照本机《Verdi Transaction and Protocol Debug User Guide》第 149–150 页及第 128 页。关系导航器的显示选项可分别调整关系类型和属性列的顺序，隐藏后再显示的属性列回到已设置的位置。重排后保留当前事务和关系命中路径。排序和过滤适用于当前导航窗口。
+- [x] **同一份 VCS FSDB 桌面对照。** Workbench 和 Verdi 均将 `side_link` 移到 `cross_link` 之前，将 `serial` 移到 `class_name` 之前。Workbench VNC 另外验证列的隐藏和恢复，以及共享端点的选中路径。
+- [ ] **关系导航器显示配置的复用。** Verdi 的 Configure Columns 提供 Save 和 Restore。跨会话复用、列进制和关系导航器内的 Quick Filter 仍待对照。
+
+证据见 `/tmp/ww-transaction-display-order-1001-gP2Yui` 的 `sim.log`、`desktop-complete/verified.json`、`verdi/relation-order.png`、`verdi/column-order.png` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过，497 项按夹具配置跳过，包含 OpenTitan 双种子归组、Nova 原生 FSDB 和三项优先缺陷。见 `/tmp/ww-transaction-display-order-1001-gP2Yui/regression.log`。
+
+### 长期对齐批次 1002
+
+- [x] **保存和恢复关系导航器布局。** Display options 可将关系顺序、隐藏关系、Other relations 开关、属性列顺序、显隐和进制保存为版本化 JSON。新打开的导航器可以恢复同一文件。定向测试确认无效文件会报错并保留现有布局。
+- [x] **属性列进制。** 与事务表共用 Raw、Binary、Decimal 和 Hex 格式化。真实 VCS FSDB 的 32 位 `serial=47` 在十六进制显示为 `0x0000002f`，文本类名按原值显示。Workbench VNC 验证文件保存和重新打开导航器后恢复的取值、行列顺序与隐藏关系。
+- [x] **Verdi 保存与恢复对照。** 在同一份录波的 Configure Columns 中保存原生 `.flt`，调换 `serial` 和 `class_name` 后恢复文件，列回到保存时的顺序。
+- [ ] **原生布局互操作及 Quick Filter。** 原生 `.flt` 包含录波路径、属性名和 ID、列显隐及顺序。Workbench 布局使用 JSON。原生文件互操作和关系导航器内的 Quick Filter 行为仍待对齐。
+
+证据见 `/tmp/ww-transaction-display-layout-1002-8Fr4yb` 的 `desktop/verified.json`、`transaction-relations.json`、`verdi/isplay.flt`、`verdi/restored.png` 和 `focused-final.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、497 项按夹具配置跳过，包含 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-transaction-display-layout-1002-8Fr4yb/regression.log`。
+
+### 长期对齐批次 1003
+
+- [x] **读取 Verdi 关系导航器列布局。** Restore display options 接受原生 `.flt`，恢复列顺序和显隐。VNC 从 Verdi 在同一 VCS FSDB 保存的文件恢复六列，依次为 `$label`、`$beginTime`、`$endTime`、`$type`、`serial` 和 `class_name`。导入应用于当前录波。
+- [x] **关系导航器 Quick Filter。** 选择事务后可勾选属性生成条件，也可编辑表达式。对照本机 Verdi T-2022.06-SP2，选择 `$label` 和 `serial` 后两边均保留根 Origin 和命中记录 Endpoint。Workbench 清除条件后恢复五条记录。定向测试还覆盖 `$R` 及恢复原生列时保留 Workbench 的进制设置。
+- [ ] **覆盖边界。** 原生 `.flt` 导入覆盖本机实测的普通列，打包字段和原生文件导出待对照。Quick Filter 覆盖事务属性和时间，保留已展开命中项的祖先。关系类型显隐由 Display options 控制，关系谓词尚待对齐。
+
+证据见 `/tmp/ww-relation-native-layout-1003-zdohYJ` 的 `native.flt`、`verdi/quick-expression.png`、`verdi/quick-applied.png`、`desktop/verified.json` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-relation-native-layout-1003-zdohYJ/regression.log`。
+
+### 长期对齐批次 1004
+
+- [x] **关系谓词筛选。** 关系导航器 Quick Filter 支持 `has_relation()`、按原始关系名匹配以及 Verdi 的 `_fr` 和 `_to` 方向规则。VCS FSDB 的原生后端确认 `cross_link_fr` 命中 Endpoint、`cross_link_to` 命中 Origin。Workbench VNC 同样核对了两个方向和清除操作。关系数据不完整时界面提示证据缺失。属性存在谓词与原生后端一致，包含标签属性。
+- [x] **普通列原生布局往返。** Workbench 从当前录波的 Verdi `.flt` 取得属性 ID，重排列后导出 `.flt`。Verdi T-2022.06-SP2 在新会话恢复导出文件后，`serial` 移到 `class_name` 之前。去掉两个属性 ID 的对照文件未应用重排。本机公开 NPI 属性接口未暴露这些 ID，自定义列导出需要当前录波的原生布局。
+- [ ] **待对照项。** 打包列及无原生布局的自定义列导出仍待对齐。方向规则已与原生 FSDB 后端对照，还需核对 Verdi GUI 接受关系谓词的行为。
+
+证据见 `/tmp/ww-relations-predicates-1004-4nS5x3` 的 `native-predicates.json`、`desktop/verified.json`、`verdi/no-id-restored.png`、`verdi-reopen/imported.png` 和 `focused.log`。
+
+类型检查、构建和空白检查通过。集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，覆盖 OpenTitan、Nova 和三项优先缺陷。见 `/tmp/ww-relations-predicates-1004-4nS5x3/regression.log`。
+
+### 长期对齐批次 1005
+
+- [x] **Verdi 打包列往返。** 对照本机《Verdi Transaction and Protocol Debug User Guide》第 127–128 页。原生事务表保存的 `.flt` 使用相同的 `-packIdx` 表示一个列组。Workbench 事务表和关系导航器都能恢复该分组。事务表可拆包，也可把现有列组和当前录波的原生属性 ID 一并导出。
+- [x] **同一份 VCS FSDB 桌面对照。** Workbench 显示 Endpoint 的 `class_name / serial` 合列，并实测可以在事务表拆成两列。Verdi T-2022.06-SP2 在事务表及关系导航器恢复 Workbench 的导出后，均显示这两项属于 `Pack1`。
+- [ ] **剩余差异。** Workbench 事务表在恢复原生布局时保留四个标准列。关系导航器支持恢复和导出打包列，建包和拆包在事务表中操作。缺少同一录波原生属性 ID 时的自定义列导出继续跟踪。
+
+证据见 `/tmp/ww-transaction-packed-layout-1005-6UxMrW` 的 `verdi/packed.flt`、`verdi/workbench-final.flt`、`desktop-verified/verified.json`、`verdi-reopen/imported-table.png` 和 `verdi-reopen/imported-relation.png`。
+
+事务表接入后，集中回归 110 项通过、0 项失败、497 项按夹具配置跳过，包含 OpenTitan、Nova 和三项优先缺陷。关系导航器打包接入后，类型检查、构建、两个定向回归和对应桌面测试通过。见 `/tmp/ww-transaction-packed-layout-1005-6UxMrW/regression.log` 与 `/tmp/ww-transaction-packed-layout-1005-6UxMrW/focused-final.log`。

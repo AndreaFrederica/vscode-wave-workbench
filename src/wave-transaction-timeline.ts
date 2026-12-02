@@ -2,7 +2,7 @@
 
 import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import type * as vscode from "vscode";
 import { waveformHash } from "./rtl-execution";
 import type { VerificationEvent } from "./verification-events";
@@ -38,6 +38,13 @@ import {
 import {
   recordedRelationHighlights, transactionRelationHighlights, transactionStreamRelations, type TransactionRelationHighlight,
 } from "./wave-transaction-relations";
+import { displayRadices, formatTransactionAttribute, type DisplayRadix } from "./wave-transaction-attribute";
+import {
+  readVerdiTransactionColumns, verdiColumnIds, verdiTransactionColumns,
+  visibleVerdiColumnGroups, writeVerdiTransactionColumns,
+} from "./wave-verdi-transaction-columns";
+
+export { formatTransactionAttribute } from "./wave-transaction-attribute";
 
 type TimeRange = { start: string; end: string };
 type TimelineTime = TimeRange & { cursor: string };
@@ -58,11 +65,14 @@ const defaultColumns = [
   { key: "start", label: "Start" },
   { key: "end", label: "End" },
 ];
+const verdiTableFields = new Map([
+  ["$label", "transaction"], ["$stream", "stream"], ["$beginTime", "start"], ["$endTime", "end"],
+]);
+const verdiFieldNames = new Map([...verdiTableFields].map(([name, key]) => [key, name]));
+const verdiBuiltinNames = new Set<string>(verdiTransactionColumns);
 const attributePrefix = "attribute:";
 const transactionTextBuiltins = ["$label", "$beginTime", "$endTime", "$type"];
 const maxTransactionDetailFields = 10;
-const displayRadices = ["Raw", "Binary", "Decimal", "Hex"] as const;
-type DisplayRadix = (typeof displayRadices)[number];
 type ColumnLayout = {
   version: 1;
   columns: string[][];
@@ -97,19 +107,6 @@ function attribute(event: VerificationEvent, name: string) {
 
 function attributeNumber(item: NonNullable<ReturnType<typeof attribute>>) {
   return numericValue(item.format, item.value);
-}
-
-export function formatTransactionAttribute(item: ReturnType<typeof attribute>, radix: DisplayRadix = "Raw") {
-  if (!item || item.format === "unavailable") return "—";
-  if (item.format === "tag") return "Present";
-  if (radix === "Raw") return item.value;
-  const value = attributeNumber(item);
-  if (value === undefined) return item.value;
-  if (radix === "Decimal") return String(value);
-  const binary = radix === "Binary";
-  const magnitude = (value < 0n ? -value : value).toString(binary ? 2 : 16);
-  const width = item.format === "binary" ? Math.ceil(item.value.length / (binary ? 1 : 4)) : 0;
-  return (value < 0n ? "-" : "") + (binary ? "0b" : "0x") + magnitude.padStart(width, "0");
 }
 
 function tableValue(event: VerificationEvent, column: string): string | bigint | undefined {
@@ -888,23 +885,54 @@ export function showTransactionTimeline(
       void receiveSortedPage();
     }
   }
+  let nativeColumns: Awaited<ReturnType<typeof verdiColumnIds>> = new Map();
+  let nativeColumnLayout: ReturnType<typeof readVerdiTransactionColumns>["entries"] = [];
   async function changeColumnLayout(action: string, indexText: unknown, packed: unknown, radix: unknown) {
     configureColumns = true;
-    if (action === "save-columns" || action === "load-columns") {
+    if (action === "save-columns" || action === "load-columns" || action === "export-verdi-columns") {
       const filters = { "Transaction column layout": ["json"] };
       try {
-        if (action === "save-columns") {
+        if (action === "export-verdi-columns") {
+          const columns = layout.columns.map(group => group.map(key =>
+            verdiFieldNames.get(key) ?? columnLabel(key)));
+          const visible = new Set(columns.flat());
+          for (const { name, visible: original } of nativeColumnLayout)
+            if (original && verdiBuiltinNames.has(name) && !verdiTableFields.has(name)) visible.add(name);
+          const order = [...columns.flat(), ...nativeColumnLayout.map(entry => entry.name), ...attributeNames];
+          const contents = writeVerdiTransactionColumns(resolve(file), order, visible, nativeColumns, columns);
+          const uri = await code.window.showSaveDialog({
+            defaultUri: code.Uri.file(join(dirname(file), "transaction-columns.flt")),
+            filters: { "Verdi transaction column layout": ["flt"] },
+          });
+          if (uri) await code.workspace.fs.writeFile(uri, Buffer.from(contents));
+        } else if (action === "save-columns") {
           const uri = await code.window.showSaveDialog({
             defaultUri: code.Uri.file(join(dirname(file), "transaction-columns.json")), filters,
           });
           if (uri) await code.workspace.fs.writeFile(uri, Buffer.from(JSON.stringify(layout, null, 2) + "\n"));
         } else {
           const [uri] = await code.window.showOpenDialog({
-            canSelectMany: false, filters, title: "Restore transaction column layout",
+            canSelectMany: false, filters: { "Transaction column layouts": ["json", "flt"] },
+            title: "Restore transaction column layout",
           }) ?? [];
           if (uri) {
             const bytes = await code.workspace.fs.readFile(uri);
-            applyColumnLayout(readTransactionColumnLayout(JSON.parse(Buffer.from(bytes).toString("utf8"))));
+            const text = Buffer.from(bytes).toString("utf8");
+            if (extname(uri.fsPath).toLowerCase() === ".flt") {
+              const native = readVerdiTransactionColumns(text);
+              const columns = visibleVerdiColumnGroups(native.entries).flatMap(names => {
+                const attributes = names.filter(name => !verdiBuiltinNames.has(name));
+                const builtins = names.flatMap(name => verdiTableFields.get(name) ?? []);
+                return [...builtins.map(key => [key]),
+                  ...(attributes.length ? [attributes.map(name => attributePrefix + name)] : [])];
+              });
+              const keys = new Set(columns.flat());
+              for (const { key } of defaultColumns) if (!keys.has(key)) columns.push([key]);
+              const ids = await verdiColumnIds(native, uri.fsPath, file);
+              nativeColumns = ids;
+              nativeColumnLayout = native.entries;
+              applyColumnLayout({ ...layout, columns });
+            } else applyColumnLayout(readTransactionColumnLayout(JSON.parse(text)));
           }
         }
       } catch (error) {
@@ -2787,6 +2815,7 @@ export function showTransactionTimeline(
             <button type="button" data-layout="pack">Pack selected</button>
             <button type="button" data-action="save-columns">Save layout</button>
             <button type="button" data-action="load-columns">Restore layout</button>
+            <button type="button" data-action="export-verdi-columns">Export Verdi columns</button>
           </form>
         </details>
       </div>
@@ -3212,7 +3241,7 @@ export function showTransactionTimeline(
           !key.startsWith(attributePrefix) || wanted.delete(key))).filter(group => group.length);
         applyColumnLayout({ ...layout, columns: [...columns, ...[...wanted].map(key => [key])] });
       } else if (typeof action === "string" &&
-        (action.startsWith("layout-") || action === "save-columns" || action === "load-columns")) {
+        (action.startsWith("layout-") || action === "save-columns" || action === "load-columns" || action === "export-verdi-columns")) {
         await changeColumnLayout(action, index, packed, radix);
       } else if (action === "synchronize") {
         synchronize = enabled === true;

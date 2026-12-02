@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import { stat } from "node:fs/promises";
+import { dirname, extname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
   readVerificationEvents,
@@ -10,6 +11,13 @@ import {
   type VerificationEvent,
 } from "./verification-events";
 import type { BackendProtocol } from "./shared/protocol";
+import { displayRadices, formatTransactionAttribute, type DisplayRadix } from "./wave-transaction-attribute";
+import { bindTransactionReference, compileTransactionCondition, transactionQuickFilterFields, type TransactionKey } from "./wave-transaction-conditions";
+import {
+  readVerdiTransactionColumns, verdiColumnIds, verdiTransactionColumns,
+  visibleVerdiColumnGroups, writeVerdiTransactionColumns,
+} from "./wave-verdi-transaction-columns";
+import { femtosecondsPerTick } from "./wave-time";
 import {
   onTransactionSelected,
   selectTransaction,
@@ -28,11 +36,26 @@ type Link = {
   name: string;
   role: string;
   hierarchical: boolean;
+  endpoint: "master" | "slave" | "both";
 };
 type Finding = { tab: number; id: string; path: Link[] };
+type DisplayLayout = {
+  version: 1;
+  hiddenRelations: string[];
+  relationOrder: string[];
+  columns: string[];
+  columnOrder: string[];
+  columnRadices: [string, DisplayRadix][];
+  columnPacks?: string[][];
+  showOther: boolean;
+};
 type ViewOptions = {
   hiddenRelations: Set<string>;
+  relationOrder: Map<string, number>;
   columns: Set<string>;
+  columnOrder: string[];
+  columnRadices: Map<string, DisplayRadix>;
+  columnPacks: string[][];
   showOther: boolean;
   query: string;
   allTabs: boolean;
@@ -43,10 +66,107 @@ type ViewOptions = {
   selected?: string;
   selectedPath?: Link[];
   synchronize: boolean;
+  showQuickFilter?: boolean;
+  quickFilter?: { expression: string; matches: (event: Transaction) => boolean | undefined };
 };
 
 const relationKey = (link: Link) => link.role + " · " + link.relation;
 const findingsPerPage = 100;
+
+function readDisplayLayout(value: unknown): DisplayLayout {
+  const layout = value as DisplayLayout;
+  const names = (list: unknown): list is string[] =>
+    Array.isArray(list) && list.every(name => typeof name === "string" && name.length > 0) &&
+    new Set(list).size === list.length;
+  if (!layout || layout.version !== 1 || typeof layout.showOther !== "boolean" ||
+      !names(layout.hiddenRelations) || !names(layout.relationOrder) ||
+      !names(layout.columns) || !names(layout.columnOrder) ||
+      (layout.columnPacks !== undefined && (!Array.isArray(layout.columnPacks) ||
+        !layout.columnPacks.every(group => names(group) && group.length > 1) ||
+        new Set(layout.columnPacks.flat()).size !== layout.columnPacks.flat().length)) ||
+      !Array.isArray(layout.columnRadices) || !layout.columnRadices.every(entry =>
+        Array.isArray(entry) && entry.length === 2 && typeof entry[0] === "string" &&
+        entry[0].length > 0 && displayRadices.includes(entry[1])) ||
+      new Set(layout.columnRadices.map(([name]) => name)).size !== layout.columnRadices.length)
+    throw Error("Invalid transaction relation display layout.");
+  return layout;
+}
+
+function visibleLinks(edges: Map<string, Link[]>, id: string, options: ViewOptions) {
+  const links = (edges.get(id) ?? []).filter(link => !options.hiddenRelations.has(relationKey(link)));
+  const rank = (link: Link) => options.relationOrder.get(relationKey(link)) ?? options.relationOrder.size;
+  return options.relationOrder.size ? links.sort((left, right) => rank(left) - rank(right)) : links;
+}
+
+function transactionColumn(event: Transaction, key: string, link?: Link) {
+  const { stream, label, category, attributes } = event.nativeTransaction;
+  switch (key) {
+    case "$stream": return stream;
+    case "$label": return label;
+    case "$type": return category;
+    case "$time":
+    case "$beginTime": return event.tick;
+    case "$endTime": return event.endTick;
+    case "$Relationship": return link?.name;
+    case "$tag": return attributes.filter(attr => attr.format === "tag").map(attr => attr.name).join(", ") || undefined;
+  }
+}
+
+function transactionFilter(
+  expression: string,
+  scale: string,
+  edges: Map<string, Link[]>,
+  incomplete: Set<string>,
+  reference?: Transaction,
+) {
+  const condition = compileTransactionCondition(bindTransactionReference(expression, reference));
+  const usesRelations = condition.keys.some(key => key.startsWith("relation:"));
+  const fallbackScale = BigInt(femtosecondsPerTick(scale));
+  return (event: Transaction) => {
+    const { id, stream, label, category, attributes } = event.nativeTransaction;
+    if (usesRelations && incomplete.has(id)) return undefined;
+    const time = event.nativeTime;
+    const value = (key: string): TransactionKey | undefined => {
+      switch (key) {
+        case "transaction": return ["text", label];
+        case "stream": return ["text", stream];
+        case "type": return ["text", category ? category[0].toUpperCase() + category.slice(1) : "Unknown"];
+        case "start": {
+          const tick = time?.start ?? event.tick;
+          return tick === undefined ? undefined : ["integer", tick];
+        }
+        case "end": {
+          const tick = time ? time.end : event.endTick;
+          return tick === undefined ? undefined : ["integer", tick];
+        }
+        case "unfinished": return (time ? time.end : event.endTick) === undefined ? ["integer", "1"] : undefined;
+      }
+      if (key.startsWith("relation:")) {
+        const links = edges.get(id) ?? [];
+        if (key === "relation:any") return links.length ? ["tag", ""] : undefined;
+        const [, direction, name] = /^relation:([^:]+):(.*)$/.exec(key) ?? [];
+        const found = links.some(link => link.name === name &&
+          (direction === "both" || link.endpoint === "both" ||
+            link.endpoint === (direction === "from" ? "slave" : "master")));
+        return found ? ["tag", ""] : undefined;
+      }
+      if (key.startsWith("presence:")) {
+        const [, kind, name] = /^presence:([^:]+)(?::(.*))?$/.exec(key) ?? [];
+        const present = attributes.some(attr => (!name || attr.name === name) &&
+          (kind === "attribute" || attr.format === "tag"));
+        return present ? ["integer", "1"] : undefined;
+      }
+      const attr = attributes.find(item => item.name === key.slice("attribute:".length));
+      if (attr && attr.format !== "unavailable") return [attr.format, attr.value];
+    };
+    return condition.matches(value, time ? BigInt(time.scaleFs) : fallbackScale);
+  };
+}
+
+export function transactionClassName(event: VerificationEvent) {
+  const attribute = event.nativeTransaction?.attributes.find(({ name }) => name === "class_name");
+  return attribute?.format === "text" ? attribute.value.trim() || undefined : undefined;
+}
 
 export const transactionStreamRelations = ["Parent", "Child", "Predecessor", "Successor"] as const;
 export const transactionRelationHighlights = [
@@ -78,9 +198,10 @@ export function transactionLinkIndex(relations: Relation[]) {
     const relation = name.replaceAll("_", "-");
     const roles = relationRoles.get(relation);
     add(master, { id: slave, name, relation, role: roles?.[0] ?? "Slave",
+      endpoint: master === slave ? "both" : "master",
       hierarchical: ["parent-child", "belong-to", "annotate-to"].includes(relation) });
     if (master !== slave)
-      add(slave, { id: master, name, relation, role: roles?.[1] ?? "Master", hierarchical: false });
+      add(slave, { id: master, name, relation, role: roles?.[1] ?? "Master", endpoint: "slave", hierarchical: false });
   }
   return index;
 }
@@ -94,6 +215,7 @@ export async function showTransactionRelations(
   jump: (event: VerificationEvent, boundary: "start" | "end") => Promise<void>,
   report: (error: unknown) => void,
   selections: TransactionSelectionChannel,
+  openClass?: (event: VerificationEvent, className: string) => Promise<void>,
 ) {
   const origin = Symbol();
   const recording = transactionRecording(file);
@@ -184,7 +306,11 @@ export async function showTransactionRelations(
   const tabs = [{ history: [root], position: 0, expanded: new Set([root]) }];
   const options: ViewOptions = {
     hiddenRelations: new Set(),
+    relationOrder: new Map(),
     columns: new Set(),
+    columnOrder: [],
+    columnRadices: new Map(),
+    columnPacks: [],
     showOther: true,
     query: "",
     allTabs: false,
@@ -197,13 +323,33 @@ export async function showTransactionRelations(
   let search: AbortController | undefined;
   let expansion: AbortController | undefined;
   let pendingSelection: string | undefined;
+  let nativeColumnIds = new Map<string, string>();
   const tabRoot = (index: number) => tabs[index].history[tabs[index].position];
-  const visible = (id: string) =>
-    (edges.get(id) ?? []).filter(
-      (link) => !options.hiddenRelations.has(relationKey(link)),
-    );
+  const visible = (id: string) => visibleLinks(edges, id, options);
   const hierarchy = (id: string) =>
     visible(id).filter((link) => link.hierarchical);
+
+  function applyDisplayLayout(layout: DisplayLayout) {
+    const { showOther, hiddenRelations, relationOrder, columns, columnOrder, columnRadices } = layout;
+    const changedVisibility = showOther !== options.showOther ||
+      hiddenRelations.length !== options.hiddenRelations.size ||
+      hiddenRelations.some(name => !options.hiddenRelations.has(name));
+    Object.assign(options, {
+      showOther,
+      hiddenRelations: new Set(hiddenRelations),
+      relationOrder: new Map(relationOrder.map((name, index) => [name, index])),
+      columns: new Set(columns),
+      columnOrder,
+      columnRadices: new Map(columnRadices),
+      columnPacks: layout.columnPacks ?? [],
+    });
+    if (changedVisibility) {
+      Object.assign(options, {
+        query: "", findings: [], findingPage: 0, searchStatus: undefined,
+        selected: undefined, selectedPath: undefined,
+      });
+    }
+  }
 
   async function expandLevels(levels: number, operation: AbortSignal) {
     const current = tabs[active];
@@ -280,7 +426,13 @@ export async function showTransactionRelations(
         }
         layer = next;
       }
-      for (const [id, finding] of matches) if (records.has(id)) findings.push(finding);
+      for (const [id, finding] of matches) {
+        const record = records.get(id);
+        const filtered = record && options.quickFilter?.matches(record);
+        if (record && options.quickFilter && filtered === undefined) partial = true;
+        if (record && (id === root || !options.quickFilter || filtered))
+          findings.push(finding);
+      }
     }
     return { findings, partial };
   }
@@ -300,6 +452,7 @@ export async function showTransactionRelations(
       unavailable,
       incomplete,
       options,
+      openClass !== undefined,
     );
   };
   render();
@@ -400,25 +553,60 @@ export async function showTransactionRelations(
         options.selectedPath = finding.path;
         if (options.synchronize)
           selectTransaction(selections, recording, finding.id, origin);
-      } else if (
-        action === "visibility" &&
-        Array.isArray(message.hiddenRelations) &&
-        Array.isArray(message.columns)
-      ) {
-        options.hiddenRelations = new Set(
-          message.hiddenRelations.filter(
-            (entry: unknown) => typeof entry === "string",
-          ),
-        );
-        options.columns = new Set(
-          message.columns.filter((entry: unknown) => typeof entry === "string"),
-        );
-        options.showOther = message.showOther === true;
-        options.query = "";
-        options.findings = [];
-        options.searchStatus = undefined;
-        options.selected = undefined;
-        options.selectedPath = undefined;
+      } else if (action === "visibility" || action === "saveDisplay" || action === "exportVerdiColumns") {
+        const layout = readDisplayLayout({
+          version: 1,
+          hiddenRelations: message.hiddenRelations,
+          relationOrder: message.relationOrder ?? [...options.relationOrder.keys()],
+          columns: message.columns,
+          columnOrder: message.columnOrder ?? options.columnOrder,
+          columnRadices: message.columnRadices ?? [...options.columnRadices],
+          columnPacks: options.columnPacks,
+          showOther: message.showOther,
+        });
+        if (action !== "visibility") {
+          const native = action === "exportVerdiColumns";
+          const contents = native
+            ? writeVerdiTransactionColumns(resolve(file), layout.columnOrder, new Set(layout.columns), nativeColumnIds, layout.columnPacks)
+            : JSON.stringify(layout, null, 2) + "\n";
+          const target = await code.window.showSaveDialog({
+            defaultUri: code.Uri.file(join(dirname(file), native ? "transaction-columns.flt" : "transaction-relations.json")),
+            filters: native ? { "Verdi transaction columns": ["flt"] } : { "Transaction relation layout": ["json"] },
+            title: native ? "Export Verdi transaction columns" : "Save relation display options",
+          });
+          if (target && !controller.signal.aborted)
+            await code.workspace.fs.writeFile(target, Buffer.from(contents));
+          return;
+        }
+        applyDisplayLayout(layout);
+      } else if (action === "restoreDisplay") {
+        const [source] = await code.window.showOpenDialog({
+          canSelectMany: false,
+          filters: { "Transaction relation layouts": ["json", "flt"] },
+          title: "Restore relation display options",
+        }) ?? [];
+        if (!source || controller.signal.aborted) return;
+        const bytes = await code.workspace.fs.readFile(source);
+        if (controller.signal.aborted) return;
+        const text = Buffer.from(bytes).toString("utf8");
+        if (extname(source.fsPath).toLowerCase() === ".flt") {
+          const native = readVerdiTransactionColumns(text);
+          const ids = await verdiColumnIds(native, source.fsPath, file);
+          if (controller.signal.aborted) return;
+          nativeColumnIds = ids;
+          options.columnOrder = native.entries.map(entry => entry.name);
+          options.columns = new Set(native.entries.filter(entry => entry.visible).map(entry => entry.name));
+          options.columnPacks = visibleVerdiColumnGroups(native.entries).filter(group => group.length > 1);
+        } else applyDisplayLayout(readDisplayLayout(JSON.parse(text)));
+      } else if (action === "toggleQuickFilter") {
+        options.showQuickFilter = !options.showQuickFilter;
+      } else if (action === "clearQuickFilter" || (action === "applyQuickFilter" && typeof message.expression === "string")) {
+        const expression = action === "clearQuickFilter" ? "" : message.expression.trim();
+        const reference = options.selected && records.get(options.selected);
+        options.quickFilter = expression
+          ? { expression, matches: transactionFilter(expression, scale, edges, incomplete, reference || undefined) }
+          : undefined;
+        Object.assign(options, { query: "", findings: [], findingPage: 0, searchStatus: undefined });
       } else if (action === "expandLevel" ||
           (action === "expandLevels" && Number.isSafeInteger(message.levels) && message.levels > 0)) {
         const operation = expansion = new AbortController();
@@ -432,6 +620,11 @@ export async function showTransactionRelations(
         } finally {
           expansion = undefined;
         }
+      } else if (action === "classDefinition" && openClass) {
+        const event = records.get(id);
+        const className = event && transactionClassName(event);
+        if (event && className) await openClass(event, className);
+        return;
       } else if (action === "switch" && Number.isInteger(index) && tabs[index])
         active = index;
       else if (action === "duplicateTab") {
@@ -506,7 +699,7 @@ export async function showTransactionRelations(
         options.searchStatus = undefined;
       }
       if (action === "switch") options.selectedPath = undefined;
-      if (["root", "back", "forward", "tab", "switch", "duplicateTab", "closeTab", "collapse", "visibility"].includes(action))
+      if (["root", "back", "forward", "tab", "switch", "duplicateTab", "closeTab", "collapse", "visibility", "restoreDisplay"].includes(action))
         options.expansionStatus = undefined;
       if (
         ["root", "tab", "switch", "duplicateTab", "closeTab", "back", "forward"].includes(action) &&
@@ -542,6 +735,7 @@ function relationView(
   unavailable: Set<string>,
   incomplete: Set<string>,
   options: ViewOptions,
+  canOpenClass: boolean,
 ) {
   const nonce = randomBytes(16).toString("hex");
   const escape = (value: string) =>
@@ -561,10 +755,37 @@ function relationView(
   const button = (action: string, id: string, title: string) =>
     `<button type="button" data-action="${action}" data-id="${escape(id)}">${title}</button>`;
   const seen = new Set<string>();
-  const visible = (id: string) =>
-    (edges.get(id) ?? []).filter(
-      (link) => !options.hiddenRelations.has(relationKey(link)),
-    );
+  const displayLinks = (id: string) => visibleLinks(edges, id, options);
+  const matching = new Set<string>();
+  let partialFilter = false;
+  if (options.quickFilter) {
+    const queue = [root];
+    const visited = new Set(queue);
+    const parents = new Map<string, string[]>();
+    const matched: string[] = [];
+    for (const id of queue) {
+      const event = records.get(id);
+      const result = event && options.quickFilter.matches(event);
+      if (result) matched.push(id);
+      if (result === undefined) partialFilter = true;
+      for (const link of displayLinks(id)) {
+        if (link.hierarchical ? !expanded.has(id) : id !== root || !options.showOther) continue;
+        if (!visited.has(link.id)) {
+          visited.add(link.id);
+          queue.push(link.id);
+        }
+        const incoming = parents.get(link.id) ?? [];
+        incoming.push(id);
+        parents.set(link.id, incoming);
+      }
+    }
+    for (const id of matched) {
+      if (matching.has(id)) continue;
+      matching.add(id);
+      matched.push(...(parents.get(id) ?? []));
+    }
+  }
+  const visible = (id: string) => displayLinks(id).filter(link => !options.quickFilter || matching.has(link.id));
   const preferred = new Map<string, number>();
   const path = options.selectedPath;
   let visiblePath = !!path;
@@ -582,17 +803,21 @@ function relationView(
       parent = link.id;
     }
   }
-  const attributeNames = [
-    ...new Set(
-      [...records.values()].flatMap(({ nativeTransaction }) =>
-        nativeTransaction.attributes.map((attr) => attr.name),
-      ),
-    ),
-  ].sort();
+  const recordedAttributes = new Set<string>();
+  for (const { nativeTransaction } of records.values())
+    for (const { name } of nativeTransaction.attributes) recordedAttributes.add(name);
+  const attributeNames = [...new Set([...options.columnOrder, ...[...recordedAttributes].sort()])];
+  const builtins = new Set<string>(verdiTransactionColumns);
   const relationNames = [
-    ...new Set([...edges.values()].flatMap((links) => links.map(relationKey))),
-  ].sort();
-  const columnNames = [...options.columns];
+    ...new Set([...options.relationOrder.keys(), ...[...edges.values()].flatMap(links => links.map(relationKey))]),
+  ];
+  const columnNames = attributeNames.filter(name => options.columns.has(name));
+  const packs = new Map(options.columnPacks.flatMap((group, index) =>
+    group.map(name => [name, String(index + 1)] as const)));
+  const displayColumns = visibleVerdiColumnGroups(columnNames.map(name =>
+    ({ name, visible: true, pack: packs.get(name) })));
+  const selectedRecord = options.selected === undefined ? undefined : records.get(options.selected);
+  const filterFields = selectedRecord ? transactionQuickFilterFields(selectedRecord) : [];
   const firstFinding = options.findingPage * findingsPerPage;
   const lastFinding = Math.min(firstFinding + findingsPerPage, options.findings.length);
   function renderNode(id: string, link?: Link, pathDepth = -1): string {
@@ -614,29 +839,32 @@ function relationView(
     }
     seen.add(id);
     const { stream, attributes } = event.nativeTransaction;
+    const className = canOpenClass ? transactionClassName(event) : undefined;
     const descendants = visible(id).filter((item) => item.hierarchical);
+    const hasChildren = displayLinks(id).some(item => item.hierarchical);
     const isExpanded = expanded.has(id);
     return `<li class="record" data-transaction="${escape(id)}"${current}>
       <div class="record-title">${role} ${button("select", id, title)} <span>${escape(stream)}</span></div>
       ${
-        columnNames.length
-          ? `<div class="columns">${columnNames
-              .map((name) => {
-                const attr = attributes.find((attr) => attr.name === name);
-                const value = !attr
-                  ? "—"
-                  : attr.format === "unavailable"
-                    ? "Unavailable"
-                    : attr.value;
-                return `<span><b>${escape(name)}</b><code>${escape(value)}</code></span>`;
+        displayColumns.length
+          ? `<div class="columns">${displayColumns
+              .map(group => {
+                const values = group.map(name => {
+                  if (builtins.has(name)) return transactionColumn(event, name, link) ?? "—";
+                  const attr = attributes.find(attr => attr.name === name);
+                  return attr?.format === "unavailable" ? "Unavailable" :
+                    formatTransactionAttribute(attr, options.columnRadices.get(name));
+                });
+                return `<span><b>${escape(group.join(" / "))}</b><code>${escape(values.join(" / "))}</code></span>`;
               })
               .join("")}</div>`
           : ""
       }
       <div class="actions">${event.tick === undefined ? "" : button("start", id, "Start · " + escape(event.tick))}
         ${event.endTick === undefined ? "" : button("end", id, "End · " + escape(event.endTick))}
+        ${className ? button("classDefinition", id, "Go to class definition") : ""}
         ${id === root ? "" : button("root", id, "Set as root") + button("tab", id, "Open in tab")}
-        ${descendants.length ? button(isExpanded ? "fold" : "expand", id, isExpanded ? "Collapse children" : "Expand children") : ""}
+        ${hasChildren ? button(isExpanded ? "fold" : "expand", id, isExpanded ? "Collapse children" : "Expand children") : ""}
       </div>
       ${incomplete.has(id) ? "<p>Recorded relationship coverage is incomplete.</p>" : ""}
       ${
@@ -670,6 +898,15 @@ function relationView(
     title: string,
   ) =>
     `<label><input type="checkbox" name="${name}" value="${escape(value)}" ${checked ? "checked" : ""}> ${escape(title)}</label>`;
+  const orderedChecks = (group: string, names: string[], checked: (name: string) => boolean) =>
+    `<ul class="display-order" data-order="${group}">${names.map((name, index) =>
+      `<li>${check(group, name, checked(name), name)}
+        ${group === "column" && !builtins.has(name) ? `<select data-radix="${escape(name)}" aria-label="Radix for ${escape(name)}">${displayRadices
+          .map(radix => `<option${radix === (options.columnRadices.get(name) ?? "Raw") ? " selected" : ""}>${radix}</option>`)
+          .join("")}</select>` : group === "column" ? "<span></span>" : ""}
+        <button type="button" data-move="up" aria-label="Move ${escape(name)} up" ${index === 0 ? "disabled" : ""}>↑</button>
+        <button type="button" data-move="down" aria-label="Move ${escape(name)} down" ${index === names.length - 1 ? "disabled" : ""}>↓</button>
+      </li>`).join("")}</ul>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
     <style nonce="${nonce}">
@@ -689,9 +926,16 @@ function relationView(
       .columns code { display:block; margin-top:.25rem; }
       fieldset { border:1px solid var(--vscode-panel-border); margin:.35rem 0; }
       fieldset label { display:inline-block; margin:.25rem .6rem .25rem 0; }
+      .display-order { padding:0; margin:.25rem 0; }
+      .display-order li { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:.25rem; padding:.2rem .4rem; }
+      .display-order[data-order=column] li { grid-template-columns:minmax(0,1fr) auto auto auto; }
+      select { font:inherit; color:var(--vscode-dropdown-foreground); background:var(--vscode-dropdown-background); }
       input[type=search], input[type=number] { font:inherit; color:var(--vscode-input-foreground); background:var(--vscode-input-background); padding:.3rem; }
       input[type=number] { width:5em; }
       #find { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; margin:.75rem 0; }
+      #quick-filter { display:grid; gap:.4rem; max-width:46rem; margin:1rem 0; }
+      #quick-filter label { display:block; }
+      #quick-filter textarea { font:inherit; min-height:3rem; color:var(--vscode-input-foreground); background:var(--vscode-input-background); }
       .findings { max-height:15rem; overflow:auto; }
       strong { margin-inline-end:.35rem; }
       .role, .record-title span { color:var(--vscode-descriptionForeground); }
@@ -714,7 +958,23 @@ function relationView(
       <button type="button" data-action="collapse">Collapse all</button>
       <button type="button" data-action="duplicateTab">Duplicate tab</button>
       <button type="button" data-action="closeTab" ${active === 0 ? "disabled" : ""}>Close tab</button>
+      <button type="button" data-action="toggleQuickFilter" aria-pressed="${!!options.showQuickFilter}">Quick Filter</button>
     </nav>
+    ${options.showQuickFilter ? `<form id="quick-filter">
+      <fieldset><legend>Match selected transaction</legend>
+        ${filterFields.length ? filterFields.map(({ label: name, description, clause }) =>
+          `<label><input type="checkbox" data-clause="${escape(clause)}"> ${escape(name)} <code>${escape(description)}</code></label>`).join("") :
+          "<p>Select a transaction to build a filter from its attributes.</p>"}
+      </fieldset>
+      <label for="quick-expression">Transaction expression</label>
+      <textarea id="quick-expression" maxlength="4096">${escape(options.quickFilter?.expression ?? "")}</textarea>
+      <div class="actions">
+        <button type="submit">Filter transactions</button>
+        <button type="button" id="clear-quick-filter">Clear filter</button>
+      </div>
+    </form>` : ""}
+    ${options.quickFilter ? `<p role="status">Active filter <code>${escape(options.quickFilter.expression)}</code></p>` : ""}
+    ${partialFilter ? '<p role="status">Some transactions lacked enough recorded evidence to evaluate this filter.</p>' : ""}
     <form id="expand-levels">
       <label for="levels">Levels</label>
       <input id="levels" name="levels" type="number" min="1" step="1" value="2" required>
@@ -752,16 +1012,19 @@ function relationView(
       <form id="visibility">
         <fieldset><legend>Relationships</legend>
           ${check("showOther", "yes", options.showOther, "Show other relations")}
-          ${relationNames.map((name) => check("relation", name, !options.hiddenRelations.has(name), name)).join("")}
+          ${orderedChecks("relation", relationNames, name => !options.hiddenRelations.has(name))}
         </fieldset>
         ${
           attributeNames.length
             ? `<fieldset><legend>Attribute columns</legend>
-          ${attributeNames.map((name) => check("column", name, options.columns.has(name), name)).join("")}
+          ${orderedChecks("column", attributeNames, name => options.columns.has(name))}
         </fieldset>`
             : ""
         }
         <button type="submit">Apply display options</button>
+        <button type="submit" value="saveDisplay">Save display options</button>
+        <button type="submit" value="exportVerdiColumns">Export Verdi columns</button>
+        <button type="button" data-action="restoreDisplay">Restore display options</button>
       </form>
     </details>
     <ul aria-label="Hierarchy">${hierarchy}</ul>
@@ -796,6 +1059,20 @@ function relationView(
       });
       document.querySelector('[name=synchronize]').addEventListener('change', event =>
         send({ action:'synchronize', enabled:event.target.checked }));
+      const quickFilter = document.getElementById('quick-filter');
+      if (quickFilter) {
+        const expression = document.getElementById('quick-expression');
+        quickFilter.addEventListener('change', event => {
+          if (event.target.matches('[data-clause]'))
+            expression.value = [...quickFilter.querySelectorAll('[data-clause]:checked')]
+              .map(input => input.dataset.clause).join(' && ');
+        });
+        quickFilter.addEventListener('submit', event => {
+          event.preventDefault();
+          send({ action:'applyQuickFilter', expression:expression.value });
+        });
+        document.getElementById('clear-quick-filter').addEventListener('click', () => send({ action:'clearQuickFilter' }));
+      }
       document.getElementById('expand-levels').addEventListener('submit', event => {
         event.preventDefault();
         send({ action:'expandLevels', levels:Number(new FormData(event.target).get('levels')) });
@@ -816,11 +1093,32 @@ function relationView(
         cancelExpansion.disabled = true;
         host.postMessage({ action:'cancelExpansion' });
       });
-      document.getElementById('visibility').addEventListener('submit', event => {
+      const displayForm = document.getElementById('visibility');
+      displayForm.addEventListener('click', event => {
+        const button = event.target.closest('button[data-move]');
+        if (!button) return;
+        const row = button.closest('li');
+        const list = row.parentElement;
+        if (button.dataset.move === 'up') list.insertBefore(row, row.previousElementSibling);
+        else list.insertBefore(row.nextElementSibling, row);
+        list.dataset.reordered = 'true';
+        for (const item of list.children) {
+          item.querySelector('[data-move=up]').disabled = !item.previousElementSibling;
+          item.querySelector('[data-move=down]').disabled = !item.nextElementSibling;
+        }
+        (button.disabled ? row.querySelector('button:not(:disabled)') : button)?.focus();
+      });
+      displayForm.addEventListener('submit', event => {
         event.preventDefault();
         const data = new FormData(event.target);
         const hiddenRelations = [...event.target.querySelectorAll('[name=relation]:not(:checked)')].map(input => input.value);
-        send({ action:'visibility', hiddenRelations, columns:data.getAll('column'), showOther:data.has('showOther') });
+        const order = group => [...event.target.querySelectorAll('[name=' + group + ']')].map(input => input.value);
+        const reordered = event.target.querySelector('[data-order=relation][data-reordered]');
+        const columnRadices = [...event.target.querySelectorAll('[data-radix]')]
+          .filter(select => select.value !== 'Raw').map(select => [select.dataset.radix, select.value]);
+        send({ action:event.submitter?.value || 'visibility',
+          hiddenRelations, columns:data.getAll('column'), showOther:data.has('showOther'),
+          columnOrder:order('column'), columnRadices, ...(reordered ? { relationOrder:order('relation') } : {}) });
       });
       document.querySelector('[aria-current=true]')?.scrollIntoView({ block:'nearest' });
       addEventListener('message', event => {

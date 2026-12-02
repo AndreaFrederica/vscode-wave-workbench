@@ -61,7 +61,7 @@ import {
 } from "./wave-transaction-table";
 import { compareTransactions } from "./wave-transaction-compare";
 import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
-import { showTransactionRelations, transactionLinkIndex } from "./wave-transaction-relations";
+import { showTransactionRelations, transactionClassName, transactionLinkIndex } from "./wave-transaction-relations";
 import { onTransactionSelected, resolveProtocolSelection, selectTransaction, transactionRecording, type ProtocolSelection, type TransactionSelection } from "./wave-transaction-selection";
 import {
   prepareVirtualStream, showTransactionTimeline, virtualStreamClock, virtualStreamScope,
@@ -605,6 +605,12 @@ export function registerWaveCommands(
         description: current.uvmSequence.className,
         recordedClass: { className: current.uvmSequence.className },
       });
+      const className = transactionClassName(current);
+      if (className && className !== current.uvmSequence?.className) items.push({
+        label: "Go to recorded class declaration",
+        description: className,
+        recordedClass: { className },
+      });
       if (current.uvmSequence && addToWaveform)
         items.push({ label: "Add sequence execution to waveform", addSequence: true });
       if (current.uvmSequence?.kind === "sequence" && active?.type === liveDebugType &&
@@ -715,7 +721,7 @@ export function registerWaveCommands(
       });
       if (!choice || viewer.disposed) return;
       if (choice.recordedClass) {
-        await openRecordedUvmClass(viewer, recording.filename, current, choice.recordedClass, uvmStreams);
+        await openRecordedClass(viewer, recording.filename, current, choice.recordedClass, uvmStreams);
         return;
       }
       if (choice.liveSequence && active === vscode.debug.activeDebugSession) {
@@ -851,7 +857,7 @@ export function registerWaveCommands(
       await browseNativeTransaction(viewer, recording, recording.events[0]);
   }
 
-  async function openRecordedUvmClass(
+  async function openRecordedClass(
     viewer: Viewer,
     filename: string,
     current: VerificationEvent,
@@ -1067,7 +1073,8 @@ export function registerWaveCommands(
           throw Error("This transaction boundary is outside the open waveform.");
         viewer.panel.reveal(viewer.panel.viewColumn, true);
         await editWaveView(viewer, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(30000));
-      }, error => report(error instanceof Error ? error : Error(String(error))), transactionSelections);
+      }, error => report(error instanceof Error ? error : Error(String(error))), transactionSelections,
+      (event, className) => openRecordedClass(viewer, file, event, { className }));
   }
 
   const transactionMarkOwners = new WeakMap<Viewer, symbol>();
