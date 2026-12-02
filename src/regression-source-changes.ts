@@ -312,7 +312,7 @@ function standaloneAssertion(lines: string[]) {
   if (assertion && !clean.slice(assertion.end).trim()) return assertion;
 }
 
-function sampledCallArguments(expression: string, start: number) {
+function parenthesizedArguments(expression: string, start: number) {
   const opening = /\s*\(/y;
   opening.lastIndex = start;
   if (!opening.exec(expression)) return;
@@ -336,6 +336,44 @@ function sampledCallArguments(expression: string, start: number) {
   }
 }
 
+const assertionSignal = String.raw`[A-Za-z_][\w$]*(?:(?:\s*\.\s*[A-Za-z_][\w$]*)|(?:\s*\[\s*-?\s*\d+(?:\s*:\s*-?\s*\d+)?\s*\]))*`;
+const clockSignal = new RegExp("^" + assertionSignal + "$");
+
+function clockingEventAt(expression: string) {
+  if (!expression.startsWith("@")) return;
+  const event = parenthesizedArguments(expression, 1);
+  if (!event || event.end > 1024) return;
+  const alternatives = new Set<string>();
+  const read = (term: string, nesting: number): boolean => {
+    if (nesting > 32) return false;
+    let depth = 0;
+    let start = 0;
+    for (const token of term.matchAll(/[()]|\bor\b/g)) {
+      if (token[0] === "(") depth++;
+      else if (token[0] === ")") depth--;
+      else if (depth === 0) {
+        if (!read(term.slice(start, token.index).trim(), nesting + 1)) return false;
+        start = token.index + token[0].length;
+      }
+    }
+    if (start > 0) return read(term.slice(start).trim(), nesting + 1);
+    if (term.startsWith("(")) {
+      const group = parenthesizedArguments(term, 0);
+      if (group?.end === term.length) return group.args.every(arg => read(arg, nesting + 1));
+    }
+    const match = /^(?:(posedge|negedge|edge)\s+)?(.+?)(?:\s+iff\s+(.+))?$/.exec(term);
+    if (!match) return false;
+    const [, edge, signal, condition] = match;
+    if (!clockSignal.test(signal)) return false;
+    const gate = condition === undefined ? undefined : booleanPredicateKey(condition, false);
+    if (condition !== undefined && !gate) return false;
+    alternatives.add(JSON.stringify([edge, signal.replace(/\s/g, ""), gate]));
+    return true;
+  };
+  if (!event.args.every(arg => read(arg, 0))) return;
+  return { end: event.end, key: JSON.stringify([...alternatives].sort()) };
+}
+
 function sampledCallKey(name: string, args: string[]): string | undefined {
   const past = name === "$past";
   if (args.length > (past ? 4 : name === "$sampled" ? 1 : 2)) return;
@@ -343,7 +381,7 @@ function sampledCallKey(name: string, args: string[]): string | undefined {
   if (!booleanPredicateKey(sample, false)) return;
   // Preserve the sampled value's operator tree and width while allowing redundant outer parentheses.
   while (sample.startsWith("(")) {
-    const outer = sampledCallArguments(sample, 0);
+    const outer = parenthesizedArguments(sample, 0);
     if (outer?.end !== sample.length || outer.args.length !== 1) break;
     [sample] = outer.args;
   }
@@ -352,15 +390,15 @@ function sampledCallKey(name: string, args: string[]): string | undefined {
   const gate = past && args[2] ? booleanPredicateKey(args[2], false) : undefined;
   if (past && args[2] && !gate) return;
   const event = args[past ? 3 : 1];
-  const clock = event && /^@\s*\(\s*(posedge|negedge|edge)\s+([A-Za-z_][\w$]*)\s*\)$/.exec(event);
-  if (event !== undefined && !clock) return;
+  const clock = event === undefined ? undefined : clockingEventAt(event);
+  if (event !== undefined && clock?.end !== event.length) return;
   const sampleTokens = sample.replace(/\s+/g, " ");
-  return name + JSON.stringify([sampleTokens, depth, gate, clock ? clock.slice(1) : undefined]);
+  return name + JSON.stringify([sampleTokens, depth, gate, clock?.key]);
 }
 
 function booleanPredicateKey(expression: string, allowSampled = true): readonly [string[], string] | undefined {
   if (expression.length > 1024) return;
-  const lexer = /\s*(\$past|\$(?:rose|fell|stable|changed|sampled)|[A-Za-z_][\w$]*(?:(?:\s*\.\s*[A-Za-z_][\w$]*)|(?:\s*\[\s*-?\s*\d+(?:\s*:\s*-?\s*\d+)?\s*\]))*|&&|\|\||[!()])/y;
+  const lexer = new RegExp(String.raw`\s*(\$past|\$(?:rose|fell|stable|changed|sampled)|${assertionSignal}|&&|\|\||[!()])`, "y");
   const tokens: string[] = [];
   let position = 0;
   while (lexer.lastIndex < expression.length) {
@@ -369,7 +407,7 @@ function booleanPredicateKey(expression: string, allowSampled = true): readonly 
     const name = token[1];
     if (name.startsWith("$")) {
       if (!allowSampled) return;
-      const call = sampledCallArguments(expression, lexer.lastIndex);
+      const call = parenthesizedArguments(expression, lexer.lastIndex);
       const key = call && sampledCallKey(name, call.args);
       if (!call || !key) return;
       tokens.push(key);
@@ -433,36 +471,61 @@ function booleanPredicateKey(expression: string, allowSampled = true): readonly 
 }
 
 type SequenceBounds = [minimum: number, maximum: number | "$"];
-type SequenceSample = { delay: SequenceBounds } & (
-  { predicate: NonNullable<ReturnType<typeof booleanPredicateKey>>; repeat: SequenceBounds; repeatKind: string } |
+type SequenceSample = { delay: SequenceBounds; clock?: string } & (
+  { predicate: NonNullable<ReturnType<typeof booleanPredicateKey>> | string;
+    repeat: SequenceBounds; repeatKind: string; matchItems?: string[] } |
+  { empty: true } |
   { sequence: SequenceKey }
 );
 
-function concatenatedSequenceKey(
-  expression: string, initialOffset: number, allowLeadingDelay: boolean,
-): SequenceSample[] | undefined {
+function removeEmptySamples(sequence: SequenceSample[]) {
+  if (sequence.some(sample => sample.clock || "sequence" in sample)) return;
+  for (let index = sequence.length - 1; index >= 0; index--) {
+    const sample = sequence[index];
+    if (!("empty" in sample)) continue;
+    const next = sequence[index + 1];
+    const [incoming, upper] = sample.delay;
+    if (index > 0 && incoming === 0) continue;
+    if (!next) {
+      if (index > 0 && incoming === 1 && upper === 1 && !("empty" in sequence[index - 1]))
+        sequence.splice(index, 1);
+      continue;
+    }
+    const [outgoing, limit] = next.delay;
+    if (incoming === upper && outgoing === limit && outgoing > 0 && !("empty" in next)) {
+      // An empty match ends one tick before its start.
+      const delay = incoming + outgoing - 1;
+      next.delay = [delay, delay];
+      sequence.splice(index, 1);
+    }
+  }
+}
+
+function concatenatedSequenceKey(expression: string, allowLeadingDelay: boolean): SequenceSample[] | undefined {
   const tokens = expression.split(" ");
   if (tokens.length > 256) return;
   const sequence: SequenceSample[] = [];
   let start = 0;
-  let delay: SequenceBounds = [initialOffset, initialOffset];
-  const readDelay = (index: number, offset: number) => {
+  let delay: SequenceBounds = [0, 0];
+  const readDelay = (index: number) => {
     const remainder = tokens.slice(index).join(" ");
     const fixed = /^(0|[1-9]\d{0,8}) /.exec(remainder);
     if (fixed) {
-      const cycles = Number(fixed[1]) + offset;
+      const cycles = Number(fixed[1]);
       return { delay: [cycles, cycles] as SequenceBounds, end: index + 1 };
     }
+    const shorthand = /^\[ (\*|\+) \] /.exec(remainder);
+    if (shorthand) return { delay: [shorthand[1] === "*" ? 0 : 1, "$"] as SequenceBounds, end: index + 3 };
     const range = /^\[ (0|[1-9]\d{0,8}) : (0|[1-9]\d{0,8}|\$) \] /.exec(remainder);
     if (!range) return;
     const low = Number(range[1]);
     const high = range[2] === "$" ? "$" : Number(range[2]);
     if (high !== "$" && low > high) return;
-    return { delay: [low + offset, high === "$" ? "$" : high + offset] as SequenceBounds, end: index + 5 };
+    return { delay: [low, high] as SequenceBounds, end: index + 5 };
   };
   if (tokens[0] === "##") {
     if (!allowLeadingDelay) return;
-    const leading = readDelay(1, initialOffset);
+    const leading = readDelay(1);
     if (!leading) return;
     ({ delay, end: start } = leading);
   }
@@ -471,30 +534,56 @@ function concatenatedSequenceKey(
     if (token === "(") depth++;
     if (token === ")") depth--;
     if (index < tokens.length && (token !== "##" || depth !== 0)) continue;
-    const sample = tokens.slice(start, index).join(" ");
-    const repetition = / \[ (\*|=|->) ([1-9]\d{0,8})(?: : ([1-9]\d{0,8}|\$))? \]$/.exec(sample);
-    const repeatKind = repetition?.[1] ?? "*";
-    const minimum = repetition ? Number(repetition[2]) : 1;
-    const maximum = repetition?.[3] === "$" ? "$" : Number(repetition?.[3] ?? minimum);
+    const term = tokens.slice(start, index).join(" ");
+    const event = clockingEventAt(term);
+    const clock = event?.key;
+    const sample = term.slice(event?.end ?? 0).trimStart();
+    const repetition = / \[ (?:(\*|\+)|(\*|=|->) (0|[1-9]\d{0,8})(?: : (0|[1-9]\d{0,8}|\$))?) \]$/.exec(sample);
+    const repeatKind = repetition?.[2] ?? "*";
+    const minimum = repetition?.[1] === "*" ? 0 : Number(repetition?.[3] ?? 1);
+    const maximum = repetition?.[1] || repetition?.[4] === "$" ? "$" : Number(repetition?.[4] ?? minimum);
     if (maximum !== "$" && minimum > maximum) return;
-    const predicate = booleanPredicateKey(sample.slice(0, repetition?.index ?? sample.length));
+    if (minimum === 0 && repeatKind !== "*") return;
+    const body = sample.slice(0, repetition?.index ?? sample.length);
+    const group = body.startsWith("(") ? parenthesizedArguments(body, 0) : undefined;
+    const [condition, ...matchItems] = group?.end === body.length && group.args.length > 1
+      ? group.args : [body];
+    // Preserve assignment expressions as tokens and execute no match item during comparison.
+    if (matchItems.some(item => !/^__ww_sva_local_\d+ = .+$/.test(item))) return;
+    const equality = /^(.+) (===|!==|==|!=) (.+)$/.exec(condition);
+    const predicate = booleanPredicateKey(condition) ??
+      (equality && clockSignal.test(equality[1]) && clockSignal.test(equality[3]) ? condition : undefined);
     const previous = sequence.at(-1);
     if (!predicate) {
-      if (repetition || !sample.startsWith("( ") || !sample.endsWith(" )")) return;
-      const nested = sampledSequenceKey(sample.slice(2, -2), 0, false);
+      if (repetition || matchItems.length || !sample.startsWith("( ") || !sample.endsWith(" )")) return;
+      const nested = sampledSequenceKey(sample.slice(2, -2), false);
       if (!nested) return;
-      sequence.push({ delay, sequence: nested });
-    } else if (previous && "predicate" in previous && repeatKind === "*" && previous.repeatKind === "*" &&
+      const terminal = Array.isArray(nested) && nested.length === 1 ? nested[0] : undefined;
+      if (!clock && index === tokens.length && terminal?.clock && "predicate" in terminal) {
+        // A terminal clocked sample has no subsequent term to scope.
+        sequence.push({ ...terminal, delay });
+      } else {
+        sequence.push({ delay, clock, sequence: nested });
+      }
+    } else if (!clock && !matchItems.length && maximum === 0) {
+      sequence.push({ delay, empty: true });
+    } else if (!clock && !matchItems.length && previous && !previous.clock && "predicate" in previous &&
+        !previous.matchItems && minimum > 0 &&
+        repeatKind === "*" && previous.repeatKind === "*" &&
         minimum === maximum && previous.repeat[0] === previous.repeat[1] &&
         delay[0] === 1 && delay[1] === 1 &&
         JSON.stringify(previous.predicate) === JSON.stringify(predicate)) {
       const count = previous.repeat[0] + minimum;
       previous.repeat = [count, count];
     } else {
-      sequence.push({ delay, repeat: [minimum, maximum], predicate, repeatKind });
+      sequence.push({ delay, clock, repeat: [minimum, maximum], predicate, repeatKind,
+        matchItems: matchItems.length ? matchItems : undefined });
     }
-    if (index === tokens.length) return sequence;
-    const next = readDelay(index + 1, 0);
+    if (index === tokens.length) {
+      removeEmptySamples(sequence);
+      return sequence;
+    }
+    const next = readDelay(index + 1);
     if (!next) return;
     ({ delay, end: start } = next);
     index = start - 1;
@@ -509,7 +598,17 @@ type SequenceKey = SequenceSample[] | {
 };
 const sequenceBranchPrecedence = new Map<string, number>([["or", 1], ["and", 2], ["intersect", 3]]);
 
-function sampledSequenceKey(expression: string, initialOffset: number, allowLeadingDelay: boolean): SequenceKey | undefined {
+function sequenceContains(key: SequenceKey, predicate: (sample: SequenceSample) => boolean): boolean {
+  return Array.isArray(key) ? key.some(sample => predicate(sample) ||
+    ("sequence" in sample && sequenceContains(sample.sequence, predicate))) :
+    key.operands.some(operand => sequenceContains(operand, predicate));
+}
+
+const hasSequenceClock = (key: SequenceKey) => sequenceContains(key, sample => sample.clock !== undefined);
+const sequenceHasOrderedTerms = (key: SequenceKey) => sequenceContains(key, sample =>
+  sample.clock !== undefined || ("predicate" in sample && sample.matchItems !== undefined));
+
+function sampledSequenceKey(expression: string, allowLeadingDelay: boolean): SequenceKey | undefined {
   const tokens = expression.split(" ");
   if (tokens.length > 256) return;
   // Keep parenthesized operands intact and split at the weakest top-level operator.
@@ -531,23 +630,32 @@ function sampledSequenceKey(expression: string, initialOffset: number, allowLead
     }
   }
   if (depth !== 0) return;
-  if (tokens[0] === "(" && firstClose === tokens.length - 1)
-    return sampledSequenceKey(tokens.slice(1, -1).join(" "), initialOffset, allowLeadingDelay);
-  if (split < 0) return concatenatedSequenceKey(expression, initialOffset, allowLeadingDelay);
-  const left = sampledSequenceKey(tokens.slice(0, split).join(" "), 0, allowLeadingDelay);
-  const right = sampledSequenceKey(tokens.slice(split + 1).join(" "), 0, allowLeadingDelay);
+  if (tokens[0] === "(" && firstClose === tokens.length - 1 &&
+      parenthesizedArguments(expression, 0)?.args.length === 1)
+    return sampledSequenceKey(tokens.slice(1, -1).join(" "), allowLeadingDelay);
+  if (split < 0) return concatenatedSequenceKey(expression, allowLeadingDelay);
+  const left = sampledSequenceKey(tokens.slice(0, split).join(" "), allowLeadingDelay);
+  const right = sampledSequenceKey(tokens.slice(split + 1).join(" "), allowLeadingDelay);
   if (!left || !right) return;
-  const operands: [SequenceKey, SequenceKey] = JSON.stringify(left) <= JSON.stringify(right) ? [left, right] : [right, left];
-  return { operator: tokens[split] as SequenceBranchOperator, initialOffset, operands };
+  const swap = !sequenceHasOrderedTerms(left) && !sequenceHasOrderedTerms(right) && JSON.stringify(left) > JSON.stringify(right);
+  const operands: [SequenceKey, SequenceKey] = swap ? [right, left] : [left, right];
+  return { operator: tokens[split] as SequenceBranchOperator, initialOffset: 0, operands };
 }
 
-function assertionEquivalenceKey(statement: string) {
-  const match = /^(\w[\w$]* : assert property \( )(.*?)( \) (?:;|else .+|begin .+))$/.exec(statement);
+const assertionStatement = /^(\w[\w$]* : assert property \( )(.*?)( \) (?:;|else .+|begin .+))$/;
+
+function assertionEventEnd(property: string) {
+  return property.startsWith("@") ? parenthesizedArguments(property, 1)?.end ?? 0 : 0;
+}
+
+function assertionEquivalenceKey(statement: string, inheritedClock = false) {
+  const match = assertionStatement.exec(statement);
   if (!match) return;
   const [, head, property, action] = match;
-  const clock = /^@ \( (?:posedge|negedge|edge) [A-Za-z_][\w$]* \) /.exec(property)?.[0] ?? "";
-  if (!clock && /\$(?:past|rose|fell|stable|changed|sampled)\b/.test(property)) return;
-  let expression = property.slice(clock.length);
+  const event = clockingEventAt(property);
+  const clock = event?.key ?? "";
+  if (!clock && !inheritedClock && /\$(?:past|rose|fell|stable|changed|sampled)\b/.test(property)) return;
+  let expression = property.slice(event?.end ?? 0).trimStart();
   let disable: ReturnType<typeof booleanPredicateKey>;
   if (expression.startsWith("disable iff ( ")) {
     const guard = expression.slice("disable iff ( ".length).split(" ");
@@ -566,16 +674,35 @@ function assertionEquivalenceKey(statement: string) {
   if (!implication) {
     const predicate = booleanPredicateKey(expression);
     if (predicate) return JSON.stringify([head, clock, disable, predicate, action]);
+    const sequence = (clock || inheritedClock) && sampledSequenceKey(expression, false);
+    if (sequence) return JSON.stringify([head, clock, disable, { sequence }, action]);
     return;
   }
-  if (!clock) return;
+  if (!clock && !inheritedClock) return;
   const [, antecedent, operator, consequent] = implication;
-  const when = sampledSequenceKey(antecedent, 0, false);
-  const then = sampledSequenceKey(consequent, operator === "|=>" ? 1 : 0, true);
-  if (when && then) return JSON.stringify([head, clock, disable, { when, then }, action]);
+  const when = sampledSequenceKey(antecedent, false);
+  const then = sampledSequenceKey(consequent, true);
+  if (!when || !then) return;
+  if (hasSequenceClock(when) || hasSequenceClock(then))
+    return JSON.stringify([head, clock, disable, { when, operator, then }, action]);
+  if (operator === "|=>") {
+    if (Array.isArray(then)) {
+      const [minimum, maximum] = then[0].delay;
+      then[0].delay = [minimum + 1, maximum === "$" ? "$" : maximum + 1];
+    } else {
+      then.initialOffset = 1;
+    }
+  }
+  return JSON.stringify([head, clock, disable, { when, then }, action]);
 }
 
-function assertionFingerprint(reference: string, candidate: string) {
+function assertionFingerprint(reference: string, candidate: string, referenceProperty?: string, candidateProperty?: string) {
+  if (referenceProperty !== undefined || candidateProperty !== undefined) {
+    const original = referenceProperty ?? assertionEquivalenceKey(reference) ?? reference;
+    const changed = candidateProperty ?? assertionEquivalenceKey(candidate) ?? candidate;
+    if (original === changed) return;
+    return createHash("sha256").update(JSON.stringify([original, changed])).digest("hex");
+  }
   if (reference === candidate) return;
   const original = assertionEquivalenceKey(reference);
   const changed = assertionEquivalenceKey(candidate);
@@ -583,6 +710,788 @@ function assertionFingerprint(reference: string, candidate: string) {
   return createHash("sha256").update(JSON.stringify(
     original !== undefined && changed !== undefined ? [original, changed] : [reference, candidate],
   )).digest("hex");
+}
+
+function svaTokens(source: string) {
+  const tokens: string[] = [];
+  let offset = 0;
+  while (offset < source.length) {
+    assertionTrivia.lastIndex = offset;
+    assertionTrivia.exec(source);
+    offset = assertionTrivia.lastIndex;
+    if (offset === source.length) break;
+    assertionToken.lastIndex = offset;
+    const token = assertionToken.exec(source)![0];
+    tokens.push(token);
+    offset = assertionToken.lastIndex;
+  }
+  return tokens.join(" ");
+}
+
+type SvaFormal = { name: string; type: string; defaultValue?: string };
+
+function svaFormals(header: string): SvaFormal[] | undefined {
+  if (!header) return [];
+  const list = parenthesizedArguments(header, 0);
+  if (!list || list.end !== header.length) return;
+  if (list.args.length === 1 && !list.args[0]) return [];
+  const formals: SvaFormal[] = [];
+  let carriedType = "";
+  const formalPattern = /^(?:(?<type>(?:bit|logic|reg|byte|shortint|int|longint|integer|untyped|sequence|property)(?: signed| unsigned)?(?: \[ \d+ : \d+ \])?) )?(?<name>[A-Za-z_][\w$]*)(?: = (?<defaultValue>.+))?$/;
+  for (const part of list.args) {
+    const fields = formalPattern.exec(part)?.groups;
+    if (!fields || formals.some(formal => formal.name === fields.name)) return;
+    carriedType = fields.type ?? carriedType;
+    formals.push({ name: fields.name, type: carriedType, defaultValue: fields.defaultValue });
+  }
+  return formals;
+}
+
+function bindSvaActuals(formals: SvaFormal[], args: string[]) {
+  const bound: (string | undefined)[] = new Array(formals.length);
+  const named = args.some(arg => arg.startsWith(". "));
+  if (args.length > formals.length) return;
+  for (const [position, actual] of args.entries()) {
+    if (!named) {
+      bound[position] = actual;
+      continue;
+    }
+    const head = /^\. ([A-Za-z_][\w$]*) /.exec(actual);
+    if (!head) return;
+    const index = formals.findIndex(formal => formal.name === head[1]);
+    const value = parenthesizedArguments(actual, head[0].length);
+    if (index < 0 || bound[index] !== undefined || value?.end !== actual.length || value.args.length !== 1) return;
+    bound[index] = value.args[0];
+  }
+  return Array.from(bound, (value, index) => {
+    if (value) return { value, defaulted: false };
+    return { value: formals[index].defaultValue, defaulted: true };
+  });
+}
+
+const svaLocalDeclaration = /^(bit|logic|reg|byte|shortint|int|longint|integer)(?: (signed|unsigned))?(?: (\[ \d+ : \d+ \]))? ([A-Za-z_][\w$]*) ; /;
+
+function unwrapSvaProperty(expression: string) {
+  while (expression.startsWith("(")) {
+    const group = parenthesizedArguments(expression, 0);
+    if (group?.end !== expression.length || group.args.length !== 1) break;
+    expression = group.args[0];
+  }
+  return expression;
+}
+
+function namedPropertyKey(
+  kind: string, raw: string, formals: SvaFormal[],
+  resolveCalls: (expression: string) => string | undefined,
+) {
+  const locals = new Map(formals.map(({ name }, index) => [name, "__ww_sva_formal_" + index]));
+  const types: string[] = [];
+  let start = 0;
+  let declaration: RegExpExecArray | null;
+  while ((declaration = svaLocalDeclaration.exec(raw.slice(start)))) {
+    const [, type, sign, range, name] = declaration;
+    if (locals.has(name)) return raw;
+    locals.set(name, "__ww_sva_local_" + locals.size);
+    types.push(JSON.stringify([type, sign, range]));
+    start += declaration[0].length;
+  }
+  if (/\b__ww_sva_/.test(raw) || /[\\\x60]/.test(raw) || !raw.endsWith(" ;")) return raw;
+  const body = raw.slice(start, -2).split(" ").map((token, index, body) =>
+    body[index - 1] === "." || body[index - 1] === "::" ? token : (locals.get(token) ?? token)).join(" ");
+  const resolved = resolveCalls(kind === "property" ? unwrapSvaProperty(body) : body);
+  if (resolved !== undefined) return JSON.stringify([types, resolved]);
+  const key = kind === "property" ? assertionEquivalenceKey("property_body : assert property ( " + body + " ) ;", true) :
+    sampledSequenceKey(body, true);
+  return key ? JSON.stringify([types, key]) : raw;
+}
+
+type SvaImport = { line: number; packageName: string; member: string };
+type SvaVisibility = {
+  definitions: Map<string, SvaDefinition | null>;
+  imports: Map<string, SvaImport[]>;
+  unitImports?: SvaImport[];
+};
+type SvaContext = { scope: string[]; line: number; visibility: SvaVisibility; instancePath?: string[] };
+type SvaDefinition = SvaContext & { kind: string; header: string; body: string; formals?: SvaFormal[] };
+type SvaPackage = { imports: SvaImport[]; exports: SvaImport[]; referenced: Set<string> };
+type SvaIndexRange = [number, number];
+type SvaRangeExpressions = [string, string][];
+type SvaInstance = { type: string; signature: string; ranges: SvaRangeExpressions; overrides: string[]; bindingTargetType?: string };
+type SvaGenerate = {
+  signature: string;
+  loop?: { variable: string; first: string; comparison: string; bound: string; increment: string; direction: number };
+};
+type SvaConstant = { name: string; expression: string };
+type SvaModuleConstants = { parameters: SvaConstant[] | undefined; locals: SvaConstant[] };
+type SvaDesign = {
+  definitions: Map<string, SvaDefinition | null>;
+  bindings: Map<string, SvaPackage>;
+  instances: Map<string, SvaInstance | null>;
+  boundInstances: Map<string, SvaInstance | null>;
+  generates: Map<string, SvaGenerate | null>;
+  localCheckers: Map<string, string[] | null>;
+  constants: Map<string, SvaModuleConstants | null>;
+  parameterOverrides: Map<string, Map<string, string>>;
+  unresolvedOverrides: boolean;
+  top?: string;
+};
+const packageScope = (name: string) => ["package " + name];
+const svaDesign = (): SvaDesign => ({
+  definitions: new Map(), bindings: new Map(), instances: new Map(), boundInstances: new Map(),
+  generates: new Map(), localCheckers: new Map(), constants: new Map(),
+  parameterOverrides: new Map(), unresolvedOverrides: false,
+});
+const svaReference = /"(?:[^"\\]|\\.)*"|\\\S+|(?<![\w$])(?:(?<packageName>[A-Za-z_][\w$]*) :: |(?<instancePath>(?:(?:\$root|[A-Za-z_][\w$]*(?: \[ (?:- )?\d{1,9} \])*) \. )+))?(?<member>[A-Za-z_][\w$]*)/g;
+
+const bindTargetPath = String.raw`(?:\$root|[A-Za-z_][\w$]*)(?:\s*\[\s*-?\d{1,9}\s*\])*(?:\s*\.\s*[A-Za-z_][\w$]*(?:\s*\[\s*-?\d{1,9}\s*\])*)*`;
+const svaInstanceStart = new RegExp(
+  String.raw`^[ \t]*(?:bind[ \t]+(?<selector>${bindTargetPath})(?:\s*:\s*(?<targets>${bindTargetPath}(?:\s*,\s*${bindTargetPath})*))?\s+)?(?<type>[A-Za-z_][\w$]*)[ \t]+(?=#|[A-Za-z_][\w$]*[ \t]*[(\[])`,
+  "gm",
+);
+
+function svaGenerate(header: string): SvaGenerate | undefined {
+  const signature = svaTokens(header);
+  if (!signature || signature.startsWith("if ( ")) return { signature };
+  const loop = /^for \( (?:genvar )?([A-Za-z_][\w$]*) = (.+?) ; \1 (<|<=|>|>=) (.+?) ; (.+) \)$/.exec(signature);
+  if (!loop) return;
+  const [, variable, first, comparison, bound, update] = loop;
+  const unit = /^(?:(\+\+|--) (\w[\w$]*)|(\w[\w$]*) (\+\+|--))$/.exec(update);
+  if (unit && (unit[2] ?? unit[3]) === variable) {
+    const direction = (unit[1] ?? unit[4]) === "++" ? 1 : -1;
+    return { signature, loop: { variable, first, comparison, bound, increment: "1", direction } };
+  }
+  const compound = /^([A-Za-z_][\w$]*) ([+-])= (.+)$/.exec(update);
+  const assignment = /^([A-Za-z_][\w$]*) = \1 ([+-]) (.+)$/.exec(update);
+  const step = compound ?? assignment;
+  if (!step || step[1] !== variable) return;
+  // Preserve the precedence of the original assignment, including the leading genvar.
+  const increment = assignment ? "0 " + step[2] + " " + step[3] : step[3];
+  const direction = compound && step[2] === "-" ? -1 : 1;
+  if (assignment && !/^(?:[A-Za-z_][\w$]*|\d+|\(.+\))$/.test(step[3])) return;
+  return { signature, loop: { variable, first, comparison, bound, increment, direction } };
+}
+
+const svaSignedInteger = (value: number) => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+const svaArithmeticPrecedence = new Map([["+", 1], ["-", 1], ["*", 2], ["/", 2], ["%", 2]]);
+
+function svaInteger(expression: string, values: ReadonlyMap<string, number>): number | undefined {
+  const tokens = expression.trim().split(" ");
+  if (tokens.length > 128) return;
+  let index = 0;
+  const primary = (): number | undefined => {
+    const token = tokens[index++];
+    if (token === "(") {
+      const value = binary(1);
+      if (tokens[index++] === ")") return value;
+    } else if (token === "+" || token === "-") {
+      const operand = primary();
+      if (operand !== undefined) {
+        const value = token === "-" ? -operand : operand;
+        if (svaSignedInteger(value)) return value;
+      }
+    } else {
+      const value = /^\d{1,10}$/.test(token) ? Number(token) : values.get(token);
+      if (value !== undefined && svaSignedInteger(value)) return value;
+    }
+  };
+  const binary = (minimum: number): number | undefined => {
+    let left = primary();
+    while (left !== undefined) {
+      const operator = tokens[index];
+      const precedence = svaArithmeticPrecedence.get(operator) ?? 0;
+      if (precedence < minimum) return left;
+      index++;
+      const right = binary(precedence + 1);
+      if (right === undefined) return;
+      switch (operator) {
+        case "+": left += right; break;
+        case "-": left -= right; break;
+        case "*": left *= right; break;
+        case "/": left = Math.trunc(left / right); break;
+        case "%": left %= right; break;
+      }
+      if (!svaSignedInteger(left)) return;
+    }
+  };
+  const value = binary(1);
+  if (index === tokens.length) return value;
+}
+
+function svaGeneratedIndex(generate: SvaGenerate, indices: number[], values: ReadonlyMap<string, number>) {
+  const { loop } = generate;
+  if (!loop) return indices.length === 0 ? { ranges: [], signature: generate.signature } : undefined;
+  if (indices.length !== 1) return;
+  const first = svaInteger(loop.first, values);
+  const bound = svaInteger(loop.bound, values);
+  const increment = svaInteger(loop.increment, values);
+  if (first === undefined || bound === undefined || increment === undefined) return;
+  const step = increment * loop.direction;
+  const ascending = loop.comparison.startsWith("<");
+  if (!svaSignedInteger(step) || step === 0 || ascending !== (step > 0)) return;
+  const direction = ascending ? 1 : -1;
+  const exclusive = loop.comparison.length === 1;
+  const distance = (bound - first) * direction - Number(exclusive);
+  if (distance < 0) return;
+  const last = first + Math.floor(distance / Math.abs(step)) * step;
+  if (!svaSignedInteger(last + step)) return;
+  const delta = indices[0] - first;
+  if (delta * direction < 0 || (last - indices[0]) * direction < 0 || delta % step !== 0) return;
+  return { ranges: [[first, last]] as SvaIndexRange[], signature: JSON.stringify([loop.variable, step]) };
+}
+
+function svaConstant(declaration: string, kind: "parameter" | "localparam"): SvaConstant | undefined {
+  const pattern = /^(parameter|localparam) (?:int|integer)(?: signed)? ([A-Za-z_][\w$]*) = (.+)$/;
+  const match = pattern.exec(declaration);
+  if (match?.[1] === kind) return { name: match[2], expression: match[3] };
+}
+
+function svaModuleValues(
+  constants: SvaModuleConstants | null | undefined,
+  overrides: string[],
+  parent: ReadonlyMap<string, number>,
+  commandLine?: ReadonlyMap<string, string>,
+) {
+  const values = new Map<string, number>();
+  if (!constants?.parameters) return values;
+  const formals = constants.parameters.map(({ name }) => ({ name, type: "" }));
+  const actuals = bindSvaActuals(formals, overrides);
+  if (!actuals) return values;
+  for (const [position, parameter] of constants.parameters.entries()) {
+    const { value, defaulted } = actuals[position];
+    const override = commandLine?.get(parameter.name);
+    const evaluated = override !== undefined ? svaInteger(override, new Map()) :
+      defaulted ? svaInteger(parameter.expression, values) : svaInteger(value!, parent);
+    if (evaluated !== undefined) values.set(parameter.name, evaluated);
+  }
+  for (const { name, expression } of constants.locals) {
+    const value = svaInteger(expression, values);
+    if (value !== undefined) values.set(name, value);
+  }
+  return values;
+}
+
+function svaTargetRanges(
+  ranges: SvaRangeExpressions, indices: number[], values: ReadonlyMap<string, number>,
+): SvaIndexRange[] | undefined {
+  if (ranges.length !== indices.length) return;
+  const resolved: SvaIndexRange[] = [];
+  for (const [index, [first, last]] of ranges.entries()) {
+    const from = svaInteger(first, values);
+    const to = svaInteger(last, values);
+    if (from === undefined || to === undefined) return;
+    const low = Math.min(from, to);
+    const high = Math.max(from, to);
+    if (indices[index] < low || indices[index] > high) return;
+    resolved.push([from, to]);
+  }
+  return resolved;
+}
+
+function namedAssertionProperties(
+  source: string, scopes: ReturnType<typeof assertionScopes>, design = svaDesign(),
+  unitImports?: SvaImport[],
+  indexInstances = false,
+) {
+  const visibility: SvaVisibility = { definitions: new Map(), imports: new Map(), unitImports };
+  const defaultClocks = new Map<string, string | null>();
+  const defaultDisables = new Map<string, string | null>();
+  if (scopes && /\bdefault\s+clocking\b/.test(source)) {
+    const clean = maskHdlTrivia(source);
+    let offset = 0;
+    let line = 1;
+    const namedClocks = new Map<string, string | null>();
+    const defaults = new Map<string, string | null>();
+    for (const match of clean.matchAll(/^[ \t]*(default\s+)?clocking\s+([^;]+);/gm)) {
+      line += clean.slice(offset, match.index).split("\n").length - 1;
+      offset = match.index;
+      const scope = scopes(line);
+      if (!scope) continue;
+      const key = JSON.stringify(scope);
+      const declaration = svaTokens(match[2]);
+      const event = /^(?:([A-Za-z_][\w$]*) )?(@ .+)$/.exec(declaration);
+      if (event?.[1]) {
+        const name = JSON.stringify([scope, event[1]]);
+        namedClocks.set(name, namedClocks.has(name) ? null : event[2]);
+      }
+      if (match[1]) defaults.set(key, defaults.has(key) ? null : event?.[2] ?? declaration);
+    }
+    for (const [key, forward] of defaults) {
+      const event = forward?.startsWith("@") ? forward : forward && namedClocks.get(JSON.stringify([JSON.parse(key), forward]));
+      defaultClocks.set(key, event ?? null);
+    }
+  }
+  if (scopes && /\bdefault\s+disable\s+iff\b/.test(source)) {
+    const clean = maskHdlTrivia(source);
+    let offset = 0;
+    let line = 1;
+    for (const match of clean.matchAll(/^[ \t]*default\s+disable\s+iff\s+([^;]+);/gm)) {
+      line += clean.slice(offset, match.index).split("\n").length - 1;
+      offset = match.index;
+      const scope = scopes(line);
+      if (!scope) continue;
+      const key = JSON.stringify(scope);
+      const end = offset + match[0].length - 1;
+      const condition = svaTokens(source.slice(end - match[1].length, end));
+      const group = parenthesizedArguments(condition, 0);
+      const guard = group?.end === condition.length && group.args.length === 1 ? group.args[0] : condition;
+      defaultDisables.set(key, defaultDisables.has(key) ? null : guard);
+    }
+  }
+  const packageBindings = (scope: string[]) => {
+    const name = scope[0]?.match(/^package (.+)$/)?.[1];
+    if (name === undefined) return;
+    let bindings = design.bindings.get(name);
+    if (!bindings) {
+      bindings = { imports: [], exports: [], referenced: new Set() };
+      design.bindings.set(name, bindings);
+    }
+    return bindings;
+  };
+  if (scopes && /\b(?:endproperty|endsequence|endfunction|import|export)\b/.test(source)) {
+    const clean = maskHdlTrivia(source);
+    if (/\b(?:import|export)\b/.test(clean)) {
+      let start = 0;
+      let line = 1;
+      for (const match of clean.matchAll(/\b(import|export)\s+([^;]+);/g)) {
+        line += clean.slice(start, match.index).split("\n").length - 1;
+        start = match.index;
+        const scope = scopes(line) ?? (scopes.unitLine(line) ? [] : undefined);
+        if (!scope) continue;
+        const exported = match[1] === "export";
+        const bindings = packageBindings(scope);
+        if (exported && !bindings) continue;
+        const items = match[2].split(",").map(item => /^\s*([A-Za-z_][\w$]*|\*)\s*::\s*([A-Za-z_][\w$]*|\*)\s*$/.exec(item));
+        if (items.some(entry => !entry || entry[1] === "*" && (!exported || entry[2] !== "*"))) continue;
+        const id = JSON.stringify(scope);
+        const entries = visibility.imports.get(id) ?? [];
+        const endLine = line + match[0].split("\n").length - 1;
+        for (const entry of items) {
+          const item = { line: endLine, packageName: entry![1], member: entry![2] };
+          if (exported) {
+            bindings!.exports.push(item);
+          } else {
+            entries.push(item);
+            bindings?.imports.push(item);
+            if (scope.length === 0) unitImports?.push(item);
+          }
+        }
+        visibility.imports.set(id, entries);
+      }
+    }
+    const declaration = /^[ \t]*(property|sequence)\s+([A-Za-z_][\w$]*)\s*(\([^;]*\))?\s*;([\s\S]*?)\bend\1\b/gm;
+    let previous = 0;
+    let line = 1;
+    for (const match of clean.matchAll(declaration)) {
+      line += clean.slice(previous, match.index).split("\n").length - 1;
+      previous = match.index;
+      const scope = scopes(line);
+      const [, kind, name, ports, body] = match;
+      if (!scope || /^\s*\x60/m.test(body)) continue;
+      const id = JSON.stringify([scope, name]);
+      const start = match.index + match[0].indexOf(";") + 1;
+      const portStart = match.index + match[0].indexOf("(");
+      const header = ports ? svaTokens(source.slice(portStart, portStart + ports.length)) : "";
+      const bindings = packageBindings(scope);
+      const definitions = bindings ? design.definitions : visibility.definitions;
+      const definitionBody = svaTokens(source.slice(start, start + body.length));
+      const formals = svaFormals(header);
+      if (bindings && formals) {
+        for (const reference of definitionBody.matchAll(svaReference)) {
+          const { packageName, instancePath, member } = reference.groups!;
+          if (packageName || instancePath || !member || formals.some(formal => formal.name === member)) continue;
+          const index = reference.index!;
+          if (/(?:\.|::) $/.test(definitionBody.slice(Math.max(0, index - 3), index))) continue;
+          if (parenthesizedArguments(definitionBody, index + member.length)) bindings.referenced.add(member);
+        }
+      }
+      const definition = {
+        kind, scope, line, visibility, header,
+        body: definitionBody, formals,
+      };
+      definitions.set(id, definitions.has(id) ? null : definition);
+      if (!bindings && indexInstances)
+        design.definitions.set(id, design.definitions.has(id) ? null : definition);
+    }
+    const functions = /^[ \t]*function\s+(?:(?:automatic|static)\s+)?(?:bit|logic|byte|shortint|int|longint|integer)(?:\s+(?:signed|unsigned))?\s+([A-Za-z_][\w$]*)\s*\([^;]*\)\s*;([\s\S]*?)\bendfunction\b/gm;
+    previous = 0;
+    line = 1;
+    for (const match of clean.matchAll(functions)) {
+      line += clean.slice(previous, match.index).split("\n").length - 1;
+      previous = match.index;
+      const scope = scopes(line);
+      if (!scope || /^\s*\x60/m.test(match[2])) continue;
+      const id = JSON.stringify([scope, match[1]]);
+      const start = match.index + match[0].indexOf(";") + 1;
+      const definition: SvaDefinition = {
+        kind: "function", scope, line, visibility,
+        header: svaTokens(source.slice(match.index, start)),
+        body: svaTokens(source.slice(start, start + match[2].length)),
+      };
+      const inPackage = scope[0].startsWith("package ");
+      const definitions = inPackage ? design.definitions : visibility.definitions;
+      definitions.set(id, definitions.has(id) ? null : definition);
+      if (!inPackage && indexInstances)
+        design.definitions.set(id, design.definitions.has(id) ? null : definition);
+    }
+  }
+  if (indexInstances && scopes) {
+    for (const [id, path] of scopes.localCheckers)
+      design.localCheckers.set(id, design.localCheckers.has(id) ? null : path);
+    for (const [id, header] of scopes.generates) {
+      const generated = svaGenerate(header);
+      if (generated) design.generates.set(id, design.generates.has(id) ? null : generated);
+    }
+    const clean = maskHdlTrivia(source);
+    for (const module of clean.matchAll(/^[ \t]*(?:module|macromodule|interface(?!\s+class\b))\s+(?:(?:automatic|static)\s+)?([A-Za-z_][\w$]*)\s*(#)?/gm)) {
+      const name = module[1];
+      const parameters = module[2] && parenthesizedArguments(clean, module.index + module[0].length);
+      const declarations = parameters && parameters.args.map(declaration => svaConstant(svaTokens(declaration), "parameter"));
+      const valid = declarations && declarations.every(entry => entry !== undefined);
+      design.constants.set(name, design.constants.has(name) ? null : {
+        parameters: module[2] ? valid ? declarations : undefined : [],
+        locals: [],
+      });
+    }
+    for (const [index, line] of clean.split(/\r?\n/).entries()) {
+      const declaration = /^\s*(localparam|parameter)\b[^;]*;/.
+        exec(line)?.[0]?.trim().slice(0, -1);
+      if (!declaration) continue;
+      const scope = scopes(index + 1);
+      if (scope?.length !== 1) continue;
+      const module = design.constants.get(scope[0]);
+      if (!module) continue;
+      const local = svaConstant(svaTokens(declaration), "localparam");
+      if (local) module.locals.push(local);
+      else if (declaration.startsWith("parameter")) module.parameters = undefined;
+    }
+    let offset = 0;
+    let line = 1;
+    for (const match of clean.matchAll(svaInstanceStart)) {
+      line += clean.slice(offset, match.index).split("\n").length - 1;
+      offset = match.index;
+      const scope = scopes(line);
+      const { selector, targets, type } = match.groups!;
+      if (simpleStatementStops.test(type) || (selector === undefined && !scope) || scope?.[0].startsWith("package ")) continue;
+      let start = offset + match[0].length;
+      const declarationStart = offset + match[0].lastIndexOf(type);
+      let overrides: string[] = [];
+      if (clean[start] === "#") {
+        const parameters = parenthesizedArguments(clean, start + 1);
+        if (!parameters) continue;
+        overrides = parameters.args.length === 1 && !parameters.args[0] ? [] : parameters.args.map(svaTokens);
+        start = parameters.end;
+      }
+      const instance = /^\s*([A-Za-z_][\w$]*)\s*((?:\[[^\[\];]+\]\s*)*)(?=\()/.exec(clean.slice(start));
+      if (!instance) continue;
+      const ranges: SvaRangeExpressions = [];
+      for (const match of instance[2].matchAll(/\[([^:\]]+):([^:\]]+)\]/g)) ranges.push([svaTokens(match[1]), svaTokens(match[2])]);
+      if (ranges.length !== [...instance[2].matchAll(/\[/g)].length) continue;
+      const ports = parenthesizedArguments(clean, start + instance[0].length);
+      if (!ports || !/^\s*;/.test(clean.slice(ports.end))) continue;
+      const binding = {
+        type, signature: svaTokens(source.slice(declarationStart, ports.end)), ranges, overrides,
+        bindingTargetType: targets ? selector : undefined,
+      };
+      if (selector === undefined) {
+        const id = JSON.stringify([scope, instance[1]]);
+        design.instances.set(id, design.instances.has(id) ? null : binding);
+        continue;
+      }
+      if (targets && !/^[A-Za-z_][\w$]*$/.test(selector)) continue;
+      for (const targetText of (targets ?? selector).split(",")) {
+        const writtenPath = targetText.replace(/\s/g, "");
+        const byPath = targets !== undefined || writtenPath.includes(".");
+        let target = writtenPath.replace(/^\$root\./, "");
+        if (byPath && !writtenPath.startsWith("$root.") && design.top && !target.startsWith(design.top + ".")) {
+          if (scope?.length !== 1 || scope[0] !== design.top) continue;
+          target = design.top + "." + target;
+        }
+        const id = JSON.stringify([byPath ? "path" : "module", target, instance[1]]);
+        design.boundInstances.set(id, design.boundInstances.has(id) ? null : binding);
+      }
+    }
+  }
+  const fromPackage = (packageName: string, member: string, visited: string[] = []): SvaDefinition | null | undefined => {
+    const direct = design.definitions.get(JSON.stringify([packageScope(packageName), member]));
+    if (direct !== undefined) return direct;
+    const bindings = design.bindings.get(packageName);
+    if (!bindings?.exports.length || visited.includes(packageName)) return;
+    const explicit = bindings.imports.filter(entry => entry.member === member);
+    const imported = explicit.length ? explicit : bindings.imports.filter(entry => entry.member === "*");
+    const next = [...visited, packageName];
+    const eligible = imported.filter(entry => bindings.exports.some(rule =>
+      (rule.packageName === entry.packageName || rule.packageName === "*") &&
+      (rule.member === member || rule.member === "*" &&
+        (entry.member === member || bindings.referenced.has(member)))));
+    const matches = new Set(eligible.map(entry => fromPackage(entry.packageName, member, next))
+      .filter(match => match !== undefined));
+    if (matches.size > 1) return null;
+    return [...matches][0];
+  };
+  const find = (name: string, { scope, line, visibility }: SvaContext, invocation: boolean) => {
+    for (let depth = scope.length; depth >= 0; depth--) {
+      const parent = scope.slice(0, depth);
+      const id = JSON.stringify([parent, name]);
+      const definition = (parent[0]?.startsWith("package ") ? design.definitions : visibility.definitions).get(id);
+      if (definition !== undefined) return definition ?? undefined;
+      const imports = parent.length === 0 && visibility.unitImports
+        ? visibility.unitImports : visibility.imports.get(JSON.stringify(parent))?.filter(entry => entry.line <= line);
+      const explicit = new Set(imports?.filter(entry => entry.member === name).map(entry => entry.packageName));
+      if (explicit.size) return explicit.size === 1 ? fromPackage([...explicit][0], name) ?? undefined : undefined;
+      if (!invocation) continue;
+      const wildcard = new Set(imports?.filter(entry => entry.member === "*").map(entry => entry.packageName));
+      const matches = [...wildcard].map(packageName => fromPackage(packageName, name)).filter(entry => entry !== undefined);
+      if (matches.length) return matches.length === 1 ? matches[0] ?? undefined : undefined;
+    }
+  };
+  const runtimeHierarchy = (caller: string[]) => {
+    type Part = [string, number[], SvaIndexRange[]];
+    type Frame = { scope: string[]; path: string[]; values: ReadonlyMap<string, number>;
+      components: Part[]; signatures: string[]; bindingSignatures: string[] };
+    const empty = new Map<string, number>();
+    const moduleValues = (type: string, current: string[], actuals: string[], parent: ReadonlyMap<string, number>) =>
+      design.unresolvedOverrides ? empty :
+        svaModuleValues(design.constants.get(type), actuals, parent, design.parameterOverrides.get(current.join(".")));
+    const root: Frame = {
+      scope: [caller[0]], path: [caller[0]], values: moduleValues(caller[0], [caller[0]], [], empty),
+      components: [], signatures: [], bindingSignatures: [],
+    };
+    const step = (frame: Frame, component: string): Frame | null | undefined => {
+      const part = /^([A-Za-z_][\w$]*)((?:\[-?\d{1,9}\])*)$/.exec(component);
+      if (!part) return null;
+      const [, name, subscripts] = part;
+      const indices = [...subscripts.matchAll(/\[(-?\d{1,9})\]/g)].map(index => Number(index[1]));
+      const ordinary = design.instances.get(JSON.stringify([frame.scope, name]));
+      const byModule = frame.scope.length === 1 ?
+        design.boundInstances.get(JSON.stringify(["module", frame.scope[0], name])) : undefined;
+      const byPath = design.boundInstances.get(JSON.stringify(["path", frame.path.join("."), name]));
+      const binding = byPath ?? byModule;
+      if (byModule === null || byPath === null || (byModule && byPath) || (ordinary !== undefined && binding)) return null;
+      if (binding?.bindingTargetType && (frame.scope.length !== 1 || frame.scope[0] !== binding.bindingTargetType)) return null;
+      const child = ordinary === undefined ? binding : ordinary;
+      let localChecker: string[] | null | undefined;
+      if (child) {
+        for (let depth = frame.scope.length; depth > 0 && localChecker === undefined; depth--)
+          localChecker = design.localCheckers.get(JSON.stringify([...frame.scope.slice(0, depth), "checker " + child.type]));
+      }
+      if (localChecker === null) return null;
+      const blockScope = [...frame.scope, name];
+      const generated = design.generates.get(JSON.stringify(blockScope));
+      if (child === undefined && generated === undefined) return;
+      if (child === null || generated === null || child && generated) return null;
+      const geometry = child ? { ranges: svaTargetRanges(child.ranges, indices, frame.values), signature: child.signature } :
+        generated && svaGeneratedIndex(generated, indices, frame.values);
+      if (!geometry?.ranges) return null;
+      const nextPath = [...frame.path, name + indices.map(value => "[" + value + "]").join("")];
+      return {
+        scope: child ? localChecker ?? [child.type] : blockScope,
+        path: nextPath,
+        values: child ? moduleValues(child.type, nextPath, child.overrides, frame.values) : frame.values,
+        components: [...frame.components, [name, indices, geometry.ranges]],
+        signatures: [...frame.signatures, geometry.signature],
+        bindingSignatures: child && (binding || localChecker) ? [...frame.bindingSignatures, child.signature] : frame.bindingSignatures,
+      };
+    };
+    const frames = [root];
+    for (const component of caller.slice(1)) {
+      const frame = step(frames.at(-1)!, component);
+      if (!frame) break;
+      frames.push(frame);
+    }
+    return { root, frames, step };
+  };
+  const throughInstances = (path: string, member: string, scope: string[], caller?: string[]) => {
+    const parts = path.slice(0, -3).split(" . ");
+    if (caller?.length && caller[0] === design.top) {
+      const { root, frames, step } = runtimeHierarchy(caller);
+      if (frames.length === caller.length && JSON.stringify(frames.at(-1)!.scope) === JSON.stringify(scope)) {
+        const names = parts.map(part => part.replace(/\s/g, ""));
+        let frame: typeof root | null | undefined;
+        if (names[0] === "$root") {
+          if (names[1] === root.path[0]) {
+            frame = root;
+            names.splice(0, 2);
+          }
+        } else {
+          const first = names.shift()!;
+          for (let index = frames.length - 1; index >= 0; index--) {
+            const ancestor = frames[index];
+            frame = step(ancestor, first);
+            if (frame !== undefined) break;
+            if (ancestor.path.at(-1) === first || ancestor.scope.length === 1 && ancestor.scope[0] === first) {
+              frame = ancestor;
+              break;
+            }
+          }
+        }
+        for (const name of names) if (frame) frame = step(frame, name);
+        if (!frame) return;
+        const definition = design.definitions.get(JSON.stringify([frame.scope, member]));
+        if (definition) return { definition, identity: [root.path[0], frame.components, frame.signatures], instancePath: frame.path };
+        return;
+      }
+    }
+    let target = scope;
+    let absoluteRoot: string | undefined;
+    const absolute = parts[0] === "$root";
+    if (absolute) {
+      parts.shift();
+      const root = parts.shift();
+      if (!root) return;
+      target = [root];
+      if (root !== design.top || scope.length !== 1 || scope[0] !== root) absoluteRoot = root;
+    }
+    const signatures: string[] = [];
+    const components: [string, number[], SvaIndexRange[]][] = [];
+    const empty = new Map<string, number>();
+    let instance = absolute || scope.length === 1 && target[0] === design.top ? target[0] : undefined;
+    let values = design.unresolvedOverrides || (!instance && design.parameterOverrides.size)
+      ? empty : svaModuleValues(design.constants.get(target[0]), [], empty,
+        instance ? design.parameterOverrides.get(instance) : undefined);
+    for (const [offset, component] of parts.entries()) {
+      const part = /^([A-Za-z_][\w$]*)((?: \[ (?:- )?\d{1,9} \])*)$/.exec(component);
+      if (!part) return;
+      const [, name, subscripts] = part;
+      const indices = [...subscripts.matchAll(/\[ ((?:- )?\d{1,9}) \]/g)].map(index => Number(index[1].replace(" ", "")));
+      let matched = false;
+      const minimumDepth = offset === 0 && absoluteRoot === undefined ? 1 : target.length;
+      for (let depth = target.length; depth >= minimumDepth; depth--) {
+        const parent = target.slice(0, depth);
+        const child = design.instances.get(JSON.stringify([parent, name]));
+        const generated = design.generates.get(JSON.stringify([...parent, name]));
+        if (child === undefined && generated === undefined) continue;
+        const entry = child ?? generated;
+        if (!entry || child === null || generated === null || (child && generated)) return;
+        const geometry = child ? { ranges: svaTargetRanges(child.ranges, indices, values), signature: child.signature } :
+          generated && svaGeneratedIndex(generated, indices, values);
+        if (!geometry?.ranges) return;
+        signatures.push(geometry.signature);
+        target = child ? [child.type] : [...parent, name];
+        if (instance) instance += "." + name + indices.map(index => "[" + index + "]").join("");
+        if (child) values = design.unresolvedOverrides || (!instance && design.parameterOverrides.size)
+          ? empty : svaModuleValues(design.constants.get(child.type), child.overrides, values,
+            instance ? design.parameterOverrides.get(instance) : undefined);
+        components.push([name, indices, geometry.ranges]);
+        matched = true;
+        break;
+      }
+      if (!matched) return;
+    }
+    const definition = design.definitions.get(JSON.stringify([target, member]));
+    if (definition) return { definition, identity: [absoluteRoot, components, signatures], instancePath: undefined };
+  };
+  const resolveInvocation = (expression: string, identifier: RegExpMatchArray, context: SvaContext) => {
+    const { packageName, instancePath, member: name } = identifier.groups!;
+    const index = identifier.index!;
+    if (!name || /(?:\.|::) $/.test(expression.slice(Math.max(0, index - 3), index))) return;
+    const after = index + identifier[0].length;
+    const call = parenthesizedArguments(expression, after);
+    const hierarchy = instancePath ? throughInstances(instancePath, name, context.scope, context.instancePath) : undefined;
+    const definition = hierarchy ? hierarchy.definition : instancePath ? undefined :
+      packageName ? fromPackage(packageName, name) : find(name, context, call !== undefined);
+    if (!definition || (definition.kind === "function" && !call)) return;
+    const args = call?.args.length === 1 && !call.args[0] ? [] : call?.args ?? [];
+    const definitionContext = hierarchy?.instancePath ? { ...definition, instancePath: hierarchy.instancePath } :
+      !instancePath && !packageName && !definition.scope[0]?.startsWith("package ") && context.instancePath
+        ? { ...definition, instancePath: context.instancePath } : definition;
+    return { definition, definitionContext, args, end: call?.end ?? after, identity: hierarchy?.identity };
+  };
+  const hasExplicitDisable = (body: string, context: SvaContext) => {
+    const visited = new Set<SvaDefinition>();
+    while (visited.size <= 16) {
+      const property = unwrapSvaProperty(body);
+      const expression = unwrapSvaProperty(property.slice(assertionEventEnd(property)).trimStart());
+      if (expression.startsWith("disable iff ")) return true;
+      const head = expression.matchAll(svaReference).next().value;
+      const invocation = head?.index === 0 ? resolveInvocation(expression, head, context) : undefined;
+      if (invocation?.end !== expression.length || invocation.definition.kind !== "property" ||
+          visited.has(invocation.definition)) return false;
+      visited.add(invocation.definition);
+      context = invocation.definitionContext;
+      body = invocation.definition.body;
+      for (let local = svaLocalDeclaration.exec(body); local; local = svaLocalDeclaration.exec(body))
+        body = body.slice(local[0].length);
+      if (!body.endsWith(" ;")) return false;
+      body = body.slice(0, -2);
+    }
+    return false;
+  };
+  const resolveCalls = (expression: string, context: SvaContext, active: SvaDefinition[]): string | undefined => {
+    if (active.length > 16 || (!context.visibility.definitions.size && !design.definitions.size)) return;
+    let start = 0;
+    let result = "";
+    for (const identifier of expression.matchAll(svaReference)) {
+      const index = identifier.index!;
+      if (index < start) continue;
+      const invocation = resolveInvocation(expression, identifier, context);
+      if (!invocation || active.includes(invocation.definition)) continue;
+      const { definition, definitionContext, args, end, identity } = invocation;
+      const next = [...active, definition];
+      const bindBody = (body: string) => resolveCalls(body, definitionContext, next);
+      let key: unknown;
+      const formals = definition.formals;
+      const actuals = formals && bindSvaActuals(formals, args);
+      if (formals && actuals?.every(actual => actual.value !== undefined)) {
+        const bound = actuals.map(({ value, defaulted }) => {
+          const binding = defaulted ? definitionContext : context;
+          const content = resolveCalls(value!, binding, next) ?? value;
+          if (defaulted && formals.some(formal => value!.split(" ").includes(formal.name)))
+            return [definition.header, content];
+          return defaulted && JSON.stringify(binding.scope) !== JSON.stringify(context.scope) ? [binding.scope, content] : content;
+        });
+        key = [formals.map(formal => formal.type), namedPropertyKey(definition.kind, definition.body, formals, bindBody), bound];
+      } else {
+        key = [definition.header, bindBody(definition.body) ?? definition.body,
+          args.map(arg => resolveCalls(arg, context, next) ?? arg)];
+      }
+      const digest = createHash("sha256").update(JSON.stringify([
+        definition.kind, definition.scope, key, identity,
+      ])).digest("hex");
+      result += expression.slice(start, index) + "@sva:" + digest;
+      start = end;
+    }
+    if (start > 0) return result + expression.slice(start);
+  };
+  const propertyFor = (text: string, scope: string[] | undefined, line: number, instancePath?: string[]) => {
+    const match = assertionStatement.exec(text);
+    if (!scope || !match) return;
+    const [, head, originalBody, action] = match;
+    let clock: string | null | undefined;
+    let disable: string | null | undefined;
+    for (let depth = scope.length; depth > 0 && (clock === undefined || disable === undefined); depth--) {
+      const key = JSON.stringify(scope.slice(0, depth));
+      if (clock === undefined) clock = defaultClocks.get(key);
+      if (disable === undefined) disable = defaultDisables.get(key);
+    }
+    let body = clock && !originalBody.startsWith("@") ? clock + " " + originalBody : originalBody;
+    const context = { scope, line, visibility, instancePath };
+    if (disable && !hasExplicitDisable(body, context)) {
+      const eventEnd = assertionEventEnd(body);
+      const expression = body.slice(eventEnd).trimStart();
+      const event = body.slice(0, eventEnd);
+      body = (event ? event + " " : "") + "disable iff ( " + disable + " ) " + expression;
+    }
+    const effective = head + body + action;
+    const resolved = resolveCalls(body, context, []);
+    if (instancePath?.[0] === design.top && instancePath && (design.boundInstances.size || design.localCheckers.size)) {
+      const { frames } = runtimeHierarchy(instancePath);
+      const frame = frames.at(-1)!;
+      if (frames.length === instancePath.length && frame.bindingSignatures.length &&
+          JSON.stringify(frame.scope) === JSON.stringify(scope)) {
+        const property = resolved === undefined ? assertionEquivalenceKey(effective) ?? effective : head + resolved + action;
+        return JSON.stringify([property, frame.bindingSignatures]);
+      }
+    }
+    if (resolved !== undefined) return head + resolved + action;
+    if (clock || disable) return assertionEquivalenceKey(effective) ?? effective;
+  };
+  return Object.assign(propertyFor, {
+    matchesScope(instancePath: string[], scope: string[]) {
+      if (instancePath[0] !== design.top) return false;
+      const { frames } = runtimeHierarchy(instancePath);
+      return frames.length === instancePath.length && JSON.stringify(frames.at(-1)!.scope) === JSON.stringify(scope);
+    },
+  });
 }
 
 export async function readAssertionSourcePair(roots: Files, pair: AssertionSourcePair, signal: AbortSignal) {
@@ -603,14 +1512,18 @@ export async function readAssertionSourcePair(roots: Files, pair: AssertionSourc
         if (head.index < start) continue;
         if (head.index !== start) return;
         const assertion = assertionAt(text, head);
-        if (assertion?.name === label) return assertion;
+        if (assertion?.name === label) {
+          const scopes = assertionScopes(text);
+          const property = namedAssertionProperties(text, scopes)(assertion.text, scopes?.(line, label, true), line);
+          return { ...assertion, property };
+        }
         return;
       }
     };
     const [reference, candidate] = await Promise.all([read("reference"), read("candidate")]);
     if (reference && candidate)
       return { file: pair.reference.file, line: pair.reference.line,
-        fingerprint: assertionFingerprint(reference.text, candidate.text) };
+        fingerprint: assertionFingerprint(reference.text, candidate.text, reference.property, candidate.property) };
   } catch {
     signal.throwIfAborted();
   }
@@ -683,14 +1596,44 @@ async function scanRegressionCompilation(
 export async function compiledRegressionAssertions(root: string, compilation: Compilation, operation: AbortSignal) {
   const signal = AbortSignal.any([operation, AbortSignal.timeout(5000)]);
   type Declaration = { file?: string; line: number; invocationEnd?: number; text: string; scope: string[];
+    propertyFor: (instancePath: string[]) => string | undefined;
+    matchesPath: (components: string[]) => boolean;
     generated: boolean; logical?: { file: string; line: number } };
   const assertions = new Map<string, Declaration[]>();
+  const design = svaDesign();
+  if (compilation.manifest.topModules.length === 1) design.top = compilation.manifest.topModules[0];
+  design.unresolvedOverrides = compilation.manifest.unsupported.some(option => /^-(?:G|pvalue\+)/.test(option));
+  for (const override of compilation.manifest.parameterOverrides) {
+    const match = /^(?:((?:[A-Za-z_][\w$]*(?:\[-?\d+\])*\.)+))?([A-Za-z_][\w$]*)=(.+)$/.exec(override);
+    if (!match) {
+      design.unresolvedOverrides = true;
+      continue;
+    }
+    const instance = match[1]?.slice(0, -1) ?? design.top;
+    if (!instance) {
+      design.unresolvedOverrides = true;
+      continue;
+    }
+    const options = design.parameterOverrides.get(instance) ?? new Map<string, string>();
+    options.set(match[2], svaTokens(match[3]));
+    design.parameterOverrides.set(instance, options);
+  }
+  const importsByUnit = new Map<object, SvaImport[]>();
+  const shareUnitImports = compilation.compiler !== undefined || compilation.manifest.compilationUnits !== undefined;
   try {
     const includes = await scanRegressionCompilation(compilation, signal,
-      ({ source, sourceLines, sourceFiles, expandedLines, logicalLocations }) => {
-      if (!/\bassert[ \t]+property\b/.test(source) || source.includes("\uFFFD")) return;
+      ({ source, sourceLines, sourceFiles, expandedLines, logicalLocations }, unit) => {
+      const hasAssertions = /\bassert[ \t]+property\b/.test(source);
+      if ((!hasAssertions && !/\b(?:module|interface|package|import|bind)\b/.test(source)) || source.includes("\uFFFD")) return;
       const scopes = assertionScopes(source);
       if (!scopes) return;
+      let unitImports = importsByUnit.get(unit);
+      if (!unitImports && shareUnitImports) {
+        unitImports = [];
+        importsByUnit.set(unit, unitImports);
+      }
+      const properties = namedAssertionProperties(source, scopes, design, unitImports, true);
+      if (!hasAssertions) return;
       const lines = source.split(/\r?\n/);
       for (const { assertion, span } of assertionsInSpan(lines, { start: 1, count: lines.length })) {
         const scope = scopes(span.start, assertion.name, true);
@@ -700,9 +1643,22 @@ export async function compiledRegressionAssertions(root: string, compilation: Co
         for (let line = span.start; line < span.start + span.count && !generated; line++)
           generated = expandedLines.has(line);
         const logical = logicalLocations.get(span.start);
-        declarations.push({ file: sourceWithin(root, sourceFiles[span.start]), line: sourceLines[span.start],
+        const cache = new Map<string, string | undefined>();
+        const entry: Declaration = { file: sourceWithin(root, sourceFiles[span.start]), line: sourceLines[span.start],
           invocationEnd: expandedLines.get(span.start),
-          text: assertion.text, scope, generated: generated || logical !== undefined, logical });
+          text: assertion.text, scope, generated: generated || logical !== undefined, logical,
+          matchesPath(components) {
+            return scope.some(part => part.startsWith("checker "))
+              ? properties.matchesScope(components.slice(0, -1), scope)
+              : assertionPathInScope(components, scope.slice(1));
+          },
+          propertyFor(instancePath) {
+            const key = instancePath.join(".");
+            if (!cache.has(key)) cache.set(key, properties(assertion.text, scope, span.start, instancePath));
+            return cache.get(key);
+          },
+        };
+        declarations.push(entry);
         assertions.set(assertion.name, declarations);
       }
     });
@@ -720,7 +1676,7 @@ export function findLogicalAssertionSource(
   const parts = path.split(".");
   const recorded = resolve(workingDirectory, file);
   const candidates = declarations?.get(parts.at(-1)!)?.filter(entry => {
-    if (!entry.logical || !assertionPathInScope(parts, entry.scope.slice(1))) return false;
+    if (!entry.logical || !entry.matchesPath(parts)) return false;
     const offset = line - entry.logical.line;
     return offset >= 0 && offset <= (entry.invocationEnd ?? entry.line) - entry.line;
   });
@@ -746,16 +1702,23 @@ export function findCompiledAssertionPair(
   if (matches.length !== 1) return;
   const [moved] = matches;
   const scope = moved.scope.slice(1);
-  if (!assertionPathInScope(components, scope)) return;
+  if (!moved.matchesPath(components)) return;
   const scopeKey = JSON.stringify(moved.scope);
   const sameScope = (entry: typeof moved) => JSON.stringify(entry.scope) === scopeKey;
   if (candidates.filter(sameScope).length !== 1) return;
   const references = reference?.get(label)?.filter(sameScope);
   if (references?.length !== 1) return;
   const [original] = references;
-  const groupPath = normalizedAssertionGroupPath(components, scope);
-  if (original.file && (original.file !== file || original.generated || moved.generated))
-    return { file: original.file, line: original.line, fingerprint: assertionFingerprint(original.text, moved.text), groupPath };
+  const localChecker = scope.some(part => part.startsWith("checker "));
+  if (localChecker && !original.matchesPath(components)) return;
+  const groupPath = localChecker ? undefined : normalizedAssertionGroupPath(components, scope);
+  const caller = components.slice(0, -1);
+  const originalProperty = original.propertyFor(caller);
+  const movedProperty = moved.propertyFor(caller);
+  if (original.file && (original.file !== file || original.generated || moved.generated ||
+      originalProperty !== undefined || movedProperty !== undefined))
+    return { file: original.file, line: original.line,
+      fingerprint: assertionFingerprint(original.text, moved.text, originalProperty, movedProperty), groupPath };
 }
 
 export async function findIncludedAssertionPair(
@@ -849,9 +1812,17 @@ function assertionScopes(text: string) {
   const source = maskHdlTrivia(text);
   type Scope = { path: string[]; labels: Map<string, number>; declarations: Map<string, number> };
   const lines: (Scope | undefined)[] = [undefined];
+  const unitLines = new Set<number>();
+  const generates = new Map<string, string>();
+  const localCheckers = new Map<string, string[]>();
   const scopeCounts = new Map<string, number>();
   const blocks: (Scope | undefined)[] = [];
   let module: Scope | undefined;
+  let moduleEnd: string | undefined;
+  let localChecker: Scope | undefined;
+  let enclosingBlocks = 0;
+  let packageDeclaration: Scope | undefined;
+  let otherDesign: string | undefined;
   let generate = false;
   let procedure = false;
   let subprogram = false;
@@ -861,19 +1832,62 @@ function assertionScopes(text: string) {
     return { path, labels: new Map<string, number>(), declarations: new Map<string, number>() };
   };
   for (const line of source.split(/\r?\n/)) {
-    if (/^\s*(?:module|macromodule)\b/.test(line)) {
-      const name = /^\s*(?:module|macromodule)\s+(?:(?:automatic|static)\s+)?([a-zA-Z_][\w$]*)/.exec(line)?.[1];
-      if (!name || module) return;
-      module = addScope([name]);
-    } else if (/^\s*endmodule\b/.test(line)) {
-      if (!module || generate || blocks.length) return;
+    const packageName = /^\s*package\s+(?:(?:automatic|static)\s+)?([A-Za-z_][\w$]*)/.exec(line)?.[1];
+    if (packageName) {
+      if (packageDeclaration || module) return;
+      packageDeclaration = addScope(packageScope(packageName));
+    }
+    if (packageDeclaration) {
+      lines.push(packageDeclaration);
+      if (/\bendpackage\b/.test(line)) packageDeclaration = undefined;
+      continue;
+    }
+    if (!module && !otherDesign) {
+      const kind = /^\s*(interface\s+class|program|primitive|config|(?:virtual\s+)?class)\b/.exec(line)?.[1];
+      if (kind) otherDesign = "end" + kind.split(" ").at(-1);
+    }
+    if (otherDesign) {
+      lines.push(undefined);
+      if (new RegExp("\\b" + otherDesign + "\\b").test(line)) otherDesign = undefined;
+      continue;
+    }
+    const start = /^\s*(module|macromodule|interface|checker)\s+(?:(?:automatic|static)\s+)?([A-Za-z_][\w$]*)/.exec(line);
+    const end = /^\s*(endmodule|endinterface|endchecker)\b/.exec(line);
+    if (module && start?.[1] === "checker") {
+      const parent = blocks.length ? blocks.at(-1) : module;
+      if (!parent || localChecker || procedure || subprogram || moduleEnd === "endchecker") {
+        otherDesign = "endchecker";
+        lines.push(undefined);
+      } else {
+        localChecker = addScope([...parent.path, "checker " + start[2]]);
+        localCheckers.set(JSON.stringify(localChecker.path), localChecker.path);
+        enclosingBlocks = blocks.length;
+        lines.push(localChecker);
+      }
+      continue;
+    }
+    if (localChecker && end?.[1] === "endchecker") {
+      if (blocks.length !== enclosingBlocks) return;
+      lines.push(localChecker);
+      localChecker = undefined;
+      continue;
+    }
+    if (start && start[2] !== "class") {
+      if (module) return;
+      module = addScope([start[2]]);
+      moduleEnd = start[1] === "macromodule" ? "endmodule" : "end" + start[1];
+    } else if (end) {
+      if (!module || end[1] !== moduleEnd || generate || blocks.length) return;
       module = undefined;
     }
+    if (!module && !end) unitLines.add(lines.length);
     if (/^\s*(?:initial|final|always(?:_comb|_ff|_latch)?)\b/.test(line))
       procedure = true;
     if (/^\s*(?:function|task)\b/.test(line)) subprogram = true;
     if (/^\s*(?:endfunction|endtask)\b/.test(line)) subprogram = false;
-    let scope = blocks.length ? blocks.at(-1) : module;
+    const currentScope = () => localChecker && blocks.length === enclosingBlocks
+      ? localChecker : blocks.length ? blocks.at(-1) : module;
+    let scope = currentScope();
     const declaration = /^\s*([a-zA-Z_][\w$]*)\s*:\s*assert\s+property\b/.exec(line);
     const declarationScope = scope;
     for (const token of line.matchAll(/(?<![\w$`])(endgenerate|generate|join_none|join_any|join|fork|end|begin)(?![\w$])(?:\s*:\s*([a-zA-Z_][\w$]*))?/g)) {
@@ -897,12 +1911,14 @@ function assertionScopes(text: string) {
         // source header and verify the generated suffix in the diagnostic.
         const part = name ?? (conditional && !/[`\\]/.test(header) ? "@" + header : undefined);
         scope = scope && generated && part ? addScope([...scope.path, part]) : undefined;
+        if (scope && name && scopeCounts.get(JSON.stringify(scope.path)) === 1)
+          generates.set(JSON.stringify(scope.path), header);
         blocks.push(scope);
         procedure = false;
       } else if (module && (keyword === "end" || forkEnd.test(keyword))) {
-        if (!blocks.length) return;
+        if (!blocks.length || localChecker && blocks.length <= enclosingBlocks) return;
         blocks.pop();
-        scope = blocks.length ? blocks.at(-1) : module;
+        scope = currentScope();
       }
     }
     if (procedure && /;\s*$/.test(line)) procedure = false;
@@ -914,14 +1930,17 @@ function assertionScopes(text: string) {
     }
     lines.push(scope);
   }
-  if (module || generate) return;
-  return (line: number, name: string, requireDeclaration = false) => {
+  if (module || generate || packageDeclaration || localChecker) return;
+  const scopeAt = (line: number, name?: string, requireDeclaration = false) => {
     const scope = lines[line];
-    if (scope && (!requireDeclaration || scope.declarations.get(name) === line) &&
-      scope.labels.get(name) === 1 && scope.path.every((_, index) =>
+    if (scope && (name === undefined || ((!requireDeclaration || scope.declarations.get(name) === line) &&
+      scope.labels.get(name) === 1)) && scope.path.every((_, index) =>
       scopeCounts.get(JSON.stringify(scope.path.slice(0, index + 1))) === 1))
       return scope.path;
   };
+  for (const id of generates.keys()) if (scopeCounts.get(id) !== 1) generates.delete(id);
+  for (const id of localCheckers.keys()) if (scopeCounts.get(id) !== 1) localCheckers.delete(id);
+  return Object.assign(scopeAt, { unitLine: (line: number) => unitLines.has(line), generates, localCheckers });
 }
 
 function assertionPathInScope(path: string[], scope: string[]) {
@@ -971,6 +1990,8 @@ export async function mapRegressionSourceLines(paths: Files, signal: AbortSignal
           const referenceDeclarations = assertionsInSpan(referenceSource, spanInFile(referenceSource));
           const candidateDeclarations = assertionsInSpan(candidateSource, spanInFile(candidateSource));
           const pairScopes = getScopes();
+          const referenceProperties = namedAssertionProperties(referenceText, pairScopes?.reference);
+          const candidateProperties = namedAssertionProperties(candidateText, pairScopes?.candidate);
           const referenceByScope = new Map<string, (typeof referenceDeclarations)[number]>();
           for (const declaration of referenceDeclarations) {
             const { assertion, span } = declaration;
@@ -981,8 +2002,11 @@ export async function mapRegressionSourceLines(paths: Files, signal: AbortSignal
             const scope = pairScopes?.candidate?.(span.start, assertion.name, true);
             const original = scope && referenceByScope.get(JSON.stringify([scope, assertion.name]));
             if (!original || !scope) continue;
+            const fingerprint = assertionFingerprint(original.assertion.text, assertion.text,
+              referenceProperties(original.assertion.text, scope, original.span.start),
+              candidateProperties(assertion.text, scope, span.start));
             declarationMappings.push({ name: assertion.name, referenceStart: original.span.start,
-              candidate: span, fingerprint: assertionFingerprint(original.assertion.text, assertion.text),
+              candidate: span, fingerprint,
               scope: scope.slice(1) });
           }
         }

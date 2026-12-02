@@ -810,8 +810,15 @@ function classifyRegressionFailures(
       const compilation = run.traceFilelist;
       const compiledSource = compilation && /\.(?:svh?|vh?)$/i.test(file);
       const sameCheckout = roots.reference === roots.candidate;
-      const compareCompilations = compiledSource && referenceCompilation && !sameCheckout;
-      const normalizeInvocation = compiledSource && sameCheckout &&
+      const compareCompilations = compiledSource && referenceCompilation && (
+        !sameCheckout || compilation !== referenceCompilation.filelist ||
+        (run.sourceWorkingDirectory ?? dirname(compilation)) !==
+          (referenceCompilation.directory ?? dirname(referenceCompilation.filelist)) ||
+        JSON.stringify(run.sourcePathMappings) !== JSON.stringify(referenceCompilation.mappings) ||
+        JSON.stringify(run.sourceEnvironment) !== JSON.stringify(referenceCompilation.environment) ||
+        (run.sourceCompiler && referenceCompilation.compiler && run.sourceCompiler !== referenceCompilation.compiler)
+      );
+      const normalizeInvocation = compiledSource && sameCheckout && !compareCompilations &&
         (event.attempt?.startsWith("verilator:") || /\.genblk\d+(?:\[-?\d+\])?\./.test(event.path));
       if (!header && !compareCompilations && !normalizeInvocation)
         return emit(source);

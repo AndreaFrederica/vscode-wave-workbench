@@ -449,7 +449,7 @@ export async function compiledHdlIncludes(
   visitSource?: (projection: {
     source: string; sourceLines: readonly number[]; sourceFiles: readonly string[]; expandedLines: ReadonlyMap<number, number>;
     logicalLocations: ReadonlyMap<number, { file: string; line: number }>;
-  }) => void,
+  }, unit: RecordedUvmCompilationUnit) => void,
   compiler?: HdlSourceCompiler,
   sourceSpellings?: ReadonlyMap<string, string | null>,
 ) {
@@ -544,7 +544,7 @@ export async function compiledHdlIncludes(
     for (const file of unit.files) {
       const projection = await visit(file, sourceSpellings?.get(file) ?? undefined);
       if (projection === false) return;
-      if (projection !== true) visitSource?.(projection);
+      if (projection !== true) visitSource?.(projection, unit);
     }
   }
   return includes;

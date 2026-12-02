@@ -5984,10 +5984,10 @@ test("assertion matching preserves four-state predicate semantics and action bod
   const roots = { reference: path.join(directory, "ref"), candidate: path.join(directory, "cand") };
   await Promise.all(Object.values(roots).map(root => mkdir(root)));
   const site = { file: "tb.sv", line: 2 };
-  const compare = async (left, right) => {
+  const compare = async (left, right, clocks = ["posedge clk", "posedge clk"]) => {
     await Promise.all([left, right].map((body, index) =>
       writeFile(path.join(index ? roots.candidate : roots.reference, site.file),
-        "module tb;\ncheck: assert property (@(posedge clk) " + body + "\nendmodule\n")));
+        "module tb;\ncheck: assert property (@(" + clocks[index] + ") " + body + "\nendmodule\n")));
     return (await readAssertionSourcePair(roots, { path: "tb.check", reference: site, candidate: site }, operation())).fingerprint;
   };
   assert.equal(await compare('!(a || b)) else $error("failed");',
@@ -6043,6 +6043,37 @@ test("assertion matching preserves four-state predicate semantics and action bod
   assert.ok(await compare(gated, gatedRewrite.replace("grant[0]", "grant[1]")));
   assert.ok(await compare(gated, gatedRewrite.replace("!flush && qualify", "!flush || qualify")));
   assert.ok(await compare(gated, gatedRewrite.replace("!flush && qualify)", "!flush && qualify, @(negedge clk))")));
+  const explicitlySampled = "$rose(req,@(posedge other)) |=> ack);";
+  assert.equal(await compare(explicitlySampled, explicitlySampled.replace("|=>", "|-> ##1")), undefined);
+  const clocked = "(req && !holdoff) |=> @(posedge other) !(ack || busy));";
+  const clockedRewrite = "(!holdoff && req) |=> @(posedge other) (!busy && !ack));";
+  assert.equal(await compare(clocked, clockedRewrite), undefined);
+  assert.ok(await compare(clocked, clockedRewrite.replace("posedge other", "negedge other")));
+  assert.ok(await compare(clocked, clockedRewrite.replace("posedge other", "posedge third")));
+  assert.ok(await compare(clocked, clockedRewrite.replace("|=>", "|->")));
+  const handoff = "(req && !holdoff) ##1 @(posedge other) issued |-> @(posedge other) !(ack || busy));";
+  const handoffRewrite = "(!holdoff && req) ##1 (@(posedge other) issued) |-> @(posedge other) (!busy && !ack));";
+  assert.equal(await compare(handoff, handoffRewrite), undefined);
+  assert.ok(await compare(handoff, handoffRewrite.replace("##1", "##0")));
+  assert.ok(await compare(handoff, handoffRewrite.replace("@(posedge other) issued", "@(posedge third) issued")));
+  const event = "posedge dut.clks[0] iff (enabled && !blocked) or negedge alt_clk";
+  const eventRewrite = "(negedge alt_clk, posedge dut.clks[0] iff (!blocked && enabled))";
+  assert.equal(await compare("req |=> ack);", "req |-> ##1 ack);", [event, eventRewrite]), undefined);
+  assert.ok(await compare("req |-> ack);", "req |-> ack);", [event, eventRewrite.replace("&&", "||")]));
+  assert.ok(await compare("req |-> ack);", "req |-> ack);", [event, eventRewrite.replace("[0]", "[1]")]));
+  assert.ok(await compare("req |-> ack);", "req |-> ack);",
+    [event, "(negedge alt_clk iff (!blocked && enabled), posedge dut.clks[0])"]));
+  assert.equal(await compare(`req |=> @(${event}) ack);`, `req |=> @(${eventRewrite}) ack);`), undefined);
+  assert.equal(await compare(`$rose(req,@(${event})) |=> ack);`, `$rose(req,@(${eventRewrite})) |-> ##1 ack);`), undefined);
+  assert.equal(await compare("req |-> holdoff[*0] ##1 ack);", "req |-> ack);"), undefined);
+  assert.equal(await compare("req ##1 holdoff[*0] ##2 done |-> ack);", "req ##2 done |-> ack);"), undefined);
+  assert.equal(await compare("req ##1 holdoff[*0] |-> ack);", "req |-> ack);"), undefined);
+  assert.equal(await compare("req |-> holdoff[*] ##1 ack);", "req |-> holdoff[*0:$] ##1 ack);"), undefined);
+  assert.equal(await compare("req |-> holdoff[+] ##1 ack);", "req |-> holdoff[*1:$] ##1 ack);"), undefined);
+  assert.equal(await compare("req |-> ##[+] ack);", "req |-> ##[1:$] ack);"), undefined);
+  assert.ok(await compare("req |-> holdoff[*0] ##0 ack);", "req |-> ack);"));
+  assert.ok(await compare("req |-> holdoff[*0] ##2 ack);", "req |-> ack);"));
+  assert.ok(await compare("req |-> holdoff[*0:1] ##1 ack);", "req |-> ack);"));
   const pairedFiles = { reference: path.join(roots.reference, site.file), candidate: path.join(roots.candidate, site.file) };
   await Promise.all([
     writeFile(pairedFiles.reference,
@@ -6055,6 +6086,810 @@ test("assertion matching preserves four-state predicate semantics and action bod
   const map = await mapRegressionSourceLines(pairedFiles, operation());
   assert.equal(map(2, "tb.check"), 2);
   assert.equal(map(3, "tb.other"), 3);
+});
+
+test("regression compares named property definitions and preserves local match assignments", async t => {
+  const { mapRegressionSourceLines, readAssertionSourcePair } = require("../dist/regression-source-changes");
+  const { summarizeVerificationRegression } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-property-definition-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const definitions = [
+    ["logic [7:0]", "saved", "(req && !busy, saved = data) |=> saved == expected"],
+    ["logic [7:0]", "stored", "(!busy && req, stored = data) |-> ##1 stored == expected"],
+    ["logic [7:0]", "stored", "(!busy && req, stored = alternate) |-> ##1 stored == expected"],
+    ["logic [8:0]", "stored", "(!busy && req, stored = data) |-> ##1 stored == expected"],
+  ];
+  const names = ["reference", "rewrite", "newAssignment", "newWidth"];
+  const pathFor = (name, file) => path.join(directory, name, file);
+  const moduleHead = "module tb;\n";
+  const call = "check: assert property (capture);\n";
+  const site = { file: "direct.sv", line: 7 };
+  for (const [index, name] of names.entries()) {
+    const [type, local, body] = definitions[index];
+    const definition = "property capture;\n" + type + " " + local + ";\n"
+      + "@(posedge clk) " + body + ";\nendproperty\n";
+    await mkdir(pathFor(name, ""));
+    await Promise.all([
+      writeFile(pathFor(name, "direct.sv"), moduleHead + "\n" + definition + call + "endmodule\n"),
+      writeFile(pathFor(name, "tb.sv"), moduleHead + '\x60include "capture.svh"\n' + call + "endmodule\n"),
+      writeFile(pathFor(name, "capture.svh"), definition),
+      writeFile(pathFor(name, "sources.f"), "tb.sv\n"),
+      writeFile(pathFor(name, "sim.log"), '"tb.sv", 3: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    const roots = { reference: pathFor("reference", ""), candidate: pathFor(name, "") };
+    const pair = await readAssertionSourcePair(roots, { path: "tb.check", reference: site, candidate: site }, operation());
+    const map = await mapRegressionSourceLines({
+      reference: pathFor("reference", site.file), candidate: pathFor(name, site.file),
+    }, operation());
+    if (index < 2) {
+      assert.equal(pair.fingerprint, undefined, name);
+      assert.equal(map(site.line, "tb.check"), site.line, name);
+    } else {
+      assert.ok(pair.fingerprint, name);
+      assert.equal(map(site.line, "tb.check").fingerprint, pair.fingerprint, name);
+    }
+  }
+  const runs = names.map(name => ({ name, seed: name, sourceRoot: name,
+    events: name + "/sim.log", traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" }));
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [2, 1, 1]);
+});
+
+test("regression binds positional, named and default SVA actuals and tracks nested declarations", async t => {
+  const { mapRegressionSourceLines } = require("../dist/regression-source-changes");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-formals-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = { reference: path.join(directory, "reference.sv"), candidate: path.join(directory, "candidate.sv") };
+  const source = (a, b, range, actuals, type = "logic") => [
+    "module tb;",
+    "sequence respond(" + type + " " + a + ", logic " + b + " = grant);",
+    "  " + a + " ##" + range + " " + b + ";",
+    "endsequence",
+    "property complete(logic first, logic second = grant);",
+    "  @(posedge clk) req |-> respond(first, second);",
+    "endproperty",
+    "direct: assert property (@(posedge clk) respond(" + actuals + "));",
+    "nested: assert property (complete(req, grant));",
+    "endmodule",
+  ].join("\n");
+  await writeFile(paths.reference, source("start", "finish", "1", "req, grant"));
+  for (const [candidate, changedDirect, changedNested] of [
+    [source("arm", "end_ok", "[1:1]", ".end_ok(grant), .arm(req)"), false, false],
+    [source("arm", "end_ok", "1", "req"), false, false],
+    [source("arm", "end_ok", "1", ".end_ok(), .arm(req)"), false, false],
+    [source("arm", "end_ok", "1", ".end_ok(alternate), .arm(req)"), true, false],
+    [source("arm", "end_ok", "2", "req, grant"), true, true],
+    [source("arm", "end_ok", "1", "req, grant", "bit"), true, true],
+  ]) {
+    await writeFile(paths.candidate, candidate);
+    const map = await mapRegressionSourceLines(paths, operation());
+    const direct = map(8, "tb.direct");
+    const nested = map(9, "tb.nested");
+    assert.equal(typeof direct === "object", changedDirect, candidate);
+    assert.equal(typeof nested === "object", changedNested, candidate);
+  }
+});
+
+test("regression resolves package SVA definitions and lexical imports across compiled files", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-packages-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sourcePackage = (name, delay) => [
+    "package " + name + ";",
+    "  sequence delayed(logic ready);",
+    "    ##" + delay + " ready;",
+    "  endsequence",
+    "  property response(logic req, logic ready);",
+    "    req |-> delayed(ready);",
+    "  endproperty",
+    "endpackage\n",
+  ].join("\n");
+  const variants = [
+    ["reference", "", "common::response", "1"],
+    ["explicit", "import common::response;", "response", "[1:1]"],
+    ["wildcard", "import common::*;", "response", "1"],
+    ["bodyEdit", "", "common::response", "2"],
+    ["otherImport", "import alternate::response;", "response", "1"],
+    ["otherQualified", "", "alternate::response", "1"],
+  ];
+  const runs = [];
+  for (const [name, imports, reference, delay] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "common.sv"), sourcePackage("common", delay)),
+      writeFile(path.join(root, "alternate.sv"), sourcePackage("alternate", "1")),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", imports, "check: assert property (@(posedge clk) " + reference + "(req, ready));", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "common.sv\nalternate.sv\ntb.sv\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 3: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 2, 1]);
+  const members = await Promise.all(groups.map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "explicit", "wildcard"], ["otherImport", "otherQualified"], ["bodyEdit"]]);
+});
+
+test("regression resolves only the compilation-unit imports visible at an SVA call", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-unit-imports-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const header = "import\n  check_pkg::ready;\n";
+  const direct = "module tb;\ncheck: assert property (@(posedge clk) check_pkg::ready(request));\nendmodule\n";
+  const unqualified = direct.replace("check_pkg::", "");
+  const packages = "package check_pkg;\nproperty ready(logic input_value);\ninput_value;\nendproperty\nendpackage\n";
+  const variants = [
+    ["reference", direct, "", "pkg.sv\ntb.sv\n"],
+    ["earlier", unqualified, header, "pkg.sv\nimport.sv\ntb.sv\n"],
+    ["sameFile", header + unqualified, "", "pkg.sv\ntb.sv\n"],
+    ["late", unqualified, header, "pkg.sv\ntb.sv\nimport.sv\n"],
+    ["separate", unqualified, header, "pkg.sv\n-C imports.f\ntb.sv\n"],
+    ["otherScope", unqualified, "interface shadow;\n" + header + "endinterface\n", "pkg.sv\nimport.sv\ntb.sv\n"],
+  ];
+  const runs = [];
+  for (const [name, source, imports, list] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    const line = source.split("\n").findIndex(text => text.startsWith("check:")) + 1;
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), source),
+      writeFile(path.join(root, "pkg.sv"), packages),
+      writeFile(path.join(root, "import.sv"), imports),
+      writeFile(path.join(root, "imports.f"), "import.sv\n"),
+      writeFile(path.join(root, "sources.f"), list),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", ' + line + ": tb.check: started at 3ns failed at 3ns\n"),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log", sourceCompiler: "vcs",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f", referenceSourceCompiler: "vcs" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  const members = await Promise.all(groups.map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "earlier", "sameFile", "late"], ["separate", "otherScope"]]);
+});
+
+test("regression follows SVA package re-exports to the selected original declaration", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-exports-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const packageSource = (name, delay) =>
+    "package " + name + ";\nproperty response(logic req, logic ready);\nreq |-> ##" + delay + " ready;\nendproperty\nendpackage\n";
+  const variants = [
+    ["reference", "origin", "", "", 1],
+    ["specific", "bridge", "import origin::response;\nexport origin::response;", "", 1],
+    ["selectedWildcard", "bridge", "import origin::*;\nexport origin::response;", "", 1],
+    ["usedWildcard", "bridge", "import origin::*;\nexport origin::*;\nproperty anchor(logic req, logic ready);\nresponse(req, ready);\nendproperty", "", 1],
+    ["throughFacade", "facade", "import origin::response;\nexport *::*;", "import bridge::response;\nexport bridge::response;", 1],
+    ["switched", "bridge", "import alternate::response;\nexport alternate::response;", "", 1],
+    ["changedBody", "bridge", "import origin::response;\nexport origin::response;", "", 2],
+    ["unusedWildcard", "bridge", "import origin::*;\nexport origin::*;", "", 1],
+    ["privateImport", "bridge", "import origin::response;", "", 1],
+  ];
+  const runs = [];
+  for (const [name, qualifier, bridge, facade, delay] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "origin.sv"), packageSource("origin", delay)),
+      writeFile(path.join(root, "alternate.sv"), packageSource("alternate", 1)),
+      writeFile(path.join(root, "bridges.sv"), "package bridge;\n" + bridge + "\nendpackage\npackage facade;\n" + facade + "\nendpackage\n"),
+      writeFile(path.join(root, "tb.sv"), "module tb;\ncheck: assert property (@(posedge clk) " + qualifier + "::response(req, ready));\nendmodule\n"),
+      writeFile(path.join(root, "sources.f"), "origin.sv\nalternate.sv\nbridges.sv\ntb.sv\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 2: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log", sourceCompiler: "vcs",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f", referenceSourceCompiler: "vcs" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  const members = await Promise.all(groups.map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members[0], ["reference", "specific", "selectedWildcard", "usedWildcard", "throughFacade"]);
+  assert.deepEqual(members[1], ["unusedWildcard", "privateImport"]);
+  assert.deepEqual(members.slice(2).flat().sort(), ["changedBody", "switched"]);
+});
+
+test("regression distinguishes SVA target instances and follows cross-file definition edits", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-instances-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "left", "1", "child left();"],
+    ["rewrite", "left", "[1:1]", "child left();"],
+    ["absolute", "$root.tb.left", "1", "child left();"],
+    ["otherInstance", "right", "1", "child left();"],
+    ["nested", "branch.left", "1", "child left();"],
+    ["definitionEdit", "left", "2", "child left();"],
+    ["parameterEdit", "left", "1", "child #(.LIMIT(2)) left();"],
+  ];
+  const runs = [];
+  for (const [name, hierarchy, delay, left] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "child.sv"), [
+        "module child #(parameter LIMIT = 1);",
+        "property response(logic req, logic ready);",
+        "req |-> ##" + delay + " ready;",
+        "endproperty",
+        "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", left, "child right();", "wrapper branch();",
+        "check: assert property (@(posedge clk) " + hierarchy + ".response(req, ready));",
+        "endmodule", "module wrapper;", "child left();", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "child.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 5: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 1, 1, 1, 1]);
+  const index = await indexVerificationRegressionGroup(file, groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 3, operation())).map(row => row.run), ["reference", "rewrite", "absolute"]);
+});
+
+test("regression preserves instance-array and named generate indices in SVA calls", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-indexed-hierarchy-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "cells[-1]", "1", 2],
+    ["absolute", "$root.tb.cells[-1]", "[1:1]", 2],
+    ["otherCell", "cells[0]", "1", 2],
+    ["lane", "lanes[0].cell", "1", 2],
+    ["absoluteLane", "$root.tb.lanes[0].cell", "[1:1]", 2],
+    ["otherLane", "lanes[1].cell", "1", 2],
+    ["changedBody", "lanes[0].cell", "2", 2],
+    ["changedLoop", "lanes[0].cell", "1", 3],
+  ];
+  const runs = [];
+  for (const [name, hierarchy, delay, limit] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "leaf.sv"), "module leaf;\nproperty response(logic req, logic ready);\n" +
+        "req |-> ##" + delay + " ready;\nendproperty\nendmodule\n"),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", "leaf cells[0:-1]();", "for (genvar lane=0; lane<" + limit + "; lane++) begin : lanes",
+        "  leaf cell();", "end", "check: assert property (@(posedge clk) " + hierarchy + ".response(req, ready));", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "leaf.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 6: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [2, 2, 1, 1, 1, 1]);
+  const members = await Promise.all(groups.slice(0, 2).map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, 2, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "absolute"], ["lane", "absoluteLane"]]);
+});
+
+test("regression resolves multidimensional SVA paths and evaluates instance-specific generate ranges", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-parameter-hierarchy-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "wrap.lanes[0].unit", "1", "2", 1],
+    ["equivalent", "$root.tb.wrap.lanes[0].unit", "[1:1]", "2", 1],
+    ["otherGeneratedIndex", "wrap.lanes[1].unit", "1", "2", 1],
+    ["newOverride", "wrap.lanes[0].unit", "1", "3", 1],
+    ["matrix", "cells[0][-1]", "1", "2", 1],
+    ["absoluteMatrix", "$root.tb.cells[0][-1]", "[1:1]", "2", 1],
+    ["otherMatrixIndex", "cells[-1][0]", "1", "2", 1],
+    ["defaultBaseline", "wrap.lanes[0].unit", "1", "", 1],
+    ["defaultEdit", "wrap.lanes[0].unit", "1", "", 2],
+  ];
+  const runs = [];
+  for (const [name, hierarchy, delay, override, count] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "leaf.sv"), [
+        "module leaf;", "property response(logic req, logic ready);",
+        "req |-> ##" + delay + " ready;", "endproperty", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", "leaf cells[0:-1][0:-1]();",
+        override ? "wrapper #(.COUNT(" + override + ")) wrap();" : "wrapper wrap();",
+        "check: assert property (@(posedge clk) " + hierarchy + ".response(req, ready));",
+        "endmodule", "module wrapper #(parameter int COUNT = " + count + ");",
+        "localparam int LAST = COUNT - 1;", "for (genvar i=0; i<=LAST; i++) begin : lanes",
+        "  leaf unit();", "end", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "leaf.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 4: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    const reference = name.startsWith("default") ? "defaultBaseline" : "reference";
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log", referenceSourceRoot: reference,
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: reference + "/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 2, 1, 1, 1, 1]);
+  const members = await Promise.all(groups.slice(0, 2).map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "equivalent", "defaultBaseline"], ["matrix", "absoluteMatrix"]]);
+});
+
+test("regression compares recorded top and instance SVA overrides in one source checkout", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-cli-overrides-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(path.join(directory, "tb.sv"), [
+    "module tb #(parameter int COUNT = 2);",
+    "wrapper #(.COUNT(COUNT)) wrap();",
+    "check: assert property (@(posedge clk) wrap.lanes[0].unit.response(req, ready));",
+    "endmodule",
+    "module wrapper #(parameter int COUNT = 1);",
+    "localparam int LAST = COUNT - 1;",
+    "for (genvar i=0; i<=LAST; i++) begin : lanes",
+    "  leaf unit();", "end", "endmodule",
+    "module leaf;",
+    "property response(logic req, logic ready);",
+    "req |-> ##1 ready;", "endproperty", "endmodule\n",
+  ].join("\n"));
+  await writeFile(path.join(directory, "sim.log"), '"tb.sv", 3: tb.check: started at 3ns failed at 5ns\n');
+  const variants = [
+    ["reference", ""],
+    ["sameTop", "-pvalue+tb.COUNT=2"],
+    ["sameChild", "-pvalue+tb.wrap.COUNT=2"],
+    ["lastWins", "-pvalue+tb.wrap.COUNT=3\n-pvalue+tb.wrap.COUNT=2"],
+    ["changedChild", "-pvalue+tb.wrap.COUNT=3"],
+    ["changedTop", "-GCOUNT=3"],
+  ];
+  const runs = [];
+  for (const [name, options] of variants) {
+    await writeFile(path.join(directory, name + ".f"), "tb.sv\n-top tb\n" + options + "\n");
+    runs.push({ name, seed: name, sourceRoot: ".", events: "sim.log", traceFilelist: name + ".f",
+      referenceTraceFilelist: "reference.f", sourceCompiler: name === "changedTop" ? "verilator" : "vcs",
+      referenceSourceCompiler: "vcs" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: ".", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [4, 2]);
+  const index = await indexVerificationRegressionGroup(file, groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 4, operation())).map(row => row.run), ["reference", "sameTop", "sameChild", "lastWins"]);
+});
+
+test("regression groups equivalent generate progressions and preserves stride and direction", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-generate-step-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "0", "i < N * 2", "i += 2", 2],
+    ["rewrite", "0", "i <= N * 2 - 2", "i = i + (4 / 2)", 2],
+    ["otherIndex", "0", "i < N * 2", "i += 2", 4],
+    ["otherStride", "0", "i < N * 2", "i += 4", 0],
+    ["descending", "N * 2 - 2", "i >= 0", "i -= 2", 2],
+    ["wrongIndex", "0", "i < N * 2", "i += 2", 1],
+  ];
+  const runs = [];
+  for (const [name, first, condition, step, index] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb #(parameter int N = 3);",
+        "for (genvar i = " + first + "; " + condition + "; " + step + ") begin : lanes",
+        "  leaf unit();", "end",
+        "check: assert property (@(posedge clk) lanes[" + index + "].unit.response(req, ready));",
+        "endmodule", "module leaf;", "property response(logic req, logic ready);",
+        "req |-> ##1 ready;", "endproperty", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "tb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 5: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [2, 1, 1, 1, 1]);
+  const index = await indexVerificationRegressionGroup(file, groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 2, operation())).map(row => row.run), ["reference", "rewrite"]);
+});
+
+test("regression resolves upward SVA names from each diagnostic instance", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-upward-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "stage.response", "1"],
+    ["equivalent", "stage.response", "[1:1]"],
+    ["absolute", "$root.tb.right.response", "1"],
+    ["editedAncestor", "stage.response", "2"],
+  ];
+  const runs = [];
+  for (const [name, call, delay] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", "stage left();", "stage right();", "endmodule",
+        "module stage;", "property response(logic req, logic ready);", "req |-> ##" + delay + " ready;",
+        "endproperty", "observer mon();", "endmodule", "module observer;",
+        "check: assert property (@(posedge clk) " + call + "(req, ready));", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "tb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), ["right", "left"].map(instance =>
+        '"tb.sv", 12: tb.' + instance + ".mon.check: started at 3ns failed at 5ns\n").join("")),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 2, 1, 1, 1]);
+  const members = await Promise.all(groups.map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members.slice(0, 2), [["reference", "equivalent", "absolute"], ["reference", "equivalent"]]);
+  assert.deepEqual(members.slice(2).flat().sort(), ["absolute", "editedAncestor", "editedAncestor"]);
+});
+
+test("regression compares bound assertion instances and detects changed port connections", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-bind-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "bind stage observer mon(clk, req, ready);", "stage.response", "1"],
+    ["explicit", "bind tb.left observer mon(clk, req, ready);\nbind tb.right observer mon(clk, req, ready);", "stage.response", "[1:1]"],
+    ["changedPort", "bind stage observer mon(clk, req, alternate);", "stage.response", "1"],
+    ["changedParent", "bind stage observer mon(clk, req, ready);", "stage.response", "2"],
+    ["rightTarget", "bind stage observer mon(clk, req, ready);", "$root.tb.right.response", "1"],
+  ];
+  const runs = [];
+  for (const [name, bind, call, delay] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", "stage left();", "stage right();", "endmodule",
+        "module stage;", "property response(logic req, logic ready);", "req |-> ##" + delay + " ready;",
+        "endproperty", "endmodule", "module observer(input bit clk, req, ready);",
+        "check: assert property (@(posedge clk) " + call + "(req, ready));", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "bindings.sv"), bind + "\n"),
+      writeFile(path.join(root, "sources.f"), "tb.sv\nbindings.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), ["right", "left"].map(instance =>
+        '"tb.sv", 11: tb.' + instance + ".mon.check: started at 3ns failed at 5ns\n").join("")),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 2, 1, 1, 1, 1, 1]);
+  const members = await Promise.all(groups.slice(0, 2).map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "explicit", "rightTarget"], ["reference", "explicit"]]);
+});
+
+test("regression attributes interface assertions to the instances selected by a bind target list", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-interface-bind-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "bind stage observer mon(clk, req, ready);", ["left", "right"]],
+    ["list", "bind stage : tb.right,\n  tb.left observer mon(clk, req, ready);", ["left", "right"]],
+    ["onlyLeft", "bind stage : tb.left observer mon(clk, req, ready);", ["left"]],
+    ["changedPort", "bind stage : tb.left, tb.right observer mon(clk, req, other);", ["left", "right"]],
+  ];
+  const runs = [];
+  for (const [name, binding, instances] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), "module tb;\nstage left();\nstage right();\nendmodule\nmodule stage;\nendmodule\n"),
+      writeFile(path.join(root, "observer.sv"), [
+        "interface observer(input bit clk, req, ready);",
+        "check: assert property (@(posedge clk) req |-> ##1 ready);",
+        "endinterface\n",
+      ].join("\n")),
+      writeFile(path.join(root, "binding.sv"), binding + "\n"),
+      writeFile(path.join(root, "sources.f"), "tb.sv\nobserver.sv\nbinding.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), instances.map(instance =>
+        '"observer.sv", 2: tb.' + instance + ".mon.check: started at 3ns failed at 5ns\n").join("")),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 2, 1, 1]);
+  const members = await Promise.all(groups.slice(0, 2).map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "list", "onlyLeft"], ["reference", "list"]]);
+});
+
+test("regression compares bound checker assertions using their effective clocks", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-checker-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "default clocking cb @(posedge clk);", "", "ready"],
+    ["explicit", "", "@(posedge clk) ", "ready"],
+    ["namedDefault", "clocking cb @(posedge clk);\nendclocking\ndefault clocking cb;", "", "ready"],
+    ["changedEdge", "default clocking cb @(negedge clk);", "", "ready"],
+    ["changedConnection", "default clocking cb @(posedge clk);", "", "alternate"],
+  ];
+  const runs = [];
+  for (const [name, clock, event, connection] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    const observer = [
+      "checker observer(clk, req, ready);", clock,
+      ...(clock.startsWith("default clocking cb @") ? ["endclocking"] : []),
+      "check: assert property (" + event + "req |-> ##1 ready);", "endchecker\n",
+    ].join("\n");
+    const line = observer.split("\n").findIndex(text => text.startsWith("check:")) + 1;
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), "module tb;\nstage dut();\nendmodule\nmodule stage;\nendmodule\n"),
+      writeFile(path.join(root, "observer.sv"), observer),
+      writeFile(path.join(root, "binding.sv"), "bind stage observer mon(clk, req, " + connection + ");\n"),
+      writeFile(path.join(root, "sources.f"), "tb.sv\nobserver.sv\nbinding.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), "[5] %Error: observer.sv:" + line + ": Assertion failed in tb.dut.mon.check: 'assert' failed.\n"),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log", scale: "1ns",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 1, 1]);
+  const index = await indexVerificationRegressionGroup(file, groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 3, operation())).map(row => row.run), ["reference", "explicit", "namedDefault"]);
+});
+
+test("regression applies default disable conditions and respects explicit assertion and property guards", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-default-disable-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "default disable iff (!rst_n || holdoff);", "req |-> ##1 ready"],
+    ["explicit", "", "disable iff (holdoff || !rst_n) req |-> ##[1:1] ready"],
+    ["override", "default disable iff rst_n;", "disable iff (holdoff || !rst_n) req |-> ##1 ready"],
+    ["removed", "", "req |-> ##1 ready"],
+    ["changed", "default disable iff !rst_n;", "req |-> ##1 ready"],
+    ["namedA", "default disable iff !rst_n;", "response"],
+    ["namedB", "default disable iff rst_n;", "response"],
+  ];
+  const runs = [];
+  for (const [name, disable, body] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", disable, "property response;",
+        "disable iff (!rst_n || holdoff) req |-> ##1 ready;", "endproperty",
+        "check: assert property (@(posedge clk) " + body + ");", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "tb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 6: tb.check: started at 3ns failed at 5ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 2, 1, 1]);
+  const members = await Promise.all(groups.slice(0, 2).map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "explicit", "override"], ["namedA", "namedB"]]);
+});
+
+test("regression uses the explicit disable guard of a directly called package or instance property", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-cross-scope-disable-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "checks::response", "!rst_n", true, "!rst_n"],
+    ["packageExplicit", "checks::response", "!rst_n || holdoff", true, "!rst_n"],
+    ["packageDefault", "checks::response", "!rst_n", false, "!rst_n"],
+    ["instanceA", "dut.response", "!rst_n", true, "!rst_n"],
+    ["instanceB", "dut.response", "!rst_n || holdoff", true, "!rst_n"],
+    ["callerA", "dut.response", "!rst_n", false, "!rst_n || holdoff"],
+    ["callerB", "dut.response", "!rst_n || holdoff", false, "!rst_n || holdoff"],
+    ["calleeDefault", "dut.response", "!rst_n", false, "holdoff"],
+  ];
+  const runs = [];
+  for (const [name, call, callerGuard, explicit, calleeGuard] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    const declaration = [
+      "property response(logic req, logic ready, logic rst_n, logic holdoff);",
+      (explicit ? "disable iff (!rst_n || holdoff) " : "") + "req |-> ##1 ready;",
+      "endproperty",
+    ].join("\n");
+    await Promise.all([
+      writeFile(path.join(root, "checks.sv"), "package checks;\n" + declaration + "\nendpackage\n"),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", "stage dut();", "default disable iff (" + callerGuard + ");",
+        "check: assert property (@(posedge clk) " + call + "(req, ready, rst_n, holdoff));",
+        "endmodule", "module stage;", "default disable iff (" + calleeGuard + ");",
+        declaration, "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "checks.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 4: tb.check: started at 11ns failed at 13ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [2, 2, 2, 1, 1]);
+  const members = await Promise.all(groups.slice(0, 3).map(async group => {
+    const index = await indexVerificationRegressionGroup(file, group.key, operation());
+    return (await index.page(0, 2, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(members, [["reference", "packageExplicit"], ["instanceA", "instanceB"], ["callerA", "calleeDefault"]]);
+});
+
+test("regression follows explicit disable guards through chains of named property aliases", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-nested-sva-disable-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "!rst_n", "checks::leaf(req, ready, rst_n, holdoff)", "disable iff (!rst_n || holdoff) "],
+    ["changedDefault", "!rst_n || holdoff", "checks::leaf(req, ready, rst_n, holdoff)", "disable iff (!rst_n || holdoff) "],
+    ["parenthesized", "!rst_n", "(checks::leaf(req, ready, rst_n, holdoff))", "disable iff (!rst_n || holdoff) "],
+    ["noLeafGuard", "!rst_n", "checks::leaf(req, ready, rst_n, holdoff)", ""],
+    ["noLeafGuardChangedDefault", "!rst_n || holdoff", "checks::leaf(req, ready, rst_n, holdoff)", ""],
+  ];
+  const runs = [];
+  for (const [name, guard, call, leafGuard] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "checks.sv"), [
+        "package checks;", "property leaf(logic req, logic ready, logic rst_n, logic holdoff);",
+        leafGuard + "req |-> ##1 ready;", "endproperty", "endpackage\n",
+      ].join("\n")),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", "default disable iff (" + guard + ");", "property response;", call + ";", "endproperty",
+        "check: assert property (@(posedge clk) response);", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "checks.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 6: tb.check: started at 11ns failed at 13ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 1, 1]);
+  const index = await indexVerificationRegressionGroup(file, groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 3, operation())).map(row => row.run), ["reference", "changedDefault", "parenthesized"]);
+});
+
+test("regression resolves module-local checker declarations by lexical scope and runtime instance", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-module-local-checker-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "posedge", "", "ready"],
+    ["explicit", "posedge", "@(posedge clk) ", "ready"],
+    ["changedEdge", "negedge", "", "ready"],
+    ["changedPort", "posedge", "", "alternate"],
+  ];
+  const runs = [];
+  for (const [name, edge, explicit, port] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;", "stage dut();", "unrelated other();", "endmodule",
+        "module stage;", "checker observer(clk, req, ready);",
+        "default clocking cb @(" + edge + " clk);", "endclocking",
+        "check: assert property (" + explicit + "req |-> ##1 ready);",
+        "endchecker", "observer mon(clk, req, " + port + ");", "endmodule",
+        "module unrelated;", "checker observer(clk, req, ready);",
+        "check: assert property (@(negedge clk) req |-> ##4 ready);",
+        "endchecker", "observer mon(clk, req, ready);", "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "tb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 9: tb.dut.mon.check: started at 3ns failed at 5ns\n' +
+        '"tb.sv", 15: tb.other.mon.check: started at 4ns failed at 12ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const file = path.join(directory, "regression.json");
+  await writeFile(file, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(file, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [4, 2, 1, 1]);
+  assert.equal(groups[0].label, "tb.other.mon.check");
+  const index = await indexVerificationRegressionGroup(file, groups[1].key, operation());
+  assert.deepEqual((await index.page(0, 2, operation())).map(row => row.run), ["reference", "explicit"]);
+});
+
+test("regression compares functions called by default and explicit assertion disables", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-guard-function-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", "", "!rst_n || masked", true],
+    ["spacing", "", "!rst_n  ||  masked", true],
+    ["explicit", "", "!rst_n || masked", false],
+    ["changedReturn", "", "!rst_n", true],
+    ["sideEffect", "calls++;", "!rst_n || masked", true],
+  ];
+  const runs = [];
+  for (const [name, action, result, usesDefault] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "gates.sv"), [
+        "package gates;", "int calls;", "function automatic bit stop_assertion(input bit rst_n, masked);",
+        action, "return " + result + ";", "endfunction", "endpackage\n",
+      ].join("\n")),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;",
+        usesDefault ? "default disable iff gates::stop_assertion(rst_n, masked);" : "",
+        "check: assert property (@(posedge clk) " +
+          (usesDefault ? "" : "disable iff (gates::stop_assertion(rst_n, masked)) ") +
+          "req |-> ##1 ready);",
+        "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "gates.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 3: tb.check: started at 11ns failed at 13ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const manifest = path.join(directory, "regression.json");
+  await writeFile(manifest, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [3, 1, 1]);
+  const index = await indexVerificationRegressionGroup(manifest, groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 3, operation())).map(row => row.run), ["reference", "spacing", "explicit"]);
 });
 
 test("regression keeps logical assertion diagnostics and restores physical source locations", async t => {
