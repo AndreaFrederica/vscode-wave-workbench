@@ -9303,3 +9303,198 @@ VNC 从等价转调组打开候选接口源码第 9 行。类型检查、构建�
 类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，139 项通过、0 项失败、497 项按夹具配置跳过。
 
 证据见 `/tmp/ww-regression-local-checker-1057-Fra8X1` 的 `verified-hierarchy.json`、`grouped.json`、`desktop/verified.json`、`a/verilator-front.log`、`a/xrun-console.log`、`a/vcs-compile.log` 和 `regression.log`。
+
+### 长期对齐批次 1058
+
+- [x] **禁用条件调用函数。** 归组比较可解析的函数声明、函数体、实参及函数调用依赖。增加计数副作用的版本，即使仍在 13 ns 失败，也会独立成组。空白改写和等价的显式及默认调用可合组。
+- [x] **实测和桌面验收。** 五次 VCS 运行的 12 条失败逐条对应 Verdi 导出的 FSDB 结果。删去 `holdoff` 的版本在左右实例额外于 9 ns 失败。Verilator 5.054 的默认禁用条件版本于 13 ns 报告首条失败，并与 VCS 的同实例显式版本同组。VNC 从该组打开候选 `observer.sv` 第 5 行。
+- [ ] **仿真器限制。** VCS T-2022.06-SP2 在本用例的跨包函数用作 `default disable iff` 时未生成仿真程序，关闭 KDB 重试记录了编译器段错误。显式禁用条件的版本可正常运行。原生 DUTRCA 仍缺 `VERDI-APEX-RT` 许可证。
+
+类型检查和构建通过。集中回归覆盖 OpenTitan 和 Nova，140 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-disable-function-1058-UmKW8S` 的 `grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`a/verilator-sim.log`、`vcs-default-plain/compile.log`、`native-rda/oracle.log` 和 `regression.log`。
+
+### 长期对齐批次 1059
+
+- [x] **旧式函数和 packed 返回值。** 识别函数体内声明的输入端口及 packed 整型返回值。同名类方法按独立作用域处理，也可识别包中的同名函数。定向用例复现两种函数体改动导致的错归组，并确认修复后无关方法的改动仍可合组。
+- [x] **VCS、Verdi 和桌面。** 六版同源工程实际运行 VCS，16 条失败归为八组，时刻逐条吻合 Verdi 导出的 12 份 FSDB 报告。旧式声明的空白改写及新增同名类方法仍只在 13 ns 失败，并按实例与基准合组。旧式及 packed 函数删除 `holdoff` 后均额外在 9 ns 失败。VNC 从等价组打开含同名类方法的候选 `observer.sv` 第 5 行。
+- [x] **Verilator 复验。** Verilator 5.054 在基准和添加类方法版本首先报告 13 ns 失败，在旧式及 packed 函数删除 `holdoff` 的版本首先报告 9 ns 失败。直接把双位函数返回值用于禁用条件时会发出 `WIDTHTRUNC` 告警。本夹具的高位固定为 0，保留告警运行时，首条失败时刻与 VCS 一致。
+- [x] **函数引用的包常量。** 复现只修改函数所读的 `localparam`，函数声明和函数体原样保留。VCS 候选两侧各增加一条 9 ns 失败，此前与 13 ns 基准失败合并。修复及复验见批次 1060。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，141 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-function-1059-D1EfpA` 的 `grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各版本的 `verilator-sim.log`、`captured/grouped.json` 和 `regression.log`。
+
+### 长期对齐批次 1060
+
+- [x] **禁用函数的包常量依赖。** 保留函数读取的 `parameter` 和 `localparam`，沿初始化表达式解析跨包依赖。支持同一声明中的多个常量。包限定引用与可唯一解析的通配导入可合组。未读取的包常量及被形参或局部声明遮蔽的同名常量不参与归组。
+- [x] **原生与桌面验收。** 八次 VCS 运行的 20 条失败归为八组，时刻逐条匹配 Verdi 导出的 16 份 FSDB 报告。基准和两个叶常量改动版分开，改动版在左右实例均新增 9 ns 失败。Verilator 5.054 对基准、包限定引用、形参遮蔽及一个叶常量改动版分别报告 13、13、13、9 ns 的首条失败。VNC 从等价组打开包限定引用版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 将读包常量的表达式改写为带 `begin/end` 的条件分支后，VCS 仍在改动版新增 9 ns 失败，原归组会合并，见 `nested/grouped.json`。局部作用域修复见批次 1061。用户定义常量类型及运行时包变量仍待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-constant-1060-upkNIE` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、四个版本的 `verilator-sim.log` 和 `regression.log`。
+
+### 长期对齐批次 1061
+
+- [x] **过程块中的包常量。** 归组按引用位置处理嵌套和命名 `begin/end` 块，识别 `if/else`、`while` 和 `repeat` 的条件。调用参数沿调用处的作用域解析。同名局部声明只遮蔽其所在块及子块，相邻块仍可读取包常量。批次 1060 的原始复现从两组分为四组。
+- [x] **原生与桌面验收。** 七次 VCS 运行的 18 条失败归为十组，时刻逐条对应 Verdi 导出的 14 份 FSDB 报告。更改包常量时，两个读包常量的版本都额外在 9 ns 失败，局部遮蔽版本仍在 13 ns 失败。Verilator 5.054 对四个版本分别报告 13、9、13、9 ns 的首条失败。VNC 从条件等价组打开候选 `observer.sv` 第 5 行。另用 VCS 确认 `while` 和 `repeat` 分别将基准及改动版分开。
+- [ ] **覆盖边界。** 读取包常量的 `for` 循环已用真实 VCS 复现。候选新增 9 ns 失败，原先合入基准组，循环作用域修复见批次 1062。`case` 和用户定义类型仍需核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-block-1061-y1YCpT` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`loops/`、`for-loop/grouped.json` 和 `regression.log`。
+
+### 长期对齐批次 1062
+
+- [x] **`for` 循环中的包常量。** 分别识别初始化、条件、步进和循环体的引用。循环头声明的整型变量只在当前循环范围内遮蔽包常量。无 `begin/end` 的循环体可包含完整 `if/else`。定向回归覆盖一个声明中的多个循环变量、循环内调用实参、循环后重新读取外层包常量。原始 VCS 复现由两组分为四组。
+- [x] **原生与桌面验收。** 九次 VCS 运行的 24 条失败归为 14 组，时刻逐条对应 Verdi 导出的 18 份 FSDB 报告。三种读取包常量的改动各在左右实例增加 9 ns 失败。循环变量遮蔽版本仍在 13 ns 失败并合组。Verilator 5.054 五个版本的首条失败分别为 13、9、13、9、9 ns。VNC 从循环条件等价组打开候选 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 已用 VCS 复现 `case` 选择条件读取包常量时的错归组。候选新增 9 ns 失败，原先合入基准组，修复见批次 1063。用户定义类型仍待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-for-1062-RNIln7` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`case/grouped.json`、各版本的 `verilator-sim.log` 和 `regression.log`。
+
+### 长期对齐批次 1063
+
+- [x] **`case` 中的包常量。** 归组解析选择表达式、分支标签、三元表达式和 `case inside` 范围。分支块中的局部声明只遮蔽块内引用。定向回归覆盖 `case`、`casez`、`casex`、`case inside` 及无冒号的 `default`。原始 VCS 复现由两组分为四组。
+- [x] **原生与桌面验收。** 九次 VCS 运行的 24 条失败归为 14 组，时刻逐条对应 Verdi 导出的 18 份 FSDB 报告。三种包常量改动各在左右实例增加一条 9 ns 失败。局部遮蔽版仍在 13 ns 失败并合组。Verilator 5.054 五个版本的首条失败分别为 13、9、9、9、13 ns。VNC 从等价选择表达式组打开候选 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 用户定义类型的包常量已用 VCS 复现。将声明改为 `typedef bit mask_t` 后，候选仍新增 9 ns 失败，原先合入基准组，修复见批次 1064。模式绑定的 `case matches` 也需局部作用域支持。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-case-1063-Jc7Wqu` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`typed/grouped.json`、各版本的 `verilator-sim.log` 和 `regression.log`。
+
+### 长期对齐批次 1064
+
+- [x] **整型类型别名依赖。** 禁用函数引用有类型的包常量时，归组沿 `typedef` 链解析底层整型和 packed 维度里的常量。限定类型名和可唯一解析的包导入可合组。初值改动和仅位宽改动均独立归组。原始 VCS 复现由两组分为四组。
+- [x] **原生与桌面验收。** 五次 VCS 运行的 14 条失败归为六组，时刻逐条对应 Verdi 导出的十份 FSDB 报告。初值从 2 改为 0，或底层位宽从 2 缩为 1，均在左右实例额外于 9 ns 失败。Verilator 5.054 对基准、初值改动、宽度改动和包限定写法分别报告 13、9、9、13 ns 的首条失败。VNC 从等价类型组打开候选 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** VCS 复现枚举成员值从 2 变为 0 后，候选增加 9 ns 失败且原先合入基准组，修复见批次 1065。其他复合类型待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-typedef-1064-RKV3Nw` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`enum/grouped.json`、各版本的 `verilator-sim.log` 和 `regression.log`。
+
+### 长期对齐批次 1065
+
+- [x] **枚举成员依赖。** 解析包级 `typedef enum` 的底层类型、显式初始化和隐式递增。函数可直接读取成员或通过有类型的 `localparam` 读取。未引用成员的修改在所用成员有独立初值时可保持同组。原始 VCS 复现由两组分为四组。
+- [x] **原生与桌面验收。** 八次 VCS 运行的 22 条失败归为十组，时刻逐条对应 Verdi 导出的 16 份 FSDB 报告。显式值和等价的十进制隐式递增保持同组。改显式值、改隐式递增的前项或改直接引用的成员，均在左右实例额外于 9 ns 失败。Verilator 5.054 五个版本的首条失败分别为 13、13、9、9、9 ns。VNC 从等价组打开隐式递增版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** VCS 用 `MASK[2]` 展开两个成员时，修改起始值会让候选额外在 9 ns 失败，原先合入基准组，修复见批次 1066。其他复合类型继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-enum-1065-0VycAR` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`ranged/grouped.json`、各版本的 `verilator-sim.log` 和 `regression.log`。
+
+### 长期对齐批次 1066
+
+- [x] **区间展开的枚举成员。** 覆盖计数、显式升降序、单成员区间、范围后的隐式成员及符号起始值。展开后的成员依赖可跨包追踪。原始 VCS 复现从两组分为四组。
+- [x] **原生与桌面验收。** 11 次 VCS 运行的 30 条失败归为八组，时刻逐条对应 Verdi 导出的 22 份 FSDB 报告。计数、升序、降序、指定同一所用值的手写展开均保持同组。改起始值后，两个实例分别新增一条 9 ns 失败。Verilator 5.054 六个版本的首条失败为 13、9、13、9、9、9 ns。VNC 从等价组打开手写展开版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 从源码建立索引时，每个枚举的范围展开以 4096 个成员为限，避免少量文本触发无界分配。其他复合类型仍待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-ranged-enum-1066-MUOTNR` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各版本的 `verilator-sim.log` 和 `regression.log`。
+
+### 长期对齐批次 1067
+
+- [x] **Packed struct 常量字段归组。** 单字段读取比较该字段类型和初始化值。支持位置式、命名和 `default` 初始化，支持包限定名与类型别名。改变实际读取的字段会拆组。无关字段改动、命名顺序调整和等价初始化保持同组。
+- [x] **原生与桌面验收。** 五个命名或默认初始化的 VCS 版本产生 12 条失败，按实例归为四组。两个位置式初始化版本产生六条失败，按实例和字段值归为四组。18 条失败逐条匹配 Verdi 导出的 14 份 FSDB 报告。只改实际读取的字段时，两个实例各新增一条 9 ns 失败。七个 Verilator 5.054 版本的首条失败时刻与 VCS 对应。VNC 从等价组及位置式基准组打开相应的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 本批覆盖单层字段。具名嵌套 struct 见批次 1068。匿名结构成员、union、重复赋值模式和完整结构跨包比较仍待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。最终集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。变更前后的证据见 `/tmp/ww-regression-sva-struct-1067-Pz3EYC` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`positional/` 和 `regression-final.log`。
+
+### 长期对齐批次 1068
+
+- [x] **具名嵌套 packed struct 常量。** 沿完整字段路径核对包常量，并在每层使用声明该字段的包解析类型。命名、位置式和 `default` 可在不同层组合。叶字段的类型和值相同时，改变无关内层或外层字段仍可归入同组。
+- [x] **原生与桌面验收。** 六个 VCS 版本的 14 条失败归为四组，并逐条匹配 Verdi 导出的 12 份 FSDB 报告。只改叶字段值时，左右实例分别新增一条 9 ns 失败。六个 Verilator 5.054 版本的首条失败时刻与 VCS 对应。VNC 从等价组打开包限定版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 将内层类型改为字段内联的匿名 packed struct 后，两次真实 VCS 运行复现错归组，证据见 `inline/grouped.json`，修复见批次 1069。union、重复赋值模式和完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。最终集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-nested-struct-1068-SgKLok` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`inline/`、各仿真日志和 `regression-final.log`。
+
+### 长期对齐批次 1069
+
+- [x] **内联匿名 packed struct 字段。** 按括号和花括号边界读取包声明，递归解析匿名字段，沿原字段路径比较叶字段类型和值。具名和内联写法支持同一归组。原始 VCS 复现从两组分为四组，命名、位置式和 `default` 初始化复验通过。
+- [x] **原生与桌面验收。** 七个 VCS 版本的 16 条失败归为四组，逐条匹配 Verdi 导出的 14 份 FSDB 报告。只改叶字段的版本在左右实例各新增一条 9 ns 失败。七个 Verilator 5.054 版本的首条失败时刻与 VCS 对应。VNC 从等价组打开包限定版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 本批解析包级 typedef 中的内联 packed struct 成员。直接匿名声明和重复赋值模式见批次 1070。union 和完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。最终集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-inline-struct-1069-k34Gvk` 的 `original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志和 `regression-final.log`。
+
+### 长期对齐批次 1070
+
+- [x] **直接匿名 packed struct 常量。** 包级 `parameter` 和 `localparam` 可直接记录匿名结构字段，在字段投影时沿类型和初始化逐层解析。具名和直接匿名写法读取相同叶值时可合组。
+- [x] **重复赋值模式。** 十进制重复次数与字段总数必须对应。用 `'{2{1}}` 或等价手写展开均可取到相同字段值，修改重复值会独立归组。
+- [x] **原生与桌面验收。** 七个结构声明版本产生 16 条 VCS 失败，三个重复赋值版本产生八条失败。两组实验分别归为四组，合计 24 条失败逐条匹配 Verdi 导出的 20 份 FSDB 报告。八个 Verilator 5.054 版本的首条失败与 VCS 对应。VNC 从等价组打开包限定候选 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 符号重复次数和使用定宽位模式初始化的 packed union 见批次 1071。按类型设置默认值和完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-direct-struct-1070-wX2PxM` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`repeated/`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1071
+
+- [x] **符号重复次数。** 解析由包级有符号 `int` 或 `integer` 常量构成的重复次数表达式。包限定符号和可唯一解析的本包符号可与等值字面量合组。
+- [x] **Packed union 成员。** 对用定宽已知位模式初始化的无标签 packed union，按共用位和所读成员类型归组。VCS 对本轮单成员命名赋值模式报 `IAP` 并拒绝生成仿真程序。
+- [x] **原生与桌面验收。** 四个重复次数版本和两个 union 版本合计产生 16 条 VCS 失败，逐条匹配 Verdi 导出的 12 份 FSDB 报告。六个 Verilator 5.054 版本的首条失败时刻与 VCS 对应。VNC 从等价组打开使用包限定次数的候选 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** Union 的 X/Z 和整型成员位宽转换见批次 1072。复杂初始化、按类型设置默认值和完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-repeat-union-1071-7D279Z` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`packed-union/`、各仿真日志及 `regression.log`。
+
+### 长期对齐批次 1072
+
+- [x] **四态 packed union 读取。** 按成员类型和位宽归一化文字位模式。二进制和十六进制写出的等值 X 保持同组，X 与 Z 独立归组。VCS 读取 `bit` 成员时 X/Z 转为 0。另用五次 VCS 运行核实四位成员中无符号 X 零扩展为 `000x`，有符号 X 和无基数 `'x` 扩展为 `xxxx`。
+- [x] **原生与桌面验收。** 八个 VCS 版本有 26 条失败，逐条匹配 Verdi 导出的 16 份 FSDB 报告。六个 Verilator 5.054 版本完成仿真，其中两个混合类型 union 常量通过 `bit` 成员读取时保留 X/Z，首条失败为 13 ns。VCS 对应版本首条失败为 9 ns。按 Verilator 编译上下文读入原生日志时，X、Z、0 的记录正确分为三组。VNC 从等价 X 组打开十六进制版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 本批覆盖可确认位宽的 `bit`、`logic`、`reg` 成员和可解析类型别名的字面量初始化。符号范围见批次 1073。复杂初始化和完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。最终集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-union-xz-1072-eOkknq` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`widths/`、`verilator-grouped.json`、各仿真日志和 `regression-final.log`。
+
+### 长期对齐批次 1073
+
+- [x] **符号范围及截断。** 支持使用有符号 `int` 或 `integer` 包常量进行算术求值，并保留 packed 维度的上下界。两种算术写法计算出相同范围且成员值相同时可合组。只改宽度常量将 `2'bx0` 从 `x0` 截断为 `0` 后，候选新增 9 ns 失败并独立归组，与显式一位 0 的版本同组。
+- [x] **原生与桌面验收。** 六个 VCS 版本的 18 条失败逐条匹配 Verdi 导出的 12 份 FSDB 报告。六个 Verilator 5.054 版本从所读 `logic` 成员得到相同的位模式和首条失败时刻，宽度改动版报告 `WIDTHTRUNC`。VNC 从等价组打开算术范围写法的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 包常量引用初始化见批次 1074。依赖复杂类型或运算的范围、其他非字面量初始化和完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-union-width-1073-9vvf2l` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1074
+
+- [x] **包常量初始化。** 沿包常量引用链逐级执行已解析的 packed 位宽和符号转换，再比较 union 成员值。直接字面量、包限定引用、两级常量引用所得 `x0` 同组。只改常量位值的候选新增 9 ns 失败并独立归组。有符号和无符号的一位 X 扩展为 `xx` 和 `0x`，分别归组。
+- [x] **原生与桌面验收。** 七个 VCS 版本的 16 条失败逐条匹配 Verdi 导出的 14 份 FSDB 报告。七个 Verilator 5.054 版本的所读 `logic` 值和首条失败时刻与 VCS 对应，两个一位扩展版本报告 `WIDTHEXPAND`。VNC 从等价组打开包限定初始化的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 对引用加显式类型转换后，VCS 实测曾复现错合组，修复见批次 1075。复杂表达式及完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-union-symbol-1074-Uh3pQO` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`cast/`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1075
+
+- [x] **显式 packed 转换。** 解析直接或包限定的类型别名，以及定宽和有符号性转换。等价的转换和字面量保持同组。中间转换先把 `x0` 截断为一位 0，再赋给两位 union 时，候选会新增 9 ns 失败并独立成组。嵌套的 `signed'` 和 `unsigned'` 分别得到 `xx` 和 `0x`，两者分别归组。
+- [x] **原生与桌面验收。** 八个 VCS 版本的 22 条失败逐条匹配 Verdi 导出的 16 份 FSDB 报告。八个 Verilator 5.054 版本读取的 `logic` 成员值和首条失败时刻与 VCS 对应。VNC 从等价组打开包限定类型转换版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 位拼接和重复拼接见批次 1076。其他复杂表达式和完整结构比较仍需核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-union-cast-1075-USyDJl` 的 `before.json`、`original-repro-fixed.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1076
+
+- [x] **位拼接及重复拼接。** 归组按每个操作数自身宽度拼接并保留 X/Z，支持嵌套、包限定引用、符号重复次数和作为拼接一部分的零次重复。拼接结果按无符号处理，单个有符号一位 X 拼接后读为 `0x`。
+- [x] **原生与桌面验收。** 十个 VCS 版本的 24 条失败归为八组，逐条匹配 Verdi 导出的 20 份 FSDB 报告。普通及嵌套拼接与 `x0` 字面量同组，重复拼接与手写 `xx` 同组。改动所读符号的版本在两个实例额外于 9 ns 失败。七个 Verilator 5.054 版本的所读 `logic` 位值与首条失败时刻与 VCS 对应。VNC 从等价组打开包限定引用版的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 本批要求拼接操作数可求出自身宽度。一维位选见批次 1077。算术表达式及完整结构比较继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-union-concat-1076-pjv5si` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1077
+
+- [x] **一维 packed 常量选位。** 按声明范围和方向解析单个位选、固定部分选位以及 `+:`、`-:`。支持包限定名和整型常量下标。两种仿真器都确认本轮部分越界的 `logic`、`bit` 常量赋给四态 union 成员时产生 X。
+- [x] **原生与桌面验收。** 十个 VCS 版本的 22 条失败归为四组，逐条匹配 Verdi 导出的 20 份 FSDB 报告。不同选法与 `x0` 字面量同组。所选位变为 0 时，两个实例在 9 ns 各新增一条失败并拆组。八个 Verilator 5.054 版本的 `logic` 成员值和首条失败时刻与 VCS 对应。VNC 从同组结果打开包限定的 indexed part-select 版本的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 多维选位见批次 1078。算术表达式及完整结构比较仍待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-union-select-1077-YqT6XC` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1078
+
+- [x] **多维 packed 选位。** 支持逐维整数选位、选取整个内维元素以及最后一维操作上的固定或 indexed part-select。按各维自己的升降序及跨度计算结果。外维和内维的等价写法读到 `x0` 时同组，改动实际源位得到 `00` 时独立成组。
+- [x] **原生与桌面验收。** 十个 VCS 版本的 22 条失败归为四组，逐条匹配 Verdi 导出的 20 份 FSDB 报告。九个 Verilator 5.054 版本完成仿真。固定内维部分越界的 `SRC[2][2:1]` 在 VCS 中得到 `x0`，在 Verilator 中得到 `00`。额外 Verilator 用例确认被选内维的有效位为 1 时结果为 `01`。同一 Verilator 组的两条失败均在 9 ns，VNC 从等价组打开包限定选位版本 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 计算值作为动态下标、其他 Verilator 越界形态和算术表达式仍待核查。完整 packed struct 比较见批次 1079。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。最终集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-union-multiselect-1078-45cmfv` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`verilator-grouped.json`、各仿真日志和 `regression-final.log`。
+
+### 长期对齐批次 1079
+
+- [x] **完整 packed struct 比较。** SVA 读取整个包级常量时，按声明顺序和类型归一化全部字段，支持嵌套具名和匿名结构。命名顺序调整、位置式和 `default` 初始化计算得到相同值时同组。改外层 `spare` 或内层 `tag` 后分别读到 `101` 和 `110`，都新增 9 ns 失败且独立成组。
+- [x] **原生与桌面验收。** 七个 VCS 版本的 18 条失败归为六组，逐条匹配 Verdi 导出的 14 份 FSDB 报告。七个 Verilator 5.054 版本的整个结构值和首条失败时刻一致。VNC 从等价组打开包限定的匿名结构用例 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 本批覆盖可求值的 packed 向量字段与嵌套 struct。同布局结构常量的整体引用见批次 1080。带 union 的整体值和字段类型默认赋值仍需核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-whole-struct-1079-nC3RZp` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1080
+
+- [x] **完整结构常量引用。** 同布局 packed struct 常量支持同包或跨包的多级复制。归组逐层核对字段顺序、类型和结构有符号性，可将引用和等价直接初始化放入同一组。
+- [x] **原生与桌面验收。** 七个 VCS 版本的 18 条失败归为六组，逐条匹配 Verdi 导出的 14 份 FSDB 报告。改动引用链上的外层字段或嵌套字段，分别读到 `101` 和 `110` 并新增 9 ns 失败。七个 Verilator 5.054 版本的结构值和首条失败时刻一致。VNC 从等价组打开跨包限定候选的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 不同布局之间的位重解释、带 union 的整体值及字段类型默认赋值继续核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-struct-reference-1080-BTQXtE` 的 `before.json`、`grouped.json`、`verdi/verified.json`、`desktop/verified.json`、各仿真日志和 `regression.log`。
+
+### 长期对齐批次 1081
+
+- [x] **带 union 的完整 packed 常量比较。** 比较无标签 packed union 的共享位值、成员类型和布局，支持嵌套在 packed struct 中的 union 及同布局常量复制。VCS 探针确认四态外层结构保留共享位的 X，整个结构为二态时把 X 转为 0。
+- [x] **原生与桌面验收。** 九个 VCS 版本的 26 条断言失败归为 12 组，逐条匹配 Verdi 导出的 18 份 FSDB 报告。九个 Verilator 5.054 版本的整体常量值和首条失败时刻与 VCS 一致。VNC 从等价组打开包限定候选的 `observer.sv` 第 5 行。
+- [ ] **覆盖边界。** 本批核查等宽 packed 向量成员。不同布局的位重解释及字段类型默认赋值待核查。原生 DUTRCA 对照仍受 `VERDI-APEX-RT` 许可证限制。
+
+类型检查、构建和空白检查通过。集中回归覆盖 OpenTitan 和 Nova，142 项通过、0 项失败、497 项按夹具配置跳过。证据见 `/tmp/ww-regression-sva-whole-union-1081-Yq8jgs` 的 `grouped.json`、`verdi/verified.json`、`desktop/verified.json`、`state-probes/`、各仿真日志和 `regression.log`。

@@ -312,7 +312,7 @@ function standaloneAssertion(lines: string[]) {
   if (assertion && !clean.slice(assertion.end).trim()) return assertion;
 }
 
-function parenthesizedArguments(expression: string, start: number) {
+function parenthesizedArguments(expression: string, start: number, separator = ",") {
   const opening = /\s*\(/y;
   opening.lastIndex = start;
   if (!opening.exec(expression)) return;
@@ -329,7 +329,7 @@ function parenthesizedArguments(expression: string, start: number) {
         args.push(expression.slice(offset, index).trim());
         return { args, end: index + 1 };
       }
-    } else if (token === "," && stack.length === 1) {
+    } else if (token === separator && stack.length === 1) {
       args.push(expression.slice(offset, index).trim());
       offset = index + 1;
     }
@@ -811,8 +811,19 @@ type SvaVisibility = {
   imports: Map<string, SvaImport[]>;
   unitImports?: SvaImport[];
 };
-type SvaContext = { scope: string[]; line: number; visibility: SvaVisibility; instancePath?: string[] };
-type SvaDefinition = SvaContext & { kind: string; header: string; body: string; formals?: SvaFormal[] };
+type SvaContext = {
+  scope: string[]; line: number; visibility: SvaVisibility; instancePath?: string[];
+  constantShadowed?: (name: string, offset: number) => boolean;
+};
+type SvaDefinition = SvaContext & {
+  kind: string; header: string; body: string; formals?: SvaFormal[]; dataType?: string;
+  aggregate?: SvaPackedAggregate;
+};
+type SvaPackedAggregate = {
+  kind: "struct" | "union";
+  signed: boolean;
+  fields: ReadonlyMap<string, string | SvaPackedAggregate>;
+};
 type SvaPackage = { imports: SvaImport[]; exports: SvaImport[]; referenced: Set<string> };
 type SvaIndexRange = [number, number];
 type SvaRangeExpressions = [string, string][];
@@ -824,6 +835,7 @@ type SvaGenerate = {
 type SvaConstant = { name: string; expression: string };
 type SvaModuleConstants = { parameters: SvaConstant[] | undefined; locals: SvaConstant[] };
 type SvaDesign = {
+  compiler?: HdlSourceCompiler;
   definitions: Map<string, SvaDefinition | null>;
   bindings: Map<string, SvaPackage>;
   instances: Map<string, SvaInstance | null>;
@@ -841,7 +853,351 @@ const svaDesign = (): SvaDesign => ({
   generates: new Map(), localCheckers: new Map(), constants: new Map(),
   parameterOverrides: new Map(), unresolvedOverrides: false,
 });
-const svaReference = /"(?:[^"\\]|\\.)*"|\\\S+|(?<![\w$])(?:(?<packageName>[A-Za-z_][\w$]*) :: |(?<instancePath>(?:(?:\$root|[A-Za-z_][\w$]*(?: \[ (?:- )?\d{1,9} \])*) \. )+))?(?<member>[A-Za-z_][\w$]*)/g;
+const svaReference = /"(?:[^"\\]|\\.)*"|\\\S+|' (?:[sS]?[bBoOdDhH] ?[\da-fA-F_xXzZ?]+|[01xXzZ])|(?<![\w$])(?:(?<packageName>[A-Za-z_][\w$]*) :: |(?<instancePath>(?:(?:\$root|[A-Za-z_][\w$]*(?: \[ (?:- )?\d{1,9} \])*) \. )+))?(?<member>[A-Za-z_][\w$]*)/g;
+
+const svaIntegralType = String.raw`(?:bit|logic|reg|byte|shortint|int|longint|integer|time)(?: signed| unsigned)?(?: \[ [^\]]+ \])*`;
+const svaIntegralDeclaration = new RegExp(
+  String.raw`^(?:(?:input|output|inout|ref|const|var|automatic|static) )*(?:(?<type>${svaIntegralType}) )?(?<declarators>[A-Za-z_].*)$`,
+);
+const svaNamedTypeDeclaration = /^(?!(?:class|interface|struct|union|enum|type) )(?<type>(?:[A-Za-z_][\w$]* :: )?[A-Za-z_][\w$]*(?: \[ [^\]]+ \])*) (?<declarators>[A-Za-z_].*)$/;
+const svaDeclarator = /^(?<name>[A-Za-z_][\w$]*)(?<dimensions>(?: \[ [^\]]+ \])*)(?: = (?<initializer>.+))?$/;
+
+function svaDeclarators(list: string) {
+  const group = parenthesizedArguments("( " + list + " )", 0);
+  if (!group || group.end !== list.length + 4) return;
+  const items = group.args.map(part => svaDeclarator.exec(part)?.groups);
+  if (items.every((item): item is Record<string, string> => item !== undefined)) return items;
+}
+
+function svaDataDeclaration(text: string) {
+  for (const pattern of [svaIntegralDeclaration, svaNamedTypeDeclaration]) {
+    const declaration = pattern.exec(text)?.groups;
+    const items = declaration && svaDeclarators(declaration.declarators);
+    if (items) return { type: declaration.type, items };
+  }
+}
+
+function svaEnumTypedef(declaration: string) {
+  const match = /^enum(?: (?<base>[^{}]+?))? \{ (?<members>.+) \} (?<alias>[A-Za-z_][\w$]*)$/.exec(declaration)?.groups;
+  if (!match) return;
+  const members = svaDeclarators(match.members);
+  if (!members?.length) return;
+  const values: { name: string; value: string }[] = [];
+  const append = (name: string, initializer?: string) => {
+    const previous = values.at(-1);
+    const value = initializer ?? (!previous ? "0" :
+      /^\d+$/.test(previous.value) ? String(BigInt(previous.value) + 1n) : previous.name + " + 1");
+    values.push({ name, value });
+  };
+  for (const { name, initializer, dimensions } of members) {
+    if (!dimensions) {
+      append(name, initializer);
+      continue;
+    }
+    const bounds = /^ \[ (\d[\d_]*)(?: : (\d[\d_]*))? \]$/.exec(dimensions);
+    if (!bounds) return;
+    const left = BigInt(bounds[1].replaceAll("_", ""));
+    const first = bounds[2] === undefined ? 0n : left;
+    const last = bounds[2] === undefined ? left - 1n : BigInt(bounds[2].replaceAll("_", ""));
+    if (last < 0n) return;
+    const step = first <= last ? 1n : -1n;
+    const count = (last - first) * step + 1n;
+    // The source index is built eagerly. Bound generated entries independently
+    // of the number of characters needed to spell the range.
+    if (count + BigInt(values.length) > 4096n) return;
+    for (let index = first; index !== last + step; index += step)
+      append(name + index, index === first ? initializer : undefined);
+  }
+  return { alias: match.alias, base: match.base ?? "int", values };
+}
+
+function svaDeclarationEnd(source: string, start: number) {
+  const stack: string[] = [];
+  for (let offset = start; offset < source.length; offset++) {
+    const token = source[offset];
+    if (token === ";" && !stack.length) return offset;
+    const close = delimiters.get(token);
+    if (close) stack.push(close);
+    else if (closingDelimiters.has(token) && stack.pop() !== token) return;
+  }
+}
+
+function svaPackedAggregate(declaration: string, depth = 0): {
+  header: string; aggregate: SvaPackedAggregate; declarators: Record<string, string>[];
+} | undefined {
+  if (depth > 32) return;
+  const match = /^(struct|union) packed(?: (signed|unsigned))? \{ (.+) ; \} (.+)$/.exec(declaration);
+  if (!match) return;
+  const [, kind, sign, body, names] = match;
+  const statements = parenthesizedArguments("( " + body + " )", 0, ";");
+  const declarators = svaDeclarators(names);
+  if (!statements || statements.end !== body.length + 4 || !declarators?.length) return;
+  const fields = new Map<string, string | SvaPackedAggregate>();
+  for (const statement of statements.args) {
+    const nested = svaPackedAggregate(statement, depth + 1);
+    const declaration = nested ? undefined : svaDataDeclaration(statement);
+    const type = nested?.aggregate ?? declaration?.type;
+    const items = nested?.declarators ?? declaration?.items;
+    if (!type || !items?.length) return;
+    for (const { name, dimensions, initializer } of items) {
+      if (dimensions || initializer !== undefined || fields.has(name)) return;
+      fields.set(name, type);
+    }
+  }
+  return { header: kind + " packed " + (sign ?? "unsigned"),
+    aggregate: { kind: kind === "union" ? "union" : "struct", signed: sign === "signed", fields }, declarators };
+}
+
+function svaStructFieldValues(initializer: string, fields: SvaPackedAggregate["fields"],
+  evaluateRepeat: (expression: string) => number | undefined,
+) {
+  if (!initializer.startsWith("' { ") || !initializer.endsWith(" }")) return;
+  const pattern = initializer.slice(4, -2);
+  const repeated = /^([A-Za-z_0-9$ ()+*/%:-]+) \{ (.+) \}$/.exec(pattern);
+  if (repeated) {
+    const entries = parenthesizedArguments("( " + repeated[2] + " )", 0);
+    const literal = /^\d[\d_]*$/.test(repeated[1]) ? Number(repeated[1].replaceAll("_", "")) : undefined;
+    const count = literal ?? evaluateRepeat(repeated[1]);
+    const items = entries?.args;
+    if (!count || !items?.length || entries.end !== repeated[2].length + 4 || items.some(item => !item) ||
+        count !== fields.size / items.length) return;
+    return new Map([...fields.keys()].map((name, index) => [name, items[index % items.length]]));
+  }
+  const entries = parenthesizedArguments("( " + pattern + " )", 0);
+  if (!entries || entries.end !== pattern.length + 4) return;
+  const keyed = entries.args.map(entry => /^([A-Za-z_][\w$]*) : (.+)$/.exec(entry));
+  if (keyed.every(item => !item)) {
+    if (entries.args.length !== fields.size || entries.args.some(entry => !entry)) return;
+    return new Map([...fields.keys()].map((name, index) => [name, entries.args[index]]));
+  }
+  const values = new Map<string, string>();
+  for (const item of keyed) {
+    if (!item || values.has(item[1]) || (item[1] !== "default" && !fields.has(item[1]))) return;
+    values.set(item[1], item[2]);
+  }
+  return new Map([...fields.keys()].map(name => [name, values.get(name) ?? values.get("default")]));
+}
+
+const svaLiteralDigitWidths: Partial<Record<string, number>> = { b: 1, o: 3, h: 4 };
+
+function svaPackedVector(type: string, evaluateBound: (expression: string) => number | undefined) {
+  const member = /^(bit|logic|reg)(?: (signed|unsigned))?((?: \[ [^\]]+ \])*)$/.exec(type);
+  if (!member) return;
+  const [, base, sign, dimensions] = member;
+  let width = 1;
+  let packed = "";
+  const ranges: [number, number][] = [];
+  for (const range of dimensions.matchAll(/ \[ ([^\]]+) \]/g)) {
+    const bounds = range[1].split(" : ");
+    if (bounds.length !== 2) return;
+    const left = evaluateBound(bounds[0]);
+    const right = evaluateBound(bounds[1]);
+    if (left === undefined || right === undefined) return;
+    width *= Math.abs(left - right) + 1;
+    if (!Number.isSafeInteger(width) || width > 8192) return;
+    ranges.push([left, right]);
+    packed += " [ " + svaTokens(String(left)) + " : " + svaTokens(String(right)) + " ]";
+  }
+  return { base, width, ranges, signed: sign === "signed", type: base + (sign ? " " + sign : "") + packed };
+}
+
+function svaPackedSelection(bits: string, [left, right]: [number, number], select: string,
+  stride: number, evaluate: (expression: string) => number | undefined, allowPart: boolean,
+  verilatorInnerDimension: boolean,
+) {
+  const range = /^(.*?) (\+:|-:|:) (.+)$/.exec(select);
+  if (range && !allowPart) return;
+  const index = evaluate(range?.[1] ?? select);
+  const bound = range && evaluate(range[3]);
+  if (index === undefined || range && bound === undefined) return;
+  const descending = left >= right;
+  let first = index;
+  let last = bound ?? index;
+  if (range && range[2] !== ":") {
+    if (!bound || bound < 0 || bound > 8192) return;
+    const low = range[2] === "+:" ? index : index - bound + 1;
+    const high = low + bound - 1;
+    [first, last] = descending ? [high, low] : [low, high];
+  }
+  const step = descending ? -1 : 1;
+  const width = (last - first) * step + 1;
+  if (width < 1 || width * stride > 8192) return;
+  const firstIndex = (first - left) * step;
+  // Verilator 5.054 folds a partially out-of-range fixed inner slice with
+  // zero padding after selecting the outer element.
+  const overlaps = firstIndex < bits.length / stride && firstIndex + width > 0;
+  const fill = verilatorInnerDimension && range?.[2] === ":" && overlaps ? "0" : "x";
+  let selected = "";
+  for (let offset = 0; offset < width; offset++) {
+    const start = (firstIndex + offset) * stride;
+    selected += start < 0 || start >= bits.length ? fill.repeat(stride) : bits.slice(start, start + stride);
+  }
+  return selected;
+}
+
+function svaPackedLiteral(value: string, member: { base: string; width: number; signed: boolean }, coerceTwoState: boolean) {
+  const { width } = member;
+  const unbased = /^' ([01xXzZ])$/.exec(value);
+  const based = /^(\d[\d_]*) ' ([sS]?)([bBoOdDhH]) ?([0-9a-fA-F_xXzZ?]+)$/.exec(value);
+  if (!unbased && !based) return;
+  let bits: string;
+  if (unbased) {
+    bits = unbased[1].toLowerCase().repeat(width);
+  } else {
+    const [, size, signed, base, raw] = based!;
+    const literalWidth = Number(size.replaceAll("_", ""));
+    const digits = raw.toLowerCase().replaceAll("_", "").replaceAll("?", "z");
+    const radix = base.toLowerCase();
+    if (!literalWidth || literalWidth > 8192 || !digits || digits.length > 8192) return;
+    const digitWidth = svaLiteralDigitWidths[radix];
+    if (digitWidth) {
+      const chunks = [];
+      for (const digit of digits) {
+        if (digit === "x" || digit === "z") chunks.push(digit.repeat(digitWidth));
+        else {
+          const number = Number.parseInt(digit, 1 << digitWidth);
+          if (!Number.isInteger(number)) return;
+          chunks.push(number.toString(2).padStart(digitWidth, "0"));
+        }
+      }
+      bits = chunks.join("");
+    } else if (/^\d+$/.test(digits)) {
+      bits = BigInt(digits).toString(2);
+    } else if (/^[xz]$/.test(digits)) {
+      bits = digits;
+    } else return;
+    const padding = /^[xz]/.test(digits) ? digits[0] : "0";
+    const literal = bits.slice(-literalWidth).padStart(literalWidth, padding);
+    bits = literal.slice(-width).padStart(width, signed ? literal[0] : "0");
+  }
+  if (coerceTwoState && member.base === "bit") bits = bits.replace(/[xz]/g, "0");
+  return width + " ' " + (member.signed ? "s" : "") + "b" + bits;
+}
+
+function svaFunctionConstantShadows(header: string, body: string) {
+  type Block = {
+    first: number; last: number; names: Set<string>; parent?: Block;
+  };
+  const portStart = header.indexOf("(");
+  const ports = portStart < 0 ? [] : parenthesizedArguments(header, portStart)?.args;
+  if (!ports || /[\\\x60]/.test(body)) return;
+  const root: Block = { first: 0, last: body.length, names: new Set() };
+  const blocks = [root];
+  const addDeclaration = (text: string, block: Block) => {
+    if (!text) return true;
+    const list = svaIntegralDeclaration.exec(text.replace(/^(?:localparam|parameter) /, ""))?.groups?.declarators;
+    const declarations = list && svaDeclarators(list);
+    if (!declarations) return false;
+    for (const { name } of declarations) block.names.add(name);
+    return true;
+  };
+  if (!ports.every(port => addDeclaration(port, root))) return;
+  const tokens = [...body.matchAll(/"(?:[^"\\]|\\.)*"|\S+/g)];
+  let cursor = 0;
+  const token = () => tokens[cursor]?.[0];
+  const position = () => tokens[cursor]?.index ?? body.length;
+  const consume = (keyword: string) => {
+    if (token() !== keyword) return false;
+    cursor++;
+    return true;
+  };
+  const readThrough = (end: string) => {
+    const first = position();
+    const stack: string[] = [];
+    let conditionals = 0;
+    while (cursor < tokens.length) {
+      const current = token()!;
+      const offset = position();
+      cursor++;
+      if (!stack.length) {
+        if (current === end && !conditionals) return body.slice(first, offset).trimEnd();
+        if (end === ":") {
+          if (current === "?") conditionals++;
+          if (current === ":" && conditionals) conditionals--;
+        }
+      }
+      const close = delimiters.get(current);
+      if (close) stack.push(close);
+      else if (closingDelimiters.has(current) && stack.pop() !== current) return;
+    }
+  };
+  const childScope = (parent: Block) => {
+    const child = { first: position(), last: body.length, parent, names: new Set<string>() };
+    blocks.push(child);
+    return child;
+  };
+  const readStatement = (scope: Block, depth: number, allowDeclaration: boolean): boolean => {
+    if (depth > 128) return false;
+    const readNested = (nested: Block, declare = false) => readStatement(nested, depth + 1, declare);
+    if (consume("begin")) {
+      const child = childScope(scope);
+      const label = consume(":") ? token() : undefined;
+      if (label) {
+        child.names.add(label);
+        cursor++;
+      }
+      while (cursor < tokens.length && token() !== "end") {
+        if (!readNested(child, true)) return false;
+      }
+      if (!consume("end")) return false;
+      if (consume(":") && (!label || !consume(label))) return false;
+      child.last = position();
+      return true;
+    }
+    if (/^(?:unique0?|priority)$/.test(token() ?? "")) {
+      cursor++;
+      if (!/^(?:if|case[xz]?)$/.test(token() ?? "")) return false;
+    }
+    if (/^case[xz]?$/.test(token() ?? "")) {
+      const caseKind = token();
+      cursor++;
+      if (!consume("(") || !readThrough(")") || token() === "matches") return false;
+      if (caseKind === "case") consume("inside");
+      while (!consume("endcase")) {
+        if (consume("default")) consume(":");
+        else if (!readThrough(":")) return false;
+        if (!readNested(scope)) return false;
+      }
+      return true;
+    }
+    if (consume("for")) {
+      if (!consume("(")) return false;
+      const loop = childScope(scope);
+      const initializer = readThrough(";");
+      if (initializer === undefined || readThrough(";") === undefined || readThrough(")") === undefined) return false;
+      if (initializer) {
+        const declaration = svaIntegralDeclaration.exec(initializer)?.groups;
+        const declarators = declaration && svaDeclarators(declaration.declarators);
+        if (!declarators?.every(item => item.initializer !== undefined)) return false;
+        if (declaration.type) {
+          for (const { name } of declarators) loop.names.add(name);
+        }
+      }
+      if (!readNested(loop)) return false;
+      loop.last = position();
+      return true;
+    }
+    const conditional = consume("if");
+    if (conditional || consume("while") || consume("repeat")) {
+      if (!consume("(") || !readThrough(")") || !readNested(scope)) return false;
+      return !conditional || !consume("else") || readNested(scope);
+    }
+    const statement = readThrough(";");
+    return statement !== undefined && (!statement ||
+      /^(?:return\b|break$|continue$|(?:\+\+|--) |[A-Za-z_][\w$]* (?:=|<=|\+\+|--|[+*/%&|^-]=)(?: |$))/.test(statement) ||
+      allowDeclaration && addDeclaration(statement, scope));
+  };
+  // Unknown statements may introduce declarations with their own scope.
+  while (cursor < tokens.length) if (!readStatement(root, 0, true)) return;
+  return (name: string, offset: number) => {
+    let current = blocks.findLast(entry => offset >= entry.first && offset < entry.last);
+    while (current) {
+      if (current.names.has(name)) return true;
+      current = current.parent;
+    }
+    return false;
+  };
+}
 
 const bindTargetPath = String.raw`(?:\$root|[A-Za-z_][\w$]*)(?:\s*\[\s*-?\d{1,9}\s*\])*(?:\s*\.\s*[A-Za-z_][\w$]*(?:\s*\[\s*-?\d{1,9}\s*\])*)*`;
 const svaInstanceStart = new RegExp(
@@ -1047,7 +1403,7 @@ function namedAssertionProperties(
     }
     return bindings;
   };
-  if (scopes && /\b(?:endproperty|endsequence|endfunction|import|export)\b/.test(source)) {
+  if (scopes && /\b(?:endproperty|endsequence|endfunction|import|export|package)\b/.test(source)) {
     const clean = maskHdlTrivia(source);
     if (/\b(?:import|export)\b/.test(clean)) {
       let start = 0;
@@ -1076,6 +1432,67 @@ function namedAssertionProperties(
           }
         }
         visibility.imports.set(id, entries);
+      }
+    }
+    if (/\bpackage\b/.test(clean)) {
+      let start = 0;
+      let line = 1;
+      let previousEnd = 0;
+      for (const match of clean.matchAll(/^[ \t]*(localparam|parameter|typedef)\s+/gm)) {
+        if (match.index < previousEnd) continue;
+        line += clean.slice(start, match.index).split("\n").length - 1;
+        start = match.index;
+        const scope = scopes(line);
+        if (!scope?.[0].startsWith("package ") || !scopes.packageItem(line)) continue;
+        const declarationStart = start + match[0].length;
+        const end = svaDeclarationEnd(clean, declarationStart);
+        if (end === undefined) continue;
+        previousEnd = end;
+        const declaration = svaTokens(source.slice(declarationStart, end));
+        const alias = match[1] === "typedef";
+        const saveDefinition = (name: string, kind: "type" | "constant", header: string, body: string, dataType?: string,
+          aggregate?: SvaPackedAggregate) => {
+          const id = JSON.stringify([scope, name]);
+          design.definitions.set(id, design.definitions.has(id) ? null : {
+            kind, scope, line, visibility, header, body, dataType, aggregate, constantShadowed: () => false,
+          });
+        };
+        if (alias && declaration.startsWith("enum ")) {
+          const enumeration = svaEnumTypedef(declaration);
+          if (!enumeration) continue;
+          const { alias: type, base, values } = enumeration;
+          const header = "enum " + type;
+          saveDefinition(type, "type", header, "", base);
+          for (const { name, value } of values) saveDefinition(name, "constant", header, value, base);
+          continue;
+        }
+        if (/^(?:struct|union) /.test(declaration)) {
+          const structure = svaPackedAggregate(declaration);
+          if (!structure) continue;
+          const layout = JSON.stringify(structure.aggregate, (_key, value) => value instanceof Map ? [...value] : value);
+          if (alias) {
+            const [declarator] = structure.declarators;
+            if (structure.declarators.length === 1 && !declarator.dimensions && declarator.initializer === undefined)
+              saveDefinition(declarator.name, "type", structure.header, layout, undefined, structure.aggregate);
+          } else {
+            for (const { name, dimensions, initializer } of structure.declarators) {
+              if (!dimensions && initializer !== undefined)
+                saveDefinition(name, "constant", [match[1], structure.header, layout].join(" "),
+                  initializer, undefined, structure.aggregate);
+            }
+          }
+          continue;
+        }
+        const data = svaDataDeclaration(declaration);
+        if (!data) continue;
+        const { type, items } = data;
+        if (alias
+          ? !type || items.length !== 1 || items[0].initializer !== undefined
+          : !items.every(item => item.initializer !== undefined)) continue;
+        for (const item of items) {
+          saveDefinition(item.name, alias ? "type" : "constant",
+            [match[1], item.dimensions].join(" ").trim(), item.initializer ?? "", type);
+        }
       }
     }
     const declaration = /^[ \t]*(property|sequence)\s+([A-Za-z_][\w$]*)\s*(\([^;]*\))?\s*;([\s\S]*?)\bend\1\b/gm;
@@ -1112,7 +1529,7 @@ function namedAssertionProperties(
       if (!bindings && indexInstances)
         design.definitions.set(id, design.definitions.has(id) ? null : definition);
     }
-    const functions = /^[ \t]*function\s+(?:(?:automatic|static)\s+)?(?:bit|logic|byte|shortint|int|longint|integer)(?:\s+(?:signed|unsigned))?\s+([A-Za-z_][\w$]*)\s*\([^;]*\)\s*;([\s\S]*?)\bendfunction\b/gm;
+    const functions = /^[ \t]*function\s+(?:(?:automatic|static)\s+)?(?:bit|logic|reg|byte|shortint|int|longint|integer)\b(?:\s+(?:signed|unsigned)\b)?(?:\s*\[[^\];]+\])*\s*([A-Za-z_][\w$]*)\s*(?:\([^;]*\))?\s*;([\s\S]*?)\bendfunction\b/gm;
     previous = 0;
     line = 1;
     for (const match of clean.matchAll(functions)) {
@@ -1122,10 +1539,11 @@ function namedAssertionProperties(
       if (!scope || /^\s*\x60/m.test(match[2])) continue;
       const id = JSON.stringify([scope, match[1]]);
       const start = match.index + match[0].indexOf(";") + 1;
+      const header = svaTokens(source.slice(match.index, start));
+      const body = svaTokens(source.slice(start, start + match[2].length));
       const definition: SvaDefinition = {
-        kind: "function", scope, line, visibility,
-        header: svaTokens(source.slice(match.index, start)),
-        body: svaTokens(source.slice(start, start + match[2].length)),
+        kind: "function", scope, line, visibility, header, body,
+        constantShadowed: scope[0].startsWith("package ") ? svaFunctionConstantShadows(header, body) : undefined,
       };
       const inPackage = scope[0].startsWith("package ");
       const definitions = inPackage ? design.definitions : visibility.definitions;
@@ -1228,7 +1646,7 @@ function namedAssertionProperties(
     if (matches.size > 1) return null;
     return [...matches][0];
   };
-  const find = (name: string, { scope, line, visibility }: SvaContext, invocation: boolean) => {
+  const find = (name: string, { scope, line, visibility }: SvaContext, wildcardKind?: "any" | "constant" | "type") => {
     for (let depth = scope.length; depth >= 0; depth--) {
       const parent = scope.slice(0, depth);
       const id = JSON.stringify([parent, name]);
@@ -1238,9 +1656,10 @@ function namedAssertionProperties(
         ? visibility.unitImports : visibility.imports.get(JSON.stringify(parent))?.filter(entry => entry.line <= line);
       const explicit = new Set(imports?.filter(entry => entry.member === name).map(entry => entry.packageName));
       if (explicit.size) return explicit.size === 1 ? fromPackage([...explicit][0], name) ?? undefined : undefined;
-      if (!invocation) continue;
+      if (!wildcardKind) continue;
       const wildcard = new Set(imports?.filter(entry => entry.member === "*").map(entry => entry.packageName));
-      const matches = [...wildcard].map(packageName => fromPackage(packageName, name)).filter(entry => entry !== undefined);
+      const matches = [...wildcard].map(packageName => fromPackage(packageName, name))
+        .filter(entry => entry !== undefined && (wildcardKind === "any" || !entry || entry.kind === wildcardKind));
       if (matches.length) return matches.length === 1 ? matches[0] ?? undefined : undefined;
     }
   };
@@ -1380,16 +1799,297 @@ function namedAssertionProperties(
     const definition = design.definitions.get(JSON.stringify([target, member]));
     if (definition) return { definition, identity: [absoluteRoot, components, signatures], instancePath: undefined };
   };
-  const resolveInvocation = (expression: string, identifier: RegExpMatchArray, context: SvaContext) => {
+  const dataTypeDefinition = (dataType: string, context: SvaContext) => {
+    const alias = /^(?:([A-Za-z_][\w$]*) :: )?([A-Za-z_][\w$]*)$/.exec(dataType);
+    if (!alias) return;
+    const target = alias[1] ? fromPackage(alias[1], alias[2]) : find(alias[2], context, "type");
+    if (target?.kind === "type") return target;
+  };
+  const resolveAggregate = (dataType: string | undefined, context: SvaContext) => {
+    const visited = new Set<SvaDefinition>();
+    while (dataType && visited.size < 16) {
+      const target = dataTypeDefinition(dataType, context);
+      if (!target || visited.has(target)) return;
+      if (target.aggregate) return target;
+      visited.add(target);
+      dataType = target.dataType;
+      context = target;
+    }
+  };
+  const packedInteger = (expression: string, context: SvaContext, active = new Set<SvaDefinition>()): number | undefined => {
+    if (active.size >= 16) return;
+    const values = new Map<string, number>();
+    let normalized = "";
+    let start = 0;
+    for (const reference of expression.matchAll(svaReference)) {
+      const { packageName, instancePath, member } = reference.groups!;
+      if (!member || instancePath) return;
+      const definition = packageName ? fromPackage(packageName, member) : find(member, context, "constant");
+      // A signed 32-bit declaration uses the same arithmetic bounds as svaInteger.
+      if (definition?.kind !== "constant" || !/^(?:localparam|parameter)$/.test(definition.header) ||
+          !/^(?:int|integer)(?: signed)?$/.test(definition.dataType ?? "") || active.has(definition)) return;
+      active.add(definition);
+      const value = packedInteger(definition.body, definition, active);
+      active.delete(definition);
+      if (value === undefined) return;
+      const symbol = "count" + values.size;
+      values.set(symbol, value);
+      normalized += expression.slice(start, reference.index) + symbol;
+      start = reference.index! + reference[0].length;
+    }
+    return svaInteger(normalized + expression.slice(start), values);
+  };
+  const packedVectorType = (type: string, context: SvaContext) => {
+    const visited = new Set<SvaDefinition>();
+    let base = type;
+    while (visited.size < 16) {
+      const alias = dataTypeDefinition(base, context);
+      if (!alias?.dataType || visited.has(alias)) break;
+      visited.add(alias);
+      base = alias.dataType;
+      context = alias;
+    }
+    return { base, layout: svaPackedVector(base, expression => packedInteger(expression, context)) };
+  };
+  const coerceTwoState = design.compiler !== "verilator";
+  const packedInitializer = (expression: string, context: SvaContext,
+    active = new Set<SvaDefinition>(), depth = 0,
+  ): string | undefined => {
+    if (depth >= 32) return;
+    const reference = /^(?:([A-Za-z_][\w$]*) :: )?([A-Za-z_][\w$]*)((?: \[ [^\]]+ \])*)$/.exec(expression);
+    if (!reference) {
+      if (expression.startsWith("{ ") && expression.endsWith(" }")) {
+        const body = expression.slice(2, -2);
+        const replication = /^([A-Za-z_0-9$ ()+*/%:-]+) \{ (.+) \}$/.exec(body);
+        const operands = replication ? replication[2] : body;
+        const count = replication ? packedInteger(replication[1], context) : 1;
+        if (count === undefined || count < 0) return;
+        const group = parenthesizedArguments("( " + operands + " )", 0);
+        if (group?.end !== operands.length + 4) return;
+        const chunks: string[] = [];
+        let length = 0;
+        for (const item of group.args) {
+          const operand = packedInitializer(item, context, active, depth + 1);
+          if (operand === "0 ' b") continue;
+          const size = operand && /^(\d[\d_]*) ' [sS]?[bBoOdDhH]/.exec(operand)?.[1];
+          const width = size ? Number(size.replaceAll("_", "")) : 0;
+          if (!operand || !width || width > 8192) return;
+          const literal = svaPackedLiteral(operand, { base: "logic", width, signed: false }, false);
+          if (!literal) return;
+          chunks.push(literal.slice(-width));
+          length += width;
+          if (length > 8192 || length * count > 8192) return;
+        }
+        if (!length || !count) return "0 ' b";
+        return (length * count) + " ' b" + chunks.join("").repeat(count);
+      }
+      const cast = /^(.+?) ' (?=\()/.exec(expression);
+      if (!cast && !expression.startsWith("(")) return expression;
+      const group = parenthesizedArguments(expression, cast?.[0].length ?? 0);
+      if (group?.end !== expression.length || group.args.length !== 1) return;
+      const operand = packedInitializer(group.args[0], context, active, depth + 1);
+      if (!operand || !cast) return operand;
+      const target = cast[1];
+      const sizedOperand = /^(\d[\d_]*) ' ([sS]?)[bBoOdDhH]/.exec(operand);
+      let layout: { base: string; width: number; signed: boolean } | undefined;
+      if (target === "signed" || target === "unsigned") {
+        const width = sizedOperand && Number(sizedOperand[1].replaceAll("_", ""));
+        if (width && width <= 8192) layout = { base: "logic", width, signed: target === "signed" };
+      } else {
+        layout = packedVectorType(target, context).layout;
+        if (!layout) {
+          const width = packedInteger(target, context);
+          if (width && width > 0 && width <= 8192)
+            layout = { base: "logic", width, signed: Boolean(sizedOperand?.[2]) };
+        }
+      }
+      if (layout) return svaPackedLiteral(operand, layout, coerceTwoState);
+      return;
+    }
+    const definition = reference[1] ? fromPackage(reference[1], reference[2]) : find(reference[2], context, "constant");
+    if (definition?.kind !== "constant" || !/^(?:parameter|localparam)$/.test(definition.header) ||
+        !definition.dataType || active.size >= 16 || active.has(definition)) return;
+    const { layout } = packedVectorType(definition.dataType, definition);
+    if (!layout) return;
+    active.add(definition);
+    const initializer = packedInitializer(definition.body, definition, active, depth + 1);
+    active.delete(definition);
+    if (initializer === undefined) return;
+    const literal = svaPackedLiteral(initializer, layout, coerceTwoState);
+    if (!reference[3]) return literal;
+    const selects = [...reference[3].matchAll(/ \[ ([^\]]+) \]/g)];
+    if (!literal || selects.length > layout.ranges.length) return;
+    let bits = literal.slice(-layout.width);
+    let stride = layout.width;
+    for (const [dimension, select] of selects.entries()) {
+      const range = layout.ranges[dimension];
+      stride /= Math.abs(range[0] - range[1]) + 1;
+      const result = svaPackedSelection(bits, range, select[1], stride,
+        subscript => packedInteger(subscript, context), dimension === selects.length - 1,
+        design.compiler === "verilator" && dimension > 0);
+      if (!result) return;
+      bits = result;
+    }
+    return bits.length + " ' b" + bits;
+  };
+  const projectStruct = (constant: SvaDefinition, fields: string[]) => {
+    let type: string | SvaPackedAggregate | undefined = constant.aggregate ?? constant.dataType;
+    let context: SvaContext = constant;
+    let value = constant.body;
+    for (const field of fields) {
+      const structure = typeof type === "string" ? resolveAggregate(type, context) : undefined;
+      const aggregate = typeof type === "string" ? structure?.aggregate : type;
+      if (!aggregate) return;
+      type = aggregate.fields.get(field);
+      if (!type) return;
+      if (aggregate.kind === "union") {
+        if (typeof type !== "string") return;
+        context = structure ?? context;
+        const { base, layout } = packedVectorType(type, context);
+        const initializer = packedInitializer(value, constant);
+        // Verilator can preserve unknown digits when folding reads of a bit
+        // member. Keep them distinct from known zero in that compilation.
+        const normalized = layout && initializer !== undefined
+          ? svaPackedLiteral(initializer, layout, coerceTwoState) : undefined;
+        if (normalized !== undefined) {
+          value = normalized;
+          if (layout && type === base) type = layout.type;
+        } else if (!/^\d+ ' [bBoOdDhH] ?[0-9a-fA-F_]+$/.test(value)) return;
+        continue;
+      }
+      const initializer = svaStructFieldValues(value, aggregate.fields,
+        expression => packedInteger(expression, constant))?.get(field);
+      if (!initializer) return;
+      value = initializer;
+      if (structure) context = structure;
+    }
+    if (typeof type === "string") return { type, value, structure: context };
+  };
+  const packedUnionLayout = (aggregate: SvaPackedAggregate, context: SvaContext) => {
+    const fields = [];
+    let width: number | undefined;
+    let base = "bit";
+    for (const [name, field] of aggregate.fields) {
+      const layout = typeof field === "string" ? packedVectorType(field, context).layout : undefined;
+      if (!layout || (width !== undefined && width !== layout.width)) return;
+      width = layout.width;
+      if (layout.base !== "bit") base = "logic";
+      fields.push([name, layout.type]);
+    }
+    if (width !== undefined) return { width, base, signed: aggregate.signed, fields };
+  };
+  const packedAggregateLayout = (type: string | SvaPackedAggregate | undefined, context: SvaContext, depth = 0):
+    { key: unknown[]; twoState: boolean } | undefined => {
+    if (!type || depth >= 16) return;
+    const declaration = typeof type === "string" ? resolveAggregate(type, context) : undefined;
+    const structure = typeof type === "string" ? declaration?.aggregate : type;
+    if (!structure) return;
+    const fieldContext = declaration ?? context;
+    if (structure.kind === "union") {
+      const union = packedUnionLayout(structure, fieldContext);
+      if (union) return { key: ["union", union.signed, union.fields], twoState: union.base === "bit" };
+      return;
+    }
+    const fields = [];
+    let twoState = true;
+    for (const [name, field] of structure.fields) {
+      const vector = typeof field === "string" ? packedVectorType(field, fieldContext).layout : undefined;
+      if (vector) {
+        twoState &&= vector.base === "bit";
+        fields.push([name, vector.type]);
+      } else {
+        const layout = packedAggregateLayout(field, fieldContext, depth + 1);
+        if (!layout) return;
+        twoState &&= layout.twoState;
+        fields.push([name, layout.key]);
+      }
+    }
+    return { key: [structure.signed, fields], twoState };
+  };
+  const packedAggregateKey = (type: string | SvaPackedAggregate | undefined, value: string,
+    context: SvaContext, constant: SvaDefinition, depth = 0, coerceAggregate?: boolean,
+  ): unknown[] | undefined => {
+    if (!type || depth >= 16) return;
+    const declaration = typeof type === "string" ? resolveAggregate(type, context) : undefined;
+    const structure = typeof type === "string" ? declaration?.aggregate : type;
+    if (!structure) return;
+    const fieldContext = declaration ?? context;
+    // A four-state aggregate can retain unknowns in the bits backing a
+    // two-state member. Member reads still use the member's declared type.
+    coerceAggregate ??= coerceTwoState && packedAggregateLayout(type, context)?.twoState === true;
+    const reference = /^(?:([A-Za-z_][\w$]*) :: )?([A-Za-z_][\w$]*)$/.exec(value);
+    if (reference) {
+      const source = reference[1] ? fromPackage(reference[1], reference[2]) : find(reference[2], constant, "constant");
+      if (source?.kind !== "constant" || source === constant) return;
+      const sourceType = source.aggregate ?? source.dataType;
+      const sourceLayout = packedAggregateLayout(sourceType, source);
+      if (sourceLayout) {
+        const destinationLayout = packedAggregateLayout(type, context);
+        // Other assignments may reinterpret the packed bits using a different layout.
+        if (!destinationLayout || JSON.stringify(sourceLayout.key) !== JSON.stringify(destinationLayout.key)) return;
+        return packedAggregateKey(sourceType, source.body, source, source, depth + 1);
+      }
+    }
+    if (structure.kind === "union") {
+      const layout = packedUnionLayout(structure, fieldContext);
+      const operand = packedInitializer(value, constant);
+      const normalized = layout && operand && svaPackedLiteral(operand, layout, coerceAggregate);
+      if (layout && normalized) return ["union", layout.signed, layout.fields, normalized];
+      return;
+    }
+    const initializers = svaStructFieldValues(value, structure.fields, expression => packedInteger(expression, constant));
+    if (!initializers) return;
+    const keys = [];
+    for (const [name, fieldType] of structure.fields) {
+      const initializer = initializers.get(name);
+      if (initializer === undefined) return;
+      const layout = typeof fieldType === "string" ? packedVectorType(fieldType, fieldContext).layout : undefined;
+      if (layout) {
+        const operand = packedInitializer(initializer, constant);
+        if (operand === undefined) return;
+        const decimal = /^\d{1,10}$/.test(operand) && svaSignedInteger(Number(operand));
+        const normalized = svaPackedLiteral(decimal ? "32 ' sd" + operand : operand, layout, coerceAggregate);
+        if (normalized === undefined) return;
+        keys.push([name, layout.type, normalized]);
+      } else {
+        const nested = packedAggregateKey(fieldType, initializer, fieldContext, constant, depth + 1, coerceAggregate);
+        if (!nested) return;
+        keys.push([name, nested]);
+      }
+    }
+    return [structure.signed, keys];
+  };
+  const resolveInvocation = (expression: string, identifier: RegExpMatchArray, context: SvaContext, typeHead = false) => {
     const { packageName, instancePath, member: name } = identifier.groups!;
     const index = identifier.index!;
     if (!name || /(?:\.|::) $/.test(expression.slice(Math.max(0, index - 3), index))) return;
     const after = index + identifier[0].length;
     const call = parenthesizedArguments(expression, after);
+    if (!call && !typeHead) {
+      const parts = instancePath && /^(?:[A-Za-z_][\w$]* \. )+$/.test(instancePath)
+        ? instancePath.slice(0, -3).split(" . ") : [];
+      const [local, ...parents] = parts;
+      const qualifiedFields = packageName && /^(?: \. [A-Za-z_][\w$]*)+/.exec(expression.slice(after))?.[0];
+      const constant = qualifiedFields ? fromPackage(packageName!, name) :
+        local && context.constantShadowed?.(local, index) === false ? find(local, context, "constant") : undefined;
+      if (constant?.kind === "constant") {
+        const fields = qualifiedFields ? qualifiedFields.slice(3).split(" . ") : [...parents, name];
+        const projection = projectStruct(constant, fields);
+        if (projection) return {
+          definition: constant, definitionContext: constant, args: [],
+          end: after + (qualifiedFields ? qualifiedFields.length : 0),
+          projection,
+        };
+      }
+    }
+    const bareConstant = !call && context.constantShadowed?.(name, index) === false;
+    const wildcardKind = typeHead ? "type" : call ? "any" : bareConstant ? "constant" : undefined;
     const hierarchy = instancePath ? throughInstances(instancePath, name, context.scope, context.instancePath) : undefined;
     const definition = hierarchy ? hierarchy.definition : instancePath ? undefined :
-      packageName ? fromPackage(packageName, name) : find(name, context, call !== undefined);
+      packageName ? fromPackage(packageName, name) : find(name, context, wildcardKind);
     if (!definition || (definition.kind === "function" && !call)) return;
+    if (typeHead !== (definition.kind === "type")) return;
+    if (definition.kind === "constant" && (call || (!packageName && !bareConstant))) return;
     const args = call?.args.length === 1 && !call.args[0] ? [] : call?.args ?? [];
     const definitionContext = hierarchy?.instancePath ? { ...definition, instancePath: hierarchy.instancePath } :
       !instancePath && !packageName && !definition.scope[0]?.startsWith("package ") && context.instancePath
@@ -1416,24 +2116,34 @@ function namedAssertionProperties(
     }
     return false;
   };
-  const resolveCalls = (expression: string, context: SvaContext, active: SvaDefinition[]): string | undefined => {
+  const resolveCalls = (expression: string, context: SvaContext, active: SvaDefinition[], dataType = false): string | undefined => {
     if (active.length > 16 || (!context.visibility.definitions.size && !design.definitions.size)) return;
     let start = 0;
     let result = "";
     for (const identifier of expression.matchAll(svaReference)) {
       const index = identifier.index!;
       if (index < start) continue;
-      const invocation = resolveInvocation(expression, identifier, context);
+      const invocation = resolveInvocation(expression, identifier, context, dataType && index === 0);
       if (!invocation || active.includes(invocation.definition)) continue;
       const { definition, definitionContext, args, end, identity } = invocation;
       const next = [...active, definition];
       const bindBody = (body: string) => resolveCalls(body, definitionContext, next);
+      const shadowed = context.constantShadowed;
+      const argumentContext = shadowed ? { ...context, constantShadowed: (name: string) => shadowed(name, index) } : context;
       let key: unknown;
       const formals = definition.formals;
       const actuals = formals && bindSvaActuals(formals, args);
-      if (formals && actuals?.every(actual => actual.value !== undefined)) {
+      const structure = definition.kind === "constant" && !invocation.projection
+        ? packedAggregateKey(definition.aggregate ?? definition.dataType, definition.body, definitionContext, definition)
+        : undefined;
+      if (invocation.projection) {
+        const { type, value, structure } = invocation.projection;
+        key = ["struct field", resolveCalls(type, structure, next, true) ?? type, bindBody(value) ?? value];
+      } else if (structure) {
+        key = ["packed aggregate", structure];
+      } else if (formals && actuals?.every(actual => actual.value !== undefined)) {
         const bound = actuals.map(({ value, defaulted }) => {
-          const binding = defaulted ? definitionContext : context;
+          const binding = defaulted ? definitionContext : argumentContext;
           const content = resolveCalls(value!, binding, next) ?? value;
           if (defaulted && formals.some(formal => value!.split(" ").includes(formal.name)))
             return [definition.header, content];
@@ -1441,8 +2151,12 @@ function namedAssertionProperties(
         });
         key = [formals.map(formal => formal.type), namedPropertyKey(definition.kind, definition.body, formals, bindBody), bound];
       } else {
-        key = [definition.header, bindBody(definition.body) ?? definition.body,
-          args.map(arg => resolveCalls(arg, context, next) ?? arg)];
+        const isData = definition.kind === "constant" || definition.kind === "type";
+        const header = isData ? bindBody(definition.header) ?? definition.header : definition.header;
+        const type = definition.dataType && (resolveCalls(definition.dataType, definitionContext, next, true) ?? definition.dataType);
+        const body = bindBody(definition.body) ?? definition.body;
+        const actualKeys = args.map(arg => resolveCalls(arg, argumentContext, next) ?? arg);
+        key = isData ? [header, type, body, actualKeys] : [header, body, actualKeys];
       }
       const digest = createHash("sha256").update(JSON.stringify([
         definition.kind, definition.scope, key, identity,
@@ -1601,6 +2315,7 @@ export async function compiledRegressionAssertions(root: string, compilation: Co
     generated: boolean; logical?: { file: string; line: number } };
   const assertions = new Map<string, Declaration[]>();
   const design = svaDesign();
+  design.compiler = compilation.compiler;
   if (compilation.manifest.topModules.length === 1) design.top = compilation.manifest.topModules[0];
   design.unresolvedOverrides = compilation.manifest.unsupported.some(option => /^-(?:G|pvalue\+)/.test(option));
   for (const override of compilation.manifest.parameterOverrides) {
@@ -1813,6 +2528,7 @@ function assertionScopes(text: string) {
   type Scope = { path: string[]; labels: Map<string, number>; declarations: Map<string, number> };
   const lines: (Scope | undefined)[] = [undefined];
   const unitLines = new Set<number>();
+  const packageItems = new Set<number>();
   const generates = new Map<string, string>();
   const localCheckers = new Map<string, string[]>();
   const scopeCounts = new Map<string, number>();
@@ -1822,7 +2538,9 @@ function assertionScopes(text: string) {
   let localChecker: Scope | undefined;
   let enclosingBlocks = 0;
   let packageDeclaration: Scope | undefined;
+  let packageSubprogram = false;
   let otherDesign: string | undefined;
+  let classDepth = 0;
   let generate = false;
   let procedure = false;
   let subprogram = false;
@@ -1832,18 +2550,27 @@ function assertionScopes(text: string) {
     return { path, labels: new Map<string, number>(), declarations: new Map<string, number>() };
   };
   for (const line of source.split(/\r?\n/)) {
+    if (/^\s*(?:(?:virtual|interface)\s+)?class\b/.test(line)) classDepth++;
+    if (classDepth) {
+      lines.push(undefined);
+      if (/\bendclass\b/.test(line)) classDepth--;
+      continue;
+    }
     const packageName = /^\s*package\s+(?:(?:automatic|static)\s+)?([A-Za-z_][\w$]*)/.exec(line)?.[1];
     if (packageName) {
       if (packageDeclaration || module) return;
       packageDeclaration = addScope(packageScope(packageName));
     }
     if (packageDeclaration) {
+      if (!packageSubprogram) packageItems.add(lines.length);
+      if (/^\s*(?:function|task)\b/.test(line)) packageSubprogram = true;
+      if (/\bend(?:function|task)\b/.test(line)) packageSubprogram = false;
       lines.push(packageDeclaration);
       if (/\bendpackage\b/.test(line)) packageDeclaration = undefined;
       continue;
     }
     if (!module && !otherDesign) {
-      const kind = /^\s*(interface\s+class|program|primitive|config|(?:virtual\s+)?class)\b/.exec(line)?.[1];
+      const kind = /^\s*(program|primitive|config)\b/.exec(line)?.[1];
       if (kind) otherDesign = "end" + kind.split(" ").at(-1);
     }
     if (otherDesign) {
@@ -1930,7 +2657,7 @@ function assertionScopes(text: string) {
     }
     lines.push(scope);
   }
-  if (module || generate || packageDeclaration || localChecker) return;
+  if (module || generate || packageDeclaration || localChecker || classDepth) return;
   const scopeAt = (line: number, name?: string, requireDeclaration = false) => {
     const scope = lines[line];
     if (scope && (name === undefined || ((!requireDeclaration || scope.declarations.get(name) === line) &&
@@ -1940,7 +2667,11 @@ function assertionScopes(text: string) {
   };
   for (const id of generates.keys()) if (scopeCounts.get(id) !== 1) generates.delete(id);
   for (const id of localCheckers.keys()) if (scopeCounts.get(id) !== 1) localCheckers.delete(id);
-  return Object.assign(scopeAt, { unitLine: (line: number) => unitLines.has(line), generates, localCheckers });
+  return Object.assign(scopeAt, {
+    unitLine: (line: number) => unitLines.has(line),
+    packageItem: (line: number) => packageItems.has(line),
+    generates, localCheckers,
+  });
 }
 
 function assertionPathInScope(path: string[], scope: string[]) {

@@ -6892,6 +6892,387 @@ test("regression compares functions called by default and explicit assertion dis
   assert.deepEqual((await index.page(0, 3, operation())).map(row => row.run), ["reference", "spacing", "explicit"]);
 });
 
+test("regression resolves legacy and packed functions without indexing class methods", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-function-scope-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const legacy = "function automatic bit stop_assertion;\ninput bit rst_n, masked;";
+  const packed = "function automatic bit [1:0] stop_assertion(input bit rst_n, masked);";
+  const unrelatedMethod = [
+    "class alternative;", "function bit stop_assertion(input bit rst_n, masked);",
+    "return !rst_n;", "endfunction", "endclass",
+  ].join("\n");
+  const variants = [
+    ["reference", legacy, "!rst_n || masked", ""],
+    ["classMethod", legacy, "!rst_n  ||  masked", unrelatedMethod],
+    ["legacyChanged", legacy, "!rst_n", ""],
+    ["packed", packed, "{1'b0, !rst_n || masked}", ""],
+    ["packedChanged", packed, "{1'b0, !rst_n}", ""],
+  ];
+  const runs = [];
+  for (const [name, header, result, before] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    await Promise.all([
+      writeFile(path.join(root, "gates.sv"), [
+        "package gates;", before, header, "return " + result + ";", "endfunction", "endpackage\n",
+      ].join("\n")),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;",
+        "check: assert property (@(posedge clk) disable iff (gates::stop_assertion(rst_n, masked)) req |-> ##1 ready);",
+        "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "gates.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 2: tb.check: started at 11ns failed at 13ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const manifest = path.join(directory, "regression.json");
+  await writeFile(manifest, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(manifest, operation());
+  assert.deepEqual(groups.map(group => group.failureCount), [2, 1, 1, 1]);
+  const index = await indexVerificationRegressionGroup(manifest, groups[0].key, operation());
+  assert.deepEqual((await index.page(0, 2, operation())).map(row => row.run), ["reference", "classMethod"]);
+});
+
+test("regression follows package constants through assertion guard functions", async t => {
+  const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-sva-guard-constant-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const variants = [
+    ["reference", 1, 1, 7, false, ""],
+    ["qualified", 1, 1, 7, true, ""],
+    ["unused", 1, 1, 8, false, ""],
+    ["changedFirst", 0, 1, 7, false, ""],
+    ["changedSecond", 1, 0, 7, false, ""],
+    ["shadowPort", 1, 1, 7, false, "port"],
+    ["shadowPortChanged", 0, 1, 7, false, "port"],
+    ["shadowLocal", 1, 1, 7, false, "local"],
+    ["shadowLocalChanged", 0, 1, 7, false, "local"],
+    ["branch", 1, 1, 7, false, "branch"],
+    ["branchQualified", 1, 1, 7, true, "branch"],
+    ["branchChanged", 0, 1, 7, false, "branch"],
+    ["block", 1, 1, 7, false, "block"],
+    ["blockChanged", 0, 1, 7, false, "block"],
+    ["sibling", 1, 1, 7, false, "sibling"],
+    ["siblingChanged", 0, 1, 7, false, "sibling"],
+    ["loop", 1, 1, 7, false, "loop"],
+    ["loopQualified", 1, 1, 7, true, "loop"],
+    ["loopChanged", 0, 1, 7, false, "loop"],
+    ["loopShadow", 1, 1, 7, false, "loopShadow"],
+    ["loopShadowChanged", 0, 1, 7, false, "loopShadow"],
+    ["afterLoop", 1, 1, 7, false, "afterLoop"],
+    ["afterLoopChanged", 0, 1, 7, false, "afterLoop"],
+    ["caseSelect", 1, 1, 7, false, "caseSelect"],
+    ["caseQualified", 1, 1, 7, true, "caseSelect"],
+    ["caseChanged", 0, 1, 7, false, "caseSelect"],
+    ["caseLabel", 1, 1, 7, false, "caseLabel"],
+    ["caseLabelChanged", 0, 1, 7, false, "caseLabel"],
+    ["caseInside", 1, 1, 7, false, "caseInside"],
+    ["caseInsideChanged", 0, 1, 7, false, "caseInside"],
+    ["caseShadow", 1, 1, 7, false, "caseShadow"],
+    ["caseShadowChanged", 0, 1, 7, false, "caseShadow"],
+    ["typed", 1, 1, 7, false, "typed", [2, 2]],
+    ["typedQualified", 1, 1, 7, true, "typed", [2, 2]],
+    ["typedValue", 1, 1, 7, false, "typed", [2, 0]],
+    ["typedWidth", 1, 1, 7, false, "typed", [1, 2]],
+    ["enumValue", 1, 1, 7, false, "enumValue", "MASK_OFF = 1, MASK_ON = 2"],
+    ["enumImplicit", 1, 1, 7, false, "enumValue", "MASK_OFF = 1, MASK_ON"],
+    ["enumUnused", 1, 1, 7, false, "enumValue", "MASK_OFF = 3, MASK_ON = 2"],
+    ["enumChanged", 1, 1, 7, false, "enumValue", "MASK_OFF = 1, MASK_ON = 0"],
+    ["enumSymbolic", 1, 1, 7, false, "enumDirect", "MASK_OFF = BASE, MASK_ON"],
+    ["enumQualified", 1, 1, 7, true, "enumDirect", "MASK_OFF = BASE, MASK_ON"],
+    ["enumSymbolicChanged", 0, 1, 7, false, "enumDirect", "MASK_OFF = BASE, MASK_ON"],
+    ["rangedCount", 1, 1, 7, false, "enumValue", "MASK[2] = 1", "MASK1"],
+    ["rangedExpanded", 1, 1, 7, false, "enumValue", "MASK0 = 1, MASK1 = 2", "MASK1"],
+    ["rangedAscending", 1, 1, 7, false, "enumValue", "MASK[0:1] = 1", "MASK1"],
+    ["rangedDescending", 1, 1, 7, false, "enumValue", "MASK[3:2] = 1", "MASK2"],
+    ["rangedChanged", 1, 1, 7, false, "enumValue", "MASK[3:2] = 0", "MASK2"],
+    ["rangedFollowing", 1, 1, 7, false, "enumValue", "MASK[7:7] = 1, AFTER", "AFTER"],
+    ["rangedSymbolic", 1, 1, 7, false, "enumValue", "MASK[2] = BASE", "MASK1"],
+    ["rangedSymbolicChanged", 0, 1, 7, false, "enumValue", "MASK[2] = BASE", "MASK1"],
+    ["struct", 1, 1, 0, false, "struct", { pattern: "enable: 1, unused: 0" }],
+    ["structUnused", 1, 1, 0, false, "struct", { pattern: "enable: 1, unused: 1" }],
+    ["structQualified", 1, 1, 0, true, "struct", { pattern: "unused: 0, enable: 1", alias: true }],
+    ["structDefault", 1, 1, 0, false, "struct", { pattern: "default: 1, unused: 0" }],
+    ["structPositional", 1, 1, 0, false, "struct", { pattern: "1, 0" }],
+    ["structChanged", 1, 1, 0, false, "struct", { pattern: "enable: 0, unused: 0" }],
+    ["structPositionalChanged", 1, 1, 0, false, "struct", { pattern: "0, 1" }],
+    ["structTypeChanged", 1, 1, 0, false, "struct", { pattern: "enable: 1, unused: 0", type: "logic" }],
+    ["nested", 1, 1, 0, false, "nested", { pattern: "control: '{enable: 1, unused: 0}, spare: 0" }],
+    ["nestedQualified", 1, 1, 0, true, "nested", { pattern: "spare: 1, control: '{unused: 1, enable: 1}" }],
+    ["nestedPositional", 1, 1, 0, false, "nested", { pattern: "'{1, 0}, 0" }],
+    ["nestedDefault", 1, 1, 0, false, "nested", { pattern: "control: '{default: 1, unused: 0}, default: 0" }],
+    ["nestedChanged", 1, 1, 0, false, "nested", { pattern: "control: '{enable: 0, unused: 0}, spare: 0" }],
+    ["inlineNested", 1, 1, 0, false, "nested", { inline: true, pattern: "control: '{enable: 1, unused: 0}, spare: 0" }],
+    ["inlineQualified", 1, 1, 0, true, "nested", { inline: true, pattern: "spare: 1, control: '{unused: 1, enable: 1}" }],
+    ["inlineChanged", 1, 1, 0, false, "nested", { inline: true, pattern: "'{0, 0}, 0" }],
+    ["directStruct", 1, 1, 0, false, "nested", { direct: true, pattern: "control: '{enable: 1, unused: 0}, spare: 0" }],
+    ["directParameter", 1, 1, 0, true, "nested", { direct: true, parameter: true, pattern: "spare: 1, control: '{unused: 1, enable: 1}" }],
+    ["directRepeated", 1, 1, 0, false, "nested", { direct: true, pattern: "control: '{2{1}}, spare: 0" }],
+    ["directChanged", 1, 1, 0, false, "nested", { direct: true, pattern: "control: '{2{0}}, spare: 0" }],
+    ["symbolicRepeat", 1, 1, 0, false, "nested", { direct: true, symbolic: true, pattern: "control: '{COUNT{1}}, spare: 0" }],
+    ["symbolicRepeatQualified", 1, 1, 0, false, "nested", { direct: true, symbolic: true, pattern: "control: '{options::COUNT{1}}, spare: 0" }],
+    ["symbolicRepeatChanged", 1, 1, 0, false, "nested", { direct: true, symbolic: true, pattern: "control: '{COUNT{0}}, spare: 0" }],
+    ["packedUnion", 1, 1, 0, false, "nested", { direct: true, union: true, pattern: "control: 1'b1, spare: 0" }],
+    ["packedUnionChanged", 1, 1, 0, false, "nested", { direct: true, union: true, pattern: "control: 1'b0, spare: 0" }],
+    ["unionX", 1, 1, 0, false, "unionUnknown", { direct: true, union: true, type: "logic", pattern: "control: 1'bx, spare: 0" }],
+    ["unionHexX", 1, 1, 0, true, "unionUnknown", { direct: true, union: true, type: "logic", pattern: "control: 1'hx, spare: 0" }],
+    ["unionZ", 1, 1, 0, false, "unionUnknown", { direct: true, union: true, type: "logic", pattern: "control: 1'bz, spare: 0" }],
+    ["unionBitX", 1, 1, 0, false, "unionUnknown", { direct: true, union: true, pattern: "control: 1'bx, spare: 0" }],
+    ["unionBitZ", 1, 1, 0, false, "unionUnknown", { direct: true, union: true, pattern: "control: 1'bz, spare: 0" }],
+    ["unionBitZero", 1, 1, 0, false, "unionUnknown", { direct: true, union: true, pattern: "control: 1'b0, spare: 0" }],
+    ["unionWidth", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, type: "logic", range: "WIDTH-1:0", pattern: "control: 2'bx0, spare: 0" }],
+    ["unionWidthLiteral", 2, 1, 0, true, "unionUnknown", { direct: true, union: true, type: "logic", range: "1:0", pattern: "control: 2'bx0, spare: 0" }],
+    ["unionWidthChanged", 1, 1, 0, false, "unionUnknown", { direct: true, union: true, type: "logic", range: "options::WIDTH-1:0", pattern: "control: 2'bx0, spare: 0" }],
+    ["unionWidthZero", 1, 1, 0, false, "unionUnknown", { direct: true, union: true, type: "logic", range: "0:0", pattern: "control: 1'b0, spare: 0" }],
+    ["unionSymbol", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: ["localparam logic [1:0] INIT = 2'bx0;"], pattern: "control: INIT, spare: 0" }],
+    ["unionSymbolChain", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [3:0] FIRST = 4'b10x0;", "localparam logic [1:0] INIT = FIRST;",
+    ], pattern: "control: options::INIT, spare: 0" }],
+    ["unionSymbolChanged", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: ["localparam logic [1:0] INIT = 2'b00;"], pattern: "control: INIT, spare: 0" }],
+    ["unionSignedSymbol", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: ["localparam logic signed INIT = 1'bx;"], pattern: "control: INIT, spare: 0" }],
+    ["unionSignedExpanded", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", pattern: "control: 2'bxx, spare: 0" }],
+    ["unionCast", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "typedef logic [1:0] init_t;", "localparam logic [1:0] INIT = 2'bx0;",
+    ], pattern: "control: options::init_t'(INIT), spare: 0" }],
+    ["unionNarrowCast", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [1:0] INIT = 2'bx0;",
+    ], pattern: "control: 1'(INIT), spare: 0" }],
+    ["unionSignCast", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "typedef logic init_t;", "localparam logic [1:0] INIT = 2'b0x;",
+    ], pattern: "control: signed'(init_t'(INIT)), spare: 0" }],
+    ["unionConcat", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic HEAD = 1'bx;",
+    ], pattern: "control: {options::HEAD, 1'b0}, spare: 0" }],
+    ["unionConcatZeroRepeat", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic HEAD = 1'bx;",
+    ], pattern: "control: {{0{1'b1}}, {HEAD}, 1'b0}, spare: 0" }],
+    ["unionConcatChanged", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic HEAD = 1'b0;",
+    ], pattern: "control: {HEAD, 1'b0}, spare: 0" }],
+    ["unionReplicate", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic HEAD = 1'bx;", "localparam int COUNT = WIDTH;",
+    ], pattern: "control: {COUNT{HEAD}}, spare: 0" }],
+    ["unionSelect", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [5:2] SOURCE = 4'b0x00;", "localparam int LOW = 3;",
+    ], pattern: "control: options::SOURCE[LOW +: WIDTH], spare: 0" }],
+    ["unionSelectAscending", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [2:5] SOURCE = 4'b0x00;",
+    ], pattern: "control: SOURCE[3:4], spare: 0" }],
+    ["unionSelectOutside", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam bit [5:2] SOURCE = 4'b0000;",
+    ], pattern: "control: SOURCE[6:5], spare: 0" }],
+    ["unionSelectChanged", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [5:2] SOURCE = 4'b0000;",
+    ], pattern: "control: {SOURCE[4], 1'b0}, spare: 0" }],
+    ["unionMultiSelect", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "typedef logic [3:1][1:0] matrix_t;", "localparam matrix_t SOURCE = 6'b00x000;", "localparam int OUTER = 2;",
+    ], pattern: "control: options::SOURCE[OUTER][0 +: WIDTH], spare: 0" }],
+    ["unionMultiAscending", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [1:3][0:1] SOURCE = 6'b00x000;",
+    ], pattern: "control: SOURCE[2][0:1], spare: 0" }],
+    ["unionMultiOuterSlice", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [3:1][0:0] SOURCE = 3'b0x0;",
+    ], pattern: "control: SOURCE[2:1], spare: 0" }],
+    ["unionMultiOutside", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [3:1][1:0] SOURCE = 6'b000000;",
+    ], pattern: "control: {SOURCE[4][1], 1'b0}, spare: 0" }],
+    ["unionMultiInnerOutside", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [3:1][1:0] SOURCE = 6'b000000;",
+    ], pattern: "control: SOURCE[2][2:1], spare: 0" }],
+    ["unionMultiChanged", 2, 1, 0, false, "unionUnknown", { direct: true, union: true, range: "WIDTH-1:0", constants: [
+      "localparam logic [3:1][1:0] SOURCE = 6'b000000;",
+    ], pattern: "control: SOURCE[2], spare: 0" }],
+    ["wholeStruct", 1, 1, 0, false, "wholeStruct", { direct: true, pattern: "control: '{enable: 1'b1, unused: 1'b0}, spare: 1'b0" }],
+    ["wholeStructQualified", 1, 1, 0, true, "wholeStruct", { direct: true, pattern: "'{1'b1, 1'b0}, 1'b0" }],
+    ["wholeStructDefault", 1, 1, 0, false, "wholeStruct", { direct: true, pattern: "default: 0, control: '{default: 0, enable: 1}" }],
+    ["wholeStructSpareChanged", 1, 1, 0, false, "wholeStruct", { direct: true, pattern: "'{1'b1, 1'b0}, 1'b1" }],
+    ["wholeStructTagChanged", 1, 1, 0, false, "wholeStruct", { direct: true, pattern: "'{1'b1, 1'b1}, 1'b0" }],
+    ["wholeStructCopy", 1, 1, 0, false, "wholeStruct", { copy: true, pattern: "'{1'b1, 1'b0}, 1'b0" }],
+    ["wholeStructCopyChanged", 1, 1, 0, false, "wholeStruct", { copy: true, pattern: "'{1'b1, 1'b0}, 1'b1" }],
+    ["wholeUnion", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, range: "1:0", spare: "logic", pattern: "control: 2'bx0, spare: 1'b0" }],
+    ["wholeUnionPositional", 2, 1, 0, true, "wholeUnion", { direct: true, union: true, range: "1:0", spare: "logic", pattern: "2'bx0, 1'b0" }],
+    ["wholeUnionSymbol", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, range: "1:0", spare: "logic", constants: [
+      "localparam logic [1:0] SOURCE = 2'bx0;",
+    ], pattern: "control: SOURCE, spare: 1'b0" }],
+    ["wholeUnionChanged", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, range: "1:0", spare: "logic", pattern: "control: 2'b00, spare: 1'b0" }],
+    ["wholeUnionTwoState", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, type: "bit", range: "1:0", spare: "logic", pattern: "control: 2'bx0, spare: 1'b0" }],
+    ["wholeUnionTwoStateZero", 2, 1, 0, false, "wholeUnion", { direct: true, union: true, type: "bit", range: "1:0", spare: "logic", pattern: "control: 2'b00, spare: 1'b0" }],
+  ];
+  const runs = [];
+  for (const [name, base, mask, unused, qualified, shadow, typeLayout, enumMember = "MASK_ON"] of variants) {
+    const root = path.join(directory, name);
+    await mkdir(root);
+    const packagePrefix = qualified ? "options::" : "";
+    const maskExpression = qualified ? "gates::USE_HOLDOFF" : "USE_HOLDOFF";
+    const typed = Array.isArray(typeLayout) ? typeLayout : undefined;
+    const members = typeof typeLayout === "string" ? typeLayout : undefined;
+    const structure = typeLayout && !typed && !members ? typeLayout : undefined;
+    const port = shadow === "port" ? "USE_HOLDOFF" : "holdoff";
+    const branch = [
+      "if (identity(" + maskExpression + ")) begin",
+      "  return !rst_n || holdoff;",
+      "end", "return !rst_n;",
+    ];
+    const localBlock = [
+      "begin : local_scope", "  bit USE_HOLDOFF = 1;",
+      "  holdoff = holdoff && identity(USE_HOLDOFF);", "end : local_scope",
+    ];
+    const shadowLoop = "for (int USE_HOLDOFF = 1, i = 0; USE_HOLDOFF != 0 && i == 0; USE_HOLDOFF--, i++)";
+    const body = {
+      local: ["localparam bit USE_HOLDOFF = 1;", "return !rst_n || USE_HOLDOFF && holdoff;"],
+      port: ["return !rst_n || USE_HOLDOFF;"],
+      branch,
+      block: [...localBlock, "return !rst_n || holdoff;"],
+      sibling: [...localBlock, "begin : package_scope", ...branch, "end : package_scope"],
+      loop: ["for (int i = 0; i < " + maskExpression + "; i++) begin", "return !rst_n || holdoff;", "end", "return !rst_n;"],
+      loopShadow: [shadowLoop, "return !rst_n || (identity(USE_HOLDOFF) && holdoff);", "return !rst_n;"],
+      afterLoop: [
+        shadowLoop, "if (rst_n) holdoff = holdoff && identity(USE_HOLDOFF);",
+        "else holdoff = 0;", "return !rst_n || (identity(USE_HOLDOFF) && holdoff);",
+      ],
+      caseSelect: [
+        "case (identity(" + maskExpression + "))", "1: return !rst_n || holdoff;",
+        "default: return !rst_n;", "endcase",
+      ],
+      caseLabel: [
+        "priority casez (1'b1)", "1'b0, rst_n ? identity(USE_HOLDOFF) : 1'b0: return !rst_n || holdoff;",
+        "default: return !rst_n;", "endcase",
+      ],
+      caseInside: [
+        "case (1'b1) inside", "[1'b0:USE_HOLDOFF]: return !rst_n || holdoff;",
+        "default return !rst_n;", "endcase",
+      ],
+      caseShadow: [
+        "casex (rst_n)", "1: begin : branch_scope", "bit USE_HOLDOFF = 1;",
+        "return !rst_n || (identity(USE_HOLDOFF) && holdoff);", "end",
+        "default: return !rst_n;", "endcase",
+      ],
+      typed: ["return !rst_n || (USE_HOLDOFF == 2 && holdoff);"],
+      struct: ["return !rst_n || (" + packagePrefix + "CFG.enable && holdoff);"],
+      nested: ["return !rst_n || (" + packagePrefix + "CFG.control.enable && holdoff);"],
+      unionUnknown: ["return !rst_n || ($isunknown(" + packagePrefix + "CFG.control.enable) && holdoff);"],
+      wholeStruct: ["return !rst_n || ((" + packagePrefix + "CFG === 3'b100) && holdoff);"],
+      wholeUnion: ["return !rst_n || ((" + packagePrefix + "CFG === 3'bx00) && holdoff);"],
+      enumValue: ["return !rst_n || (USE_HOLDOFF == 2 && holdoff);"],
+      enumDirect: ["return !rst_n || (" + (qualified ? "gates::" : "") + "MASK_ON == 2 && holdoff);"],
+    }[shadow] ?? ["return !rst_n || " + maskExpression + " && holdoff;"];
+    const structureDeclarations = [];
+    if (structure) {
+      structureDeclarations.push("typedef " + (structure.type ?? "bit") + " field_t;");
+      if (structure.symbolic) structureDeclarations.push("localparam int STEP = 1;", "localparam int COUNT = STEP + 1;");
+      const kind = structure.union ? "union" : "struct";
+      const flatType = structure.range
+        ? kind + " packed { " + (structure.type ?? "logic") + " [" + structure.range + "] enable; bit [" + structure.range + "] unused; }"
+        : kind + " packed { field_t enable; bit unused; }";
+      if (structure.range) structureDeclarations.push("localparam int WIDTH = " + base + ";");
+      structureDeclarations.push(...(structure.constants ?? []));
+      const inlineType = "struct packed { " + flatType + " control; " + (structure.spare ?? "bit") + " spare; }";
+      const initializer = " CFG = '{" + structure.pattern + "};";
+      if (structure.direct) {
+        const keyword = structure.parameter ? "parameter" : "localparam";
+        structureDeclarations.push(keyword + " " + inlineType + initializer);
+      } else {
+        if (structure.inline) structureDeclarations.push("typedef " + inlineType + " config_t;");
+        else if (shadow === "nested" || shadow === "wholeStruct") {
+          structureDeclarations.push("typedef " + flatType + " control_t;",
+            "typedef struct packed { control_t control; bit spare; } config_t;");
+        } else structureDeclarations.push("typedef " + flatType + " config_t;");
+        if (structure.alias) structureDeclarations.push("typedef config_t alias_t;");
+        if (structure.copy) {
+          structureDeclarations.push("localparam config_t BASE_CFG = '{" + structure.pattern + "};",
+            "localparam config_t CFG = options::BASE_CFG;");
+        } else structureDeclarations.push("localparam " + (structure.alias ? "alias_t" : "config_t") + initializer);
+      }
+    }
+    await Promise.all([
+      writeFile(path.join(root, "options.sv"), [
+        "package options;", "parameter bit BASE = " + base + ", MASK = " + mask + ";",
+        "localparam int UNUSED = " + unused + ";",
+        ...(typed ? ["localparam int WIDTH = " + typed[0] + ";", "typedef bit [WIDTH-1:0] mask_t;"] : []),
+        ...structureDeclarations,
+        "endpackage\n",
+      ].join("\n")),
+      writeFile(path.join(root, "gates.sv"), [
+        "package gates;", "import options::*;",
+        ...(members ? [
+          "typedef enum bit [1:0] { " + members + " } guard_t;",
+          "localparam guard_t USE_HOLDOFF = " + enumMember + ";",
+        ] : typed ? [
+          "typedef " + packagePrefix + "mask_t guard_t;",
+          "localparam guard_t USE_HOLDOFF = " + typed[1] + ";",
+        ] : ["localparam bit USE_HOLDOFF = " + packagePrefix + "BASE & " + packagePrefix + "MASK;"]),
+        "function automatic bit identity(input bit value);", "return value;", "endfunction",
+        "function automatic bit stop_assertion(input bit rst_n, " + port + ");",
+        ...body,
+        "endfunction", "endpackage\n",
+      ].join("\n")),
+      writeFile(path.join(root, "tb.sv"), [
+        "module tb;",
+        "check: assert property (@(posedge clk) disable iff (gates::stop_assertion(rst_n, holdoff)) req |-> ##1 ready);",
+        "endmodule\n",
+      ].join("\n")),
+      writeFile(path.join(root, "sources.f"), "options.sv\ngates.sv\ntb.sv\n-top tb\n"),
+      writeFile(path.join(root, "sim.log"), '"tb.sv", 2: tb.check: started at 11ns failed at 13ns\n'),
+    ]);
+    runs.push({ name, seed: name, sourceRoot: name, events: name + "/sim.log",
+      traceFilelist: name + "/sources.f", referenceTraceFilelist: "reference/sources.f" });
+  }
+  const manifest = path.join(directory, "regression.json");
+  await writeFile(manifest, JSON.stringify({ version: 1, referenceSourceRoot: "reference", runs }));
+  const { groups } = await summarizeVerificationRegression(manifest, operation());
+  const memberships = await Promise.all(groups.map(async group => {
+    const index = await indexVerificationRegressionGroup(manifest, group.key, operation());
+    return (await index.page(0, group.failureCount, operation())).map(row => row.run);
+  }));
+  assert.deepEqual(memberships.map(runs => runs.join(",")).sort(), [
+    "afterLoop", "afterLoopChanged",
+    "block,blockChanged", "branch,branchQualified", "branchChanged",
+    "caseChanged", "caseInside", "caseInsideChanged", "caseLabel", "caseLabelChanged",
+    "caseSelect,caseQualified", "caseShadow,caseShadowChanged",
+    "changedFirst", "changedSecond", "enumChanged", "enumSymbolic,enumQualified", "enumSymbolicChanged",
+    "enumValue,enumImplicit,enumUnused,rangedCount,rangedExpanded,rangedAscending,rangedDescending,rangedFollowing",
+    "loop,loopQualified", "loopChanged", "loopShadow,loopShadowChanged",
+    "packedUnion", "packedUnionChanged",
+    "rangedChanged", "rangedSymbolic", "rangedSymbolicChanged",
+    "reference,qualified,unused",
+    "shadowLocal,shadowLocalChanged", "shadowPort,shadowPortChanged",
+    "sibling", "siblingChanged",
+    "struct,structUnused,structQualified,structDefault,structPositional,nested,nestedQualified,nestedPositional,nestedDefault,inlineNested,inlineQualified,directStruct,directParameter,directRepeated,symbolicRepeat,symbolicRepeatQualified",
+    "structChanged,structPositionalChanged,nestedChanged,inlineChanged,directChanged,symbolicRepeatChanged", "structTypeChanged",
+    "typed,typedQualified", "typedValue", "typedWidth",
+    "unionBitX,unionBitZ,unionBitZero", "unionSignedSymbol,unionSignedExpanded,unionSignCast,unionReplicate",
+    "unionSymbolChanged,unionNarrowCast,unionConcatChanged,unionSelectChanged,unionMultiChanged",
+    "unionWidth,unionWidthLiteral,unionSymbol,unionSymbolChain,unionCast,unionConcat,unionConcatZeroRepeat,unionSelect,unionSelectAscending,unionSelectOutside,unionMultiSelect,unionMultiAscending,unionMultiOuterSlice,unionMultiOutside,unionMultiInnerOutside",
+    "unionWidthChanged,unionWidthZero",
+    "unionX,unionHexX", "unionZ",
+    "wholeStruct,wholeStructQualified,wholeStructDefault,wholeStructCopy",
+    "wholeStructSpareChanged,wholeStructCopyChanged", "wholeStructTagChanged",
+    "wholeUnion,wholeUnionPositional,wholeUnionSymbol", "wholeUnionChanged", "wholeUnionTwoState", "wholeUnionTwoStateZero",
+  ]);
+  const verilatorManifest = path.join(directory, "verilator-regression.json");
+  const verilatorRuns = runs.filter(run => run.name.startsWith("unionBit")).map(run => ({
+    ...run, sourceCompiler: "verilator", referenceSourceCompiler: "verilator",
+    referenceTraceFilelist: "unionBitX/sources.f",
+  }));
+  await writeFile(verilatorManifest, JSON.stringify({ version: 1, referenceSourceRoot: "unionBitX", runs: verilatorRuns }));
+  const verilator = await summarizeVerificationRegression(verilatorManifest, operation());
+  assert.deepEqual(verilator.groups.map(group => group.failureCount), [1, 1, 1]);
+  const multiSelectRuns = runs.filter(run =>
+    ["unionMultiSelect", "unionMultiInnerOutside", "unionMultiChanged"].includes(run.name)).map(run => ({
+    ...run, sourceCompiler: "verilator", referenceSourceCompiler: "verilator",
+    referenceTraceFilelist: "unionMultiSelect/sources.f",
+  }));
+  await writeFile(verilatorManifest, JSON.stringify({ version: 1, referenceSourceRoot: "unionMultiSelect", runs: multiSelectRuns }));
+  const multiSelect = await summarizeVerificationRegression(verilatorManifest, operation());
+  assert.deepEqual(multiSelect.groups.map(group => group.failureCount), [2, 1]);
+  const multiSelectIndex = await indexVerificationRegressionGroup(verilatorManifest, multiSelect.groups[0].key, operation());
+  assert.deepEqual((await multiSelectIndex.page(0, 2, operation())).map(row => row.run),
+    ["unionMultiInnerOutside", "unionMultiChanged"]);
+});
+
 test("regression keeps logical assertion diagnostics and restores physical source locations", async t => {
   const { summarizeVerificationRegression, indexVerificationRegressionGroup } = require("../dist/verification-regression");
   const directory = await mkdtemp(path.join(tmpdir(), "wave-regression-logical-line-"));
