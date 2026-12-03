@@ -192,6 +192,7 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
 
 - [x] 在现有引用索引中使用 AST 上下文和 HIR 符号绑定分类 READ、WRITE、READ|WRITE 和非数据引用。测试覆盖连续赋值、blocking/NBA、复合赋值、索引、位选择、拼接、字段、条件、宏参数和未解析引用。模块端口分类覆盖命名、位置和简写连接及 input/output/inout/ref。
 - [ ] 在构建静态索引时验证更多访问形式，包括 wildcard、复杂 interface/modport 和跨作用域限定。对于无法判断的驱动来源返回部分结果和原因。
+  - [x] wildcard modport 的真实 VCS/KDB、independent KDB、Verdi FSDB 和 MCP trace 已覆盖。`link.selected` 的 composite 位映射、按位依赖及 `unresolvedHierarchicalWrite` partial frontier 均保留。复杂运行时 interface 绑定和同 tick 外部写入继续保持未完成。
   - [x] VIDE 保留层次读取的源文件位置并将表达式操作数按引用位置区分。从读取关系继续查询该信号自身的赋值时，使用展开实例对应的源码上下文。
   - [x] VCS KDB 从子实例定位父模块中指向它的普通向下层次读写。VCD 验收覆盖跨文件、实例隔离、常量 generate 索引、跨过引用点的继续追踪及 Linux VS Code 源码跳转。
   - [x] VCS KDB 复验以父模块类型名限定的向上读写。两个同类型父实例的静态 Driver、Load 与读取时间图均绑定各自的信号。

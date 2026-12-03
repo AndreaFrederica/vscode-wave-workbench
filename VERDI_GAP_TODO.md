@@ -10357,3 +10357,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **清单状态审计。** 复核 breakpoint 互导记录后，将 batch 439 的过时未完成项改为已完成。后续批次已经覆盖其列出的周期、同 tick、源码和条件触发场景。
 - [x] **保留真实限制。** 周期断点对 VCS 精确调度的依赖、Verilator `exactTimeBreakpoints: false` 和源码列、受保护源码等边界仍保持未完成状态，没有因清理旧 checkbox 而扩大完成声明。
 - [ ] **长期边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义、完整 Trace X 图形导出和 breakpoint 跨会话复杂边界仍需分别对照。
+
+### 长期对齐批次 1197
+
+- [x] **RTL trace 计划同步。** 将 Phase 1 计划中的 wildcard modport 子范围补记为已完成，引用 VCS/KDB、independent KDB、Verdi FSDB 和 MCP 的真实证据，同时明确复杂运行时 interface 绑定及同 tick 外部写入仍未完成。
+- [ ] **总项边界。** Phase 1 其余复杂 interface/modport 访问形式和跨作用域动态绑定仍需继续核查。
