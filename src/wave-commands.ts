@@ -3890,11 +3890,18 @@ export function registerWaveCommands(
               )
             )?.signal;
       if (!signal) return;
-      const savedStates = Object.fromEntries(
+      const stateSignal = [signal.scope, label({ ...signal, displayName: undefined })]
+        .filter(Boolean)
+        .join(".");
+      const saved = viewer.document.fsmViews?.find(
+        (entry) => entry.signal === stateSignal,
+      );
+      const decoderStates = Object.fromEntries(
         signal.decoder?.width === signal.width
           ? decoderStateLabels(signal.width, signal.decoder.rules)
           : [],
       );
+      const savedStates = saved?.states ?? decoderStates;
       const mapping = await vscode.window.showInputBox({
         title: "State encodings",
         prompt:
@@ -3908,6 +3915,7 @@ export function registerWaveCommands(
       const sequence = await vscode.window.showInputBox({
         title: "State sequence",
         prompt: "Separate consecutive state names or bit patterns with commas.",
+        ...(saved?.sequence.length ? { value: saved.sequence.join(", ") } : {}),
       });
       if (sequence === undefined) return;
       const stateMapping = mapping.trim() ? JSON.parse(mapping) : undefined;
@@ -3915,24 +3923,25 @@ export function registerWaveCommands(
         .split(",")
         .map((field) => field.trim())
         .filter(Boolean);
-      const stateSignal = [signal.scope, label({ ...signal, displayName: undefined })]
-        .filter(Boolean)
-        .join(".");
       const result = await inspectStateMachine(
         viewer,
         {
           signal: stateSignal,
           tick: String(cursorA),
-          states: stateMapping,
+          states: stateMapping ?? (saved ? saved.states : undefined),
           sequence: stateSequence,
         },
         AbortSignal.timeout(30000),
       );
-      if (stateMapping) {
+      if (stateMapping || saved) {
         const views = viewer.document.fsmViews ?? [];
         viewer.document.fsmViews = [
           ...views.filter((entry) => entry.signal !== stateSignal),
-          { signal: stateSignal, states: stateMapping, sequence: stateSequence },
+          {
+            signal: stateSignal,
+            states: stateMapping ?? saved!.states,
+            sequence: stateSequence,
+          },
         ];
         viewer.document.dirty = true;
       }
