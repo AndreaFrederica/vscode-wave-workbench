@@ -27,6 +27,7 @@ import {
 import { compareTransactions } from "./wave-transaction-compare";
 import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
 import { inspectStateMachine } from "./wave-fsm";
+import { searchWaveSignals } from "./wave-search";
 import { regressionTriageTool } from "./verification-regression";
 import { importDvsimRegressionTool } from "./regression-dvsim";
 import { regressionRerunTool } from "./regression-rerun";
@@ -396,11 +397,12 @@ export function registerWaveForegroundTools(
             }
             if (name === "wave_search") {
               await viewer.ready;
-              return viewer.backend.request("search", {
-                query: String(args.query ?? ""),
-                offset: Number(args.offset ?? 0),
-                limit: Number(args.limit ?? 100),
-              });
+              const query = String(args.query ?? "");
+              const offset = Number(args.offset ?? 0);
+              const limit = Number(args.limit ?? 100);
+              if (args.wildcard === true)
+                return searchWaveSignals(viewer.backend, query, offset, limit);
+              return viewer.backend.request("search", { query, offset, limit });
             }
             if (name === "wave_math") {
               await viewer.ready;

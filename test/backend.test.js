@@ -8,6 +8,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const {Backend}=require('../dist/backend');
+const {searchWaveSignals}=require('../dist/wave-search');
 const binary=path.resolve(__dirname,'../bin/wave-backend');
 const independent=process.env.WAVE_TEST_INDEPENDENT==='1';
 const fsdbBinary=independent?path.resolve(__dirname,'../bin/wave-backend-independent'):binary;
@@ -17,6 +18,10 @@ test('VCD protocol: metadata, window seed, binary values, truncation, recoverabl
   const m=await b.request('open',{path:path.resolve(__dirname,'../examples/demo.vcd')});
   assert.equal(m.backend,'rust-vcd');assert.equal(m.scale,'1ns');assert.equal(m.signals.length,4);
   const search=await b.request('search',{query:'tb.dut.data'});assert.equal(search.total,1);assert.equal(search.signals[0].name,'data[7:0]');
+  const wildcard=await searchWaveSignals(b,'tb.dut.*',0,100);
+  assert.ok(wildcard.signals.some(signal=>signal.name==='data[7:0]'));
+  const single=await searchWaveSignals(b,'tb.dut.???',0,100);
+  assert.ok(single.signals.some(signal=>signal.name==='clk'));
   const described=await b.request('describe',{signals:[m.signals[0].id]});assert.equal(described[0].name,m.signals[0].name);
   const clk=m.signals.find(s=>s.name==='clk');const data=m.signals.find(s=>s.name.startsWith('data'));
   const result=await b.request('query',{signals:[clk.id,data.id],start:'12',end:'31',limit:100});

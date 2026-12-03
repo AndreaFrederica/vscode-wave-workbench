@@ -481,7 +481,7 @@ export interface BackendProtocol {
     result: Signal[];
   };
   search: {
-    args: { query: string; offset?: number; limit?: number; startsWith?: boolean };
+    args: { query: string; offset?: number; limit?: number; startsWith?: boolean; wildcard?: boolean };
     result: SearchResult;
   };
   scopeSignals: {

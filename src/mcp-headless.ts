@@ -63,6 +63,7 @@ import {
 import { compareTransactions } from "./wave-transaction-compare";
 import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
 import { inspectStateMachine } from "./wave-fsm";
+import { searchWaveSignals } from "./wave-search";
 import { VcsUcliSession } from "./vcs-ucli";
 import { regressionTriageTool } from "./verification-regression";
 import { importDvsimRegressionTool } from "./regression-dvsim";
@@ -625,12 +626,14 @@ async function main(workspace: string) {
       if (selected === session.filename) selected = [...sessions.keys()].at(-1);
       return { waveform: session.filename, closed: true };
     }
-    if (name === "wave_search")
-      return await session.backend.request("search", {
-        query: (args.query ?? "") as string,
-        offset: (args.offset ?? 0) as number,
-        limit: (args.limit ?? 100) as number,
-      });
+    if (name === "wave_search") {
+      const query = (args.query ?? "") as string;
+      const offset = (args.offset ?? 0) as number;
+      const limit = (args.limit ?? 100) as number;
+      if (args.wildcard === true)
+        return await searchWaveSignals(session.backend, query, offset, limit);
+      return await session.backend.request("search", { query, offset, limit });
+    }
     if (name === "wave_save_project") {
       let destination =
         typeof args.path === "string"

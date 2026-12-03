@@ -1233,6 +1233,7 @@ export const toolDefinitions = [
       query: { type: "string" },
       offset: { type: "integer", minimum: 0 },
       limit: { type: "integer", minimum: 1, maximum: 1000 },
+      wildcard: { type: "boolean", description: "Treat * as any sequence and ? as one character in the full signal path." },
     },
     [],
   ),
