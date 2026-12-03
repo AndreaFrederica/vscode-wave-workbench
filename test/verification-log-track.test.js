@@ -96,5 +96,34 @@ test("related log search collects shared transaction attributes upward", async (
     result.matches.map((match) => match.line),
     [3, 1],
   );
+  assert.equal(result.attributeMode, "any");
   assert.equal(result.truncated, false);
+
+  const strict = await trackRelatedVerificationLog(
+    filename,
+    {
+      anchorLine: 3,
+      lookback: 3,
+      attributeKeys: ["SRC", "ADDR"],
+      attributeMode: "all",
+    },
+    AbortSignal.timeout(5000),
+  );
+  assert.deepEqual(strict.matches.map((match) => match.line), [3, 1]);
+  assert.equal(strict.attributeMode, "all");
+});
+
+test("related log search can require every selected attribute", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "wave-log-related-all-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "sim.log");
+  await fs.writeFile(filename, [
+    "accept SRC(RN_F) ID(44) ADDR(388a40a8)",
+    "same-src SRC(RN_F) ID(99) ADDR(1000)",
+    "error SRC(RN_F) ID(44) ADDR(388a40a8)",
+  ].join("\n"));
+  const result = await trackRelatedVerificationLog(filename, {
+    anchorLine: 3, lookback: 3, attributeKeys: ["SRC", "ID"], attributeMode: "all",
+  }, AbortSignal.timeout(5000));
+  assert.deepEqual(result.matches.map((match) => match.line), [3, 1]);
 });

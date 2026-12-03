@@ -128,6 +128,7 @@ export async function trackRelatedVerificationLog(
   const anchorLine = args.anchorLine ?? Number.MAX_SAFE_INTEGER;
   const lookback = args.lookback ?? 256;
   const keys = args.attributeKeys;
+  const attributeMode = args.attributeMode ?? "any";
   if (
     typeof anchorLine !== "number" ||
     !Number.isSafeInteger(anchorLine) ||
@@ -151,6 +152,8 @@ export async function trackRelatedVerificationLog(
       ))
   )
     throw Error("Attribute keys must be simple names.");
+  if (attributeMode !== "any" && attributeMode !== "all")
+    throw Error("Choose any or all related attributes.");
   if (/\.(?:fsdb|vcd|fst|gz)$/i.test(file) || !(await stat(file)).isFile())
     throw Error("Choose an uncompressed text log.");
   const input = createReadStream(file, { encoding: "utf8", signal: operation });
@@ -192,9 +195,12 @@ export async function trackRelatedVerificationLog(
     .filter((entry) => {
       if (entry.line === attributeEntry?.line) return true;
       const attributes = attributeMap(entry.text);
-      return [...selected].some(
+      const matches = [...selected].filter(
         ([key, value]) => attributes.get(key) === value,
       );
+      return attributeMode === "all"
+        ? matches.length === selected.size
+        : matches.length > 0;
     })
     .reverse();
   return {
@@ -202,6 +208,7 @@ export async function trackRelatedVerificationLog(
     anchorLine: Math.min(anchorLine, line),
     attributeLine: attributeEntry?.line,
     attributes: Object.fromEntries(selected),
+    attributeMode,
     matches,
     truncated: Math.min(anchorLine, line) > lookback,
   };

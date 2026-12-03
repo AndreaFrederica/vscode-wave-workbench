@@ -10137,3 +10137,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **后台断言详情。** `wave_assertion_summary` 现在同时返回按 property 聚合的 `summaries` 和逐 attempt 的 `attempts`。结构化记录中的子序列、标量局部变量、offending expressions、normalized/native status、时间和记录号可由 MCP/前台调用者读取。
 - [x] **入口回归。** 断言汇总工具使用临时 JSONL 实测返回聚合和逐 attempt metadata，类型检查、构建及 6 项断言汇总测试通过。 随后 `test/mcp-headless.test.js` 通过 12 项、失败 0 项、跳过 519 项，确认 MCP host 注册路径。
 - [ ] **原生字段边界。** FSDB/NPI 没有提供的 property 子序列、局部变量及额外 accepted/disabled 原生属性仍保持省略，并在清单中作为仿真器能力限制。
+
+### 长期对齐批次 1161
+
+- [x] **Upward Track 组合属性。** `wave_log_track` 的 related 模式新增 `attributeMode`。默认 `any` 保持现有共享属性追踪，`all` 要求每个选定属性同时匹配，结果回传实际模式供根因报告复现。
+- [x] **输入和 MCP 回归。** 真实格式夹具覆盖同一 `SRC` 不同 `ID` 的排除规则，普通相关搜索、严格组合搜索和 MCP host 均通过。定向日志测试 3/3 通过，MCP 测试 12/12 通过，失败均为 0。
+- [ ] **原版边界。** RDA 的 VIP 属性识别和跨消息自动收集仍需要原版 VIP 插桩及许可证可用时对照，Workbench 继续限定为文本日志中的显式 `NAME(value)` 属性。
