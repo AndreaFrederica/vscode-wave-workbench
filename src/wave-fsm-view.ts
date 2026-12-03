@@ -7,6 +7,7 @@ import type { Viewer } from "./viewer";
 import { detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, readFsmClock,
   readFsmSequences, resolveFsmSequence, type inspectStateMachine } from "./wave-fsm";
 import { findSignal } from "./signal-lookup";
+import { extractFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
 import type { FsmView } from "./project";
 import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
@@ -17,6 +18,7 @@ export function showStateGraph(
   viewer: Viewer,
   result: Awaited<ReturnType<typeof inspectStateMachine>>,
   report: ReportError,
+  queryRtl?: FsmRtlQuery,
 ) {
   const escape = (s: string) =>
     s.replace(
@@ -229,11 +231,43 @@ export function showStateGraph(
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
     <h3>State transitions</h3><ul>${edges}</ul>
+    ${queryRtl ? '<p><button type="button" id="load-rtl">Load RTL Conditions</button></p><section id="rtl-evidence" aria-label="RTL conditions"></section>' : ''}
     ${sequenceResults ? "<h3>Sequence matches</h3><ul>" + sequenceResults + "</ul>" : ""}
     ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
     ${result.sequenceTruncated ? "<p>Sequence match limit reached.</p>" : ""}
     <script nonce="${nonce}">
       const host = acquireVsCodeApi();
+      const rtlEvidence = document.getElementById("rtl-evidence");
+      document.getElementById("load-rtl")?.addEventListener("click", () => host.postMessage({loadRtl: true}));
+      function renderRtl(data) {
+        const heading = document.createElement("h3");
+        heading.textContent = "RTL transition candidates";
+        const machine = document.createElement("p");
+        machine.textContent = [data.current, data.next, ...data.triggers.map(trigger => trigger.edge + " " + trigger.signal)]
+          .filter(Boolean).join(" · ");
+        const inputs = document.createElement("ul");
+        data.controls.forEach((name, index) => {
+          const row = document.createElement("li");
+          const button = document.createElement("button");
+          button.textContent = "Add " + name + " to waveform";
+          button.addEventListener("click", () => host.postMessage({rtlInput: index}));
+          row.append(button);
+          inputs.append(row);
+        });
+        const clauses = document.createElement("ul");
+        data.candidates.forEach((edge, index) => {
+          const row = document.createElement("li");
+          row.textContent = edge.from + " → " + edge.to + (edge.condition ? " · " + edge.condition : "") + " ";
+          const button = document.createElement("button");
+          button.textContent = "Open RTL";
+          button.addEventListener("click", () => host.postMessage({rtlSource: index}));
+          row.append(button);
+          clauses.append(row);
+        });
+        const status = document.createElement("p");
+        status.textContent = data.candidates.length + " candidates · " + data.unresolved + " unresolved assignments";
+        rtlEvidence.replaceChildren(heading, machine, inputs, status, clauses);
+      }
       const states = Array.from(document.querySelectorAll("[data-state]"));
       const current = document.getElementById("current");
       const canvas = document.getElementById("diagram");
@@ -646,6 +680,14 @@ export function showStateGraph(
         if (tick !== undefined) host.postMessage({tick});
       });
       window.addEventListener("message", ({data}) => {
+        if (data.rtl && rtlEvidence) {
+          renderRtl(data.rtl);
+          return;
+        }
+        if (typeof data.rtlStatus === "string" && rtlEvidence) {
+          rtlEvidence.textContent = data.rtlStatus;
+          return;
+        }
         if (data.searchSettings) {
           savedSequences = data.searchSettings.sequences;
           clock = data.searchSettings.clock;
@@ -708,6 +750,8 @@ export function showStateGraph(
   let stepping = false;
   let reading = false;
   let editing = false;
+  let rtlLoading = false;
+  let rtl: FsmRtlEvidence | undefined;
   let clock = result.clock;
   let sequences = result.sequences ?? [];
   const settings = () => viewer.document.fsmViews?.find(entry => entry.signal === result.signal);
@@ -859,7 +903,53 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput }) => {
+    if (loadRtl === true && queryRtl && !rtlLoading && !viewer.disposed) {
+      rtlLoading = true;
+      rtl = undefined;
+      try {
+        const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+        await panel.webview.postMessage({ rtlStatus: "Reading RTL trace…" });
+        const signal = await stateSignal();
+        rtl = await extractFsmRtl(await queryRtl(operation), signal.width, Object.fromEntries(names), operation);
+        operation.throwIfAborted();
+        await panel.webview.postMessage({ rtl: {
+          current: rtl.current.signal, next: rtl.next?.signal, triggers: rtl.triggers,
+          controls: rtl.controls, unresolved: rtl.unresolved.length,
+          candidates: rtl.candidates.map(edge => ({
+            from: names.get(edge.from) ?? rtl!.states[edge.from],
+            to: names.get(edge.to) ?? rtl!.states[edge.to],
+            condition: edge.conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
+              : "!(" + (guard.text ?? "condition") + ")").join(" && "),
+          })),
+        } });
+      } catch (error) {
+        if (!controller.signal.aborted) await panel.webview.postMessage({
+          rtlStatus: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        rtlLoading = false;
+      }
+      return;
+    }
+    if (Number.isSafeInteger(rtlSource) || Number.isSafeInteger(rtlInput)) {
+      if (viewer.disposed || !rtl) return;
+      try {
+        const location = rtl.candidates[rtlSource]?.source;
+        if (location?.uri.startsWith("file:")) {
+          const { line, character } = location.range.start;
+          const position = new code.Position(line, character);
+          await code.window.showTextDocument(code.Uri.parse(location.uri), {
+            selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
+          });
+        }
+        const signal = rtl.controls[rtlInput];
+        if (signal) await editWaveView(viewer, { action: "add", signals: [signal] }, controller.signal);
+      } catch (error) {
+        if (!controller.signal.aborted) report(error);
+      }
+      return;
+    }
     if (editClock === true || editSequences === true || detect === true) {
       if (viewer.disposed || editing || stepping) return;
       editing = true;

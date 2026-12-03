@@ -329,6 +329,12 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
         () => viewer,
       )("wave_trace_context", args, operation),
+    traceDrivers: (viewer, signal, operation) =>
+      analyses.tools(
+        vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
+        () => viewer,
+      )("wave_trace_drivers", { signal, maxDepth: 4 }, operation) as
+        ReturnType<import("./wave-fsm-rtl").FsmRtlQuery>,
     clockDomains: (viewer, operation, sdc) =>
       analyses.tools(
         vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),

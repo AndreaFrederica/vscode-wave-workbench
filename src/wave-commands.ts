@@ -52,6 +52,7 @@ import { tracePackedSelection } from "./rtl-trace-observations";
 import { addDirectFanin, editWaveView } from "./wave-view-tools";
 
 import { decoderStateLabels, inspectStateMachine } from "./wave-fsm";
+import type { FsmRtlQuery } from "./wave-fsm-rtl";
 import { showStateGraph } from "./wave-fsm-view";
 import {
   formatFsdbTransactionComparison,
@@ -145,6 +146,7 @@ export function registerWaveCommands(
     traceContentionRange,
     showContentionSchematic,
     traceContext,
+    traceDrivers,
     clockDomains,
     decodeWindow,
     openVcsFailure,
@@ -188,6 +190,7 @@ export function registerWaveCommands(
       args: Record<string, unknown>,
       operation: AbortSignal,
     ) => Promise<unknown>;
+    traceDrivers: (viewer: Viewer, signal: string, operation: AbortSignal) => ReturnType<FsmRtlQuery>;
     clockDomains: (
       viewer: Viewer,
       operation: AbortSignal,
@@ -3978,7 +3981,8 @@ export function registerWaveCommands(
         ];
         viewer.document.dirty = true;
       }
-      if (!viewer.disposed) showStateGraph(vscode, viewer, result, report);
+      if (!viewer.disposed) showStateGraph(vscode, viewer, result, report,
+        operation => traceDrivers(viewer, stateSignal, operation));
     },
     browseTransactionWindow: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, true),

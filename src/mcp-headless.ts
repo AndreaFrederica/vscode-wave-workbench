@@ -62,6 +62,7 @@ import {
 } from "./verification-events";
 import { compareTransactions } from "./wave-transaction-compare";
 import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
+import type { FsmRtlQuery } from "./wave-fsm-rtl";
 import { inspectStateMachine } from "./wave-fsm";
 import { searchWaveSignals } from "./wave-search";
 import { VcsUcliSession } from "./vcs-ucli";
@@ -632,6 +633,11 @@ async function main(workspace: string) {
             }
           : args,
         signal,
+        args.rtl === true ? (request => analysisTools("wave_trace_drivers", {
+          waveform: args.waveform, signal: args.signal, filelist: args.filelist,
+          simulationDirectory: args.simulationDirectory, videManifest: args.videManifest,
+          maxDepth: 4,
+        }, request)) as FsmRtlQuery : undefined,
       );
     }
     if (name === "wave_view") return editWaveView(session.state, args, signal);

@@ -2140,6 +2140,8 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const backend = new Backend(path.resolve(__dirname, '../bin/wave-backend'));
   const errors = [];
   const messages = [];
+  const openedSource = [];
+  const location = {uri: 'file:///fsm.sv', range: {start: {line: 6, character: 4}}};
   let receive;
   let dispose;
   const inputs = ['Upcoming high', 'HIGH', 'tb.dut.rst_n', '2'];
@@ -2167,8 +2169,11 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         viewer.rtlCursor = {tick: args.time};
       },
     };
-    showStateGraph({ViewColumn: {}, window: {
+    showStateGraph({ViewColumn: {}, Uri: {parse: uri => uri},
+      Position: class { constructor(line, character) { Object.assign(this, {line, character}); } },
+      Range: class { constructor(start) { this.start = start; } }, window: {
       createWebviewPanel: () => panel,
+      showTextDocument: async (uri, options) => openedSource.push({uri, ...options.selection.start}),
       showQuickPick: async entries => entries[0],
       showInputBox: async ({validateInput}) => {
         const value = inputs.shift();
@@ -2176,7 +2181,12 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         return value;
       },
     }},
-      viewer, result, error => errors.push(String(error)));
+      viewer, result, error => errors.push(String(error)), async () => ({
+        root: 0, scope: 'elaborated',
+        signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location}],
+        assignments: [{kind: 'nonblocking', targets: [0], value: {op: 'unsignedBit', args: true},
+          location, hasUnresolvedOperands: false, inputs: []}],
+      }));
     await page.exposeFunction('sendToHost', async message => {
       await receive(message);
       messages.push(message);
@@ -2250,6 +2260,11 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       sequences: [{name: 'Upcoming high', states: ['1']}],
       clock: {signal: 'tb.dut.rst_n', edge: 'rising', delay: '2'},
     });
+    await page.getByRole('button', {name: 'Load RTL Conditions'}).click();
+    const rtl = page.getByRole('region', {name: 'RTL conditions'});
+    await expect(rtl).toContainText('LOW → HIGH');
+    await rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'}).getByRole('button', {name: 'Open RTL'}).click();
+    await expect.poll(() => openedSource).toEqual([{uri: location.uri, line: 6, character: 4}]);
     expect(errors).toEqual([]);
   } finally {
     dispose?.();

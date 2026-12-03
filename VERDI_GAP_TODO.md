@@ -10693,6 +10693,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **原版 nWave 录波对照。** Verdi T-2022.06-SP2 在 VNC `:25` 上运行 `nWave -nogui`，读取 7、17、27、37、47 ns 的状态为 `00、01、01、10、00`，与 Workbench 样本一致。原始输出见 `/tmp/ww-nstate-1255.dUbL5F/original/nwave.out`。
 - [ ] **原版 nState 与剩余范围。** `fsmAnalyzeFSM` 使用模块实例 `fsm_tb.dut` 返回 0。Tcl 手册要求传入 nSchema 识别的完整 FSM 实例，识别探针在 Xvfb 和 VNC 均超时。原版 Detect 结果、序列游标及 VS Code VNC 交互继续待核对。Workbench 的检测基于可见的已知态变化，采样值取 tick 末值。
 
+### 长期对齐批次 1256
+
+- [x] **RTL 条件和源码导航。** 对照 Verdi 命令手册第 672–675 页，nState 的 `Load RTL Conditions` 从链接的 VIDE RTL 追踪读取当前态、可确认的下一态、边沿触发信号、条件输入和转移赋值候选。状态图可跳到转移赋值源码，并将已录波的条件输入加入波形。前台和 headless `wave_fsm` 可用 `rtl: true` 取得相同信息。
+- [x] **两进程 FSM 实测。** VCS T-2022.06-SP2 FSDB 和 Verilator 5.054 VCD 加设计数据库的数据在六条 RTL 候选、条件、触发沿及源码位置上完全一致，包含正常转移和复位分支。Chromium 验证从状态图打开对应 RTL。类型检查、构建通过。Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。日志和对照输出见 `/tmp/ww-nstate-1256.KB6l2M/`。
+- [ ] **剩余范围。** 当前提取以可解析的整信号赋值和条件为依据，保存各条源码候选，赋值覆盖顺序、动作提取及 FSM 间端口连接仍需实现。实测中 VIDE 对该夹具的局部命名常量未返回值，相关赋值报告为未解析。原版 Verdi 在 VNC 加载自带 VHDL 示例并打开 nSchema，顶层 `system` 查询返回 0，尚未得到子实例的原生状态图及条件表。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

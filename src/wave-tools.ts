@@ -337,6 +337,10 @@ export const toolDefinitions = [
       start: { type: "string" },
       end: { type: "string" },
       tick: { type: "string" },
+      rtl: { type: "boolean", description: "Extract transition candidates, control inputs and source locations from the linked RTL trace project." },
+      filelist: { type: "string" },
+      simulationDirectory: { type: "string" },
+      videManifest: { type: "string" },
       states: {
         type: "object",
         description: "Four-state bit encodings mapped to state names.",

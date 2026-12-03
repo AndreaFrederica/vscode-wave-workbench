@@ -26,6 +26,7 @@ import {
 } from "./verification-events";
 import { compareTransactions } from "./wave-transaction-compare";
 import { compareFsdbTransactions } from "./wave-fsdb-transaction-compare";
+import type { FsmRtlQuery } from "./wave-fsm-rtl";
 import { inspectStateMachine } from "./wave-fsm";
 import { searchWaveSignals } from "./wave-search";
 import { regressionTriageTool } from "./verification-regression";
@@ -393,6 +394,11 @@ export function registerWaveForegroundTools(
                     }
                   : args,
                 operation,
+                args.rtl === true ? (request => analysisTools("wave_trace_drivers", {
+                  waveform: viewer.uri.fsPath, signal: args.signal, filelist: args.filelist,
+                  simulationDirectory: args.simulationDirectory, videManifest: args.videManifest,
+                  maxDepth: 4,
+                }, request)) as FsmRtlQuery : undefined,
               );
             }
             if (name === "wave_close") {
