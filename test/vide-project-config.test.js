@@ -8,7 +8,17 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { promisify } = require("node:util");
-const { discoverVcsRebuild, readSimulationFilelist, previewVideManifest, simulationFilelistsCurrent, traceVideManifest } = require("../dist/vide-project-config");
+const { discoverVcsRebuild, fallbackVideManifest, readSimulationFilelist, previewVideManifest, simulationFilelistsCurrent, traceVideManifest } = require("../dist/vide-project-config");
+
+test("VIDE manifest fallback removes only unsupported external call metadata", () => {
+  const manifest = 'source_files = ["dut.sv"]\nexternal_system_calls = ["$fsdbDumpvars"]\ntop_modules = ["tb"]\n';
+  assert.equal(
+    fallbackVideManifest(manifest, new Error("unknown field `external_system_calls`")),
+    'source_files = ["dut.sv"]\ntop_modules = ["tb"]\n',
+  );
+  assert.equal(fallbackVideManifest(manifest, new Error("invalid source_files")), undefined);
+  assert.equal(fallbackVideManifest('source_files = []\n', new Error("unknown field `external_system_calls`")), undefined);
+});
 
 test("VCS rebuild metadata discovers the compile directory and keeps build inputs", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-rebuild-"));

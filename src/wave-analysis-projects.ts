@@ -23,6 +23,7 @@ import {
 } from "./rtl-trace";
 import {
   discoverVcsRebuild,
+  fallbackVideManifest,
   readSimulationFilelist,
   simulationFilelistsCurrent,
   simulationInputFingerprint,
@@ -108,16 +109,8 @@ export function createAnalysisProjects<V extends AnalysisView>(
     try {
       return await api.openTraceProject(manifest);
     } catch (error) {
-      const message = String(error);
-      if (
-        !manifest.includes("external_system_calls = ") ||
-        !/external_system_calls|unknown field/i.test(message)
-      )
-        throw error;
-      const compatible = manifest.replace(
-        /^external_system_calls = .*\r?\n/m,
-        "",
-      );
+      const compatible = fallbackVideManifest(manifest, error);
+      if (compatible === undefined) throw error;
       return api.openTraceProject(compatible);
     }
   }

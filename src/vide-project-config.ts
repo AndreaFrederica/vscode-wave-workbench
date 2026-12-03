@@ -991,3 +991,13 @@ export function traceVideManifest(
       .join("\n") + "\n"
   );
 }
+
+export function fallbackVideManifest(manifest: string, error: unknown) {
+  const message = String(error);
+  if (
+    !manifest.includes("external_system_calls = ") ||
+    !/external_system_calls|unknown field/i.test(message)
+  )
+    return;
+  return manifest.replace(/^external_system_calls = .*\r?\n/m, "");
+}
