@@ -176,12 +176,16 @@ export function showStateGraph(
       button.transition-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       button.state-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       body.hide-transition-conditions .transition-condition-edit { visibility:hidden; }
+      body.hide-transition-actions .transition-action-edit { visibility:hidden; }
+      body.hide-state-actions .state-action-edit { visibility:hidden; }
       #diagram-scroll { max-width:100%; overflow:auto; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
+    <p><button type="button" id="toggle-transition-actions" aria-pressed="true">Hide transition actions</button></p>
+    <p><button type="button" id="toggle-state-actions" aria-pressed="true">Hide state actions</button></p>
     ${diagram ? '<div id="diagram-scroll"><canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas></div>' : ""}
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
@@ -195,6 +199,8 @@ export function showStateGraph(
       const current = document.getElementById("current");
       const canvas = document.getElementById("diagram");
       const toggleConditions = document.getElementById("toggle-conditions");
+      const toggleTransitionActions = document.getElementById("toggle-transition-actions");
+      const toggleStateActions = document.getElementById("toggle-state-actions");
       const diagram = ${JSON.stringify(diagram ?? null).replace(/</g, "\\u003c")};
       const paths = [];
       let conditionsVisible = true;
@@ -208,6 +214,21 @@ export function showStateGraph(
         updateConditions();
       });
       updateConditions();
+      function installToggle(button, className, visibleText, hiddenText) {
+        let visible = true;
+        const update = () => {
+          document.body.classList.toggle(className, !visible);
+          button.textContent = visible ? hiddenText : visibleText;
+          button.setAttribute("aria-pressed", String(visible));
+        };
+        button?.addEventListener("click", () => {
+          visible = !visible;
+          update();
+        });
+        update();
+      }
+      installToggle(toggleTransitionActions, "hide-transition-actions", "Show transition actions", "Hide transition actions");
+      installToggle(toggleStateActions, "hide-state-actions", "Show state actions", "Hide state actions");
       function draw(active) {
         for (const node of states) node.classList.toggle("active", node.dataset.state === active);
         if (!canvas) return;
