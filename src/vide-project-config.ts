@@ -994,10 +994,8 @@ export function traceVideManifest(
 
 export function fallbackVideManifest(manifest: string, error: unknown) {
   const message = String(error);
-  if (
-    !manifest.includes("external_system_calls = ") ||
-    !/external_system_calls/i.test(message)
-  )
+  const field = /unknown field [`'](external_system_calls|default_timescale)[`']/i.exec(message)?.[1];
+  if (!field || !manifest.includes(field + " = "))
     return;
-  return manifest.replace(/^external_system_calls = .*\r?\n/m, "");
+  return manifest.replace(new RegExp("^" + field + " = .*\\r?\\n", "mi"), "");
 }

@@ -10402,3 +10402,15 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1204
 
 - [x] **优先项摘要审计。** 顶部能力摘要已同步批次 3084–3121 的现状，同 ID 插入重试和跨工作树归组不再被描述为已知错误，证据不足的重复事务和未提交改名限制仍明确保留。
+
+### 长期对齐批次 1205
+
+- [x] **VIDE 可选字段兼容扩展。** 当前 VIDE 版本还拒绝 `default_timescale`。manifest 回退现在只针对错误明确指出的 `external_system_calls` 或 `default_timescale` 删除对应可选行，其他未知字段继续报错。
+- [x] **回归。** 配置测试新增 `default_timescale` 回退和无关字段反例。泛型数组 VCS/KDB trace 复验不再因该字段产生 TOML compilation gap。
+- [ ] **边界。** 不同 VIDE 版本对其他可选 manifest 字段的支持差异仍需逐版本核对。
+
+### 长期对齐批次 1206
+
+- [x] **连续字段回退。** trace project 打开现在最多迭代三次兼容重试，逐个移除当前 VIDE 明确拒绝的 `default_timescale` 和 `external_system_calls`。修复了两个字段同时存在时只完成一次回退的问题。
+- [x] **回归。** manifest 单元测试覆盖两个可选字段连续删除，泛型 interface array 的真实 MCP trace 复验不再出现这两个 TOML compilation gap。
+- [ ] **边界。** 不同 VIDE 版本对其他可选 manifest 字段的支持差异仍需逐版本核对。

@@ -105,14 +105,17 @@ export function createAnalysisProjects<V extends AnalysisView>(
       throw Error(
         "The active VIDE extension needs simulation project support.",
       );
-    const manifest = traceVideManifest(config);
-    try {
-      return await api.openTraceProject(manifest);
-    } catch (error) {
-      const compatible = fallbackVideManifest(manifest, error);
-      if (compatible === undefined) throw error;
-      return api.openTraceProject(compatible);
+    let manifest = traceVideManifest(config);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await api.openTraceProject(manifest);
+      } catch (error) {
+        const compatible = fallbackVideManifest(manifest, error);
+        if (compatible === undefined) throw error;
+        manifest = compatible;
+      }
     }
+    throw Error("VIDE rejected all compatible trace project manifests.");
   }
 
   function openTraceBuildProject(buildManifest: TraceBuildManifest) {

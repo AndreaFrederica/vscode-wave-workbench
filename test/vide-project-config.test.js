@@ -19,6 +19,14 @@ test("VIDE manifest fallback removes only unsupported external call metadata", (
   assert.equal(fallbackVideManifest(manifest, new Error("invalid source_files")), undefined);
   assert.equal(fallbackVideManifest(manifest, new Error("unknown field `other_field`")), undefined);
   assert.equal(fallbackVideManifest('source_files = []\n', new Error("unknown field `external_system_calls`")), undefined);
+  const timescale = 'default_timescale = "1ns/1ns"\nsource_files = ["dut.sv"]\n';
+  assert.equal(
+    fallbackVideManifest(timescale, new Error("unknown field `default_timescale`")),
+    'source_files = ["dut.sv"]\n',
+  );
+  const both = 'default_timescale = "1ns/1ns"\nexternal_system_calls = ["$fsdbDumpvars"]\nsource_files = ["dut.sv"]\n';
+  const once = fallbackVideManifest(both, new Error("unknown field `default_timescale`"));
+  assert.equal(fallbackVideManifest(once, new Error("unknown field `external_system_calls`")), 'source_files = ["dut.sv"]\n');
 });
 
 test("VCS rebuild metadata discovers the compile directory and keeps build inputs", async (t) => {
