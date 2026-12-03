@@ -40,6 +40,28 @@ test("execution evidence accepts and reports a VCS external VPI write", () => {
   }}), false);
 });
 
+const externalVpiFixture = process.env.WAVE_TEST_VCS_EXTERNAL_VPI;
+test("replays a real VCS external VPI write event", {
+  skip: !externalVpiFixture,
+}, async () => {
+  const fixture = path.resolve(externalVpiFixture);
+  const replay = await readExecutionEvidence(
+    path.join(fixture, "execution-v2.jsonl"),
+    path.join(fixture, "trace.vcd"),
+    "1ns",
+    "vcs_external_vpi_tb",
+    "q",
+    "0",
+    "2",
+  );
+  const event = replay.events.find(({ kind }) => kind === "external-observation");
+  assert.deepEqual(event?.externalWrite, {
+    api: "vpi_put_value",
+    value: "10100101",
+    captured: { tick: "1", ordinal: event.ordinal },
+  });
+});
+
 test("live attribution matches both writes of a pulse and rejects incomplete probe coverage", async (t) => {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), "wave-live-writers-"),

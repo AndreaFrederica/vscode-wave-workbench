@@ -10488,3 +10488,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **跨作用域数组能力复核。** 真实 VCS 夹具使用一层 wrapper 将 `[3:2]` interface port 转发到 `[1:0]` leaf，并从顶层 `x[4:5]` 连接。VCS 可生成 KDB，但当前 independent Trace 对顶层 `p` 只返回 `unresolvedHierarchicalRead`，没有可复验的跨 wrapper interface 绑定。
 - [x] **限制分类。** 二维 interface 数组端口由 VCS T-2022.06-SP2 在 elaboration 阶段直接报 `Unsupported MDA of interfaces`。一层 wrapper 的静态数据库缺口与该编译器限制分别保留。
 - [ ] **剩余范围。** Vide/Verdi 原生 Trace X 的跨 wrapper interface 图形证据、其他可被当前仿真器 elaboration 的跨作用域数组形式和动态对象身份仍需继续对照。
+
+### 长期对齐批次 1220
+
+- [x] **外部 VPI 可重复夹具。** 将 VCS system-task 外部写入夹具和 C driver 加入 `test/fixtures/trace`，固定 `vcs_external_vpi_tb.q` 在 tick 1 写入 `10100101`。
+- [x] **自动回放入口。** `WAVE_TEST_VCS_EXTERNAL_VPI` 可对 seal 后的真实 execution log 执行 reader 回归，检查 `externalWrite` 的 API、值、tick 和 ordinal。
+- [ ] **剩余范围。** 未接入 export 或 link wrapper 的外部 C 写入、延时提交、动态对象身份和跨作用域数组仍需继续对照。
