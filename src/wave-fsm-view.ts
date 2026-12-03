@@ -277,7 +277,7 @@ export function showStateGraph(
       toggleAnnotation?.addEventListener("click", () => {
         annotationVisible = !annotationVisible;
         updateAnnotation();
-        draw(annotationVisible ? ${JSON.stringify(result.current?.bits ?? null)} : null);
+        draw(annotationVisible ? ${JSON.stringify(result.current?.bits ?? null)} : null, ${JSON.stringify(result.tick)});
       });
       toggleAnimation?.addEventListener("click", () => {
         animationEnabled = !animationEnabled;
@@ -296,7 +296,7 @@ export function showStateGraph(
       findState?.addEventListener("keydown", event => {
         if (event.key === "Enter") findStateButton?.click();
       });
-      function draw(active) {
+      function draw(active, atTick) {
         for (const node of states) node.classList.toggle("active", node.dataset.state === active);
         if (!canvas) return;
         const ctx = canvas.getContext("2d");
@@ -318,7 +318,10 @@ export function showStateGraph(
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.lineWidth = 1.4;
         paths.length = 0;
-        for (const edge of diagram.edges) {
+        const activeEdge = atTick === undefined ? -1 : diagram.edges.reduce((best, edge, index) =>
+          BigInt(edge.tick) <= BigInt(atTick) && (best < 0 || BigInt(edge.tick) > BigInt(diagram.edges[best].tick))
+            ? index : best, -1);
+        diagram.edges.forEach((edge, edgeIndex) => {
           const from = nodes[edge.from], to = nodes[edge.to];
           if (edge.from === edge.to) {
             const curve = new Path2D();
@@ -332,7 +335,7 @@ export function showStateGraph(
               from.x - nodeWidth * 0.28,
               top,
             );
-            ctx.strokeStyle = from.bits === active ? accent : fg;
+            ctx.strokeStyle = edgeIndex === activeEdge || from.bits === active ? accent : fg;
             ctx.stroke(curve);
             const arrowX = from.x - nodeWidth * 0.28;
             const arrowY = top;
@@ -342,7 +345,7 @@ export function showStateGraph(
             ctx.lineTo(arrowX + 9, arrowY + 4);
             ctx.stroke();
             paths.push({ curve, tick: edge.tick });
-            continue;
+            return;
           }
           const dx = to.x - from.x, dy = to.y - from.y;
           const length = Math.hypot(dx, dy);
@@ -353,7 +356,7 @@ export function showStateGraph(
           const curve = new Path2D();
           curve.moveTo(from.x + dx * inset, from.y + dy * inset);
           curve.quadraticCurveTo(cx, cy, x, y);
-          ctx.strokeStyle = from.bits === active ? accent : fg;
+          ctx.strokeStyle = edgeIndex === activeEdge || from.bits === active ? accent : fg;
           ctx.stroke(curve);
           const angle = Math.atan2(y - cy, x - cx);
           ctx.beginPath();
@@ -362,7 +365,7 @@ export function showStateGraph(
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
           paths.push({curve, tick:edge.tick});
-        }
+        });
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.font = "13px " + palette.fontFamily;
@@ -378,7 +381,7 @@ export function showStateGraph(
           ctx.fillText(node.label, node.x, node.y, nodeWidth - 10);
         }
       }
-      draw(${JSON.stringify(result.current?.bits ?? null)});
+      draw(${JSON.stringify(result.current?.bits ?? null)}, ${JSON.stringify(result.tick)});
       canvas?.addEventListener("click", event => {
         const ctx = canvas.getContext("2d");
         const rect = canvas.getBoundingClientRect();
@@ -434,7 +437,7 @@ export function showStateGraph(
           if (editor) editor.textContent = data.label;
           const entry = diagram?.states?.find(state => state.bits === data.rename);
           if (entry) entry.label = data.label;
-          draw(data.bits);
+          draw(data.bits, data.tick);
           return;
         }
         if (data.transition) {
@@ -459,7 +462,7 @@ export function showStateGraph(
         }
         if (!annotationVisible) return;
         current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
-        draw(data.bits);
+        draw(data.bits, data.tick);
       });
     </script></body></html>`;
   const allowed = new Set([

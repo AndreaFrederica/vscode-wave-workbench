@@ -10640,6 +10640,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
 - [ ] **原版边界。** Verdi 活动标注的原生信号值、重复同状态事件、时钟联动、Fit Select Set、Junction、端口链接和自动布局仍需继续对照。
 
+### 长期对齐批次 1248
+
+- [x] **Active Annotation 转移弧。** 状态图活动标注现在按当前游标选择最近已发生的转移 occurrence，并同时高亮对应转移弧和当前状态。
+- [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
+- [ ] **原版边界。** Verdi 原生状态值、时钟联动、重复同状态事件、Fit Select Set、Junction、端口链接和自动布局仍需继续对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
