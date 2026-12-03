@@ -10818,6 +10818,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。
 - [x] **双仿真器验收。** 在 300 编码夹具中保存 299 → 0 的局部图，写入并重新读取 `.waveproj` 后再次打开。VCS FSDB 和 Verilator VCD 均恢复两端状态及 300 ns 转移入口。验收日志见 `/tmp/ww-nstate-1275.YIeuqU/vcs-ui.log` 与 `verilator-ui.log`。
 
+### 长期对齐批次 1276
+
+- [x] **直接打开已保存的局部图。** 在 VS Code 命令面板运行 `Wave Workbench: Open Saved Partial FSM…`，可按名称或状态信号选择工程中的局部图。命令从工程加载状态配置，按需要恢复 RTL，并允许打开未录波的状态信号。
+- [x] **未录波状态验收。** VCS FSDB 和 Verilator VCD 均通过真实 VIDE 追踪恢复两个状态及五条 RTL 候选。命令注册验收使用这两份录波和替身 VS Code 接口，检查工程重开后直接打开同名局部图。Chromium 验证静态转移跳转到 RTL。证据见 `/tmp/ww-nstate-1276.nVLGWZ/verified.ndjson`、`command-verified.ndjson` 与 `chromium.log`。
+- [x] **集中回归。** Node 回归 352 项通过、0 项失败、737 项跳过。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

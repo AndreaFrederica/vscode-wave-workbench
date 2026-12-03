@@ -2352,7 +2352,7 @@ test('nState searches across pages and expands a boundary transition in Partial 
 
 test('nState fits selected nodes, restores its viewport, and keeps the latest cursor hidden or shown', async ({page}) => {
   const {inspectStateMachine} = require('../dist/wave-fsm');
-  const {showStateGraph} = require('../dist/wave-fsm-view');
+  const {showSavedPartialFsm, showStateGraph} = require('../dist/wave-fsm-view');
   const backend = new Backend(path.resolve(__dirname, '../bin/wave-backend'));
   const errors = [];
   const messages = [];
@@ -2651,12 +2651,14 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     }, AbortSignal.timeout(5000), sourceOnlyQuery);
     expect(sourceOnly.recorded).toBe(false);
     dispose?.();
-    showStateGraph(code, viewer, sourceOnly, error => errors.push(String(error)), sourceOnlyQuery);
+    expect(showSavedPartialFsm(code, viewer, sourceOnly, {name: 'RTL recovery', states: ['0', '1'], rtl: true},
+      error => errors.push(String(error)), sourceOnlyQuery)).toBe(2);
     await page.route('http://wave.test/undumped', route => route.fulfill({
       contentType: 'text/html', body: panel.webview.html,
     }));
     await page.goto('http://wave.test/undumped');
     await expect(page.locator('#diagram')).toBeVisible();
+    await expect(page.locator('#partial-members')).toHaveText('2 of 2 states');
     await expect(page.getByRole('button', {name: 'Add Signal(s) to Waveform'})).toBeDisabled();
     await page.getByRole('button', {name: 'Open transition RTL'}).first().click();
     await expect.poll(() => openedSource.at(-1)?.line).toBe(9);

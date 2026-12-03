@@ -53,7 +53,7 @@ import { addDirectFanin, editWaveView } from "./wave-view-tools";
 
 import { decoderStateLabels, inspectStateMachine } from "./wave-fsm";
 import type { FsmRtlQuery } from "./wave-fsm-rtl";
-import { showStateGraph } from "./wave-fsm-view";
+import { showSavedPartialFsm, showStateGraph } from "./wave-fsm-view";
 import {
   formatFsdbTransactionComparison,
   fsdbComparisonPageSize,
@@ -3869,6 +3869,37 @@ export function registerWaveCommands(
         "waveWorkbench.protocolTransactionTable",
         true,
       ),
+    openSavedPartialFsm: async () => {
+      const viewer = getCurrent();
+      if (!viewer) throw Error("Open a waveform project first.");
+      const items = (viewer.document.fsmViews ?? []).flatMap(fsm =>
+        (fsm.partialViews ?? []).map(saved => ({label: saved.name, description: fsm.signal, fsm, saved})));
+      if (!items.length) {
+        void vscode.window.showInformationMessage("This waveform project has no saved Partial FSMs.");
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(items, {title: "Open a saved Partial FSM", matchOnDescription: true});
+      if (!picked || viewer.disposed) return;
+      const {fsm, saved} = picked;
+      const query: FsmRtlQuery = (operation, direction, signal = fsm.signal) => traceFsmRtl(viewer, signal, operation, direction);
+      const args = {...fsm, tick: String(viewer.rtlCursor?.tick ?? viewer.meta.start)};
+      let rtlError: unknown;
+      const operation = AbortSignal.timeout(30000);
+      const result = await inspectStateMachine(viewer, args, operation, saved.rtl ? query : undefined).catch(async error => {
+        if (!saved.rtl) throw error;
+        rtlError = error;
+        try {
+          return await inspectStateMachine(viewer, args, operation);
+        } catch {
+          throw error;
+        }
+      });
+      if (viewer.disposed) return;
+      const count = showSavedPartialFsm(vscode, viewer, result, saved, report, query);
+      if (rtlError) report(rtlError instanceof Error ? rtlError : Error(String(rtlError)));
+      if (count !== saved.states.length)
+        void vscode.window.showWarningMessage("Available states in " + saved.name + " · " + count + " of " + saved.states.length);
+    },
     inspectFsm: async () => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open a waveform first.");

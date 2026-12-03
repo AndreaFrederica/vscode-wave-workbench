@@ -789,6 +789,10 @@
         "title": "Wave Workbench: Inspect State Machine…"
       },
       {
+        "command": "waveWorkbench.openSavedPartialFsm",
+        "title": "Wave Workbench: Open Saved Partial FSM…"
+      },
+      {
         "command": "waveWorkbench.protocolTransactionTable",
         "title": "Wave Workbench: Open Protocol Transaction Table…"
       },

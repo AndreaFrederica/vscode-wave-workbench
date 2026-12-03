@@ -9,12 +9,30 @@ import { analyzeFsm, detectFsmStateDelay, findFsmClockSignal, findFsmSample, fin
 import { findExactSignal, findSignal } from "./signal-lookup";
 import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
 import { accumulateFsmReports, type FsmAnalysisReport } from "./wave-fsm-report";
-import { readFsmPartialViews, type FsmView } from "./project";
+import { readFsmPartialViews, type FsmPartialView, type FsmView } from "./project";
 import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
 import type { ReportError } from "./wave-extension-types";
 
 const fsmTransfers = new WeakMap<Viewer, { scope: string; copied?: { signal: string; states: string[] } }>();
+
+export function showSavedPartialFsm(
+  code: typeof vscode,
+  viewer: Viewer,
+  result: Awaited<ReturnType<typeof inspectStateMachine>>,
+  saved: FsmPartialView,
+  report: ReportError,
+  queryRtl?: FsmRtlQuery,
+) {
+  const available = new Set([
+    ...Object.keys(result.states), ...Object.keys(result.rtl?.states ?? {}),
+    ...result.transitions.flatMap(edge => [edge.from.bits, edge.to.bits]),
+    ...(result.current ? [result.current.bits] : []),
+  ]);
+  const subset = saved.states.filter(bits => available.has(bits));
+  if (subset.length) showStateGraph(code, viewer, result, report, queryRtl, subset, saved.name);
+  return subset.length;
+}
 
 export function showStateGraph(
   code: typeof vscode,
@@ -1829,13 +1847,11 @@ export function showStateGraph(
           }
         }
         if (controller.signal.aborted || viewer.disposed) return;
-        const available = new Set([...diagramStates, ...Object.keys(evidence?.states ?? {})]);
-        const subset = states.filter(bits => available.has(bits));
-        if (subset.length !== states.length)
-          notice += (notice ? " · " : "") + "Available states in " + name + " · " + subset.length + " of " + states.length;
+        const count = showSavedPartialFsm(code, viewer, { ...result, states: { ...result.states, ...settings()?.states },
+          clock, sequences, rtl: evidence }, picked.entry, report, queryRtl);
+        if (count !== states.length)
+          notice += (notice ? " · " : "") + "Available states in " + name + " · " + count + " of " + states.length;
         await panel.webview.postMessage({fsmTransferStatus: notice});
-        if (subset.length) showStateGraph(code, viewer, { ...result, states: { ...result.states, ...settings()?.states },
-          clock, sequences, rtl: evidence }, report, queryRtl, subset, name);
       } catch (error) { if (!controller.signal.aborted) report(error); }
       return;
     }
