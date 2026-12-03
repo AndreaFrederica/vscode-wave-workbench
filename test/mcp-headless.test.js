@@ -39,6 +39,29 @@ test("headless wave_fsm reuses the project state table when states are omitted",
 
 const sparseCaseFixture = process.env.WAVE_TEST_GENERATE_WITHOUT_DEFAULT;
 const hierarchicalReadFixture = process.env.WAVE_TEST_VCS_XMR;
+const wildcardKdbFixture = process.env.WAVE_TEST_WILDCARD_KDB;
+test("standalone MCP traces a wildcard modport bit to its packed source", {
+  skip: !wildcardKdbFixture,
+}, () => {
+  const kdb = path.resolve(wildcardKdbFixture);
+  const workspace = path.dirname(kdb);
+  const waveform = path.join(workspace, "wildcard.vcd");
+  const [, , result] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform, backend: "independent" }],
+    ["wave_design_attach", { waveform, path: kdb }],
+    ["wave_trace_context", {
+      waveform,
+      signal: "wildcard_tb.result[0]",
+      tick: "2",
+      historyStart: "0",
+    }],
+  ]);
+  assert.equal(result.context.waveformBindings["2:4"], "wildcard_tb.link.data[4]");
+  assert(result.context.temporalTrace.nodes.some(node =>
+    result.context.waveformBindings[`${node.signal}:${node.bit ?? ""}`] === "wildcard_tb.link.data[4]"));
+  assert.equal(result.staticCoverage.status, "partial");
+  assert(result.staticCoverage.stops.some(stop => stop.reason === "unresolvedHierarchicalWrite"));
+});
 for (const [suffix, intermediateXmrFixture] of [
   ["", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE],
   [" via an included macro", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE_MACRO],

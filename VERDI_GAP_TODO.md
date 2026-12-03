@@ -10308,3 +10308,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **端到端 RTL trace。** 当前构建的 headless MCP 从同一 VCD 和 KDB 追踪 `wildcard_tb.result[0]` 在 2 ns 的上游，返回 `wildcard_tb.link.data[4]`、`interfacePath=link.selected`、`interfaceRange=[5,4]`、`interfaceComponent=[1,2]` 和按位依赖。输入端的 testbench 过程写入保留为 `unresolvedHierarchicalWrite` frontier，结果标记 partial。
 - [x] **能力边界记录。** wildcard modport 的结构映射和被选位传播已经有真实 VCS/KDB 与 independent 对照。TB 对 interface 实例的过程写入仍依赖执行记录或额外探针，不能从静态 KDB 单独声称已解析。
 - [ ] **原版边界。** Verdi Trace X 的原生 wildcard modport 图形显示、FSDB interface 事件和同 tick 过程写入顺序仍需专项对照。
+
+### 长期对齐批次 1189
+
+- [x] **可重复 trace 回归。** 新增可选 `WAVE_TEST_WILDCARD_KDB` MCP 夹具测试，验证 wildcard modport 的 `result[0]` 查询返回 `link.data[4]` 按位绑定，并明确保留 `unresolvedHierarchicalWrite` 的 partial frontier。
+- [x] **实测结果。** 使用本机 VCS KDB 和 independent KDB 生成的 `/tmp/wave-wildcard-kdb-i89h` 夹具运行该测试，端到端结果通过。
+- [ ] **原版边界。** Verdi Trace X 的原生 wildcard modport 图形显示、FSDB interface 事件和同 tick 过程写入顺序仍需专项对照。
