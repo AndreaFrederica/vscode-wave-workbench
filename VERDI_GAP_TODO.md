@@ -10295,3 +10295,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **当前构建的工程回填验收。** 直接启动当前仓库构建的 `dist/mcp-headless.js`，通过 stdio JSON-RPC 打开临时 `.waveproj`，不向 `wave_fsm` 传入 `states`，仍从项目 `fsmViews` 取得 `PROJECT_LOW/PROJECT_HIGH` 标签并完成 5 次序列匹配。
 - [x] **实例隔离。** 外部 headless MCP 连接使用另一个工作区的旧进程，曾返回未配置状态表。使用当前构建的隔离进程复验后，项目状态注入、转移 occurrence 和序列结果均正确，旧进程结果不作为当前版本证据。
 - [ ] **原版边界。** Verdi nState 图形编辑、FSDB 原生状态表和运行时分支仍需原版对照。
+
+### 长期对齐批次 1187
+
+- [x] **自动回归。** `test/mcp-headless.test.js` 新增临时 `.waveproj` 场景，打开项目后省略 `states` 调用 `wave_fsm`，验证当前构建返回项目标签和 5 个序列匹配。
+- [x] **回归结果。** MCP 定向测试覆盖该入口，项目配置注入不再只依赖手工 stdio 验收。
+- [ ] **原版边界。** Verdi nState 图形编辑、FSDB 原生状态表和运行时分支仍需原版对照。

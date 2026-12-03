@@ -7,6 +7,36 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
+test("headless wave_fsm reuses the project state table when states are omitted", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-fsm-project-mcp-"));
+  const waveform = path.resolve(__dirname, "../examples/demo.vcd");
+  const project = path.join(directory, "state.waveproj");
+  fs.writeFileSync(project, JSON.stringify({
+    format: "wave-workbench-project",
+    version: 1,
+    waveform,
+    fsmViews: [{
+      signal: "tb.dut.clk",
+      states: { "0": "PROJECT_LOW", "1": "PROJECT_HIGH" },
+      sequence: ["PROJECT_LOW", "PROJECT_HIGH"],
+    }],
+    view: {
+      chosen: [], start: 0, end: 50, cursorA: 0, cursorB: null, markers: [],
+      radix: "hex", displayScale: null, displayFactor: 1, groupOrder: [],
+      activeGroup: "", collapsedGroups: [], expandedBuses: [], signalFilter: "",
+      virtualDefinitions: [],
+    },
+  }));
+  const [, result] = callTraceMcp(directory, [
+    ["wave_open", { path: project }],
+    ["wave_fsm", { signal: "tb.dut.clk", sequence: ["PROJECT_LOW", "PROJECT_HIGH"] }],
+  ]);
+  assert.equal(result.current.label, "PROJECT_LOW");
+  assert.deepEqual(result.states, { "0": "PROJECT_LOW", "1": "PROJECT_HIGH" });
+  assert.equal(result.matches.length, 5);
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
 const sparseCaseFixture = process.env.WAVE_TEST_GENERATE_WITHOUT_DEFAULT;
 const hierarchicalReadFixture = process.env.WAVE_TEST_VCS_XMR;
 for (const [suffix, intermediateXmrFixture] of [
