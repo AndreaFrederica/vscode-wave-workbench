@@ -10369,3 +10369,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Verdi FSDB 历史。** 同一运行生成的 Verdi FSDB 由 native FSDB reader 读取，泛型端口输出的历史与独立 KDB 绑定保持一致。定向 KDB 和 backend 测试各 1 项通过。
 - [x] **能力边界。** 静态泛型 interface 类型和成员绑定已覆盖。运行时 virtual interface 换绑、泛型数组的动态对象身份和同 tick 外部写入仍保持未完成。
 - [ ] **总项边界。** Phase 1 其余复杂 interface/modport 访问形式和跨作用域动态绑定仍需继续核查。
+
+### 长期对齐批次 1199
+
+- [x] **泛型 modport 真实对照。** VCS T-2022.06-SP2 编译 `generic_modport_tb.sv`，independent KDB 确认显式 sender/receiver view 及 wrapper 转发路径分别绑定 `link.tx` 和 `link.rx`，未公开的 `link.unused` 不被解析。
+- [x] **Verdi FSDB 历史。** 同一运行的 native FSDB backend 验证两个 interface 实例的 `data` 历史分别在 1 ns 和 3 ns 变化，定向 KDB 和 FSDB 测试各 1 项通过。
+- [ ] **边界。** 泛型 interface 数组、virtual interface 运行时换绑和动态对象身份仍需继续对照。
