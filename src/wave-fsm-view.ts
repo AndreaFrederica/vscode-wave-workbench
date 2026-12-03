@@ -91,7 +91,7 @@ export function showStateGraph(
     .join("");
   const diagramStates = [...names.keys()];
   const diagram =
-    diagramStates.length > 1 && diagramStates.length <= 24
+    diagramStates.length > 1 && diagramStates.length <= 64
       ? {
           states: diagramStates.map((bits) => ({
             bits,
@@ -104,6 +104,8 @@ export function showStateGraph(
           })),
         }
       : undefined;
+  const diagramWidth = diagram && diagram.states.length > 24 ? 1100 : 760;
+  const diagramHeight = diagram && diagram.states.length > 24 ? 700 : 480;
   const panel = code.window.createWebviewPanel(
     "waveWorkbench.stateGraph",
     result.signal,
@@ -126,7 +128,7 @@ export function showStateGraph(
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
-    ${diagram ? '<canvas id="diagram" width="760" height="480" aria-label="State transition diagram. The list below has the same transitions."></canvas>' : ""}
+    ${diagram ? '<canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas>' : ""}
     <h3>State transitions</h3><ul>${edges}</ul>
     ${sequences ? "<h3>Sequence matches</h3><ul>" + sequences + "</ul>" : ""}
     ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
@@ -146,7 +148,14 @@ export function showStateGraph(
         const fg = palette.getPropertyValue("--vscode-foreground").trim();
         const accent = palette.getPropertyValue("--vscode-focusBorder").trim();
         const nodeWidth = 116, nodeHeight = 30;
+        const grid = diagram.states.length > 24;
+        const columns = Math.ceil(Math.sqrt(diagram.states.length));
         const nodes = diagram.states.map((entry, index) => {
+          if (grid) {
+            const column = index % columns;
+            const row = Math.floor(index / columns);
+            return {...entry, x:80 + column * 135, y:50 + row * 75};
+          }
           const angle = 2 * Math.PI * index / diagram.states.length - Math.PI / 2;
           return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
         });

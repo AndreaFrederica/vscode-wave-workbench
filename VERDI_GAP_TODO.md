@@ -10215,3 +10215,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **FSM 截断原因。** `wave_fsm` 在保留兼容的 `truncated` 外，新增 `transitionTruncated` 和 `sequenceTruncated`，状态图分别提示状态边和序列匹配的结果上限。
 - [x] **验证。** 类型检查、构建和 FSM decoder、MCP inspection、波形比较定向测试通过。随后全量 `npm test` 通过 341 项、失败 0 项、跳过 736 项，共 1077 项。
 - [ ] **原版边界。** 更高容量状态图和 nState 大库性能仍待原版对照。
+
+### 长期对齐批次 1174
+
+- [x] **大状态集图形布局。** nState 状态图现在对 2–64 个状态提供可视化。小图使用环形布局，大图使用网格布局，状态边和自循环仍可点击跳转到 occurrence tick。
+- [x] **验证。** 类型检查、构建和 FSM decoder、MCP inspection 定向测试通过。
+- [ ] **原版边界。** 超过 64 个状态、复杂边交叉优化和大图性能仍待原版 nState 对照。
