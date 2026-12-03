@@ -10522,3 +10522,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **整数格式转换。** VPI pending external write 现在接受宽度不超过 32 位的 `vpiIntVal`，按 watched signal 声明宽度转换为四态事件中的二进制值。原有 `vpiBinStrVal` 路径继续保留。
 - [x] **真实验收。** 延时 VCS 夹具改用 `vpiIntVal=165`，在 tick 2 提交并回放为 `10100101`，定向 reader 测试通过。
 - [ ] **边界。** `vpiVectorVal`、十六进制字符串、多个 writer 覆盖、专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
+
+### 长期对齐批次 1226
+
+- [x] **集中回归。** 整数格式延时 VPI 写入合入后执行完整 `npm test`，1087 项中 345 项通过、0 项失败、742 项按夹具或外部工具条件跳过。
+- [ ] **剩余范围。** 跳过项以及 `vpiVectorVal`、十六进制字符串、多个 writer 覆盖、专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
