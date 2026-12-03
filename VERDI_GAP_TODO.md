@@ -10482,3 +10482,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **集中回归。** VPI 外部写入事件合入后执行完整 `npm test`，1085 项中 345 项通过、0 项失败、740 项按夹具或外部工具条件跳过。
 - [ ] **剩余范围。** 跳过项以及未接入 wrapper 的外部 C 写入、动态对象身份和复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1219
+
+- [x] **跨作用域数组能力复核。** 真实 VCS 夹具使用一层 wrapper 将 `[3:2]` interface port 转发到 `[1:0]` leaf，并从顶层 `x[4:5]` 连接。VCS 可生成 KDB，但当前 independent Trace 对顶层 `p` 只返回 `unresolvedHierarchicalRead`，没有可复验的跨 wrapper interface 绑定。
+- [x] **限制分类。** 二维 interface 数组端口由 VCS T-2022.06-SP2 在 elaboration 阶段直接报 `Unsupported MDA of interfaces`。一层 wrapper 的静态数据库缺口与该编译器限制分别保留。
+- [ ] **剩余范围。** Vide/Verdi 原生 Trace X 的跨 wrapper interface 图形证据、其他可被当前仿真器 elaboration 的跨作用域数组形式和动态对象身份仍需继续对照。
