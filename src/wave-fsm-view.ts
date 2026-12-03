@@ -154,6 +154,30 @@ export function showStateGraph(
         paths.length = 0;
         for (const edge of diagram.edges) {
           const from = nodes[edge.from], to = nodes[edge.to];
+          if (edge.from === edge.to) {
+            const curve = new Path2D();
+            const top = from.y - nodeHeight / 2;
+            curve.moveTo(from.x + nodeWidth * 0.28, top);
+            curve.bezierCurveTo(
+              from.x + nodeWidth * 0.72,
+              top - 54,
+              from.x - nodeWidth * 0.72,
+              top - 54,
+              from.x - nodeWidth * 0.28,
+              top,
+            );
+            ctx.strokeStyle = from.bits === active ? accent : fg;
+            ctx.stroke(curve);
+            const arrowX = from.x - nodeWidth * 0.28;
+            const arrowY = top;
+            ctx.beginPath();
+            ctx.moveTo(arrowX + 9, arrowY - 4);
+            ctx.lineTo(arrowX, arrowY);
+            ctx.lineTo(arrowX + 9, arrowY + 4);
+            ctx.stroke();
+            paths.push({ curve, tick: edge.tick });
+            continue;
+          }
           const dx = to.x - from.x, dy = to.y - from.y;
           const length = Math.hypot(dx, dy);
           const inset = Math.min(nodeWidth / 2 / Math.abs(dx), nodeHeight / 2 / Math.abs(dy), .42);
