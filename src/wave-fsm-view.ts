@@ -283,6 +283,10 @@ export function showStateGraph(
       <span id="diagram-page-status" aria-live="polite"></span>
       <button type="button" id="next-diagram-page">Next Page</button>
     </p>
+    <details id="diagram-boundaries" hidden>
+      <summary>Cross-page transitions</summary>
+      <ul></ul>
+    </details>
     <div id="diagram-scroll" tabindex="0" role="region" aria-label="State diagram viewport"${initialSubset ? ' title="Drop states from another view of this FSM"' : ""}>
       <canvas id="diagram" draggable="true" width="760" height="480" aria-label="State transition diagram"></canvas>
     </div>` : ""}
@@ -784,6 +788,7 @@ export function showStateGraph(
       const previousPage = document.getElementById("previous-diagram-page");
       const nextPage = document.getElementById("next-diagram-page");
       const pageStatus = document.getElementById("diagram-page-status");
+      const boundaries = document.getElementById("diagram-boundaries");
       const statesPerPage = ${statesPerPage};
       let diagramPage = 0;
       const stateList = document.getElementById("state-labels");
@@ -851,6 +856,38 @@ export function showStateGraph(
         }
       }
       let nodes;
+      function renderBoundaryTransitions(positions) {
+        const list = boundaries.querySelector("ul");
+        list.replaceChildren();
+        if (!paging.hidden) {
+          for (const edge of diagram.edges) {
+            const from = fullNodes[edge.from], to = fullNodes[edge.to];
+            if (members && (!members.has(from.bits) || !members.has(to.bits))) continue;
+            const fromVisible = positions.has(from.bits), toVisible = positions.has(to.bits);
+            if (fromVisible === toVisible) continue;
+            const other = fromVisible ? to : from;
+            const row = document.createElement("li");
+            row.textContent = from.label + " → " + to.label + " ";
+            const button = (label, action) => {
+              const control = document.createElement("button");
+              control.type = "button";
+              control.textContent = label;
+              control.addEventListener("click", action);
+              row.append(control, " ");
+            };
+            button("Show " + other.label, () => revealDiagramState(other.bits));
+            button("Open in Partial FSM", () => host.postMessage({openPartial:[from.bits, to.bits]}));
+            if (edge.tick !== undefined)
+              button("Jump to tick " + edge.tick, () => host.postMessage({tick:edge.tick}));
+            else if (edge.rtlSource !== undefined)
+              button("Open transition RTL", () => host.postMessage({rtlSource:edge.rtlSource}));
+            list.append(row);
+          }
+        }
+        const count = list.childElementCount;
+        boundaries.hidden = count === 0;
+        boundaries.querySelector("summary").textContent = "Cross-page transitions (" + count + ")";
+      }
       function layoutNodes(focusBits, requestedPage = diagramPage) {
         const available = members ? fullNodes.filter(entry => members.has(entry.bits)) : fullNodes;
         const pageCount = Math.max(1, Math.ceil(available.length / statesPerPage));
@@ -877,6 +914,7 @@ export function showStateGraph(
             lastView.disabled = true;
             fit();
           }
+          renderBoundaryTransitions(positions);
         }
         nodes = fullNodes.map(entry => {
           const index = positions.get(entry.bits);
@@ -1071,6 +1109,15 @@ export function showStateGraph(
         toggleJunctions.setAttribute("aria-pressed", String(junctionsVisible));
         draw();
       });
+      function revealDiagramState(bits) {
+        layoutNodes(bits);
+        selectState(bits, false);
+        const node = nodes.find(node => node?.bits === bits);
+        if (!node) return false;
+        changeView(() => showView(diagramZoom, node.x, node.y));
+        viewport.scrollIntoView({block:"nearest"});
+        return true;
+      }
       findStateButton?.addEventListener("click", () => {
         const query = findState.value.trim().toLowerCase();
         if (!query) return;
@@ -1078,13 +1125,7 @@ export function showStateGraph(
         const target = labels.find(button => button.dataset.stateEdit === query)
           ?? labels.find(button => button.textContent.toLowerCase().includes(query));
         if (!target) return;
-        layoutNodes(target.dataset.stateEdit);
-        selectState(target.dataset.stateEdit, false);
-        const node = nodes.find(node => node?.bits === target.dataset.stateEdit);
-        if (node) {
-          changeView(() => showView(diagramZoom, node.x, node.y));
-          viewport.scrollIntoView({block:"nearest"});
-        } else {
+        if (!revealDiagramState(target.dataset.stateEdit)) {
           target.scrollIntoView({block:"center"});
           target.focus();
         }

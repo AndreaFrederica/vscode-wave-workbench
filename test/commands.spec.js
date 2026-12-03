@@ -2309,6 +2309,18 @@ test('nState searches across pages and expands a boundary transition in Partial 
     await expect(page.locator('#partial-members')).toHaveText('2 of 300 states');
     await page.locator('li[data-from="' + encoding(299) + '"] [data-tick="300"]').click();
     await expect.poll(() => viewer.rtlCursor.tick).toBe(300);
+    await page.goto('http://wave.test/fsm/0');
+    const boundaries = page.locator('#diagram-boundaries');
+    await boundaries.locator('summary').click();
+    const crossPage = boundaries.getByRole('listitem').filter({hasText: encoding(299) + ' → ' + encoding(0)});
+    await crossPage.getByRole('button', {name: 'Show ' + encoding(299), exact: true}).click();
+    await expect(status).toHaveText('Page 2 of 2 · states 257–300 of 300');
+    await crossPage.getByRole('button', {name: 'Jump to tick 300', exact: true}).click();
+    await crossPage.getByRole('button', {name: 'Open in Partial FSM', exact: true}).click();
+    await expect.poll(() => panels.length).toBe(3);
+    await page.goto('http://wave.test/fsm/2');
+    await expect(page.locator('#partial-members')).toHaveText('2 of 300 states');
+    await expect(page.locator('li[data-from="' + encoding(299) + '"] [data-tick="300"]')).toBeVisible();
     expect(errors).toEqual([]);
   } finally {
     for (const panel of panels) panel.dispose();

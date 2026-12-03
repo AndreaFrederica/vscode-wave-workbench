@@ -10806,6 +10806,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **录波和界面验收。** 用同一 300 编码夹具生成 VCS FSDB 与 Verilator VCD，两者均通过 Chromium 翻页、搜索、跨页展开和游标跳转。原版 Verdi `fsdbreport` 确认 299 ns 的编码为 `100101011`，300 ns 回到 `000000000`。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1273.vPgSox/vcs-ui-final.log`、`verilator-ui-final.log` 和 `verdi-state.txt`。
 - [ ] **剩余范围。** 同页节点之间的边直接绘制，跨页边可通过转移列表或 Partial FSM 查看。原版 Verdi nState 的大图布局性能仍待对照。
 
+### 长期对齐批次 1274
+
+- [x] **跨页转移入口。** 当前页列出与其他页相连的状态转移，可定位另一端或直接将两端带入 Partial FSM。录波边可跳转到出现时刻，RTL 边可打开对应赋值。
+- [x] **双仿真器验收。** 用 300 编码夹具的 VCS FSDB 和 Verilator VCD 验证切换到另一端所在页、选择 300 ns 的录波跳转和打开包含两个端点的局部图。原版 Verdi 的状态值对照沿用批次 1273 的 `verdi-state.txt`。本次证据见 `/tmp/ww-nstate-1274.CxfYPZ/vcs-ui.log` 和 `verilator-ui.log`。
+- [x] **集中回归。** Chromium 三项通过，Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
