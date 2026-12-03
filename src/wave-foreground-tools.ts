@@ -374,7 +374,20 @@ export function registerWaveForegroundTools(
             }
             if (name === "wave_fsm") {
               await viewer.ready;
-              return inspectStateMachine(viewer, args, operation);
+              const saved = viewer.document.fsmViews?.find(
+                (entry) => entry.signal === String(args.signal),
+              );
+              return inspectStateMachine(
+                viewer,
+                saved
+                  ? {
+                      ...args,
+                      states: args.states ?? saved.states,
+                      sequence: args.sequence ?? saved.sequence,
+                    }
+                  : args,
+                operation,
+              );
             }
             if (name === "wave_close") {
               if (viewer.running)

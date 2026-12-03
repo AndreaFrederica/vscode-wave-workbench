@@ -612,7 +612,22 @@ async function main(workspace: string) {
     if (isAnalysisTool(name)) return await analysisTools(name, args, signal);
     const session = choose(args.waveform);
     if (name === "wave_find_event") return findWaveEvent(session, args, signal);
-    if (name === "wave_fsm") return inspectStateMachine(session, args, signal);
+    if (name === "wave_fsm") {
+      const saved = session.project?.fsmViews?.find(
+        (entry) => entry.signal === String(args.signal),
+      );
+      return inspectStateMachine(
+        session,
+        saved
+          ? {
+              ...args,
+              states: args.states ?? saved.states,
+              sequence: args.sequence ?? saved.sequence,
+            }
+          : args,
+        signal,
+      );
+    }
     if (name === "wave_view") return editWaveView(session.state, args, signal);
     if (name === "wave_design_attach") {
       if (!(await session.state.attachKdb(String(args.path))))
