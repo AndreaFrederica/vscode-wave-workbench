@@ -4,11 +4,11 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 
 | 手册里确认的能力 | Wave Workbench 当前基线及主要差距 |
 | --- | --- |
-| **nCompare** 可配置名称映射、时间范围、时移、容差、时钟或条件触发、四态及同刻变化规则。批处理与 GUI 共用比较规则，结果可按时间和层次过滤并跳到 nWave。 | 单文件读取、任意时间取值和 trace 已有。缺两次运行的统一时间基准、差异列表和差异到 trace 的入口。见 **比较**。来源 `verdi.pdf` pp. 782–806、附录 D pp. 1960–2005。 |
-| **nWave / nState** 有值、转换和通配查询、同刻变化显示、多窗联动、状态转移图和状态序列搜索。显示能力依赖 dump 中保存的数据。 | 已有跳边沿、A/B、标记、分组、虚拟信号和事务行。全时间范围的条件查找、同刻变化视图及 FSM 搜索待补。见 **波形**。来源 `verdi.pdf` pp. 504–505、553–555、669–671，`tcl.pdf` pp. 485–486、633–638。 |
-| **OneTrace / Temporal Flow View** 有静态 Driver/Load、按当前值回溯、按拍和按变化时刻展开、活动输入和触发 X 的路径。交互模式下还可用 TB 调用帧。 | 已有跨实例、跨 DUT/TB 的静态和时间追踪，能够利用分支、求值、提交和回调记录。候选与证据缺口已在报告中保留，待补交互中的拍/事件切换、跨窗统一定位、X 来源和带帧的动态 TB 证据。见 **追踪**。来源 `verdi.pdf` pp. 142–153、749–753、775–781，`Verdi_SVTB_Interactive_Debug.pdf` pp. 170–184。 |
-| **交互仿真** 有按实例和语句列定位的条件断点、调用栈和线程、局部变量、运行中加采、检查点、状态恢复和反向单步。部分能力依赖仿真器和编译选项。 | 已验证 VS Code 启动 VCS、源码断点、按拍单步、实时波形和 RTL/TB 目标切换。当前实时查看器用已配置的时间槽末采样。缺运行中加采、语句级状态、真实线程栈和状态回退。见 **调试**。来源 `Verdi_SVTB_Interactive_Debug.pdf` pp. 10–20、41–49、76–93、97–111、138–167。 |
-| **断言、日志和事务** 有 SVA attempt 及时间轴、日志定位、UVM phase/factory/sequence、事务属性、关系、事务表和事务比较。 | 已有结构化/VPI/Verdi FSDB assertion 入口、VCS UVM phase/objection/factory/sequence 录制、调用帧和源码跳转，以及 AXI/TileLink 事务关联与比较。剩余范围是原生 FSDB 未暴露的 property 子序列和局部变量，以及未插桩会话的在线 factory 全量枚举和对象生命周期。见 **验证事件**。来源 `verdi.pdf` pp. 1118–1141，`UVMDebugUserGuide.pdf` pp. 55–73，`Verdi_Transaction_and_Protocol_Debug.pdf` pp. 70–100、115–158，`RDA_UserGuide.pdf` pp. 18–23。 |
+| **nCompare** 可配置名称映射、时间范围、时移、容差、时钟或条件触发、四态及同刻变化规则。批处理与 GUI 共用比较规则，结果可按时间和层次过滤并跳到 nWave。 | 已支持双运行工程、物理时间对齐、名称和实例映射、四态规则、差异列表、时间和层次过滤，以及从差异回到两侧波形和 RTL trace。剩余边界是复杂门控规则的原版逐条对照和查看器安全整数范围外的精确游标。见 **比较**。来源 `verdi.pdf` pp. 782–806、附录 D pp. 1960–2005。 |
+| **nWave / nState** 有值、转换和通配查询、同刻变化显示、多窗联动、状态转移图和状态序列搜索。显示能力依赖 dump 中保存的数据。 | 已支持全窗口条件和转换查找、同 tick 有序变化、稳定值提示、状态转移图、状态序列搜索、decoder 自动标签和重复转移定位。剩余边界是复杂 nState 自动布局、通配状态规则和大状态图性能。见 **波形**。来源 `verdi.pdf` pp. 504–505、553–555、669–671，`tcl.pdf` pp. 485–486、633–638。 |
+| **OneTrace / Temporal Flow View** 有静态 Driver/Load、按当前值回溯、按拍和按变化时刻展开、活动输入和触发 X 的路径。交互模式下还可用 TB 调用帧。 | 已有跨实例、跨 DUT/TB 的静态和时间追踪，支持按拍、按变化、分支、求值、提交和回调记录，并保留 X 来源和证据缺口。剩余边界是更复杂的 Behavior Trace 原版逐路径对照、跨窗口统一定位及带帧的动态 TB 证据。见 **追踪**。来源 `verdi.pdf` pp. 142–153、749–753、775–781，`Verdi_SVTB_Interactive_Debug.pdf` pp. 170–184。 |
+| **交互仿真** 有按实例和语句列定位的条件断点、调用栈和线程、局部变量、运行中加采、检查点、状态恢复和反向单步。部分能力依赖仿真器和编译选项。 | 已验证标准 launch.json 启动 VCS、源码和条件断点、按拍单步、动态加采、线程与调用栈、检查点恢复、反向执行及 RTL/TB 目标切换。能力随 VCS、Verilator harness、编译选项和许可证变化，VCS 语句列、外部 I/O 和部分槽内回退仍保留边界。见 **调试**。来源 `Verdi_SVTB_Interactive_Debug.pdf` pp. 10–20、41–49、76–93、97–111、138–167。 |
+| **断言、日志和事务** 有 SVA attempt 及时间轴、日志定位、UVM phase/factory/sequence、事务属性、关系、事务表和事务比较。 | 已有结构化、VPI、Verdi FSDB assertion 入口、property 汇总和筛选、VCS UVM phase/objection/factory/sequence 录制、调用帧和源码跳转，以及 AXI/TileLink 事务关联与比较。剩余范围是原生 FSDB 未暴露的 property 表达式、子序列和局部变量，以及未插桩会话的在线 factory 全量枚举和对象生命周期。见 **验证事件**。来源 `verdi.pdf` pp. 1118–1141，`UVMDebugUserGuide.pdf` pp. 55–73，`Verdi_Transaction_and_Protocol_Debug.pdf` pp. 70–100、115–158，`RDA_UserGuide.pdf` pp. 18–23。 |
 
 ## P0 · 两次仿真的首个差异
 
