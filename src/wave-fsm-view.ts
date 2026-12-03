@@ -186,6 +186,7 @@ export function showStateGraph(
     <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
     <p><button type="button" id="toggle-transition-actions" aria-pressed="true">Hide transition actions</button></p>
     <p><button type="button" id="toggle-state-actions" aria-pressed="true">Hide state actions</button></p>
+    <p id="diagram-tools">Diagram <button type="button" id="zoom-in">Zoom In</button> <button type="button" id="zoom-out">Zoom Out</button> <button type="button" id="zoom-all">Zoom All</button></p>
     ${diagram ? '<div id="diagram-scroll"><canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas></div>' : ""}
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
@@ -201,8 +202,30 @@ export function showStateGraph(
       const toggleConditions = document.getElementById("toggle-conditions");
       const toggleTransitionActions = document.getElementById("toggle-transition-actions");
       const toggleStateActions = document.getElementById("toggle-state-actions");
+      const zoomIn = document.getElementById("zoom-in");
+      const zoomOut = document.getElementById("zoom-out");
+      const zoomAll = document.getElementById("zoom-all");
       const diagram = ${JSON.stringify(diagram ?? null).replace(/</g, "\\u003c")};
       const paths = [];
+      let diagramZoom = 1;
+      function applyZoom() {
+        if (!canvas) return;
+        canvas.style.width = Math.round(canvas.width * diagramZoom) + "px";
+        canvas.style.height = Math.round(canvas.height * diagramZoom) + "px";
+      }
+      zoomIn?.addEventListener("click", () => {
+        diagramZoom = Math.min(4, diagramZoom * 2);
+        applyZoom();
+      });
+      zoomOut?.addEventListener("click", () => {
+        diagramZoom = Math.max(.25, diagramZoom / 2);
+        applyZoom();
+      });
+      zoomAll?.addEventListener("click", () => {
+        diagramZoom = 1;
+        applyZoom();
+      });
+      applyZoom();
       let conditionsVisible = true;
       function updateConditions() {
         document.body.classList.toggle("hide-transition-conditions", !conditionsVisible);
