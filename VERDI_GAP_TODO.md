@@ -10511,3 +10511,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **延时提交记录。** VPI wrapper 现在为 watched target 保存四态延时写入的待提交值，在 value-change callback 的实际 tick 生成 `external-observation`，并保留提交时 ordinal。
 - [x] **验证夹具。** 新增一纳秒 `vpiTransportDelay` VCS 夹具，确认调用在 tick 1、提交和 external event 在 tick 2，离线 reader 保留 `10100101`。
 - [ ] **边界。** 仅能解析带四态二进制值的当前 wrapper 路径，整数格式、延时写入被其他 writer 覆盖、专用 library handle 和更复杂的调度仍需继续对照。
+
+### 长期对齐批次 1224
+
+- [x] **集中回归。** 延时 external VPI 提交路径合入后执行完整 `npm test`，1087 项中 345 项通过、0 项失败、742 项按夹具或外部工具条件跳过。
+- [ ] **剩余范围。** 跳过项以及整数格式、多个 writer 覆盖、专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
