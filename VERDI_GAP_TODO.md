@@ -10283,3 +10283,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **工程复制链路。** MCP `wave_save_project` 和回归重跑从已有 `.waveproj` 生成新工程时现在继续传递 `fsmViews`，避免工程复制或 triage 产物丢失 nState 状态表。
 - [x] **验证。** 类型检查、构建和 MCP/Verilator 工程定向测试通过，旧工程没有 `fsmViews` 时仍按可选字段处理。
 - [ ] **原版边界。** 回归归类中的 nState 图形编辑和 Verdi 原生状态表格式仍未有可比原版工程文件。
+
+### 长期对齐批次 1185
+
+- [x] **真实 headless MCP 验收。** 使用当前预编译 Rust VCD backend 打开 `examples/demo.vcd`，对 `tb.dut.clk` 传入 `LOW/HIGH` 状态表和 `LOW → HIGH` 序列，返回 10 个状态转移 occurrence、5 个连续序列匹配和完整的截断标志，随后正常关闭会话。
+- [x] **入口证据。** MCP 响应中的 current、状态标签、转移计数、occurrences 和 sequence matches 与 `wave_fsm` 的结构化接口一致。
+- [ ] **原版边界。** 本次是 Workbench headless backend 实测，Verdi nState 图形编辑、FSDB 原生状态表和运行时分支仍需原版对照。
