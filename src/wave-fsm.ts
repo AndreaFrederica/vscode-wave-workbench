@@ -7,6 +7,27 @@ import {
   type CompareSource,
 } from "./wave-compare";
 
+const decoderFieldPattern = /\{(\d{1,3}):(\d{1,3}):(hex|dec|signed|bin)\}/g;
+
+function formatDecoderLabel(label: string, value: bigint): string | undefined {
+  let foundField = false;
+  const formatted = label.replace(
+    decoderFieldPattern,
+    (_, msbText: string, lsbText: string, radix: string) => {
+      foundField = true;
+      const msb = Number(msbText);
+      const lsb = Number(lsbText);
+      const width = msb - lsb + 1;
+      const field = (value >> BigInt(lsb)) & ((1n << BigInt(width)) - 1n);
+      if (radix === "hex") return "0x" + field.toString(16);
+      if (radix === "bin") return field.toString(2).padStart(width, "0");
+      if (radix === "signed") return BigInt.asIntN(width, field).toString();
+      return field.toString();
+    },
+  );
+  return foundField || !label.includes("{") ? formatted : undefined;
+}
+
 export function decoderStateLabels(
   width: number,
   rules: readonly {
@@ -29,14 +50,15 @@ export function decoderStateLabels(
       : rule.label;
     if (
       label === undefined ||
-      label.includes("{") ||
       rule.branches?.length && branchLabels?.some(value => value === undefined || value !== branchLabels[0]) ||
       BigInt(rule.mask) !== fullMask
     )
       return [];
+    const formatted = formatDecoderLabel(label, BigInt(rule.value));
+    if (formatted === undefined) return [];
     return [[
       BigInt(rule.value).toString(2).padStart(width, "0"),
-      label,
+      formatted,
     ] as [string, string]];
   });
 }

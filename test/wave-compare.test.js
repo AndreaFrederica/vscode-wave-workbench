@@ -5052,11 +5052,21 @@ test("FSM decoder labels use only complete-width unbranched rules", () => {
       { mask: "3", value: "0", label: "IDLE" },
       { mask: "3", value: "1", label: "BUSY", branches: [] },
       { mask: "1", value: "0", label: "PARTIAL" },
-      { mask: "3", value: "2", label: "FIELD {2:1}" },
+      { mask: "3", value: "2", label: "FIELD {1:0:bin}" },
       { mask: "3", value: "3", label: "BRANCHED", branches: [{ when: [] }] },
       { mask: "3", value: "2", label: "SAME", branches: [{ when: [], label: "SAME" }, { when: [], label: "SAME" }] },
     ]),
-    [["00", "IDLE"], ["01", "BUSY"], ["10", "SAME"]],
+    [["00", "IDLE"], ["01", "BUSY"], ["10", "FIELD 10"], ["10", "SAME"]],
+  );
+  assert.deepEqual(
+    decoderStateLabels(4, [
+      {
+        mask: "15",
+        value: "13",
+        label: "HEX {3:2:hex} DEC {1:0:dec} SIGN {3:2:signed}",
+      },
+    ]),
+    [["1101", "HEX 0x3 DEC 1 SIGN -1"]],
   );
 });
 
