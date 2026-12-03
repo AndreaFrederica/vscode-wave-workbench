@@ -2205,11 +2205,24 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         return value;
       },
     }};
-    showStateGraph(code, viewer, result, error => errors.push(String(error)), async (_operation, direction, signal) => signal === 'tb.linked.state' ? ({
+    showStateGraph(code, viewer, result, error => errors.push(String(error)), async (_operation, direction, signal) => signal === 'tb.leaf.state' ? ({
+        root: 6, scope: 'elaborated',
+        signals: [{id: 6, name: 'state', instance: 'tb.leaf', packedRange: [0, 0]},
+          {id: 0, name: 'clk', instance: 'tb.dut'}, {id: 7, name: 'ready', instance: 'tb.leaf'},
+          {id: 8, name: 'feedback', instance: 'tb.dut'}],
+        assignments: direction === 'loads' ? [
+          {kind: 'continuous', targets: [7], location: actionLocation, inputs: [{kind: 'data', signal: 6}]},
+          {kind: 'port', targets: [8], location: portLocation, inputs: [{kind: 'data', signal: 7}]},
+          {kind: 'nonblocking', targets: [0], location, value: {op: 'unsignedBit', args: true},
+            inputs: [{kind: 'control', signal: 0}, {kind: 'control', signal: 8}, {kind: 'trigger', signal: 7, edge: 'rising'}]},
+        ] : [],
+      }) : signal === 'tb.linked.state' ? ({
         root: 4, scope: 'elaborated',
         signals: [{id: 4, name: 'state', instance: 'tb.linked', declaration: portLocation},
           {id: 0, name: 'clk', instance: 'tb.dut'}, {id: 2, name: 'ready', instance: 'tb.dut'},
-          {id: 3, name: 'go', instance: 'tb.linked'}, {id: 5, name: 'sample', instance: 'tb'}],
+          {id: 3, name: 'go', instance: 'tb.linked'}, {id: 5, name: 'sample', instance: 'tb'},
+          {id: 6, name: 'state', instance: 'tb.leaf'}, {id: 7, name: 'ready', instance: 'tb.linked'},
+          {id: 8, name: 'go', instance: 'tb.leaf'}],
         assignments: direction === 'drivers' ? [
           {kind: 'nonblocking', targets: [4], location: override, value: {op: 'unsignedBit', args: true},
             inputs: [{kind: 'control', signal: 3}, {kind: 'trigger', signal: 5, edge: 'rising'}]},
@@ -2217,7 +2230,12 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
           {kind: 'continuous', targets: [2], location: actionLocation, inputs: [{kind: 'data', signal: 0}]},
           {kind: 'nonblocking', targets: [0], location, value: {op: 'unsignedBit', args: true},
             inputs: [{kind: 'control', signal: 0}, {kind: 'trigger', signal: 5, edge: 'rising'}]},
-        ] : [],
+        ] : [
+          {kind: 'continuous', targets: [7], location: actionLocation, inputs: [{kind: 'data', signal: 4}]},
+          {kind: 'port', targets: [8], location: portLocation, inputs: [{kind: 'data', signal: 7}]},
+          {kind: 'nonblocking', targets: [6], location: override, value: {op: 'unsignedBit', args: true},
+            inputs: [{kind: 'control', signal: 6}, {kind: 'control', signal: 8}, {kind: 'trigger', signal: 5, edge: 'rising'}]},
+        ],
       }) : ({
         root: 0, scope: 'elaborated',
         signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location},
@@ -2329,6 +2347,12 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await expect.poll(() => openedSource.at(-1)?.line).toBe(12);
     await rtl.getByRole('button', {name: 'Show connected FSMs'}).click();
     const network = page.getByRole('region', {name: 'Connected state machines'});
+    await expect(network.getByRole('article')).toHaveCount(3);
+    await expect(network.getByRole('article', {name: 'tb.leaf.state'})).toContainText('State signal is not recorded');
+    await expect(network.getByText('tb.leaf.state → tb.dut.clk', {exact: true})).toBeVisible();
+    await network.getByText('tb.linked.state → tb.leaf.state', {exact: true}).click();
+    await network.getByRole('button', {name: 'tb.linked.ready → tb.leaf.go'}).click();
+    await expect.poll(() => openedSource.at(-1)?.line).toBe(12);
     const linkedCard = network.getByRole('article', {name: 'tb.linked.state'});
     await expect(linkedCard).toContainText('Cursor A · 25 · 0');
     await linkedCard.getByRole('button', {name: '0 → 1'}).click();
@@ -2348,7 +2372,8 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await linkedRtl.getByText('tb.dut.clk', {exact: true}).click();
     await expect(linkedRtl.getByText('Upstream', {exact: true})).toBeVisible();
     await expect(linkedRtl.getByRole('button', {name: 'tb.dut.ready → tb.linked.go'})).toBeVisible();
-    await linkedRtl.getByRole('button', {name: 'Open linked state graph'}).click();
+    await linkedRtl.getByRole('listitem').filter({has: page.getByText('tb.dut.clk', {exact: true})})
+      .getByRole('button', {name: 'Open linked state graph'}).click();
     await expect.poll(() => sourceOpens).toBe(2);
     expect(panel.webview.html).toContain('Cursor A · 25');
     const sourceOnlyQuery = async (_operation, direction) => ({

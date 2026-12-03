@@ -204,10 +204,11 @@ export function showStateGraph(
     <style nonce="${nonce}">
       body { padding:1.2rem; color:var(--vscode-foreground); }
       ul { list-style:none; padding:0; }
-      .fsm-network { display:grid; grid-template-columns:minmax(10rem,1fr) minmax(12rem,1fr) minmax(10rem,1fr); gap:1rem; overflow:auto; }
-      .fsm-network > div:empty { display:none; }
-      .fsm-network > div:nth-child(2) { grid-column:2; }
-      .fsm-network > div:nth-child(3) { grid-column:3; }
+      .fsm-network-scroll { overflow:auto; }
+      .fsm-network { position:relative; display:flex; gap:2.5rem; width:max-content; padding:.5rem; }
+      .fsm-network > div { width:17rem; }
+      .fsm-network canvas { position:absolute; inset:0; pointer-events:none; }
+      .fsm-machine { position:relative; background:var(--vscode-editor-background); }
       .fsm-machine { border:1px solid var(--vscode-widget-border); padding:.6rem; margin:.4rem 0; overflow-wrap:anywhere; }
       .fsm-machine [aria-current="true"] { outline:1px solid var(--vscode-focusBorder); color:var(--vscode-textLink-foreground); }
       li { padding:.35rem 0; }
@@ -393,7 +394,9 @@ export function showStateGraph(
       network.setAttribute("aria-label", "Connected state machines");
       network.hidden = true;
       rtlEvidence?.after(network);
+      let networkResize;
       function drawFsmNetwork(data) {
+        networkResize?.disconnect();
         network.hidden = false;
         const title = document.createElement("h3");
         title.textContent = "Connected state machines";
@@ -401,27 +404,31 @@ export function showStateGraph(
         close.textContent = "Hide connected FSMs";
         close.addEventListener("click", () => {
           network.hidden = true;
+          networkResize?.disconnect();
           host.postMessage({showFsmNetwork:false});
         });
         const graph = document.createElement("div");
         graph.className = "fsm-network";
-        const lanes = [document.createElement("div"), document.createElement("div"), document.createElement("div")];
-        graph.append(...lanes);
-        data.forEach(({signal, link, direction, states, edges, error}, fsmMachine) => {
+        const lanes = new Map();
+        const columns = [...new Set(data.machines.map(machine => machine.column))].sort((a,b) => a-b);
+        const wires = document.createElement("canvas");
+        wires.setAttribute("aria-hidden", "true");
+        graph.append(wires);
+        for (const column of columns) {
+          const lane = document.createElement("div");
+          lanes.set(column, lane);
+          graph.append(lane);
+        }
+        const cards = data.machines.map(({signal, column, states, edges, error}, fsmMachine) => {
           const card = document.createElement("article");
           card.className = "fsm-machine";
           card.dataset.fsmMachine = String(fsmMachine);
           card.setAttribute("aria-label", signal);
-          const name = document.createElement("strong");
+          const name = document.createElement("button");
           name.textContent = signal;
+          name.title = "Open linked state graph";
+          name.addEventListener("click", () => host.postMessage({fsmOpen:fsmMachine}));
           card.append(name);
-          if (link !== undefined) {
-            const route = document.createElement("button");
-            route.textContent = direction === "upstream" ? "Upstream →" : "→ Downstream";
-            route.title = "Open linked state graph";
-            route.addEventListener("click", () => host.postMessage({rtlLink:link}));
-            card.append(" ", route);
-          }
           const state = document.createElement("p");
           state.dataset.fsmValue = "";
           state.textContent = error ?? "Reading cursor…";
@@ -442,9 +449,65 @@ export function showStateGraph(
             button.addEventListener("click", () => host.postMessage({fsmMachine, fsmEdge}));
             card.append(button, " ");
           }
-          lanes[direction === "upstream" ? 0 : direction === "downstream" ? 2 : 1].append(card);
+          lanes.get(column).append(card);
+          return card;
         });
-        network.replaceChildren(title, close, graph);
+        const scroll = document.createElement("div");
+        scroll.className = "fsm-network-scroll";
+        scroll.append(graph);
+        const routes = document.createElement("ul");
+        data.links.forEach(({from, to, path}, fsmConnection) => {
+          const row = document.createElement("li");
+          const details = document.createElement("details");
+          const label = document.createElement("summary");
+          label.textContent = data.machines[from].signal + " → " + data.machines[to].signal;
+          const hops = document.createElement("ol");
+          path.forEach((hop, fsmHop) => {
+            const row = document.createElement("li");
+            const button = document.createElement("button");
+            button.textContent = hop.from + " → " + hop.to;
+            button.addEventListener("click", () => host.postMessage({fsmConnection, fsmHop}));
+            row.append(button);
+            hops.append(row);
+          });
+          details.append(label, hops);
+          row.append(details);
+          routes.append(row);
+        });
+        network.replaceChildren(title, close, scroll, routes);
+        if (data.incomplete) {
+          const warning = document.createElement("p");
+          warning.textContent = "Some connected state machines could not be traced.";
+          network.append(warning);
+        }
+        const drawConnections = () => {
+          const bounds = graph.getBoundingClientRect();
+          wires.width = Math.ceil(bounds.width);
+          wires.height = Math.ceil(bounds.height);
+          const ctx = wires.getContext("2d");
+          if (!ctx) return;
+          ctx.strokeStyle = ctx.fillStyle = getComputedStyle(graph).getPropertyValue("--vscode-descriptionForeground").trim() || "#666";
+          for (const {from, to} of data.links) {
+            const a = cards[from].getBoundingClientRect(), b = cards[to].getBoundingClientRect();
+            const rightward = b.left >= a.left;
+            const x1 = (rightward ? a.right : a.left) - bounds.left;
+            const x2 = (rightward ? b.left : b.right) - bounds.left;
+            const y1 = a.top + a.height / 2 - bounds.top;
+            const y2 = b.top + b.height / 2 - bounds.top;
+            const bend = rightward ? 16 : -16;
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.bezierCurveTo(x1 + bend, y1, x2 - bend, y2, x2, y2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(x2, y2);
+            ctx.lineTo(x2 - bend / 2, y2 - 4);
+            ctx.lineTo(x2 - bend / 2, y2 + 4);
+            ctx.fill();
+          }
+        };
+        networkResize = new ResizeObserver(drawConnections);
+        networkResize.observe(graph);
       }
       function updateFsmNetwork(samples) {
         for (const {index, tick, bits, label, error} of samples) {
@@ -877,6 +940,13 @@ export function showStateGraph(
           renderRtl(data.rtl);
           return;
         }
+        if (data.fsmNetworkStatus) {
+          const status = document.createElement("p");
+          status.textContent = data.fsmNetworkStatus;
+          network.replaceChildren(status);
+          network.hidden = false;
+          return;
+        }
         if (data.fsmNetwork) {
           drawFsmNetwork(data.fsmNetwork);
           return;
@@ -957,12 +1027,14 @@ export function showStateGraph(
   let clock = result.clock;
   type MachineEdge = { from: string; to: string; tick?: string };
   type NetworkMachine = {
-    signal: string; link?: number; direction?: "upstream" | "downstream";
+    signal: string; column: number;
     states: Record<string, string>; edges: MachineEdge[]; error?: string;
     descriptor?: Awaited<ReturnType<typeof findSignal>>; clock?: typeof clock;
   };
   let networkMachines: NetworkMachine[] | undefined;
-  let networkRequest = 0;
+  type NetworkLink = { from: number; to: number; path: FsmRtlEvidence["portLinks"][number]["path"] };
+  let networkLinks: NetworkLink[] = [];
+  let networkLoad: AbortController | undefined;
   let sequences = result.sequences ?? [];
   const settings = () => viewer.document.fsmViews?.find(entry => entry.signal === result.signal);
   function saveSettings(change: Partial<FsmView>) {
@@ -1154,39 +1226,61 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, rtlStaticEdge }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge }) => {
     if (Number.isSafeInteger(rtlStaticEdge)) {
       try { await openRtlSource(staticEdges[rtlStaticEdge]?.source); }
       catch (error) { if (!controller.signal.aborted) report(error); }
       return;
     }
     if (typeof showFsmNetwork === "boolean") {
-      const request = ++networkRequest;
+      networkLoad?.abort();
       networkMachines = undefined;
+      networkLinks = [];
       if (!showFsmNetwork || !rtl?.portLinks.length || !queryRtl || viewer.disposed) return;
-      const evidence = rtl;
-      const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      const load = networkLoad = new AbortController();
+      const operation = AbortSignal.any([controller.signal, load.signal, AbortSignal.timeout(30000)]);
       const anchor = String(viewer.rtlCursor?.tick ?? result.tick);
-      const machines: NetworkMachine[] = [{signal: result.signal, ...machineSummary(result, evidence),
+      const machines: NetworkMachine[] = [{signal: result.signal, column: 0, ...machineSummary(result, rtl),
         ...(!recorded && {error: "State signal is not recorded"})}];
-      for (const [link, {signal, direction}] of evidence.portLinks.entries()) {
-        if (operation.aborted || networkRequest !== request) return;
-        try {
-          const saved = viewer.document.fsmViews?.find(entry => entry.signal === signal);
-          const query: FsmRtlQuery = (abort, side) => queryRtl(abort, side, signal);
-          const machine = await inspectStateMachine(viewer, { ...saved, signal, tick: anchor }, operation, query);
-          const descriptor = machine.recorded === false ? undefined : await findExactSignal(viewer.backend, signal);
-          machines.push({signal, link, direction, descriptor, clock: machine.clock, ...machineSummary(machine),
-            ...(machine.recorded === false && {error: "State signal is not recorded"})});
-        } catch (error) {
-          machines.push({signal, link, direction, states: {}, edges: [],
-            error: error instanceof Error ? error.message : String(error)});
+      const linksByMachine = [rtl.portLinks];
+      const indexes = new Map([[result.signal, 0]]);
+      const connections = new Map<string, NetworkLink>();
+      await panel.webview.postMessage({fsmNetworkStatus: "Tracing connected state machines…"});
+      for (let index = 0; index < machines.length && !operation.aborted; index++) {
+        for (const {signal, direction, path} of linksByMachine[index]) {
+          if (operation.aborted) break;
+          let other = indexes.get(signal);
+          if (other === undefined) {
+            other = machines.length;
+            indexes.set(signal, other);
+            const column = machines[index].column + (direction === "upstream" ? -1 : 1);
+            const next: NetworkMachine = {signal, column, states: {}, edges: []};
+            machines.push(next);
+            linksByMachine.push([]);
+            try {
+              const saved = viewer.document.fsmViews?.find(entry => entry.signal === signal);
+              const query: FsmRtlQuery = (abort, side) => queryRtl(abort, side, signal);
+              const machine = await inspectStateMachine(viewer, { ...saved, signal, tick: anchor }, operation, query);
+              Object.assign(next, machineSummary(machine), {clock: machine.clock});
+              if (machine.recorded === false) next.error = "State signal is not recorded";
+              else next.descriptor = await findExactSignal(viewer.backend, signal);
+              linksByMachine[other] = machine.rtl?.portLinks ?? [];
+            } catch (error) {
+              next.error = error instanceof Error ? error.message : String(error);
+            }
+          }
+          const [from, to] = direction === "upstream" ? [other, index] : [index, other];
+          if (from !== to && !connections.has(from + ">" + to)) connections.set(from + ">" + to, {from, to, path});
         }
       }
-      if (operation.aborted || networkRequest !== request || viewer.disposed) return;
+      if (load.signal.aborted || controller.signal.aborted || viewer.disposed) return;
       networkMachines = machines;
-      await panel.webview.postMessage({fsmNetwork: machines.map(({signal, link, direction, states, edges, error}) =>
-        ({signal, link, direction, states, edges, error}))});
+      networkLinks = [...connections.values()];
+      await panel.webview.postMessage({fsmNetwork: {
+        machines: machines.map(({signal, column, states, edges, error}) => ({signal, column, states, edges, error})),
+        links: networkLinks.map(({from, to, path}) => ({from, to, path: path.map(({from, to}) => ({from, to}))})),
+        incomplete: operation.aborted || machines.some(machine => machine.error && Object.keys(machine.states).length === 0),
+      }});
       last = undefined;
       return;
     }
@@ -1218,21 +1312,27 @@ export function showStateGraph(
       }
       return;
     }
-    if (Number.isSafeInteger(rtlLink) && rtl && queryRtl && !viewer.disposed) {
-      const link = rtl.portLinks[rtlLink];
-      if (!link) return;
+    if (Number.isSafeInteger(fsmConnection) && Number.isSafeInteger(fsmHop)) {
+      try { await openRtlSource(networkLinks[fsmConnection]?.path[fsmHop]?.source); }
+      catch (error) { if (!controller.signal.aborted) report(error); }
+      return;
+    }
+    if ((Number.isSafeInteger(rtlLink) || Number.isSafeInteger(fsmOpen)) && queryRtl && !viewer.disposed) {
+      const link = rtl?.portLinks[rtlLink];
       if (Number.isSafeInteger(rtlHop)) {
-        try { await openRtlSource(link.path[rtlHop]?.source); }
+        try { await openRtlSource(link?.path[rtlHop]?.source); }
         catch (error) { if (!controller.signal.aborted) report(error); }
         return;
       }
+      const signal = link?.signal ?? networkMachines?.[fsmOpen]?.signal;
+      if (!signal) return;
       if (openingLink) return;
       openingLink = true;
       try {
         const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
-        const saved = viewer.document.fsmViews?.find(entry => entry.signal === link.signal);
-        const query: FsmRtlQuery = (request, direction, signal = link.signal) => queryRtl(request, direction, signal);
-        const linked = await inspectStateMachine(viewer, { ...saved, signal: link.signal,
+        const saved = viewer.document.fsmViews?.find(entry => entry.signal === signal);
+        const query: FsmRtlQuery = (request, direction, target = signal) => queryRtl(request, direction, target);
+        const linked = await inspectStateMachine(viewer, { ...saved, signal,
           tick: String(viewer.rtlCursor?.tick ?? result.tick) }, operation, query);
         if (!viewer.disposed && !operation.aborted) showStateGraph(code, viewer, linked, report, query);
       } catch (error) {
