@@ -20,7 +20,7 @@ const { readNCompareReport } = require("../dist/wave-ncompare-report");
 const { comparisonPlotRange, comparisonReport, comparisonSettingsFor, createComparisonRunner } = require("../dist/wave-compare-run");
 const { rankUpstreamWaveforms, traceComparisonDivergence } = require("../dist/wave-divergence");
 const { findWaveEvent, orderedWaveEvents } = require("../dist/wave-find-event");
-const { inspectStateMachine } = require("../dist/wave-fsm");
+const { decoderStateLabels, inspectStateMachine } = require("../dist/wave-fsm");
 const { firstUnknown } = require("../dist/wave-trace-unknown");
 const { linkVerificationTransactions, readVerificationEvents } = require("../dist/verification-events");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
@@ -5044,6 +5044,19 @@ test("cycle alignment pairs reset-relative sampling edges with different phases 
   assert.deepEqual(fsm.matches, [{ start: "0", end: "4" }]);
   assert.equal(fsm.transitions[1].from.label, "BUSY");
   assert.deepEqual(fsm.transitions[0].occurrences, ["2"]);
+});
+
+test("FSM decoder labels use only complete-width unbranched rules", () => {
+  assert.deepEqual(
+    decoderStateLabels(2, [
+      { mask: "3", value: "0", label: "IDLE" },
+      { mask: "3", value: "1", label: "BUSY", branches: [] },
+      { mask: "1", value: "0", label: "PARTIAL" },
+      { mask: "3", value: "2", label: "FIELD {2:1}" },
+      { mask: "3", value: "3", label: "BRANCHED", branches: [{ when: [] }] },
+    ]),
+    [["00", "IDLE"], ["01", "BUSY"]],
+  );
 });
 
 test("text comparison keeps same-tick order, exact values and unavailable samples", async (t) => {

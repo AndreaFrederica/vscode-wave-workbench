@@ -7,6 +7,31 @@ import {
   type CompareSource,
 } from "./wave-compare";
 
+export function decoderStateLabels(
+  width: number,
+  rules: readonly {
+    mask: string;
+    value: string;
+    label: string;
+    branches?: readonly unknown[];
+  }[] | undefined,
+) {
+  if (!rules) return [] as [string, string][];
+  const fullMask = (1n << BigInt(width)) - 1n;
+  return rules.flatMap((rule) => {
+    if (
+      rule.branches?.length ||
+      rule.label.includes("{") ||
+      BigInt(rule.mask) !== fullMask
+    )
+      return [];
+    return [[
+      BigInt(rule.value).toString(2).padStart(width, "0"),
+      rule.label,
+    ] as [string, string]];
+  });
+}
+
 export async function inspectStateMachine(
   source: CompareSource,
   args: Record<string, unknown>,
@@ -36,15 +61,7 @@ export async function inspectStateMachine(
   const map = args.states as Record<string, unknown> | undefined;
   const entries = map
     ? Object.entries(map)
-    : descriptor.decoder?.rules?.flatMap((rule) => {
-        if (
-          rule.branches?.length ||
-          rule.label.includes("{") ||
-          BigInt(rule.mask) !== (1n << BigInt(descriptor.width)) - 1n
-        )
-          return [];
-        return [[BigInt(rule.value).toString(2).padStart(descriptor.width, "0"), rule.label] as const];
-      });
+    : decoderStateLabels(descriptor.width, descriptor.decoder?.rules);
   if (entries) {
     for (const [key, label] of entries) {
       if (
