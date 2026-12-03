@@ -330,7 +330,7 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_fsm",
-    "Inspect observed transitions of a state signal, label state encodings and search for consecutive states.",
+    "Inspect observed transitions of a state signal, use a supplied state table or the signal decoder's complete-width rules, and search for consecutive states.",
     {
       waveform: { type: "string" },
       signal: { type: "string" },

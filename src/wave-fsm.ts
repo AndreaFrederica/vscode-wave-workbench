@@ -34,8 +34,19 @@ export async function inspectStateMachine(
     throw Error("The FSM window and cursor are inconsistent.");
   const labels = new Map<string, string>();
   const map = args.states as Record<string, unknown> | undefined;
-  if (map) {
-    for (const [key, label] of Object.entries(map)) {
+  const entries = map
+    ? Object.entries(map)
+    : descriptor.decoder?.rules?.flatMap((rule) => {
+        if (
+          rule.branches?.length ||
+          rule.label.includes("{") ||
+          BigInt(rule.mask) !== (1n << BigInt(descriptor.width)) - 1n
+        )
+          return [];
+        return [[BigInt(rule.value).toString(2).padStart(descriptor.width, "0"), rule.label] as const];
+      });
+  if (entries) {
+    for (const [key, label] of entries) {
       if (
         !/^[01xz]+$/i.test(key) ||
         key.length !== descriptor.width ||
