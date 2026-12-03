@@ -10321,3 +10321,15 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **FSDB RTL trace 对照。** 当前 headless MCP 通过 Verdi NPI FSDB 和 VCS KDB 从 `wildcard_tb.result[0]` 追到 `wildcard_tb.link.data[4]`，保留 `interfacePath=link.selected`、`interfaceRange=[5,4]`、`interfaceComponent=[1,2]` 和按位依赖。FSDB 采样模式为 `waveformChanges`，结果仍标记 partial。
 - [x] **仿真器能力限制。** Verdi backend 日志确认 T-2022.06-SP2 NPI license 和读取均成功。自动生成的 VIDE workspace 使用了当前 VIDE 不接受的 `external_system_calls` 字段，因此报告 compilation gap，未被误报为 FSDB 读取失败。
 - [ ] **原版边界。** Verdi Trace X 图形导出、FSDB interface 同 tick 过程写入顺序和兼容当前 VIDE 版本的 workspace 配置仍需专项核对。
+
+### 长期对齐批次 1191
+
+- [x] **VIDE manifest 兼容回退。** 打开 trace project 时，若当前 VIDE 明确拒绝可选的 `external_system_calls` 字段，Workbench 自动去掉该字段重试。其他 manifest 错误继续原样返回，避免把配置问题误报成 RTL trace 结果缺失。
+- [x] **目标能力。** 该回退保留普通静态 Driver/Load 和 KDB/interface 解析，VCS PLI 外部调用关联在不支持该字段的 VIDE 版本中继续作为能力缺口记录。
+- [ ] **原版边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义和完整 Trace X 图形导出仍需分别对照。
+
+### 长期对齐批次 1192
+
+- [x] **兼容回退实测。** 在同一 Verdi FSDB wildcard 夹具上重建当前 `dist/mcp-headless.js`，首次 manifest 被 VIDE 拒绝 `external_system_calls` 后自动重试成功。trace 结果的 `simulationProject` 不再包含 TOML 解析错误，只保留可解释的 `External VCS PLI callback execution was not verified.` 限制。
+- [x] **功能保持。** Verdi NPI 仍返回 `native-fsdb`，`wildcard_tb.result[0]` 到 `wildcard_tb.link.data[4]` 的按位绑定、interface 元数据和 partial frontier 均保持不变。
+- [ ] **原版边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义和完整 Trace X 图形导出仍需分别对照。

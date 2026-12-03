@@ -104,7 +104,22 @@ export function createAnalysisProjects<V extends AnalysisView>(
       throw Error(
         "The active VIDE extension needs simulation project support.",
       );
-    return api.openTraceProject(traceVideManifest(config));
+    const manifest = traceVideManifest(config);
+    try {
+      return await api.openTraceProject(manifest);
+    } catch (error) {
+      const message = String(error);
+      if (
+        !manifest.includes("external_system_calls = ") ||
+        !/external_system_calls|unknown field/i.test(message)
+      )
+        throw error;
+      const compatible = manifest.replace(
+        /^external_system_calls = .*\r?\n/m,
+        "",
+      );
+      return api.openTraceProject(compatible);
+    }
   }
 
   function openTraceBuildProject(buildManifest: TraceBuildManifest) {
