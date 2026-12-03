@@ -77,12 +77,23 @@ export async function showLogTrack(
               { title: "Match related log attributes" },
             );
             if (!mode) return;
+            const keyInput = await code.window.showInputBox({
+              title: "Related attribute keys",
+              prompt: "Enter comma-separated NAME keys, or leave blank to use every key on the anchor line.",
+              placeHolder: "SRC, ID, ADDR",
+            });
+            if (keyInput === undefined) return;
+            const attributeKeys = keyInput
+              .split(",")
+              .map((key) => key.trim())
+              .filter(Boolean);
             const result = await trackRelatedVerificationLog(
               file,
               {
                 anchorLine: startLine ?? Number.MAX_SAFE_INTEGER,
                 lookback: 4096,
                 attributeMode: mode.startsWith("All") ? "all" : "any",
+                ...(attributeKeys.length ? { attributeKeys } : {}),
               },
               abort.signal,
             );
