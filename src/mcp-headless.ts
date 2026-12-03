@@ -676,6 +676,7 @@ async function main(workspace: string) {
         project?.liveEvidence,
         project?.virtualStreams,
         project?.transactionTrackLayouts,
+        project?.fsmViews,
       );
       session.projectPath = destination;
       return { path: destination };

@@ -536,7 +536,8 @@ async function rerunRegressionRun(
       } else {
         const design = template ?? await readWaveProject(await actualArtifact(project!));
         await saveWaveProject(waveProject, wave, design.view, design.kdb, design.verilator,
-          design.designView, design.traceProject, design.rtlBinding, undefined, design.virtualStreams, design.transactionTrackLayouts);
+          design.designView, design.traceProject, design.rtlBinding, undefined, design.virtualStreams,
+          design.transactionTrackLayouts, design.fsmViews);
       }
     }
     let comparisonProject: string | undefined;
