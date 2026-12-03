@@ -2149,7 +2149,8 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const recording = path.join(directory, 'linked.vcd');
   fs.writeFileSync(recording, fs.readFileSync(path.resolve(__dirname, '../examples/demo.vcd'), 'utf8')
     .replace('$upscope $end\n$enddefinitions', '$scope module linked $end\n$var wire 1 % state $end\n$upscope $end\n$upscope $end\n$enddefinitions')
-    .replace('$dumpvars\n', '$dumpvars\n0%\n'));
+    .replace('$dumpvars\n', '$dumpvars\n0%\n')
+    .replace('#30\n', '#30\n1%\n'));
   let receive;
   let dispose;
   let linkedPanel;
@@ -2326,6 +2327,16 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await rtl.getByText('tb.linked.state', {exact: true}).click();
     await rtl.getByRole('button', {name: 'tb.dut.ready → tb.linked.go'}).click();
     await expect.poll(() => openedSource.at(-1)?.line).toBe(12);
+    await rtl.getByRole('button', {name: 'Show connected FSMs'}).click();
+    const network = page.getByRole('region', {name: 'Connected state machines'});
+    const linkedCard = network.getByRole('article', {name: 'tb.linked.state'});
+    await expect(linkedCard).toContainText('Cursor A · 25 · 0');
+    await linkedCard.getByRole('button', {name: '0 → 1'}).click();
+    await expect(linkedCard).toContainText('Cursor A · 30 · 1');
+    await expect(network.getByRole('article', {name: 'tb.dut.clk'})).toContainText('Cursor A · 30');
+    await network.getByRole('button', {name: 'Hide connected FSMs'}).click();
+    await expect(network).toBeHidden();
+    viewer.rtlCursor = {tick: 25};
     await rtl.getByRole('button', {name: 'Open linked state graph'}).click();
     await expect.poll(() => linkedPanel?.webview.html).toContain('Cursor A · 25');
     expect(linkedPanel.webview.html).toContain('<h2>tb.linked.state</h2>');

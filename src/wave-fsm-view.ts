@@ -199,6 +199,12 @@ export function showStateGraph(
     <style nonce="${nonce}">
       body { padding:1.2rem; color:var(--vscode-foreground); }
       ul { list-style:none; padding:0; }
+      .fsm-network { display:grid; grid-template-columns:minmax(10rem,1fr) minmax(12rem,1fr) minmax(10rem,1fr); gap:1rem; overflow:auto; }
+      .fsm-network > div:empty { display:none; }
+      .fsm-network > div:nth-child(2) { grid-column:2; }
+      .fsm-network > div:nth-child(3) { grid-column:3; }
+      .fsm-machine { border:1px solid var(--vscode-widget-border); padding:.6rem; margin:.4rem 0; overflow-wrap:anywhere; }
+      .fsm-machine [aria-current="true"] { outline:1px solid var(--vscode-focusBorder); color:var(--vscode-textLink-foreground); }
       li { padding:.35rem 0; }
       span[data-state] { display:inline-block; background:var(--vscode-editorWidget-background); border:1px solid var(--vscode-widget-border); padding:.35rem .6rem; min-width:4rem; text-align:center; }
       span.active { color:var(--vscode-badge-foreground); background:var(--vscode-badge-background); }
@@ -353,7 +359,10 @@ export function showStateGraph(
             row.append(route, open);
             links.append(row);
           });
-          rtlEvidence.append(toggle, links);
+          const overview = document.createElement("button");
+          overview.textContent = "Show connected FSMs";
+          overview.addEventListener("click", () => host.postMessage({showFsmNetwork:true}));
+          rtlEvidence.append(toggle, overview, links);
         }
         if (data.actionsError) {
           const error = document.createElement("p");
@@ -375,6 +384,72 @@ export function showStateGraph(
       }
       const initialRtl = ${JSON.stringify(result.rtl ? rtlPayload(result.rtl) : null).replace(/</g, "\\u003c")};
       if (initialRtl && rtlEvidence) renderRtl(initialRtl);
+      const network = document.createElement("section");
+      network.setAttribute("aria-label", "Connected state machines");
+      network.hidden = true;
+      rtlEvidence?.after(network);
+      function drawFsmNetwork(data) {
+        network.hidden = false;
+        const title = document.createElement("h3");
+        title.textContent = "Connected state machines";
+        const close = document.createElement("button");
+        close.textContent = "Hide connected FSMs";
+        close.addEventListener("click", () => {
+          network.hidden = true;
+          host.postMessage({showFsmNetwork:false});
+        });
+        const graph = document.createElement("div");
+        graph.className = "fsm-network";
+        const lanes = [document.createElement("div"), document.createElement("div"), document.createElement("div")];
+        graph.append(...lanes);
+        data.forEach(({signal, link, direction, states, edges, error}, fsmMachine) => {
+          const card = document.createElement("article");
+          card.className = "fsm-machine";
+          card.dataset.fsmMachine = String(fsmMachine);
+          card.setAttribute("aria-label", signal);
+          const name = document.createElement("strong");
+          name.textContent = signal;
+          card.append(name);
+          if (link !== undefined) {
+            const route = document.createElement("button");
+            route.textContent = direction === "upstream" ? "Upstream →" : "→ Downstream";
+            route.title = "Open linked state graph";
+            route.addEventListener("click", () => host.postMessage({rtlLink:link}));
+            card.append(" ", route);
+          }
+          const state = document.createElement("p");
+          state.dataset.fsmValue = "";
+          state.textContent = error ?? "Reading cursor…";
+          card.append(state);
+          const list = document.createElement("ul");
+          for (const [bits, label] of Object.entries(states)) {
+            const node = document.createElement("li");
+            node.dataset.fsmBits = bits;
+            node.textContent = label;
+            list.append(node);
+          }
+          card.append(list);
+          for (const [fsmEdge, edge] of edges.entries()) {
+            const button = document.createElement("button");
+            button.textContent = (states[edge.from] ?? edge.from) + " → " + (states[edge.to] ?? edge.to);
+            button.disabled = !edge.tick;
+            button.title = edge.tick ? "Jump to tick " + edge.tick : "RTL transition without a recorded occurrence";
+            button.addEventListener("click", () => host.postMessage({fsmMachine, fsmEdge}));
+            card.append(button, " ");
+          }
+          lanes[direction === "upstream" ? 0 : direction === "downstream" ? 2 : 1].append(card);
+        });
+        network.replaceChildren(title, close, graph);
+      }
+      function updateFsmNetwork(samples) {
+        for (const {index, tick, bits, label, error} of samples) {
+          const card = network.querySelector('[data-fsm-machine="' + index + '"]');
+          if (!card) continue;
+          card.querySelector("[data-fsm-value]").textContent = error ?? ("Cursor A · " + tick + " · " + (label ?? "unavailable"));
+          for (const node of card.querySelectorAll("[data-fsm-bits]"))
+            node.setAttribute("aria-current", String(node.dataset.fsmBits === bits));
+        }
+      }
       const states = Array.from(document.querySelectorAll("[data-state]"));
       const current = document.getElementById("current");
       const canvas = document.getElementById("diagram");
@@ -791,6 +866,14 @@ export function showStateGraph(
           renderRtl(data.rtl);
           return;
         }
+        if (data.fsmNetwork) {
+          drawFsmNetwork(data.fsmNetwork);
+          return;
+        }
+        if (data.fsmNetworkSamples) {
+          updateFsmNetwork(data.fsmNetworkSamples);
+          return;
+        }
         if (typeof data.rtlStatus === "string" && rtlEvidence) {
           rtlEvidence.textContent = data.rtlStatus;
           return;
@@ -861,6 +944,14 @@ export function showStateGraph(
   let openingLink = false;
   let rtl = result.rtl;
   let clock = result.clock;
+  type MachineEdge = { from: string; to: string; tick?: string };
+  type NetworkMachine = {
+    signal: string; link?: number; direction?: "upstream" | "downstream";
+    states: Record<string, string>; edges: MachineEdge[]; error?: string;
+    descriptor?: Awaited<ReturnType<typeof findSignal>>; clock?: typeof clock;
+  };
+  let networkMachines: NetworkMachine[] | undefined;
+  let networkRequest = 0;
   let sequences = result.sequences ?? [];
   const settings = () => viewer.document.fsmViews?.find(entry => entry.signal === result.signal);
   function saveSettings(change: Partial<FsmView>) {
@@ -964,6 +1055,34 @@ export function showStateGraph(
     saveSettings({ sequences });
     await showSearchSettings(selection);
   }
+  function machineSummary(machine: typeof result, evidence = machine.rtl) {
+    const states = { ...evidence?.states, ...machine.states };
+    const edges = new Map<string, MachineEdge>();
+    for (const {from, to} of evidence?.candidates ?? []) edges.set(from + ">" + to, {from, to});
+    for (const {from, to, occurrence} of machine.transitions) {
+      states[from.bits] ??= from.label ?? from.bits;
+      states[to.bits] ??= to.label ?? to.bits;
+      edges.set(from.bits + ">" + to.bits, {from: from.bits, to: to.bits, tick: occurrence});
+    }
+    if (machine.current) states[machine.current.bits] ??= machine.current.label ?? machine.current.bits;
+    return { states, edges: [...edges.values()] };
+  }
+  async function updateNetworkSamples(machines: NetworkMachine[], tick: string, bits: string | undefined, operation: AbortSignal) {
+    const samples = await Promise.all(machines.map(async (machine, index) => {
+      if (index === 0) return { index, tick, bits, label: bits === undefined ? undefined : (machine.states[bits] ?? bits) };
+      if (!machine.descriptor) return { index, tick, error: machine.error };
+      try {
+        const value = machine.clock
+          ? (await fsmClockAnnotation(viewer, machine.descriptor, tick, machine.clock, operation))?.bits
+          : (await orderedWaveEvents(viewer, machine.descriptor, tick, operation, false)).stable;
+        return { index, tick, bits: value, label: value === undefined ? undefined : (machine.states[value] ?? value) };
+      } catch (error) {
+        return { index, tick, error: error instanceof Error ? error.message : String(error) };
+      }
+    }));
+    if (!operation.aborted && networkMachines === machines && String(viewer.rtlCursor?.tick ?? result.tick) === tick)
+      await panel.webview.postMessage({ fsmNetworkSamples: samples });
+  }
   const timer = setInterval(async () => {
     const cursor = viewer.rtlCursor?.tick;
     if (
@@ -1004,6 +1123,7 @@ export function showStateGraph(
           transition,
           sampleTick,
         });
+        if (networkMachines) await updateNetworkSamples(networkMachines, String(cursor), bits, operation);
       }
     } catch (error) {
       if (!controller.signal.aborted) report(error);
@@ -1019,7 +1139,43 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge }) => {
+    if (typeof showFsmNetwork === "boolean") {
+      const request = ++networkRequest;
+      networkMachines = undefined;
+      if (!showFsmNetwork || !rtl?.portLinks.length || !queryRtl || viewer.disposed) return;
+      const evidence = rtl;
+      const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      const anchor = String(viewer.rtlCursor?.tick ?? result.tick);
+      const machines: NetworkMachine[] = [{signal: result.signal, ...machineSummary(result, evidence)}];
+      for (const [link, {signal, direction}] of evidence.portLinks.entries()) {
+        if (operation.aborted || networkRequest !== request) return;
+        try {
+          const descriptor = await findSignal(viewer.backend, signal, ".");
+          const saved = viewer.document.fsmViews?.find(entry => entry.signal === signal);
+          const query: FsmRtlQuery = (abort, side) => queryRtl(abort, side, signal);
+          const machine = await inspectStateMachine(viewer, { ...saved, signal, tick: anchor }, operation, query);
+          machines.push({signal, link, direction, descriptor, clock: machine.clock, ...machineSummary(machine)});
+        } catch (error) {
+          machines.push({signal, link, direction, states: {}, edges: [],
+            error: error instanceof Error ? error.message : String(error)});
+        }
+      }
+      if (operation.aborted || networkRequest !== request || viewer.disposed) return;
+      networkMachines = machines;
+      await panel.webview.postMessage({fsmNetwork: machines.map(({signal, link, direction, states, edges, error}) =>
+        ({signal, link, direction, states, edges, error}))});
+      last = undefined;
+      return;
+    }
+    if (Number.isSafeInteger(fsmMachine) && Number.isSafeInteger(fsmEdge)) {
+      const destination = networkMachines?.[fsmMachine]?.edges[fsmEdge]?.tick;
+      if (destination && !viewer.disposed) {
+        try { await editWaveView(viewer, { action: "cursor", tick: destination, reveal: true }, controller.signal); }
+        catch (error) { if (!controller.signal.aborted) report(error); }
+      }
+      return;
+    }
     if (loadRtl === true && queryRtl && !rtlLoading && !viewer.disposed) {
       rtlLoading = true;
       rtl = undefined;
