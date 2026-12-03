@@ -187,6 +187,7 @@ export function showStateGraph(
     <h2>${escape(result.signal)}</h2>
     <p><button type="button" id="toggle-annotation" aria-pressed="true">Hide active annotation</button> <button type="button" id="toggle-animation" aria-pressed="true">Disable state animation</button></p>
     <p><button type="button" id="toggle-large-font" aria-pressed="false">Large Font</button></p>
+    <p><button type="button" id="toggle-junctions" aria-pressed="false">Junction</button> <button type="button" id="fit-select-set">Fit Select Set</button></p>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
@@ -216,6 +217,8 @@ export function showStateGraph(
       const toggleAnimation = document.getElementById("toggle-animation");
       const stateSteps = [...document.querySelectorAll("[data-state-step]")];
       const toggleLargeFont = document.getElementById("toggle-large-font");
+      const toggleJunctions = document.getElementById("toggle-junctions");
+      const fitSelectSet = document.getElementById("fit-select-set");
       const zoomIn = document.getElementById("zoom-in");
       const zoomOut = document.getElementById("zoom-out");
       const zoomAll = document.getElementById("zoom-all");
@@ -294,6 +297,15 @@ export function showStateGraph(
         largeFont = !largeFont;
         document.body.classList.toggle("large-nstate-font", largeFont);
         toggleLargeFont.setAttribute("aria-pressed", String(largeFont));
+      });
+      let junctionsVisible = false;
+      toggleJunctions?.addEventListener("click", () => {
+        junctionsVisible = !junctionsVisible;
+        toggleJunctions.setAttribute("aria-pressed", String(junctionsVisible));
+        draw(annotationVisible ? ${JSON.stringify(result.current?.bits ?? null)} : null, ${JSON.stringify(result.tick)});
+      });
+      fitSelectSet?.addEventListener("click", () => {
+        document.querySelector("span.active")?.scrollIntoView({behavior: "smooth", block: "center", inline: "center"});
       });
       findStateButton?.addEventListener("click", () => {
         const query = findState.value.trim().toLowerCase();
@@ -375,6 +387,12 @@ export function showStateGraph(
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
           paths.push({curve, tick:edge.tick});
+          if (junctionsVisible) {
+            ctx.fillStyle = accent;
+            ctx.beginPath();
+            ctx.arc((from.x + to.x) / 2, (from.y + to.y) / 2, 4, 0, 2 * Math.PI);
+            ctx.fill();
+          }
         });
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";

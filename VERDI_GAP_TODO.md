@@ -10652,6 +10652,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
 - [ ] **原版边界。** Verdi Fit Select Set、Junction、端口链接和自动布局仍需继续对照。
 
+### 长期对齐批次 1250
+
+- [x] **nState Junction 与 Fit Select Set。** 状态图增加 Junction 中点辅助节点开关，以及把当前活动状态滚动到可见区域的 Fit Select Set 操作。
+- [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
+- [ ] **原版边界。** Verdi Junction 的复杂条件分段、选择集缩放、端口链接和自动布局仍需继续对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
