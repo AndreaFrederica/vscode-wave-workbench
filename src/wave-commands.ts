@@ -51,7 +51,7 @@ import { findSignal, readSignalAt } from "./signal-lookup";
 import { tracePackedSelection } from "./rtl-trace-observations";
 import { addDirectFanin, editWaveView } from "./wave-view-tools";
 
-import { inspectStateMachine } from "./wave-fsm";
+import { decoderStateLabels, inspectStateMachine } from "./wave-fsm";
 import { showStateGraph } from "./wave-fsm-view";
 import {
   formatFsdbTransactionComparison,
@@ -3890,24 +3890,10 @@ export function registerWaveCommands(
               )
             )?.signal;
       if (!signal) return;
-      const stateRules =
-        signal.decoder?.width === signal.width
-          ? signal.decoder.rules
-          : undefined;
-      const mask = (1n << BigInt(signal.width)) - 1n;
       const savedStates = Object.fromEntries(
-        stateRules?.flatMap((rule) =>
-          !rule.branches?.length &&
-          !rule.label.includes("{") &&
-          BigInt(rule.mask) === mask
-            ? [
-                [
-                  BigInt(rule.value).toString(2).padStart(signal.width, "0"),
-                  rule.label,
-                ],
-              ]
-            : [],
-        ) ?? [],
+        signal.decoder?.width === signal.width
+          ? decoderStateLabels(signal.width, signal.decoder.rules)
+          : [],
       );
       const mapping = await vscode.window.showInputBox({
         title: "State encodings",
