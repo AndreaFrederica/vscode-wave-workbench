@@ -98,6 +98,8 @@ export async function inspectStateMachine(
   let active: string | undefined;
   let previous: string | undefined;
   let truncated = false;
+  let transitionTruncated = false;
+  let sequenceTruncated = false;
   for await (const [tick, raw] of readSignalEvents(
     source,
     descriptor,
@@ -114,7 +116,11 @@ export async function inspectStateMachine(
       if (existing) {
         existing.count++;
         if (existing.occurrences.length < 256) existing.occurrences.push(String(tick));
-        else existing.occurrencesTruncated = true;
+        else {
+          existing.occurrencesTruncated = true;
+          transitionTruncated = true;
+          truncated = true;
+        }
       }
       else if (transitions.size < 4096)
         transitions.set(key, {
@@ -124,7 +130,10 @@ export async function inspectStateMachine(
           occurrences: [String(tick)],
           count: 1,
         });
-      else truncated = true;
+      else {
+        transitionTruncated = true;
+        truncated = true;
+      }
     }
     previous = bits;
     if (!sequenceValues.length) continue;
@@ -139,7 +148,10 @@ export async function inspectStateMachine(
           start: recent[0].tick,
           end: String(tick < start ? start : tick),
         });
-      else truncated = true;
+      else {
+        sequenceTruncated = true;
+        truncated = true;
+      }
     }
   }
   const describe = (bits: string) => ({
@@ -159,5 +171,7 @@ export async function inspectStateMachine(
     })),
     matches,
     truncated,
+    transitionTruncated,
+    sequenceTruncated,
   };
 }

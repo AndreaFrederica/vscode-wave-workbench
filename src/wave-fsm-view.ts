@@ -129,7 +129,8 @@ export function showStateGraph(
     ${diagram ? '<canvas id="diagram" width="760" height="480" aria-label="State transition diagram. The list below has the same transitions."></canvas>' : ""}
     <h3>State transitions</h3><ul>${edges}</ul>
     ${sequences ? "<h3>Sequence matches</h3><ul>" + sequences + "</ul>" : ""}
-    ${result.truncated ? "<p>Result limit reached.</p>" : ""}
+    ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
+    ${result.sequenceTruncated ? "<p>Sequence match limit reached.</p>" : ""}
     <script nonce="${nonce}">
       const host = acquireVsCodeApi();
       const states = Array.from(document.querySelectorAll("[data-state]"));
