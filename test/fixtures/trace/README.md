@@ -396,7 +396,7 @@ Run the optional regression with
 `WAVE_TEST_VCS_EXTERNAL_VPI="$PWD" node --test --test-name-pattern='real VCS external VPI' test/rtl-execution.test.js`.
 
 The delayed variant uses `vcs_external_vpi_delayed_tb.sv` and
-`vcs_external_vpi_delayed_driver.c`. It uses `vpiVectorVal` with a
+`vcs_external_vpi_delayed_driver.c`. It uses `vpiHexStrVal` with a
 one-nanosecond transport delay, which is reported at the value-change commit
 tick. Run it with
 `WAVE_TEST_VCS_EXTERNAL_VPI_DELAYED="$PWD" node --test --test-name-pattern='delayed VCS external VPI' test/rtl-execution.test.js`.

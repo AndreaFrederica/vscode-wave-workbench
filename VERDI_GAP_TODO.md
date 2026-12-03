@@ -10531,4 +10531,6 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1227
 
 - [x] **集中回归。** `vpiVectorVal` 延时写入转换合入后执行完整 `npm test`，1087 项中 345 项通过、0 项失败、742 项按夹具或外部工具条件跳过。
-- [ ] **剩余范围。** 跳过项以及十六进制字符串、多个 writer 覆盖、专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
+- [x] **十六进制转换。** VPI pending external write 现在按 nibble 展开 `vpiHexStrVal`，支持定宽值和整 nibble 的 X/Z，并裁剪到 watched signal 声明宽度。
+- [x] **真实验收。** 延时 VCS 夹具改用 `vpiHexStrVal="a5"`，在 tick 2 提交并回放为 `10100101`，定向 reader 测试通过。
+- [ ] **剩余范围。** 跳过项以及多个 writer 覆盖、专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。

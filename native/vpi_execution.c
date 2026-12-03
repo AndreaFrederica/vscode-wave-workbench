@@ -1420,6 +1420,32 @@ static int external_value_bits(const p_vpi_value value, int width,
         bits[width] = '\0';
         return 1;
     }
+    if (value->format == vpiHexStrVal && value->value.str) {
+        const size_t digits = strlen(value->value.str);
+        const size_t fullWidth = digits * 4;
+        if (!digits || fullWidth < (size_t)width || fullWidth > MAX_PACKED_WIDTH)
+            return 0;
+        char expanded[MAX_PACKED_WIDTH + 1];
+        size_t cursor = 0;
+        for (size_t digit = 0; digit < digits; ++digit) {
+            const unsigned char character = (unsigned char)value->value.str[digit];
+            const char *unknown = character == 'x' || character == 'X' ? "xxxx" :
+                character == 'z' || character == 'Z' ? "zzzz" : NULL;
+            if (unknown) {
+                memcpy(expanded + cursor, unknown, 4);
+                cursor += 4;
+                continue;
+            }
+            const char *hex = strchr("0123456789abcdefABCDEF", character);
+            if (!hex) return 0;
+            const unsigned value = (unsigned)(hex - "0123456789abcdefABCDEF") & 0xfU;
+            for (int bit = 3; bit >= 0; --bit)
+                expanded[cursor++] = (value & (1U << bit)) ? '1' : '0';
+        }
+        memcpy(bits, expanded + fullWidth - (size_t)width, (size_t)width);
+        bits[width] = '\0';
+        return 1;
+    }
     if (value->format != vpiIntVal || width > 32) return 0;
     const uint32_t integer = (uint32_t)value->value.integer;
     for (int offset = 0; offset < width; ++offset)
