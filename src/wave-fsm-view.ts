@@ -77,6 +77,20 @@ export function showStateGraph(
       },
     )
     .join("");
+  const stateLabels = [...names.entries()]
+    .map(
+      ([bits, label]) =>
+        '<li><button type="button" class="state-edit" data-state-edit="' +
+        escape(bits) +
+        '" title="Rename state ' +
+        escape(bits) +
+        '">' +
+        escape(label) +
+        "</button> <code>" +
+        escape(bits) +
+        "</code></li>",
+    )
+    .join("");
   const sequences = result.matches
     .map(
       (match) =>
@@ -129,6 +143,7 @@ export function showStateGraph(
       span[data-state] { display:inline-block; background:var(--vscode-editorWidget-background); border:1px solid var(--vscode-widget-border); padding:.35rem .6rem; min-width:4rem; text-align:center; }
       span.active { color:var(--vscode-badge-foreground); background:var(--vscode-badge-background); }
       button { font:inherit; cursor:pointer; padding:.3rem .45rem; color:var(--vscode-button-secondaryForeground); background:var(--vscode-button-secondaryBackground); border:0; }
+      button.state-edit { color:var(--vscode-textLink-foreground); background:transparent; text-align:left; }
       #diagram-scroll { max-width:100%; overflow:auto; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
@@ -136,6 +151,7 @@ export function showStateGraph(
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     ${diagram ? '<div id="diagram-scroll"><canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas></div>' : ""}
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
+    <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
     <h3>State transitions</h3><ul>${edges}</ul>
     ${sequences ? "<h3>Sequence matches</h3><ul>" + sequences + "</ul>" : ""}
     ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
@@ -240,10 +256,25 @@ export function showStateGraph(
         if (path) host.postMessage({tick:path.tick});
       });
       document.addEventListener("click", event => {
+        const rename = event.target.closest("[data-state-edit]")?.dataset.stateEdit;
+        if (rename !== undefined) {
+          host.postMessage({rename});
+          return;
+        }
         const tick = event.target.closest("button")?.dataset.tick;
         if (tick !== undefined) host.postMessage({tick});
       });
       window.addEventListener("message", ({data}) => {
+        if (data.rename) {
+          for (const node of states)
+            if (node.dataset.state === data.rename) node.textContent = data.label;
+          const editor = document.querySelector('[data-state-edit="' + data.rename + '"]');
+          if (editor) editor.textContent = data.label;
+          const entry = diagram?.states?.find(state => state.bits === data.rename);
+          if (entry) entry.label = data.label;
+          draw(data.bits);
+          return;
+        }
         current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
         draw(data.bits);
       });
@@ -288,7 +319,33 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename }) => {
+    if (typeof rename === "string") {
+      if (!names.has(rename) || viewer.disposed) return;
+      const current = names.get(rename)!;
+      const label = await code.window.showInputBox({
+        title: "Rename nState state",
+        prompt: "Enter a label for state " + rename + ".",
+        value: current,
+        validateInput: (value) =>
+          !value.trim() || value.length > 256 || /[\x00-\x1f]/.test(value)
+            ? "Enter a non-empty label of at most 256 characters."
+            : undefined,
+      });
+      if (label === undefined || viewer.disposed) return;
+      const signal = result.signal;
+      const existing = viewer.document.fsmViews?.find((entry) => entry.signal === signal);
+      const states = Object.fromEntries(names);
+      states[rename] = label.trim();
+      viewer.document.fsmViews = [
+        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== signal),
+        { signal, states, sequence: existing?.sequence ?? [] },
+      ];
+      viewer.document.dirty = true;
+      names.set(rename, label.trim());
+      await panel.webview.postMessage({ rename, label: label.trim() });
+      return;
+    }
     if (!allowed.has(tick) || viewer.disposed) return;
     try {
       viewer.panel.reveal(viewer.panel.viewColumn, true);
