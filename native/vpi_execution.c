@@ -3092,6 +3092,13 @@ struct InterfaceAccess {
     char signal[4097];
 };
 
+struct InterfaceBinding {
+    char handle[4097];
+    char instance[4097];
+};
+
+static int valid_path(const char *path);
+
 struct StatementIndex {
     char bits[65];
     int is_signed;
@@ -3436,10 +3443,47 @@ static void resolve_interface_access(vpiHandle operand, struct InterfaceAccess *
     strcpy(access->signal, separator + 1);
 }
 
+static int copy_trimmed_path(const char *start, const char *end, char *output) {
+    while (start < end && isspace((unsigned char)*start)) ++start;
+    while (end > start && isspace((unsigned char)end[-1])) --end;
+    const size_t length = (size_t)(end - start);
+    if (!length || length > 4096) return 0;
+    memcpy(output, start, length);
+    output[length] = '\0';
+    return valid_path(output);
+}
+
+static void resolve_interface_binding(vpiHandle statement, struct InterfaceBinding *binding) {
+    const char *text = statement ? vpi_get_str(vpiDecompile, statement) : NULL;
+    if (!text) return;
+    const char *equals = strchr(text, '=');
+    if (!equals || equals == text || equals[1] == '=') return;
+    const char *semicolon = strchr(equals + 1, ';');
+    if (!semicolon) return;
+    const char *tail = semicolon + 1;
+    while (isspace((unsigned char)*tail)) ++tail;
+    if (*tail) return;
+    if (!copy_trimmed_path(text, equals, binding->handle) ||
+        !copy_trimmed_path(equals + 1, semicolon, binding->instance)) {
+        binding->handle[0] = '\0';
+        binding->instance[0] = '\0';
+        return;
+    }
+    // A scalar assignment such as stimulus = 9 or result = read_port.data
+    // can also have a path-shaped RHS. Resolve the RHS and require VCS to
+    // identify it as an interface object before recording a rebinding.
+    vpiHandle target = vpi_handle_by_name((PLI_BYTE8 *)binding->instance, NULL);
+    if (!target || vpi_get(vpiType, target) != vpiInterface) {
+        binding->handle[0] = '\0';
+        binding->instance[0] = '\0';
+    }
+}
+
 static int write_statement(FILE *stream, const struct Statement *statement,
                            uint64_t time, int framed,
                            const struct InterfaceAccess *read,
                            const struct InterfaceAccess *write,
+                           const struct InterfaceBinding *binding,
                            int lhs_unavailable,
                            const char *rhs_sample,
                            const char *target_sample,
@@ -3505,6 +3549,13 @@ static int write_statement(FILE *stream, const struct Statement *statement,
         }
         fputc(']', stream);
     }
+    if (*binding->handle) {
+        fputs(",\"interfaceBindings\":[{\"handle\":", stream);
+        write_json_string(stream, binding->handle);
+        fputs(",\"instance\":", stream);
+        write_json_string(stream, binding->instance);
+        fputs("}]", stream);
+    }
     fprintf(stream, "}%s\n", framed ? "}" : "");
     return !ferror(stream);
 }
@@ -3515,11 +3566,13 @@ static PLI_INT32 on_statement(p_cb_data callback) {
     const uint64_t time = tick();
     struct InterfaceAccess read = { { 0 }, { 0 } };
     struct InterfaceAccess write = { { 0 }, { 0 } };
+    struct InterfaceBinding binding = { { 0 }, { 0 } };
     vpiHandle rhs = vpi_handle(vpiRhs, callback->obj);
     vpiHandle lhs = vpi_handle(vpiLhs, callback->obj);
     if (!statement->override_type) {
         resolve_interface_access(rhs, &read);
         resolve_interface_access(lhs, &write);
+        resolve_interface_binding(callback->obj, &binding);
     }
     struct StatementSelection selection = { 0 };
     const struct IndexedOverride *override = &statement->indexed_override;
@@ -3544,8 +3597,8 @@ static PLI_INT32 on_statement(p_cb_data callback) {
     const int lhs_unavailable = !lhs && statement->lhs_unavailable && !override->width;
     const char *sample = statement->watch || (lhs_unavailable && !statement->ambiguous_site)
         ? statement_rhs_bits(rhs) : NULL;
-    if ((recording && !write_statement(recording, statement, time, 0, &read, &write, lhs_unavailable, sample, target, &selection)) ||
-        (live && !write_statement(stdout, statement, time, 1, &read, &write, lhs_unavailable, sample, target, &selection)))
+    if ((recording && !write_statement(recording, statement, time, 0, &read, &write, &binding, lhs_unavailable, sample, target, &selection)) ||
+        (live && !write_statement(stdout, statement, time, 1, &read, &write, &binding, lhs_unavailable, sample, target, &selection)))
         recording_failed("cannot write assignment entry for", statement->scope);
     else
         ++ordinal;

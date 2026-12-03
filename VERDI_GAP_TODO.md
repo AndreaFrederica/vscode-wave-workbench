@@ -10442,3 +10442,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **集中回归。** nState 图形化改名合入后执行完整 `npm test`，1083 项中 344 项通过、0 项失败、739 项按夹具或外部工具条件跳过。
 - [ ] **剩余范围。** 跳过项以及 nState 图形化边编辑、运行时条件编辑和原生状态表格式仍需继续对照。
+
+### 长期对齐批次 1212
+
+- [x] **virtual interface 换绑记录。** VCS VPI execution probe 现在从真实 decompile 和 interface handle 解析静态换绑，在执行事件中记录 `handle → physical interface instance`。物理 member 查询和根查询都会保留该 tick 的换绑事件。
+- [x] **验证。** 真实 VCS T-2022.06-SP2 夹具验证 `write_port/read_port` 在 0 ns 绑定 `left`、3 ns 绑定 `right`，MCP execution trace 定向测试通过。无效的标量 RHS 不会被误记为 interface binding。
+- [ ] **边界。** 动态对象身份、任意外部 C 写入、同 tick 多次 virtual handle 换绑及复杂跨作用域数组访问仍需继续对照。

@@ -988,6 +988,7 @@ export interface ExecutionEvent {
   kind: EventKind;
   signal?: string;
   interfaceAccesses?: (ExecutionSignal & { direction: "read" | "write" })[];
+  interfaceBindings?: { handle: string; instance: string }[];
   targetRange?: [number, number];
   targetPackedRange?: [number, number];
   attemptedTargetRange?: [number, number];
@@ -1744,6 +1745,27 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
       ) ||
       new Set(accesses.map(({ direction }) => direction)).size !==
         accesses.length
+    )
+      return false;
+  }
+  if (event.interfaceBindings !== undefined) {
+    const bindings = event.interfaceBindings;
+    if (
+      event.kind !== "assignment-entered" ||
+      !Array.isArray(bindings) ||
+      !bindings.length ||
+      bindings.length > 4 ||
+      !bindings.every(
+        (binding) =>
+          !!binding &&
+          typeof binding.handle === "string" &&
+          !!binding.handle &&
+          !binding.handle.includes("\0") &&
+          typeof binding.instance === "string" &&
+          !!binding.instance &&
+          !binding.instance.includes("\0") &&
+          binding.handle.length + binding.instance.length < 8192,
+      )
     )
       return false;
   }
@@ -3006,10 +3028,18 @@ export async function readExecutionEvidenceBatch(
     const interfaceSignals = data.interfaceAccesses?.flatMap(
       ({ instance, signal }) => bySignal.get(instance)?.get(signal) ?? [],
     );
+    const bindingSignals = data.interfaceBindings?.length
+      ? [
+          ...signals.filter(({ target }) => target.instance === data.instance),
+          ...data.interfaceBindings.flatMap(
+            ({ instance }) => byInstance.get(instance) ?? [],
+          ),
+        ]
+      : undefined;
     // Keep the root stream and the outcomes or callbacks for reachable signals.
     const relevant = (
-      interfaceSignals?.length
-        ? [...new Set([...(matching ?? []), ...interfaceSignals])]
+      interfaceSignals?.length || bindingSignals?.length
+        ? [...new Set([...(matching ?? []), ...(interfaceSignals ?? []), ...(bindingSignals ?? [])])]
         : matching
     )?.filter(
       (signal) =>
@@ -3373,6 +3403,10 @@ export function executionEventLines(events: readonly ResolvedEvent[]) {
       ...(event.interfaceAccesses ?? []).map(
         ({ direction, instance, signal }) =>
           "  - Interface " + direction + " · " + clean(instance + "." + signal),
+      ),
+      ...(event.interfaceBindings ?? []).map(
+        ({ handle, instance }) =>
+          "  - Virtual interface binding · " + clean(handle + " → " + instance),
       ),
       ...Object.entries(event.operandValues ?? {}).map(
         ([name, bits]) =>

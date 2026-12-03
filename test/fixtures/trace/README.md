@@ -369,8 +369,10 @@ WAVE_TEST_VCS_VIRTUAL_INTERFACE_EXECUTION="$PWD" node --test \
 ```
 
 Query `wave_execution_trace` for either physical member or for `result`.
-Statement entries list the member and access direction. Value-change events
-record physical transitions separately.
+Statement entries list the member and access direction. Virtual handle
+assignment entries also record the handle and the physical interface instance
+selected at that tick. Value-change events record physical transitions
+separately.
 
 ## VCS full-precision live real members
 

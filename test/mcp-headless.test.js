@@ -309,6 +309,9 @@ test("standalone MCP replays the physical interface accesses on both sides of re
   const accesses = ({ events }) => events.flatMap(({ tick, statementSite, interfaceAccesses }) =>
     (interfaceAccesses ?? []).map(({ direction, instance, signal }) =>
       [tick, statementSite.line, direction, instance, signal]));
+  const bindings = ({ events }) => events.flatMap(({ tick, statementSite, interfaceBindings }) =>
+    (interfaceBindings ?? []).map(({ handle, instance }) =>
+      [tick, statementSite.line, handle, instance]));
   const left = [
     ["1", 20, "write", top + ".left", "data"],
     ["2", 21, "read", top + ".left", "data"],
@@ -318,6 +321,12 @@ test("standalone MCP replays the physical interface accesses on both sides of re
     ["5", 26, "read", top + ".right", "data"],
   ];
   assert.deepEqual(readings.map(accesses), [left, right, [left[1], right[1]]]);
+  assert.deepEqual(readings.map(bindings), [
+    [["0", 18, "write_port", top + ".left"], ["0", 19, "read_port", top + ".left"]],
+    [["3", 22, "write_port", top + ".right"], ["3", 23, "read_port", top + ".right"]],
+    [["0", 18, "write_port", top + ".left"], ["0", 19, "read_port", top + ".left"],
+      ["3", 22, "write_port", top + ".right"], ["3", 23, "read_port", top + ".right"]],
+  ]);
   assert.deepEqual(readings.map(({ events }) => events
     .filter(({ kind }) => kind === "signal-value-changed")
     .map(({ value }) => value)), [["0011"], ["1001"], ["0011", "1001"]]);
