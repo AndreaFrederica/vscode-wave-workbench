@@ -10622,6 +10622,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
 - [ ] **原版边界。** Verdi Find State 的图内平移高亮、Fit Select Set、Junction、端口链接和自动布局仍需继续对照。
 
+### 长期对齐批次 1245
+
+- [x] **nState Previous/Next State。** 状态图增加前后状态按钮，按当前 A 游标选择严格相邻的转移 occurrence，并同步波形游标。首尾没有可用转移时保持当前位置。
+- [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
+- [ ] **原版边界。** Verdi State Animation 的状态高亮、重复同状态事件、Active Annotation、Fit Select Set 和自动布局仍需继续对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

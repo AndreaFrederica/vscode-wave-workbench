@@ -184,6 +184,7 @@ export function showStateGraph(
     <h2>${escape(result.signal)}</h2>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
+    <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
     <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
     <p><button type="button" id="toggle-transition-actions" aria-pressed="true">Hide transition actions</button></p>
     <p><button type="button" id="toggle-state-actions" aria-pressed="true">Hide state actions</button></p>
@@ -384,6 +385,11 @@ export function showStateGraph(
           host.postMessage({stateAction});
           return;
         }
+        const stateStep = event.target.closest("[data-state-step]")?.dataset.stateStep;
+        if (stateStep !== undefined) {
+          host.postMessage({stateStep});
+          return;
+        }
         const tick = event.target.closest("button")?.dataset.tick;
         if (tick !== undefined) host.postMessage({tick});
       });
@@ -462,7 +468,7 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep }) => {
     if (typeof rename === "string") {
       if (!names.has(rename) || viewer.disposed) return;
       const current = names.get(rename)!;
@@ -627,6 +633,24 @@ export function showStateGraph(
       ];
       viewer.document.dirty = true;
       await panel.webview.postMessage({ stateAction, action: action.trim() });
+      return;
+    }
+    if (stateStep === "previous" || stateStep === "next") {
+      if (viewer.disposed) return;
+      const current = viewer.rtlCursor?.tick ?? result.tick;
+      const ticks = result.transitions
+        .flatMap(({ occurrence, occurrences }) => occurrences ?? [occurrence])
+        .sort((left, right) => BigInt(left) < BigInt(right) ? -1 : BigInt(left) > BigInt(right) ? 1 : 0);
+      const target = stateStep === "previous"
+        ? ticks.filter(value => BigInt(value) < BigInt(current)).at(-1)
+        : ticks.find(value => BigInt(value) > BigInt(current));
+      if (target === undefined) return;
+      try {
+        viewer.panel.reveal(viewer.panel.viewColumn, true);
+        await editWaveView(viewer, { action: "cursor", tick: target, reveal: true }, controller.signal);
+      } catch (error) {
+        if (!controller.signal.aborted) report(error);
+      }
       return;
     }
     if (!allowed.has(tick) || viewer.disposed) return;
