@@ -989,6 +989,11 @@ export interface ExecutionEvent {
   signal?: string;
   interfaceAccesses?: (ExecutionSignal & { direction: "read" | "write" })[];
   interfaceBindings?: { handle: string; instance: string }[];
+  externalWrite?: {
+    api: "vpi_put_value";
+    value: string;
+    captured: { tick: string; ordinal: number };
+  };
   targetRange?: [number, number];
   targetPackedRange?: [number, number];
   attemptedTargetRange?: [number, number];
@@ -1608,6 +1613,19 @@ function isExternalStep(
   );
 }
 
+function isExternalWrite(
+  value: unknown,
+  eventTick: string,
+): value is NonNullable<ExecutionEvent["externalWrite"]> {
+  const write = value as NonNullable<ExecutionEvent["externalWrite"]>;
+  return !!write && write.api === "vpi_put_value" &&
+    typeof write.value === "string" && /^[01xz]{1,4096}$/i.test(write.value) &&
+    !!write.captured && typeof write.captured.tick === "string" &&
+    tickPattern.test(write.captured.tick) &&
+    BigInt(write.captured.tick) <= BigInt(eventTick) &&
+    Number.isSafeInteger(write.captured.ordinal) && write.captured.ordinal >= 0;
+}
+
 export function isExecutionEvent(value: unknown): value is ExecutionEvent {
   const event = value as ExecutionEvent;
   if (
@@ -1769,6 +1787,8 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
     )
       return false;
   }
+  if (event.externalWrite !== undefined && !isExternalWrite(event.externalWrite, event.tick))
+    return false;
   if (event.targetRange !== undefined) {
     if (
       (!finishesEvaluation(event) && event.kind !== "assignment-evaluated") ||
@@ -1931,10 +1951,11 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
       event.timing === undefined &&
       event.evaluationOrdinal === undefined &&
       event.replacementOrdinal === undefined &&
-      Array.isArray(event.externalSteps) &&
-      event.externalSteps.length === 1 &&
-      isExternalStep(event.externalSteps[0], event.tick) &&
-      event.externalSteps[0].captured !== undefined
+      (Array.isArray(event.externalSteps) &&
+        event.externalSteps.length === 1 &&
+        isExternalStep(event.externalSteps[0], event.tick) &&
+        event.externalSteps[0].captured !== undefined ||
+        isExternalWrite(event.externalWrite, event.tick))
     );
   if (event.kind === "signal-value-changed" || event.kind === "contention-sampled" || event.kind === "signal-forced" ||
       event.kind === "signal-released")
@@ -3408,6 +3429,15 @@ export function executionEventLines(events: readonly ResolvedEvent[]) {
         ({ handle, instance }) =>
           "  - Virtual interface binding · " + clean(handle + " → " + instance),
       ),
+      ...(event.externalWrite
+        ? [
+            "  - External VPI write · " +
+            clean(event.externalWrite.api) +
+            " = " + event.externalWrite.value +
+            " · Captured at " + event.externalWrite.captured.tick +
+            " · #" + event.externalWrite.captured.ordinal,
+          ]
+        : []),
       ...Object.entries(event.operandValues ?? {}).map(
         ([name, bits]) =>
           "  - Captured operand · " + clean(name) + " = " + bits,

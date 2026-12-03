@@ -380,6 +380,12 @@ with the same VPI command and run the optional check with
 the `left → right → left` write-handle sequence and the corresponding
 `right → left` read-handle sequence at tick 0 through event ordinals.
 
+For C code that calls `vpi_put_value` directly, link
+`native/vcs_vpi_write_export.c` with the VPI recorder. A watched target then
+gets an `external-observation` execution event with the `vpi_put_value` API,
+the committed value, tick and ordinal. The export hook only records targets
+declared with `+wave_watch`.
+
 ## VCS full-precision live real members
 
 Build the reference fixture with the Wave Workbench VPI library and reverse debugging.

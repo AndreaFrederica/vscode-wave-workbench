@@ -1334,6 +1334,42 @@ static const char *packed_value(const struct Watch *watch) {
     return bits;
 }
 
+static void write_json_string(FILE *stream, const char *value);
+
+void wave_workbench_vpi_external_write(vpiHandle object) {
+    if (!recording || failed || !ready || !object) return;
+    const char *objectPath = vpi_get_str(vpiFullName, object);
+    const struct Watch *watch = NULL;
+    for (size_t index = 0; index < watch_count; ++index)
+        if (vpi_compare_objects(watches[index].object, object) ||
+            (objectPath && !strcmp(watches[index].path, objectPath))) {
+            watch = &watches[index];
+            break;
+        }
+    if (!watch) return;
+    const char *value = packed_value(watch);
+    if (!value) return;
+    const char *dot = strrchr(watch->path, '.');
+    if (!dot || dot == watch->path || !dot[1]) return;
+    char instance[4097];
+    const size_t instanceLength = (size_t)(dot - watch->path);
+    if (instanceLength >= sizeof(instance)) return;
+    memcpy(instance, watch->path, instanceLength);
+    instance[instanceLength] = '\0';
+    const uint64_t capturedTick = tick();
+    fprintf(recording,
+            "{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64
+            ",\"kind\":\"external-observation\",\"instance\":",
+            capturedTick, ordinal);
+    write_json_string(recording, instance);
+    fputs(",\"signal\":", recording);
+    write_json_string(recording, watch->signal);
+    fprintf(recording,
+            ",\"externalWrite\":{\"api\":\"vpi_put_value\",\"value\":\"%s\",\"captured\":{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64 "}}}\n",
+            value, capturedTick, ordinal);
+    ++ordinal;
+}
+
 static char sampled_values[MAX_WATCHES][MAX_PACKED_WIDTH + 1];
 
 static int read_sampled_values(void) {

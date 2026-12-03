@@ -10,12 +10,35 @@ const { pathToFileURL } = require("node:url");
 const { test } = require("node:test");
 const { Backend } = require("../dist/backend");
 const { VerilatorDesign } = require("../dist/verilator");
-const { annotateRecordedValueChanges, attachRecordedTaskTransfers, correlateExecutionTransitions, readExecutionEvidence, readExecutionEvidenceBatch, reachedWriteEvents, executionMermaid, executionReport, linkExecutionAssignments, matchRecordedModportComponents, reconcileRecordedWordHistory, recordedCursorWrite, recordedOperandHistory, recordedWriters, restoreRecordedSignalHistory, vcsExecutionStatements } = require("../dist/rtl-execution");
+const { annotateRecordedValueChanges, attachRecordedTaskTransfers, correlateExecutionTransitions, readExecutionEvidence, readExecutionEvidenceBatch, reachedWriteEvents, executionMermaid, executionReport, executionEventLines, isExecutionEvent, linkExecutionAssignments, matchRecordedModportComponents, reconcileRecordedWordHistory, recordedCursorWrite, recordedOperandHistory, recordedWriters, restoreRecordedSignalHistory, vcsExecutionStatements } = require("../dist/rtl-execution");
 const { buildTemporalTrace, temporalTransitionKey } = require("../dist/rtl-trace-candidates");
 const { unknownPessimism } = require("../dist/wave-trace-unknown");
 const { LiveTraceSession, matchLiveExecution } = require("../dist/rtl-live-trace");
 const { codeOnly, vcsCaseEntry, vcsGuardEntry, vcsStandaloneWait, vcsWaitEntry, vcsWaitOperands } = require("../dist/rtl-selection");
 const { prepareLiveWriteTrace, restoreLiveCommitHistory, restoreLiveSignalHistory } = require("../dist/rtl-execution");
+
+test("execution evidence accepts and reports a VCS external VPI write", () => {
+  const event = {
+    tick: "4",
+    ordinal: 7,
+    kind: "external-observation",
+    instance: "tb",
+    signal: "q",
+    externalWrite: {
+      api: "vpi_put_value",
+      value: "1010",
+      captured: { tick: "4", ordinal: 7 },
+    },
+  };
+  assert.equal(isExecutionEvent(event), true);
+  assert.deepEqual(executionEventLines([event]), [
+    "- Tick 4 · Order 7 · external-observation · tb.q",
+    "  - External VPI write · vpi\\_put\\_value = 1010 · Captured at 4 · #7",
+  ]);
+  assert.equal(isExecutionEvent({ ...event, externalWrite: {
+    ...event.externalWrite, captured: { tick: "5", ordinal: 7 },
+  }}), false);
+});
 
 test("live attribution matches both writes of a pulse and rejects incomplete probe coverage", async (t) => {
   const directory = await fs.mkdtemp(

@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <vpi_user.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +14,9 @@ struct WaveWorkbenchPliStep {
     const char *operation;
     const char *value;
 };
+
+/* Record a successful C-side VPI write when the target is an execution watch. */
+void wave_workbench_vpi_external_write(vpiHandle object);
 
 /* Call immediately before and after one synchronous write to the mapped signal. */
 uint64_t wave_workbench_pli_evaluate(const char *site, const char *value,

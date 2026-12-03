@@ -10470,3 +10470,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **仿真器边界复核。** 尝试用 VCS T-2022.06-SP2 编译二维 interface 数组端口，VCS 在源文件端口声明处直接报 `Unsupported MDA of interfaces`，未生成 KDB 或可执行仿真结果。
 - [x] **证据处理。** 未将该编译器拒绝误记为 Workbench trace 失败，二维 interface 数组保持为仿真器能力限制，后续只对当前 VCS 能生成数据库的跨作用域数组形式继续验收。
 - [ ] **剩余范围。** 动态对象身份、任意外部 C 写入和可被当前仿真器 elaboration 的复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1217
+
+- [x] **VPI 外部写入事件。** VCS VPI recorder 新增 `wave_workbench_vpi_external_write`，`vcs_vpi_write_export.c` 和 link wrapper 在成功的 `vpi_put_value` 后为被 `+wave_watch` 选中的目标写入 `external-observation`，保存 API、值、tick 和 ordinal。
+- [x] **离线回放语义。** execution reader 接受并报告 `externalWrite`，物理目标查询可将该事件与同 tick 的 value-change callback 一起保留。无匹配 watch 的 VPI 目标不生成伪事件。
+- [x] **验证。** C11 语法检查、构建和 `rtl-execution` 定向测试通过。临时 VCS VPI system-task 夹具生成并 seal 后的 execution log 已成功回放 `tb.q=10100101` 的 `vpi_put_value` 事件。
+- [ ] **边界。** 当前 VCS 外部写入仍需要显式加载 export 或 link wrapper，任意未接入 wrapper 的外部 C 写入、动态对象身份和复杂跨作用域数组访问仍需继续对照。
