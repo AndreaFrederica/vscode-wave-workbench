@@ -3896,6 +3896,29 @@ export function registerWaveCommands(
       const saved = viewer.document.fsmViews?.find(
         (entry) => entry.signal === stateSignal,
       );
+      if (saved) {
+        const action = await vscode.window.showQuickPick(
+          [
+            { label: "Edit saved state table", action: "edit" as const },
+            { label: "Clear saved state table", action: "clear" as const },
+          ],
+          {
+            title: "Saved nState configuration",
+            placeHolder: "Choose how to use the saved state table",
+          },
+        );
+        if (!action) return;
+        if (action.action === "clear") {
+          viewer.document.fsmViews = viewer.document.fsmViews?.filter(
+            (entry) => entry.signal !== stateSignal,
+          );
+          viewer.document.dirty = true;
+          void vscode.window.showInformationMessage(
+            "Cleared the saved nState configuration for " + stateSignal + ".",
+          );
+          return;
+        }
+      }
       const decoderStates = Object.fromEntries(
         signal.decoder?.width === signal.width
           ? decoderStateLabels(signal.width, signal.decoder.rules)

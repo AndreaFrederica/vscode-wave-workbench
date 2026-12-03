@@ -10420,3 +10420,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **泛型数组 trace 自动回归。** 新增可选 `WAVE_TEST_GENERIC_ARRAY_TRACE` MCP 测试，验证 `generic_tb.p` 在 1 ns 追到 `generic_tb.x[4].data`，并确认连续 manifest 回退后没有 `default_timescale` 或 `external_system_calls` compilation gap。
 - [x] **实测结果。** 使用本机 VCS T-2022.06-SP2 KDB/VCD 夹具运行，测试通过。
 - [ ] **边界。** 不同 VIDE 版本对其他可选 manifest 字段、virtual interface 动态绑定和复杂跨作用域数组访问仍需逐项核对。
+
+### 长期对齐批次 1208
+
+- [x] **nState 配置清除入口。** 桌面 `inspectFsm` 在已有工程状态表时提供专用的 `Clear saved state table` 操作，删除对应信号的 `fsmViews` 配置并标记工程为脏。下一次打开同一信号会回退到 decoder 自动状态表或四态值输入。
+- [x] **验证。** 类型检查、构建和现有 FSM 工程持久化回归通过，清除操作复用工程读写链路，不改变显式编辑和 MCP 状态表优先级。
+- [ ] **原版边界。** Verdi nState 图形化边编辑、运行时条件编辑和原生状态表格式仍需继续对照。
