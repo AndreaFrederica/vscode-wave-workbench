@@ -10777,6 +10777,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 类型检查、构建和 Chromium 通过。Node 回归 352 项通过、0 项失败、737 项跳过，启用了 OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组和 VCS 同 tick 毛刺。
 - [ ] **剩余范围。** Workbench 通过 `Add States` 添加状态。Verdi 的跨窗口拖放仍待实现。当前局部图沿用全图已有的录波或静态边。
 
+### 长期对齐批次 1269
+
+- [x] **Partial FSM 跨窗口拖放。** 从画布节点或状态列表拖入同一波形会话和状态机的局部图，拖动已选节点可一次加入选中集合。目标图高亮放置区域，按现有状态编码合并，撤销可恢复拖放前的状态集合。
+- [x] **桌面和集中回归。** VS Code 桌面打开同一 VCS FSDB 的全图和局部图，真实鼠标拖入 `Active` 后执行撤销。Chromium 使用示例 VCD、VCS FSDB 与 Verilator VCD 验证两图之间的拖放。Node 回归 352 项通过、0 项失败、737 项跳过。桌面截图和日志见 `/tmp/ww-nstate-1269.221Dzu/desktop/dragged.png` 与 `desktop/probe.log`。
+- [ ] **剩余范围。** 此批桌面实测覆盖从状态列表拖放，画布节点入口及多选拖放仍待桌面实测。Verdi 的 Ctrl+C 和 Ctrl+V 跨窗口状态交互继续跟踪。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

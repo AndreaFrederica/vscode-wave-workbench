@@ -2168,9 +2168,10 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
     }};
     showStateGraph(code, viewer, result, error => errors.push(String(error)));
     page.on('pageerror', error => errors.push(error.message));
-    await page.exposeFunction('sendToHost', message => panels[Number(page.url().split('/').at(-1))].receive(message));
+    await page.exposeFunction('sendToHost', (panel, message) => panels[panel].receive(message));
     await page.addInitScript(() => {
-      window.acquireVsCodeApi = () => ({postMessage: message => window.sendToHost(message)});
+      const panel = Number(location.pathname.split('/').at(-1));
+      window.acquireVsCodeApi = () => ({postMessage: message => window.sendToHost(panel, message)});
     });
     await page.route('http://wave.test/fsm/*', route => route.fulfill({
       contentType: 'text/html', body: panels[Number(route.request().url().split('/').at(-1))].webview.html,
@@ -2207,6 +2208,30 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
     expect(await visibleLabels()).toEqual(['LOW']);
     await page.goto('http://wave.test/fsm/0');
     expect(await visibleLabels()).toContain('HIGH');
+    await page.route('http://wave.test/side-by-side', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<iframe title="Full FSM" src="/fsm/0" width="47%" height="650"></iframe>' +
+        '<iframe title="Partial FSM" src="/fsm/1" width="47%" height="650"></iframe>',
+    }));
+    await page.goto('http://wave.test/side-by-side');
+    const fullFrame = page.frameLocator('iframe[title="Full FSM"]');
+    const partialFrame = page.frameLocator('iframe[title="Partial FSM"]');
+    const dropTarget = partialFrame.getByRole('region', {name: 'State diagram viewport'});
+    const visibleHigh = partialFrame.locator('#state-labels > li:visible').getByRole('button', {name: 'HIGH', exact: true});
+    await expect(visibleHigh).toHaveCount(0);
+    const source = fullFrame.locator('#state-labels').getByRole('button', {name: 'HIGH', exact: true});
+    await source.scrollIntoViewIfNeeded();
+    await dropTarget.scrollIntoViewIfNeeded();
+    const from = await source.boundingBox(), to = await dropTarget.boundingBox();
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(from.x + from.width / 2 + 15, from.y + from.height / 2);
+    await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, {steps: 12});
+    await page.mouse.move(to.x + to.width / 2 + 10, to.y + to.height / 2);
+    await page.mouse.up();
+    await expect(visibleHigh).toBeVisible();
+    await partialFrame.getByRole('button', {name: 'Undo', exact: true}).click();
+    await expect(visibleHigh).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally {
     for (const panel of panels) panel.dispose();

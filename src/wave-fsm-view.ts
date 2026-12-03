@@ -14,6 +14,8 @@ import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
 import type { ReportError } from "./wave-extension-types";
 
+const fsmDragScopes = new WeakMap<Viewer, string>();
+
 export function showStateGraph(
   code: typeof vscode,
   viewer: Viewer,
@@ -22,6 +24,11 @@ export function showStateGraph(
   queryRtl?: FsmRtlQuery,
   initialSubset?: string[],
 ) {
+  let dragScope = fsmDragScopes.get(viewer);
+  if (!dragScope) {
+    dragScope = randomBytes(16).toString("hex");
+    fsmDragScopes.set(viewer, dragScope);
+  }
   const escape = (s: string) =>
     s.replace(
       /[&<>"']/g,
@@ -112,7 +119,7 @@ export function showStateGraph(
   const stateLabels = [...names.entries()]
     .map(
       ([bits, label]) =>
-        '<li data-state-row="' + escape(bits) + '"><button type="button" class="state-edit" data-state-edit="' +
+        '<li data-state-row="' + escape(bits) + '"><button type="button" draggable="true" class="state-edit" data-state-edit="' +
         escape(bits) +
         '" title="Rename state ' +
         escape(bits) +
@@ -231,6 +238,7 @@ export function showStateGraph(
       body.hide-transition-actions .transition-action-edit { visibility:hidden; }
       body.hide-state-actions .state-action-edit { visibility:hidden; }
       #diagram-scroll { max-width:100%; height:clamp(200px, 55vh, 720px); overflow:auto; overscroll-behavior:contain; }
+      #diagram-scroll.drop-target { outline:2px solid var(--vscode-focusBorder); outline-offset:-2px; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
@@ -270,8 +278,8 @@ export function showStateGraph(
       <button type="button" data-expand-states="both" disabled>All Adjacent States</button>
       <button type="button" id="undo-partial" disabled>Undo</button>
     </p><p id="partial-members" aria-live="polite"></p>` : ""}
-    <div id="diagram-scroll" tabindex="0" role="region" aria-label="State diagram viewport">
-      <canvas id="diagram" width="${diagramWidth}" height="${diagramHeight}" aria-label="State transition diagram"></canvas>
+    <div id="diagram-scroll" tabindex="0" role="region" aria-label="State diagram viewport"${initialSubset ? ' title="Drop states from another view of this FSM"' : ""}>
+      <canvas id="diagram" draggable="true" width="${diagramWidth}" height="${diagramHeight}" aria-label="State transition diagram"></canvas>
     </div>` : ""}
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
@@ -684,6 +692,10 @@ export function showStateGraph(
       const zoomOut = document.getElementById("zoom-out");
       const zoomAll = document.getElementById("zoom-all");
       const diagram = ${JSON.stringify(diagram ?? null).replace(/</g, "\\u003c")};
+      const fsmDragMime = "application/x-wave-fsm-states";
+      const fsmDragPrefix = "wave-workbench-fsm:";
+      const fsmDragSignal = ${JSON.stringify(result.signal).replace(/</g, "\\u003c")};
+      const fsmDragScope = ${JSON.stringify(dragScope)};
       const viewport = document.getElementById("diagram-scroll");
       const fitAllAlways = document.getElementById("fit-all-always");
       const lastView = document.getElementById("last-view");
@@ -1063,6 +1075,52 @@ export function showStateGraph(
         return nodes.find(node => node &&
           Math.abs(node.x - x) <= nodeWidth / 2 && Math.abs(node.y - y) <= nodeHeight / 2);
       }
+      function dragStates(event, bits) {
+        if (!bits || !event.dataTransfer || !fullNodes.some(node => node.bits === bits)) {
+          event.preventDefault();
+          return;
+        }
+        const states = selected.has(bits) ? [...selected] : [bits];
+        event.dataTransfer.effectAllowed = "copy";
+        const payload = JSON.stringify({scope:fsmDragScope, signal:fsmDragSignal, states});
+        event.dataTransfer.setData(fsmDragMime, payload);
+        event.dataTransfer.setData("text/plain", fsmDragPrefix + payload);
+      }
+      canvas?.addEventListener("dragstart", event => dragStates(event, nodeAt(...diagramPoint(event))?.bits));
+      document.getElementById("state-labels").addEventListener("dragstart", event =>
+        dragStates(event, event.target.closest("[data-state-edit]")?.dataset.stateEdit));
+      function addPartialStates(states) {
+        const incoming = new Set(states);
+        const added = fullNodes.filter(node => incoming.has(node.bits)).map(node => node.bits);
+        if (added.length) changeSubset(new Set([...members, ...added]), added);
+      }
+      if (members && viewport) {
+        viewport.addEventListener("dragover", event => {
+          const types = event.dataTransfer?.types ?? [];
+          if (!types.includes(fsmDragMime) && !types.includes("text/plain")) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          viewport.classList.add("drop-target");
+        });
+        viewport.addEventListener("dragleave", event => {
+          if (!viewport.contains(event.relatedTarget)) viewport.classList.remove("drop-target");
+        });
+        viewport.addEventListener("drop", event => {
+          viewport.classList.remove("drop-target");
+          const plain = event.dataTransfer?.getData("text/plain");
+          const raw = event.dataTransfer?.getData(fsmDragMime) ||
+            (plain?.startsWith(fsmDragPrefix) ? plain.slice(fsmDragPrefix.length) : undefined);
+          if (!raw) return;
+          event.preventDefault();
+          try {
+            const data = JSON.parse(raw);
+            if (data?.scope === fsmDragScope && data.signal === fsmDragSignal && Array.isArray(data.states))
+              addPartialStates(data.states);
+          } catch {
+            // A drop may carry data from another application.
+          }
+        });
+      }
       canvas?.addEventListener("dblclick", event => {
         if (!members) return;
         const node = nodeAt(...diagramPoint(event));
@@ -1142,8 +1200,7 @@ export function showStateGraph(
       });
       window.addEventListener("message", ({data}) => {
         if (members && data.addPartialStates) {
-          const added = data.addPartialStates.filter(bits => fullNodes.some(node => node.bits === bits));
-          changeSubset(new Set([...members, ...added]), added);
+          addPartialStates(data.addPartialStates);
           return;
         }
         if (data.analysisReport || typeof data.analysisStatus === "string") {
