@@ -10185,3 +10185,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Assertion 状态筛选。** `wave_assertion_summary` 新增 normalized `result` 和原生 `nativeStatus` 精确过滤，与 property 条件组合后同时作用于 summaries 和 attempts。
 - [x] **回归。** 类型检查、构建和 6 项 assertion summary 测试通过，覆盖 accepted 状态与 native status 的组合筛选。随后全量 `npm test` 通过 340 项、失败 0 项、跳过 736 项，共 1076 项。
 - [ ] **原生状态边界。** 未被 Verdi NPI 返回的 property 表达式、子序列和局部变量仍无法由状态筛选推导。
+
+### 长期对齐批次 1169
+
+- [x] **桌面 Assertion 状态筛选。** Assertion Attempts 入口新增 All、normalized result、native status 及二者组合筛选。筛选后的 property 摘要和逐 attempt 详情沿用后台同一条过滤语义。
+- [x] **回归。** 类型检查、构建和 6 项 assertion summary 测试通过。
+- [ ] **原生字段边界。** 桌面筛选仍只能使用 FSDB/NPI 实际返回的 path/status/time，property 表达式、子序列和局部变量继续保持未知。

@@ -4112,7 +4112,37 @@ export function registerWaveCommands(
       }
       let event: VerificationEvent | undefined;
       if (assertions) {
-        const summaries = summarizeAssertionAttempts(events);
+        const assertionEvents = events.filter(candidate => candidate.kind === "assertion");
+        const results = [...new Set(assertionEvents.map(candidate => candidate.result).filter(value => value !== undefined))];
+        const nativeStatuses = [...new Set(assertionEvents.map(candidate => candidate.nativeStatus).filter(value => value !== undefined))];
+        type AssertionFilter = {
+          label: string;
+          result?: VerificationEvent["result"];
+          nativeStatus?: string;
+        };
+        const filters: AssertionFilter[] = [
+          { label: "All assertion attempts" },
+          ...results.map(result => ({ label: "Result · " + result, result })),
+          ...nativeStatuses.map(nativeStatus => ({ label: "Native status · " + nativeStatus, nativeStatus })),
+          ...assertionEvents
+            .filter(candidate => candidate.result !== undefined && candidate.nativeStatus !== undefined)
+            .map(candidate => ({
+              label: "Result · " + candidate.result + " · Native · " + candidate.nativeStatus,
+              result: candidate.result,
+              nativeStatus: candidate.nativeStatus,
+            }))
+            .filter((entry, index, all) => all.findIndex(other =>
+              other.result === entry.result && other.nativeStatus === entry.nativeStatus) === index),
+        ];
+        const filter = await vscode.window.showQuickPick(filters, {
+          title: "Filter assertion attempts",
+          matchOnDescription: true,
+        });
+        if (!filter || viewer.disposed) return;
+        const filteredEvents = assertionEvents.filter(candidate =>
+          (filter.result === undefined || candidate.result === filter.result) &&
+          (filter.nativeStatus === undefined || candidate.nativeStatus === filter.nativeStatus));
+        const summaries = summarizeAssertionAttempts(filteredEvents);
         if (!summaries.length) {
           void vscode.window.showInformationMessage("No assertion attempts in the selected recording.");
           return;
@@ -4129,8 +4159,8 @@ export function registerWaveCommands(
           summary,
         })), { title: "Assertion attempts", matchOnDescription: true, matchOnDetail: true });
         if (!selected || viewer.disposed) return;
-        event = (await vscode.window.showQuickPick(events.filter(candidate =>
-          candidate.kind === "assertion" && candidate.path === selected.summary.path).map(candidate => ({
+        event = (await vscode.window.showQuickPick(filteredEvents.filter(candidate =>
+          candidate.path === selected.summary.path).map(candidate => ({
           label: (candidate.result ?? candidate.nativeStatus ?? "unknown") + " · " +
             (candidate.endTick ?? candidate.tick ?? "Untimed"),
           description: candidate.attempt && "Attempt " + candidate.attempt,
