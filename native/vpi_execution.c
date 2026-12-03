@@ -1405,6 +1405,21 @@ static int external_value_bits(const p_vpi_value value, int width,
         memcpy(bits, value->value.str, (size_t)width + 1);
         return 1;
     }
+    if (value->format == vpiVectorVal && value->value.vector) {
+        const size_t words = ((size_t)width + 31) / 32;
+        for (int offset = 0; offset < width; ++offset) {
+            const int bit = width - offset - 1;
+            const size_t word = (size_t)bit / 32;
+            const uint32_t mask = 1U << (bit % 32);
+            if (word >= words) return 0;
+            const uint32_t aval = value->value.vector[word].aval;
+            const uint32_t bval = value->value.vector[word].bval;
+            bits[offset] = !(bval & mask) ? ((aval & mask) ? '1' : '0')
+              : ((aval & mask) ? 'x' : 'z');
+        }
+        bits[width] = '\0';
+        return 1;
+    }
     if (value->format != vpiIntVal || width > 32) return 0;
     const uint32_t integer = (uint32_t)value->value.integer;
     for (int offset = 0; offset < width; ++offset)
