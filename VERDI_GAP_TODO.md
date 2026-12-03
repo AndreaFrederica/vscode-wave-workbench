@@ -10339,3 +10339,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **兼容回退单元保护。** 提取 `fallbackVideManifest`，只在 manifest 含 `external_system_calls` 且 VIDE 错误指向该字段时删除该行重试。无关错误和没有该字段的 manifest 都不会被吞掉或改写。
 - [x] **回归。** `vide-project-config.test.js` 通过 11 项，新增测试覆盖成功回退、无关错误和缺少字段三种边界。
 - [ ] **原版边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义和完整 Trace X 图形导出仍需分别对照。
+
+### 长期对齐批次 1194
+
+- [x] **回退误判收紧。** 只有 VIDE 错误文本明确提到 `external_system_calls` 时才触发兼容重试。其他未知字段、源文件错误或没有该字段的 manifest 都保持原错误路径。
+- [x] **回归。** 配置测试新增 `other_field` 未知字段反例，确保兼容回退不会隐藏无关 manifest 错误。
+- [ ] **原版边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义和完整 Trace X 图形导出仍需分别对照。

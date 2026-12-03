@@ -17,6 +17,7 @@ test("VIDE manifest fallback removes only unsupported external call metadata", (
     'source_files = ["dut.sv"]\ntop_modules = ["tb"]\n',
   );
   assert.equal(fallbackVideManifest(manifest, new Error("invalid source_files")), undefined);
+  assert.equal(fallbackVideManifest(manifest, new Error("unknown field `other_field`")), undefined);
   assert.equal(fallbackVideManifest('source_files = []\n', new Error("unknown field `external_system_calls`")), undefined);
 });
 
