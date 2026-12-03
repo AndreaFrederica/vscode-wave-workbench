@@ -59,9 +59,10 @@ export async function inspectStateMachine(
     throw Error("The FSM window and cursor are inconsistent.");
   const labels = new Map<string, string>();
   const map = args.states as Record<string, unknown> | undefined;
-  const entries = map
-    ? Object.entries(map)
-    : decoderStateLabels(descriptor.width, descriptor.decoder?.rules);
+  const entries = [
+    ...decoderStateLabels(descriptor.width, descriptor.decoder?.rules),
+    ...(map ? Object.entries(map) : []),
+  ];
   if (entries) {
     for (const [key, label] of entries) {
       if (
