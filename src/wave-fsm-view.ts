@@ -8,6 +8,7 @@ import { analyzeFsm, detectFsmStateDelay, findFsmClockSignal, findFsmSample, fin
   readFsmSequences, resolveFsmSequence } from "./wave-fsm";
 import { findExactSignal, findSignal } from "./signal-lookup";
 import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
+import { accumulateFsmReports, type FsmAnalysisReport } from "./wave-fsm-report";
 import type { FsmView } from "./project";
 import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
@@ -266,7 +267,10 @@ export function showStateGraph(
     <h3>State transitions</h3><ul>${edges}</ul>
     ${queryRtl ? '<p><button type="button" id="load-rtl">Load RTL Conditions</button></p><section id="rtl-evidence" aria-label="RTL conditions"></section>' : ''}
     <p><button type="button" id="analyze-fsm">Analysis Report</button>
+      <button type="button" id="import-fsm-analysis"${recorded ? "" : " disabled"}>Load Report Files</button>
+      <button type="button" id="clear-fsm-analysis" hidden>Clear Prior Reports</button>
       <button type="button" id="save-fsm-analysis" hidden>Save Analysis Report</button></p>
+    <p id="fsm-analysis-status" role="status" hidden></p>
     <section id="fsm-analysis" aria-label="FSM analysis report" hidden></section>
     ${sequenceResults ? "<h3>Sequence matches</h3><ul>" + sequenceResults + "</ul>" : ""}
     ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
@@ -276,9 +280,13 @@ export function showStateGraph(
       const rtlEvidence = document.getElementById("rtl-evidence");
       document.getElementById("load-rtl")?.addEventListener("click", () => host.postMessage({loadRtl: true}));
       const analysis = document.getElementById("fsm-analysis");
+      const analysisStatus = document.getElementById("fsm-analysis-status");
       const saveAnalysis = document.getElementById("save-fsm-analysis");
-      document.getElementById("analyze-fsm").addEventListener("click", () => host.postMessage({fsmAnalysis: "generate"}));
-      saveAnalysis.addEventListener("click", () => host.postMessage({fsmAnalysis: "save"}));
+      const clearAnalysis = document.getElementById("clear-fsm-analysis");
+      for (const [id, action] of [["analyze-fsm", "generate"], ["import-fsm-analysis", "import"],
+          ["clear-fsm-analysis", "clear"], ["save-fsm-analysis", "save"]]) {
+        document.getElementById(id).addEventListener("click", () => host.postMessage({fsmAnalysis: action}));
+      }
       function renderAnalysis(data) {
         const heading = document.createElement("h3");
         heading.textContent = "Machine properties";
@@ -349,6 +357,22 @@ export function showStateGraph(
               rtlCandidates.length ? list : "—"];
           }));
         analysis.replaceChildren(heading, properties, stateTable, transitionTable);
+        const total = data.accumulated;
+        if (total) {
+          const title = document.createElement("h3");
+          title.textContent = "Accumulated statistics";
+          const summary = document.createElement("p");
+          summary.textContent = total.runs + " reports including this window";
+          if (total.verdiReports !== "0")
+            summary.append(" · Verdi Trap State count " + total.trapCount +
+              " · Same-state samples follow the data recorded in each report");
+          analysis.append(title, summary,
+            table("Accumulated State Report", ["State", "Encoding", "Count"],
+              total.states.map(({label, bits, count}) => [label, bits, count])),
+            table("Accumulated Transition Report", ["From", "To", "Count"],
+              total.transitions.map(({from, to, count}) => [names.get(from) ?? from, names.get(to) ?? to, count])));
+        }
+        clearAnalysis.hidden = !total;
         saveAnalysis.hidden = false;
       }
       function renderRtl(data) {
@@ -1018,11 +1042,11 @@ export function showStateGraph(
       });
       window.addEventListener("message", ({data}) => {
         if (data.analysisReport || typeof data.analysisStatus === "string") {
-          analysis.hidden = false;
-          if (data.analysisReport) renderAnalysis(data.analysisReport);
-          else {
-            analysis.textContent = data.analysisStatus;
-            saveAnalysis.hidden = true;
+          analysisStatus.textContent = data.analysisStatus ?? "";
+          analysisStatus.hidden = !data.analysisStatus;
+          if (data.analysisReport) {
+            analysis.hidden = false;
+            renderAnalysis(data.analysisReport);
           }
           return;
         }
@@ -1115,7 +1139,8 @@ export function showStateGraph(
   let openingLink = false;
   let rtl = result.rtl;
   let clock = result.clock;
-  let analysisReport: Awaited<ReturnType<typeof analyzeFsm>> | undefined;
+  let analysisReport: FsmAnalysisReport | undefined;
+  let priorReports: string[] = [];
   let analysisLoad: AbortController | undefined;
   const analysisTicks = new Set<string>();
   type MachineEdge = { from: string; to: string; tick?: string };
@@ -1320,20 +1345,31 @@ export function showStateGraph(
     });
   }
   const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge, fsmAnalysis, analysisTick }) => {
-    if (fsmAnalysis === "generate") {
+    if (fsmAnalysis === "generate" || fsmAnalysis === "import" || fsmAnalysis === "clear") {
+      if (viewer.disposed || (!recorded && fsmAnalysis !== "generate")) return;
       analysisLoad?.abort();
       const load = analysisLoad = new AbortController();
-      analysisReport = undefined;
-      analysisTicks.clear();
-      const operation = AbortSignal.any([load.signal, controller.signal, AbortSignal.timeout(30000)]);
-      const currentRtl = rtl;
-      const currentClock = clock;
       try {
+        let inputs = fsmAnalysis === "clear" ? [] : priorReports;
+        if (fsmAnalysis === "import") {
+          const files = await code.window.showOpenDialog({ title: "Load FSM Analysis Reports",
+            canSelectMany: true, filters: { "FSM Analysis Reports": ["json", "rpt", "txt"] } });
+          if (!files?.length || load.signal.aborted || controller.signal.aborted) return;
+          inputs = await Promise.all(files.map(async file => Buffer.from(await code.workspace.fs.readFile(file)).toString("utf8")));
+        }
+        const operation = AbortSignal.any([load.signal, controller.signal, AbortSignal.timeout(30000)]);
+        operation.throwIfAborted();
+        const currentRtl = rtl;
+        const currentClock = clock;
         await panel.webview.postMessage({analysisStatus: "Reading state samples…"});
-        const report = await analyzeFsm(viewer, result.signal, recorded ? await stateSignal() : undefined,
+        const descriptor = recorded ? await stateSignal() : undefined;
+        const current = await analyzeFsm(viewer, result.signal, descriptor,
           result.window, Object.fromEntries(names), operation, currentClock, currentRtl);
         operation.throwIfAborted();
+        const report = accumulateFsmReports(current, inputs, descriptor?.width ?? currentRtl?.width ?? 0);
+        priorReports = inputs;
         analysisReport = report;
+        analysisTicks.clear();
         for (const { tick } of [...report.states, ...report.transitions]) if (tick !== undefined) analysisTicks.add(tick);
         const annotations = settings()?.stateActions ?? result.stateActions;
         const stateActions = Object.fromEntries(report.states.map(({bits}) => [bits, [

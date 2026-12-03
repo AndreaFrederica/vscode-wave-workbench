@@ -2,6 +2,7 @@
 
 import { findSignal } from "./signal-lookup";
 import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
+import { accumulateFsmReports } from "./wave-fsm-report";
 import type { Signal } from "./shared/protocol";
 import {
   digitalValue,
@@ -619,8 +620,9 @@ export async function inspectStateMachine(
   const stateDelay = clock && descriptor && args.detectStateDelay === true
     ? await detectFsmStateDelay(source, descriptor, clock, operation, start, end) : undefined;
   const window = { start: String(start), end: String(end) };
-  const analysisReport = args.analysisReport === true
-    ? await analyzeFsm(source, name, descriptor, window, Object.fromEntries(labels), operation, clock, rtl) : undefined;
+  const analysisReport = args.analysisReport === true || args.priorReports !== undefined
+    ? accumulateFsmReports(await analyzeFsm(source, name, descriptor, window, Object.fromEntries(labels),
+      operation, clock, rtl), args.priorReports, width) : undefined;
   return {
     signal: name,
     window,

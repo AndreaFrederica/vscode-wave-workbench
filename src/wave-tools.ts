@@ -353,6 +353,8 @@ export const toolDefinitions = [
       }, required: ["signal", "edge"] },
       detectStateDelay: { type: "boolean", description: "Measure a consistent state-transition delay from the bound clock in the selected window." },
       analysisReport: { type: "boolean", description: "Count sampled states and transitions in the window, including unobserved RTL candidates when rtl is enabled." },
+      priorReports: { type: "array", items: { type: "string" }, maxItems: 32,
+        description: "Previous Workbench Analysis Report JSON or Verdi nState report contents to accumulate with this recording." },
       sequences: { type: "array", maxItems: 64, items: { type: "object", properties: {
         name: { type: "string" }, states: { type: "array", items: { type: "string" } },
       }, required: ["name", "states"] } },

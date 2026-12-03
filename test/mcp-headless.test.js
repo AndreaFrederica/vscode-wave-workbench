@@ -51,6 +51,30 @@ test("headless wave_fsm reuses the project state table when states are omitted",
   assert.deepEqual(sampled.analysisReport.transitions, [
     { from: "1", to: "1", count: "1", tick: "25", rtlCandidates: [] },
   ]);
+  const native = [
+    "Finite State Machine (sample) Report", "Clock Signal:clk", "Clock Polarity:Rising",
+    "State Signal:clk", "State Table:", "Low=1'b0", "High=1'b1", "====",
+    "State Report", "(Trap State): 1", "Low: 3", "High: 4",
+    "Transition Report", "(Low ->High): 3",
+  ].join("\n");
+  const options = { signal: "tb.dut.clk", clock: { signal: "tb.dut.clk", edge: "rising" }, start: "10", end: "30" };
+  const [, imported] = callTraceMcp(directory, [
+    ["wave_open", { path: project }],
+    ["wave_fsm", { ...options, priorReports: [native, JSON.stringify(sampled.analysisReport)] }],
+  ]);
+  assert.deepEqual(imported.analysisReport.transitions, sampled.analysisReport.transitions);
+  assert.deepEqual(imported.analysisReport.accumulated, {
+    states: [{ bits: "0", label: "PROJECT_LOW", count: "3" }, { bits: "1", label: "PROJECT_HIGH", count: "8" }],
+    transitions: [{ from: "1", to: "1", count: "2" }, { from: "0", to: "1", count: "3" }],
+    runs: "3", verdiReports: "1", trapCount: "1",
+  });
+  const [, reloaded] = callTraceMcp(directory, [
+    ["wave_open", { path: project }],
+    ["wave_fsm", { ...options, priorReports: [JSON.stringify(imported.analysisReport)] }],
+  ]);
+  assert.equal(reloaded.analysisReport.accumulated.runs, "4");
+  assert.equal(reloaded.analysisReport.accumulated.states[1].count, "10");
+  assert.equal(reloaded.analysisReport.accumulated.transitions[1].count, "3");
   fs.rmSync(directory, { recursive: true, force: true });
 });
 

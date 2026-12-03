@@ -10756,6 +10756,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** TypeScript、构建及 Chromium 通过，覆盖报告刷新、首次采样跳转和 JSON 保存。Node 回归 352 项通过、0 项失败、737 项跳过。启用了 OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组和 VCS 有序毛刺用例。
 - [ ] **剩余范围。** 原版 Trap State 统计、可累计报告导入、源码报告分类、候选条件级覆盖以及原版 nState 图形交互仍待继续对齐。现有计数按状态编码对归并，同一对编码的多条 RTL 分支共用一份计数。
 
+### 长期对齐批次 1266
+
+- [x] **累计 FSM 报告。** 桌面 `Load Report Files` 和 MCP `wave_fsm.priorReports` 接受 Verdi nState 文本报告及 Workbench JSON。按状态编码和转移编码对累计，历史计数单独显示，首次跳转仍使用当前录波。累计结果可保存并在下一次运行导入。Workbench JSON 校验状态信号、采样模式、时钟边沿和物理延迟。Verdi 文本报告只给出局部信号名，需选择对应的实例报告。
+- [x] **原版报告导入和集中回归。** 原版 Verdi 成功导出 `Idle=5`、`Send=1` 的单次报告。Workbench 在 VCS FSDB 和 Verilator VCD 上均合并为 `10/2`，保存再导入为 `15/3`，两条跨状态转移各由 1 累计到 3。Chromium 验证加载、清除、累计行以及文件无效时保留已加载报告。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1266.CpzLuk/verified.ndjson` 和同目录的回归日志。
+- [ ] **原版累计往返。** 原版 `fsmAnalyzeFSM` 对同一实例首次导出返回 1，随后以绝对路径导入刚生成的文件返回 0，见 `/tmp/ww-nstate-1266.CpzLuk/native-recheck/evidence.txt`。原版 GUI 启用 `Report Accumulated Statistics` 后保存的文件仍待对照。Workbench 保留了导入的 Verdi Trap State 计数，当前录波的对应统计口径继续待核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

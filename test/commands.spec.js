@@ -2183,7 +2183,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         viewer.rtlCursor = {tick: args.time};
       },
     };
-    const code = {ViewColumn: {}, Uri: {parse: uri => uri}, workspace: {fs: {writeFile: fs.promises.writeFile}},
+    const code = {ViewColumn: {}, Uri: {parse: uri => uri}, workspace: {fs: fs.promises},
       Position: class { constructor(line, character) { Object.assign(this, {line, character}); } },
       Range: class { constructor(start) { this.start = start; } }, window: {
       createWebviewPanel: (_type, title) => {
@@ -2200,6 +2200,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       },
       showTextDocument: async (uri, options) => openedSource.push({uri, ...options.selection.start}),
       showSaveDialog: async () => analysisFile,
+      showOpenDialog: async () => [analysisFile],
       showQuickPick: async entries => entries[0],
       showInputBox: async ({validateInput}) => {
         const value = inputs.shift();
@@ -2344,6 +2345,16 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       mode: 'clock', first: {bits: '0', tick: '12'},
       states: [{bits: '0', count: '1', tick: '12'}, {bits: '1', count: '0'}],
     });
+    await page.getByRole('button', {name: 'Load Report Files'}).click();
+    const accumulated = analysis.getByRole('table', {name: 'Accumulated State Report', exact: true});
+    await expect(accumulated.getByRole('row', {name: 'LOW 0 2'})).toBeVisible();
+    await expect(accumulated.getByRole('button')).toHaveCount(0);
+    await fs.promises.writeFile(analysisFile, '{}');
+    await page.getByRole('button', {name: 'Load Report Files'}).click();
+    await expect(page.getByText('Prior FSM report 1:', {exact: false})).toBeVisible();
+    await expect(accumulated.getByRole('row', {name: 'LOW 0 2'})).toBeVisible();
+    await page.getByRole('button', {name: 'Clear Prior Reports'}).click();
+    await expect(accumulated).toHaveCount(0);
     viewer.rtlCursor = {tick: 25};
     const lowToHigh = rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'});
     await lowToHigh.getByRole('button', {name: 'Open RTL', exact: true}).click();
