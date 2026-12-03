@@ -10494,3 +10494,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **外部 VPI 可重复夹具。** 将 VCS system-task 外部写入夹具和 C driver 加入 `test/fixtures/trace`，固定 `vcs_external_vpi_tb.q` 在 tick 1 写入 `10100101`。
 - [x] **自动回放入口。** `WAVE_TEST_VCS_EXTERNAL_VPI` 可对 seal 后的真实 execution log 执行 reader 回归，检查 `externalWrite` 的 API、值、tick 和 ordinal。
 - [ ] **剩余范围。** 未接入 export 或 link wrapper 的外部 C 写入、延时提交、动态对象身份和跨作用域数组仍需继续对照。
+
+### 长期对齐批次 1221
+
+- [x] **集中回归。** 可重复外部 VPI 夹具和 reader 测试合入后执行完整 `npm test`，1086 项中 345 项通过、0 项失败、741 项按夹具或外部工具条件跳过。
+- [ ] **剩余范围。** 跳过项以及未接入 export 或 link wrapper 的外部 C 写入、延时提交、动态对象身份和跨作用域数组仍需继续对照。
