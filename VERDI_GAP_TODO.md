@@ -10788,6 +10788,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Partial FSM 跨窗口复制粘贴。** 按 Verdi 命令手册印刷页 682、684–685，为状态图加入 `Copy States`、`Paste States` 和画布上的 Ctrl+C、Ctrl+V。复制内容随当前录波会话保存。局部图接收同一状态机中可用的状态编码，粘贴沿用拖放的高亮与撤销行为。
 - [x] **桌面和回归验收。** 在 VS Code 桌面使用 VCS FSDB，从状态图画布多选 `Active` 和 `Extra`，拖入局部图后撤销，再用快捷键粘贴两个状态。Chromium 的 VCS FSDB 和 Verilator VCD 用例验证跨窗口复制、粘贴与撤销。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1270.mSSHBv/desktop/probe.log` 与 `desktop/pasted.png`。
 
+### 长期对齐批次 1271
+
+- [x] **nState Object Properties。** 对照本机 Verdi 命令手册印刷页 673–675。状态和转移列表提供属性入口，画布可右键查看对应属性。面板显示状态名称、编码、动作注释和 RTL 动作，以及转移的起止状态、条件、动作和同一状态对的各条 RTL 候选。可从候选跳到赋值及覆盖写入。
+- [x] **原版和双仿真器对照。** Verdi Tcl 返回 `Idle=2'b00`，并给同一状态对的条件 `b`、`a` 分别返回优先级 1、2。Workbench 从 VCS FSDB 配套 KDB 和 Verilator VCD 配套 JSON 分别解析到 `a`、`b` 两条赋值，并识别 `b` 对 `a` 的覆盖。Chromium 验证状态属性、转移属性和覆盖源码入口。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1271.TLW6ON/native/evidence.txt` 与 `verified.ndjson`。
+- [ ] **剩余范围。** Workbench 展示 RTL 覆盖关系，原版数字优先级在复位路径、跨过程和同状态对多条件中的通用映射仍待核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

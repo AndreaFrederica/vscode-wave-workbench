@@ -2446,6 +2446,16 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await page.getByRole('button', {name: 'Load RTL Conditions'}).click();
     const rtl = page.getByRole('region', {name: 'RTL conditions'});
     await expect(rtl).toContainText('LOW → HIGH · NBA delay 2000000 fs');
+    const properties = page.getByRole('region', {name: 'Object Properties'});
+    await page.locator('#state-labels [data-state-row="0"] [data-object-state]').click();
+    await expect(properties.getByRole('heading', {name: 'State Properties'})).toBeVisible();
+    await expect(properties).toContainText('tb.dut.ready');
+    await page.locator('li[data-from="0"][data-to="1"] [data-object-edge]').click();
+    await expect(properties.getByRole('heading', {name: 'Transition Properties'})).toBeVisible();
+    await expect(properties).toContainText('LOW (0)');
+    await expect(properties).toContainText('HIGH (1)');
+    await expect(properties.getByRole('button', {name: 'Open overriding write'})).toBeVisible();
+    await properties.getByRole('button', {name: 'Close Properties'}).click();
     await page.getByRole('button', {name: 'Analysis Report', exact: true}).click();
     const analysis = page.getByRole('region', {name: 'FSM analysis report'});
     await expect(analysis.getByRole('table', {name: 'State Report', exact: true})).toBeVisible();

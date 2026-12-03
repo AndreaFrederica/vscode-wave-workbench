@@ -110,12 +110,13 @@ export function showStateGraph(
               escape(edge.from.bits + ">" + edge.to.bits) +
               '" title="Edit transition action">{action}</button>') +
           (edge.occurrencesTruncated ? " <small>(more occurrences omitted)</small>" : "") +
+          ' <button type="button" data-object-edge>Properties</button>' +
           "</li>"
         );
       },
     )
     .join("") + staticEdges.map((edge, index) =>
-      `<li data-from="${escape(edge.from)}" data-to="${escape(edge.to)}">${state({bits: edge.from, invalid: false})} <button type="button" data-rtl-edge="${index}">Open transition RTL</button> ${state({bits: edge.to, invalid: false})}</li>`).join("");
+      `<li data-from="${escape(edge.from)}" data-to="${escape(edge.to)}">${state({bits: edge.from, invalid: false})} <button type="button" data-rtl-edge="${index}">Open transition RTL</button> ${state({bits: edge.to, invalid: false})} <button type="button" data-object-edge>Properties</button></li>`).join("");
   const stateLabels = [...names.entries()]
     .map(
       ([bits, label]) =>
@@ -133,7 +134,7 @@ export function showStateGraph(
             '" title="Edit state action">' + escape(String(result.stateActions[bits])) + "</button>"
           : ' <button type="button" class="state-action-edit" data-state-action="' + escape(bits) +
             '" title="Edit state action">{action}</button>') +
-        "</li>",
+        ' <button type="button" data-object-state>Properties</button></li>',
     )
     .join("");
   const sequenceResults = result.matches
@@ -198,6 +199,8 @@ export function showStateGraph(
     portLinks: rtl.portLinks.map(({signal, direction, path}) => ({signal, direction, path: path.map(({ from, to }) => ({from, to}))})),
     stateActions: Object.entries(rtl.stateActions).map(([bits, actions]) => ({bits, actions, label: rtl.states[bits]})),
     candidates: rtl.candidates.map(edge => ({
+      fromBits: edge.from,
+      toBits: edge.to,
       from: rtl.states[edge.from],
       to: rtl.states[edge.to],
       storageDelayFs: edge.storageDelayFs,
@@ -285,6 +288,7 @@ export function showStateGraph(
       <canvas id="diagram" draggable="true" width="${diagramWidth}" height="${diagramHeight}" aria-label="State transition diagram"></canvas>
     </div>` : ""}
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
+    <section id="fsm-object-properties" aria-label="Object Properties" hidden></section>
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
     <h3>State transitions</h3><ul>${edges}</ul>
     ${queryRtl ? '<p><button type="button" id="load-rtl">Load RTL Conditions</button></p><section id="rtl-evidence" aria-label="RTL conditions"></section>' : ''}
@@ -299,6 +303,7 @@ export function showStateGraph(
     ${result.sequenceTruncated ? "<p>Sequence match limit reached.</p>" : ""}
     <script nonce="${nonce}">
       const host = acquireVsCodeApi();
+      const objectProperties = document.getElementById("fsm-object-properties");
       const rtlEvidence = document.getElementById("rtl-evidence");
       document.getElementById("load-rtl")?.addEventListener("click", () => host.postMessage({loadRtl: true}));
       const analysis = document.getElementById("fsm-analysis");
@@ -405,6 +410,45 @@ export function showStateGraph(
         clearAnalysis.hidden = !total;
         saveAnalysis.hidden = false;
       }
+      function actionRows(actions, identity) {
+        const list = document.createElement("ul");
+        actions.forEach((action, rtlAction) => {
+          const row = document.createElement("li");
+          row.textContent = action.text || action.signal;
+          if (action.value !== undefined) row.append(" · RHS " + action.value);
+          if (action.outputConnections.length) row.append(" · " + action.outputConnections.join(", "));
+          for (const [label, mode] of [["Open action RTL", "source"], ["Add action signal to waveform", "waveform"]]) {
+            const button = document.createElement("button");
+            button.textContent = label;
+            button.addEventListener("click", () => host.postMessage({...identity, rtlAction, mode}));
+            row.append(" ", button);
+          }
+          list.append(row);
+        });
+        return list;
+      }
+      function transitionEvidence(edge, index) {
+        const content = document.createDocumentFragment();
+        const button = document.createElement("button");
+        button.textContent = "Open RTL";
+        button.addEventListener("click", () => host.postMessage({rtlSource: index}));
+        content.append(button);
+        if (edge.overrides.length) {
+          const overrides = document.createElement("ul");
+          edge.overrides.forEach((condition, override) => {
+            const item = document.createElement("li");
+            item.textContent = "Overridden when " + condition + " ";
+            const button = document.createElement("button");
+            button.textContent = "Open overriding write";
+            button.addEventListener("click", () => host.postMessage({rtlSource: index, rtlOverride: override}));
+            item.append(button);
+            overrides.append(item);
+          });
+          content.append(overrides);
+        }
+        if (edge.actions.length) content.append(actionRows(edge.actions, {rtlSource: index}));
+        return content;
+      }
       function renderRtl(data) {
         const heading = document.createElement("h3");
         heading.textContent = "RTL transition candidates";
@@ -421,46 +465,12 @@ export function showStateGraph(
           inputs.append(row);
         });
         const clauses = document.createElement("ul");
-        function actionRows(actions, identity) {
-          const list = document.createElement("ul");
-          actions.forEach((action, rtlAction) => {
-            const row = document.createElement("li");
-            row.textContent = action.text || action.signal;
-            if (action.value !== undefined) row.append(" · RHS " + action.value);
-            if (action.outputConnections.length) row.append(" · " + action.outputConnections.join(", "));
-            for (const [label, mode] of [["Open action RTL", "source"], ["Add action signal to waveform", "waveform"]]) {
-              const button = document.createElement("button");
-              button.textContent = label;
-              button.addEventListener("click", () => host.postMessage({...identity, rtlAction, mode}));
-              row.append(" ", button);
-            }
-            list.append(row);
-          });
-          return list;
-        }
         data.candidates.forEach((edge, index) => {
           const row = document.createElement("li");
           row.textContent = edge.from + " → " + edge.to + (edge.condition ? " · " + edge.condition : "") +
             (edge.hold ? " · " + edge.hold + " hold" : "") +
             (edge.storageDelayFs === undefined ? "" : " · NBA delay " + edge.storageDelayFs + " fs") + " ";
-          const button = document.createElement("button");
-          button.textContent = "Open RTL";
-          button.addEventListener("click", () => host.postMessage({rtlSource: index}));
-          row.append(button);
-          if (edge.overrides.length) {
-            const overrides = document.createElement("ul");
-            edge.overrides.forEach((condition, override) => {
-              const item = document.createElement("li");
-              item.textContent = "Overridden when " + condition + " ";
-              const button = document.createElement("button");
-              button.textContent = "Open overriding write";
-              button.addEventListener("click", () => host.postMessage({rtlSource: index, rtlOverride: override}));
-              item.append(button);
-              overrides.append(item);
-            });
-            row.append(overrides);
-          }
-          if (edge.actions.length) row.append(actionRows(edge.actions, {rtlSource: index}));
+          row.append(transitionEvidence(edge, index));
           clauses.append(row);
         });
         const status = document.createElement("p");
@@ -523,8 +533,66 @@ export function showStateGraph(
           rtlEvidence.append(title, list);
         }
       }
-      const initialRtl = ${JSON.stringify(result.rtl ? rtlPayload(result.rtl) : null).replace(/</g, "\\u003c")};
-      if (initialRtl && rtlEvidence) renderRtl(initialRtl);
+      let objectRtl = ${JSON.stringify(result.rtl ? rtlPayload(result.rtl) : null).replace(/</g, "\\u003c")};
+      if (objectRtl && rtlEvidence) renderRtl(objectRtl);
+      const objectAnnotations = ${JSON.stringify({
+        states: result.stateActions ?? {},
+        edges: Object.fromEntries(result.transitions.map(edge => [edge.from.bits + ">" + edge.to.bits,
+          {label: edge.label, condition: edge.condition, action: edge.action}])),
+      }).replace(/</g, "\\u003c")};
+      let currentObject;
+      function renderObjectProperties() {
+        if (!currentObject) return;
+        const {from, to} = currentObject;
+        const heading = document.createElement("h3");
+        heading.textContent = to === undefined ? "State Properties" : "Transition Properties";
+        const close = document.createElement("button");
+        close.textContent = "Close Properties";
+        close.addEventListener("click", () => {
+          objectProperties.hidden = true;
+          currentObject = undefined;
+        });
+        const properties = document.createElement("dl");
+        function field(name, value) {
+          if (!value) return;
+          const label = document.createElement("dt");
+          const text = document.createElement("dd");
+          label.textContent = name;
+          text.append(value);
+          properties.append(label, text);
+        }
+        const label = bits => searchStates.get(bits) ?? bits;
+        if (to === undefined) {
+          field("Name", label(from));
+          field("Encoding", from);
+          field("Action annotation", objectAnnotations.states[from]);
+          const actions = objectRtl?.stateActions.find(entry => entry.bits === from)?.actions;
+          if (actions?.length) field("RTL actions", actionRows(actions, {rtlState:from}));
+        } else {
+          const notes = objectAnnotations.edges[from + ">" + to];
+          field("Name", notes?.label ?? label(from) + " → " + label(to));
+          field("From state", label(from) + " (" + from + ")");
+          field("To state", label(to) + " (" + to + ")");
+          field("Condition annotation", notes?.condition);
+          field("Action annotation", notes?.action);
+          const candidates = document.createElement("ul");
+          objectRtl?.candidates.forEach((edge, index) => {
+            if (edge.fromBits !== from || edge.toBits !== to) return;
+            const row = document.createElement("li");
+            row.append(edge.condition || (edge.hold ? edge.hold + " hold" : "Unconditional RTL candidate"), " ",
+              transitionEvidence(edge, index));
+            candidates.append(row);
+          });
+          if (candidates.childElementCount) field("RTL candidates", candidates);
+        }
+        objectProperties.replaceChildren(heading, close, properties);
+        objectProperties.hidden = false;
+      }
+      function showObjectProperties(from, to) {
+        currentObject = {from, to};
+        renderObjectProperties();
+        objectProperties.scrollIntoView({block:"nearest"});
+      }
       const network = document.createElement("section");
       network.setAttribute("aria-label", "Connected state machines");
       network.hidden = true;
@@ -1030,7 +1098,7 @@ export function showStateGraph(
             ctx.lineTo(arrowX, y);
             ctx.lineTo(arrowX + 9, y + 4);
             ctx.stroke();
-            if (edge.tick !== undefined || edge.rtlStaticEdge !== undefined) paths.push({curve, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
+            paths.push({curve, from:from.bits, to:to.bits, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
             return;
           }
           const dx = to.x - from.x, dy = to.y - from.y;
@@ -1050,7 +1118,7 @@ export function showStateGraph(
           ctx.lineTo(x, y);
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
-          if (edge.tick !== undefined || edge.rtlStaticEdge !== undefined) paths.push({curve, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
+          paths.push({curve, from:from.bits, to:to.bits, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
           if (junctionsVisible) {
             ctx.fillStyle = accent;
             ctx.beginPath();
@@ -1087,6 +1155,20 @@ export function showStateGraph(
         return nodes.find(node => node &&
           Math.abs(node.x - x) <= nodeWidth / 2 && Math.abs(node.y - y) <= nodeHeight / 2);
       }
+      function pathAt(x, y) {
+        const ctx = canvas.getContext("2d");
+        ctx.lineWidth = 13;
+        return paths.find(({curve}) => ctx.isPointInStroke(curve, x, y));
+      }
+      canvas?.addEventListener("contextmenu", event => {
+        const [x, y] = diagramPoint(event);
+        const node = nodeAt(x, y);
+        const path = node ? undefined : pathAt(x, y);
+        if (!node && !path) return;
+        event.preventDefault();
+        if (node) showObjectProperties(node.bits);
+        else showObjectProperties(path.from, path.to);
+      });
       function dragStates(event, bits) {
         if (!bits || !event.dataTransfer || !fullNodes.some(node => node.bits === bits)) {
           event.preventDefault();
@@ -1139,7 +1221,6 @@ export function showStateGraph(
         if (node) expandSubset("both", new Set([node.bits]));
       });
       canvas?.addEventListener("click", event => {
-        const ctx = canvas.getContext("2d");
         const [x, y] = diagramPoint(event);
         const node = nodeAt(x, y);
         if (node) {
@@ -1147,11 +1228,20 @@ export function showStateGraph(
           selectState(node.bits, event.ctrlKey || event.metaKey);
           return;
         }
-        ctx.lineWidth = 13;
-        const path = paths.find(({curve}) => ctx.isPointInStroke(curve, x, y));
-        if (path) host.postMessage(path.tick === undefined ? {rtlStaticEdge:path.rtlStaticEdge} : {tick:path.tick});
+        const path = pathAt(x, y);
+        if (path?.tick !== undefined) host.postMessage({tick:path.tick});
+        else if (path?.rtlStaticEdge !== undefined) host.postMessage({rtlStaticEdge:path.rtlStaticEdge});
       });
       document.addEventListener("click", event => {
+        if (event.target.closest("[data-object-state]")) {
+          showObjectProperties(event.target.closest("[data-state-row]").dataset.stateRow);
+          return;
+        }
+        if (event.target.closest("[data-object-edge]")) {
+          const {from, to} = event.target.closest("[data-from][data-to]").dataset;
+          showObjectProperties(from, to);
+          return;
+        }
         const rtlEdge = event.target.closest("[data-rtl-edge]")?.dataset.rtlEdge;
         if (rtlEdge !== undefined) {
           host.postMessage({rtlStaticEdge:Number(rtlEdge)});
@@ -1231,7 +1321,9 @@ export function showStateGraph(
           return;
         }
         if (data.rtl && rtlEvidence) {
-          renderRtl(data.rtl);
+          objectRtl = data.rtl;
+          renderRtl(objectRtl);
+          renderObjectProperties();
           return;
         }
         if (data.fsmNetworkStatus) {
@@ -1250,7 +1342,9 @@ export function showStateGraph(
           return;
         }
         if (typeof data.rtlStatus === "string" && rtlEvidence) {
+          objectRtl = undefined;
           rtlEvidence.textContent = data.rtlStatus;
+          renderObjectProperties();
           return;
         }
         if (data.searchSettings) {
@@ -1279,26 +1373,35 @@ export function showStateGraph(
           }
           if (cursor.bits === data.rename) cursor.label = data.label;
           draw();
+          renderObjectProperties();
           return;
         }
         if (data.transition) {
+          (objectAnnotations.edges[data.transition] ??= {}).label = data.label;
           const editor = document.querySelector('[data-transition="' + data.transition + '"]');
           if (editor) editor.textContent = data.label ? "[" + data.label + "]" : "[edit]";
+          renderObjectProperties();
           return;
         }
         if (data.transitionCondition) {
+          (objectAnnotations.edges[data.transitionCondition] ??= {}).condition = data.condition;
           const editor = document.querySelector('[data-transition-condition="' + data.transitionCondition + '"]');
           if (editor) editor.textContent = data.condition ? "{" + data.condition + "}" : "{condition}";
+          renderObjectProperties();
           return;
         }
         if (data.transitionAction) {
+          (objectAnnotations.edges[data.transitionAction] ??= {}).action = data.action;
           const editor = document.querySelector('[data-transition-action="' + data.transitionAction + '"]');
           if (editor) editor.textContent = data.action ? data.action : "{action}";
+          renderObjectProperties();
           return;
         }
         if (data.stateAction) {
+          objectAnnotations.states[data.stateAction] = data.action;
           const editor = document.querySelector('[data-state-action="' + data.stateAction + '"]');
           if (editor) editor.textContent = data.action ? data.action : "{action}";
+          renderObjectProperties();
           return;
         }
         cursor = data;
