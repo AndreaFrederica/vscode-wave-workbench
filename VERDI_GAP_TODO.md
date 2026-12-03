@@ -10573,6 +10573,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** nState 转移标签编辑合入后执行完整 `npm test`，1087 项中 345 项通过、0 项失败、742 项按夹具或外部工具条件跳过。
 - [ ] **剩余范围。** 跳过项以及运行时条件编辑、边的几何布局优化和 Verdi 原生状态表格式仍需继续对照。
 
+### 长期对齐批次 1237
+
+- [x] **本机手册复核。** Verdi T-2022.06-SP2 `verdi.pdf` pp. 661–670 明确列出 Transition Condition 显示开关、State Animation、Active Annotation、Previous/Next State 和 Search Sequence 的 New/Modify/Delete 操作。
+- [x] **范围同步。** Workbench 已覆盖状态动画式 cursor 联动、序列搜索和转移标签持久化。清单继续保留原版 Transition Condition 表达式显示、运行时条件编辑、复杂几何布局和原生状态表格式缺口。
+- [ ] **剩余范围。** 原版条件表达式显示和运行时编辑仍需在可取得原生导出或桌面证据时继续对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
