@@ -2247,6 +2247,76 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
   }
 });
 
+test('nState searches across pages and expands a boundary transition in Partial FSM', async ({page}) => {
+  const {inspectStateMachine} = require('../dist/wave-fsm');
+  const {showStateGraph} = require('../dist/wave-fsm-view');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wave-large-fsm-'));
+  const recording = process.env.WAVE_TEST_LARGE_FSM ?? path.join(directory, 'large.vcd');
+  const encoding = value => value.toString(2).padStart(9, '0');
+  if (!process.env.WAVE_TEST_LARGE_FSM) {
+    fs.writeFileSync(recording, [
+      '$timescale 1ns $end', '$scope module large_fsm $end', '$var wire 9 ! state [8:0] $end',
+      '$upscope $end', '$enddefinitions $end',
+      ...Array.from({length: 301}, (_, tick) => '#' + tick + '\nb' + encoding(tick % 300) + ' !'),
+    ].join('\n') + '\n');
+  }
+  const backend = new Backend(path.resolve(__dirname, '../bin/wave-backend'), {useVerdiLibraries: recording.endsWith('.fsdb')});
+  const panels = [];
+  const errors = [];
+  try {
+    const meta = await backend.request('open', {path: recording});
+    const viewer = {backend, meta, panel: {reveal() {}}, document: {}, rtlCursor: {tick: 0},
+      ui: async (_action, {time}) => { viewer.rtlCursor = {tick: time}; }};
+    const result = await inspectStateMachine(viewer, {signal: 'large_fsm.state'}, AbortSignal.timeout(5000));
+    const code = {ViewColumn: {}, window: {
+      createWebviewPanel: () => {
+        const panel = {visible: true, onDidDispose: callback => {panel.dispose = callback;},
+          webview: {onDidReceiveMessage: callback => {panel.receive = callback; return {dispose() {}};},
+            postMessage: async () => true}};
+        panels.push(panel);
+        return panel;
+      },
+    }};
+    showStateGraph(code, viewer, result, error => errors.push(String(error)));
+    page.on('pageerror', error => errors.push(error.message));
+    await page.exposeFunction('sendToHost', (panel, message) => panels[panel].receive(message));
+    await page.addInitScript(() => {
+      const panel = Number(location.pathname.split('/').at(-1));
+      window.acquireVsCodeApi = () => ({postMessage: message => window.sendToHost(panel, message)});
+    });
+    await page.route('http://wave.test/fsm/*', route => route.fulfill({contentType: 'text/html',
+      body: panels[Number(route.request().url().split('/').at(-1))].webview.html}));
+    await page.goto('http://wave.test/fsm/0');
+    const canvas = page.locator('#diagram');
+    await expect(canvas).toBeVisible();
+    const status = page.locator('#diagram-page-status');
+    await expect(status).toHaveText('Page 1 of 2 · states 1–256 of 300');
+    await page.getByRole('button', {name: 'Next Page', exact: true}).click();
+    await expect(status).toHaveText('Page 2 of 2 · states 257–300 of 300');
+    await page.getByRole('button', {name: 'Previous Page', exact: true}).click();
+    const search = page.getByRole('searchbox', {name: 'Find State'});
+    await search.fill(encoding(299));
+    await search.press('Enter');
+    await expect(status).toHaveText('Page 2 of 2 · states 257–300 of 300');
+    await page.getByRole('button', {name: 'Partial FSM', exact: true}).click();
+    await expect.poll(() => panels.length).toBe(2);
+    await page.goto('http://wave.test/fsm/1');
+    await expect(canvas).toHaveAttribute('width', '760');
+    await expect(page.locator('#partial-members')).toHaveText('1 of 300 states');
+    await search.fill(encoding(299));
+    await search.press('Enter');
+    await page.getByRole('button', {name: 'Next States', exact: true}).click();
+    await expect(page.locator('#partial-members')).toHaveText('2 of 300 states');
+    await page.locator('li[data-from="' + encoding(299) + '"] [data-tick="300"]').click();
+    await expect.poll(() => viewer.rtlCursor.tick).toBe(300);
+    expect(errors).toEqual([]);
+  } finally {
+    for (const panel of panels) panel.dispose();
+    backend.dispose();
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 test('nState fits selected nodes, restores its viewport, and keeps the latest cursor hidden or shown', async ({page}) => {
   const {inspectStateMachine} = require('../dist/wave-fsm');
   const {showStateGraph} = require('../dist/wave-fsm-view');

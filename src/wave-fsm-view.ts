@@ -159,27 +159,22 @@ export function showStateGraph(
     sampleTick: result.clockSample?.tick,
     transition: result.clock ? result.clockSample?.transition : result.activeTransition,
   };
-  const diagramStateLimit = 256;
+  const statesPerPage = 256;
+  const diagramIndices = new Map(diagramStates.map((bits, index) => [bits, index]));
   const diagram =
-    diagramStates.length > 0 && diagramStates.length <= diagramStateLimit
+    diagramStates.length > 0
       ? {
           states: diagramStates.map((bits) => ({
             bits,
             label: names.get(bits)!,
           })),
           edges: result.transitions.map(({ from, to, occurrence }) => ({
-            from: diagramStates.indexOf(from.bits),
-            to: diagramStates.indexOf(to.bits),
+            from: diagramIndices.get(from.bits)!,
+            to: diagramIndices.get(to.bits)!,
             tick: occurrence,
           })),
         }
       : undefined;
-  const grid = diagram !== undefined && diagram.states.length > 24;
-  const columns = grid ? Math.ceil(Math.sqrt(diagram!.states.length)) : 1;
-  const rows = grid ? Math.ceil(diagram!.states.length / columns) : 1;
-  const diagramWidth = grid ? Math.max(1100, columns * 135 + 160) : 760;
-  const diagramHeight = grid ? Math.max(700, rows * 75 + 100) : 480;
-  const diagramOmitted = diagramStates.length > diagramStateLimit;
   const panel = code.window.createWebviewPanel(
     "waveWorkbench.stateGraph",
     initialSubset ? "Partial FSM · " + result.signal : result.signal,
@@ -283,10 +278,14 @@ export function showStateGraph(
       <button type="button" data-expand-states="both" disabled>All Adjacent States</button>
       <button type="button" id="undo-partial" disabled>Undo</button>
     </p><p id="partial-members" aria-live="polite"></p>` : ""}
+    <p id="diagram-pages" role="group" aria-label="State diagram pages" hidden>
+      <button type="button" id="previous-diagram-page">Previous Page</button>
+      <span id="diagram-page-status" aria-live="polite"></span>
+      <button type="button" id="next-diagram-page">Next Page</button>
+    </p>
     <div id="diagram-scroll" tabindex="0" role="region" aria-label="State diagram viewport"${initialSubset ? ' title="Drop states from another view of this FSM"' : ""}>
-      <canvas id="diagram" draggable="true" width="${diagramWidth}" height="${diagramHeight}" aria-label="State transition diagram"></canvas>
+      <canvas id="diagram" draggable="true" width="760" height="480" aria-label="State transition diagram"></canvas>
     </div>` : ""}
-    ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <section id="fsm-object-properties" aria-label="Object Properties" hidden></section>
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
     <h3>State transitions</h3><ul id="state-transitions">${edges}</ul>
@@ -781,6 +780,12 @@ export function showStateGraph(
       const undoButton = document.getElementById("undo-partial");
       const expandButtons = [...document.querySelectorAll("[data-expand-states]")];
       const fullNodes = diagram?.states ?? [];
+      const paging = document.getElementById("diagram-pages");
+      const previousPage = document.getElementById("previous-diagram-page");
+      const nextPage = document.getElementById("next-diagram-page");
+      const pageStatus = document.getElementById("diagram-page-status");
+      const statesPerPage = ${statesPerPage};
+      let diagramPage = 0;
       const stateList = document.getElementById("state-labels");
       const transitionList = document.getElementById("state-transitions");
       const recordedEdges = diagram?.edges.slice() ?? [];
@@ -807,7 +812,7 @@ export function showStateGraph(
           properties.textContent = "Properties";
           row.append(name, " ", encoding, " ", properties);
           stateList.append(row);
-          if (diagram && fullNodes.length < ${diagramStateLimit}) fullNodes.push({bits, label});
+          fullNodes.push({bits, label});
         }
         const indices = new Map(fullNodes.map(({bits}, index) => [bits, index]));
         if (diagram) diagram.edges = recordedEdges.slice();
@@ -838,16 +843,6 @@ export function showStateGraph(
           const from = indices.get(fromBits), to = indices.get(toBits);
           if (from !== undefined && to !== undefined) diagram.edges.push({from, to, rtlSource:index});
         }
-        if (canvas && fullNodes.length > 24) {
-          const columns = Math.ceil(Math.sqrt(fullNodes.length));
-          const width = Math.max(1100, columns * 135 + 160);
-          const height = Math.max(700, columns * 75 + 100);
-          if (canvas.width < width || canvas.height < height) {
-            canvas.width = width;
-            canvas.height = height;
-            fit();
-          }
-        }
         updateSearchTargets();
         if (members) refreshSubset();
         else {
@@ -856,14 +851,37 @@ export function showStateGraph(
         }
       }
       let nodes;
-      function layoutNodes() {
-        const visible = fullNodes.filter(entry => !members || members.has(entry.bits));
+      function layoutNodes(focusBits, requestedPage = diagramPage) {
+        const available = members ? fullNodes.filter(entry => members.has(entry.bits)) : fullNodes;
+        const pageCount = Math.max(1, Math.ceil(available.length / statesPerPage));
+        const focusIndex = focusBits === undefined ? -1 : available.findIndex(entry => entry.bits === focusBits);
+        const next = focusIndex >= 0 ? Math.floor(focusIndex / statesPerPage) : Math.min(requestedPage, pageCount - 1);
+        const pageChanged = diagramPage !== next;
+        diagramPage = next;
+        const start = diagramPage * statesPerPage;
+        const visible = available.slice(start, start + statesPerPage);
         const positions = new Map(visible.map((entry, index) => [entry.bits, index]));
+        const columns = Math.ceil(Math.sqrt(visible.length));
+        if (canvas) {
+          paging.hidden = pageCount < 2;
+          previousPage.disabled = diagramPage === 0;
+          nextPage.disabled = diagramPage === pageCount - 1;
+          pageStatus.textContent = "Page " + (diagramPage + 1) + " of " + pageCount +
+            " · states " + (start + 1) + "–" + (start + visible.length) + " of " + available.length;
+          const width = visible.length > 24 ? Math.max(1100, columns * 135 + 160) : 760;
+          const height = visible.length > 24 ? Math.max(700, Math.ceil(visible.length / columns) * 75 + 100) : 480;
+          if (canvas.width !== width || canvas.height !== height || pageChanged) {
+            canvas.width = width;
+            canvas.height = height;
+            previousView = undefined;
+            lastView.disabled = true;
+            fit();
+          }
+        }
         nodes = fullNodes.map(entry => {
           const index = positions.get(entry.bits);
           if (index === undefined) return undefined;
           if (visible.length > 24) {
-            const columns = Math.ceil(Math.sqrt(visible.length));
             return {...entry, x:80 + index % columns * 135, y:50 + Math.floor(index / columns) * 75};
           }
           const angle = 2 * Math.PI * index / visible.length - Math.PI / 2;
@@ -871,7 +889,12 @@ export function showStateGraph(
           return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
         });
       }
-      layoutNodes();
+      for (const [button, offset] of [[previousPage, -1], [nextPage, 1]]) {
+        button?.addEventListener("click", () => {
+          layoutNodes(undefined, diagramPage + offset);
+          updateSelection();
+        });
+      }
       function refreshSubset() {
         for (const row of stateList.children) row.hidden = !members.has(row.dataset.stateRow);
         for (const row of transitionList.children)
@@ -978,7 +1001,7 @@ export function showStateGraph(
           fitAllAlways.setAttribute("aria-pressed", String(fitting));
           viewport.style.overflow = fitting ? "hidden" : "";
           for (const button of [zoomIn, zoomOut, zoomAll]) button.disabled = fitting;
-          fitSelectSet.disabled = fitting || !selected.size;
+          fitSelectSet.disabled = fitting || !nodes.some(node => node && selected.has(node.bits));
           lastView.disabled = fitting || !previousView;
         });
       }
@@ -1055,6 +1078,7 @@ export function showStateGraph(
         const target = labels.find(button => button.dataset.stateEdit === query)
           ?? labels.find(button => button.textContent.toLowerCase().includes(query));
         if (!target) return;
+        layoutNodes(target.dataset.stateEdit);
         selectState(target.dataset.stateEdit, false);
         const node = nodes.find(node => node?.bits === target.dataset.stateEdit);
         if (node) {
@@ -1111,7 +1135,7 @@ export function showStateGraph(
         updateSelection();
       }
       function updateSelection() {
-        if (fitSelectSet) fitSelectSet.disabled = fitting || !selected.size;
+        if (fitSelectSet) fitSelectSet.disabled = fitting || !nodes.some(node => node && selected.has(node.bits));
         if (partialButton) partialButton.disabled = !selected.size;
         if (copyStatesButton) copyStatesButton.disabled = !selected.size;
         if (cutButton) cutButton.disabled = !selected.size;
@@ -1218,7 +1242,10 @@ export function showStateGraph(
       }
       if (objectRtl) addRtlTransitions(objectRtl);
       else if (members) refreshSubset();
-      else draw();
+      else {
+        layoutNodes();
+        draw();
+      }
       function diagramPoint(event) {
         const rect = canvas.getBoundingClientRect();
         return [(event.clientX - rect.left) * canvas.width / rect.width,
@@ -1872,7 +1899,7 @@ export function showStateGraph(
         for (const [bits, label] of Object.entries(rtl.states)) {
           if (names.has(bits)) continue;
           names.set(bits, label);
-          if (diagramStates.length < diagramStateLimit) diagramStates.push(bits);
+          diagramStates.push(bits);
         }
         await panel.webview.postMessage({ rtl: rtlPayload(rtl) });
       } catch (error) {

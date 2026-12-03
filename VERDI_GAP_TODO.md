@@ -10800,6 +10800,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **双仿真器和界面验收。** 在 VCS FSDB 和 Verilator VCD 的 0–10 ns 窗口中，`Idle → Active` 的录波次数为 0，RTL 仍给出两条候选及源码位置，与原版 Verdi Tcl 查到的两个条件一致。Chromium 验证未观测状态和虚线边对应的列表入口、源码跳转及游标位置。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1272.SmXZOJ/verified.ndjson` 和 `chromium-verified.log`。
 - [ ] **剩余范围。** 图形沿用最多 256 个节点的上限。多个条件通向同一状态对时，画布合并到同一边，属性面板保留条件明细。
 
+### 长期对齐批次 1273
+
+- [x] **大状态图分页。** 全图保留全部发现的状态和转移，每页绘制最多 256 个节点。Find State 可直接跳到目标页并选中节点。Partial FSM 的展开使用完整连接关系，跨页转移可在同一个局部图中查看，也可从全图的转移列表跳到波形。
+- [x] **录波和界面验收。** 用同一 300 编码夹具生成 VCS FSDB 与 Verilator VCD，两者均通过 Chromium 翻页、搜索、跨页展开和游标跳转。原版 Verdi `fsdbreport` 确认 299 ns 的编码为 `100101011`，300 ns 回到 `000000000`。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1273.vPgSox/vcs-ui-final.log`、`verilator-ui-final.log` 和 `verdi-state.txt`。
+- [ ] **剩余范围。** 同页节点之间的边直接绘制，跨页边可通过转移列表或 Partial FSM 查看。原版 Verdi nState 的大图布局性能仍待对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
