@@ -10362,3 +10362,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **RTL trace 计划同步。** 将 Phase 1 计划中的 wildcard modport 子范围补记为已完成，引用 VCS/KDB、independent KDB、Verdi FSDB 和 MCP 的真实证据，同时明确复杂运行时 interface 绑定及同 tick 外部写入仍未完成。
 - [ ] **总项边界。** Phase 1 其余复杂 interface/modport 访问形式和跨作用域动态绑定仍需继续核查。
+
+### 长期对齐批次 1198
+
+- [x] **泛型 interface 真实对照。** VCS T-2022.06-SP2 编译 `generic_interface_tb.sv`，KDB 与 independent KDB 均确认 `source`、`sink` 泛型 formal 分别绑定 `narrow_channel.x` 和 `alternate_channel.y`，`link.data` 解析到各自 interface 实例。
+- [x] **Verdi FSDB 历史。** 同一运行生成的 Verdi FSDB 由 native FSDB reader 读取，泛型端口输出的历史与独立 KDB 绑定保持一致。定向 KDB 和 backend 测试各 1 项通过。
+- [x] **能力边界。** 静态泛型 interface 类型和成员绑定已覆盖。运行时 virtual interface 换绑、泛型数组的动态对象身份和同 tick 外部写入仍保持未完成。
+- [ ] **总项边界。** Phase 1 其余复杂 interface/modport 访问形式和跨作用域动态绑定仍需继续核查。
