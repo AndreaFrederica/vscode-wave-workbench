@@ -10459,3 +10459,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **同 tick 多次换绑夹具。** 新增 `virtual_if_same_tick_tb.sv`，在 tick 0 连续执行 `write_port` 的 `left → right → left` 和 `read_port` 的 `right → left` 换绑，再写入物理 member。
 - [x] **自动验收。** 可选 MCP 回归按 `ordinal` 检查两个物理 interface 查询和根查询都保留完整换绑顺序，覆盖 event log 的同 tick 有序语义。
 - [ ] **边界。** 动态对象身份、任意外部 C 写入和复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1215
+
+- [x] **集中回归。** 同 tick virtual interface 换绑夹具合入后执行完整 `npm test`，1084 项中 344 项通过、0 项失败、740 项按夹具或外部工具条件跳过。
+- [ ] **剩余范围。** 跳过项以及动态对象身份、任意外部 C 写入和复杂跨作用域数组访问仍需继续对照。
