@@ -242,6 +242,7 @@ export function createWaveFiles(
       document.liveEvidence,
       virtualStreams,
       trackLayouts,
+      document.fsmViews,
     );
     document.projectPath = filename;
     document.savedView = view;
@@ -252,6 +253,7 @@ export function createWaveFiles(
     document.savedRtlBinding = rtlBinding;
     document.savedVirtualStreams = virtualStreams;
     document.savedTransactionTrackLayouts = trackLayouts;
+    document.fsmViews = document.savedFsmViews = document.fsmViews;
     await rememberFile(filename);
     return filename;
   }
@@ -339,6 +341,7 @@ export function createWaveFiles(
     document.savedKdb = viewer.kdb?.path;
     document.savedDesignView = designSnapshot(viewer);
     document.traceProject = document.savedTraceProject = project.traceProject;
+    document.fsmViews = document.savedFsmViews = project.fsmViews;
     dropTraceProject(viewer);
     await rememberFile(filename);
     setCurrent(viewer);

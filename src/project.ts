@@ -28,6 +28,7 @@ interface WaveProject {
   liveEvidence?: LiveEvidenceBinding;
   virtualStreams?: VirtualStreamDefinition[];
   transactionTrackLayouts?: TransactionTrackLayout[];
+  fsmViews?: FsmView[];
   view: WaveState;
 }
 
@@ -55,6 +56,12 @@ export interface DesignView {
   includeOther: boolean;
 }
 
+export interface FsmView {
+  signal: string;
+  states: Record<string, string>;
+  sequence: string[];
+}
+
 export function designSnapshot(viewer: Viewer): DesignView | undefined {
   if (!viewer.kdb) return undefined;
   return {
@@ -76,6 +83,7 @@ export async function saveWaveProject(
   liveEvidence?: LiveEvidenceBinding,
   virtualStreams?: VirtualStreamDefinition[],
   transactionTrackLayouts?: TransactionTrackLayout[],
+  fsmViews?: FsmView[],
 ) {
   const directory = path.dirname(filename);
   const document: WaveProject = {
@@ -89,6 +97,7 @@ export async function saveWaveProject(
     transactionTrackLayouts: transactionTrackLayouts?.length ? transactionTrackLayouts.map(layout => ({
       ...layout, recording: layout.recording && path.relative(directory, layout.recording),
     })) : undefined,
+    fsmViews: readFsmViews(fsmViews),
     liveEvidence: mapEvidencePaths(liveEvidence, (file) =>
       path.relative(directory, file),
     ),
@@ -164,6 +173,7 @@ export async function readWaveProject(filename: string) {
   return {
     ...document,
     transactionTrackLayouts: readTrackLayouts(document.transactionTrackLayouts, file => path.resolve(directory, file)),
+    fsmViews: readFsmViews(document.fsmViews),
     virtualStreams: mapVirtualStreamPaths(readVirtualStreams(document.virtualStreams), file => path.resolve(directory, file)),
     view: { ...mapVerificationLinks(document.view, file => path.resolve(directory, file)), simulationBreakpoints },
     rtlBinding: readRtlProjectBinding(document.rtlBinding, directory),
@@ -192,6 +202,32 @@ export async function readWaveProject(filename: string) {
             ),
           }),
   };
+}
+
+function readFsmViews(value: unknown): FsmView[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 64)
+    throw Error("Invalid FSM project state tables.");
+  const result: FsmView[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object")
+      throw Error("Invalid FSM project state table.");
+    const item = entry as Partial<FsmView>;
+    if (typeof item.signal !== "string" || !item.signal || item.signal.length > 1024 || seen.has(item.signal) ||
+        !item.states || typeof item.states !== "object" || Array.isArray(item.states) ||
+        !Array.isArray(item.sequence) || item.sequence.length > 64)
+      throw Error("Invalid FSM project state table.");
+    const states = Object.entries(item.states);
+    if (states.length > 512 || states.some(([bits, label]) =>
+      !/^[01xz]+$/i.test(bits) || bits.length > 256 || typeof label !== "string" || !label || label.length > 160))
+      throw Error("Invalid FSM project state table.");
+    if (item.sequence.some((state) => typeof state !== "string" || !state || state.length > 160))
+      throw Error("Invalid FSM project state sequence.");
+    result.push({ signal: item.signal, states: Object.fromEntries(states), sequence: [...item.sequence] });
+    seen.add(item.signal);
+  }
+  return result;
 }
 
 function mapVerificationLinks(view: WaveState, map: (file: string) => string): WaveState {

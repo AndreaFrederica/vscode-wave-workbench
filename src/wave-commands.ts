@@ -3910,21 +3910,32 @@ export function registerWaveCommands(
         prompt: "Separate consecutive state names or bit patterns with commas.",
       });
       if (sequence === undefined) return;
+      const stateMapping = mapping.trim() ? JSON.parse(mapping) : undefined;
+      const stateSequence = sequence
+        .split(",")
+        .map((field) => field.trim())
+        .filter(Boolean);
+      const stateSignal = [signal.scope, label({ ...signal, displayName: undefined })]
+        .filter(Boolean)
+        .join(".");
       const result = await inspectStateMachine(
         viewer,
         {
-          signal: [signal.scope, label({ ...signal, displayName: undefined })]
-            .filter(Boolean)
-            .join("."),
+          signal: stateSignal,
           tick: String(cursorA),
-          states: mapping.trim() ? JSON.parse(mapping) : undefined,
-          sequence: sequence
-            .split(",")
-            .map((field) => field.trim())
-            .filter(Boolean),
+          states: stateMapping,
+          sequence: stateSequence,
         },
         AbortSignal.timeout(30000),
       );
+      if (stateMapping) {
+        const views = viewer.document.fsmViews ?? [];
+        viewer.document.fsmViews = [
+          ...views.filter((entry) => entry.signal !== stateSignal),
+          { signal: stateSignal, states: stateMapping, sequence: stateSequence },
+        ];
+        viewer.document.dirty = true;
+      }
       if (!viewer.disposed) showStateGraph(vscode, viewer, result, report);
     },
     browseTransactionWindow: (recordingUri?: vscode.Uri) =>

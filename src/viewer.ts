@@ -14,6 +14,7 @@ import type {
   DesignView,
   LiveEvidenceBinding,
   TraceProjectSelection,
+  FsmView,
 } from "./project";
 import type { RtlProjectBinding } from "./rtl-project-binding";
 import type { TransactionTrackLayout, VirtualStreamDefinition } from "./wave-virtual-stream-project";
@@ -36,6 +37,8 @@ export interface WaveDocument extends vscode.CustomDocument {
   savedVirtualStreams?: VirtualStreamDefinition[];
   transactionTrackLayouts?: TransactionTrackLayout[];
   savedTransactionTrackLayouts?: TransactionTrackLayout[];
+  fsmViews?: FsmView[];
+  savedFsmViews?: FsmView[];
   backup?: {
     view: WaveState;
     kdb?: string;
@@ -51,6 +54,8 @@ export interface WaveDocument extends vscode.CustomDocument {
     savedVirtualStreams?: VirtualStreamDefinition[];
     transactionTrackLayouts?: TransactionTrackLayout[];
     savedTransactionTrackLayouts?: TransactionTrackLayout[];
+    fsmViews?: FsmView[];
+    savedFsmViews?: FsmView[];
     projectPath?: string;
   };
   dirty?: boolean;

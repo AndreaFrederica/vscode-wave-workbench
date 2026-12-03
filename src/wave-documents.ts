@@ -63,6 +63,8 @@ export function createWaveDocuments(
         savedVirtualStreams: backup?.savedVirtualStreams,
         transactionTrackLayouts: backup?.transactionTrackLayouts,
         savedTransactionTrackLayouts: backup?.savedTransactionTrackLayouts,
+        fsmViews: backup?.fsmViews,
+        savedFsmViews: backup?.savedFsmViews,
         dirty: !!backup,
         dispose() {},
       };
@@ -81,6 +83,7 @@ export function createWaveDocuments(
           document.rtlBinding === document.savedRtlBinding &&
           document.virtualStreams === document.savedVirtualStreams &&
           document.transactionTrackLayouts === document.savedTransactionTrackLayouts &&
+          document.fsmViews === document.savedFsmViews &&
           JSON.stringify(designSnapshot(viewer)) ===
             JSON.stringify(document.savedDesignView)
         )
@@ -138,6 +141,7 @@ export function createWaveDocuments(
       document.rtlBinding = document.savedRtlBinding;
       document.virtualStreams = document.savedVirtualStreams;
       document.transactionTrackLayouts = document.savedTransactionTrackLayouts;
+      document.fsmViews = document.savedFsmViews;
       viewer.sourceInstances.clear();
       viewer.syncedEditor = undefined;
       dropTraceProject(viewer);
@@ -168,6 +172,8 @@ export function createWaveDocuments(
         savedVirtualStreams: document.savedVirtualStreams,
         transactionTrackLayouts: document.transactionTrackLayouts,
         savedTransactionTrackLayouts: document.savedTransactionTrackLayouts,
+        fsmViews: document.fsmViews,
+        savedFsmViews: document.savedFsmViews,
         projectPath: document.projectPath,
       };
       await fs.promises.writeFile(filename, JSON.stringify(backup), {

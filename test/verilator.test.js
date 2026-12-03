@@ -108,12 +108,15 @@ test("Verilator VCD and FST agree on alias values and source locations", { skip:
         radix: "hex", collapsedGroups: [], expandedBuses: [], virtualDefinitions: [],
       };
       const traceProject = { filelist: path.join(directory, "sim.f"), workingDirectory: directory };
-      await saveWaveProject(projectFile, waveform, view, undefined, design.path, designView, traceProject);
+      const fsmViews = [{ signal: "TOP.top.state", states: { "00": "IDLE", "01": "BUSY" }, sequence: ["IDLE", "BUSY"] }];
+      await saveWaveProject(projectFile, waveform, view, undefined, design.path, designView, traceProject,
+        undefined, undefined, undefined, undefined, fsmViews);
       const saved = JSON.parse(fs.readFileSync(projectFile, "utf8"));
       assert.ok(!path.isAbsolute(saved.verilator));
       assert.deepEqual(saved.traceProject, { filelist: "sim.f", workingDirectory: "" });
       const reopened = await readWaveProject(projectFile);
       assert.deepEqual(reopened.traceProject, traceProject);
+      assert.deepEqual(reopened.fsmViews, fsmViews);
       const newBackend = startBackend();
       t.after(() => newBackend.dispose());
       const newMeta = await newBackend.request("open", { path: reopened.waveform });
