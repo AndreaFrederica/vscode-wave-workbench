@@ -10556,6 +10556,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 同 due tick 不同值 writer 及过期 pending 清理合入后执行完整 `npm test`，1087 项中 345 项通过、0 项失败、742 项按夹具或外部工具条件跳过。
 - [ ] **剩余范围。** 跳过项以及专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
 
+### 长期对齐批次 1233
+
+- [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
+- [x] **同值提交边界。** 若延时 VPI 写入的最终值等于目标原值，VCS 不交付 value-change callback，当前 execution recorder 没有可确认的提交事件锚点，因此保留为仿真器可见性限制。
+- [ ] **剩余范围。** 专用 library handle、更复杂调度、同值提交的额外 callback 入口、动态对象身份和跨作用域数组仍需继续对照。
+
 ### 长期对齐批次 1231
 
 - [x] **不同值多 writer。** 延时 VPI fixture 在同一目标、同一 due tick 连续提交 `a5` 和 `5a` 两次 transport 写入。Workbench 按值和 due tick匹配 pending，并清理没有得到 callback 的过期项。
