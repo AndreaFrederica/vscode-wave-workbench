@@ -2368,6 +2368,9 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
           {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: false}, '2000000'],
             location: override, process: location, linearWriteOrder: 2, hasUnresolvedOperands: false, inputs: [],
             guards: [{location: override, takenWhenTrue: true, expression: {op: 'signal', args: 1}}]},
+          {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'fillUnknown', args: 'x'}, '2000000'],
+            location: portLocation, process: location, linearWriteOrder: 3, hasUnresolvedOperands: false, inputs: [],
+            guards: [{location: portLocation, takenWhenTrue: true, expression: {op: 'signal', args: 2}}]},
         ],
       }));
     await page.exposeFunction('sendToHost', async message => {
@@ -2446,6 +2449,15 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await page.getByRole('button', {name: 'Load RTL Conditions'}).click();
     const rtl = page.getByRole('region', {name: 'RTL conditions'});
     await expect(rtl).toContainText('LOW → HIGH · NBA delay 2000000 fs');
+    const rtlOnly = page.locator('#state-transitions [data-from="0"][data-to="x"][data-rtl-only]');
+    await expect(rtlOnly).toHaveCount(1);
+    await expect(rtlOnly.locator('button[data-tick]')).toHaveCount(0);
+    await expect(page.locator('#state-labels [data-state-row="x"]')).toBeVisible();
+    await expect(page.locator('#state-transitions [data-from="0"][data-to="1"][data-rtl-only]')).toHaveCount(0);
+    await rtlOnly.getByRole('button', {name: 'Open transition RTL'}).click();
+    await expect.poll(() => openedSource.at(-1)?.line).toBe(12);
+    expect(viewer.rtlCursor.tick).toBe(25);
+    openedSource.length = 0;
     const properties = page.getByRole('region', {name: 'Object Properties'});
     await page.locator('#state-labels [data-state-row="0"] [data-object-state]').click();
     await expect(properties.getByRole('heading', {name: 'State Properties'})).toBeVisible();
@@ -2454,7 +2466,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await expect(properties.getByRole('heading', {name: 'Transition Properties'})).toBeVisible();
     await expect(properties).toContainText('LOW (0)');
     await expect(properties).toContainText('HIGH (1)');
-    await expect(properties.getByRole('button', {name: 'Open overriding write'})).toBeVisible();
+    await expect(properties.getByRole('button', {name: 'Open overriding write'})).toHaveCount(2);
     await properties.getByRole('button', {name: 'Close Properties'}).click();
     await page.getByRole('button', {name: 'Analysis Report', exact: true}).click();
     const analysis = page.getByRole('region', {name: 'FSM analysis report'});
@@ -2466,7 +2478,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await expect.poll(() => fs.existsSync(analysisFile)).toBe(true);
     expect(JSON.parse(fs.readFileSync(analysisFile, 'utf8'))).toMatchObject({
       mode: 'clock', first: {bits: '0', tick: '12'},
-      states: [{bits: '0', count: '1', tick: '12'}, {bits: '1', count: '0'}],
+      states: [{bits: '0', count: '1', tick: '12'}, {bits: '1', count: '0'}, {bits: 'x', count: '0'}],
     });
     await page.getByRole('button', {name: 'Load Report Files'}).click();
     const accumulated = analysis.getByRole('table', {name: 'Accumulated State Report', exact: true});
@@ -2481,7 +2493,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     viewer.rtlCursor = {tick: 25};
     const lowToHigh = rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'});
     await lowToHigh.getByRole('button', {name: 'Open RTL', exact: true}).click();
-    await lowToHigh.getByRole('button', {name: 'Open overriding write'}).click();
+    await lowToHigh.getByRole('button', {name: 'Open overriding write'}).first().click();
     await expect(rtl.getByRole('heading', {name: 'RTL state actions'})).toBeVisible();
     await rtl.getByRole('button', {name: 'Open action RTL'}).first().click();
     await expect.poll(() => openedSource).toEqual([

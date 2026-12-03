@@ -10794,6 +10794,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **原版和双仿真器对照。** Verdi Tcl 返回 `Idle=2'b00`，并给同一状态对的条件 `b`、`a` 分别返回优先级 1、2。Workbench 从 VCS FSDB 配套 KDB 和 Verilator VCD 配套 JSON 分别解析到 `a`、`b` 两条赋值，并识别 `b` 对 `a` 的覆盖。Chromium 验证状态属性、转移属性和覆盖源码入口。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1271.TLW6ON/native/evidence.txt` 与 `verified.ndjson`。
 - [ ] **剩余范围。** Workbench 展示 RTL 覆盖关系，原版数字优先级在复位路径、跨过程和同状态对多条件中的通用映射仍待核对。
 
+### 长期对齐批次 1272
+
+- [x] **同图查看 RTL 和录波转移。** 加载 RTL 后，状态图和列表显示录波窗口内未观测到的 RTL 候选。录波图用虚线标出这些边，点击打开 RTL。已观测的状态对保留一条图边及录波跳转，多条 RTL 候选可在属性中分别查看。Partial FSM 按合并后的连接展开。
+- [x] **双仿真器和界面验收。** 在 VCS FSDB 和 Verilator VCD 的 0–10 ns 窗口中，`Idle → Active` 的录波次数为 0，RTL 仍给出两条候选及源码位置，与原版 Verdi Tcl 查到的两个条件一致。Chromium 验证未观测状态和虚线边对应的列表入口、源码跳转及游标位置。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1272.SmXZOJ/verified.ndjson` 和 `chromium-verified.log`。
+- [ ] **剩余范围。** 图形沿用最多 256 个节点的上限。多个条件通向同一状态对时，画布合并到同一边，属性面板保留条件明细。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -63,7 +63,6 @@ export function showStateGraph(
   };
   const recorded = result.recorded !== false;
   if (result.current) state(result.current);
-  const staticEdges = recorded ? [] : result.rtl?.candidates ?? [];
   const edges = result.transitions
     .map(
       (edge) => {
@@ -115,8 +114,10 @@ export function showStateGraph(
         );
       },
     )
-    .join("") + staticEdges.map((edge, index) =>
-      `<li data-from="${escape(edge.from)}" data-to="${escape(edge.to)}">${state({bits: edge.from, invalid: false})} <button type="button" data-rtl-edge="${index}">Open transition RTL</button> ${state({bits: edge.to, invalid: false})} <button type="button" data-object-edge>Properties</button></li>`).join("");
+    .join("");
+  for (const [bits, label] of Object.entries(result.rtl?.states ?? {})) {
+    if (!names.has(bits)) names.set(bits, label);
+  }
   const stateLabels = [...names.entries()]
     .map(
       ([bits, label]) =>
@@ -166,13 +167,11 @@ export function showStateGraph(
             bits,
             label: names.get(bits)!,
           })),
-          edges: [...result.transitions.map(({ from, to, occurrence }) => ({
+          edges: result.transitions.map(({ from, to, occurrence }) => ({
             from: diagramStates.indexOf(from.bits),
             to: diagramStates.indexOf(to.bits),
             tick: occurrence,
-          })), ...staticEdges.map(({from, to}, rtlStaticEdge) => ({
-            from: diagramStates.indexOf(from), to: diagramStates.indexOf(to), rtlStaticEdge,
-          }))],
+          })),
         }
       : undefined;
   const grid = diagram !== undefined && diagram.states.length > 24;
@@ -194,7 +193,7 @@ export function showStateGraph(
       : "!(" + (guard.text ?? "condition") + ")").join(" && ");
   const rtlPayload = (rtl: FsmRtlEvidence) => ({
     current: rtl.current.signal, next: rtl.next?.signal, triggers: rtl.triggers,
-    controls: rtl.controls, unresolved: rtl.unresolved.length,
+    controls: rtl.controls, unresolved: rtl.unresolved.length, states: rtl.states,
     actionsError: rtl.actionsError,
     portLinks: rtl.portLinks.map(({signal, direction, path}) => ({signal, direction, path: path.map(({ from, to }) => ({from, to}))})),
     stateActions: Object.entries(rtl.stateActions).map(([bits, actions]) => ({bits, actions, label: rtl.states[bits]})),
@@ -290,7 +289,7 @@ export function showStateGraph(
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <section id="fsm-object-properties" aria-label="Object Properties" hidden></section>
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
-    <h3>State transitions</h3><ul>${edges}</ul>
+    <h3>State transitions</h3><ul id="state-transitions">${edges}</ul>
     ${queryRtl ? '<p><button type="button" id="load-rtl">Load RTL Conditions</button></p><section id="rtl-evidence" aria-label="RTL conditions"></section>' : ''}
     <p><button type="button" id="analyze-fsm">Analysis Report</button>
       <button type="button" id="import-fsm-analysis"${recorded ? "" : " disabled"}>Load Report Files</button>
@@ -721,7 +720,6 @@ export function showStateGraph(
             node.setAttribute("aria-current", String(node.dataset.fsmBits === bits));
         }
       }
-      const states = Array.from(document.querySelectorAll("[data-state]"));
       const current = document.getElementById("current");
       const canvas = document.getElementById("diagram");
       const toggleConditions = document.getElementById("toggle-conditions");
@@ -783,8 +781,80 @@ export function showStateGraph(
       const undoButton = document.getElementById("undo-partial");
       const expandButtons = [...document.querySelectorAll("[data-expand-states]")];
       const fullNodes = diagram?.states ?? [];
-      const stateRows = [...document.querySelectorAll("[data-state-row]")];
-      const transitionRows = [...document.querySelectorAll("li[data-from][data-to]")];
+      const stateList = document.getElementById("state-labels");
+      const transitionList = document.getElementById("state-transitions");
+      const recordedEdges = diagram?.edges.slice() ?? [];
+      const observedPairs = new Set([...transitionList.children].map(row => row.dataset.from + ">" + row.dataset.to));
+      function addRtlTransitions(evidence) {
+        for (const row of transitionList.querySelectorAll("[data-rtl-only]")) row.remove();
+        for (const [bits, label] of Object.entries(evidence.states)) {
+          if (searchStates.has(bits)) continue;
+          searchStates.set(bits, label);
+          const row = document.createElement("li");
+          row.dataset.stateRow = bits;
+          const name = document.createElement("button");
+          name.type = "button";
+          name.draggable = true;
+          name.className = "state-edit";
+          name.dataset.stateEdit = bits;
+          name.title = "Rename state " + bits;
+          name.textContent = label;
+          const encoding = document.createElement("code");
+          encoding.textContent = bits;
+          const properties = document.createElement("button");
+          properties.type = "button";
+          properties.dataset.objectState = "";
+          properties.textContent = "Properties";
+          row.append(name, " ", encoding, " ", properties);
+          stateList.append(row);
+          if (diagram && fullNodes.length < ${diagramStateLimit}) fullNodes.push({bits, label});
+        }
+        const indices = new Map(fullNodes.map(({bits}, index) => [bits, index]));
+        if (diagram) diagram.edges = recordedEdges.slice();
+        const pairs = new Set(observedPairs);
+        for (const [index, {fromBits, toBits}] of evidence.candidates.entries()) {
+          const key = fromBits + ">" + toBits;
+          if (pairs.has(key)) continue;
+          pairs.add(key);
+          const row = document.createElement("li");
+          Object.assign(row.dataset, {from:fromBits, to:toBits, rtlOnly:""});
+          const state = bits => {
+            const span = document.createElement("span");
+            span.dataset.state = bits;
+            span.textContent = searchStates.get(bits) ?? bits;
+            return span;
+          };
+          const open = document.createElement("button");
+          open.type = "button";
+          open.textContent = "Open transition RTL";
+          open.addEventListener("click", () => host.postMessage({rtlSource:index}));
+          const properties = document.createElement("button");
+          properties.type = "button";
+          properties.dataset.objectEdge = "";
+          properties.textContent = "Properties";
+          row.append(state(fromBits), " → ", state(toBits), " ", open, " ", properties);
+          if (${recorded}) row.append(" · RTL only");
+          transitionList.append(row);
+          const from = indices.get(fromBits), to = indices.get(toBits);
+          if (from !== undefined && to !== undefined) diagram.edges.push({from, to, rtlSource:index});
+        }
+        if (canvas && fullNodes.length > 24) {
+          const columns = Math.ceil(Math.sqrt(fullNodes.length));
+          const width = Math.max(1100, columns * 135 + 160);
+          const height = Math.max(700, columns * 75 + 100);
+          if (canvas.width < width || canvas.height < height) {
+            canvas.width = width;
+            canvas.height = height;
+            fit();
+          }
+        }
+        updateSearchTargets();
+        if (members) refreshSubset();
+        else {
+          layoutNodes();
+          draw();
+        }
+      }
       let nodes;
       function layoutNodes() {
         const visible = fullNodes.filter(entry => !members || members.has(entry.bits));
@@ -803,8 +873,8 @@ export function showStateGraph(
       }
       layoutNodes();
       function refreshSubset() {
-        for (const row of stateRows) row.hidden = !members.has(row.dataset.stateRow);
-        for (const row of transitionRows)
+        for (const row of stateList.children) row.hidden = !members.has(row.dataset.stateRow);
+        for (const row of transitionList.children)
           row.hidden = !members.has(row.dataset.from) || !members.has(row.dataset.to);
         document.getElementById("partial-members").textContent = members.size + " of " + fullNodes.length + " states";
         undoButton.disabled = history.length === 0;
@@ -1052,7 +1122,7 @@ export function showStateGraph(
         const active = annotationVisible ? cursor.bits : undefined;
         current.textContent = "Cursor A · " + cursor.tick + " · " + (cursor.label || "unavailable") +
           (cursor.sampleTick === undefined ? "" : " · sampled at " + cursor.sampleTick);
-        for (const node of states) {
+        for (const node of transitionList.querySelectorAll("[data-state]")) {
           node.classList.toggle("active", node.dataset.state === active);
           node.classList.toggle("found", selected.has(node.dataset.state));
         }
@@ -1078,6 +1148,7 @@ export function showStateGraph(
           if (!from || !to) return;
           ctx.strokeStyle = edgeIndex === activeEdge ? accent : fg;
           ctx.lineWidth = edgeIndex === activeEdge ? 3 : 1.4;
+          ctx.setLineDash(edge.rtlSource !== undefined && ${recorded} ? [5, 4] : []);
           if (edge.from === edge.to) {
             const curve = new Path2D();
             const side = from.y < 75 ? 1 : -1;
@@ -1098,7 +1169,7 @@ export function showStateGraph(
             ctx.lineTo(arrowX, y);
             ctx.lineTo(arrowX + 9, y + 4);
             ctx.stroke();
-            paths.push({curve, from:from.bits, to:to.bits, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
+            paths.push({curve, from:from.bits, to:to.bits, tick:edge.tick, rtlSource:edge.rtlSource});
             return;
           }
           const dx = to.x - from.x, dy = to.y - from.y;
@@ -1118,7 +1189,7 @@ export function showStateGraph(
           ctx.lineTo(x, y);
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
-          paths.push({curve, from:from.bits, to:to.bits, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
+          paths.push({curve, from:from.bits, to:to.bits, tick:edge.tick, rtlSource:edge.rtlSource});
           if (junctionsVisible) {
             ctx.fillStyle = accent;
             ctx.beginPath();
@@ -1126,6 +1197,7 @@ export function showStateGraph(
             ctx.fill();
           }
         });
+        ctx.setLineDash([]);
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.font = (largeFont ? "17px " : "13px ") + palette.fontFamily;
@@ -1144,7 +1216,8 @@ export function showStateGraph(
           ctx.fillText(node.label, node.x, node.y, nodeWidth - 10);
         }
       }
-      if (members) refreshSubset();
+      if (objectRtl) addRtlTransitions(objectRtl);
+      else if (members) refreshSubset();
       else draw();
       function diagramPoint(event) {
         const rect = canvas.getBoundingClientRect();
@@ -1230,7 +1303,7 @@ export function showStateGraph(
         }
         const path = pathAt(x, y);
         if (path?.tick !== undefined) host.postMessage({tick:path.tick});
-        else if (path?.rtlStaticEdge !== undefined) host.postMessage({rtlStaticEdge:path.rtlStaticEdge});
+        else if (path?.rtlSource !== undefined) host.postMessage({rtlSource:path.rtlSource});
       });
       document.addEventListener("click", event => {
         if (event.target.closest("[data-object-state]")) {
@@ -1240,11 +1313,6 @@ export function showStateGraph(
         if (event.target.closest("[data-object-edge]")) {
           const {from, to} = event.target.closest("[data-from][data-to]").dataset;
           showObjectProperties(from, to);
-          return;
-        }
-        const rtlEdge = event.target.closest("[data-rtl-edge]")?.dataset.rtlEdge;
-        if (rtlEdge !== undefined) {
-          host.postMessage({rtlStaticEdge:Number(rtlEdge)});
           return;
         }
         const rename = event.target.closest("[data-state-edit]")?.dataset.stateEdit;
@@ -1323,6 +1391,7 @@ export function showStateGraph(
         if (data.rtl && rtlEvidence) {
           objectRtl = data.rtl;
           renderRtl(objectRtl);
+          addRtlTransitions(objectRtl);
           renderObjectProperties();
           return;
         }
@@ -1342,7 +1411,6 @@ export function showStateGraph(
           return;
         }
         if (typeof data.rtlStatus === "string" && rtlEvidence) {
-          objectRtl = undefined;
           rtlEvidence.textContent = data.rtlStatus;
           renderObjectProperties();
           return;
@@ -1362,7 +1430,7 @@ export function showStateGraph(
         if (data.rename) {
           searchStates.set(data.rename, data.label);
           updateSearchTargets();
-          for (const node of states)
+          for (const node of transitionList.querySelectorAll("[data-state]"))
             if (node.dataset.state === data.rename) node.textContent = data.label;
           const editor = document.querySelector('[data-state-edit="' + data.rename + '"]');
           if (editor) editor.textContent = data.label;
@@ -1630,7 +1698,7 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge, fsmAnalysis, analysisTick, openPartial, duplicateFsm, pickPartialStates, copyFsmStates, pasteFsmStates }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, fsmAnalysis, analysisTick, openPartial, duplicateFsm, pickPartialStates, copyFsmStates, pasteFsmStates }) => {
     if (Array.isArray(copyFsmStates)) {
       if (!diagram || viewer.disposed) return;
       const selection = new Set(copyFsmStates);
@@ -1732,11 +1800,6 @@ export function showStateGraph(
       } catch (error) { if (!controller.signal.aborted) report(error); }
       return;
     }
-    if (Number.isSafeInteger(rtlStaticEdge)) {
-      try { await openRtlSource(staticEdges[rtlStaticEdge]?.source); }
-      catch (error) { if (!controller.signal.aborted) report(error); }
-      return;
-    }
     if (typeof showFsmNetwork === "boolean") {
       networkLoad?.abort();
       networkMachines = undefined;
@@ -1799,7 +1862,6 @@ export function showStateGraph(
     }
     if (loadRtl === true && queryRtl && !rtlLoading && !viewer.disposed) {
       rtlLoading = true;
-      rtl = undefined;
       try {
         const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
         await panel.webview.postMessage({ rtlStatus: "Reading RTL trace…" });
@@ -1807,6 +1869,11 @@ export function showStateGraph(
         const labels = settings()?.states ?? result.states;
         rtl = await inspectFsmRtl(queryRtl, signal?.width, labels, operation);
         operation.throwIfAborted();
+        for (const [bits, label] of Object.entries(rtl.states)) {
+          if (names.has(bits)) continue;
+          names.set(bits, label);
+          if (diagramStates.length < diagramStateLimit) diagramStates.push(bits);
+        }
         await panel.webview.postMessage({ rtl: rtlPayload(rtl) });
       } catch (error) {
         if (!controller.signal.aborted) await panel.webview.postMessage({
