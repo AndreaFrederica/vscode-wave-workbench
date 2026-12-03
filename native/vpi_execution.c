@@ -1396,6 +1396,23 @@ static void complete_pending_external_write(const struct Watch *watch, const cha
     }
 }
 
+static int external_value_bits(const p_vpi_value value, int width,
+                               char *bits, size_t capacity) {
+    if (!value || !bits || width <= 0 || (size_t)width + 1 > capacity) return 0;
+    if (value->format == vpiBinStrVal && value->value.str &&
+        strlen(value->value.str) == (size_t)width &&
+        value->value.str[strspn(value->value.str, "01xzXZ")] == '\0') {
+        memcpy(bits, value->value.str, (size_t)width + 1);
+        return 1;
+    }
+    if (value->format != vpiIntVal || width > 32) return 0;
+    const uint32_t integer = (uint32_t)value->value.integer;
+    for (int offset = 0; offset < width; ++offset)
+        bits[offset] = ((integer >> (width - offset - 1)) & 1U) ? '1' : '0';
+    bits[width] = '\0';
+    return 1;
+}
+
 void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
                                           p_vpi_time delay, PLI_INT32 flags) {
     (void)delay;
@@ -1405,15 +1422,16 @@ void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
         return;
     }
     const struct Watch *watch = external_watch(object);
-    if (!watch || !value || value->format != vpiBinStrVal || !value->value.str ||
-        strlen(value->value.str) != (size_t)watch->width ||
-        value->value.str[strspn(value->value.str, "01xzXZ")] != '\0' ||
-        pending_external_write_count == MAX_PENDING_EXTERNAL_WRITES)
+    if (!watch || pending_external_write_count == MAX_PENDING_EXTERNAL_WRITES)
         return;
     struct PendingExternalWrite *pending =
         &pending_external_writes[pending_external_write_count++];
     pending->watch = watch;
-    memcpy(pending->value, value->value.str, (size_t)watch->width + 1);
+    if (!external_value_bits(value, watch->width, pending->value,
+                             sizeof(pending->value))) {
+        --pending_external_write_count;
+        return;
+    }
 }
 
 static char sampled_values[MAX_WATCHES][MAX_PACKED_WIDTH + 1];
