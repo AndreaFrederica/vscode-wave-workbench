@@ -10189,5 +10189,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1169
 
 - [x] **桌面 Assertion 状态筛选。** Assertion Attempts 入口新增 All、normalized result、native status 及二者组合筛选。筛选后的 property 摘要和逐 attempt 详情沿用后台同一条过滤语义。
-- [x] **回归。** 类型检查、构建和 6 项 assertion summary 测试通过。
+- [x] **回归。** 类型检查、构建和 6 项 assertion summary 测试通过。随后全量 `npm test` 通过 340 项、失败 0 项、跳过 736 项，共 1076 项。
 - [ ] **原生字段边界。** 桌面筛选仍只能使用 FSDB/NPI 实际返回的 path/status/time，property 表达式、子序列和局部变量继续保持未知。
