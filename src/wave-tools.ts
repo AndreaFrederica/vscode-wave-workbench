@@ -456,7 +456,7 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_assertion_summary",
-    "Summarize assertion attempts by property path, including normalized and native result statuses, physical time range, records, and native coverage.",
+    "Summarize assertion attempts by property path and return each available attempt detail, including normalized and native result statuses, physical time range, subsequences, local variables, records, and native coverage.",
     {
       path: { type: "string" },
       scale: { type: "string" },

@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { mkdtemp, rm, writeFile } = require("node:fs/promises");
 const { join } = require("node:path");
-const { summarizeAssertionAttempts } = require("../dist/verification-assertion-summary");
+const { assertionAttemptDetails, assertionSummaryTool, summarizeAssertionAttempts } = require("../dist/verification-assertion-summary");
 const { readVerificationEvents } = require("../dist/verification-events");
 
 test("assertion attempt summary groups paths and preserves result counts and records", () => {
@@ -80,4 +80,39 @@ test("structured assertion metadata rejects oversized or non-scalar details", as
   const recording = await readVerificationEvents(file, {}, AbortSignal.timeout(1000));
   assert.equal(recording.events.length, 0);
   assert.equal(recording.invalid, 1);
+});
+
+test("assertion attempt details are available to background consumers", () => {
+  const details = assertionAttemptDetails([
+    {
+      kind: "assertion", path: "tb.check", result: "fail", nativeStatus: "failure",
+      attempt: "fsdb:4", tick: "10", endTick: "12", record: 4,
+      subsequences: ["request"], localVariables: { expected: "1" },
+      offendingExpressions: ["ready"],
+    },
+    { kind: "log", path: "tb.log", record: 5 },
+  ]);
+  assert.deepEqual(details, [{
+    path: "tb.check", attempt: "fsdb:4", result: "fail", nativeStatus: "failure",
+    tick: "10", endTick: "12", record: 4,
+    subsequences: ["request"], localVariables: { expected: "1" },
+    offendingExpressions: ["ready"],
+  }]);
+});
+
+test("assertion summary tool returns aggregate and per-attempt details", async (t) => {
+  const directory = await mkdtemp("wave-assertion-tool-");
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "assertions.jsonl");
+  await writeFile(file, JSON.stringify({
+    kind: "assertion", path: "tb.check", result: "accepted", nativeStatus: "accepted",
+    attempt: "1", tick: "1", endTick: "2", record: 1,
+    subsequences: ["request"], localVariables: { expected: "1" },
+  }));
+  const result = await assertionSummaryTool(directory, { path: "assertions.jsonl" }, AbortSignal.timeout(1000), () => {
+    throw new Error("FSDB backend should not be used for JSONL input");
+  });
+  assert.equal(result.summaries[0].results.accepted, 1);
+  assert.deepEqual(result.attempts[0].subsequences, ["request"]);
+  assert.deepEqual(result.attempts[0].localVariables, { expected: "1" });
 });

@@ -14,6 +14,38 @@ export type AssertionAttemptSummary = {
   records: number[];
 };
 
+export type AssertionAttemptDetail = {
+  path: string;
+  attempt?: string;
+  result?: VerificationEvent["result"];
+  nativeStatus?: string;
+  tick?: string;
+  endTick?: string;
+  nativeTime?: VerificationEvent["nativeTime"];
+  record: number;
+  subsequences?: string[];
+  localVariables?: VerificationEvent["localVariables"];
+  offendingExpressions?: string[];
+};
+
+export function assertionAttemptDetails(events: readonly VerificationEvent[]) {
+  return events
+    .filter((event) => event.kind === "assertion")
+    .map((event): AssertionAttemptDetail => ({
+      path: event.path,
+      ...(event.attempt === undefined ? {} : { attempt: event.attempt }),
+      ...(event.result === undefined ? {} : { result: event.result }),
+      ...(event.nativeStatus === undefined ? {} : { nativeStatus: event.nativeStatus }),
+      ...(event.tick === undefined ? {} : { tick: event.tick }),
+      ...(event.endTick === undefined ? {} : { endTick: event.endTick }),
+      ...(event.nativeTime === undefined ? {} : { nativeTime: event.nativeTime }),
+      record: event.record,
+      ...(event.subsequences === undefined ? {} : { subsequences: event.subsequences }),
+      ...(event.localVariables === undefined ? {} : { localVariables: event.localVariables }),
+      ...(event.offendingExpressions === undefined ? {} : { offendingExpressions: event.offendingExpressions }),
+    }));
+}
+
 function eventTime(event: VerificationEvent) {
   if (event.nativeTime) {
     const tick = event.nativeTime.end ?? event.nativeTime.start;
@@ -65,6 +97,7 @@ export async function assertionSummaryTool(
   return {
     filename: recording.filename,
     summaries: summarizeAssertionAttempts(recording.events),
+    attempts: assertionAttemptDetails(recording.events),
     coverage: recording.coverage,
     truncated: recording.truncated,
     invalid: recording.invalid,

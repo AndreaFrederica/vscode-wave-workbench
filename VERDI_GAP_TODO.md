@@ -10131,3 +10131,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **结构化 SVA 子序列和局部变量。** `VerificationEvent` 接受有限大小的 `subsequences` 和标量 `localVariables`，保留 property attempt 的阶段名称及采样值。Assertion Attempts 和普通验证时间轴显示这两类详情，非法嵌套对象和超限记录会标记为 invalid。
 - [x] **输入回归。** 新增有效 metadata、`accepted`/`disabled`/`incomplete`/`no-match` 组合以及非法局部变量记录测试。类型检查、构建、断言汇总和日志追踪定向测试通过。随后全量 `npm test` 通过 336 项、失败 0 项、跳过 736 项，共 1072 项。
 - [ ] **原生数据库边界。** 本机 Verdi FSDB/NPI 的 assertion callback 仍只返回 path、status、start 和 end，尚未取得可供该字段映射的原生子序列或局部变量数据。
+
+### 长期对齐批次 1160
+
+- [x] **后台断言详情。** `wave_assertion_summary` 现在同时返回按 property 聚合的 `summaries` 和逐 attempt 的 `attempts`。结构化记录中的子序列、标量局部变量、offending expressions、normalized/native status、时间和记录号可由 MCP/前台调用者读取。
+- [x] **入口回归。** 断言汇总工具使用临时 JSONL 实测返回聚合和逐 attempt metadata，类型检查、构建及 6 项断言汇总测试通过。
+- [ ] **原生字段边界。** FSDB/NPI 没有提供的 property 子序列、局部变量及额外 accepted/disabled 原生属性仍保持省略，并在清单中作为仿真器能力限制。
