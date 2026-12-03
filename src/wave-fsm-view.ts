@@ -175,6 +175,7 @@ export function showStateGraph(
       button.transition-condition-edit { color:var(--vscode-descriptionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       button.transition-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       button.state-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
+      body.hide-active-annotation #current { visibility:hidden; }
       body.hide-transition-conditions .transition-condition-edit { visibility:hidden; }
       body.hide-transition-actions .transition-action-edit { visibility:hidden; }
       body.hide-state-actions .state-action-edit { visibility:hidden; }
@@ -182,6 +183,7 @@ export function showStateGraph(
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
+    <p><button type="button" id="toggle-annotation" aria-pressed="true">Hide active annotation</button> <button type="button" id="toggle-animation" aria-pressed="true">Disable state animation</button></p>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
@@ -207,6 +209,9 @@ export function showStateGraph(
       const toggleStateActions = document.getElementById("toggle-state-actions");
       const findState = document.getElementById("find-state");
       const findStateButton = document.getElementById("find-state-button");
+      const toggleAnnotation = document.getElementById("toggle-annotation");
+      const toggleAnimation = document.getElementById("toggle-animation");
+      const stateSteps = [...document.querySelectorAll("[data-state-step]")];
       const zoomIn = document.getElementById("zoom-in");
       const zoomOut = document.getElementById("zoom-out");
       const zoomAll = document.getElementById("zoom-all");
@@ -257,6 +262,29 @@ export function showStateGraph(
       }
       installToggle(toggleTransitionActions, "hide-transition-actions", "Show transition actions", "Hide transition actions");
       installToggle(toggleStateActions, "hide-state-actions", "Show state actions", "Hide state actions");
+      let annotationVisible = true;
+      let animationEnabled = true;
+      const updateAnnotation = () => {
+        document.body.classList.toggle("hide-active-annotation", !annotationVisible);
+        toggleAnnotation.textContent = annotationVisible ? "Hide active annotation" : "Show active annotation";
+        toggleAnnotation.setAttribute("aria-pressed", String(annotationVisible));
+      };
+      const updateAnimation = () => {
+        for (const button of stateSteps) button.disabled = !animationEnabled;
+        toggleAnimation.textContent = animationEnabled ? "Disable state animation" : "Enable state animation";
+        toggleAnimation.setAttribute("aria-pressed", String(animationEnabled));
+      };
+      toggleAnnotation?.addEventListener("click", () => {
+        annotationVisible = !annotationVisible;
+        updateAnnotation();
+        draw(annotationVisible ? ${JSON.stringify(result.current?.bits ?? null)} : null);
+      });
+      toggleAnimation?.addEventListener("click", () => {
+        animationEnabled = !animationEnabled;
+        updateAnimation();
+      });
+      updateAnnotation();
+      updateAnimation();
       findStateButton?.addEventListener("click", () => {
         const query = findState.value.trim().toLowerCase();
         if (!query) return;
@@ -429,6 +457,7 @@ export function showStateGraph(
           if (editor) editor.textContent = data.action ? data.action : "{action}";
           return;
         }
+        if (!annotationVisible) return;
         current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
         draw(data.bits);
       });
