@@ -4134,7 +4134,15 @@ export function registerWaveCommands(
           label: (candidate.result ?? candidate.nativeStatus ?? "unknown") + " · " +
             (candidate.endTick ?? candidate.tick ?? "Untimed"),
           description: candidate.attempt && "Attempt " + candidate.attempt,
-          detail: ["Record " + candidate.record, candidate.offendingExpressions?.join(" | ")].filter(Boolean).join(" · "),
+          detail: [
+            "Record " + candidate.record,
+            candidate.offendingExpressions?.join(" | "),
+            candidate.subsequences?.length && "Subsequences " + candidate.subsequences.join(", "),
+            candidate.localVariables &&
+              "Locals " + Object.entries(candidate.localVariables)
+                .map(([name, value]) => name + "=" + String(value))
+                .join(", "),
+          ].filter(Boolean).join(" · "),
           event: candidate,
         })), { title: selected.summary.path + " · Assertion attempts", matchOnDetail: true }))?.event;
       } else event = uvm ? await pickUvmHistoryEvent(viewer, events, "Recorded UVM history", coverageNotes,
@@ -4159,6 +4167,12 @@ export function registerWaveCommands(
               .join(", "),
             event.nativeTime && event.nativeTime.start + " → " +
               (event.nativeTime.end ?? "Open") + " × " + event.nativeTime.scaleFs + " fs",
+            event.kind === "assertion" && event.subsequences?.length &&
+              "Subsequences " + event.subsequences.join(", "),
+            event.kind === "assertion" && event.localVariables &&
+              "Locals " + Object.entries(event.localVariables)
+                .map(([name, value]) => name + "=" + String(value))
+                .join(", "),
             "Record " + event.record,
           ]
             .filter(Boolean)

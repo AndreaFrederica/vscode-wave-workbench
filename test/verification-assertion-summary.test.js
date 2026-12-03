@@ -56,11 +56,28 @@ test("structured assertion input accepts incomplete, no-match and accepted resul
   await writeFile(file, [
     { kind: "assertion", path: "tb.check", result: "accepted", attempt: "1", tick: "1", endTick: "1" },
     { kind: "assertion", path: "tb.check", result: "disabled", attempt: "2", tick: "2", endTick: "2" },
-    { kind: "assertion", path: "tb.check", result: "incomplete", attempt: "3", tick: "3", endTick: "3" },
+    { kind: "assertion", path: "tb.check", result: "incomplete", attempt: "3", tick: "3", endTick: "3", subsequences: ["request", "response"], localVariables: { expected: "1", latency: 2, accepted: true, missing: null } },
     { kind: "assertion", path: "tb.check", result: "no-match", attempt: "4", tick: "4", endTick: "4" },
   ].map((event) => JSON.stringify(event)).join("\n"));
   const recording = await readVerificationEvents(file, {}, AbortSignal.timeout(1000));
   assert.deepEqual(recording.events.map(({ result }) => result), [
     "accepted", "disabled", "incomplete", "no-match",
   ]);
+  assert.deepEqual(recording.events[2].subsequences, ["request", "response"]);
+  assert.deepEqual(recording.events[2].localVariables, {
+    expected: "1", latency: 2, accepted: true, missing: null,
+  });
+});
+
+test("structured assertion metadata rejects oversized or non-scalar details", async (t) => {
+  const directory = await mkdtemp("wave-assertion-metadata-");
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "invalid.jsonl");
+  await writeFile(file, JSON.stringify({
+    kind: "assertion", path: "tb.check", result: "fail", attempt: "1", tick: "1", endTick: "1",
+    localVariables: { nested: { value: 1 } },
+  }));
+  const recording = await readVerificationEvents(file, {}, AbortSignal.timeout(1000));
+  assert.equal(recording.events.length, 0);
+  assert.equal(recording.invalid, 1);
 });

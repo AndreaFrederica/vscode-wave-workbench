@@ -58,6 +58,8 @@ export interface VerificationEvent {
   signals?: string[];
   component?: string;
   sequence?: string;
+  subsequences?: string[];
+  localVariables?: Record<string, string | number | boolean | null>;
   attributes?: Record<string, string | number | boolean | null>;
   record: number;
   nativeTime?: { start: string; end?: string; scaleFs: string };
@@ -133,6 +135,28 @@ function structured(value: unknown, record: number): VerificationEvent {
   ] as const)
     if (entry[key] !== undefined && typeof entry[key] !== "string")
       throw Error("Invalid verification event " + key + ".");
+  if (
+    entry.subsequences !== undefined &&
+    (!Array.isArray(entry.subsequences) ||
+      entry.subsequences.length > 64 ||
+      entry.subsequences.some(
+        (name) => typeof name !== "string" || !name || name.length > 4096,
+      ))
+  )
+    throw Error("Invalid verification event subsequences.");
+  if (
+    entry.localVariables !== undefined &&
+    (!entry.localVariables ||
+      typeof entry.localVariables !== "object" ||
+      Array.isArray(entry.localVariables) ||
+      Object.keys(entry.localVariables).length > 64 ||
+      Object.entries(entry.localVariables).some(
+        ([name, value]) =>
+          !name || name.length > 4096 ||
+          (value !== null && !["string", "number", "boolean"].includes(typeof value)),
+      ))
+  )
+    throw Error("Invalid verification event local variables.");
   if (
     entry.source !== undefined &&
     (!entry.source ||

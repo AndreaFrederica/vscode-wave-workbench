@@ -10125,3 +10125,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [ ] **剩余原生字段。** Verdi FSDB 当前接口仍未暴露 property 子序列、局部变量及 accepted/disabled 的额外原生字段，结构化输入已可保留这些独立状态。
 
 证据为本次工作树的 `npm run typecheck`、`npm run build`、`node --test test/verification-assertion-summary.test.js` 和 `node --test test/wave-compare.test.js` 输出。
+
+### 长期对齐批次 1159
+
+- [x] **结构化 SVA 子序列和局部变量。** `VerificationEvent` 接受有限大小的 `subsequences` 和标量 `localVariables`，保留 property attempt 的阶段名称及采样值。Assertion Attempts 和普通验证时间轴显示这两类详情，非法嵌套对象和超限记录会标记为 invalid。
+- [x] **输入回归。** 新增有效 metadata、`accepted`/`disabled`/`incomplete`/`no-match` 组合以及非法局部变量记录测试。类型检查、构建、断言汇总和日志追踪定向测试通过。
+- [ ] **原生数据库边界。** 本机 Verdi FSDB/NPI 的 assertion callback 仍只返回 path、status、start 和 end，尚未取得可供该字段映射的原生子序列或局部变量数据。
+
