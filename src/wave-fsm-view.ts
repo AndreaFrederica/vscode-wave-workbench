@@ -71,6 +71,13 @@ export function showStateGraph(
           buttons +
           " " +
           state(edge.to) +
+          (edge.label
+            ? ' <button type="button" class="transition-edit" data-transition="' +
+              escape(edge.from.bits + ">" + edge.to.bits) +
+              '" title="Edit transition label">[' + escape(edge.label) + "]</button>"
+            : ' <button type="button" class="transition-edit" data-transition="' +
+              escape(edge.from.bits + ">" + edge.to.bits) +
+              '" title="Edit transition label">[edit]</button>') +
           (edge.occurrencesTruncated ? " <small>(more occurrences omitted)</small>" : "") +
           "</li>"
         );
@@ -144,6 +151,7 @@ export function showStateGraph(
       span.active { color:var(--vscode-badge-foreground); background:var(--vscode-badge-background); }
       button { font:inherit; cursor:pointer; padding:.3rem .45rem; color:var(--vscode-button-secondaryForeground); background:var(--vscode-button-secondaryBackground); border:0; }
       button.state-edit { color:var(--vscode-textLink-foreground); background:transparent; text-align:left; }
+      button.transition-edit { color:var(--vscode-textLink-foreground); background:transparent; }
       #diagram-scroll { max-width:100%; overflow:auto; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
@@ -261,6 +269,11 @@ export function showStateGraph(
           host.postMessage({rename});
           return;
         }
+        const transition = event.target.closest("[data-transition]")?.dataset.transition;
+        if (transition !== undefined) {
+          host.postMessage({transition});
+          return;
+        }
         const tick = event.target.closest("button")?.dataset.tick;
         if (tick !== undefined) host.postMessage({tick});
       });
@@ -273,6 +286,11 @@ export function showStateGraph(
           const entry = diagram?.states?.find(state => state.bits === data.rename);
           if (entry) entry.label = data.label;
           draw(data.bits);
+          return;
+        }
+        if (data.transition) {
+          const editor = document.querySelector('[data-transition="' + data.transition + '"]');
+          if (editor) editor.textContent = data.label ? "[" + data.label + "]" : "[edit]";
           return;
         }
         current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
@@ -319,7 +337,7 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition }) => {
     if (typeof rename === "string") {
       if (!names.has(rename) || viewer.disposed) return;
       const current = names.get(rename)!;
@@ -344,6 +362,36 @@ export function showStateGraph(
       viewer.document.dirty = true;
       names.set(rename, label.trim());
       await panel.webview.postMessage({ rename, label: label.trim() });
+      return;
+    }
+    if (typeof transition === "string") {
+      if (!/^[01xz]+>[01xz]+$/i.test(transition) || viewer.disposed) return;
+      const existing = viewer.document.fsmViews?.find((entry) => entry.signal === result.signal);
+      const current = existing?.transitionLabels?.[transition] ?? "";
+      const label = await code.window.showInputBox({
+        title: "Edit nState transition label",
+        prompt: "Leave empty to clear the label for " + transition + ".",
+        value: current,
+        validateInput: (value) =>
+          value.length > 256 || /[\x00-\x1f]/.test(value)
+            ? "Enter at most 256 characters on one line."
+            : undefined,
+      });
+      if (label === undefined || viewer.disposed) return;
+      const transitionLabels = { ...(existing?.transitionLabels ?? {}) };
+      if (label.trim()) transitionLabels[transition] = label.trim();
+      else delete transitionLabels[transition];
+      viewer.document.fsmViews = [
+        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
+        {
+          signal: result.signal,
+          states: existing?.states ?? result.states,
+          sequence: existing?.sequence ?? [],
+          ...(Object.keys(transitionLabels).length && { transitionLabels }),
+        },
+      ];
+      viewer.document.dirty = true;
+      await panel.webview.postMessage({ transition, label: label.trim() });
       return;
     }
     if (!allowed.has(tick) || viewer.disposed) return;

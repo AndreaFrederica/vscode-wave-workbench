@@ -139,6 +139,13 @@ export async function inspectStateMachine(
       throw Error("State name is missing or ambiguous: " + item);
     return matches[0][0];
   });
+  const transitionLabels = args.transitionLabels as Record<string, unknown> | undefined;
+  if (transitionLabels !== undefined &&
+      (!transitionLabels || typeof transitionLabels !== "object" || Array.isArray(transitionLabels) ||
+        Object.keys(transitionLabels).length > 512 ||
+        Object.entries(transitionLabels).some(([key, label]) =>
+          !/^[01xz]+>[01xz]+$/i.test(key) || typeof label !== "string" || !label || label.length > 256)))
+    throw Error("Use four-state transition keys and labels of at most 256 characters.");
   const transitions = new Map<
     string,
     { from: string; to: string; occurrence: string; occurrences: string[]; count: number; occurrencesTruncated?: boolean }
@@ -218,6 +225,9 @@ export async function inspectStateMachine(
       ...edge,
       from: describe(edge.from),
       to: describe(edge.to),
+      label: typeof transitionLabels?.[edge.from + ">" + edge.to] === "string"
+        ? transitionLabels[edge.from + ">" + edge.to] as string
+        : undefined,
     })),
     matches,
     truncated,

@@ -60,6 +60,7 @@ export interface FsmView {
   signal: string;
   states: Record<string, string>;
   sequence: string[];
+  transitionLabels?: Record<string, string>;
 }
 
 export function designSnapshot(viewer: Viewer): DesignView | undefined {
@@ -224,7 +225,15 @@ function readFsmViews(value: unknown): FsmView[] | undefined {
       throw Error("Invalid FSM project state table.");
     if (item.sequence.some((state) => typeof state !== "string" || !state || state.length > 160))
       throw Error("Invalid FSM project state sequence.");
-    result.push({ signal: item.signal, states: Object.fromEntries(states), sequence: [...item.sequence] });
+    const transitionLabels = item.transitionLabels;
+    if (transitionLabels !== undefined &&
+        (!transitionLabels || typeof transitionLabels !== "object" || Array.isArray(transitionLabels) ||
+          Object.keys(transitionLabels).length > 512 ||
+          Object.entries(transitionLabels).some(([key, label]) =>
+            !/^[01xz]+>[01xz]+$/i.test(key) || typeof label !== "string" || !label || label.length > 256)))
+      throw Error("Invalid FSM transition labels.");
+    result.push({ signal: item.signal, states: Object.fromEntries(states), sequence: [...item.sequence],
+      ...(transitionLabels && { transitionLabels: Object.fromEntries(Object.entries(transitionLabels)) }) });
     seen.add(item.signal);
   }
   return result;

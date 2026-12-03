@@ -623,6 +623,7 @@ async function main(workspace: string) {
               ...args,
               states: args.states ?? saved.states,
               sequence: args.sequence ?? saved.sequence,
+              transitionLabels: args.transitionLabels ?? saved.transitionLabels,
             }
           : args,
         signal,
