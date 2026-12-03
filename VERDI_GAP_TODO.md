@@ -10345,3 +10345,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **回退误判收紧。** 只有 VIDE 错误文本明确提到 `external_system_calls` 时才触发兼容重试。其他未知字段、源文件错误或没有该字段的 manifest 都保持原错误路径。
 - [x] **回归。** 配置测试新增 `other_field` 未知字段反例，确保兼容回退不会隐藏无关 manifest 错误。
 - [ ] **原版边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义和完整 Trace X 图形导出仍需分别对照。
+
+### 长期对齐批次 1195
+
+- [x] **Verdi FSDB 可重复回归。** 新增可选 `WAVE_TEST_WILDCARD_FSDB` MCP 测试，打开 native-fsdb、附加 VCS KDB、搜索 wildcard interface 信号，并验证 `result[0]` 到 `link.data[4]` 的按位绑定和 partial coverage。
+- [x] **实测夹具。** 使用本机 VCS/Verdi T-2022.06-SP2 生成的 `/tmp/wave-wildcard-fsdb-LEvW` 夹具运行，测试通过。
+- [ ] **原版边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义和完整 Trace X 图形导出仍需分别对照。

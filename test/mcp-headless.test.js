@@ -62,6 +62,28 @@ test("standalone MCP traces a wildcard modport bit to its packed source", {
   assert.equal(result.staticCoverage.status, "partial");
   assert(result.staticCoverage.stops.some(stop => stop.reason === "unresolvedHierarchicalWrite"));
 });
+const wildcardFsdbFixture = process.env.WAVE_TEST_WILDCARD_FSDB;
+test("standalone MCP traces wildcard modport bits through Verdi FSDB", {
+  skip: !wildcardFsdbFixture,
+}, () => {
+  const workspace = path.resolve(wildcardFsdbFixture);
+  const waveform = path.join(workspace, "wildcard.fsdb");
+  const [opened, , , result] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform, backend: "verdi" }],
+    ["wave_design_attach", { waveform, path: path.join(workspace, "simv.daidir") }],
+    ["wave_search", { waveform, query: "wildcard_tb.link.data" }],
+    ["wave_trace_context", {
+      waveform,
+      signal: "wildcard_tb.result[0]",
+      tick: "2",
+      historyStart: "0",
+    }],
+  ]);
+  assert.equal(opened.backend, "native-fsdb");
+  assert.equal(result.context.waveformBindings["2:4"], "wildcard_tb.link.data[4]");
+  assert.equal(result.context.vcsFsdb, true);
+  assert.equal(result.staticCoverage.status, "partial");
+});
 for (const [suffix, intermediateXmrFixture] of [
   ["", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE],
   [" via an included macro", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE_MACRO],
