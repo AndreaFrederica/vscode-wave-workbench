@@ -9,7 +9,7 @@ import { analyzeFsm, detectFsmStateDelay, findFsmClockSignal, findFsmSample, fin
 import { findExactSignal, findSignal } from "./signal-lookup";
 import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
 import { accumulateFsmReports, type FsmAnalysisReport } from "./wave-fsm-report";
-import type { FsmView } from "./project";
+import { readFsmPartialViews, type FsmView } from "./project";
 import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
 import type { ReportError } from "./wave-extension-types";
@@ -23,6 +23,7 @@ export function showStateGraph(
   report: ReportError,
   queryRtl?: FsmRtlQuery,
   initialSubset?: string[],
+  partialName?: string,
 ) {
   let transfer = fsmTransfers.get(viewer);
   if (!transfer) {
@@ -177,7 +178,7 @@ export function showStateGraph(
       : undefined;
   const panel = code.window.createWebviewPanel(
     "waveWorkbench.stateGraph",
-    initialSubset ? "Partial FSM · " + result.signal : result.signal,
+    initialSubset ? "Partial FSM · " + (partialName ? partialName + " · " : "") + result.signal : result.signal,
     code.ViewColumn.Beside,
     {
       enableScripts: true,
@@ -265,12 +266,14 @@ export function showStateGraph(
       <button type="button" id="last-view" aria-keyshortcuts="L">Last View</button>
       <button type="button" id="toggle-junctions" aria-pressed="false">Junction</button>
       <button type="button" id="duplicate-fsm">Duplicate Window</button>
+      <button type="button" id="saved-partial-views">Saved Partial FSMs</button>
       <button type="button" id="copy-fsm-states" aria-keyshortcuts="Control+C Meta+C" disabled>Copy States</button>
       ${initialSubset ? '<button type="button" id="paste-fsm-states" aria-keyshortcuts="Control+V Meta+V">Paste States</button>' : ""}
       ${initialSubset ? "" : '<button type="button" id="partial-fsm" disabled>Partial FSM</button>'}
     </p>
     <p id="fsm-transfer-status" role="status" hidden></p>
     ${initialSubset ? `<p role="group" aria-label="Partial FSM controls">
+      <button type="button" id="save-partial-view">Save Partial FSM</button>
       <button type="button" id="add-partial-states">Add States</button>
       <button type="button" id="cut-partial-states" disabled>Cut Selected States</button>
       <button type="button" data-expand-states="next" disabled>Next States</button>
@@ -777,6 +780,7 @@ export function showStateGraph(
       let members = ${initialSubset ? "new Set(" + JSON.stringify(initialSubset).replace(/</g, "\\u003c") + ")" : "undefined"};
       const history = [];
       const partialButton = document.getElementById("partial-fsm");
+      const savePartialButton = document.getElementById("save-partial-view");
       const copyStatesButton = document.getElementById("copy-fsm-states");
       const pasteStatesButton = document.getElementById("paste-fsm-states");
       const transferStatus = document.getElementById("fsm-transfer-status");
@@ -939,6 +943,7 @@ export function showStateGraph(
           row.hidden = !members.has(row.dataset.from) || !members.has(row.dataset.to);
         document.getElementById("partial-members").textContent = members.size + " of " + fullNodes.length + " states";
         undoButton.disabled = history.length === 0;
+        savePartialButton.disabled = members.size === 0;
         layoutNodes();
         updateSelection();
       }
@@ -961,6 +966,9 @@ export function showStateGraph(
         changeSubset(new Set([...members, ...adjacent]), adjacent);
       }
       partialButton?.addEventListener("click", () => host.postMessage({openPartial: [...selected]}));
+      savePartialButton?.addEventListener("click", () => host.postMessage({savePartial:[...members]}));
+      document.getElementById("saved-partial-views")?.addEventListener("click", () =>
+        host.postMessage({managePartial:true}));
       copyStatesButton?.addEventListener("click", () => host.postMessage({copyFsmStates: [...selected]}));
       pasteStatesButton?.addEventListener("click", () => host.postMessage({pasteFsmStates: true}));
       document.getElementById("duplicate-fsm")?.addEventListener("click", () =>
@@ -1766,7 +1774,71 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, fsmAnalysis, analysisTick, openPartial, duplicateFsm, pickPartialStates, copyFsmStates, pasteFsmStates }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, fsmAnalysis, analysisTick, openPartial, duplicateFsm, pickPartialStates, copyFsmStates, pasteFsmStates, savePartial, managePartial }) => {
+    if (initialSubset && Array.isArray(savePartial)) {
+      if (controller.signal.aborted || viewer.disposed) return;
+      try {
+        const members = new Set(savePartial);
+        const states = diagramStates.filter(bits => members.has(bits));
+        if (!states.length) return;
+        const input = await code.window.showInputBox({ title: "Save Partial FSM", prompt: "Enter a view name", value: partialName,
+          validateInput: value => !value.trim() || value.trim().length > 160 || /[\x00-\x1f]/.test(value)
+            ? "Enter a name of up to 160 characters." : undefined });
+        if (input === undefined || controller.signal.aborted || viewer.disposed) return;
+        const name = input.trim();
+        const partialViews = readFsmPartialViews([
+          ...(settings()?.partialViews ?? []).filter(entry => entry.name !== name),
+          {name, states, ...(rtl && {rtl: true})},
+        ]);
+        saveSettings({partialViews});
+        partialName = name;
+        panel.title = "Partial FSM · " + name + " · " + result.signal;
+        await panel.webview.postMessage({fsmTransferStatus: "Saved " + name + " in the waveform project"});
+      } catch (error) { if (!controller.signal.aborted) report(error); }
+      return;
+    }
+    if (managePartial === true && diagram && !viewer.disposed) {
+      try {
+        const entries = settings()?.partialViews ?? [];
+        if (!entries.length) {
+          await panel.webview.postMessage({fsmTransferStatus: "No saved Partial FSMs for this signal"});
+          return;
+        }
+        const items = entries.map(entry => ({label: entry.name, description: entry.states.length + " states", entry}));
+        const picked = await code.window.showQuickPick(
+          [...items, {label: "Delete a saved view…", entry: undefined}], {title: "Saved Partial FSMs"},
+        );
+        if (!picked || controller.signal.aborted || viewer.disposed) return;
+        if (!picked.entry) {
+          const remove = await code.window.showQuickPick(items, {title: "Delete a saved Partial FSM"});
+          if (remove && !controller.signal.aborted && !viewer.disposed) saveSettings({
+            partialViews: settings()?.partialViews?.filter(entry => entry.name !== remove.entry.name),
+          });
+          return;
+        }
+        const {name, states, rtl: restoreRtl} = picked.entry;
+        let evidence = rtl;
+        let notice = restoreRtl && !evidence && !queryRtl ? "RTL evidence is unavailable for " + name : "";
+        if (restoreRtl && !evidence && queryRtl) {
+          const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+          try {
+            const signal = recorded ? await stateSignal() : undefined;
+            evidence = await inspectFsmRtl(queryRtl, signal?.width, settings()?.states ?? result.states, operation);
+          } catch (error) {
+            notice = "Could not reload RTL for " + name + " · " + (error instanceof Error ? error.message : String(error));
+          }
+        }
+        if (controller.signal.aborted || viewer.disposed) return;
+        const available = new Set([...diagramStates, ...Object.keys(evidence?.states ?? {})]);
+        const subset = states.filter(bits => available.has(bits));
+        if (subset.length !== states.length)
+          notice += (notice ? " · " : "") + "Available states in " + name + " · " + subset.length + " of " + states.length;
+        await panel.webview.postMessage({fsmTransferStatus: notice});
+        if (subset.length) showStateGraph(code, viewer, { ...result, states: { ...result.states, ...settings()?.states },
+          clock, sequences, rtl: evidence }, report, queryRtl, subset, name);
+      } catch (error) { if (!controller.signal.aborted) report(error); }
+      return;
+    }
     if (Array.isArray(copyFsmStates)) {
       if (!diagram || viewer.disposed) return;
       const selection = new Set(copyFsmStates);

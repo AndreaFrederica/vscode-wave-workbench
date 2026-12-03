@@ -2250,6 +2250,7 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
 test('nState searches across pages and expands a boundary transition in Partial FSM', async ({page}) => {
   const {inspectStateMachine} = require('../dist/wave-fsm');
   const {showStateGraph} = require('../dist/wave-fsm-view');
+  const {saveWaveProject, readWaveProject} = require('../dist/project');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wave-large-fsm-'));
   const recording = process.env.WAVE_TEST_LARGE_FSM ?? path.join(directory, 'large.vcd');
   const encoding = value => value.toString(2).padStart(9, '0');
@@ -2269,8 +2270,13 @@ test('nState searches across pages and expands a boundary transition in Partial 
       ui: async (_action, {time}) => { viewer.rtlCursor = {tick: time}; }};
     const result = await inspectStateMachine(viewer, {signal: 'large_fsm.state'}, AbortSignal.timeout(5000));
     const code = {ViewColumn: {}, window: {
-      createWebviewPanel: () => {
-        const panel = {visible: true, onDidDispose: callback => {panel.dispose = callback;},
+      showInputBox: async options => {
+        expect(options.validateInput('Return to idle')).toBeUndefined();
+        return 'Return to idle';
+      },
+      showQuickPick: async items => items.find(item => item.label === 'Return to idle'),
+      createWebviewPanel: (_type, title) => {
+        const panel = {title, visible: true, onDidDispose: callback => {panel.dispose = callback;},
           webview: {onDidReceiveMessage: callback => {panel.receive = callback; return {dispose() {}};},
             postMessage: async () => true}};
         panels.push(panel);
@@ -2319,6 +2325,21 @@ test('nState searches across pages and expands a boundary transition in Partial 
     await crossPage.getByRole('button', {name: 'Open in Partial FSM', exact: true}).click();
     await expect.poll(() => panels.length).toBe(3);
     await page.goto('http://wave.test/fsm/2');
+    await expect(page.locator('#partial-members')).toHaveText('2 of 300 states');
+    await expect(page.locator('li[data-from="' + encoding(299) + '"] [data-tick="300"]')).toBeVisible();
+    await page.getByRole('button', {name: 'Save Partial FSM', exact: true}).click();
+    await expect.poll(() => viewer.document.fsmViews?.[0]?.partialViews).toEqual([
+      {name: 'Return to idle', states: [encoding(0), encoding(299)]},
+    ]);
+    const project = path.join(directory, 'saved.waveproj');
+    await saveWaveProject(project, recording, {chosen: []}, ...Array(8).fill(undefined), viewer.document.fsmViews);
+    const reopened = await readWaveProject(project);
+    showStateGraph(code, {...viewer, document: {fsmViews: reopened.fsmViews}}, result, error => errors.push(String(error)));
+    await page.goto('http://wave.test/fsm/3');
+    await page.getByRole('button', {name: 'Saved Partial FSMs', exact: true}).click();
+    await expect.poll(() => panels.length).toBe(5);
+    expect(panels[4].title).toBe('Partial FSM · Return to idle · large_fsm.state');
+    await page.goto('http://wave.test/fsm/4');
     await expect(page.locator('#partial-members')).toHaveText('2 of 300 states');
     await expect(page.locator('li[data-from="' + encoding(299) + '"] [data-tick="300"]')).toBeVisible();
     expect(errors).toEqual([]);

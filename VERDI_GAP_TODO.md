@@ -10812,6 +10812,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **双仿真器验收。** 用 300 编码夹具的 VCS FSDB 和 Verilator VCD 验证切换到另一端所在页、选择 300 ns 的录波跳转和打开包含两个端点的局部图。原版 Verdi 的状态值对照沿用批次 1273 的 `verdi-state.txt`。本次证据见 `/tmp/ww-nstate-1274.CxfYPZ/vcs-ui.log` 和 `verilator-ui.log`。
 - [x] **集中回归。** Chromium 三项通过，Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。
 
+### 长期对齐批次 1275
+
+- [x] **保存和恢复 Partial FSM。** 可为局部图命名并保存到 `.waveproj`，从同一信号的 Saved Partial FSMs 菜单重新打开或删除。文件保存状态编码与是否需要重新加载 RTL。打开时用当前录波和 RTL 重建边，源数据缺失时提示可恢复的范围。
+- [x] **集中回归。** Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。
+- [x] **双仿真器验收。** 在 300 编码夹具中保存 299 → 0 的局部图，写入并重新读取 `.waveproj` 后再次打开。VCS FSDB 和 Verilator VCD 均恢复两端状态及 300 ns 转移入口。验收日志见 `/tmp/ww-nstate-1275.YIeuqU/vcs-ui.log` 与 `verilator-ui.log`。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -57,6 +57,12 @@ export interface DesignView {
   includeOther: boolean;
 }
 
+export interface FsmPartialView {
+  name: string;
+  states: string[];
+  rtl?: boolean;
+}
+
 export interface FsmView {
   signal: string;
   states: Record<string, string>;
@@ -67,6 +73,7 @@ export interface FsmView {
   transitionConditions?: Record<string, string>;
   transitionActions?: Record<string, string>;
   stateActions?: Record<string, string>;
+  partialViews?: FsmPartialView[];
 }
 
 export function designSnapshot(viewer: Viewer): DesignView | undefined {
@@ -211,6 +218,28 @@ export async function readWaveProject(filename: string) {
   };
 }
 
+export function readFsmPartialViews(value: unknown): FsmPartialView[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 64) throw Error("Invalid saved Partial FSM views.");
+  const names = new Set<string>();
+  return value.map(item => {
+    if (!item || typeof item.name !== "string" || !item.name.trim() || item.name.length > 160 ||
+        /[\x00-\x1f]/.test(item.name) || names.has(item.name) ||
+        !Array.isArray(item.states) || !item.states.length || item.states.length > 16384 ||
+        (item.rtl !== undefined && typeof item.rtl !== "boolean"))
+      throw Error("Invalid saved Partial FSM view.");
+    const states = new Set<string>();
+    for (const bits of item.states) {
+      if (typeof bits !== "string" || bits.length > 256 || !/^[01xz]+$/.test(bits) ||
+          bits.length !== item.states[0].length || states.has(bits))
+        throw Error("Invalid saved Partial FSM state encoding.");
+      states.add(bits);
+    }
+    names.add(item.name);
+    return {name: item.name, states: [...states], ...(item.rtl && {rtl: true})};
+  });
+}
+
 function readFsmViews(value: unknown): FsmView[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > 64)
@@ -264,8 +293,9 @@ function readFsmViews(value: unknown): FsmView[] | undefined {
       throw Error("Invalid FSM state actions.");
     const clock = readFsmClock(item.clock);
     const sequences = readFsmSequences(item.sequences);
+    const partialViews = readFsmPartialViews(item.partialViews);
     result.push({ signal: item.signal, states: Object.fromEntries(states), sequence: [...item.sequence],
-      ...(clock && { clock }), ...(sequences && { sequences }),
+      ...(clock && { clock }), ...(sequences && { sequences }), ...(partialViews && { partialViews }),
       ...(transitionLabels && { transitionLabels: Object.fromEntries(Object.entries(transitionLabels)) }),
       ...(transitionConditions && { transitionConditions: Object.fromEntries(Object.entries(transitionConditions)) }),
       ...(transitionActions && { transitionActions: Object.fromEntries(Object.entries(transitionActions)) }),
