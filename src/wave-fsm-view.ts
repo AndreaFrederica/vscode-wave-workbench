@@ -139,10 +139,10 @@ export function showStateGraph(
             bits,
             label: names.get(bits)!,
           })),
-          edges: result.transitions.map(({ from, to, occurrence }) => ({
+          edges: result.transitions.map(({ from, to, occurrence, occurrences }) => ({
             from: diagramStates.indexOf(from.bits),
             to: diagramStates.indexOf(to.bits),
-            tick: occurrence,
+            ticks: occurrences ?? [occurrence],
           })),
         }
       : undefined;
@@ -177,17 +177,16 @@ export function showStateGraph(
       button.state-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       body.hide-active-annotation #current { visibility:hidden; }
       body.large-nstate-font { font-size:1.2em; }
-      body.large-nstate-font canvas { image-rendering:auto; }
+      span.found { outline:2px solid var(--vscode-focusBorder); }
       body.hide-transition-conditions .transition-condition-edit { visibility:hidden; }
       body.hide-transition-actions .transition-action-edit { visibility:hidden; }
       body.hide-state-actions .state-action-edit { visibility:hidden; }
-      #diagram-scroll { max-width:100%; overflow:auto; }
+      #diagram-scroll { max-width:100%; height:clamp(200px, 55vh, 720px); overflow:auto; overscroll-behavior:contain; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
     <p><button type="button" id="toggle-annotation" aria-pressed="true">Hide active annotation</button> <button type="button" id="toggle-animation" aria-pressed="true">Disable state animation</button></p>
     <p><button type="button" id="toggle-large-font" aria-pressed="false">Large Font</button></p>
-    <p><button type="button" id="toggle-junctions" aria-pressed="false">Junction</button> <button type="button" id="fit-select-set">Fit Select Set</button></p>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
@@ -195,8 +194,18 @@ export function showStateGraph(
     <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
     <p><button type="button" id="toggle-transition-actions" aria-pressed="true">Hide transition actions</button></p>
     <p><button type="button" id="toggle-state-actions" aria-pressed="true">Hide state actions</button></p>
-    <p id="diagram-tools">Diagram <button type="button" id="zoom-in">Zoom In</button> <button type="button" id="zoom-out">Zoom Out</button> <button type="button" id="zoom-all">Zoom All</button></p>
-    ${diagram ? '<div id="diagram-scroll"><canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas></div>' : ""}
+    ${diagram ? `<p id="diagram-tools" role="group" aria-label="Diagram controls">
+      <button type="button" id="zoom-in" aria-keyshortcuts="Shift+Z">Zoom In</button>
+      <button type="button" id="zoom-out" aria-keyshortcuts="Z">Zoom Out</button>
+      <button type="button" id="zoom-all" aria-keyshortcuts="F">Zoom All</button>
+      <button type="button" id="fit-select-set" aria-keyshortcuts="Control+F">Fit Select Set</button>
+      <button type="button" id="fit-all-always" aria-pressed="false">Fit All Always</button>
+      <button type="button" id="last-view" aria-keyshortcuts="L">Last View</button>
+      <button type="button" id="toggle-junctions" aria-pressed="false">Junction</button>
+    </p>
+    <div id="diagram-scroll" tabindex="0" role="region" aria-label="State diagram viewport">
+      <canvas id="diagram" width="${diagramWidth}" height="${diagramHeight}" aria-label="State transition diagram"></canvas>
+    </div>` : ""}
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
     <h3>State transitions</h3><ul>${edges}</ul>
@@ -223,26 +232,84 @@ export function showStateGraph(
       const zoomOut = document.getElementById("zoom-out");
       const zoomAll = document.getElementById("zoom-all");
       const diagram = ${JSON.stringify(diagram ?? null).replace(/</g, "\\u003c")};
+      const viewport = document.getElementById("diagram-scroll");
+      const fitAllAlways = document.getElementById("fit-all-always");
+      const lastView = document.getElementById("last-view");
       const paths = [];
+      const nodeWidth = 116, nodeHeight = 30;
+      const selected = new Set();
+      const nodes = diagram?.states.map((entry, index) => {
+        if (diagram.states.length > 24) {
+          const columns = Math.ceil(Math.sqrt(diagram.states.length));
+          return {...entry, x:80 + index % columns * 135, y:50 + Math.floor(index / columns) * 75};
+        }
+        const angle = 2 * Math.PI * index / diagram.states.length - Math.PI / 2;
+        return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
+      }) ?? [];
       let diagramZoom = 1;
-      function applyZoom() {
-        if (!canvas) return;
-        canvas.style.width = Math.round(canvas.width * diagramZoom) + "px";
-        canvas.style.height = Math.round(canvas.height * diagramZoom) + "px";
+      let previousView;
+      let fitting = false;
+      const view = () => ({zoom:diagramZoom, left:viewport.scrollLeft, top:viewport.scrollTop});
+      function restoreView({zoom, left, top}) {
+        diagramZoom = zoom;
+        canvas.style.width = Math.round(canvas.width * zoom) + "px";
+        canvas.style.height = Math.round(canvas.height * zoom) + "px";
+        viewport.scrollTo(left, top);
       }
-      zoomIn?.addEventListener("click", () => {
-        diagramZoom = Math.min(4, diagramZoom * 2);
-        applyZoom();
+      function showView(zoom, x, y) {
+        restoreView({zoom, left:x * zoom - viewport.clientWidth / 2,
+          top:y * zoom - viewport.clientHeight / 2});
+      }
+      function changeView(change) {
+        if (!viewport || fitting) return false;
+        const before = view();
+        change();
+        const after = view();
+        if (before.zoom === after.zoom && before.left === after.left && before.top === after.top) return false;
+        previousView = before;
+        lastView.disabled = false;
+        return true;
+      }
+      function zoomBy(factor) {
+        changeView(() => showView(Math.max(.03, Math.min(4, diagramZoom * factor)),
+          (viewport.scrollLeft + viewport.clientWidth / 2) / diagramZoom,
+          (viewport.scrollTop + viewport.clientHeight / 2) / diagramZoom));
+      }
+      function fit(left = 0, top = 0, right = canvas.width, bottom = canvas.height) {
+        const scale = Math.min(4, (viewport.clientWidth - 2) / (right - left),
+          (viewport.clientHeight - 2) / (bottom - top));
+        if (scale > 0) showView(scale, (left + right) / 2, (top + bottom) / 2);
+      }
+      zoomIn?.addEventListener("click", () => zoomBy(2));
+      zoomOut?.addEventListener("click", () => zoomBy(.5));
+      zoomAll?.addEventListener("click", () => changeView(() => fit()));
+      lastView?.addEventListener("click", () => {
+        if (previousView) changeView(() => restoreView(previousView));
       });
-      zoomOut?.addEventListener("click", () => {
-        diagramZoom = Math.max(.25, diagramZoom / 2);
-        applyZoom();
+      fitSelectSet?.addEventListener("click", () => {
+        const members = nodes.filter(node => selected.has(node.bits));
+        if (!members.length) return;
+        changeView(() => fit(
+          Math.min(...members.map(node => node.x)) - nodeWidth / 2 - 12,
+          Math.min(...members.map(node => node.y)) - nodeHeight / 2 - 12,
+          Math.max(...members.map(node => node.x)) + nodeWidth / 2 + 12,
+          Math.max(...members.map(node => node.y)) + nodeHeight / 2 + 12,
+        ));
       });
-      zoomAll?.addEventListener("click", () => {
-        diagramZoom = 1;
-        applyZoom();
-      });
-      applyZoom();
+      if (viewport) {
+        lastView.disabled = fitSelectSet.disabled = true;
+        fit();
+        new ResizeObserver(() => { if (fitting) fit(); }).observe(viewport);
+        fitAllAlways.addEventListener("click", () => {
+          if (!fitting) changeView(() => fit());
+          fitting = !fitting;
+          fitAllAlways.setAttribute("aria-pressed", String(fitting));
+          viewport.style.overflow = fitting ? "hidden" : "";
+          for (const button of [zoomIn, zoomOut, zoomAll]) button.disabled = fitting;
+          fitSelectSet.disabled = fitting || !selected.size;
+          lastView.disabled = fitting || !previousView;
+        });
+      }
       let conditionsVisible = true;
       function updateConditions() {
         document.body.classList.toggle("hide-transition-conditions", !conditionsVisible);
@@ -269,6 +336,7 @@ export function showStateGraph(
       }
       installToggle(toggleTransitionActions, "hide-transition-actions", "Show transition actions", "Hide transition actions");
       installToggle(toggleStateActions, "hide-state-actions", "Show state actions", "Hide state actions");
+      let cursor = ${JSON.stringify({tick: result.tick, bits: result.current?.bits, label: result.current?.label ?? result.current?.bits}).replace(/</g, "\\u003c")};
       let annotationVisible = true;
       let animationEnabled = true;
       const updateAnnotation = () => {
@@ -284,7 +352,7 @@ export function showStateGraph(
       toggleAnnotation?.addEventListener("click", () => {
         annotationVisible = !annotationVisible;
         updateAnnotation();
-        draw(annotationVisible ? ${JSON.stringify(result.current?.bits ?? null)} : null, ${JSON.stringify(result.tick)});
+        draw();
       });
       toggleAnimation?.addEventListener("click", () => {
         animationEnabled = !animationEnabled;
@@ -297,52 +365,104 @@ export function showStateGraph(
         largeFont = !largeFont;
         document.body.classList.toggle("large-nstate-font", largeFont);
         toggleLargeFont.setAttribute("aria-pressed", String(largeFont));
+        draw();
       });
       let junctionsVisible = false;
       toggleJunctions?.addEventListener("click", () => {
         junctionsVisible = !junctionsVisible;
         toggleJunctions.setAttribute("aria-pressed", String(junctionsVisible));
-        draw(annotationVisible ? ${JSON.stringify(result.current?.bits ?? null)} : null, ${JSON.stringify(result.tick)});
-      });
-      fitSelectSet?.addEventListener("click", () => {
-        document.querySelector("span.active")?.scrollIntoView({behavior: "smooth", block: "center", inline: "center"});
+        draw();
       });
       findStateButton?.addEventListener("click", () => {
         const query = findState.value.trim().toLowerCase();
         if (!query) return;
-        const target = [...document.querySelectorAll("[data-state-edit]")].find(button =>
-          button.textContent.toLowerCase().includes(query) || button.dataset.stateEdit.toLowerCase() === query);
-        target?.scrollIntoView({behavior: "smooth", block: "center"});
-        target?.focus();
+        const labels = [...document.querySelectorAll("[data-state-edit]")];
+        const target = labels.find(button => button.dataset.stateEdit === query)
+          ?? labels.find(button => button.textContent.toLowerCase().includes(query));
+        if (!target) return;
+        selectState(target.dataset.stateEdit, false);
+        const node = nodes.find(node => node.bits === target.dataset.stateEdit);
+        if (node) {
+          changeView(() => showView(diagramZoom, node.x, node.y));
+          viewport.scrollIntoView({block:"nearest"});
+        } else {
+          target.scrollIntoView({block:"center"});
+          target.focus();
+        }
       });
       findState?.addEventListener("keydown", event => {
         if (event.key === "Enter") findStateButton?.click();
       });
-      function draw(active, atTick) {
-        for (const node of states) node.classList.toggle("active", node.dataset.state === active);
+      document.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing ||
+            event.target.closest("input,textarea,button,[contenteditable]")) return;
+        const key = event.key.toLowerCase();
+        let button;
+        if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === "f")
+          button = fitSelectSet;
+        else if (!event.altKey && !event.metaKey && !event.shiftKey && viewport && !fitting &&
+                 ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
+          const distance = event.ctrlKey ? 160 : 48;
+          const x = event.key === "ArrowLeft" ? -distance : event.key === "ArrowRight" ? distance : 0;
+          const y = event.key === "ArrowUp" ? -distance : event.key === "ArrowDown" ? distance : 0;
+          event.preventDefault();
+          changeView(() => viewport.scrollBy(x, y));
+          return;
+        } else if (event.ctrlKey || event.metaKey || event.altKey) return;
+        else if (key === "z") button = event.shiftKey ? zoomIn : zoomOut;
+        else if (!event.shiftKey) {
+          if (key === "f") button = zoomAll;
+          if (key === "l") button = lastView;
+          if (key === "x") button = toggleAnnotation;
+          if (key === "a") {
+            event.preventDefault();
+            findState.focus();
+          }
+        }
+        if (button && !button.disabled) {
+          event.preventDefault();
+          button.click();
+        }
+      });
+      function selectState(bits, extend) {
+        if (!extend) selected.clear();
+        if (selected.has(bits)) selected.delete(bits);
+        else selected.add(bits);
+        if (fitSelectSet) fitSelectSet.disabled = fitting || !selected.size;
+        draw();
+      }
+      function draw() {
+        const active = annotationVisible ? cursor.bits : undefined;
+        current.textContent = "Cursor A · " + cursor.tick + " · " + (cursor.label || "unavailable");
+        for (const node of states) {
+          node.classList.toggle("active", node.dataset.state === active);
+          node.classList.toggle("found", selected.has(node.dataset.state));
+        }
         if (!canvas) return;
         const ctx = canvas.getContext("2d");
         const palette = getComputedStyle(document.body);
         const fg = palette.getPropertyValue("--vscode-foreground").trim();
         const accent = palette.getPropertyValue("--vscode-focusBorder").trim();
-        const nodeWidth = 116, nodeHeight = 30;
-        const grid = diagram.states.length > 24;
-        const columns = Math.ceil(Math.sqrt(diagram.states.length));
-        const nodes = diagram.states.map((entry, index) => {
-          if (grid) {
-            const column = index % columns;
-            const row = Math.floor(index / columns);
-            return {...entry, x:80 + column * 135, y:50 + row * 75};
-          }
-          const angle = 2 * Math.PI * index / diagram.states.length - Math.PI / 2;
-          return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
-        });
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.lineWidth = 1.4;
         paths.length = 0;
-        const activeEdge = atTick === undefined ? -1 : diagram.edges.reduce((best, edge, index) =>
-          BigInt(edge.tick) <= BigInt(atTick) && (best < 0 || BigInt(edge.tick) > BigInt(diagram.edges[best].tick))
-            ? index : best, -1);
+        let activeEdge = -1;
+        if (active !== undefined) {
+          const tick = BigInt(cursor.tick);
+          let latest = -1n;
+          diagram.edges.forEach((edge, index) => {
+            if (nodes[edge.to].bits !== active) return;
+            const occurrence = edge.ticks.findLast(time => BigInt(time) <= tick);
+            if (occurrence === undefined) return;
+            const time = BigInt(occurrence);
+            if (time > latest) {
+              latest = time;
+              activeEdge = index;
+            } else if (time === latest) {
+              activeEdge = -1;
+            }
+          });
+        }
         diagram.edges.forEach((edge, edgeIndex) => {
           const from = nodes[edge.from], to = nodes[edge.to];
           if (edge.from === edge.to) {
@@ -357,7 +477,7 @@ export function showStateGraph(
               from.x - nodeWidth * 0.28,
               top,
             );
-            ctx.strokeStyle = edgeIndex === activeEdge || from.bits === active ? accent : fg;
+            ctx.strokeStyle = edgeIndex === activeEdge ? accent : fg;
             ctx.stroke(curve);
             const arrowX = from.x - nodeWidth * 0.28;
             const arrowY = top;
@@ -366,7 +486,7 @@ export function showStateGraph(
             ctx.lineTo(arrowX, arrowY);
             ctx.lineTo(arrowX + 9, arrowY + 4);
             ctx.stroke();
-            paths.push({ curve, tick: edge.tick });
+            paths.push({ curve, tick: edge.ticks[0] });
             return;
           }
           const dx = to.x - from.x, dy = to.y - from.y;
@@ -376,9 +496,10 @@ export function showStateGraph(
           const cx = (from.x + to.x) / 2 - 22 * dy / length;
           const cy = (from.y + to.y) / 2 + 22 * dx / length;
           const curve = new Path2D();
-          curve.moveTo(from.x + dx * inset, from.y + dy * inset);
+          const startX = from.x + dx * inset, startY = from.y + dy * inset;
+          curve.moveTo(startX, startY);
           curve.quadraticCurveTo(cx, cy, x, y);
-          ctx.strokeStyle = edgeIndex === activeEdge || from.bits === active ? accent : fg;
+          ctx.strokeStyle = edgeIndex === activeEdge ? accent : fg;
           ctx.stroke(curve);
           const angle = Math.atan2(y - cy, x - cx);
           ctx.beginPath();
@@ -386,21 +507,22 @@ export function showStateGraph(
           ctx.lineTo(x, y);
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
-          paths.push({curve, tick:edge.tick});
+          paths.push({curve, tick:edge.ticks[0]});
           if (junctionsVisible) {
             ctx.fillStyle = accent;
             ctx.beginPath();
-            ctx.arc((from.x + to.x) / 2, (from.y + to.y) / 2, 4, 0, 2 * Math.PI);
+            ctx.arc((startX + 2 * cx + x) / 4, (startY + 2 * cy + y) / 4, 4, 0, 2 * Math.PI);
             ctx.fill();
           }
         });
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.font = "13px " + palette.fontFamily;
+        ctx.font = (largeFont ? "17px " : "13px ") + palette.fontFamily;
         for (const node of nodes) {
           ctx.fillStyle = palette.getPropertyValue("--vscode-editor-background").trim();
-          ctx.strokeStyle = node.bits === active ? accent : fg;
-          ctx.lineWidth = node.bits === active ? 3 : 1;
+          const highlighted = node.bits === active || selected.has(node.bits);
+          ctx.strokeStyle = highlighted ? accent : fg;
+          ctx.lineWidth = highlighted ? 3 : 1;
           ctx.beginPath();
           ctx.roundRect(node.x - nodeWidth / 2, node.y - nodeHeight / 2, nodeWidth, nodeHeight, 5);
           ctx.fill();
@@ -409,12 +531,18 @@ export function showStateGraph(
           ctx.fillText(node.label, node.x, node.y, nodeWidth - 10);
         }
       }
-      draw(${JSON.stringify(result.current?.bits ?? null)}, ${JSON.stringify(result.tick)});
+      draw();
       canvas?.addEventListener("click", event => {
         const ctx = canvas.getContext("2d");
         const rect = canvas.getBoundingClientRect();
         const x = (event.clientX - rect.left) * canvas.width / rect.width;
         const y = (event.clientY - rect.top) * canvas.height / rect.height;
+        const node = nodes.find(node =>
+          Math.abs(node.x - x) <= nodeWidth / 2 && Math.abs(node.y - y) <= nodeHeight / 2);
+        if (node) {
+          selectState(node.bits, event.ctrlKey || event.metaKey);
+          return;
+        }
         ctx.lineWidth = 13;
         const path = paths.find(({curve}) => ctx.isPointInStroke(curve, x, y));
         if (path) host.postMessage({tick:path.tick});
@@ -463,9 +591,10 @@ export function showStateGraph(
             if (node.dataset.state === data.rename) node.textContent = data.label;
           const editor = document.querySelector('[data-state-edit="' + data.rename + '"]');
           if (editor) editor.textContent = data.label;
-          const entry = diagram?.states?.find(state => state.bits === data.rename);
+          const entry = nodes.find(state => state.bits === data.rename);
           if (entry) entry.label = data.label;
-          draw(data.bits, data.tick);
+          if (cursor.bits === data.rename) cursor.label = data.label;
+          draw();
           return;
         }
         if (data.transition) {
@@ -488,9 +617,8 @@ export function showStateGraph(
           if (editor) editor.textContent = data.action ? data.action : "{action}";
           return;
         }
-        if (!annotationVisible) return;
-        current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
-        draw(data.bits, data.tick);
+        cursor = data;
+        draw();
       });
     </script></body></html>`;
   const allowed = new Set([

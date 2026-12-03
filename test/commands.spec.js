@@ -2133,3 +2133,82 @@ test('TL-UL inspector filters real handshakes, pins fields and restores the proj
     } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
   } finally { env.dispose(); }
 });
+
+test('nState fits selected nodes, restores its viewport, and keeps the latest cursor hidden or shown', async ({page}) => {
+  const {inspectStateMachine} = require('../dist/wave-fsm');
+  const {showStateGraph} = require('../dist/wave-fsm-view');
+  const backend = new Backend(path.resolve(__dirname, '../bin/wave-backend'));
+  const errors = [];
+  const messages = [];
+  let dispose;
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    const meta = await backend.request('open', {path: path.resolve(__dirname, '../examples/demo.vcd')});
+    const result = await inspectStateMachine({backend, meta}, {
+      signal: 'tb.dut.clk', tick: '5', states: {0: 'LOW', 1: 'HIGH'},
+    }, AbortSignal.timeout(5000));
+    const panel = {
+      webview: {onDidReceiveMessage: () => ({dispose() {}})},
+      onDidDispose: callback => { dispose = callback; },
+    };
+    showStateGraph({ViewColumn: {}, window: {createWebviewPanel: () => panel}},
+      {}, result, error => errors.push(String(error)));
+    await page.exposeFunction('sendToHost', message => messages.push(message));
+    await page.addInitScript(() => {
+      window.acquireVsCodeApi = () => ({postMessage: message => window.sendToHost(message)});
+    });
+    await page.route('http://wave.test/fsm', route => route.fulfill({
+      contentType: 'text/html', body: panel.webview.html,
+    }));
+    await page.goto('http://wave.test/fsm');
+    const diagram = page.locator('#diagram');
+    const viewport = page.locator('#diagram-scroll');
+    const width = () => diagram.evaluate(element => element.getBoundingClientRect().width);
+    const fit = page.getByRole('button', {name: 'Fit Select Set', exact: true});
+    const last = page.getByRole('button', {name: 'Last View', exact: true});
+    const zoomIn = page.getByRole('button', {name: 'Zoom In', exact: true});
+    const originalWidth = await width();
+    await expect(fit).toBeDisabled();
+    await viewport.focus();
+    await page.keyboard.press('Shift+Z');
+    expect(await width()).toBeGreaterThan(originalWidth);
+    await last.click();
+    expect(await width()).toBe(originalWidth);
+
+    await page.getByRole('searchbox', {name: 'Find State'}).fill('HIGH');
+    await page.getByRole('searchbox', {name: 'Find State'}).press('Enter');
+    await expect(page.locator('span.found').first()).toHaveText('HIGH');
+    await fit.click();
+    expect(await width()).toBeGreaterThan(originalWidth);
+    await last.click();
+    expect(await width()).toBe(originalWidth);
+    await last.click();
+    expect(await width()).toBeGreaterThan(originalWidth);
+    const fitAlways = page.getByRole('button', {name: 'Fit All Always', exact: true});
+    await fitAlways.click();
+    await expect(zoomIn).toBeDisabled();
+    await page.setViewportSize({width: 500, height: 550});
+    await expect.poll(() => viewport.evaluate(element =>
+      element.scrollWidth === element.clientWidth && element.scrollHeight === element.clientHeight,
+    )).toBe(true);
+    await fitAlways.click();
+    await expect(zoomIn).toBeEnabled();
+
+    await page.getByRole('button', {name: 'Hide active annotation'}).click();
+    await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', {
+      data: {tick: '20', bits: '0', label: 'LOW'},
+    })));
+    await expect(page.locator('span.active')).toHaveCount(0);
+    await page.getByRole('button', {name: 'Show active annotation'}).click();
+    await expect(page.locator('#current')).toHaveText('Cursor A · 20 · LOW');
+    await expect(page.locator('span.active').first()).toHaveText('LOW');
+    await page.getByRole('button', {name: 'Junction', exact: true}).click();
+    await expect(page.locator('span.active').first()).toHaveText('LOW');
+    await page.getByRole('button', {name: 'Next State', exact: true}).click();
+    await expect.poll(() => messages).toContainEqual({stateStep: 'next'});
+    expect(errors).toEqual([]);
+  } finally {
+    dispose?.();
+    backend.dispose();
+  }
+});

@@ -10658,6 +10658,19 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
 - [ ] **原版边界。** Verdi Junction 的复杂条件分段、选择集缩放、端口链接和自动布局仍需继续对照。
 
+### 长期对齐批次 1251
+
+- [x] **nState 快捷键。** 状态图支持 `Shift+Z` 放大、`Z` 缩小、`F` 全部缩放、`X` 切换活动标注和 `A` 聚焦 Find State。输入框及按钮获得焦点时保留浏览器默认行为。
+- [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
+- [ ] **原版边界。** Verdi Search Sequence、端口链接、Junction 复杂布局和其余原生快捷键仍需继续对照。
+
+### 长期对齐批次 1252
+
+- [x] **nState 图形导航。** 对照本机 Verdi T-2022.06-SP2 手册第 663–666 页，Zoom All 适配画布视口，Fit Select Set 缩放并定位选中的节点。Find State 在画布中定位并高亮节点。可用 Ctrl 或 Cmd 点选多个节点，方向键平移，Last View 在两个视图间切换。Fit All Always 随视口尺寸变化重新适配。
+- [x] **活动标注。** 开关切换、重命名和 Junction 重绘时沿用最新游标。转移弧查找覆盖同一条边的多次已保存 occurrence。处于同一 tick 且目标相同的多个候选弧保持无高亮。
+- [x] **集中验收。** Chromium 读取 demo VCD，验证选中缩放、上一个视图、窗口变窄后的自动适配和游标标注恢复。合并后的 Node 回归通过 350 项，失败 0 项，按夹具配置跳过 737 项。有序 VCS FSDB 毛刺通过 Verdi SDK 和独立读者复验。同 ID 插入重试、跨工作树归组、OpenTitan/Nova 原生 TL-UL 关联及 OpenTitan 多种子根因归组通过。日志见 `/tmp/ww-nstate-1252-regression.log`。
+- [ ] **剩余范围。** 转移弧仍受 occurrence 保存上限约束。原版 nState 的条件分段、端口链接、自动提取和 VS Code VNC 对照继续跟踪。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
