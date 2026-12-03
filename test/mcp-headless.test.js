@@ -84,6 +84,27 @@ test("standalone MCP traces wildcard modport bits through Verdi FSDB", {
   assert.equal(result.context.vcsFsdb, true);
   assert.equal(result.staticCoverage.status, "partial");
 });
+const genericArrayTraceFixture = process.env.WAVE_TEST_GENERIC_ARRAY_TRACE;
+test("standalone MCP traces a generic interface array element", {
+  skip: !genericArrayTraceFixture,
+}, () => {
+  const workspace = path.resolve(genericArrayTraceFixture);
+  const waveform = path.join(workspace, "generic.vcd");
+  const [, , result] = callTraceMcp(workspace, [
+    ["wave_open", { path: waveform, backend: "independent" }],
+    ["wave_design_attach", { waveform, path: path.join(workspace, "simv.daidir") }],
+    ["wave_trace_context", {
+      waveform,
+      signal: "generic_tb.p",
+      tick: "1",
+      historyStart: "0",
+    }],
+  ]);
+  assert.equal(result.context.waveformBindings["2:"], "generic_tb.x[4].data");
+  assert.equal(result.context.temporalTrace.nodes.some(node =>
+    result.context.waveformBindings[`${node.signal}:${node.bit ?? ""}`] === "generic_tb.x[4].data"), true);
+  assert.deepEqual(result.context.compilationGaps ?? [], []);
+});
 for (const [suffix, intermediateXmrFixture] of [
   ["", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE],
   [" via an included macro", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE_MACRO],

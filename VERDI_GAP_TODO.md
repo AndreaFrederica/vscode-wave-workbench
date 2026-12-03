@@ -10414,3 +10414,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **连续字段回退。** trace project 打开现在最多迭代三次兼容重试，逐个移除当前 VIDE 明确拒绝的 `default_timescale` 和 `external_system_calls`。修复了两个字段同时存在时只完成一次回退的问题。
 - [x] **回归。** manifest 单元测试覆盖两个可选字段连续删除，泛型 interface array 的真实 MCP trace 复验不再出现这两个 TOML compilation gap。
 - [ ] **边界。** 不同 VIDE 版本对其他可选 manifest 字段的支持差异仍需逐版本核对。
+
+### 长期对齐批次 1207
+
+- [x] **泛型数组 trace 自动回归。** 新增可选 `WAVE_TEST_GENERIC_ARRAY_TRACE` MCP 测试，验证 `generic_tb.p` 在 1 ns 追到 `generic_tb.x[4].data`，并确认连续 manifest 回退后没有 `default_timescale` 或 `external_system_calls` compilation gap。
+- [x] **实测结果。** 使用本机 VCS T-2022.06-SP2 KDB/VCD 夹具运行，测试通过。
+- [ ] **边界。** 不同 VIDE 版本对其他可选 manifest 字段、virtual interface 动态绑定和复杂跨作用域数组访问仍需逐项核对。
