@@ -78,6 +78,13 @@ export function showStateGraph(
             : ' <button type="button" class="transition-edit" data-transition="' +
               escape(edge.from.bits + ">" + edge.to.bits) +
               '" title="Edit transition label">[edit]</button>') +
+          (edge.condition
+            ? ' <button type="button" class="transition-condition-edit" data-transition-condition="' +
+              escape(edge.from.bits + ">" + edge.to.bits) +
+              '" title="Edit transition condition">{' + escape(edge.condition) + "}</button>"
+            : ' <button type="button" class="transition-condition-edit" data-transition-condition="' +
+              escape(edge.from.bits + ">" + edge.to.bits) +
+              '" title="Edit transition condition">{condition}</button>') +
           (edge.occurrencesTruncated ? " <small>(more occurrences omitted)</small>" : "") +
           "</li>"
         );
@@ -152,6 +159,7 @@ export function showStateGraph(
       button { font:inherit; cursor:pointer; padding:.3rem .45rem; color:var(--vscode-button-secondaryForeground); background:var(--vscode-button-secondaryBackground); border:0; }
       button.state-edit { color:var(--vscode-textLink-foreground); background:transparent; text-align:left; }
       button.transition-edit { color:var(--vscode-textLink-foreground); background:transparent; }
+      button.transition-condition-edit { color:var(--vscode-descriptionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       #diagram-scroll { max-width:100%; overflow:auto; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
@@ -269,6 +277,11 @@ export function showStateGraph(
           host.postMessage({rename});
           return;
         }
+        const transitionCondition = event.target.closest("[data-transition-condition]")?.dataset.transitionCondition;
+        if (transitionCondition !== undefined) {
+          host.postMessage({transitionCondition});
+          return;
+        }
         const transition = event.target.closest("[data-transition]")?.dataset.transition;
         if (transition !== undefined) {
           host.postMessage({transition});
@@ -291,6 +304,11 @@ export function showStateGraph(
         if (data.transition) {
           const editor = document.querySelector('[data-transition="' + data.transition + '"]');
           if (editor) editor.textContent = data.label ? "[" + data.label + "]" : "[edit]";
+          return;
+        }
+        if (data.transitionCondition) {
+          const editor = document.querySelector('[data-transition-condition="' + data.transitionCondition + '"]');
+          if (editor) editor.textContent = data.condition ? "{" + data.condition + "}" : "{condition}";
           return;
         }
         current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
@@ -337,7 +355,7 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition }) => {
     if (typeof rename === "string") {
       if (!names.has(rename) || viewer.disposed) return;
       const current = names.get(rename)!;
@@ -357,7 +375,13 @@ export function showStateGraph(
       states[rename] = label.trim();
       viewer.document.fsmViews = [
         ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== signal),
-        { signal, states, sequence: existing?.sequence ?? [] },
+        {
+          signal,
+          states,
+          sequence: existing?.sequence ?? [],
+          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
+          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
+        },
       ];
       viewer.document.dirty = true;
       names.set(rename, label.trim());
@@ -388,10 +412,42 @@ export function showStateGraph(
           states: existing?.states ?? result.states,
           sequence: existing?.sequence ?? [],
           ...(Object.keys(transitionLabels).length && { transitionLabels }),
+          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
         },
       ];
       viewer.document.dirty = true;
       await panel.webview.postMessage({ transition, label: label.trim() });
+      return;
+    }
+    if (typeof transitionCondition === "string") {
+      if (!/^[01xz]+>[01xz]+$/i.test(transitionCondition) || viewer.disposed) return;
+      const existing = viewer.document.fsmViews?.find((entry) => entry.signal === result.signal);
+      const current = existing?.transitionConditions?.[transitionCondition] ?? "";
+      const condition = await code.window.showInputBox({
+        title: "Edit nState transition condition",
+        prompt: "Leave empty to clear the condition for " + transitionCondition + ".",
+        value: current,
+        validateInput: (value) =>
+          value.length > 4096 || /[\x00-\x1f]/.test(value)
+            ? "Enter at most 4096 characters on one line."
+            : undefined,
+      });
+      if (condition === undefined || viewer.disposed) return;
+      const transitionConditions = { ...(existing?.transitionConditions ?? {}) };
+      if (condition.trim()) transitionConditions[transitionCondition] = condition.trim();
+      else delete transitionConditions[transitionCondition];
+      viewer.document.fsmViews = [
+        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
+        {
+          signal: result.signal,
+          states: existing?.states ?? result.states,
+          sequence: existing?.sequence ?? [],
+          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
+          ...(Object.keys(transitionConditions).length && { transitionConditions }),
+        },
+      ];
+      viewer.document.dirty = true;
+      await panel.webview.postMessage({ transitionCondition, condition: condition.trim() });
       return;
     }
     if (!allowed.has(tick) || viewer.disposed) return;

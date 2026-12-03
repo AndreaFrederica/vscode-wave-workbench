@@ -146,6 +146,14 @@ export async function inspectStateMachine(
         Object.entries(transitionLabels).some(([key, label]) =>
           !/^[01xz]+>[01xz]+$/i.test(key) || typeof label !== "string" || !label || label.length > 256)))
     throw Error("Use four-state transition keys and labels of at most 256 characters.");
+  const transitionConditions = args.transitionConditions as Record<string, unknown> | undefined;
+  if (transitionConditions !== undefined &&
+      (!transitionConditions || typeof transitionConditions !== "object" || Array.isArray(transitionConditions) ||
+        Object.keys(transitionConditions).length > 512 ||
+        Object.entries(transitionConditions).some(([key, condition]) =>
+          !/^[01xz]+>[01xz]+$/i.test(key) || typeof condition !== "string" || !condition ||
+          condition.length > 4096 || /[\x00-\x1f]/.test(condition))))
+    throw Error("Use four-state transition keys and conditions of at most 4096 characters.");
   const transitions = new Map<
     string,
     { from: string; to: string; occurrence: string; occurrences: string[]; count: number; occurrencesTruncated?: boolean }
@@ -227,6 +235,9 @@ export async function inspectStateMachine(
       to: describe(edge.to),
       label: typeof transitionLabels?.[edge.from + ">" + edge.to] === "string"
         ? transitionLabels[edge.from + ">" + edge.to] as string
+        : undefined,
+      condition: typeof transitionConditions?.[edge.from + ">" + edge.to] === "string"
+        ? transitionConditions[edge.from + ">" + edge.to] as string
         : undefined,
     })),
     matches,

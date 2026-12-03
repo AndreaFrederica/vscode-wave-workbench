@@ -342,6 +342,14 @@ export const toolDefinitions = [
         description: "Four-state bit encodings mapped to state names.",
       },
       sequence: { type: "array", items: { type: "string" }, maxItems: 64 },
+      transitionLabels: {
+        type: "object",
+        description: "Optional labels keyed by from>to four-state encodings.",
+      },
+      transitionConditions: {
+        type: "object",
+        description: "Optional condition annotations keyed by from>to four-state encodings.",
+      },
     },
     ["signal"],
   ),

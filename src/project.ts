@@ -61,6 +61,7 @@ export interface FsmView {
   states: Record<string, string>;
   sequence: string[];
   transitionLabels?: Record<string, string>;
+  transitionConditions?: Record<string, string>;
 }
 
 export function designSnapshot(viewer: Viewer): DesignView | undefined {
@@ -232,8 +233,17 @@ function readFsmViews(value: unknown): FsmView[] | undefined {
           Object.entries(transitionLabels).some(([key, label]) =>
             !/^[01xz]+>[01xz]+$/i.test(key) || typeof label !== "string" || !label || label.length > 256)))
       throw Error("Invalid FSM transition labels.");
+    const transitionConditions = item.transitionConditions;
+    if (transitionConditions !== undefined &&
+        (!transitionConditions || typeof transitionConditions !== "object" || Array.isArray(transitionConditions) ||
+          Object.keys(transitionConditions).length > 512 ||
+          Object.entries(transitionConditions).some(([key, condition]) =>
+            !/^[01xz]+>[01xz]+$/i.test(key) || typeof condition !== "string" || !condition ||
+            condition.length > 4096 || /[\x00-\x1f]/.test(condition))))
+      throw Error("Invalid FSM transition conditions.");
     result.push({ signal: item.signal, states: Object.fromEntries(states), sequence: [...item.sequence],
-      ...(transitionLabels && { transitionLabels: Object.fromEntries(Object.entries(transitionLabels)) }) });
+      ...(transitionLabels && { transitionLabels: Object.fromEntries(Object.entries(transitionLabels)) }),
+      ...(transitionConditions && { transitionConditions: Object.fromEntries(Object.entries(transitionConditions)) }) });
     seen.add(item.signal);
   }
   return result;
