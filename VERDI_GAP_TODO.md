@@ -10539,3 +10539,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **集中回归。** `vpiHexStrVal` 延时写入转换合入后执行完整 `npm test`，1087 项中 345 项通过、0 项失败、742 项按夹具或外部工具条件跳过。
 - [ ] **剩余范围。** 跳过项以及多个 writer 覆盖、专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
+
+### 长期对齐批次 1229
+
+- [x] **同 tick pending 清理。** 延时 external VPI pending 项现在保存可确定的 due tick。同一 watched target、同一值和同一提交 tick 的多个 pending writer 在一次 value-change callback 中合并清理，避免后续提交留下过期归因。
+- [x] **兼容回退。** 无法从 VPI delay 结构确定 due tick 的写入继续按单个值匹配，已有立即写入和 bin/vector/hex/int 格式保持原路径。
+- [ ] **剩余范围。** 多 writer 在同 tick 产生不同值、专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。

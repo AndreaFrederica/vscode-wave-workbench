@@ -1340,6 +1340,8 @@ enum { MAX_PENDING_EXTERNAL_WRITES = 64 };
 struct PendingExternalWrite {
     const struct Watch *watch;
     char value[MAX_PACKED_WIDTH + 1];
+    uint64_t dueTick;
+    int hasDueTick;
 };
 static struct PendingExternalWrite pending_external_writes[MAX_PENDING_EXTERNAL_WRITES];
 static size_t pending_external_write_count;
@@ -1387,11 +1389,25 @@ void wave_workbench_vpi_external_write(vpiHandle object) {
 }
 
 static void complete_pending_external_write(const struct Watch *watch, const char *value) {
+    const uint64_t currentTick = tick();
     for (size_t index = 0; index < pending_external_write_count; ++index) {
         const struct PendingExternalWrite *pending = &pending_external_writes[index];
-        if (pending->watch != watch || strcmp(pending->value, value)) continue;
+        if (pending->watch != watch || strcmp(pending->value, value) ||
+            (pending->hasDueTick && pending->dueTick != currentTick)) continue;
         write_external_event(watch, value);
-        pending_external_writes[index] = pending_external_writes[--pending_external_write_count];
+        if (!pending->hasDueTick) {
+            pending_external_writes[index] = pending_external_writes[--pending_external_write_count];
+            return;
+        }
+        for (size_t cursor = 0; cursor < pending_external_write_count;) {
+            const struct PendingExternalWrite *entry = &pending_external_writes[cursor];
+            if (entry->watch == watch && entry->hasDueTick &&
+                entry->dueTick == currentTick && !strcmp(entry->value, value)) {
+                pending_external_writes[cursor] = pending_external_writes[--pending_external_write_count];
+                continue;
+            }
+            ++cursor;
+        }
         return;
     }
 }
@@ -1456,7 +1472,6 @@ static int external_value_bits(const p_vpi_value value, int width,
 
 void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
                                           p_vpi_time delay, PLI_INT32 flags) {
-    (void)delay;
     if (!recording || failed || !ready || !object) return;
     if ((flags & ~vpiReturnEvent) == vpiNoDelay) {
         wave_workbench_vpi_external_write(object);
@@ -1468,6 +1483,10 @@ void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
     struct PendingExternalWrite *pending =
         &pending_external_writes[pending_external_write_count++];
     pending->watch = watch;
+    pending->hasDueTick = delay && delay->type == vpiSimTime;
+    pending->dueTick = pending->hasDueTick
+      ? tick() + ((uint64_t)delay->high << 32 | (uint32_t)delay->low)
+      : 0;
     if (!external_value_bits(value, watch->width, pending->value,
                              sizeof(pending->value))) {
         --pending_external_write_count;
