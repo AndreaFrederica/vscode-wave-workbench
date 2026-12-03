@@ -164,6 +164,8 @@ export function createTraceTool<V extends AnalysisView>(
     operation.addEventListener("abort", cancel, { once: true });
     const expand = args.expandReachable === true;
     const traceOptions: TraceOptions = {
+      allowUndumped: (name === "wave_trace_drivers" || name === "wave_trace_loads") && args.allowUndumped === true
+        ? true : undefined,
       maxDepth:
         (args.maxDepth as number | undefined) ?? (expand ? 256 : undefined),
       maxSignals:
@@ -206,6 +208,7 @@ export function createTraceTool<V extends AnalysisView>(
       cancellation.dispose();
     });
     operation.throwIfAborted();
+    if (result.undumped) return result.trace;
     if (!live) result = await focusWaveTrace(viewer, result, signal, direction);
     operation.throwIfAborted();
     const trace = await bindStaticFrontier(viewer, result);

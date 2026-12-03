@@ -96,14 +96,19 @@ function findFsmPortLinks(trace: Trace, direction: "upstream" | "downstream") {
   return [...links.values()];
 }
 
-export async function inspectFsmRtl(query: FsmRtlQuery, width: number, labels: Record<string, string>, operation: AbortSignal) {
+export async function inspectFsmRtl(query: FsmRtlQuery, width: number | undefined, labels: Record<string, string> | ((width: number) => Record<string, string>), operation: AbortSignal) {
   const drivers = await query(operation, "drivers");
+  const range = drivers.signals.find(signal => signal.id === drivers.root)?.packedRange;
+  width ??= range ? Math.abs(range[0] - range[1]) + 1 : undefined;
+  if (width === undefined || !Number.isSafeInteger(width) || width < 1)
+    throw Error("Could not resolve the RTL state signal width.");
+  const names = typeof labels === "function" ? labels(width) : labels;
   const loads = await query(operation, "loads").catch(error => {
     operation.throwIfAborted();
     return { error: error instanceof Error ? error.message : String(error) };
   });
-  const result = await extractFsmRtl(drivers, width, labels, operation, "error" in loads ? undefined : loads);
-  return { ...result, ...("error" in loads && { actionsError: loads.error }) };
+  const result = await extractFsmRtl(drivers, width, names, operation, "error" in loads ? undefined : loads);
+  return { ...result, width, ...("error" in loads && { actionsError: loads.error }) };
 }
 
 export async function extractFsmRtl(

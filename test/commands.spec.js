@@ -2182,7 +2182,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         viewer.rtlCursor = {tick: args.time};
       },
     };
-    showStateGraph({ViewColumn: {}, Uri: {parse: uri => uri},
+    const code = {ViewColumn: {}, Uri: {parse: uri => uri},
       Position: class { constructor(line, character) { Object.assign(this, {line, character}); } },
       Range: class { constructor(start) { this.start = start; } }, window: {
       createWebviewPanel: (_type, title) => {
@@ -2204,8 +2204,8 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         expect(validateInput?.(value)).toBeUndefined();
         return value;
       },
-    }},
-      viewer, result, error => errors.push(String(error)), async (_operation, direction, signal) => signal === 'tb.linked.state' ? ({
+    }};
+    showStateGraph(code, viewer, result, error => errors.push(String(error)), async (_operation, direction, signal) => signal === 'tb.linked.state' ? ({
         root: 4, scope: 'elaborated',
         signals: [{id: 4, name: 'state', instance: 'tb.linked', declaration: portLocation},
           {id: 0, name: 'clk', instance: 'tb.dut'}, {id: 2, name: 'ready', instance: 'tb.dut'},
@@ -2351,6 +2351,26 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await linkedRtl.getByRole('button', {name: 'Open linked state graph'}).click();
     await expect.poll(() => sourceOpens).toBe(2);
     expect(panel.webview.html).toContain('Cursor A · 25');
+    const sourceOnlyQuery = async (_operation, direction) => ({
+      root: 0, scope: 'elaborated', frontier: [],
+      signals: [{id: 0, name: 'state', instance: 'tb.undumped', declaration: location, packedRange: [0, 0]}],
+      assignments: direction === 'drivers' ? [{kind: 'nonblocking', targets: [0], inputs: [],
+        value: {op: 'unsignedBit', args: true}, location: actionLocation}] : [],
+    });
+    const sourceOnly = await inspectStateMachine(viewer, {
+      signal: 'tb.undumped.state', tick: '25', states: {0: 'Idle', 1: 'Run'},
+    }, AbortSignal.timeout(5000), sourceOnlyQuery);
+    expect(sourceOnly.recorded).toBe(false);
+    dispose?.();
+    showStateGraph(code, viewer, sourceOnly, error => errors.push(String(error)), sourceOnlyQuery);
+    await page.route('http://wave.test/undumped', route => route.fulfill({
+      contentType: 'text/html', body: panel.webview.html,
+    }));
+    await page.goto('http://wave.test/undumped');
+    await expect(page.locator('#diagram')).toBeVisible();
+    await expect(page.getByRole('button', {name: 'Add Signal(s) to Waveform'})).toBeDisabled();
+    await page.getByRole('button', {name: 'Open transition RTL'}).first().click();
+    await expect.poll(() => openedSource.at(-1)?.line).toBe(9);
     expect(errors).toEqual([]);
   } finally {
     dispose?.();

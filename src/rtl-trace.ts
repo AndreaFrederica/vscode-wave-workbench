@@ -29,6 +29,7 @@ import {
 export type { AssignmentValue } from "./shared/protocol";
 
 export interface TraceOptions {
+  allowUndumped?: true;
   module?: string;
   hierarchicalOnly?: true;
   includeHierarchicalModules?: boolean;

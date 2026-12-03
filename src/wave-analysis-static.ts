@@ -49,6 +49,7 @@ export type ProjectTrace = {
   trace: VideTrace;
   instance: string;
   signal: Signal;
+  undumped?: true;
   design: AnalysisView["kdb"];
   interfaceRange: [number, number] | undefined;
   packedRoot?: { name: string; declaration: string; dimensions: [number, number][]; width: number };
@@ -207,7 +208,9 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         if (member) record = member;
       }
     }
-    if (!signal && !packedEndpoint && (!record?.packedDimensions || record.packedDimensions.length < 2))
+    const allowUndumped = options.allowUndumped && !packedEndpoint && record &&
+      (record.kind === "npiReg" || record.kind === "npiNet");
+    if (!signal && !allowUndumped && !packedEndpoint && (!record?.packedDimensions || record.packedDimensions.length < 2))
       throw Error("Dumped signal not found: " + fullname);
     if (!record && resolveFailure) throw resolveFailure;
     let declarationName = packedRoot ? name : signal?.name ?? name;
@@ -634,7 +637,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
       packedRoot = {
         name: requested.name, declaration: name, dimensions: layoutDimensions, width: layout.width,
       };
-    } else if (!signal && record.packedDimensions) {
+    } else if (!signal && !allowUndumped && record.packedDimensions) {
       const dimensions = record.packedDimensions;
       const width = packedCoordinateSelectionWidth(dimensions, 0);
       if (!Number.isSafeInteger(width) || width < 2 || width > 4096)
@@ -679,6 +682,15 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         throw Error("RTL changed during the instance trace.");
     }
     checkTraceSession();
+    if (!signal && allowUndumped) {
+      const root = trace.signals.find(({ id }) => id === trace.root);
+      const range = root?.packedRange ?? record.packedRange;
+      if (!root || !range || record.packedDimensions && record.packedDimensions.length > 1)
+        throw Error("Could not resolve the RTL state signal width.");
+      root.packedRange = range;
+      return { trace, instance, design, interfaceRange: alias, analysisProject: project, undumped: true,
+        signal: { id: fullname, name, scope, width: Math.abs(range[0] - range[1]) + 1, supported: false, packedRange: range } };
+    }
     if (!signal) throw Error("Dumped signal not found: " + fullname);
     return {
       trace,

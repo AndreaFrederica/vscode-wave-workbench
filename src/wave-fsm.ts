@@ -393,8 +393,11 @@ export async function inspectStateMachine(
   queryRtl?: FsmRtlQuery,
 ) {
   const name = String(args.signal);
-  const descriptor = await findSignal(source.backend, name, ".");
-  if (!descriptor.supported || descriptor.real || descriptor.text)
+  const descriptor = await findSignal(source.backend, name, ".").catch(error => {
+    if (!queryRtl || !(error instanceof Error) || error.message !== "Dumped signal not found: " + name) throw error;
+    return undefined;
+  });
+  if (descriptor && (!descriptor.supported || descriptor.real || descriptor.text))
     throw Error("Choose a digital state signal.");
   const lower = BigInt(source.meta.start),
     upper = BigInt(source.meta.end);
@@ -414,36 +417,33 @@ export async function inspectStateMachine(
     throw Error("The FSM window and cursor are inconsistent.");
   const labels = new Map<string, string>();
   const map = args.states as Record<string, unknown> | undefined;
-  const entries = [
-    ...decoderStateLabels(descriptor.width, descriptor.decoder?.rules),
-    ...(map ? Object.entries(map) : []),
-  ];
-  if (entries) {
+  function readLabels(width: number) {
+    const entries = [
+      ...decoderStateLabels(width, descriptor?.decoder?.rules),
+      ...(map ? Object.entries(map) : []),
+    ];
     for (const [key, label] of entries) {
-      if (
-        !/^[01xz]+$/i.test(key) ||
-        key.length !== descriptor.width ||
-        typeof label !== "string" ||
-        !label ||
-        labels.size >= 512
-      )
-        throw Error(
-          "Use four-state keys of the signal width and a label for each state.",
-        );
+      if (!/^[01xz]+$/i.test(key) || key.length !== width ||
+          typeof label !== "string" || !label || labels.size >= 512)
+        throw Error("Use four-state keys of the signal width and a label for each state.");
       labels.set(key.toLowerCase(), label);
     }
+    return Object.fromEntries(labels);
   }
+  const rtl = queryRtl ? await inspectFsmRtl(queryRtl, descriptor?.width, readLabels, operation) : undefined;
+  if (!rtl && descriptor) readLabels(descriptor.width);
+  const width = descriptor?.width ?? rtl!.width;
   const clock = readFsmClock(args.clock);
-  const rtl = queryRtl ? await inspectFsmRtl(queryRtl, descriptor.width, Object.fromEntries(labels), operation) : undefined;
   for (const [bits, name] of Object.entries(rtl?.states ?? {})) {
-    if (bits !== name && !labels.has(bits)) labels.set(bits, name);
+    if ((!descriptor || bits !== name) && !labels.has(bits)) labels.set(bits, name);
   }
   if (args.detectStateDelay === true && !clock) throw Error("Bind an FSM clock to detect a state delay.");
+  if (!descriptor && args.detectStateDelay === true) throw Error("State delay detection requires a recorded state signal.");
   const sequences = readFsmSequences(args.sequences);
   const selected = args.sequenceName === undefined ? undefined
     : sequences?.find(entry => entry.name === args.sequenceName);
   if (args.sequenceName !== undefined && !selected) throw Error("Unknown FSM sequence name.");
-  const stages = resolveFsmSequence(selected?.states ?? args.sequence ?? [], descriptor.width, labels);
+  const stages = resolveFsmSequence(selected?.states ?? args.sequence ?? [], width, labels);
   const transitionLabels = args.transitionLabels as Record<string, unknown> | undefined;
   if (transitionLabels !== undefined &&
       (!transitionLabels || typeof transitionLabels !== "object" || Array.isArray(transitionLabels) ||
@@ -486,7 +486,7 @@ export async function inspectStateMachine(
   let truncated = false;
   let transitionTruncated = false;
   let sequenceTruncated = false;
-  for await (const [tick, raw] of readSignalEvents(
+  if (descriptor) for await (const [tick, raw] of readSignalEvents(
     source,
     descriptor,
     start,
@@ -531,7 +531,7 @@ export async function inspectStateMachine(
     }
     previous = bits;
   }
-  for await (const match of sequenceMatches(source, descriptor, start, end, stages, operation, clock)) {
+  if (descriptor) for await (const match of sequenceMatches(source, descriptor, start, end, stages, operation, clock)) {
     if (matches.length >= 1000) {
       sequenceTruncated = true;
       truncated = true;
@@ -545,11 +545,12 @@ export async function inspectStateMachine(
     invalid: labels.size > 0 && !labels.has(bits),
     action: typeof stateActions?.[bits] === "string" ? stateActions[bits] as string : undefined,
   });
-  const clockSample = clock ? await fsmClockAnnotation(source, descriptor, String(cursor), clock, operation) : undefined;
-  const stateDelay = clock && args.detectStateDelay === true
+  const clockSample = clock && descriptor ? await fsmClockAnnotation(source, descriptor, String(cursor), clock, operation) : undefined;
+  const stateDelay = clock && descriptor && args.detectStateDelay === true
     ? await detectFsmStateDelay(source, descriptor, clock, operation, start, end) : undefined;
   return {
     signal: name,
+    ...(!descriptor && { recorded: false as const }),
     ...(rtl && { rtl }),
     ...(clock && { clock }),
     ...(clockSample && { clockSample }),

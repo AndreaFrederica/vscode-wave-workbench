@@ -636,7 +636,7 @@ async function main(workspace: string) {
         args.rtl === true ? ((request, direction) => analysisTools(direction === "loads" ? "wave_trace_loads" : "wave_trace_drivers", {
           waveform: args.waveform, signal: args.signal, filelist: args.filelist,
           simulationDirectory: args.simulationDirectory, videManifest: args.videManifest,
-          maxDepth: 12,
+          maxDepth: 12, allowUndumped: true,
         }, request)) as FsmRtlQuery : undefined,
       );
     }

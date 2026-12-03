@@ -6,7 +6,7 @@ import type * as vscode from "vscode";
 import type { Viewer } from "./viewer";
 import { detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, inspectStateMachine, readFsmClock,
   readFsmSequences, resolveFsmSequence } from "./wave-fsm";
-import { findSignal } from "./signal-lookup";
+import { findExactSignal, findSignal } from "./signal-lookup";
 import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
 import type { FsmView } from "./project";
 import { orderedWaveEvents } from "./wave-find-event";
@@ -52,7 +52,9 @@ export function showStateGraph(
       "</span>"
     );
   };
+  const recorded = result.recorded !== false;
   if (result.current) state(result.current);
+  const staticEdges = recorded ? [] : result.rtl?.candidates ?? [];
   const edges = result.transitions
     .map(
       (edge) => {
@@ -103,7 +105,8 @@ export function showStateGraph(
         );
       },
     )
-    .join("");
+    .join("") + staticEdges.map((edge, index) =>
+      `<li>${state({bits: edge.from, invalid: false})} <button type="button" data-rtl-edge="${index}">Open transition RTL</button> ${state({bits: edge.to, invalid: false})}</li>`).join("");
   const stateLabels = [...names.entries()]
     .map(
       ([bits, label]) =>
@@ -153,11 +156,13 @@ export function showStateGraph(
             bits,
             label: names.get(bits)!,
           })),
-          edges: result.transitions.map(({ from, to, occurrence }) => ({
+          edges: [...result.transitions.map(({ from, to, occurrence }) => ({
             from: diagramStates.indexOf(from.bits),
             to: diagramStates.indexOf(to.bits),
             tick: occurrence,
-          })),
+          })), ...staticEdges.map(({from, to}, rtlStaticEdge) => ({
+            from: diagramStates.indexOf(from), to: diagramStates.indexOf(to), rtlStaticEdge,
+          }))],
         }
       : undefined;
   const grid = diagram !== undefined && diagram.states.length > 24;
@@ -228,9 +233,9 @@ export function showStateGraph(
     <p><button type="button" id="toggle-large-font" aria-pressed="false">Large Font</button></p>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(initialCursor.label ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
-    <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
-    <p><button type="button" id="add-state-signal">Add Signal(s) to Waveform</button>
-      <button type="button" id="state-clock">Clock and State Delay</button>
+    ${recorded ? `<p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>` : '<p>RTL state graph · state signal is not recorded</p>'}
+    <p><button type="button" id="add-state-signal"${recorded ? "" : " disabled"}>Add Signal(s) to Waveform</button>
+      <button type="button" id="state-clock"${recorded ? "" : " disabled"}>Clock and State Delay</button>
       <button type="button" id="detect-delay"${result.clock ? "" : " disabled"}>Detect State Delay</button>
       <span id="clock-description"></span></p>
     <p><label for="search-target">Search for</label> <select id="search-target"></select>
@@ -599,7 +604,7 @@ export function showStateGraph(
       installToggle(toggleStateActions, "hide-state-actions", "Show state actions", "Hide state actions");
       let cursor = ${JSON.stringify(initialCursor).replace(/</g, "\\u003c")};
       let annotationVisible = true;
-      let animationEnabled = true;
+      let animationEnabled = ${recorded};
       const updateAnnotation = () => {
         document.body.classList.toggle("hide-active-annotation", !annotationVisible);
         toggleAnnotation.textContent = annotationVisible ? "Hide active annotation" : "Show active annotation";
@@ -608,6 +613,7 @@ export function showStateGraph(
       const updateAnimation = () => {
         for (const button of stateSteps) button.disabled = !animationEnabled;
         for (const button of searchButtons) button.disabled = !animationEnabled || !searchTarget.value;
+        toggleAnimation.disabled = !${recorded};
         toggleAnimation.textContent = animationEnabled ? "Disable state animation" : "Enable state animation";
         toggleAnimation.setAttribute("aria-pressed", String(animationEnabled));
       };
@@ -745,7 +751,7 @@ export function showStateGraph(
             ctx.lineTo(arrowX, y);
             ctx.lineTo(arrowX + 9, y + 4);
             ctx.stroke();
-            if (edge.tick !== undefined) paths.push({curve, tick:edge.tick});
+            if (edge.tick !== undefined || edge.rtlStaticEdge !== undefined) paths.push({curve, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
             return;
           }
           const dx = to.x - from.x, dy = to.y - from.y;
@@ -765,7 +771,7 @@ export function showStateGraph(
           ctx.lineTo(x, y);
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
-          if (edge.tick !== undefined) paths.push({curve, tick:edge.tick});
+          if (edge.tick !== undefined || edge.rtlStaticEdge !== undefined) paths.push({curve, tick:edge.tick, rtlStaticEdge:edge.rtlStaticEdge});
           if (junctionsVisible) {
             ctx.fillStyle = accent;
             ctx.beginPath();
@@ -804,9 +810,14 @@ export function showStateGraph(
         }
         ctx.lineWidth = 13;
         const path = paths.find(({curve}) => ctx.isPointInStroke(curve, x, y));
-        if (path) host.postMessage({tick:path.tick});
+        if (path) host.postMessage(path.tick === undefined ? {rtlStaticEdge:path.rtlStaticEdge} : {tick:path.tick});
       });
       document.addEventListener("click", event => {
+        const rtlEdge = event.target.closest("[data-rtl-edge]")?.dataset.rtlEdge;
+        if (rtlEdge !== undefined) {
+          host.postMessage({rtlStaticEdge:Number(rtlEdge)});
+          return;
+        }
         const rename = event.target.closest("[data-state-edit]")?.dataset.stateEdit;
         if (rename !== undefined) {
           host.postMessage({rename});
@@ -1069,7 +1080,7 @@ export function showStateGraph(
   }
   async function updateNetworkSamples(machines: NetworkMachine[], tick: string, bits: string | undefined, operation: AbortSignal) {
     const samples = await Promise.all(machines.map(async (machine, index) => {
-      if (index === 0) return { index, tick, bits, label: bits === undefined ? undefined : (machine.states[bits] ?? bits) };
+      if (index === 0) return { index, tick, bits, error: machine.error, label: bits === undefined ? undefined : (machine.states[bits] ?? bits) };
       if (!machine.descriptor) return { index, tick, error: machine.error };
       try {
         const value = machine.clock
@@ -1097,6 +1108,10 @@ export function showStateGraph(
     reading = true;
     const currentClock = clock;
     try {
+      if (!recorded) {
+        if (networkMachines) await updateNetworkSamples(networkMachines, String(cursor), undefined, controller.signal);
+        return;
+      }
       const signal = await stateSignal();
       const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
       let bits: string | undefined;
@@ -1139,7 +1154,12 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, rtlStaticEdge }) => {
+    if (Number.isSafeInteger(rtlStaticEdge)) {
+      try { await openRtlSource(staticEdges[rtlStaticEdge]?.source); }
+      catch (error) { if (!controller.signal.aborted) report(error); }
+      return;
+    }
     if (typeof showFsmNetwork === "boolean") {
       const request = ++networkRequest;
       networkMachines = undefined;
@@ -1147,15 +1167,17 @@ export function showStateGraph(
       const evidence = rtl;
       const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
       const anchor = String(viewer.rtlCursor?.tick ?? result.tick);
-      const machines: NetworkMachine[] = [{signal: result.signal, ...machineSummary(result, evidence)}];
+      const machines: NetworkMachine[] = [{signal: result.signal, ...machineSummary(result, evidence),
+        ...(!recorded && {error: "State signal is not recorded"})}];
       for (const [link, {signal, direction}] of evidence.portLinks.entries()) {
         if (operation.aborted || networkRequest !== request) return;
         try {
-          const descriptor = await findSignal(viewer.backend, signal, ".");
           const saved = viewer.document.fsmViews?.find(entry => entry.signal === signal);
           const query: FsmRtlQuery = (abort, side) => queryRtl(abort, side, signal);
           const machine = await inspectStateMachine(viewer, { ...saved, signal, tick: anchor }, operation, query);
-          machines.push({signal, link, direction, descriptor, clock: machine.clock, ...machineSummary(machine)});
+          const descriptor = machine.recorded === false ? undefined : await findExactSignal(viewer.backend, signal);
+          machines.push({signal, link, direction, descriptor, clock: machine.clock, ...machineSummary(machine),
+            ...(machine.recorded === false && {error: "State signal is not recorded"})});
         } catch (error) {
           machines.push({signal, link, direction, states: {}, edges: [],
             error: error instanceof Error ? error.message : String(error)});
@@ -1182,9 +1204,9 @@ export function showStateGraph(
       try {
         const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
         await panel.webview.postMessage({ rtlStatus: "Reading RTL trace…" });
-        const signal = await stateSignal();
+        const signal = recorded ? await stateSignal() : undefined;
         const labels = settings()?.states ?? result.states;
-        rtl = await inspectFsmRtl(queryRtl, signal.width, labels, operation);
+        rtl = await inspectFsmRtl(queryRtl, signal?.width, labels, operation);
         operation.throwIfAborted();
         await panel.webview.postMessage({ rtl: rtlPayload(rtl) });
       } catch (error) {
