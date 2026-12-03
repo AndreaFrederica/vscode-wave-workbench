@@ -16,20 +16,22 @@ type RtlAction = { signal: string; source: Location; text?: string; value?: stri
 export type FsmRtlEvidence = Awaited<ReturnType<typeof inspectFsmRtl>>;
 export type FsmRtlQuery = (operation: AbortSignal, direction: "drivers" | "loads", signal?: string) => Promise<Trace>;
 
-function findFsmPortLinks(trace: Trace) {
+function findFsmPortLinks(trace: Trace, direction: "upstream" | "downstream") {
   const signals = new Map(trace.signals.map(signal => [signal.id, signal]));
   const root = signals.get(trace.root);
   if (!root?.instance) return [];
   const byTarget = new Map<number, Assignment[]>();
-  const byInput = new Map<number, Assignment[]>();
+  type Dependency = { from: number; to: number; assignment: Assignment };
+  const dependencies = new Map<number, Dependency[]>();
   for (const assignment of trace.assignments) {
     if (assignment.hasUnresolvedOperands || assignment.targets.length !== 1) continue;
     const target = assignment.targets[0];
     if (!byTarget.has(target)) byTarget.set(target, []);
     byTarget.get(target)!.push(assignment);
     for (const input of new Set(assignment.inputs.filter(input => input.kind !== "trigger").map(input => input.signal))) {
-      if (!byInput.has(input)) byInput.set(input, []);
-      byInput.get(input)!.push(assignment);
+      const key = direction === "upstream" ? target : input;
+      if (!dependencies.has(key)) dependencies.set(key, []);
+      dependencies.get(key)!.push({ from: input, to: target, assignment });
     }
   }
   const name = (id: number) => {
@@ -52,28 +54,43 @@ function findFsmPortLinks(trace: Trace) {
     });
   }
   type Hop = { from: string; to: string; kind: Assignment["kind"]; source: Location };
-  const links = new Map<number, { signal: string; path: Hop[] }>();
+  const links = new Map<number, { signal: string; direction: typeof direction; path: Hop[] }>();
+  const sequential = (assignment: Assignment) => assignment.kind === "nonblocking" &&
+    assignment.inputs.some(input => input.kind === "trigger" && (input.edge === "rising" || input.edge === "falling"));
+  const stateRegister = (id: number) => byTarget.get(id)?.some(assignment =>
+    sequential(assignment) && hasStateDispatch(id, assignment));
   const queue: { id: number; crossedPort: boolean; path: Hop[] }[] = [{ id: trace.root, crossedPort: false, path: [] }];
   const seen = new Set([trace.root + "/false"]);
   for (let index = 0; index < queue.length; index++) {
     const { id, crossedPort, path } = queue[index];
-    for (const assignment of byInput.get(id) ?? []) {
-      const target = assignment.targets[0];
-      const instance = signals.get(target)?.instance;
-      if (target === id || !instance || target === trace.root) continue;
-      const hop = { from: name(id), to: name(target), kind: assignment.kind, source: assignment.location };
-      if (assignment.kind === "nonblocking") {
-        if (crossedPort && instance !== root.instance && !links.has(target) &&
-            assignment.inputs.some(input => input.kind === "trigger" && (input.edge === "rising" || input.edge === "falling")) &&
-            hasStateDispatch(target, assignment)) links.set(target, { signal: hop.to, path: [...path, hop] });
+    for (const { from, to, assignment } of dependencies.get(id) ?? []) {
+      const other = direction === "upstream" ? from : to;
+      const instance = signals.get(other)?.instance;
+      if (other === id || !instance || other === trace.root) continue;
+      const hop = { from: name(from), to: name(to), kind: assignment.kind, source: assignment.location };
+      const nextPath = direction === "upstream" ? [hop, ...path] : [...path, hop];
+      if (direction === "downstream" && assignment.kind === "nonblocking") {
+        if (crossedPort && instance !== root.instance && !links.has(other) &&
+            sequential(assignment) && hasStateDispatch(other, assignment)) {
+          links.set(other, { signal: name(other), direction, path: nextPath });
+        }
         continue;
       }
-      if (!["port", "continuous", "blocking"].includes(assignment.kind)) continue;
+      const enterRootStorage = direction === "upstream" && id === trace.root && sequential(assignment);
+      if (!enterRootStorage && !["port", "continuous", "blocking"].includes(assignment.kind)) continue;
       const crossed = crossedPort || (assignment.kind === "port" && signals.get(id)?.instance !== instance);
-      const key = target + "/" + crossed;
+      // An upstream sequential producer terminates the combinational path, even
+      // when its writes are not sufficient to recognize it as an FSM.
+      if (direction === "upstream" && byTarget.get(other)?.some(write => write.kind === "nonblocking")) {
+        if (crossed && instance !== root.instance && !links.has(other) && stateRegister(other)) {
+          links.set(other, { signal: name(other), direction, path: nextPath });
+        }
+        continue;
+      }
+      const key = other + "/" + crossed;
       if (seen.has(key)) continue;
       seen.add(key);
-      queue.push({ id: target, crossedPort: crossed, path: [...path, hop] });
+      queue.push({ id: other, crossedPort: crossed, path: nextPath });
     }
   }
   return [...links.values()];
@@ -358,7 +375,10 @@ export async function extractFsmRtl(
     current: { signal: fullName(root.id)!, declaration: root.declaration },
     next: nextId === undefined ? undefined : { signal: fullName(nextId)!, declaration: declarations.get(nextId)?.declaration },
     triggers: [...triggers.values()],
-    portLinks: loads ? findFsmPortLinks(loads) : [],
+    portLinks: [
+      ...(loads ? findFsmPortLinks(loads, "downstream") : []),
+      ...findFsmPortLinks(trace, "upstream"),
+    ],
     controls: [...controls],
     candidates,
     stateActions,

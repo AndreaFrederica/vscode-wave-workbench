@@ -174,6 +174,25 @@ export function showStateGraph(
       enableScripts: true,
     },
   );
+  const rtlCondition = (conditions: FsmRtlEvidence["candidates"][number]["conditions"]) =>
+    conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
+      : "!(" + (guard.text ?? "condition") + ")").join(" && ");
+  const rtlPayload = (rtl: FsmRtlEvidence) => ({
+    current: rtl.current.signal, next: rtl.next?.signal, triggers: rtl.triggers,
+    controls: rtl.controls, unresolved: rtl.unresolved.length,
+    actionsError: rtl.actionsError,
+    portLinks: rtl.portLinks.map(({signal, direction, path}) => ({signal, direction, path: path.map(({ from, to }) => ({from, to}))})),
+    stateActions: Object.entries(rtl.stateActions).map(([bits, actions]) => ({bits, actions, label: rtl.states[bits]})),
+    candidates: rtl.candidates.map(edge => ({
+      from: rtl.states[edge.from],
+      to: rtl.states[edge.to],
+      storageDelayFs: edge.storageDelayFs,
+      hold: edge.hold,
+      condition: rtlCondition(edge.conditions),
+      overrides: edge.overriddenBy?.map(({ conditions }) => rtlCondition(conditions)) ?? [],
+      actions: edge.actions ?? [],
+    })),
+  });
   const nonce = randomBytes(16).toString("hex");
   panel.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
@@ -311,7 +330,7 @@ export function showStateGraph(
             links.hidden = !links.hidden;
             toggle.setAttribute("aria-expanded", String(!links.hidden));
           });
-          data.portLinks.forEach(({signal, path}, rtlLink) => {
+          data.portLinks.forEach(({signal, direction, path}, rtlLink) => {
             const row = document.createElement("li");
             const route = document.createElement("details");
             const summary = document.createElement("summary");
@@ -328,7 +347,9 @@ export function showStateGraph(
             const open = document.createElement("button");
             open.textContent = "Open linked state graph";
             open.addEventListener("click", () => host.postMessage({rtlLink}));
-            route.append(summary, hops);
+            const label = document.createElement("span");
+            label.textContent = direction === "upstream" ? "Upstream" : "Downstream";
+            route.append(summary, label, hops);
             row.append(route, open);
             links.append(row);
           });
@@ -352,6 +373,8 @@ export function showStateGraph(
           rtlEvidence.append(title, list);
         }
       }
+      const initialRtl = ${JSON.stringify(result.rtl ? rtlPayload(result.rtl) : null).replace(/</g, "\\u003c")};
+      if (initialRtl && rtlEvidence) renderRtl(initialRtl);
       const states = Array.from(document.querySelectorAll("[data-state]"));
       const current = document.getElementById("current");
       const canvas = document.getElementById("diagram");
@@ -836,7 +859,7 @@ export function showStateGraph(
   let editing = false;
   let rtlLoading = false;
   let openingLink = false;
-  let rtl: FsmRtlEvidence | undefined;
+  let rtl = result.rtl;
   let clock = result.clock;
   let sequences = result.sequences ?? [];
   const settings = () => viewer.document.fsmViews?.find(entry => entry.signal === result.signal);
@@ -988,9 +1011,6 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const rtlCondition = (conditions: FsmRtlEvidence["candidates"][number]["conditions"]) =>
-    conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
-      : "!(" + (guard.text ?? "condition") + ")").join(" && ");
   async function openRtlSource(location: FsmRtlEvidence["candidates"][number]["source"] | undefined) {
     if (!location?.uri.startsWith("file:")) return;
     const { line, character } = location.range.start;
@@ -1010,22 +1030,7 @@ export function showStateGraph(
         const labels = settings()?.states ?? result.states;
         rtl = await inspectFsmRtl(queryRtl, signal.width, labels, operation);
         operation.throwIfAborted();
-        await panel.webview.postMessage({ rtl: {
-          current: rtl.current.signal, next: rtl.next?.signal, triggers: rtl.triggers,
-          controls: rtl.controls, unresolved: rtl.unresolved.length,
-          actionsError: rtl.actionsError,
-          portLinks: rtl.portLinks.map(({signal, path}) => ({signal, path: path.map(({ from, to }) => ({from, to}))})),
-          stateActions: Object.entries(rtl.stateActions).map(([bits, actions]) => ({bits, actions, label: rtl!.states[bits]})),
-          candidates: rtl.candidates.map(edge => ({
-            from: rtl!.states[edge.from],
-            to: rtl!.states[edge.to],
-            storageDelayFs: edge.storageDelayFs,
-            hold: edge.hold,
-            condition: rtlCondition(edge.conditions),
-            overrides: edge.overriddenBy?.map(({ conditions }) => rtlCondition(conditions)) ?? [],
-            actions: edge.actions ?? [],
-          })),
-        } });
+        await panel.webview.postMessage({ rtl: rtlPayload(rtl) });
       } catch (error) {
         if (!controller.signal.aborted) await panel.webview.postMessage({
           rtlStatus: error instanceof Error ? error.message : String(error),

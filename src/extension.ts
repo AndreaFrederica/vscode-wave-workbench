@@ -333,7 +333,7 @@ export function activate(context: vscode.ExtensionContext) {
       analyses.tools(
         vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
         () => viewer,
-      )(direction === "loads" ? "wave_trace_loads" : "wave_trace_drivers", { signal, maxDepth: direction === "loads" ? 12 : 4 }, operation) as
+      )(direction === "loads" ? "wave_trace_loads" : "wave_trace_drivers", { signal, maxDepth: 12 }, operation) as
         ReturnType<import("./wave-fsm-rtl").FsmRtlQuery>,
     clockDomains: (viewer, operation, sdc) =>
       analyses.tools(

@@ -2153,7 +2153,9 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   let receive;
   let dispose;
   let linkedPanel;
+  let receiveLinked;
   let disposeLinked;
+  let sourceOpens = 0;
   const inputs = ['Upcoming high', 'HIGH', 'tb.dut.rst_n', '2'];
   page.on('pageerror', error => errors.push(error.message));
   try {
@@ -2183,8 +2185,14 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       Position: class { constructor(line, character) { Object.assign(this, {line, character}); } },
       Range: class { constructor(start) { this.start = start; } }, window: {
       createWebviewPanel: (_type, title) => {
-        if (!title.includes('tb.linked.state')) return panel;
-        linkedPanel = {webview: {onDidReceiveMessage: () => ({dispose() {}})},
+        if (!title.includes('tb.linked.state')) {
+          sourceOpens++;
+          return panel;
+        }
+        linkedPanel = {webview: {onDidReceiveMessage: callback => {
+          receiveLinked = callback;
+          return {dispose() {}};
+        }},
           onDidDispose: callback => { disposeLinked = callback; }};
         return linkedPanel;
       },
@@ -2196,9 +2204,19 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         return value;
       },
     }},
-      viewer, result, error => errors.push(String(error)), async (_operation, direction, signal) => signal ? ({
-        root: 4, scope: 'elaborated', assignments: [],
-        signals: [{id: 4, name: 'state', instance: 'tb.linked', declaration: portLocation}],
+      viewer, result, error => errors.push(String(error)), async (_operation, direction, signal) => signal === 'tb.linked.state' ? ({
+        root: 4, scope: 'elaborated',
+        signals: [{id: 4, name: 'state', instance: 'tb.linked', declaration: portLocation},
+          {id: 0, name: 'clk', instance: 'tb.dut'}, {id: 2, name: 'ready', instance: 'tb.dut'},
+          {id: 3, name: 'go', instance: 'tb.linked'}, {id: 5, name: 'sample', instance: 'tb'}],
+        assignments: direction === 'drivers' ? [
+          {kind: 'nonblocking', targets: [4], location: override, value: {op: 'unsignedBit', args: true},
+            inputs: [{kind: 'control', signal: 3}, {kind: 'trigger', signal: 5, edge: 'rising'}]},
+          {kind: 'port', targets: [3], location: portLocation, inputs: [{kind: 'data', signal: 2}]},
+          {kind: 'continuous', targets: [2], location: actionLocation, inputs: [{kind: 'data', signal: 0}]},
+          {kind: 'nonblocking', targets: [0], location, value: {op: 'unsignedBit', args: true},
+            inputs: [{kind: 'control', signal: 0}, {kind: 'trigger', signal: 5, edge: 'rising'}]},
+        ] : [],
       }) : ({
         root: 0, scope: 'elaborated',
         signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location},
@@ -2218,7 +2236,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         ],
       }));
     await page.exposeFunction('sendToHost', async message => {
-      await receive(message);
+      await (page.url().endsWith('/linked') ? receiveLinked : receive)(message);
       messages.push(message);
     });
     await page.addInitScript(() => {
@@ -2311,6 +2329,17 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await rtl.getByRole('button', {name: 'Open linked state graph'}).click();
     await expect.poll(() => linkedPanel?.webview.html).toContain('Cursor A · 25');
     expect(linkedPanel.webview.html).toContain('<h2>tb.linked.state</h2>');
+    await page.route('http://wave.test/linked', route => route.fulfill({
+      contentType: 'text/html', body: linkedPanel.webview.html,
+    }));
+    await page.goto('http://wave.test/linked');
+    const linkedRtl = page.getByRole('region', {name: 'RTL conditions'});
+    await linkedRtl.getByText('tb.dut.clk', {exact: true}).click();
+    await expect(linkedRtl.getByText('Upstream', {exact: true})).toBeVisible();
+    await expect(linkedRtl.getByRole('button', {name: 'tb.dut.ready → tb.linked.go'})).toBeVisible();
+    await linkedRtl.getByRole('button', {name: 'Open linked state graph'}).click();
+    await expect.poll(() => sourceOpens).toBe(2);
+    expect(panel.webview.html).toContain('Cursor A · 25');
     expect(errors).toEqual([]);
   } finally {
     dispose?.();
