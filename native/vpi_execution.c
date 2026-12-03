@@ -1336,19 +1336,26 @@ static const char *packed_value(const struct Watch *watch) {
 
 static void write_json_string(FILE *stream, const char *value);
 
-void wave_workbench_vpi_external_write(vpiHandle object) {
-    if (!recording || failed || !ready || !object) return;
+enum { MAX_PENDING_EXTERNAL_WRITES = 64 };
+struct PendingExternalWrite {
+    const struct Watch *watch;
+    char value[MAX_PACKED_WIDTH + 1];
+};
+static struct PendingExternalWrite pending_external_writes[MAX_PENDING_EXTERNAL_WRITES];
+static size_t pending_external_write_count;
+
+static const struct Watch *external_watch(vpiHandle object) {
+    if (!object) return NULL;
     const char *objectPath = vpi_get_str(vpiFullName, object);
-    const struct Watch *watch = NULL;
     for (size_t index = 0; index < watch_count; ++index)
         if (vpi_compare_objects(watches[index].object, object) ||
-            (objectPath && !strcmp(watches[index].path, objectPath))) {
-            watch = &watches[index];
-            break;
-        }
-    if (!watch) return;
-    const char *value = packed_value(watch);
-    if (!value) return;
+            (objectPath && !strcmp(watches[index].path, objectPath)))
+            return &watches[index];
+    return NULL;
+}
+
+static void write_external_event(const struct Watch *watch, const char *value) {
+    if (!recording || failed || !ready || !watch || !value) return;
     const char *dot = strrchr(watch->path, '.');
     if (!dot || dot == watch->path || !dot[1]) return;
     char instance[4097];
@@ -1368,6 +1375,45 @@ void wave_workbench_vpi_external_write(vpiHandle object) {
             ",\"externalWrite\":{\"api\":\"vpi_put_value\",\"value\":\"%s\",\"captured\":{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64 "}}}\n",
             value, capturedTick, ordinal);
     ++ordinal;
+}
+
+void wave_workbench_vpi_external_write(vpiHandle object) {
+    if (!recording || failed || !ready || !object) return;
+    const struct Watch *watch = external_watch(object);
+    if (!watch) return;
+    const char *value = packed_value(watch);
+    if (!value) return;
+    write_external_event(watch, value);
+}
+
+static void complete_pending_external_write(const struct Watch *watch, const char *value) {
+    for (size_t index = 0; index < pending_external_write_count; ++index) {
+        const struct PendingExternalWrite *pending = &pending_external_writes[index];
+        if (pending->watch != watch || strcmp(pending->value, value)) continue;
+        write_external_event(watch, value);
+        pending_external_writes[index] = pending_external_writes[--pending_external_write_count];
+        return;
+    }
+}
+
+void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
+                                          p_vpi_time delay, PLI_INT32 flags) {
+    (void)delay;
+    if (!recording || failed || !ready || !object) return;
+    if ((flags & ~vpiReturnEvent) == vpiNoDelay) {
+        wave_workbench_vpi_external_write(object);
+        return;
+    }
+    const struct Watch *watch = external_watch(object);
+    if (!watch || !value || value->format != vpiBinStrVal || !value->value.str ||
+        strlen(value->value.str) != (size_t)watch->width ||
+        value->value.str[strspn(value->value.str, "01xzXZ")] != '\0' ||
+        pending_external_write_count == MAX_PENDING_EXTERNAL_WRITES)
+        return;
+    struct PendingExternalWrite *pending =
+        &pending_external_writes[pending_external_write_count++];
+    pending->watch = watch;
+    memcpy(pending->value, value->value.str, (size_t)watch->width + 1);
 }
 
 static char sampled_values[MAX_WATCHES][MAX_PACKED_WIDTH + 1];
@@ -3046,6 +3092,7 @@ static PLI_INT32 on_change(p_cb_data callback) {
         if (!read_sampled_values()) return 0;
     }
     const uint64_t time = tick();
+    complete_pending_external_write(watch, bits);
     const uint64_t event_ordinal = ordinal;
     if (record_drivers && watch->width == 1 && watch->driver_value != bits[0]) {
         watch->driver_value = bits[0];

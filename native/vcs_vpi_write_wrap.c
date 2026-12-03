@@ -10,8 +10,8 @@ extern vpiHandle __real_vpi_put_value(vpiHandle object, p_vpi_value value,
 vpiHandle __wrap_vpi_put_value(vpiHandle object, p_vpi_value value,
                               p_vpi_time time, PLI_INT32 flags) {
     vpiHandle result = __real_vpi_put_value(object, value, time, flags);
-    if ((flags & ~vpiReturnEvent) == vpiNoDelay && !vpi_chk_error(NULL)) {
-        wave_workbench_vpi_external_write(object);
+    if (!vpi_chk_error(NULL)) {
+        wave_workbench_vpi_external_schedule(object, value, time, flags);
         wave_workbench_pli_sample_collections();
     }
     return result;

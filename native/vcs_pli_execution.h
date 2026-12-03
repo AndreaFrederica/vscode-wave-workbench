@@ -17,6 +17,8 @@ struct WaveWorkbenchPliStep {
 
 /* Record a successful C-side VPI write when the target is an execution watch. */
 void wave_workbench_vpi_external_write(vpiHandle object);
+void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
+                                          p_vpi_time delay, PLI_INT32 flags);
 
 /* Call immediately before and after one synchronous write to the mapped signal. */
 uint64_t wave_workbench_pli_evaluate(const char *site, const char *value,

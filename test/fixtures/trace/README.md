@@ -395,6 +395,11 @@ Workbench VPI library, run with `+wave_execution_events=execution.jsonl` and
 Run the optional regression with
 `WAVE_TEST_VCS_EXTERNAL_VPI="$PWD" node --test --test-name-pattern='real VCS external VPI' test/rtl-execution.test.js`.
 
+The delayed variant uses `vcs_external_vpi_delayed_tb.sv` and
+`vcs_external_vpi_delayed_driver.c`. Its one-nanosecond transport delay is
+reported at the value-change commit tick. Run it with
+`WAVE_TEST_VCS_EXTERNAL_VPI_DELAYED="$PWD" node --test --test-name-pattern='delayed VCS external VPI' test/rtl-execution.test.js`.
+
 ## VCS full-precision live real members
 
 Build the reference fixture with the Wave Workbench VPI library and reverse debugging.
