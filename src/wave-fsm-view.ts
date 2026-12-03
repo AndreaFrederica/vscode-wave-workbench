@@ -176,6 +176,8 @@ export function showStateGraph(
       button.transition-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       button.state-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       body.hide-active-annotation #current { visibility:hidden; }
+      body.large-nstate-font { font-size:1.2em; }
+      body.large-nstate-font canvas { image-rendering:auto; }
       body.hide-transition-conditions .transition-condition-edit { visibility:hidden; }
       body.hide-transition-actions .transition-action-edit { visibility:hidden; }
       body.hide-state-actions .state-action-edit { visibility:hidden; }
@@ -184,6 +186,7 @@ export function showStateGraph(
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
     <p><button type="button" id="toggle-annotation" aria-pressed="true">Hide active annotation</button> <button type="button" id="toggle-animation" aria-pressed="true">Disable state animation</button></p>
+    <p><button type="button" id="toggle-large-font" aria-pressed="false">Large Font</button></p>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
@@ -212,6 +215,7 @@ export function showStateGraph(
       const toggleAnnotation = document.getElementById("toggle-annotation");
       const toggleAnimation = document.getElementById("toggle-animation");
       const stateSteps = [...document.querySelectorAll("[data-state-step]")];
+      const toggleLargeFont = document.getElementById("toggle-large-font");
       const zoomIn = document.getElementById("zoom-in");
       const zoomOut = document.getElementById("zoom-out");
       const zoomAll = document.getElementById("zoom-all");
@@ -285,6 +289,12 @@ export function showStateGraph(
       });
       updateAnnotation();
       updateAnimation();
+      let largeFont = false;
+      toggleLargeFont?.addEventListener("click", () => {
+        largeFont = !largeFont;
+        document.body.classList.toggle("large-nstate-font", largeFont);
+        toggleLargeFont.setAttribute("aria-pressed", String(largeFont));
+      });
       findStateButton?.addEventListener("click", () => {
         const query = findState.value.trim().toLowerCase();
         if (!query) return;
