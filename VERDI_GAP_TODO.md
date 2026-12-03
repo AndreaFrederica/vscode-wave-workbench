@@ -105,8 +105,8 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 | nCompare 和同 tick 变化 | 重跑真实 OpenTitan 两版，在 370 ns 检出仲裁信号 `10 → 01` 的双运行差异，差异区间持续到 375 ns。另用两个 VCD 复现一侧在 5 ns 有 `0 → 1 → 0`、另一侧保持 0。事件查询返回两个有序变化，波形比较返回 `complete: true` 且无差异。 | 波形对照需要明确显示比较的采样语义。有序变化对照应在双方提供事件顺序时核对毛刺。当前结果完整度仅适用于所用比较语义。 |
 | Temporal Flow、X 与时钟域 | VCS 样本分别复现数据 X、Z 输入、控制 X 和两路竞争驱动。缺 dump 的输入保留证据缺口。跨时钟轨迹在 3 ns、2 ns 分别找到目的时钟和源时钟边，取消后原快照保留 3 个节点，从同一游标重试得到 7 个节点。 | 全设计时钟域识别、多个 X 症状合并和 X 悲观传播分类仍待补。 |
 | SVA 与 UVM | 真实 VCS 导出保留一次空真、两次同时在 5 ns 结束的失败，以及一条无时间戳日志。UVM 1.2 的 sequence 事务与 TL-UL 请求、响应记录联动测试通过。 | 当前入口依赖日志和结构化导出。原生 attempt 数据及事务关系数据库仍待接入。 |
-| 事务对照 | 真实 VCS TL-UL 乱序响应、错误位和末尾重试通过。另将同 source/address 的一笔重试插到中间，当前规则把基准 30 ns 的请求配到待测 20 ns 的重试，再把待测 30 ns 原请求报成额外事务。 | 对重复标识需支持更强的配对证据或显式保留歧义。 |
-| 回归归类 | 两份真实 OpenTitan 日志的 258 个同类断言失败归入一组。把同一实际断言记录的源文件路径改为两个工作树中的对应路径后，报告生成两个同名组。 | 跨工作树需按工程映射归一化源码位置。当前归类保留绝对路径用于区分记录。 |
+| 事务对照 | 真实 VCS TL-UL 乱序响应、错误位、末尾重试和插入同 ID 重试均已通过。比较器使用起止区间、字段、通道事件、跨流关系和稳定身份逐层配对，证据不足时保留 `ambiguousIdentity` 或单侧新增事务。 | 无唯一字段且缺少稳定关系的重复区段仍可能保持歧义。 |
+| 回归归类 | 两份真实 OpenTitan 日志的同类断言失败按工作树内相对路径归入一组。源码移动、别名工作树、编译目录相对路径和 Git 改名均有回归覆盖，原始日志与源码位置仍可独立打开。 | 未提交且无法由 Git 识别的改名仍需显式配对，目录外源码继续保留独立记录。 |
 | 回退 | 真实 VCS UCLI 从检查点重跑核对随机状态和待提交 NBA，测试通过。 | 当前为独立 UCLI 会话。VS Code DAP 会话内仍缺按波形事件回退。 |
 
 类型检查、构建和聚焦 Node 回归通过。聚焦回归共通过 17 项，38 项按可用夹具跳过。另单独通过真实 VCS 检查点用例。原始证据见 `/tmp/ww-verdi-audit-24.4nxSJQ` 的 `real-recheck.json`、`bounded-repros.json`、`cancel-resume.json`、`focused-node.log` 和 `checkpoint.log`。毛刺、重试插入和跨工作树路径三项采用控制变量复现。Verdi 的产品能力边界参见 [Verdi 数据手册](https://www.synopsys.com/content/dam/synopsys/verification/datasheets/verdi-ds.pdf) 和 [Verdi RDA 手册](https://www.synopsys.com/content/dam/synopsys/verification/datasheets/synopsys-verdi-rda-datasheet.pdf)。
@@ -10398,3 +10398,7 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **RTL trace 计划同步。** Phase 1 计划现在引用 virtual interface 的静态 handle 目标、VPI execution probe 和 MCP execution trace 证据，明确区分可复验的 physical member 访问与需要运行时绑定的 partial frontier。
 - [ ] **剩余边界。** 动态对象身份、任意外部 C 写入、同 tick 多次 virtual handle 换绑及复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1204
+
+- [x] **优先项摘要审计。** 顶部能力摘要已同步批次 3084–3121 的现状，同 ID 插入重试和跨工作树归组不再被描述为已知错误，证据不足的重复事务和未提交改名限制仍明确保留。
