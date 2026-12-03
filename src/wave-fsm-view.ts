@@ -109,7 +109,13 @@ export function showStateGraph(
         escape(label) +
         "</button> <code>" +
         escape(bits) +
-        "</code></li>",
+        "</code>" +
+        (result.stateActions?.[bits]
+          ? ' <button type="button" class="state-action-edit" data-state-action="' + escape(bits) +
+            '" title="Edit state action">' + escape(String(result.stateActions[bits])) + "</button>"
+          : ' <button type="button" class="state-action-edit" data-state-action="' + escape(bits) +
+            '" title="Edit state action">{action}</button>') +
+        "</li>",
     )
     .join("");
   const sequences = result.matches
@@ -168,6 +174,7 @@ export function showStateGraph(
       button.transition-edit { color:var(--vscode-textLink-foreground); background:transparent; }
       button.transition-condition-edit { color:var(--vscode-descriptionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       button.transition-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
+      button.state-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       body.hide-transition-conditions .transition-condition-edit { visibility:hidden; }
       #diagram-scroll { max-width:100%; overflow:auto; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
@@ -314,6 +321,11 @@ export function showStateGraph(
           host.postMessage({transitionAction});
           return;
         }
+        const stateAction = event.target.closest("[data-state-action]")?.dataset.stateAction;
+        if (stateAction !== undefined) {
+          host.postMessage({stateAction});
+          return;
+        }
         const tick = event.target.closest("button")?.dataset.tick;
         if (tick !== undefined) host.postMessage({tick});
       });
@@ -340,6 +352,11 @@ export function showStateGraph(
         }
         if (data.transitionAction) {
           const editor = document.querySelector('[data-transition-action="' + data.transitionAction + '"]');
+          if (editor) editor.textContent = data.action ? data.action : "{action}";
+          return;
+        }
+        if (data.stateAction) {
+          const editor = document.querySelector('[data-state-action="' + data.stateAction + '"]');
           if (editor) editor.textContent = data.action ? data.action : "{action}";
           return;
         }
@@ -387,7 +404,7 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction }) => {
     if (typeof rename === "string") {
       if (!names.has(rename) || viewer.disposed) return;
       const current = names.get(rename)!;
@@ -414,6 +431,7 @@ export function showStateGraph(
           ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
           ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
           ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
+          ...(existing?.stateActions && { stateActions: existing.stateActions }),
         },
       ];
       viewer.document.dirty = true;
@@ -446,6 +464,8 @@ export function showStateGraph(
           sequence: existing?.sequence ?? [],
           ...(Object.keys(transitionLabels).length && { transitionLabels }),
           ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
+          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
+          ...(existing?.stateActions && { stateActions: existing.stateActions }),
         },
       ];
       viewer.document.dirty = true;
@@ -478,6 +498,7 @@ export function showStateGraph(
           ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
           ...(Object.keys(transitionConditions).length && { transitionConditions }),
           ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
+          ...(existing?.stateActions && { stateActions: existing.stateActions }),
         },
       ];
       viewer.document.dirty = true;
@@ -510,10 +531,44 @@ export function showStateGraph(
           ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
           ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
           ...(Object.keys(transitionActions).length && { transitionActions }),
+          ...(existing?.stateActions && { stateActions: existing.stateActions }),
         },
       ];
       viewer.document.dirty = true;
       await panel.webview.postMessage({ transitionAction, action: action.trim() });
+      return;
+    }
+    if (typeof stateAction === "string") {
+      if (!/^[01xz]+$/i.test(stateAction) || viewer.disposed) return;
+      const existing = viewer.document.fsmViews?.find((entry) => entry.signal === result.signal);
+      const current = existing?.stateActions?.[stateAction] ?? "";
+      const action = await code.window.showInputBox({
+        title: "Edit nState state action",
+        prompt: "Leave empty to clear the action for state " + stateAction + ".",
+        value: current,
+        validateInput: (value) =>
+          value.length > 4096 || /[\x00-\x1f]/.test(value)
+            ? "Enter at most 4096 characters on one line."
+            : undefined,
+      });
+      if (action === undefined || viewer.disposed) return;
+      const stateActions = { ...(existing?.stateActions ?? {}) };
+      if (action.trim()) stateActions[stateAction] = action.trim();
+      else delete stateActions[stateAction];
+      viewer.document.fsmViews = [
+        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
+        {
+          signal: result.signal,
+          states: existing?.states ?? result.states,
+          sequence: existing?.sequence ?? [],
+          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
+          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
+          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
+          ...(Object.keys(stateActions).length && { stateActions }),
+        },
+      ];
+      viewer.document.dirty = true;
+      await panel.webview.postMessage({ stateAction, action: action.trim() });
       return;
     }
     if (!allowed.has(tick) || viewer.disposed) return;

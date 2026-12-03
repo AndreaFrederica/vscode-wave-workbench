@@ -162,6 +162,14 @@ export async function inspectStateMachine(
           !/^[01xz]+>[01xz]+$/i.test(key) || typeof action !== "string" || !action ||
           action.length > 4096 || /[\x00-\x1f]/.test(action))))
     throw Error("Use four-state transition keys and actions of at most 4096 characters.");
+  const stateActions = args.stateActions as Record<string, unknown> | undefined;
+  if (stateActions !== undefined &&
+      (!stateActions || typeof stateActions !== "object" || Array.isArray(stateActions) ||
+        Object.keys(stateActions).length > 512 ||
+        Object.entries(stateActions).some(([key, action]) =>
+          !/^[01xz]+$/i.test(key) || typeof action !== "string" || !action ||
+          action.length > 4096 || /[\x00-\x1f]/.test(action))))
+    throw Error("Use four-state state keys and actions of at most 4096 characters.");
   const transitions = new Map<
     string,
     { from: string; to: string; occurrence: string; occurrences: string[]; count: number; occurrencesTruncated?: boolean }
@@ -231,12 +239,14 @@ export async function inspectStateMachine(
     bits,
     label: labels.get(bits),
     invalid: labels.size > 0 && !labels.has(bits),
+    action: typeof stateActions?.[bits] === "string" ? stateActions[bits] as string : undefined,
   });
   return {
     signal: name,
     tick: String(cursor),
     current: active === undefined ? undefined : describe(active),
     states: Object.fromEntries(labels),
+    stateActions: stateActions && Object.fromEntries(Object.entries(stateActions)),
     transitions: [...transitions.values()].map((edge) => ({
       ...edge,
       from: describe(edge.from),

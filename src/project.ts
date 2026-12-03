@@ -63,6 +63,7 @@ export interface FsmView {
   transitionLabels?: Record<string, string>;
   transitionConditions?: Record<string, string>;
   transitionActions?: Record<string, string>;
+  stateActions?: Record<string, string>;
 }
 
 export function designSnapshot(viewer: Viewer): DesignView | undefined {
@@ -250,10 +251,19 @@ function readFsmViews(value: unknown): FsmView[] | undefined {
             !/^[01xz]+>[01xz]+$/i.test(key) || typeof action !== "string" || !action ||
             action.length > 4096 || /[\x00-\x1f]/.test(action))))
       throw Error("Invalid FSM transition actions.");
+    const stateActions = item.stateActions;
+    if (stateActions !== undefined &&
+        (!stateActions || typeof stateActions !== "object" || Array.isArray(stateActions) ||
+          Object.keys(stateActions).length > 512 ||
+          Object.entries(stateActions).some(([key, action]) =>
+            !/^[01xz]+$/i.test(key) || typeof action !== "string" || !action ||
+            action.length > 4096 || /[\x00-\x1f]/.test(action))))
+      throw Error("Invalid FSM state actions.");
     result.push({ signal: item.signal, states: Object.fromEntries(states), sequence: [...item.sequence],
       ...(transitionLabels && { transitionLabels: Object.fromEntries(Object.entries(transitionLabels)) }),
       ...(transitionConditions && { transitionConditions: Object.fromEntries(Object.entries(transitionConditions)) }),
-      ...(transitionActions && { transitionActions: Object.fromEntries(Object.entries(transitionActions)) }) });
+      ...(transitionActions && { transitionActions: Object.fromEntries(Object.entries(transitionActions)) }),
+      ...(stateActions && { stateActions: Object.fromEntries(Object.entries(stateActions)) }) });
     seen.add(item.signal);
   }
   return result;
