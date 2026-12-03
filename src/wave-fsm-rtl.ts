@@ -8,7 +8,9 @@ import { evaluateTraceValue, normalizeBits, type TraceOperand } from "./rtl-trac
 
 type Assignment = VideTrace["assignments"][number];
 type Location = Assignment["location"];
-type Trace = Pick<VideTrace, "root" | "signals" | "assignments" | "scope">;
+type Trace = Pick<VideTrace, "root" | "signals" | "assignments" | "scope" | "frontier">;
+type Guard = NonNullable<Assignment["guards"]>[number];
+type Condition = { text?: string; takenWhenTrue: boolean; source: Location };
 
 export type FsmRtlEvidence = Awaited<ReturnType<typeof extractFsmRtl>>;
 export type FsmRtlQuery = (operation: AbortSignal) => Promise<Trace>;
@@ -88,10 +90,81 @@ export async function extractFsmRtl(
   const candidates: {
     from: string; to: string; source: Location;
     storageDelayFs?: string;
-    conditions: { text?: string; takenWhenTrue: boolean; source: Location }[];
+    conditions: Condition[];
+    overriddenBy?: { conditions: Condition[]; source: Location }[];
+    hold?: "explicit" | "implicit";
   }[] = [];
   const unresolved = new Set<Assignment>();
   const controls = new Set<string>();
+  function selectGuards(assignment: Assignment, from: string): Guard[] | null | undefined {
+    const conditions: Guard[] = [];
+    let unresolved = false;
+    for (const guard of assignment.guards ?? []) {
+      if (!guard.expression) {
+        unresolved = true;
+        continue;
+      }
+      let readsState = false;
+      let missingConstant = false;
+      const value = evaluateGuard(guard.expression, id => {
+        readsState ||= id === root.id;
+        const declaration = declarations.get(id);
+        missingConstant ||= !constants.has(id) && !!(declaration?.enumValueUnavailable ||
+          declaration?.packageParameterValueUnavailable || declaration?.instanceParameter);
+        return stateRead(from, id);
+      });
+      if (value !== undefined && (value === 1) !== guard.takenWhenTrue) return null;
+      if (value === undefined) {
+        const expression = guard.expression;
+        const caseSelector = expression.op === "value" && (expression.args.op === "caseMatch" ||
+          (expression.args.op === "binary" && expression.args.args[0].startsWith("caseItem")));
+        unresolved ||= missingConstant || (readsState && caseSelector);
+        conditions.push(guard);
+      }
+    }
+    return unresolved ? undefined : conditions;
+  }
+  const conditionText = (guards: Guard[]) => Promise.all(guards.map(async guard => ({
+    text: await sourceText(guard.location), takenWhenTrue: guard.takenWhenTrue, source: guard.location,
+  })));
+  const process = (assignment: Assignment) => JSON.stringify([assignment.instance, assignment.process]);
+  function orderedWrites(assignments: Assignment[]) {
+    const first = assignments[0];
+    if (!first?.process || trace.frontier?.some(stop => first.targets.includes(stop.signal)) ||
+        !assignments.every(assignment =>
+      assignment.kind === first.kind && process(assignment) === process(first) &&
+      assignment.linearWriteOrder !== undefined && entireValue(assignment) &&
+      assignment.delayedNonblockingValue?.[1] === first.delayedNonblockingValue?.[1] &&
+      !(assignment.kind === "blocking" && assignment.inputs.some(input =>
+        input.kind === "control" && assignment.targets.includes(input.signal))))) return [];
+    if (new Set(assignments.map(assignment => assignment.linearWriteOrder)).size !== assignments.length) return [];
+    return assignments.slice().sort((a, b) => a.linearWriteOrder! - b.linearWriteOrder!);
+  }
+  const orderedState = orderedWrites(stateWrites);
+  const orderedNext = orderedWrites(nextWrites);
+  const later = (assignment: Assignment, ordered: Assignment[]) => {
+    const index = ordered.indexOf(assignment);
+    return index < 0 ? [] : ordered.slice(index + 1);
+  };
+  const atom = (guard: Guard) => JSON.stringify(guard.expression);
+  function blockers(assignments: Assignment[], from: string, conditions: Guard[]) {
+    const predicates = new Map(conditions.map(guard => [atom(guard), guard.takenWhenTrue]));
+    return assignments.flatMap(assignment => {
+      const guards = selectGuards(assignment, from);
+      if (!guards || guards.some(guard => predicates.has(atom(guard)) &&
+          predicates.get(atom(guard)) !== guard.takenWhenTrue)) return [];
+      return [{ assignment, guards: guards.filter(guard => !predicates.has(atom(guard))) }];
+    });
+  }
+  const sourceBlockers = (items: ReturnType<typeof blockers>) => Promise.all(items.map(async ({ assignment, guards }) => ({
+    source: assignment.location, conditions: await conditionText(guards),
+  })));
+  function coversAll(items: ReturnType<typeof blockers>) {
+    if (items.some(({ guards }) => !guards.length)) return true;
+    const singles = items.filter(({ guards }) => guards.length === 1).map(({ guards }) => guards[0]);
+    const identities = new Map(singles.map(guard => [atom(guard), guard.takenWhenTrue]));
+    return singles.some(guard => identities.get(atom(guard)) !== guard.takenWhenTrue);
+  }
   for (const assignment of writers) {
     operation.throwIfAborted();
     const value = entireValue(assignment);
@@ -99,45 +172,52 @@ export async function extractFsmRtl(
       unresolved.add(assignment);
       continue;
     }
-    if (value.op === "signal" && (value.args === root.id || value.args === nextId)) continue;
-    const to = normalizeBits(evaluateTraceValue(value, width, id => constants.get(id))?.bits, width);
-    if (!to) {
+    if (value.op === "signal" && value.args === nextId) continue;
+    const hold = value.op === "signal" && value.args === root.id;
+    if (hold && !orderedState.includes(assignment) && !orderedNext.includes(assignment)) continue;
+    const to = hold ? undefined : normalizeBits(evaluateTraceValue(value, width, id => constants.get(id))?.bits, width);
+    if (!hold && !to) {
       unresolved.add(assignment);
       continue;
     }
     const paths = assignment.targets[0] === nextId ? transfers : [undefined];
     for (const transfer of paths) {
-      const guards = [...(transfer?.guards ?? []), ...(assignment.guards ?? [])];
-      if (guards.some(guard => !guard.expression)) {
-        unresolved.add(assignment);
-        continue;
-      }
+      const overrides = transfer ? [...later(assignment, orderedNext), ...later(transfer, orderedState)]
+        : later(assignment, orderedState);
       for (const [from] of labelsByBits) {
-        const clauses = guards.map(guard => {
-          let readsState = false;
-          const value = evaluateGuard(guard.expression!, id => {
-            readsState ||= id === root.id;
-            return stateRead(from, id);
-          });
-          return { guard, value, readsState };
-        });
-        if (clauses.some(({ guard, value }) => value !== undefined && (value === 1) !== guard.takenWhenTrue)) continue;
-        if (clauses.some(({ readsState, value }) => readsState && value === undefined)) {
+        const transferGuards = transfer ? selectGuards(transfer, from) : [];
+        const assignmentGuards = selectGuards(assignment, from);
+        if (transferGuards === null || assignmentGuards === null) continue;
+        if (!transferGuards || !assignmentGuards || overrides.some(writer => selectGuards(writer, from) === undefined)) {
           unresolved.add(assignment);
           continue;
         }
+        const guards = [...transferGuards, ...assignmentGuards];
+        const applicableOverrides = blockers(overrides, from, guards);
+        if (coversAll(applicableOverrides)) continue;
         for (const input of [...(transfer?.inputs ?? []), ...assignment.inputs]) {
           if (input.kind !== "control" || input.signal === root.id || constants.has(input.signal)) continue;
           const name = fullName(input.signal);
           if (name) controls.add(name);
         }
-        const conditions = await Promise.all(clauses.filter(item => item.value === undefined).map(async ({ guard }) => ({
-          text: await sourceText(guard.location), takenWhenTrue: guard.takenWhenTrue, source: guard.location,
-        })));
+        const conditions = await conditionText(guards);
         const storageDelayFs = (transfer ?? assignment).delayedNonblockingValue?.[1];
-        candidates.push({ from, to, source: assignment.location, conditions,
+        candidates.push({ from, to: hold ? from : to!, source: assignment.location, conditions,
+          ...(hold && { hold: "explicit" as const }),
+          ...(applicableOverrides.length && { overriddenBy: await sourceBlockers(applicableOverrides) }),
           ...(storageDelayFs !== undefined && { storageDelayFs }) });
       }
+    }
+  }
+  // A synchronous register without a matching write retains its old state.
+  if (orderedState.length && orderedState[0].kind === "nonblocking" &&
+      !orderedState[0].delayedNonblockingValue && triggers.size) {
+    for (const [from] of labelsByBits) {
+      if (orderedState.some(writer => selectGuards(writer, from) === undefined)) continue;
+      const writes = blockers(orderedState, from, []);
+      if (coversAll(writes)) continue;
+      candidates.push({ from, to: from, source: orderedState[0].process!, conditions: [], hold: "implicit",
+        ...(writes.length && { overriddenBy: await sourceBlockers(writes) }) });
     }
   }
   operation.throwIfAborted();

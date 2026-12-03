@@ -2142,6 +2142,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const messages = [];
   const openedSource = [];
   const location = {uri: 'file:///fsm.sv', range: {start: {line: 6, character: 4}}};
+  const override = {uri: location.uri, range: {start: {line: 7, character: 4}}};
   let receive;
   let dispose;
   const inputs = ['Upcoming high', 'HIGH', 'tb.dut.rst_n', '2'];
@@ -2184,8 +2185,13 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       viewer, result, error => errors.push(String(error)), async () => ({
         root: 0, scope: 'elaborated',
         signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location}],
-        assignments: [{kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: true}, '2000000'],
-          location, hasUnresolvedOperands: false, inputs: []}],
+        assignments: [
+          {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: true}, '2000000'],
+            location, process: location, linearWriteOrder: 1, hasUnresolvedOperands: false, inputs: []},
+          {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: false}, '2000000'],
+            location: override, process: location, linearWriteOrder: 2, hasUnresolvedOperands: false, inputs: [],
+            guards: [{location: override, takenWhenTrue: true, expression: {op: 'signal', args: 1}}]},
+        ],
       }));
     await page.exposeFunction('sendToHost', async message => {
       await receive(message);
@@ -2263,8 +2269,12 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await page.getByRole('button', {name: 'Load RTL Conditions'}).click();
     const rtl = page.getByRole('region', {name: 'RTL conditions'});
     await expect(rtl).toContainText('LOW → HIGH · NBA delay 2000000 fs');
-    await rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'}).getByRole('button', {name: 'Open RTL'}).click();
-    await expect.poll(() => openedSource).toEqual([{uri: location.uri, line: 6, character: 4}]);
+    const lowToHigh = rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'});
+    await lowToHigh.getByRole('button', {name: 'Open RTL', exact: true}).click();
+    await lowToHigh.getByRole('button', {name: 'Open overriding write'}).click();
+    await expect.poll(() => openedSource).toEqual([
+      {uri: location.uri, line: 6, character: 4}, {uri: override.uri, line: 7, character: 4},
+    ]);
     expect(errors).toEqual([]);
   } finally {
     dispose?.();

@@ -258,11 +258,25 @@ export function showStateGraph(
         data.candidates.forEach((edge, index) => {
           const row = document.createElement("li");
           row.textContent = edge.from + " → " + edge.to + (edge.condition ? " · " + edge.condition : "") +
+            (edge.hold ? " · " + edge.hold + " hold" : "") +
             (edge.storageDelayFs === undefined ? "" : " · NBA delay " + edge.storageDelayFs + " fs") + " ";
           const button = document.createElement("button");
           button.textContent = "Open RTL";
           button.addEventListener("click", () => host.postMessage({rtlSource: index}));
           row.append(button);
+          if (edge.overrides.length) {
+            const overrides = document.createElement("ul");
+            edge.overrides.forEach((condition, override) => {
+              const item = document.createElement("li");
+              item.textContent = "Overridden when " + condition + " ";
+              const button = document.createElement("button");
+              button.textContent = "Open overriding write";
+              button.addEventListener("click", () => host.postMessage({rtlSource: index, rtlOverride: override}));
+              item.append(button);
+              overrides.append(item);
+            });
+            row.append(overrides);
+          }
           clauses.append(row);
         });
         const status = document.createElement("p");
@@ -904,7 +918,10 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput }) => {
+  const rtlCondition = (conditions: FsmRtlEvidence["candidates"][number]["conditions"]) =>
+    conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
+      : "!(" + (guard.text ?? "condition") + ")").join(" && ");
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride }) => {
     if (loadRtl === true && queryRtl && !rtlLoading && !viewer.disposed) {
       rtlLoading = true;
       rtl = undefined;
@@ -922,8 +939,9 @@ export function showStateGraph(
             from: rtl!.states[edge.from],
             to: rtl!.states[edge.to],
             storageDelayFs: edge.storageDelayFs,
-            condition: edge.conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
-              : "!(" + (guard.text ?? "condition") + ")").join(" && "),
+            hold: edge.hold,
+            condition: rtlCondition(edge.conditions),
+            overrides: edge.overriddenBy?.map(({ conditions }) => rtlCondition(conditions)) ?? [],
           })),
         } });
       } catch (error) {
@@ -938,7 +956,9 @@ export function showStateGraph(
     if (Number.isSafeInteger(rtlSource) || Number.isSafeInteger(rtlInput)) {
       if (viewer.disposed || !rtl) return;
       try {
-        const location = rtl.candidates[rtlSource]?.source;
+        const candidate = rtl.candidates[rtlSource];
+        const location = rtlOverride === undefined ? candidate?.source
+          : Number.isSafeInteger(rtlOverride) ? candidate?.overriddenBy?.[rtlOverride]?.source : undefined;
         if (location?.uri.startsWith("file:")) {
           const { line, character } = location.range.start;
           const position = new code.Position(line, character);

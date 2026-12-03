@@ -195,6 +195,7 @@ export interface VideTrace {
     continuousDelayExpression?: [value: AssignmentValue, unitFs: string];
     continuousDelayTuple?: [values: AssignmentValue[], unitFs: string];
     delayedNonblockingValue?: [value: AssignmentValue, delayFs: string];
+    linearWriteOrder?: number;
     initializationAtStart?: true;
     unresolvedControlOnly?: true;
     value?: AssignmentValue;
