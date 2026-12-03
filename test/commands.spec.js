@@ -2142,6 +2142,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const messages = [];
   let receive;
   let dispose;
+  const inputs = ['Upcoming high', 'HIGH', 'tb.dut.rst_n', '2'];
   page.on('pageerror', error => errors.push(error.message));
   try {
     const meta = await backend.request('open', {path: path.resolve(__dirname, '../examples/demo.vcd')});
@@ -2150,6 +2151,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     }, AbortSignal.timeout(5000));
     const panel = {
       webview: {
+        postMessage: data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data),
         onDidReceiveMessage: callback => {
           receive = callback;
           return {dispose() {}};
@@ -2158,13 +2160,21 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       onDidDispose: callback => { dispose = callback; },
     };
     const viewer = {
-      backend, meta, rtlCursor: {tick: 20}, panel: {reveal() {}},
+      backend, meta, rtlCursor: {tick: 20}, panel: {reveal() {}}, document: {},
       async ui(action, args) {
         expect(action).toBe('cursor');
         viewer.rtlCursor = {tick: args.time};
       },
     };
-    showStateGraph({ViewColumn: {}, window: {createWebviewPanel: () => panel}},
+    showStateGraph({ViewColumn: {}, window: {
+      createWebviewPanel: () => panel,
+      showQuickPick: async entries => entries[0],
+      showInputBox: async ({validateInput}) => {
+        const value = inputs.shift();
+        expect(validateInput?.(value)).toBeUndefined();
+        return value;
+      },
+    }},
       viewer, result, error => errors.push(String(error)));
     await page.exposeFunction('sendToHost', async message => {
       await receive(message);
@@ -2225,6 +2235,17 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     expect(viewer.rtlCursor.tick).toBe(25);
     await page.getByRole('button', {name: 'Previous State', exact: true}).click();
     await expect.poll(() => viewer.rtlCursor.tick).toBe(20);
+    await page.getByRole('button', {name: 'Edit Search Sequences', exact: true}).click();
+    await expect(page.getByLabel('Search for')).toHaveValue('sequence:Upcoming high');
+    await page.getByRole('button', {name: 'Search Forward', exact: true}).click();
+    await expect.poll(() => viewer.rtlCursor.tick).toBe(25);
+    await expect(page.getByRole('status')).toHaveText('Match at ticks 25–25');
+    await page.getByRole('button', {name: 'Clock and State Delay', exact: true}).click();
+    await expect(page.locator('#clock-description')).toHaveText('tb.dut.rst_n · rising · delay 2 ticks');
+    expect(viewer.document.fsmViews[0]).toMatchObject({
+      sequences: [{name: 'Upcoming high', states: ['1']}],
+      clock: {signal: 'tb.dut.rst_n', edge: 'rising', delay: '2'},
+    });
     expect(errors).toEqual([]);
   } finally {
     dispose?.();

@@ -9,6 +9,178 @@ import {
 } from "./wave-compare";
 
 type StateTransition = { tick: string; from: string; to: string };
+type StateMatch = { start: string; end: string };
+export type FsmClock = { signal: string; edge: "rising" | "falling"; delay?: string };
+export type FsmSequence = { name: string; states: string[] };
+
+export function readFsmClock(value: unknown): FsmClock | undefined {
+  if (value === undefined) return undefined;
+  const clock = value as Partial<FsmClock> | null;
+  if (!clock || typeof clock.signal !== "string" || !clock.signal || clock.signal.length > 1024 ||
+      (clock.edge !== "rising" && clock.edge !== "falling") ||
+      (clock.delay !== undefined && (typeof clock.delay !== "string" || !/^\d{1,20}$/.test(clock.delay))))
+    throw Error("Use a named FSM clock, a rising or falling edge, and a nonnegative delay in waveform ticks.");
+  return { signal: clock.signal, edge: clock.edge, ...(clock.delay !== undefined && { delay: clock.delay }) };
+}
+
+export async function findFsmClockSignal(source: CompareSource, clock: FsmClock) {
+  const signal = await findSignal(source.backend, clock.signal, ".");
+  if (!signal.supported || signal.width !== 1 || signal.real || signal.text)
+    throw Error("Choose a single-bit digital FSM clock.");
+  return signal;
+}
+
+export function readFsmSequences(value: unknown): FsmSequence[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 64) throw Error("Use at most 64 named FSM sequences.");
+  const names = new Set<string>();
+  return value.map((item: Partial<FsmSequence> | null) => {
+    if (!item || typeof item.name !== "string" || !item.name.trim() || item.name.length > 160 ||
+        /[\x00-\x1f]/.test(item.name) || names.has(item.name) ||
+        !Array.isArray(item.states) || item.states.length === 0 || item.states.length > 64 ||
+        item.states.some(state => typeof state !== "string" || !state.trim() || state.length > 256 || /[\x00-\x1f]/.test(state)))
+      throw Error("Use a unique sequence name and 1 to 64 state entries.");
+    names.add(item.name);
+    return { name: item.name, states: [...item.states] };
+  });
+}
+
+async function* stateSamples(
+  source: CompareSource,
+  state: Signal,
+  start: bigint,
+  end: bigint,
+  operation: AbortSignal,
+  clock?: FsmClock,
+): AsyncGenerator<{ tick: bigint; bits: string | undefined }> {
+  const ordered = source.meta.supportsOrderedHistory === true;
+  if (!clock) {
+    let previous: string | undefined;
+    for await (const [tick, raw] of readSignalEvents(source, state, start, end, operation, ordered)) {
+      const bits = digitalValue(raw, state);
+      if (bits !== previous || bits === undefined) yield { tick: tick < start ? start : tick, bits };
+      previous = bits;
+    }
+    return;
+  }
+  const clockSignal = await findFsmClockSignal(source, clock);
+  const delay = BigInt(clock.delay ?? "0");
+  const lower = BigInt(source.meta.start);
+  if (end - delay < lower) return;
+  const firstEdge = start - delay > lower ? start - delay : lower;
+  const before = clock.edge === "rising" ? "0" : "1";
+  const after = clock.edge === "rising" ? "1" : "0";
+  const samples = readSignalEvents(source, state, start, end, operation, false);
+  try {
+    let sample = await samples.next();
+    let bits: string | undefined;
+    let previous: string | undefined;
+    for await (const [edge, raw] of readSignalEvents(
+      source, clockSignal, firstEdge > lower ? firstEdge - 1n : firstEdge, end - delay, operation, ordered,
+    )) {
+      const level = digitalValue(raw, clockSignal);
+      const found = previous === before && level === after && edge >= firstEdge;
+      previous = level;
+      if (!found) continue;
+      const tick = edge + delay;
+      while (!sample.done && sample.value[0] <= tick) {
+        bits = digitalValue(sample.value[1], state);
+        sample = await samples.next();
+      }
+      yield { tick, bits };
+    }
+  } finally {
+    await samples.return(undefined);
+  }
+}
+
+export async function findFsmSample(
+  source: CompareSource, state: Signal, tick: string, direction: "previous" | "next",
+  clock: FsmClock, operation: AbortSignal,
+) {
+  const cursor = BigInt(tick);
+  const lower = BigInt(source.meta.start);
+  if (direction === "next") {
+    for await (const sample of stateSamples(source, state, cursor + 1n, BigInt(source.meta.end), operation, clock))
+      if (sample.bits !== undefined) return String(sample.tick);
+    return;
+  }
+  for (let end = cursor - 1n, width = 1n; end >= lower; width *= 4n) {
+    const start = end - width + 1n > lower ? end - width + 1n : lower;
+    let target: bigint | undefined;
+    for await (const sample of stateSamples(source, state, start, end, operation, clock))
+      if (sample.bits !== undefined) target = sample.tick;
+    if (target !== undefined) return String(target);
+    end = start - 1n;
+  }
+}
+
+export function resolveFsmSequence(sequence: unknown, width: number, labels: ReadonlyMap<string, string>) {
+  if (!Array.isArray(sequence) || sequence.length > 64)
+    throw Error("State sequences are limited to 64 entries.");
+  const resolve = (name: string) => {
+    if (/^[01xz]+$/i.test(name) && name.length === width) return name.toLowerCase();
+    const matches = [...labels].filter(([, label]) => label === name);
+    if (matches.length > 1) throw Error("Ambiguous state name: " + name);
+    return matches[0]?.[0];
+  };
+  return sequence.map((item: unknown) => {
+    if (typeof item !== "string") throw Error("Enter a state name or a four-state encoding.");
+    const direct = resolve(item);
+    if (direct !== undefined) return { bits: direct, count: 1 };
+    const suffix = /^(.+):(\*|[1-9]\d{0,3})$/.exec(item);
+    const bits = suffix && resolve(suffix[1]);
+    if (!suffix || !bits) throw Error("State name is missing or ambiguous: " + item);
+    return { bits, count: suffix[2] === "*" ? Infinity : Number(suffix[2]) };
+  });
+}
+
+async function* sequenceMatches(
+  source: CompareSource, state: Signal, start: bigint, end: bigint,
+  stages: ReturnType<typeof resolveFsmSequence>, operation: AbortSignal, clock?: FsmClock,
+): AsyncGenerator<StateMatch> {
+  if (!stages.length) return;
+  type Progress = { stage: number; count: number; start: bigint };
+  let progress = new Map<string, Progress>();
+  for await (const sample of stateSamples(source, state, start, end, operation, clock)) {
+    const next = new Map<string, Progress>();
+    const keep = (stage: number, count: number, first: bigint) => {
+      const key = stage + "/" + count;
+      const old = next.get(key);
+      if (!old || first < old.start) next.set(key, { stage, count, start: first });
+    };
+    let match: bigint | undefined;
+    const advance = ({ stage, count, start: first }: Progress) => {
+      const expected = stages[stage];
+      if (sample.bits !== expected.bits) return;
+      const indefinite = expected.count === Infinity;
+      if (indefinite || count + 1 < expected.count) keep(stage, indefinite ? 1 : count + 1, first);
+      if (indefinite || count + 1 === expected.count) {
+        if (stage + 1 < stages.length) keep(stage + 1, 0, first);
+        else if (match === undefined || first < match) match = first;
+      }
+    };
+    for (const candidate of progress.values()) advance(candidate);
+    advance({ stage: 0, count: 0, start: sample.tick });
+    progress = next;
+    if (match !== undefined) yield { start: String(match), end: String(sample.tick) };
+  }
+}
+
+export async function findFsmSequence(
+  source: CompareSource, state: Signal, tick: string, direction: "previous" | "next",
+  sequence: string[], labels: ReadonlyMap<string, string>, operation: AbortSignal, clock?: FsmClock,
+) {
+  const cursor = BigInt(tick);
+  const stages = resolveFsmSequence(sequence, state.width, labels);
+  const end = direction === "previous" ? cursor - 1n : BigInt(source.meta.end);
+  let found: StateMatch | undefined;
+  for await (const match of sequenceMatches(source, state, BigInt(source.meta.start), end, stages, operation, clock)) {
+    if (direction === "previous") found = match;
+    else if (BigInt(match.end) > cursor) return match;
+  }
+  return found;
+}
 
 async function* stateTransitions(
   source: CompareSource,
@@ -179,17 +351,13 @@ export async function inspectStateMachine(
       labels.set(key.toLowerCase(), label);
     }
   }
-  const sequence = (args.sequence as string[] | undefined) ?? [];
-  if (sequence.length > 64)
-    throw Error("State sequences are limited to 64 entries.");
-  const sequenceValues = sequence.map((item) => {
-    if (/^[01xz]+$/i.test(item) && item.length === descriptor.width)
-      return item.toLowerCase();
-    const matches = [...labels].filter(([, label]) => label === item);
-    if (matches.length !== 1)
-      throw Error("State name is missing or ambiguous: " + item);
-    return matches[0][0];
-  });
+  const clock = readFsmClock(args.clock);
+  if (clock) await findFsmClockSignal(source, clock);
+  const sequences = readFsmSequences(args.sequences);
+  const selected = args.sequenceName === undefined ? undefined
+    : sequences?.find(entry => entry.name === args.sequenceName);
+  if (args.sequenceName !== undefined && !selected) throw Error("Unknown FSM sequence name.");
+  const stages = resolveFsmSequence(selected?.states ?? args.sequence ?? [], descriptor.width, labels);
   const transitionLabels = args.transitionLabels as Record<string, unknown> | undefined;
   if (transitionLabels !== undefined &&
       (!transitionLabels || typeof transitionLabels !== "object" || Array.isArray(transitionLabels) ||
@@ -225,8 +393,7 @@ export async function inspectStateMachine(
     string,
     { from: string; to: string; occurrence: string; occurrences: string[]; count: number; occurrencesTruncated?: boolean }
   >();
-  const matches = [];
-  const recent: { bits: string; tick: string }[] = [];
+  const matches: StateMatch[] = [];
   let active: string | undefined;
   let activeTransition: StateTransition | undefined;
   let previous: string | undefined;
@@ -245,7 +412,6 @@ export async function inspectStateMachine(
     if (tick <= cursor) active = bits;
     if (bits === undefined) {
       previous = undefined;
-      recent.length = 0;
       if (tick <= cursor) activeTransition = undefined;
       continue;
     }
@@ -278,23 +444,14 @@ export async function inspectStateMachine(
       }
     }
     previous = bits;
-    if (!sequenceValues.length) continue;
-    recent.push({ bits, tick: String(tick < start ? start : tick) });
-    if (recent.length > sequenceValues.length) recent.shift();
-    if (
-      recent.length === sequenceValues.length &&
-      recent.every((event, index) => event.bits === sequenceValues[index])
-    ) {
-      if (matches.length < 1000)
-        matches.push({
-          start: recent[0].tick,
-          end: String(tick < start ? start : tick),
-        });
-      else {
-        sequenceTruncated = true;
-        truncated = true;
-      }
+  }
+  for await (const match of sequenceMatches(source, descriptor, start, end, stages, operation, clock)) {
+    if (matches.length >= 1000) {
+      sequenceTruncated = true;
+      truncated = true;
+      break;
     }
+    matches.push(match);
   }
   const describe = (bits: string) => ({
     bits,
@@ -304,6 +461,9 @@ export async function inspectStateMachine(
   });
   return {
     signal: name,
+    ...(clock && { clock }),
+    ...(sequences && { sequences }),
+    ...(selected && { sequenceName: selected.name }),
     tick: String(cursor),
     current: active === undefined ? undefined : describe(active),
     activeTransition: activeTransition?.to === active ? activeTransition : undefined,

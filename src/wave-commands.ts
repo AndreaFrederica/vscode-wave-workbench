@@ -3896,9 +3896,11 @@ export function registerWaveCommands(
       const saved = viewer.document.fsmViews?.find(
         (entry) => entry.signal === stateSignal,
       );
+      let editStateTable = true;
       if (saved) {
         const action = await vscode.window.showQuickPick(
           [
+            { label: "Open nState", action: "open" as const },
             { label: "Edit saved state table", action: "edit" as const },
             { label: "Clear saved state table", action: "clear" as const },
           ],
@@ -3908,6 +3910,7 @@ export function registerWaveCommands(
           },
         );
         if (!action) return;
+        editStateTable = action.action === "edit";
         if (action.action === "clear") {
           viewer.document.fsmViews = viewer.document.fsmViews?.filter(
             (entry) => entry.signal !== stateSignal,
@@ -3925,7 +3928,7 @@ export function registerWaveCommands(
           : [],
       );
       const savedStates = saved?.states ?? decoderStates;
-      const mapping = await vscode.window.showInputBox({
+      const mapping = !editStateTable ? "" : await vscode.window.showInputBox({
         title: "State encodings",
         prompt:
           "Enter a JSON object, or leave it empty to use four-state values.",
@@ -3935,9 +3938,9 @@ export function registerWaveCommands(
           : {}),
       });
       if (mapping === undefined) return;
-      const sequence = await vscode.window.showInputBox({
+      const sequence = !editStateTable ? saved!.sequence.join(", ") : await vscode.window.showInputBox({
         title: "State sequence",
-        prompt: "Separate consecutive state names or bit patterns with commas.",
+        prompt: "Separate state names or bit patterns with commas. Use :N or :* for loop counts.",
         ...(saved?.sequence.length ? { value: saved.sequence.join(", ") } : {}),
       });
       if (sequence === undefined) return;
@@ -3953,6 +3956,8 @@ export function registerWaveCommands(
           tick: String(cursorA),
           states: stateMapping ?? (saved ? saved.states : undefined),
           sequence: stateSequence,
+          clock: saved?.clock,
+          sequences: saved?.sequences,
           transitionLabels: saved?.transitionLabels,
           transitionConditions: saved?.transitionConditions,
           transitionActions: saved?.transitionActions,
@@ -3960,18 +3965,15 @@ export function registerWaveCommands(
         },
         AbortSignal.timeout(30000),
       );
-      if (stateMapping || saved) {
+      if (editStateTable && (stateMapping || stateSequence.length || saved)) {
         const views = viewer.document.fsmViews ?? [];
         viewer.document.fsmViews = [
           ...views.filter((entry) => entry.signal !== stateSignal),
           {
+            ...saved,
             signal: stateSignal,
-            states: stateMapping ?? saved!.states,
+            states: stateMapping ?? saved?.states ?? result.states,
             sequence: stateSequence,
-            ...(saved?.transitionLabels && { transitionLabels: saved.transitionLabels }),
-            ...(saved?.transitionConditions && { transitionConditions: saved.transitionConditions }),
-            ...(saved?.transitionActions && { transitionActions: saved.transitionActions }),
-            ...(saved?.stateActions && { stateActions: saved.stateActions }),
           },
         ];
         viewer.document.dirty = true;

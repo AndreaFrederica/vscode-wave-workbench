@@ -10678,6 +10678,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实录波对照。** VCS T-2022.06-SP2 使用 `+fsdb+delta +fsdb+sequential` 生成 FSDB，Verdi SDK 和独立读者均验证跳到 599 ns，并在 601 ns 识别最后一条弧 `01 → 10`。同一夹具由 Verilator 5.054 生成的 VCD 也能跳到 599 ns，601 ns 处记录槽末变化 `00 → 10`。结果见 `/tmp/ww-nstate-1253-jEZtXQ/verified.ndjson`。
 - [ ] **剩余范围。** 当前游标以 tick 定位。继续对照 Verdi State Animation 的重复同状态采样，以及命名序列、原生条件和动作提取、端口链接。原版 nState 与 VS Code 的 VNC 交互仍待验收，本批原版 nWave 探针因 Xvfb 缺少默认字体未启动。
 
+### 长期对齐批次 1254
+
+- [x] **nState 命名序列。** 按本机 Verdi T-2022.06-SP2 命令手册第 669–671、688–689 页及 Tcl 手册第 731、736–737 页，增加新建、修改、删除、清空序列，以及按状态或序列向前、向后搜索。支持 `状态:N` 和 `状态:*`，匹配区间按末次采样定位游标。可随 `.waveproj` 保存，并由前台和 headless `wave_fsm` 按名称读取。以录波事件为来源的搜索和旧工程的 `sequence` 字段继续可用。
+- [x] **时钟步进与状态延迟。** 按命令手册第 667–669 页，可绑定上升沿或下降沿，指定相对时钟沿的整数 tick 延迟，并逐个有效采样点步进，包括状态编码相同的相邻周期。`Add Signal(s) to Waveform` 可同时加入状态和绑定的时钟信号。
+- [x] **集中验收。** Chromium 验证创建命名序列、游标跳转和时钟配置。VCS T-2022.06-SP2 和 Verilator 5.054 分别生成真实 FSDB 和 VCD。Workbench 的 Verdi SDK、独立 FSDB 和 VCD 三条读取路径均在 7–37 ns 匹配 `IDLE, BUSY:2, DONE`，并在 17、27 ns 的两个 `BUSY` 样本之间双向步进。Node 回归通过 352 项、失败 0 项、按夹具配置跳过 737 项，包括同 tick 毛刺、同 ID 插入重试、跨工作树归组、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。证据见 `/tmp/ww-nstate-1254.l6Vc3V/`。
+- [ ] **原版与剩余范围。** 本机系统 Xvfb 可启动 Verdi，但原版 nState 批处理在超时前未执行探针。原版序列光标和 VS Code VNC 交互仍待验收。Workbench 当前使用手动时钟绑定、手动延迟及采样 tick 末值，精确循环次数支持 1–9999。继续对照原版 State Delay 自动检测、重复状态的转移弧高亮、条件和动作自动提取及端口链接。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

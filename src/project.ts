@@ -7,6 +7,7 @@ import type { WaveState } from "./shared/protocol";
 import type { Viewer } from "./viewer";
 import { readSimulationBreakpoints } from "./shared/simulation-breakpoints";
 import { readUvmSequenceTracks } from "./shared/uvm-sequence-track";
+import { readFsmClock, readFsmSequences, type FsmClock, type FsmSequence } from "./wave-fsm";
 import { validProtocolVerificationLink } from "./decoder-runtime/types";
 import {
   mapBindingPaths,
@@ -60,6 +61,8 @@ export interface FsmView {
   signal: string;
   states: Record<string, string>;
   sequence: string[];
+  clock?: FsmClock;
+  sequences?: FsmSequence[];
   transitionLabels?: Record<string, string>;
   transitionConditions?: Record<string, string>;
   transitionActions?: Record<string, string>;
@@ -259,7 +262,10 @@ function readFsmViews(value: unknown): FsmView[] | undefined {
             !/^[01xz]+$/i.test(key) || typeof action !== "string" || !action ||
             action.length > 4096 || /[\x00-\x1f]/.test(action))))
       throw Error("Invalid FSM state actions.");
+    const clock = readFsmClock(item.clock);
+    const sequences = readFsmSequences(item.sequences);
     result.push({ signal: item.signal, states: Object.fromEntries(states), sequence: [...item.sequence],
+      ...(clock && { clock }), ...(sequences && { sequences }),
       ...(transitionLabels && { transitionLabels: Object.fromEntries(Object.entries(transitionLabels)) }),
       ...(transitionConditions && { transitionConditions: Object.fromEntries(Object.entries(transitionConditions)) }),
       ...(transitionActions && { transitionActions: Object.fromEntries(Object.entries(transitionActions)) }),

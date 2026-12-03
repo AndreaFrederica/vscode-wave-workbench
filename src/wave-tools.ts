@@ -330,7 +330,7 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_fsm",
-    "Inspect observed transitions of a state signal, use a supplied state table or the signal decoder's complete-width rules, and search for consecutive states.",
+    "Inspect observed transitions of a state signal and search state sequences, optionally sampled on clock edges.",
     {
       waveform: { type: "string" },
       signal: { type: "string" },
@@ -341,7 +341,16 @@ export const toolDefinitions = [
         type: "object",
         description: "Four-state bit encodings mapped to state names.",
       },
-      sequence: { type: "array", items: { type: "string" }, maxItems: 64 },
+      sequence: { type: "array", items: { type: "string" }, maxItems: 64,
+        description: "State names or encodings. Add :N for an exact count or :* for one or more samples." },
+      clock: { type: "object", properties: {
+        signal: { type: "string" }, edge: { type: "string", enum: ["rising", "falling"] },
+        delay: { type: "string", description: "Nonnegative sampling delay in waveform ticks." },
+      }, required: ["signal", "edge"] },
+      sequences: { type: "array", maxItems: 64, items: { type: "object", properties: {
+        name: { type: "string" }, states: { type: "array", items: { type: "string" } },
+      }, required: ["name", "states"] } },
+      sequenceName: { type: "string", description: "Select a named sequence from the project or sequences argument." },
       transitionLabels: {
         type: "object",
         description: "Optional labels keyed by from>to four-state encodings.",

@@ -384,6 +384,8 @@ export function registerWaveForegroundTools(
                       ...args,
                       states: args.states ?? saved.states,
                       sequence: args.sequence ?? saved.sequence,
+                      clock: args.clock ?? saved.clock,
+                      sequences: args.sequences ?? saved.sequences,
                       transitionLabels: args.transitionLabels ?? saved.transitionLabels,
                       transitionConditions: args.transitionConditions ?? saved.transitionConditions,
                       transitionActions: args.transitionActions ?? saved.transitionActions,

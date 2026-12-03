@@ -4,8 +4,10 @@ import type { WaveTick } from "./shared/wave-tick";
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { Viewer } from "./viewer";
-import { findStateTransition, type inspectStateMachine } from "./wave-fsm";
+import { findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, readFsmClock,
+  readFsmSequences, resolveFsmSequence, type inspectStateMachine } from "./wave-fsm";
 import { findSignal } from "./signal-lookup";
+import type { FsmView } from "./project";
 import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
 import type { ReportError } from "./wave-extension-types";
@@ -48,6 +50,7 @@ export function showStateGraph(
       "</span>"
     );
   };
+  if (result.current) state(result.current);
   const edges = result.transitions
     .map(
       (edge) => {
@@ -119,7 +122,7 @@ export function showStateGraph(
         "</li>",
     )
     .join("");
-  const sequences = result.matches
+  const sequenceResults = result.matches
     .map(
       (match) =>
         '<li><button type="button" data-tick="' +
@@ -191,7 +194,13 @@ export function showStateGraph(
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
-    <p><button type="button" id="add-state-signal">Add State Signal to Waveform</button></p>
+    <p><button type="button" id="add-state-signal">Add Signal(s) to Waveform</button>
+      <button type="button" id="state-clock">Clock and State Delay</button> <span id="clock-description"></span></p>
+    <p><label for="search-target">Search for</label> <select id="search-target"></select>
+      <button type="button" data-search="previous">Search Backward</button>
+      <button type="button" data-search="next">Search Forward</button>
+      <button type="button" id="edit-sequences" aria-keyshortcuts="Control+S">Edit Search Sequences</button></p>
+    <p id="search-status" role="status" hidden></p>
     <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
     <p><button type="button" id="toggle-transition-actions" aria-pressed="true">Hide transition actions</button></p>
     <p><button type="button" id="toggle-state-actions" aria-pressed="true">Hide state actions</button></p>
@@ -210,7 +219,7 @@ export function showStateGraph(
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
     <h3>State transitions</h3><ul>${edges}</ul>
-    ${sequences ? "<h3>Sequence matches</h3><ul>" + sequences + "</ul>" : ""}
+    ${sequenceResults ? "<h3>Sequence matches</h3><ul>" + sequenceResults + "</ul>" : ""}
     ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
     ${result.sequenceTruncated ? "<p>Sequence match limit reached.</p>" : ""}
     <script nonce="${nonce}">
@@ -226,6 +235,28 @@ export function showStateGraph(
       const toggleAnnotation = document.getElementById("toggle-annotation");
       const toggleAnimation = document.getElementById("toggle-animation");
       const stateSteps = [...document.querySelectorAll("[data-state-step]")];
+      const searchTarget = document.getElementById("search-target");
+      const searchButtons = [...document.querySelectorAll("[data-search]")];
+      const editSequences = document.getElementById("edit-sequences");
+      const searchStatus = document.getElementById("search-status");
+      const clockDescription = document.getElementById("clock-description");
+      const searchStates = new Map(${JSON.stringify([...names]).replace(/</g, "\\u003c")});
+      let savedSequences = ${JSON.stringify(result.sequences ?? []).replace(/</g, "\\u003c")};
+      let clock = ${JSON.stringify(result.clock ?? null).replace(/</g, "\\u003c")};
+      function updateSearchTargets(selected = searchTarget.value) {
+        const group = (label, prefix, entries) => {
+          const group = document.createElement("optgroup");
+          group.label = label;
+          for (const [key, name] of entries) group.append(new Option(name, prefix + key));
+          return group;
+        };
+        searchTarget.replaceChildren(group("States", "state:", searchStates),
+          group("Sequences", "sequence:", savedSequences.map(({name}) => [name, name])));
+        if ([...searchTarget.options].some(option => option.value === selected)) searchTarget.value = selected;
+        else searchTarget.selectedIndex = 0;
+        clockDescription.textContent = clock ? clock.signal + " · " + clock.edge + " · delay " + (clock.delay ?? "0") + " ticks" : "";
+      }
+      updateSearchTargets();
       const toggleLargeFont = document.getElementById("toggle-large-font");
       const toggleJunctions = document.getElementById("toggle-junctions");
       const fitSelectSet = document.getElementById("fit-select-set");
@@ -347,9 +378,11 @@ export function showStateGraph(
       };
       const updateAnimation = () => {
         for (const button of stateSteps) button.disabled = !animationEnabled;
+        for (const button of searchButtons) button.disabled = !animationEnabled || !searchTarget.value;
         toggleAnimation.textContent = animationEnabled ? "Disable state animation" : "Enable state animation";
         toggleAnimation.setAttribute("aria-pressed", String(animationEnabled));
       };
+      updateAnimation();
       toggleAnnotation?.addEventListener("click", () => {
         annotationVisible = !annotationVisible;
         updateAnnotation();
@@ -399,7 +432,9 @@ export function showStateGraph(
             event.target.closest("input,textarea,button,[contenteditable]")) return;
         const key = event.key.toLowerCase();
         let button;
-        if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === "f")
+        if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === "s")
+          button = editSequences;
+        else if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === "f")
           button = fitSelectSet;
         else if (!event.altKey && !event.metaKey && !event.shiftKey && viewport && !fitting &&
                  ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
@@ -569,11 +604,38 @@ export function showStateGraph(
           host.postMessage({addStateSignal: true});
           return;
         }
+        if (event.target.closest("#edit-sequences")) {
+          host.postMessage({editSequences: true, target: searchTarget.value});
+          return;
+        }
+        if (event.target.closest("#state-clock")) {
+          host.postMessage({editClock: true});
+          return;
+        }
+        const search = event.target.closest("[data-search]")?.dataset.search;
+        if (search !== undefined) {
+          host.postMessage({search, target: searchTarget.value});
+          return;
+        }
         const tick = event.target.closest("button")?.dataset.tick;
         if (tick !== undefined) host.postMessage({tick});
       });
       window.addEventListener("message", ({data}) => {
+        if (data.searchSettings) {
+          savedSequences = data.searchSettings.sequences;
+          clock = data.searchSettings.clock;
+          updateSearchTargets(data.searchSettings.target);
+          updateAnimation();
+          return;
+        }
+        if (typeof data.searchStatus === "string") {
+          searchStatus.textContent = data.searchStatus;
+          searchStatus.hidden = !data.searchStatus;
+          return;
+        }
         if (data.rename) {
+          searchStates.set(data.rename, data.label);
+          updateSearchTargets();
           for (const node of states)
             if (node.dataset.state === data.rename) node.textContent = data.label;
           const editor = document.querySelector('[data-state-edit="' + data.rename + '"]');
@@ -620,6 +682,93 @@ export function showStateGraph(
   let last: WaveTick | undefined = result.tick;
   let stepping = false;
   let reading = false;
+  let editing = false;
+  let clock = result.clock;
+  let sequences = result.sequences ?? [];
+  const settings = () => viewer.document.fsmViews?.find(entry => entry.signal === result.signal);
+  function saveSettings(change: Partial<FsmView>) {
+    viewer.document.fsmViews = [
+      ...(viewer.document.fsmViews ?? []).filter(entry => entry.signal !== result.signal),
+      { signal: result.signal, states: result.states, sequence: [], ...settings(), ...change },
+    ];
+    viewer.document.dirty = true;
+  }
+  function showSearchSettings(target?: string) {
+    return panel.webview.postMessage({ searchSettings: { sequences, clock, target } });
+  }
+  async function configureClock() {
+    const signal = await code.window.showInputBox({
+      title: "nState clock signal", value: clock?.signal,
+      prompt: "Enter the full waveform signal path. Leave empty to use state changes for stepping.",
+    });
+    if (signal === undefined || controller.signal.aborted || viewer.disposed) return;
+    let next: typeof clock;
+    if (signal.trim()) {
+      const edge = await code.window.showQuickPick(["rising", "falling"] as const, { title: "nState clock edge" });
+      if (!edge) return;
+      const delay = await code.window.showInputBox({
+        title: "nState state delay", value: clock?.delay ?? "0",
+        prompt: "Enter the delay from the clock edge in waveform ticks.",
+        validateInput: value => /^\d{1,20}$/.test(value) ? undefined : "Enter a nonnegative number of ticks.",
+      });
+      if (delay === undefined || controller.signal.aborted || viewer.disposed) return;
+      next = readFsmClock({ signal: signal.trim(), edge, delay });
+      await findFsmClockSignal(viewer, next!);
+    }
+    if (controller.signal.aborted || viewer.disposed) return;
+    clock = next;
+    saveSettings({ clock });
+    await showSearchSettings();
+  }
+  async function configureSequences(target: unknown) {
+    const operations = ["New sequence", "Modify sequence", "Delete sequence", "Delete all sequences"] as const;
+    const action = await code.window.showQuickPick(sequences.length ? operations : [operations[0]],
+      { title: "Edit nState Search Sequences" });
+    if (!action || controller.signal.aborted || viewer.disposed) return;
+    if (action === "Delete all sequences") {
+      sequences = [];
+      saveSettings({ sequences });
+      await showSearchSettings();
+      return;
+    }
+    const existing = action === "New sequence" ? undefined : await code.window.showQuickPick(
+      sequences.map(entry => ({ label: entry.name, picked: target === "sequence:" + entry.name, entry })),
+      { title: action, matchOnDescription: false },
+    );
+    if ((action !== "New sequence" && !existing) || controller.signal.aborted || viewer.disposed) return;
+    const other = sequences.filter(entry => entry !== existing?.entry);
+    let selection: string | undefined;
+    if (action !== "Delete sequence") {
+      const name = await code.window.showInputBox({
+        title: "nState sequence name", value: existing?.label,
+        validateInput: value => !value.trim() || value.length > 160 || /[\x00-\x1f]/.test(value)
+          || other.some(entry => entry.name === value.trim()) ? "Enter a unique sequence name." : undefined,
+      });
+      if (name === undefined) return;
+      const signal = await stateSignal();
+      const expression = await code.window.showInputBox({
+        title: "nState sequence states", value: existing?.entry.states.join(", "),
+        prompt: "Separate states with commas. Use :N for an exact loop count or :* for one or more samples.",
+        validateInput: value => {
+          try {
+            const states = value.split(",").map(field => field.trim());
+            readFsmSequences([{ name: name.trim(), states }]);
+            resolveFsmSequence(states, signal.width, names);
+          } catch (error) {
+            return error instanceof Error ? error.message : String(error);
+          }
+        },
+      });
+      if (expression === undefined || controller.signal.aborted || viewer.disposed) return;
+      const stages = resolveFsmSequence(expression.split(",").map(field => field.trim()), signal.width, names);
+      const states = stages.map(({ bits, count }) => bits + (count === 1 ? "" : count === Infinity ? ":*" : ":" + count));
+      other.push({ name: name.trim(), states });
+      selection = "sequence:" + name.trim();
+    }
+    sequences = readFsmSequences(other)!;
+    saveSettings({ sequences });
+    await showSearchSettings(selection);
+  }
   const timer = setInterval(async () => {
     const cursor = viewer.rtlCursor?.tick;
     if (
@@ -652,7 +801,20 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, search, target }) => {
+    if (editClock === true || editSequences === true) {
+      if (viewer.disposed || editing || stepping) return;
+      editing = true;
+      try {
+        if (editClock === true) await configureClock();
+        else await configureSequences(target);
+      } catch (error) {
+        if (!controller.signal.aborted) report(error);
+      } finally {
+        editing = false;
+      }
+      return;
+    }
     if (typeof rename === "string") {
       if (!names.has(rename) || viewer.disposed) return;
       const current = names.get(rename)!;
@@ -666,23 +828,9 @@ export function showStateGraph(
             : undefined,
       });
       if (label === undefined || viewer.disposed) return;
-      const signal = result.signal;
-      const existing = viewer.document.fsmViews?.find((entry) => entry.signal === signal);
       const states = Object.fromEntries(names);
       states[rename] = label.trim();
-      viewer.document.fsmViews = [
-        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== signal),
-        {
-          signal,
-          states,
-          sequence: existing?.sequence ?? [],
-          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
-          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
-          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
-          ...(existing?.stateActions && { stateActions: existing.stateActions }),
-        },
-      ];
-      viewer.document.dirty = true;
+      saveSettings({ states });
       names.set(rename, label.trim());
       await panel.webview.postMessage({ rename, label: label.trim() });
       return;
@@ -704,19 +852,7 @@ export function showStateGraph(
       const transitionLabels = { ...(existing?.transitionLabels ?? {}) };
       if (label.trim()) transitionLabels[transition] = label.trim();
       else delete transitionLabels[transition];
-      viewer.document.fsmViews = [
-        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
-        {
-          signal: result.signal,
-          states: existing?.states ?? result.states,
-          sequence: existing?.sequence ?? [],
-          ...(Object.keys(transitionLabels).length && { transitionLabels }),
-          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
-          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
-          ...(existing?.stateActions && { stateActions: existing.stateActions }),
-        },
-      ];
-      viewer.document.dirty = true;
+      saveSettings({ transitionLabels });
       await panel.webview.postMessage({ transition, label: label.trim() });
       return;
     }
@@ -737,19 +873,7 @@ export function showStateGraph(
       const transitionConditions = { ...(existing?.transitionConditions ?? {}) };
       if (condition.trim()) transitionConditions[transitionCondition] = condition.trim();
       else delete transitionConditions[transitionCondition];
-      viewer.document.fsmViews = [
-        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
-        {
-          signal: result.signal,
-          states: existing?.states ?? result.states,
-          sequence: existing?.sequence ?? [],
-          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
-          ...(Object.keys(transitionConditions).length && { transitionConditions }),
-          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
-          ...(existing?.stateActions && { stateActions: existing.stateActions }),
-        },
-      ];
-      viewer.document.dirty = true;
+      saveSettings({ transitionConditions });
       await panel.webview.postMessage({ transitionCondition, condition: condition.trim() });
       return;
     }
@@ -770,19 +894,7 @@ export function showStateGraph(
       const transitionActions = { ...(existing?.transitionActions ?? {}) };
       if (action.trim()) transitionActions[transitionAction] = action.trim();
       else delete transitionActions[transitionAction];
-      viewer.document.fsmViews = [
-        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
-        {
-          signal: result.signal,
-          states: existing?.states ?? result.states,
-          sequence: existing?.sequence ?? [],
-          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
-          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
-          ...(Object.keys(transitionActions).length && { transitionActions }),
-          ...(existing?.stateActions && { stateActions: existing.stateActions }),
-        },
-      ];
-      viewer.document.dirty = true;
+      saveSettings({ transitionActions });
       await panel.webview.postMessage({ transitionAction, action: action.trim() });
       return;
     }
@@ -803,32 +915,37 @@ export function showStateGraph(
       const stateActions = { ...(existing?.stateActions ?? {}) };
       if (action.trim()) stateActions[stateAction] = action.trim();
       else delete stateActions[stateAction];
-      viewer.document.fsmViews = [
-        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
-        {
-          signal: result.signal,
-          states: existing?.states ?? result.states,
-          sequence: existing?.sequence ?? [],
-          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
-          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
-          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
-          ...(Object.keys(stateActions).length && { stateActions }),
-        },
-      ];
-      viewer.document.dirty = true;
+      saveSettings({ stateActions });
       await panel.webview.postMessage({ stateAction, action: action.trim() });
       return;
     }
-    if (stateStep === "previous" || stateStep === "next") {
-      if (viewer.disposed || stepping) return;
+    const direction = search ?? stateStep;
+    if (direction === "previous" || direction === "next") {
+      if (viewer.disposed || stepping || editing) return;
       const current = String(viewer.rtlCursor?.tick ?? result.tick);
       stepping = true;
       try {
         const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
-        const target = await findStateTransition(viewer, await stateSignal(), current, stateStep, operation);
-        if (!target || viewer.disposed || String(viewer.rtlCursor?.tick ?? result.tick) !== current) return;
+        const signal = await stateSignal();
+        let destination: string | undefined;
+        if (search !== undefined) {
+          if (typeof target !== "string") return;
+          const sequence = target.startsWith("sequence:") ? sequences.find(entry => entry.name === target.slice(9))?.states
+            : target.startsWith("state:") && names.has(target.slice(6)) ? [target.slice(6)] : undefined;
+          if (!sequence) return;
+          const match = await findFsmSequence(viewer, signal, current, direction, sequence, names, operation, clock);
+          destination = match?.end;
+          if (!viewer.disposed && String(viewer.rtlCursor?.tick ?? result.tick) === current) {
+            await panel.webview.postMessage({ searchStatus: match
+              ? "Match at ticks " + match.start + "–" + match.end : "No match in this direction." });
+          }
+        } else {
+          destination = clock ? await findFsmSample(viewer, signal, current, direction, clock, operation)
+            : (await findStateTransition(viewer, signal, current, direction, operation))?.tick;
+        }
+        if (!destination || viewer.disposed || String(viewer.rtlCursor?.tick ?? result.tick) !== current) return;
         viewer.panel.reveal(viewer.panel.viewColumn, true);
-        await editWaveView(viewer, { action: "cursor", tick: target.tick, reveal: true }, operation);
+        await editWaveView(viewer, { action: "cursor", tick: destination, reveal: true }, operation);
       } catch (error) {
         if (!controller.signal.aborted) report(error);
       } finally {
@@ -839,7 +956,8 @@ export function showStateGraph(
     if (addStateSignal === true) {
       if (viewer.disposed) return;
       try {
-        await editWaveView(viewer, { action: "add", signals: [result.signal] }, controller.signal);
+        const signals = [...new Set([result.signal, ...(clock ? [clock.signal] : [])])];
+        await editWaveView(viewer, { action: "add", signals }, controller.signal);
       } catch (error) {
         if (!controller.signal.aborted) report(error);
       }

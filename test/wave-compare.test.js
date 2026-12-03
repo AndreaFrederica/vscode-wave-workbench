@@ -20,7 +20,7 @@ const { readNCompareReport } = require("../dist/wave-ncompare-report");
 const { comparisonPlotRange, comparisonReport, comparisonSettingsFor, createComparisonRunner } = require("../dist/wave-compare-run");
 const { rankUpstreamWaveforms, traceComparisonDivergence } = require("../dist/wave-divergence");
 const { findWaveEvent, orderedWaveEvents } = require("../dist/wave-find-event");
-const { decoderStateLabels, findStateTransition, inspectStateMachine } = require("../dist/wave-fsm");
+const { decoderStateLabels, findFsmSample, findFsmSequence, findStateTransition, inspectStateMachine } = require("../dist/wave-fsm");
 const { firstUnknown } = require("../dist/wave-trace-unknown");
 const { linkVerificationTransactions, readVerificationEvents } = require("../dist/verification-events");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
@@ -5073,6 +5073,47 @@ test("FSM navigation reads transitions beyond the presentation limit and keeps t
   assert.deepEqual(await seek("999999", "active"), { tick: "601", from: "10", to: "00" });
   assert.equal(await seek("0", "previous"), undefined);
   assert.equal(await seek("601", "next"), undefined);
+});
+
+test("FSM samples unchanged states at delayed clock edges and searches named loop sequences", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-fsm-clock-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "fsm.vcd");
+  await writeFile(file, [
+    "$timescale 1ns $end", "$scope module tb $end", "$var reg 2 ! state $end",
+    '$var wire 1 " clk $end', "$upscope $end", "$enddefinitions $end", "#0", "b00 !", '0"',
+    "#5", '1"', "#10", '0"', "#15", '1"', "#17", "b01 !", "#20", '0"',
+    "#25", '1"', "#30", '0"', "#35", '1"', "#37", "b00 !", "b10 !", "#40", '0"',
+    "#45", '1"', "#47", "b00 !", "#50", '0"', "#55", '1"', "#57", "",
+  ].join("\n"));
+  const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend"));
+  t.after(() => backend.dispose());
+  const meta = await backend.request("open", { path: file });
+  const source = { backend, meta };
+  const signal = meta.signals.find(({ name }) => name === "state[1:0]" || name === "state");
+  const clock = { signal: "tb.clk", edge: "rising", delay: "2" };
+  const states = { "00": "IDLE", "01": "BUSY", "10": "DONE" };
+  const sequences = [
+    { name: "fixed", states: ["IDLE", "BUSY:2", "DONE"] },
+    { name: "variable", states: ["IDLE", "BUSY:*", "DONE"] },
+    { name: "same", states: ["BUSY", "BUSY"] },
+  ];
+  const inspect = (sequenceName, overrides) => inspectStateMachine(source, {
+    signal: "tb.state", states, clock, sequences, sequenceName, ...overrides,
+  }, operation());
+  assert.deepEqual((await inspect("fixed")).matches, [{ start: "7", end: "37" }]);
+  assert.deepEqual((await inspect("variable")).matches, [{ start: "7", end: "37" }]);
+  assert.deepEqual((await inspect("same", { start: "16", end: "27" })).matches, [{ start: "17", end: "27" }]);
+  assert.deepEqual((await inspect("fixed", { clock: { ...clock, delay: "0" } })).matches, [{ start: "15", end: "45" }]);
+  assert.deepEqual((await inspect("fixed", { clock: undefined })).matches, []);
+  assert.equal(await findFsmSample(source, signal, "17", "next", clock, operation()), "27");
+  assert.equal(await findFsmSample(source, signal, "27", "previous", clock, operation()), "17");
+  assert.equal(await findFsmSample(source, signal, "35", "previous", { ...clock, edge: "falling" }, operation()), "32");
+  for (const [cursor, direction] of [["27", "next"], ["38", "previous"]]) {
+    assert.deepEqual(await findFsmSequence(source, signal, cursor, direction,
+      sequences[0].states, new Map(Object.entries(states)), operation(), clock), { start: "7", end: "37" });
+  }
+  await assert.rejects(inspect("missing"), /Unknown FSM sequence/);
 });
 
 test("FSM decoder labels use only complete-width unbranched rules", () => {

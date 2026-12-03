@@ -19,6 +19,7 @@ test("headless wave_fsm reuses the project state table when states are omitted",
       signal: "tb.dut.clk",
       states: { "0": "PROJECT_LOW", "1": "PROJECT_HIGH" },
       sequence: ["PROJECT_LOW", "PROJECT_HIGH"],
+      sequences: [{ name: "Named rising", states: ["PROJECT_LOW", "PROJECT_HIGH"] }],
     }],
     view: {
       chosen: [], start: 0, end: 50, cursorA: 0, cursorB: null, markers: [],
@@ -29,11 +30,12 @@ test("headless wave_fsm reuses the project state table when states are omitted",
   }));
   const [, result] = callTraceMcp(directory, [
     ["wave_open", { path: project }],
-    ["wave_fsm", { signal: "tb.dut.clk", sequence: ["PROJECT_LOW", "PROJECT_HIGH"] }],
+    ["wave_fsm", { signal: "tb.dut.clk", sequenceName: "Named rising" }],
   ]);
   assert.equal(result.current.label, "PROJECT_LOW");
   assert.deepEqual(result.states, { "0": "PROJECT_LOW", "1": "PROJECT_HIGH" });
   assert.equal(result.matches.length, 5);
+  assert.equal(result.sequenceName, "Named rising");
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
