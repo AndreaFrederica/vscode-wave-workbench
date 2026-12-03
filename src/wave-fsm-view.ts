@@ -49,18 +49,32 @@ export function showStateGraph(
   };
   const edges = result.transitions
     .map(
-      (edge) =>
-        "<li>" +
-        state(edge.from) +
-        ' <button type="button" data-tick="' +
-        edge.occurrence +
-        '" title="First occurrence at tick ' +
-        edge.occurrence +
-        '">→ ' +
-        edge.count +
-        "</button> " +
-        state(edge.to) +
-        "</li>",
+      (edge) => {
+        const occurrences = edge.occurrences ?? [edge.occurrence];
+        const buttons = occurrences
+          .map(
+            (tick, index) =>
+              '<button type="button" data-tick="' +
+              tick +
+              '" title="Transition occurrence at tick ' +
+              tick +
+              '">' +
+              (index === 0 ? "→ " : "· ") +
+              tick +
+              "</button>",
+          )
+          .join(" ");
+        return (
+          "<li>" +
+          state(edge.from) +
+          " " +
+          buttons +
+          " " +
+          state(edge.to) +
+          (edge.occurrencesTruncated ? " <small>(more occurrences omitted)</small>" : "") +
+          "</li>"
+        );
+      },
     )
     .join("");
   const sequences = result.matches
@@ -195,7 +209,7 @@ export function showStateGraph(
     </script></body></html>`;
   const allowed = new Set([
     ...result.matches.map(({ end }) => end),
-    ...result.transitions.map(({ occurrence }) => occurrence),
+    ...result.transitions.flatMap(({ occurrence, occurrences }) => occurrences ?? [occurrence]),
   ]);
   const controller = new AbortController();
   let last: WaveTick | undefined;

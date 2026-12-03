@@ -5043,6 +5043,7 @@ test("cycle alignment pairs reset-relative sampling edges with different phases 
   assert.equal(fsm.current.label, "BUSY");
   assert.deepEqual(fsm.matches, [{ start: "0", end: "4" }]);
   assert.equal(fsm.transitions[1].from.label, "BUSY");
+  assert.deepEqual(fsm.transitions[0].occurrences, ["2"]);
 });
 
 test("text comparison keeps same-tick order, exact values and unavailable samples", async (t) => {

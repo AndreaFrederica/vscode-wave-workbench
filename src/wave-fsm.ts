@@ -62,7 +62,7 @@ export async function inspectStateMachine(
   });
   const transitions = new Map<
     string,
-    { from: string; to: string; occurrence: string; count: number }
+    { from: string; to: string; occurrence: string; occurrences: string[]; count: number; occurrencesTruncated?: boolean }
   >();
   const matches = [];
   const recent: { bits: string; tick: string }[] = [];
@@ -82,12 +82,17 @@ export async function inspectStateMachine(
     if (previous !== undefined) {
       const key = previous + ">" + bits;
       const existing = transitions.get(key);
-      if (existing) existing.count++;
+      if (existing) {
+        existing.count++;
+        if (existing.occurrences.length < 256) existing.occurrences.push(String(tick));
+        else existing.occurrencesTruncated = true;
+      }
       else if (transitions.size < 4096)
         transitions.set(key, {
           from: previous,
           to: bits,
           occurrence: String(tick),
+          occurrences: [String(tick)],
           count: 1,
         });
       else truncated = true;
