@@ -2184,7 +2184,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       viewer, result, error => errors.push(String(error)), async () => ({
         root: 0, scope: 'elaborated',
         signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location}],
-        assignments: [{kind: 'nonblocking', targets: [0], value: {op: 'unsignedBit', args: true},
+        assignments: [{kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: true}, '2000000'],
           location, hasUnresolvedOperands: false, inputs: []}],
       }));
     await page.exposeFunction('sendToHost', async message => {
@@ -2262,7 +2262,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     });
     await page.getByRole('button', {name: 'Load RTL Conditions'}).click();
     const rtl = page.getByRole('region', {name: 'RTL conditions'});
-    await expect(rtl).toContainText('LOW → HIGH');
+    await expect(rtl).toContainText('LOW → HIGH · NBA delay 2000000 fs');
     await rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'}).getByRole('button', {name: 'Open RTL'}).click();
     await expect.poll(() => openedSource).toEqual([{uri: location.uri, line: 6, character: 4}]);
     expect(errors).toEqual([]);

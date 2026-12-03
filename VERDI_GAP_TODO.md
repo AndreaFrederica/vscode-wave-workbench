@@ -10699,6 +10699,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **两进程 FSM 实测。** VCS T-2022.06-SP2 FSDB 和 Verilator 5.054 VCD 加设计数据库的数据在六条 RTL 候选、条件、触发沿及源码位置上完全一致，包含正常转移和复位分支。Chromium 验证从状态图打开对应 RTL。类型检查、构建通过。Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。日志和对照输出见 `/tmp/ww-nstate-1256.KB6l2M/`。
 - [ ] **剩余范围。** 当前提取以可解析的整信号赋值和条件为依据，保存各条源码候选，赋值覆盖顺序、动作提取及 FSM 间端口连接仍需实现。实测中 VIDE 对该夹具的局部命名常量未返回值，相关赋值报告为未解析。原版 Verdi 在 VNC 加载自带 VHDL 示例并打开 nSchema，顶层 `system` 查询返回 0，尚未得到子实例的原生状态图及条件表。
 
+### 长期对齐批次 1257
+
+- [x] **RTL 状态编码及固定 NBA 延迟。** 使用当前版 VIDE 并显式链接 VCS KDB 或 Verilator 设计索引后，两端均自动识别模块 `localparam` 的状态编码。对 `current <= #2 next`，VIDE 单独输出 RHS 和精确物理延迟，Workbench 随跨实例 ID 映射传递该字段，并在 nState RTL 条件表显示延迟。普通赋值值字段维持原有追踪语义。
+- [x] **真实仿真对照。** 命名 `localparam` 和 SystemVerilog `enum` 两种夹具的 VCS FSDB 与 Verilator VCD 对照均自动得到 `IDLE`、`BUSY`、`DONE` 和六条一致候选，未解析赋值数均为零。枚举夹具的三条非复位转移均携带 2 ns 延迟。对照输出见 `/tmp/ww-nstate-1257.NA3Gw3/after.ndjson`。
+- [x] **集中回归。** 以 GCC 14 的 C++ 运行库完成 VIDE 链接，赋值追踪单元测试 49 项通过。使用本次构建的 VIDE，Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。类型检查和 Chromium 的状态图延迟显示、源码跳转通过。
+- [ ] **剩余范围。** 固定延迟字段覆盖可解析的字面量和整信号 NBA。动态或事件控制延迟、赋值覆盖顺序、动作提取、FSM 间端口连接及原版 nState 条件表仍待验证或实现。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

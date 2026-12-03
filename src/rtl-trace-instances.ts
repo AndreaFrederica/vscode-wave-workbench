@@ -739,6 +739,7 @@ export async function expandInstanceTrace(
           continuousVariableDelay: remapVariableDelay(assignment.continuousVariableDelay, mapping),
           continuousDelayExpression: remapDelayExpression(assignment.continuousDelayExpression, mapping),
           continuousDelayTuple: remapDelayTuple(assignment.continuousDelayTuple, mapping),
+          delayedNonblockingValue: remapDelayExpression(assignment.delayedNonblockingValue, mapping),
           wordRead: remapWordRead(assignment.wordRead, mapping),
           fieldRead: remapFieldRead(assignment.fieldRead, mapping),
           targetField: remapFieldRead(assignment.targetField, mapping),
@@ -1904,6 +1905,7 @@ async function bindGenerateAssignments(
         continuousVariableDelay: remapVariableDelay(assignment.continuousVariableDelay, ids),
         continuousDelayExpression: remapDelayExpression(assignment.continuousDelayExpression, ids, undefined, indices),
         continuousDelayTuple: remapDelayTuple(assignment.continuousDelayTuple, ids, undefined, indices),
+        delayedNonblockingValue: remapDelayExpression(assignment.delayedNonblockingValue, ids, undefined, indices),
         wordRead: remapWordRead(assignment.wordRead, ids, undefined, indices),
         fieldRead: remapFieldRead(assignment.fieldRead, ids),
         targetField: remapFieldRead(assignment.targetField, ids),
@@ -2766,6 +2768,8 @@ function bindHierarchicalOperands(
       continuousDelayExpression: unresolved ? undefined :
         remapDelayExpression(assignment.continuousDelayExpression, localIds, scopedIds),
       continuousDelayTuple: unresolved ? undefined : remapDelayTuple(assignment.continuousDelayTuple, localIds, scopedIds),
+      delayedNonblockingValue: unresolved ? undefined :
+        remapDelayExpression(assignment.delayedNonblockingValue, localIds, scopedIds),
       unresolvedControlOnly: unresolved
         ? undefined
         : assignment.unresolvedControlOnly,

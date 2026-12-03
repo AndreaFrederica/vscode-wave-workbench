@@ -19,9 +19,8 @@ export async function extractFsmRtl(
   const declarations = new Map(trace.signals.map(signal => [signal.id, signal]));
   const root = declarations.get(trace.root);
   if (!root) throw Error("The RTL trace has no current-state declaration.");
-  const local = trace.signals.filter(signal => signal.instance === root.instance);
   const constants = new Map<number, TraceOperand>();
-  for (const signal of local) {
+  for (const signal of trace.signals) {
     const constant = signal.enumValue ?? signal.instanceParameterValue ?? signal.parameterValue ?? signal.packageParameterValue;
     if (constant) constants.set(signal.id, { ...constant, width: constant.bits.length });
   }
@@ -29,7 +28,7 @@ export async function extractFsmRtl(
   const entireValue = (assignment: Assignment) => assignment.targets.length === 1 &&
     !assignment.targetRange && !assignment.targetCoordinates && !assignment.targetField &&
     !assignment.targetIndex && !assignment.targetElementIndex && !assignment.targetIndexedPart &&
-    !assignment.hasUnresolvedOperands && assignment.value;
+    !assignment.hasUnresolvedOperands && (assignment.value ?? assignment.delayedNonblockingValue?.[0]);
   const stateWrites = writes(root.id);
   const aliases = new Set(stateWrites.flatMap(assignment => {
     const value = entireValue(assignment);
@@ -88,6 +87,7 @@ export async function extractFsmRtl(
   }
   const candidates: {
     from: string; to: string; source: Location;
+    storageDelayFs?: string;
     conditions: { text?: string; takenWhenTrue: boolean; source: Location }[];
   }[] = [];
   const unresolved = new Set<Assignment>();
@@ -134,7 +134,9 @@ export async function extractFsmRtl(
         const conditions = await Promise.all(clauses.filter(item => item.value === undefined).map(async ({ guard }) => ({
           text: await sourceText(guard.location), takenWhenTrue: guard.takenWhenTrue, source: guard.location,
         })));
-        candidates.push({ from, to, source: assignment.location, conditions });
+        const storageDelayFs = (transfer ?? assignment).delayedNonblockingValue?.[1];
+        candidates.push({ from, to, source: assignment.location, conditions,
+          ...(storageDelayFs !== undefined && { storageDelayFs }) });
       }
     }
   }

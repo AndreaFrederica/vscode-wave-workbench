@@ -257,7 +257,8 @@ export function showStateGraph(
         const clauses = document.createElement("ul");
         data.candidates.forEach((edge, index) => {
           const row = document.createElement("li");
-          row.textContent = edge.from + " → " + edge.to + (edge.condition ? " · " + edge.condition : "") + " ";
+          row.textContent = edge.from + " → " + edge.to + (edge.condition ? " · " + edge.condition : "") +
+            (edge.storageDelayFs === undefined ? "" : " · NBA delay " + edge.storageDelayFs + " fs") + " ";
           const button = document.createElement("button");
           button.textContent = "Open RTL";
           button.addEventListener("click", () => host.postMessage({rtlSource: index}));
@@ -911,14 +912,16 @@ export function showStateGraph(
         const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
         await panel.webview.postMessage({ rtlStatus: "Reading RTL trace…" });
         const signal = await stateSignal();
-        rtl = await extractFsmRtl(await queryRtl(operation), signal.width, Object.fromEntries(names), operation);
+        const labels = settings()?.states ?? result.states;
+        rtl = await extractFsmRtl(await queryRtl(operation), signal.width, labels, operation);
         operation.throwIfAborted();
         await panel.webview.postMessage({ rtl: {
           current: rtl.current.signal, next: rtl.next?.signal, triggers: rtl.triggers,
           controls: rtl.controls, unresolved: rtl.unresolved.length,
           candidates: rtl.candidates.map(edge => ({
-            from: names.get(edge.from) ?? rtl!.states[edge.from],
-            to: names.get(edge.to) ?? rtl!.states[edge.to],
+            from: rtl!.states[edge.from],
+            to: rtl!.states[edge.to],
+            storageDelayFs: edge.storageDelayFs,
             condition: edge.conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
               : "!(" + (guard.text ?? "condition") + ")").join(" && "),
           })),
