@@ -10135,5 +10135,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1160
 
 - [x] **后台断言详情。** `wave_assertion_summary` 现在同时返回按 property 聚合的 `summaries` 和逐 attempt 的 `attempts`。结构化记录中的子序列、标量局部变量、offending expressions、normalized/native status、时间和记录号可由 MCP/前台调用者读取。
-- [x] **入口回归。** 断言汇总工具使用临时 JSONL 实测返回聚合和逐 attempt metadata，类型检查、构建及 6 项断言汇总测试通过。
+- [x] **入口回归。** 断言汇总工具使用临时 JSONL 实测返回聚合和逐 attempt metadata，类型检查、构建及 6 项断言汇总测试通过。 随后 `test/mcp-headless.test.js` 通过 12 项、失败 0 项、跳过 519 项，确认 MCP host 注册路径。
 - [ ] **原生字段边界。** FSDB/NPI 没有提供的 property 子序列、局部变量及额外 accepted/disabled 原生属性仍保持省略，并在清单中作为仿真器能力限制。
