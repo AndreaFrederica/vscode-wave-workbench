@@ -10719,6 +10719,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实仿真对照。** VCS FSDB 和 Verilator VCD 的提取结果一致。`Idle` 时 `ready=1`、`busy=0`，`Busy` 时相反。`Idle → Busy` 分支关联 `pulse=1` 赋值及顶层连接 `action_tb.pulse`。原版 Verdi `fsdbreport` 确认 11 ns 时脉冲拉高，15 ns 进入 `Busy` 时拉低。Chromium 验证动作源码导航，Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。证据见 `/tmp/ww-nstate-1259.0ugdo1/`。
 - [ ] **剩余范围。** 动作覆盖顺序、跨过程动作关联、跨 FSM 端口导航以及原版 nState 动作表的直接对照仍待完成。
 
+### 长期对齐批次 1260
+
+- [x] **跨 FSM 端口链路。** `Port Links` 显示从当前状态出发、经过已解析的端口连接、到达另一个实例的状态寄存器的最短 RTL 路径。可逐段打开源码，或沿用当前录波游标打开目标状态图。`wave_fsm` 的 `rtl: true` 返回路径及源码位置。
+- [x] **真实仿真对照。** VCS FSDB 和 Verilator VCD 得到同一条五段路径，经过发送端输出、顶层连线、接收端输入和下一态逻辑。连接到同一输入的计数器未被识别为状态机。原版 `fsdbreport` 确认 15 ns 的 `dispatch` 和 25 ns 的 `Idle → Run`。Chromium 验证开关、单段源码跳转和目标状态图保留游标。Node 回归通过 352 项、失败 0 项、跳过 737 项。证据见 `/tmp/ww-nstate-1260.W2hKf3/`。
+- [ ] **剩余范围。** 导航覆盖可解析的单目标 RTL 依赖及带自状态控制的边沿触发存储。反向端口导航、同图布局、未录波状态的图形展示以及原版 nState 端口链路交互仍待完成。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

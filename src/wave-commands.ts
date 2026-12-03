@@ -190,7 +190,7 @@ export function registerWaveCommands(
       args: Record<string, unknown>,
       operation: AbortSignal,
     ) => Promise<unknown>;
-    traceFsmRtl: (viewer: Viewer, signal: string, ...query: Parameters<FsmRtlQuery>) => ReturnType<FsmRtlQuery>;
+    traceFsmRtl: (viewer: Viewer, signal: string, operation: AbortSignal, direction: Parameters<FsmRtlQuery>[1]) => ReturnType<FsmRtlQuery>;
     clockDomains: (
       viewer: Viewer,
       operation: AbortSignal,
@@ -3982,7 +3982,7 @@ export function registerWaveCommands(
         viewer.document.dirty = true;
       }
       if (!viewer.disposed) showStateGraph(vscode, viewer, result, report,
-        (operation, direction) => traceFsmRtl(viewer, stateSignal, operation, direction));
+        (operation, direction, signal = stateSignal) => traceFsmRtl(viewer, signal, operation, direction));
     },
     browseTransactionWindow: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, true),

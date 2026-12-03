@@ -4,8 +4,8 @@ import type { WaveTick } from "./shared/wave-tick";
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { Viewer } from "./viewer";
-import { detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, readFsmClock,
-  readFsmSequences, resolveFsmSequence, type inspectStateMachine } from "./wave-fsm";
+import { detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, inspectStateMachine, readFsmClock,
+  readFsmSequences, resolveFsmSequence } from "./wave-fsm";
 import { findSignal } from "./signal-lookup";
 import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
 import type { FsmView } from "./project";
@@ -300,6 +300,40 @@ export function showStateGraph(
         const status = document.createElement("p");
         status.textContent = data.candidates.length + " candidates · " + data.unresolved + " unresolved assignments";
         rtlEvidence.replaceChildren(heading, machine, inputs, status, clauses);
+        if (data.portLinks.length) {
+          const toggle = document.createElement("button");
+          toggle.textContent = "Port Links";
+          toggle.setAttribute("aria-expanded", "true");
+          const links = document.createElement("ul");
+          links.id = "rtl-port-links";
+          toggle.setAttribute("aria-controls", links.id);
+          toggle.addEventListener("click", () => {
+            links.hidden = !links.hidden;
+            toggle.setAttribute("aria-expanded", String(!links.hidden));
+          });
+          data.portLinks.forEach(({signal, path}, rtlLink) => {
+            const row = document.createElement("li");
+            const route = document.createElement("details");
+            const summary = document.createElement("summary");
+            summary.textContent = signal;
+            const hops = document.createElement("ol");
+            path.forEach((hop, rtlHop) => {
+              const item = document.createElement("li");
+              const source = document.createElement("button");
+              source.textContent = hop.from + " → " + hop.to;
+              source.addEventListener("click", () => host.postMessage({rtlLink, rtlHop}));
+              item.append(source);
+              hops.append(item);
+            });
+            const open = document.createElement("button");
+            open.textContent = "Open linked state graph";
+            open.addEventListener("click", () => host.postMessage({rtlLink}));
+            route.append(summary, hops);
+            row.append(route, open);
+            links.append(row);
+          });
+          rtlEvidence.append(toggle, links);
+        }
         if (data.actionsError) {
           const error = document.createElement("p");
           error.textContent = data.actionsError;
@@ -801,6 +835,7 @@ export function showStateGraph(
   let reading = false;
   let editing = false;
   let rtlLoading = false;
+  let openingLink = false;
   let rtl: FsmRtlEvidence | undefined;
   let clock = result.clock;
   let sequences = result.sequences ?? [];
@@ -956,7 +991,15 @@ export function showStateGraph(
   const rtlCondition = (conditions: FsmRtlEvidence["candidates"][number]["conditions"]) =>
     conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
       : "!(" + (guard.text ?? "condition") + ")").join(" && ");
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode }) => {
+  async function openRtlSource(location: FsmRtlEvidence["candidates"][number]["source"] | undefined) {
+    if (!location?.uri.startsWith("file:")) return;
+    const { line, character } = location.range.start;
+    const position = new code.Position(line, character);
+    await code.window.showTextDocument(code.Uri.parse(location.uri), {
+      selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
+    });
+  }
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop }) => {
     if (loadRtl === true && queryRtl && !rtlLoading && !viewer.disposed) {
       rtlLoading = true;
       rtl = undefined;
@@ -971,6 +1014,7 @@ export function showStateGraph(
           current: rtl.current.signal, next: rtl.next?.signal, triggers: rtl.triggers,
           controls: rtl.controls, unresolved: rtl.unresolved.length,
           actionsError: rtl.actionsError,
+          portLinks: rtl.portLinks.map(({signal, path}) => ({signal, path: path.map(({ from, to }) => ({from, to}))})),
           stateActions: Object.entries(rtl.stateActions).map(([bits, actions]) => ({bits, actions, label: rtl!.states[bits]})),
           candidates: rtl.candidates.map(edge => ({
             from: rtl!.states[edge.from],
@@ -991,6 +1035,30 @@ export function showStateGraph(
       }
       return;
     }
+    if (Number.isSafeInteger(rtlLink) && rtl && queryRtl && !viewer.disposed) {
+      const link = rtl.portLinks[rtlLink];
+      if (!link) return;
+      if (Number.isSafeInteger(rtlHop)) {
+        try { await openRtlSource(link.path[rtlHop]?.source); }
+        catch (error) { if (!controller.signal.aborted) report(error); }
+        return;
+      }
+      if (openingLink) return;
+      openingLink = true;
+      try {
+        const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+        const saved = viewer.document.fsmViews?.find(entry => entry.signal === link.signal);
+        const query: FsmRtlQuery = (request, direction, signal = link.signal) => queryRtl(request, direction, signal);
+        const linked = await inspectStateMachine(viewer, { ...saved, signal: link.signal,
+          tick: String(viewer.rtlCursor?.tick ?? result.tick) }, operation, query);
+        if (!viewer.disposed && !operation.aborted) showStateGraph(code, viewer, linked, report, query);
+      } catch (error) {
+        if (!controller.signal.aborted) report(error);
+      } finally {
+        openingLink = false;
+      }
+      return;
+    }
     if (Number.isSafeInteger(rtlSource) || Number.isSafeInteger(rtlInput) || Number.isSafeInteger(rtlAction)) {
       if (viewer.disposed || !rtl) return;
       try {
@@ -1000,13 +1068,7 @@ export function showStateGraph(
         const location = Number.isSafeInteger(rtlAction) ? (mode === "source" ? action?.source : undefined)
           : rtlOverride === undefined ? candidate?.source
           : Number.isSafeInteger(rtlOverride) ? candidate?.overriddenBy?.[rtlOverride]?.source : undefined;
-        if (location?.uri.startsWith("file:")) {
-          const { line, character } = location.range.start;
-          const position = new code.Position(line, character);
-          await code.window.showTextDocument(code.Uri.parse(location.uri), {
-            selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
-          });
-        }
+        await openRtlSource(location);
         const signal = Number.isSafeInteger(rtlAction) ? (mode === "waveform" ? action?.signal : undefined)
           : rtl.controls[rtlInput];
         if (signal) await editWaveView(viewer, { action: "add", signals: [signal] }, controller.signal);

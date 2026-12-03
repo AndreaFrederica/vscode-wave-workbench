@@ -2144,12 +2144,20 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const location = {uri: 'file:///fsm.sv', range: {start: {line: 6, character: 4}}};
   const override = {uri: location.uri, range: {start: {line: 7, character: 4}}};
   const actionLocation = {uri: location.uri, range: {start: {line: 9, character: 4}}};
+  const portLocation = {uri: location.uri, range: {start: {line: 12, character: 4}}};
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nstate-links-'));
+  const recording = path.join(directory, 'linked.vcd');
+  fs.writeFileSync(recording, fs.readFileSync(path.resolve(__dirname, '../examples/demo.vcd'), 'utf8')
+    .replace('$upscope $end\n$enddefinitions', '$scope module linked $end\n$var wire 1 % state $end\n$upscope $end\n$upscope $end\n$enddefinitions')
+    .replace('$dumpvars\n', '$dumpvars\n0%\n'));
   let receive;
   let dispose;
+  let linkedPanel;
+  let disposeLinked;
   const inputs = ['Upcoming high', 'HIGH', 'tb.dut.rst_n', '2'];
   page.on('pageerror', error => errors.push(error.message));
   try {
-    const meta = await backend.request('open', {path: path.resolve(__dirname, '../examples/demo.vcd')});
+    const meta = await backend.request('open', {path: recording});
     const result = await inspectStateMachine({backend, meta}, {
       signal: 'tb.dut.clk', tick: '5', states: {0: 'LOW', 1: 'HIGH'},
     }, AbortSignal.timeout(5000));
@@ -2174,7 +2182,12 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     showStateGraph({ViewColumn: {}, Uri: {parse: uri => uri},
       Position: class { constructor(line, character) { Object.assign(this, {line, character}); } },
       Range: class { constructor(start) { this.start = start; } }, window: {
-      createWebviewPanel: () => panel,
+      createWebviewPanel: (_type, title) => {
+        if (!title.includes('tb.linked.state')) return panel;
+        linkedPanel = {webview: {onDidReceiveMessage: () => ({dispose() {}})},
+          onDidDispose: callback => { disposeLinked = callback; }};
+        return linkedPanel;
+      },
       showTextDocument: async (uri, options) => openedSource.push({uri, ...options.selection.start}),
       showQuickPick: async entries => entries[0],
       showInputBox: async ({validateInput}) => {
@@ -2183,12 +2196,20 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         return value;
       },
     }},
-      viewer, result, error => errors.push(String(error)), async (_operation, direction) => ({
+      viewer, result, error => errors.push(String(error)), async (_operation, direction, signal) => signal ? ({
+        root: 4, scope: 'elaborated', assignments: [],
+        signals: [{id: 4, name: 'state', instance: 'tb.linked', declaration: portLocation}],
+      }) : ({
         root: 0, scope: 'elaborated',
         signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location},
-          {id: 2, name: 'ready', instance: 'tb.dut', packedRange: [0, 0]}],
+          {id: 2, name: 'ready', instance: 'tb.dut', packedRange: [0, 0]},
+          {id: 3, name: 'go', instance: 'tb.linked'}, {id: 4, name: 'state', instance: 'tb.linked'}],
         assignments: direction === 'loads' ? [{kind: 'continuous', targets: [2], value: {op: 'signal', args: 0},
-          location: actionLocation, hasUnresolvedOperands: false, inputs: [{signal: 0, kind: 'data'}]}] : [
+          location: actionLocation, hasUnresolvedOperands: false, inputs: [{signal: 0, kind: 'data'}]},
+          {kind: 'port', targets: [3], location: portLocation, inputs: [{kind: 'data', signal: 2}]},
+          {kind: 'nonblocking', targets: [4], location: override, value: {op: 'unsignedBit', args: true},
+            inputs: [{kind: 'control', signal: 3}, {kind: 'control', signal: 4}, {kind: 'trigger', signal: 0, edge: 'rising'}]},
+        ] : [
           {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: true}, '2000000'],
             location, process: location, linearWriteOrder: 1, hasUnresolvedOperands: false, inputs: []},
           {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: false}, '2000000'],
@@ -2281,9 +2302,20 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       {uri: location.uri, line: 6, character: 4}, {uri: override.uri, line: 7, character: 4},
       {uri: actionLocation.uri, line: 9, character: 4},
     ]);
+    await rtl.getByRole('button', {name: 'Port Links', exact: true}).click();
+    await expect(rtl.getByRole('button', {name: 'Open linked state graph'})).toBeHidden();
+    await rtl.getByRole('button', {name: 'Port Links', exact: true}).click();
+    await rtl.getByText('tb.linked.state', {exact: true}).click();
+    await rtl.getByRole('button', {name: 'tb.dut.ready → tb.linked.go'}).click();
+    await expect.poll(() => openedSource.at(-1)?.line).toBe(12);
+    await rtl.getByRole('button', {name: 'Open linked state graph'}).click();
+    await expect.poll(() => linkedPanel?.webview.html).toContain('Cursor A · 25');
+    expect(linkedPanel.webview.html).toContain('<h2>tb.linked.state</h2>');
     expect(errors).toEqual([]);
   } finally {
     dispose?.();
+    disposeLinked?.();
     backend.dispose();
+    fs.rmSync(directory, {recursive: true, force: true});
   }
 });

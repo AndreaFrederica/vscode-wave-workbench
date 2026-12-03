@@ -14,7 +14,70 @@ type Condition = { text?: string; takenWhenTrue: boolean; source: Location };
 type RtlAction = { signal: string; source: Location; text?: string; value?: string; outputConnections: string[] };
 
 export type FsmRtlEvidence = Awaited<ReturnType<typeof inspectFsmRtl>>;
-export type FsmRtlQuery = (operation: AbortSignal, direction: "drivers" | "loads") => Promise<Trace>;
+export type FsmRtlQuery = (operation: AbortSignal, direction: "drivers" | "loads", signal?: string) => Promise<Trace>;
+
+function findFsmPortLinks(trace: Trace) {
+  const signals = new Map(trace.signals.map(signal => [signal.id, signal]));
+  const root = signals.get(trace.root);
+  if (!root?.instance) return [];
+  const byTarget = new Map<number, Assignment[]>();
+  const byInput = new Map<number, Assignment[]>();
+  for (const assignment of trace.assignments) {
+    if (assignment.hasUnresolvedOperands || assignment.targets.length !== 1) continue;
+    const target = assignment.targets[0];
+    if (!byTarget.has(target)) byTarget.set(target, []);
+    byTarget.get(target)!.push(assignment);
+    for (const input of new Set(assignment.inputs.filter(input => input.kind !== "trigger").map(input => input.signal))) {
+      if (!byInput.has(input)) byInput.set(input, []);
+      byInput.get(input)!.push(assignment);
+    }
+  }
+  const name = (id: number) => {
+    const signal = signals.get(id)!;
+    return [signal.instance, signal.name].filter(Boolean).join(".");
+  };
+  function hasStateDispatch(target: number, assignment: Assignment) {
+    const rhs = assignment.value ?? assignment.delayedNonblockingValue?.[0];
+    const localNext = rhs?.op === "signal" && signals.get(rhs.args)?.instance === signals.get(target)?.instance;
+    const writers = [...(byTarget.get(target) ?? []), ...(localNext ? byTarget.get(rhs.args) ?? [] : [])];
+    return writers.some(writer => {
+      if (!writer.inputs.some(input => input.signal === target && input.kind === "control")) return false;
+      const value = writer.value ?? writer.delayedNonblockingValue?.[0];
+      if (!value) return false;
+      return evaluateTraceValue(value, undefined, id => {
+        const input = signals.get(id);
+        const constant = input?.enumValue ?? input?.instanceParameterValue ?? input?.parameterValue ?? input?.packageParameterValue;
+        return constant && { ...constant, width: constant.bits.length };
+      })?.bits !== undefined;
+    });
+  }
+  type Hop = { from: string; to: string; kind: Assignment["kind"]; source: Location };
+  const links = new Map<number, { signal: string; path: Hop[] }>();
+  const queue: { id: number; crossedPort: boolean; path: Hop[] }[] = [{ id: trace.root, crossedPort: false, path: [] }];
+  const seen = new Set([trace.root + "/false"]);
+  for (let index = 0; index < queue.length; index++) {
+    const { id, crossedPort, path } = queue[index];
+    for (const assignment of byInput.get(id) ?? []) {
+      const target = assignment.targets[0];
+      const instance = signals.get(target)?.instance;
+      if (target === id || !instance || target === trace.root) continue;
+      const hop = { from: name(id), to: name(target), kind: assignment.kind, source: assignment.location };
+      if (assignment.kind === "nonblocking") {
+        if (crossedPort && instance !== root.instance && !links.has(target) &&
+            assignment.inputs.some(input => input.kind === "trigger" && (input.edge === "rising" || input.edge === "falling")) &&
+            hasStateDispatch(target, assignment)) links.set(target, { signal: hop.to, path: [...path, hop] });
+        continue;
+      }
+      if (!["port", "continuous", "blocking"].includes(assignment.kind)) continue;
+      const crossed = crossedPort || (assignment.kind === "port" && signals.get(id)?.instance !== instance);
+      const key = target + "/" + crossed;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      queue.push({ id: target, crossedPort: crossed, path: [...path, hop] });
+    }
+  }
+  return [...links.values()];
+}
 
 export async function inspectFsmRtl(query: FsmRtlQuery, width: number, labels: Record<string, string>, operation: AbortSignal) {
   const drivers = await query(operation, "drivers");
@@ -295,6 +358,7 @@ export async function extractFsmRtl(
     current: { signal: fullName(root.id)!, declaration: root.declaration },
     next: nextId === undefined ? undefined : { signal: fullName(nextId)!, declaration: declarations.get(nextId)?.declaration },
     triggers: [...triggers.values()],
+    portLinks: loads ? findFsmPortLinks(loads) : [],
     controls: [...controls],
     candidates,
     stateActions,
