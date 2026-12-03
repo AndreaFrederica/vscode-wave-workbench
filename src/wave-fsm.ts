@@ -19,15 +19,24 @@ export function decoderStateLabels(
   if (!rules) return [] as [string, string][];
   const fullMask = (1n << BigInt(width)) - 1n;
   return rules.flatMap((rule) => {
+    const branchLabels = rule.branches?.map((branch) =>
+      typeof branch === "object" && branch !== null && "label" in branch
+        ? String((branch as { label: unknown }).label)
+        : undefined,
+    );
+    const label = branchLabels?.length && branchLabels.every(value => value === branchLabels[0])
+      ? branchLabels[0]
+      : rule.label;
     if (
-      rule.branches?.length ||
-      rule.label.includes("{") ||
+      label === undefined ||
+      label.includes("{") ||
+      rule.branches?.length && branchLabels?.some(value => value === undefined || value !== branchLabels[0]) ||
       BigInt(rule.mask) !== fullMask
     )
       return [];
     return [[
       BigInt(rule.value).toString(2).padStart(width, "0"),
-      rule.label,
+      label,
     ] as [string, string]];
   });
 }

@@ -5054,8 +5054,9 @@ test("FSM decoder labels use only complete-width unbranched rules", () => {
       { mask: "1", value: "0", label: "PARTIAL" },
       { mask: "3", value: "2", label: "FIELD {2:1}" },
       { mask: "3", value: "3", label: "BRANCHED", branches: [{ when: [] }] },
+      { mask: "3", value: "2", label: "SAME", branches: [{ when: [], label: "SAME" }, { when: [], label: "SAME" }] },
     ]),
-    [["00", "IDLE"], ["01", "BUSY"]],
+    [["00", "IDLE"], ["01", "BUSY"], ["10", "SAME"]],
   );
 });
 
