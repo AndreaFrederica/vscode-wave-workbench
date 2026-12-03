@@ -5059,6 +5059,35 @@ test("FSM decoder labels use only complete-width unbranched rules", () => {
   );
 });
 
+test("FSM inspection merges decoder labels with explicit state overrides", async () => {
+  const source = {
+    meta: { start: "0", end: "2" },
+    backend: {
+      async request(method) {
+        if (method === "search")
+          return {
+            total: 1,
+            signals: [{
+              id: "state", scope: "top", name: "state", width: 2, supported: true,
+              decoder: { rules: [
+                { mask: "3", value: "0", label: "IDLE" },
+                { mask: "3", value: "1", label: "BUSY" },
+              ] },
+            }],
+          };
+        if (method === "query")
+          return { state: { events: [["0", "00"], ["1", "01"], ["2", "10"]], truncated: false } };
+        throw Error("Unexpected backend request " + method);
+      },
+    },
+  };
+  const fsm = await inspectStateMachine(source, {
+    signal: "top.state", tick: "2", states: { "01": "OVERRIDE", "10": "EXTRA" },
+  }, operation());
+  assert.deepEqual(fsm.states, { "00": "IDLE", "01": "OVERRIDE", "10": "EXTRA" });
+  assert.equal(fsm.current.label, "EXTRA");
+});
+
 test("text comparison keeps same-tick order, exact values and unavailable samples", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-text-compare-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
