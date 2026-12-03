@@ -183,6 +183,7 @@ export function showStateGraph(
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
+    <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
     <p><button type="button" id="toggle-transition-actions" aria-pressed="true">Hide transition actions</button></p>
     <p><button type="button" id="toggle-state-actions" aria-pressed="true">Hide state actions</button></p>
@@ -202,6 +203,8 @@ export function showStateGraph(
       const toggleConditions = document.getElementById("toggle-conditions");
       const toggleTransitionActions = document.getElementById("toggle-transition-actions");
       const toggleStateActions = document.getElementById("toggle-state-actions");
+      const findState = document.getElementById("find-state");
+      const findStateButton = document.getElementById("find-state-button");
       const zoomIn = document.getElementById("zoom-in");
       const zoomOut = document.getElementById("zoom-out");
       const zoomAll = document.getElementById("zoom-all");
@@ -252,6 +255,17 @@ export function showStateGraph(
       }
       installToggle(toggleTransitionActions, "hide-transition-actions", "Show transition actions", "Hide transition actions");
       installToggle(toggleStateActions, "hide-state-actions", "Show state actions", "Hide state actions");
+      findStateButton?.addEventListener("click", () => {
+        const query = findState.value.trim().toLowerCase();
+        if (!query) return;
+        const target = [...document.querySelectorAll("[data-state-edit]")].find(button =>
+          button.textContent.toLowerCase().includes(query) || button.dataset.stateEdit.toLowerCase() === query);
+        target?.scrollIntoView({behavior: "smooth", block: "center"});
+        target?.focus();
+      });
+      findState?.addEventListener("keydown", event => {
+        if (event.key === "Enter") findStateButton?.click();
+      });
       function draw(active) {
         for (const node of states) node.classList.toggle("active", node.dataset.state === active);
         if (!canvas) return;
