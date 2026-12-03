@@ -48,6 +48,7 @@ export interface VerificationEvent {
     | "fail"
     | "vacuous"
     | "disabled"
+    | "accepted"
     | "incomplete"
     | "no-match"
     | "unknown";
@@ -111,7 +112,16 @@ function structured(value: unknown, record: number): VerificationEvent {
         !entry.tick ||
         !entry.endTick ||
         !entry.result ||
-        !["pass", "fail", "vacuous", "disabled"].includes(entry.result)))
+        ![
+          "pass",
+          "fail",
+          "vacuous",
+          "disabled",
+          "accepted",
+          "incomplete",
+          "no-match",
+          "unknown",
+        ].includes(entry.result)))
   )
     throw Error("Invalid verification event.");
   for (const key of [
@@ -657,6 +667,7 @@ async function readFsdbVerification(
     ["failure", "fail"],
     ["vacuous-success", "vacuous"],
     ["disabled", "disabled"],
+    ["accepted", "accepted"],
     ["incomplete", "incomplete"],
     ["no-match", "no-match"],
   ]);

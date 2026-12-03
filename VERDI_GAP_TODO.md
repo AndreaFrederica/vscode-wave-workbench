@@ -10117,3 +10117,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [ ] **剩余字段。** property 子序列、局部变量和原生 accepted/disabled 独立字段仍受当前 FSDB/NPI 接口限制。
 
 证据见 /tmp/ww-verdi-sva.34a5tN/summary.ndjson、fsdb-assertion-summary.json 和 verdi/statistics.txt。
+
+### 长期对齐批次 1158
+
+- [x] **断言状态输入边界。** 结构化 assertion 记录现在接受并保留 `accepted`、`disabled`、`incomplete` 和 `no-match`，汇总按归一化结果和原生状态分别计数。FSDB 原生状态 `accepted` 也映射为独立结果，避免把它折叠成普通 pass。
+- [x] **集中回归。** 类型检查、构建和 `test/verification-assertion-summary.test.js` 三项均通过。`test/wave-compare.test.js` 通过 109 项、失败 0 项、跳过 14 项，覆盖断言解析、FSDB/VPI 对照、日志、事件汇总和现有同 tick、重试配对与回归归类专项。
+- [ ] **剩余原生字段。** Verdi FSDB 当前接口仍未暴露 property 子序列、局部变量及 accepted/disabled 的额外原生字段，结构化输入已可保留这些独立状态。
+
+证据为本次工作树的 `npm run typecheck`、`npm run build`、`node --test test/verification-assertion-summary.test.js` 和 `node --test test/wave-compare.test.js` 输出。

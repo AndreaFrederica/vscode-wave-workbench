@@ -2,7 +2,10 @@
 
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
+const { mkdtemp, rm, writeFile } = require("node:fs/promises");
+const { join } = require("node:path");
 const { summarizeAssertionAttempts } = require("../dist/verification-assertion-summary");
+const { readVerificationEvents } = require("../dist/verification-events");
 
 test("assertion attempt summary groups paths and preserves result counts and records", () => {
   const summaries = summarizeAssertionAttempts([
@@ -22,5 +25,42 @@ test("assertion attempt summary groups paths and preserves result counts and rec
       nativeStatuses: { "vacuous-success": 1 },
       firstTimeFs: "5", lastTimeFs: "5", records: [6],
     },
+  ]);
+});
+
+test("assertion summaries retain non-pass Verdi statuses as independent results", () => {
+  const summaries = summarizeAssertionAttempts([
+    { kind: "assertion", path: "tb.accepted", result: "accepted", nativeStatus: "accepted", attempt: "1", tick: "1", endTick: "1", record: 1 },
+    { kind: "assertion", path: "tb.accepted", result: "disabled", nativeStatus: "disabled", attempt: "2", tick: "2", endTick: "2", record: 2 },
+    { kind: "assertion", path: "tb.accepted", result: "no-match", nativeStatus: "no-match", attempt: "3", tick: "3", endTick: "3", record: 3 },
+    { kind: "assertion", path: "tb.accepted", result: "incomplete", nativeStatus: "incomplete", attempt: "4", tick: "4", endTick: "4", record: 4 },
+  ]);
+  assert.deepEqual(summaries[0].results, {
+    accepted: 1,
+    disabled: 1,
+    "no-match": 1,
+    incomplete: 1,
+  });
+  assert.deepEqual(summaries[0].nativeStatuses, {
+    accepted: 1,
+    disabled: 1,
+    "no-match": 1,
+    incomplete: 1,
+  });
+});
+
+test("structured assertion input accepts incomplete, no-match and accepted results", async (t) => {
+  const directory = await mkdtemp("wave-assertion-status-");
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "assertions.jsonl");
+  await writeFile(file, [
+    { kind: "assertion", path: "tb.check", result: "accepted", attempt: "1", tick: "1", endTick: "1" },
+    { kind: "assertion", path: "tb.check", result: "disabled", attempt: "2", tick: "2", endTick: "2" },
+    { kind: "assertion", path: "tb.check", result: "incomplete", attempt: "3", tick: "3", endTick: "3" },
+    { kind: "assertion", path: "tb.check", result: "no-match", attempt: "4", tick: "4", endTick: "4" },
+  ].map((event) => JSON.stringify(event)).join("\n"));
+  const recording = await readVerificationEvents(file, {}, AbortSignal.timeout(1000));
+  assert.deepEqual(recording.events.map(({ result }) => result), [
+    "accepted", "disabled", "incomplete", "no-match",
   ]);
 });
