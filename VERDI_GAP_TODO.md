@@ -10453,3 +10453,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **virtual interface 换绑记录。** VCS VPI execution probe 现在从真实 decompile 和 interface handle 解析静态换绑，在执行事件中记录 `handle → physical interface instance`。物理 member 查询和根查询都会保留该 tick 的换绑事件。
 - [x] **验证。** 真实 VCS T-2022.06-SP2 夹具验证 `write_port/read_port` 在 0 ns 绑定 `left`、3 ns 绑定 `right`，MCP execution trace 定向测试通过。无效的标量 RHS 不会被误记为 interface binding。
 - [ ] **边界。** 动态对象身份、任意外部 C 写入、同 tick 多次 virtual handle 换绑及复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1214
+
+- [x] **同 tick 多次换绑夹具。** 新增 `virtual_if_same_tick_tb.sv`，在 tick 0 连续执行 `write_port` 的 `left → right → left` 和 `read_port` 的 `right → left` 换绑，再写入物理 member。
+- [x] **自动验收。** 可选 MCP 回归按 `ordinal` 检查两个物理 interface 查询和根查询都保留完整换绑顺序，覆盖 event log 的同 tick 有序语义。
+- [ ] **边界。** 动态对象身份、任意外部 C 写入和复杂跨作用域数组访问仍需继续对照。

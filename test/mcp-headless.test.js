@@ -332,6 +332,39 @@ test("standalone MCP replays the physical interface accesses on both sides of re
     .map(({ value }) => value)), [["0011"], ["1001"], ["0011", "1001"]]);
 });
 
+const virtualInterfaceSameTick = process.env.WAVE_TEST_VCS_VIRTUAL_INTERFACE_SAME_TICK;
+test("standalone MCP preserves every same-tick virtual-interface rebinding", {
+  skip: !virtualInterfaceSameTick,
+}, () => {
+  const fixture = path.resolve(virtualInterfaceSameTick);
+  const waveform = path.join(fixture, "trace.vcd");
+  const executionLog = path.join(fixture, "execution-v2.jsonl");
+  const top = "virtual_if_same_tick_tb";
+  const [, ...readings] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform, backend: "independent" }],
+    ...[[top + ".left", "data"], [top + ".right", "data"], [top, "result"]]
+      .map(([instance, signal]) => ["wave_execution_trace", {
+        waveform, executionLog, instance, signal, historyStart: "0", tick: "1",
+      }]),
+  ]);
+  const bindings = ({ events }) => events.flatMap(({ tick, ordinal, interfaceBindings }) =>
+    (interfaceBindings ?? []).map(({ handle, instance }) =>
+      [tick, ordinal, handle, instance]));
+  const left = [
+    ["0", 0, "write_port", top + ".left"],
+    ["0", 2, "write_port", top + ".left"],
+    ["0", 4, "read_port", top + ".left"],
+  ];
+  const right = [
+    ["0", 1, "write_port", top + ".right"],
+    ["0", 3, "read_port", top + ".right"],
+  ];
+  assert.deepEqual(readings.map(bindings), [left, right, [
+    ...left,
+    ...right,
+  ].sort((a, b) => a[1] - b[1])]);
+});
+
 const dynamicOutputFixture = process.env.WAVE_TEST_VERILATOR_DYNAMIC_OUTPUT;
 test("standalone MCP tracks the index and data of a Verilator output part-select", {
   skip: !dynamicOutputFixture,

@@ -374,6 +374,12 @@ assignment entries also record the handle and the physical interface instance
 selected at that tick. Value-change events record physical transitions
 separately.
 
+The same-tick rebinding fixture uses `virtual_if_same_tick_tb.sv`. Build it
+with the same VPI command and run the optional check with
+`WAVE_TEST_VCS_VIRTUAL_INTERFACE_SAME_TICK="$PWD"`. The execution log keeps
+the `left → right → left` write-handle sequence and the corresponding
+`right → left` read-handle sequence at tick 0 through event ordinals.
+
 ## VCS full-precision live real members
 
 Build the reference fixture with the Wave Workbench VPI library and reverse debugging.
