@@ -10314,3 +10314,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **可重复 trace 回归。** 新增可选 `WAVE_TEST_WILDCARD_KDB` MCP 夹具测试，验证 wildcard modport 的 `result[0]` 查询返回 `link.data[4]` 按位绑定，并明确保留 `unresolvedHierarchicalWrite` 的 partial frontier。
 - [x] **实测结果。** 使用本机 VCS KDB 和 independent KDB 生成的 `/tmp/wave-wildcard-kdb-i89h` 夹具运行该测试，端到端结果通过。
 - [ ] **原版边界。** Verdi Trace X 的原生 wildcard modport 图形显示、FSDB interface 事件和同 tick 过程写入顺序仍需专项对照。
+
+### 长期对齐批次 1190
+
+- [x] **Verdi FSDB 原版读取。** 使用 VCS T-2022.06-SP2 加载 Verdi PLI 生成 wildcard FSDB，当前 Verdi NPI backend 返回 `native-fsdb`，搜索 `wildcard_tb.link.data` 找到 `data[7:4]`，FSDB 查询窗口覆盖 0–4 ns。
+- [x] **FSDB RTL trace 对照。** 当前 headless MCP 通过 Verdi NPI FSDB 和 VCS KDB 从 `wildcard_tb.result[0]` 追到 `wildcard_tb.link.data[4]`，保留 `interfacePath=link.selected`、`interfaceRange=[5,4]`、`interfaceComponent=[1,2]` 和按位依赖。FSDB 采样模式为 `waveformChanges`，结果仍标记 partial。
+- [x] **仿真器能力限制。** Verdi backend 日志确认 T-2022.06-SP2 NPI license 和读取均成功。自动生成的 VIDE workspace 使用了当前 VIDE 不接受的 `external_system_calls` 字段，因此报告 compilation gap，未被误报为 FSDB 读取失败。
+- [ ] **原版边界。** Verdi Trace X 图形导出、FSDB interface 同 tick 过程写入顺序和兼容当前 VIDE 版本的 workspace 配置仍需专项核对。
