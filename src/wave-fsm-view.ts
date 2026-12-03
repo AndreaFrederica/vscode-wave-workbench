@@ -14,7 +14,7 @@ import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
 import type { ReportError } from "./wave-extension-types";
 
-const fsmDragScopes = new WeakMap<Viewer, string>();
+const fsmTransfers = new WeakMap<Viewer, { scope: string; copied?: { signal: string; states: string[] } }>();
 
 export function showStateGraph(
   code: typeof vscode,
@@ -24,10 +24,10 @@ export function showStateGraph(
   queryRtl?: FsmRtlQuery,
   initialSubset?: string[],
 ) {
-  let dragScope = fsmDragScopes.get(viewer);
-  if (!dragScope) {
-    dragScope = randomBytes(16).toString("hex");
-    fsmDragScopes.set(viewer, dragScope);
+  let transfer = fsmTransfers.get(viewer);
+  if (!transfer) {
+    transfer = { scope: randomBytes(16).toString("hex") };
+    fsmTransfers.set(viewer, transfer);
   }
   const escape = (s: string) =>
     s.replace(
@@ -268,8 +268,11 @@ export function showStateGraph(
       <button type="button" id="last-view" aria-keyshortcuts="L">Last View</button>
       <button type="button" id="toggle-junctions" aria-pressed="false">Junction</button>
       <button type="button" id="duplicate-fsm">Duplicate Window</button>
+      <button type="button" id="copy-fsm-states" aria-keyshortcuts="Control+C Meta+C" disabled>Copy States</button>
+      ${initialSubset ? '<button type="button" id="paste-fsm-states" aria-keyshortcuts="Control+V Meta+V">Paste States</button>' : ""}
       ${initialSubset ? "" : '<button type="button" id="partial-fsm" disabled>Partial FSM</button>'}
     </p>
+    <p id="fsm-transfer-status" role="status" hidden></p>
     ${initialSubset ? `<p role="group" aria-label="Partial FSM controls">
       <button type="button" id="add-partial-states">Add States</button>
       <button type="button" id="cut-partial-states" disabled>Cut Selected States</button>
@@ -695,7 +698,7 @@ export function showStateGraph(
       const fsmDragMime = "application/x-wave-fsm-states";
       const fsmDragPrefix = "wave-workbench-fsm:";
       const fsmDragSignal = ${JSON.stringify(result.signal).replace(/</g, "\\u003c")};
-      const fsmDragScope = ${JSON.stringify(dragScope)};
+      const fsmDragScope = ${JSON.stringify(transfer.scope)};
       const viewport = document.getElementById("diagram-scroll");
       const fitAllAlways = document.getElementById("fit-all-always");
       const lastView = document.getElementById("last-view");
@@ -705,6 +708,9 @@ export function showStateGraph(
       let members = ${initialSubset ? "new Set(" + JSON.stringify(initialSubset).replace(/</g, "\\u003c") + ")" : "undefined"};
       const history = [];
       const partialButton = document.getElementById("partial-fsm");
+      const copyStatesButton = document.getElementById("copy-fsm-states");
+      const pasteStatesButton = document.getElementById("paste-fsm-states");
+      const transferStatus = document.getElementById("fsm-transfer-status");
       const cutButton = document.getElementById("cut-partial-states");
       const undoButton = document.getElementById("undo-partial");
       const expandButtons = [...document.querySelectorAll("[data-expand-states]")];
@@ -756,6 +762,8 @@ export function showStateGraph(
         changeSubset(new Set([...members, ...adjacent]), adjacent);
       }
       partialButton?.addEventListener("click", () => host.postMessage({openPartial: [...selected]}));
+      copyStatesButton?.addEventListener("click", () => host.postMessage({copyFsmStates: [...selected]}));
+      pasteStatesButton?.addEventListener("click", () => host.postMessage({pasteFsmStates: true}));
       document.getElementById("duplicate-fsm")?.addEventListener("click", () =>
         host.postMessage({duplicateFsm:true, ...(members && {openPartial:[...members]})}));
       document.getElementById("add-partial-states")?.addEventListener("click", () =>
@@ -927,7 +935,10 @@ export function showStateGraph(
             event.target.closest("input,textarea,button,[contenteditable]")) return;
         const key = event.key.toLowerCase();
         let button;
-        if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === "s")
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && viewport?.contains(event.target) &&
+            !window.getSelection()?.toString() && (key === "c" || key === "v"))
+          button = key === "c" ? copyStatesButton : pasteStatesButton;
+        else if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === "s")
           button = editSequences;
         else if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && key === "f")
           button = fitSelectSet;
@@ -964,6 +975,7 @@ export function showStateGraph(
       function updateSelection() {
         if (fitSelectSet) fitSelectSet.disabled = fitting || !selected.size;
         if (partialButton) partialButton.disabled = !selected.size;
+        if (copyStatesButton) copyStatesButton.disabled = !selected.size;
         if (cutButton) cutButton.disabled = !selected.size;
         for (const button of expandButtons) button.disabled = !selected.size;
         draw();
@@ -1131,6 +1143,7 @@ export function showStateGraph(
         const [x, y] = diagramPoint(event);
         const node = nodeAt(x, y);
         if (node) {
+          viewport.focus({preventScroll:true});
           selectState(node.bits, event.ctrlKey || event.metaKey);
           return;
         }
@@ -1199,6 +1212,11 @@ export function showStateGraph(
         if (tick !== undefined) host.postMessage({tick});
       });
       window.addEventListener("message", ({data}) => {
+        if (typeof data.fsmTransferStatus === "string" && transferStatus) {
+          transferStatus.textContent = data.fsmTransferStatus;
+          transferStatus.hidden = !data.fsmTransferStatus;
+          return;
+        }
         if (members && data.addPartialStates) {
           addPartialStates(data.addPartialStates);
           return;
@@ -1509,7 +1527,25 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge, fsmAnalysis, analysisTick, openPartial, duplicateFsm, pickPartialStates }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge, fsmAnalysis, analysisTick, openPartial, duplicateFsm, pickPartialStates, copyFsmStates, pasteFsmStates }) => {
+    if (Array.isArray(copyFsmStates)) {
+      if (!diagram || viewer.disposed) return;
+      const selection = new Set(copyFsmStates);
+      const states = diagramStates.filter(bits => selection.has(bits));
+      if (!states.length) return;
+      transfer.copied = { signal: result.signal, states };
+      await panel.webview.postMessage({fsmTransferStatus: states.length === 1 ? "Copied 1 state" : "Copied " + states.length + " states"});
+      return;
+    }
+    if (pasteFsmStates === true) {
+      if (!initialSubset || viewer.disposed) return;
+      const copied = transfer.copied;
+      if (copied?.signal === result.signal && copied.states.some(bits => diagramStates.includes(bits))) {
+        await panel.webview.postMessage({fsmTransferStatus: ""});
+        await panel.webview.postMessage({addPartialStates: copied.states});
+      } else await panel.webview.postMessage({fsmTransferStatus: "Copy states from another view of this FSM first"});
+      return;
+    }
     if (Array.isArray(openPartial) || duplicateFsm === true) {
       if (!diagram || viewer.disposed) return;
       const subset = Array.isArray(openPartial) ? [...new Set(openPartial.filter(

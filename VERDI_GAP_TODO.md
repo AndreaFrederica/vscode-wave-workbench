@@ -10783,6 +10783,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面和集中回归。** VS Code 桌面打开同一 VCS FSDB 的全图和局部图，真实鼠标拖入 `Active` 后执行撤销。Chromium 使用示例 VCD、VCS FSDB 与 Verilator VCD 验证两图之间的拖放。Node 回归 352 项通过、0 项失败、737 项跳过。桌面截图和日志见 `/tmp/ww-nstate-1269.221Dzu/desktop/dragged.png` 与 `desktop/probe.log`。
 - [ ] **剩余范围。** 此批桌面实测覆盖从状态列表拖放，画布节点入口及多选拖放仍待桌面实测。Verdi 的 Ctrl+C 和 Ctrl+V 跨窗口状态交互继续跟踪。
 
+### 长期对齐批次 1270
+
+- [x] **Partial FSM 跨窗口复制粘贴。** 按 Verdi 命令手册印刷页 682、684–685，为状态图加入 `Copy States`、`Paste States` 和画布上的 Ctrl+C、Ctrl+V。复制内容随当前录波会话保存。局部图接收同一状态机中可用的状态编码，粘贴沿用拖放的高亮与撤销行为。
+- [x] **桌面和回归验收。** 在 VS Code 桌面使用 VCS FSDB，从状态图画布多选 `Active` 和 `Extra`，拖入局部图后撤销，再用快捷键粘贴两个状态。Chromium 的 VCS FSDB 和 Verilator VCD 用例验证跨窗口复制、粘贴与撤销。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1270.mSSHBv/desktop/probe.log` 与 `desktop/pasted.png`。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

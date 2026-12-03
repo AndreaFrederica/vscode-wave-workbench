@@ -2159,8 +2159,8 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
         const panel = {title, visible: true, onDidDispose: callback => {panel.dispose = callback;},
           webview: {
             onDidReceiveMessage: callback => {panel.receive = callback; return {dispose() {}};},
-            postMessage: data => page.url().endsWith('/' + id)
-              ? page.evaluate(message => window.dispatchEvent(new MessageEvent('message', {data: message})), data) : false,
+            postMessage: data => page.frames().find(frame => frame.url().endsWith('/' + id))
+              ?.evaluate(message => window.dispatchEvent(new MessageEvent('message', {data: message})), data) ?? false,
           }};
         panels.push(panel);
         return panel;
@@ -2229,6 +2229,14 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
     await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, {steps: 12});
     await page.mouse.move(to.x + to.width / 2 + 10, to.y + to.height / 2);
     await page.mouse.up();
+    await expect(visibleHigh).toBeVisible();
+    await partialFrame.getByRole('button', {name: 'Undo', exact: true}).click();
+    await expect(visibleHigh).toHaveCount(0);
+    await fullFrame.getByRole('searchbox', {name: 'Find State'}).fill('HIGH');
+    await fullFrame.getByRole('searchbox', {name: 'Find State'}).press('Enter');
+    await fullFrame.getByRole('region', {name: 'State diagram viewport'}).press('Control+c');
+    await expect(fullFrame.getByText('Copied 1 state', {exact: true})).toBeVisible();
+    await dropTarget.press('Control+v');
     await expect(visibleHigh).toBeVisible();
     await partialFrame.getByRole('button', {name: 'Undo', exact: true}).click();
     await expect(visibleHigh).toHaveCount(0);
