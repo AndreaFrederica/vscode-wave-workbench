@@ -387,8 +387,9 @@ the committed value, tick and ordinal. The export hook only records targets
 declared with `+wave_watch`.
 
 The repeatable fixture is `vcs_external_vpi_tb.sv` with
-`vcs_external_vpi_driver.c`. Build the shared recorder and driver together,
-run with `+wave_execution_events=execution.jsonl` and
+`vcs_external_vpi_driver.c`. Build the driver as a shared library, pass
+`native/vcs_vpi_write_export.c` as a `simv` link input together with the
+Workbench VPI library, run with `+wave_execution_events=execution.jsonl` and
 `+wave_watch=vcs_external_vpi_tb.q`, then seal the log with
 `node scripts/verilator-execution.mjs seal-vpi trace.vcd execution.jsonl execution-v2.jsonl`.
 Run the optional regression with

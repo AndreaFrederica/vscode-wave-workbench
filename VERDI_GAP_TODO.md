@@ -10476,7 +10476,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **VPI 外部写入事件。** VCS VPI recorder 新增 `wave_workbench_vpi_external_write`，`vcs_vpi_write_export.c` 和 link wrapper 在成功的 `vpi_put_value` 后为被 `+wave_watch` 选中的目标写入 `external-observation`，保存 API、值、tick 和 ordinal。
 - [x] **离线回放语义。** execution reader 接受并报告 `externalWrite`，物理目标查询可将该事件与同 tick 的 value-change callback 一起保留。无匹配 watch 的 VPI 目标不生成伪事件。
 - [x] **验证。** C11 语法检查、构建和 `rtl-execution` 定向测试通过。临时 VCS VPI system-task 夹具生成并 seal 后的 execution log 已成功回放 `tb.q=10100101` 的 `vpi_put_value` 事件。
-- [ ] **边界。** 当前 VCS 外部写入仍需要显式加载 export 或 link wrapper，任意未接入 wrapper 的外部 C 写入、动态对象身份和复杂跨作用域数组访问仍需继续对照。
+- [x] **预先链接共享库。** 按 VCS `simv` 链接工作流将 export hook、Workbench VPI 库和独立 `libwriter.so` 一起链接，driver 不调用 recorder API，真实运行仍生成同一 `external-observation`。
+- [ ] **边界。** 任意未接入 export 或 link wrapper 的外部 C 写入、延时提交、动态对象身份和跨作用域数组访问仍需继续对照。
 
 ### 长期对齐批次 1218
 
