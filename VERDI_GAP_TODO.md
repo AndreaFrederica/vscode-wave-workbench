@@ -10770,6 +10770,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** Chromium 通过。Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过，覆盖 OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组和 VCS 同 tick 毛刺。
 - [ ] **剩余范围。** Workbench 当前录波的诊断按录波值统计，原版自动将编码归入 `Others` 或 `Trap State` 的规则仍需扩大夹具验证。原版 GUI 保存的累计报告仍待验收。
 
+### 长期对齐批次 1268
+
+- [x] **Partial FSM 和 Duplicate Window。** 对照本机 Verdi 命令手册印刷页 680、684–685。在全图选择一个或多个状态可打开独立局部图。局部图支持添加、剪除、撤销和按前驱、后继或双向展开，双击状态展开双向相邻节点。局部图和复制窗口沿用波形游标及转移的录波或源码跳转。
+- [x] **原版和录波对照。** 原版 Verdi Tcl 从全图选择 `Idle` 得到只有 `Idle` 的局部图，在局部窗口重新选中 `Idle` 后，`fsmExpandNext` 加入 `Active`，`fsmUndo` 恢复到 `Idle`。Workbench 在 VCS FSDB 和 Verilator VCD 上复现后继展开、撤销及 15 ns 转移跳转。证据见 `/tmp/ww-nstate-1268.sAiwnk/native-selected/evidence.txt`、`vcs-ui.log` 和 `verilator-ui.log`。
+- [x] **集中回归。** 类型检查、构建和 Chromium 通过。Node 回归 352 项通过、0 项失败、737 项跳过，启用了 OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组和 VCS 同 tick 毛刺。
+- [ ] **剩余范围。** Workbench 通过 `Add States` 添加状态。Verdi 的跨窗口拖放仍待实现。当前局部图沿用全图已有的录波或静态边。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

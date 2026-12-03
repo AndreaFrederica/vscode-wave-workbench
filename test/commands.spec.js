@@ -2134,6 +2134,86 @@ test('TL-UL inspector filters real handshakes, pins fields and restores the proj
   } finally { env.dispose(); }
 });
 
+test('Partial FSM expands and cuts states independently of the full diagram', async ({page}) => {
+  const {inspectStateMachine} = require('../dist/wave-fsm');
+  const {showStateGraph} = require('../dist/wave-fsm-view');
+  const recording = process.env.WAVE_TEST_PARTIAL_FSM ?? path.resolve(__dirname, '../examples/demo.vcd');
+  const native = !!process.env.WAVE_TEST_PARTIAL_FSM;
+  const signal = native ? 'coverage_tb.dut.state' : 'tb.dut.clk';
+  const labels = native ? {'00': 'LOW', '01': 'HIGH', '10': 'EXTRA'} : {0: 'LOW', 1: 'HIGH'};
+  const backend = new Backend(path.resolve(__dirname, '../bin/wave-backend'), {useVerdiLibraries: recording.endsWith('.fsdb')});
+  const panels = [];
+  const errors = [];
+  try {
+    const meta = await backend.request('open', {path: recording});
+    const viewer = {backend, meta, rtlCursor: {tick: Number(meta.start)}, panel: {reveal() {}}, document: {},
+      ui: async (action, {time}) => {
+        expect(action).toBe('cursor');
+        viewer.rtlCursor = {tick: time};
+      }};
+    const result = await inspectStateMachine(viewer, {signal, states: labels}, AbortSignal.timeout(5000));
+    const code = {ViewColumn: {}, window: {
+      showQuickPick: async items => items.filter(({label}) => label === 'HIGH'),
+      createWebviewPanel: (_kind, title) => {
+        const id = panels.length;
+        const panel = {title, visible: true, onDidDispose: callback => {panel.dispose = callback;},
+          webview: {
+            onDidReceiveMessage: callback => {panel.receive = callback; return {dispose() {}};},
+            postMessage: data => page.url().endsWith('/' + id)
+              ? page.evaluate(message => window.dispatchEvent(new MessageEvent('message', {data: message})), data) : false,
+          }};
+        panels.push(panel);
+        return panel;
+      },
+    }};
+    showStateGraph(code, viewer, result, error => errors.push(String(error)));
+    page.on('pageerror', error => errors.push(error.message));
+    await page.exposeFunction('sendToHost', message => panels[Number(page.url().split('/').at(-1))].receive(message));
+    await page.addInitScript(() => {
+      window.acquireVsCodeApi = () => ({postMessage: message => window.sendToHost(message)});
+    });
+    await page.route('http://wave.test/fsm/*', route => route.fulfill({
+      contentType: 'text/html', body: panels[Number(route.request().url().split('/').at(-1))].webview.html,
+    }));
+    await page.goto('http://wave.test/fsm/0');
+    const partial = page.getByRole('button', {name: 'Partial FSM', exact: true});
+    await expect(partial).toBeDisabled();
+    await page.getByRole('searchbox', {name: 'Find State'}).fill('LOW');
+    await page.getByRole('searchbox', {name: 'Find State'}).press('Enter');
+    await partial.click();
+    await expect.poll(() => panels.length).toBe(2);
+    expect(panels[1].title).toBe('Partial FSM · ' + signal);
+    await page.goto('http://wave.test/fsm/1');
+    const states = page.locator('#state-labels > li:visible');
+    const visibleLabels = () => states.locator('[data-state-edit]').allTextContents();
+    expect(await visibleLabels()).toEqual(['LOW']);
+    await page.getByRole('searchbox', {name: 'Find State'}).fill('LOW');
+    await page.getByRole('searchbox', {name: 'Find State'}).press('Enter');
+    await page.getByRole('button', {name: 'Next States', exact: true}).click();
+    await expect.poll(visibleLabels).toContain('HIGH');
+    const tick = native ? 15 : 5;
+    const transition = page.locator('li[data-from][data-to]:visible [data-tick="' + tick + '"]');
+    await transition.click();
+    await expect.poll(() => viewer.rtlCursor.tick).toBe(tick);
+    await page.getByRole('button', {name: 'Undo', exact: true}).click();
+    expect(await visibleLabels()).toEqual(['LOW']);
+    await page.getByRole('button', {name: 'Add States'}).click();
+    await expect.poll(visibleLabels).toEqual(['LOW', 'HIGH']);
+    await page.getByRole('button', {name: 'Cut Selected States'}).click();
+    expect(await visibleLabels()).toEqual(['LOW']);
+    await page.getByRole('button', {name: 'Duplicate Window'}).click();
+    await expect.poll(() => panels.length).toBe(3);
+    await page.goto('http://wave.test/fsm/2');
+    expect(await visibleLabels()).toEqual(['LOW']);
+    await page.goto('http://wave.test/fsm/0');
+    expect(await visibleLabels()).toContain('HIGH');
+    expect(errors).toEqual([]);
+  } finally {
+    for (const panel of panels) panel.dispose();
+    backend.dispose();
+  }
+});
+
 test('nState fits selected nodes, restores its viewport, and keeps the latest cursor hidden or shown', async ({page}) => {
   const {inspectStateMachine} = require('../dist/wave-fsm');
   const {showStateGraph} = require('../dist/wave-fsm-view');

@@ -20,6 +20,7 @@ export function showStateGraph(
   result: Awaited<ReturnType<typeof inspectStateMachine>>,
   report: ReportError,
   queryRtl?: FsmRtlQuery,
+  initialSubset?: string[],
 ) {
   const escape = (s: string) =>
     s.replace(
@@ -74,7 +75,7 @@ export function showStateGraph(
           )
           .join(" ");
         return (
-          "<li>" +
+          '<li data-from="' + escape(edge.from.bits) + '" data-to="' + escape(edge.to.bits) + '">' +
           state(edge.from) +
           " " +
           buttons +
@@ -107,11 +108,11 @@ export function showStateGraph(
       },
     )
     .join("") + staticEdges.map((edge, index) =>
-      `<li>${state({bits: edge.from, invalid: false})} <button type="button" data-rtl-edge="${index}">Open transition RTL</button> ${state({bits: edge.to, invalid: false})}</li>`).join("");
+      `<li data-from="${escape(edge.from)}" data-to="${escape(edge.to)}">${state({bits: edge.from, invalid: false})} <button type="button" data-rtl-edge="${index}">Open transition RTL</button> ${state({bits: edge.to, invalid: false})}</li>`).join("");
   const stateLabels = [...names.entries()]
     .map(
       ([bits, label]) =>
-        '<li><button type="button" class="state-edit" data-state-edit="' +
+        '<li data-state-row="' + escape(bits) + '"><button type="button" class="state-edit" data-state-edit="' +
         escape(bits) +
         '" title="Rename state ' +
         escape(bits) +
@@ -174,7 +175,7 @@ export function showStateGraph(
   const diagramOmitted = diagramStates.length > diagramStateLimit;
   const panel = code.window.createWebviewPanel(
     "waveWorkbench.stateGraph",
-    result.signal,
+    initialSubset ? "Partial FSM · " + result.signal : result.signal,
     code.ViewColumn.Beside,
     {
       enableScripts: true,
@@ -258,7 +259,17 @@ export function showStateGraph(
       <button type="button" id="fit-all-always" aria-pressed="false">Fit All Always</button>
       <button type="button" id="last-view" aria-keyshortcuts="L">Last View</button>
       <button type="button" id="toggle-junctions" aria-pressed="false">Junction</button>
+      <button type="button" id="duplicate-fsm">Duplicate Window</button>
+      ${initialSubset ? "" : '<button type="button" id="partial-fsm" disabled>Partial FSM</button>'}
     </p>
+    ${initialSubset ? `<p role="group" aria-label="Partial FSM controls">
+      <button type="button" id="add-partial-states">Add States</button>
+      <button type="button" id="cut-partial-states" disabled>Cut Selected States</button>
+      <button type="button" data-expand-states="next" disabled>Next States</button>
+      <button type="button" data-expand-states="previous" disabled>Previous States</button>
+      <button type="button" data-expand-states="both" disabled>All Adjacent States</button>
+      <button type="button" id="undo-partial" disabled>Undo</button>
+    </p><p id="partial-members" aria-live="polite"></p>` : ""}
     <div id="diagram-scroll" tabindex="0" role="region" aria-label="State diagram viewport">
       <canvas id="diagram" width="${diagramWidth}" height="${diagramHeight}" aria-label="State transition diagram"></canvas>
     </div>` : ""}
@@ -679,15 +690,76 @@ export function showStateGraph(
       const paths = [];
       const nodeWidth = 116, nodeHeight = 30;
       const selected = new Set();
-      const nodes = diagram?.states.map((entry, index) => {
-        if (diagram.states.length > 24) {
-          const columns = Math.ceil(Math.sqrt(diagram.states.length));
-          return {...entry, x:80 + index % columns * 135, y:50 + Math.floor(index / columns) * 75};
+      let members = ${initialSubset ? "new Set(" + JSON.stringify(initialSubset).replace(/</g, "\\u003c") + ")" : "undefined"};
+      const history = [];
+      const partialButton = document.getElementById("partial-fsm");
+      const cutButton = document.getElementById("cut-partial-states");
+      const undoButton = document.getElementById("undo-partial");
+      const expandButtons = [...document.querySelectorAll("[data-expand-states]")];
+      const fullNodes = diagram?.states ?? [];
+      const stateRows = [...document.querySelectorAll("[data-state-row]")];
+      const transitionRows = [...document.querySelectorAll("li[data-from][data-to]")];
+      let nodes;
+      function layoutNodes() {
+        const visible = fullNodes.filter(entry => !members || members.has(entry.bits));
+        const positions = new Map(visible.map((entry, index) => [entry.bits, index]));
+        nodes = fullNodes.map(entry => {
+          const index = positions.get(entry.bits);
+          if (index === undefined) return undefined;
+          if (visible.length > 24) {
+            const columns = Math.ceil(Math.sqrt(visible.length));
+            return {...entry, x:80 + index % columns * 135, y:50 + Math.floor(index / columns) * 75};
+          }
+          const angle = 2 * Math.PI * index / visible.length - Math.PI / 2;
+          if (visible.length === 1) return {...entry, x:380, y:240};
+          return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
+        });
+      }
+      layoutNodes();
+      function refreshSubset() {
+        for (const row of stateRows) row.hidden = !members.has(row.dataset.stateRow);
+        for (const row of transitionRows)
+          row.hidden = !members.has(row.dataset.from) || !members.has(row.dataset.to);
+        document.getElementById("partial-members").textContent = members.size + " of " + fullNodes.length + " states";
+        undoButton.disabled = history.length === 0;
+        layoutNodes();
+        updateSelection();
+      }
+      function changeSubset(next, highlight) {
+        if (next.size !== members.size || [...next].some(bits => !members.has(bits))) {
+          history.push({members, selected:new Set(selected)});
+          members = next;
         }
-        const angle = 2 * Math.PI * index / diagram.states.length - Math.PI / 2;
-        if (diagram.states.length === 1) return {...entry, x:380, y:240};
-        return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
-      }) ?? [];
+        selected.clear();
+        for (const bits of highlight) if (members.has(bits)) selected.add(bits);
+        refreshSubset();
+      }
+      function expandSubset(direction, anchors = selected) {
+        const adjacent = new Set(anchors);
+        for (const {from, to} of diagram.edges) {
+          const source = fullNodes[from].bits, target = fullNodes[to].bits;
+          if (direction !== "previous" && anchors.has(source)) adjacent.add(target);
+          if (direction !== "next" && anchors.has(target)) adjacent.add(source);
+        }
+        changeSubset(new Set([...members, ...adjacent]), adjacent);
+      }
+      partialButton?.addEventListener("click", () => host.postMessage({openPartial: [...selected]}));
+      document.getElementById("duplicate-fsm")?.addEventListener("click", () =>
+        host.postMessage({duplicateFsm:true, ...(members && {openPartial:[...members]})}));
+      document.getElementById("add-partial-states")?.addEventListener("click", () =>
+        host.postMessage({pickPartialStates:[...members]}));
+      cutButton?.addEventListener("click", () =>
+        changeSubset(new Set([...members].filter(bits => !selected.has(bits))), []));
+      undoButton?.addEventListener("click", () => {
+        const previous = history.pop();
+        if (!previous) return;
+        members = previous.members;
+        selected.clear();
+        for (const bits of previous.selected) selected.add(bits);
+        refreshSubset();
+      });
+      for (const button of expandButtons)
+        button.addEventListener("click", () => expandSubset(button.dataset.expandStates));
       let diagramZoom = 1;
       let previousView;
       let fitting = false;
@@ -729,7 +801,7 @@ export function showStateGraph(
         if (previousView) changeView(() => restoreView(previousView));
       });
       fitSelectSet?.addEventListener("click", () => {
-        const members = nodes.filter(node => selected.has(node.bits));
+        const members = nodes.filter(node => node && selected.has(node.bits));
         if (!members.length) return;
         changeView(() => fit(
           Math.min(...members.map(node => node.x)) - nodeWidth / 2 - 12,
@@ -821,12 +893,12 @@ export function showStateGraph(
       findStateButton?.addEventListener("click", () => {
         const query = findState.value.trim().toLowerCase();
         if (!query) return;
-        const labels = [...document.querySelectorAll("[data-state-edit]")];
+        const labels = [...document.querySelectorAll("[data-state-row]:not([hidden]) [data-state-edit]")];
         const target = labels.find(button => button.dataset.stateEdit === query)
           ?? labels.find(button => button.textContent.toLowerCase().includes(query));
         if (!target) return;
         selectState(target.dataset.stateEdit, false);
-        const node = nodes.find(node => node.bits === target.dataset.stateEdit);
+        const node = nodes.find(node => node?.bits === target.dataset.stateEdit);
         if (node) {
           changeView(() => showView(diagramZoom, node.x, node.y));
           viewport.scrollIntoView({block:"nearest"});
@@ -875,7 +947,13 @@ export function showStateGraph(
         if (!extend) selected.clear();
         if (selected.has(bits)) selected.delete(bits);
         else selected.add(bits);
+        updateSelection();
+      }
+      function updateSelection() {
         if (fitSelectSet) fitSelectSet.disabled = fitting || !selected.size;
+        if (partialButton) partialButton.disabled = !selected.size;
+        if (cutButton) cutButton.disabled = !selected.size;
+        for (const button of expandButtons) button.disabled = !selected.size;
         draw();
       }
       function draw() {
@@ -896,8 +974,8 @@ export function showStateGraph(
         paths.length = 0;
         const transition = annotationVisible ? cursor.transition : undefined;
         const edges = [...diagram.edges];
-        const fromIndex = nodes.findIndex(node => node.bits === transition?.from);
-        const toIndex = nodes.findIndex(node => node.bits === transition?.to);
+        const fromIndex = nodes.findIndex(node => node && node.bits === transition?.from);
+        const toIndex = nodes.findIndex(node => node && node.bits === transition?.to);
         let activeEdge = edges.findIndex(edge => edge.from === fromIndex && edge.to === toIndex);
         if (cursor.sampleTick !== undefined && activeEdge < 0 && fromIndex >= 0 && toIndex >= 0) {
           activeEdge = edges.length;
@@ -905,6 +983,7 @@ export function showStateGraph(
         }
         edges.forEach((edge, edgeIndex) => {
           const from = nodes[edge.from], to = nodes[edge.to];
+          if (!from || !to) return;
           ctx.strokeStyle = edgeIndex === activeEdge ? accent : fg;
           ctx.lineWidth = edgeIndex === activeEdge ? 3 : 1.4;
           if (edge.from === edge.to) {
@@ -959,6 +1038,7 @@ export function showStateGraph(
         ctx.textBaseline = "middle";
         ctx.font = (largeFont ? "17px " : "13px ") + palette.fontFamily;
         for (const node of nodes) {
+          if (!node) continue;
           ctx.fillStyle = palette.getPropertyValue("--vscode-editor-background").trim();
           const highlighted = node.bits === active || (cursor.sampleTick !== undefined && node.bits === transition?.from)
             || selected.has(node.bits);
@@ -972,14 +1052,26 @@ export function showStateGraph(
           ctx.fillText(node.label, node.x, node.y, nodeWidth - 10);
         }
       }
-      draw();
+      if (members) refreshSubset();
+      else draw();
+      function diagramPoint(event) {
+        const rect = canvas.getBoundingClientRect();
+        return [(event.clientX - rect.left) * canvas.width / rect.width,
+          (event.clientY - rect.top) * canvas.height / rect.height];
+      }
+      function nodeAt(x, y) {
+        return nodes.find(node => node &&
+          Math.abs(node.x - x) <= nodeWidth / 2 && Math.abs(node.y - y) <= nodeHeight / 2);
+      }
+      canvas?.addEventListener("dblclick", event => {
+        if (!members) return;
+        const node = nodeAt(...diagramPoint(event));
+        if (node) expandSubset("both", new Set([node.bits]));
+      });
       canvas?.addEventListener("click", event => {
         const ctx = canvas.getContext("2d");
-        const rect = canvas.getBoundingClientRect();
-        const x = (event.clientX - rect.left) * canvas.width / rect.width;
-        const y = (event.clientY - rect.top) * canvas.height / rect.height;
-        const node = nodes.find(node =>
-          Math.abs(node.x - x) <= nodeWidth / 2 && Math.abs(node.y - y) <= nodeHeight / 2);
+        const [x, y] = diagramPoint(event);
+        const node = nodeAt(x, y);
         if (node) {
           selectState(node.bits, event.ctrlKey || event.metaKey);
           return;
@@ -1049,6 +1141,11 @@ export function showStateGraph(
         if (tick !== undefined) host.postMessage({tick});
       });
       window.addEventListener("message", ({data}) => {
+        if (members && data.addPartialStates) {
+          const added = data.addPartialStates.filter(bits => fullNodes.some(node => node.bits === bits));
+          changeSubset(new Set([...members, ...added]), added);
+          return;
+        }
         if (data.analysisReport || typeof data.analysisStatus === "string") {
           analysisStatus.textContent = data.analysisStatus ?? "";
           analysisStatus.hidden = !data.analysisStatus;
@@ -1100,8 +1197,11 @@ export function showStateGraph(
             if (node.dataset.state === data.rename) node.textContent = data.label;
           const editor = document.querySelector('[data-state-edit="' + data.rename + '"]');
           if (editor) editor.textContent = data.label;
-          const entry = nodes.find(state => state.bits === data.rename);
-          if (entry) entry.label = data.label;
+          const entry = fullNodes.find(state => state.bits === data.rename);
+          if (entry) {
+            entry.label = data.label;
+            layoutNodes();
+          }
           if (cursor.bits === data.rename) cursor.label = data.label;
           draw();
           return;
@@ -1139,7 +1239,7 @@ export function showStateGraph(
   async function stateSignal() {
     return descriptor ??= await findSignal(viewer.backend, result.signal, ".");
   }
-  let last: WaveTick | undefined = result.tick;
+  let last: WaveTick | undefined = initialSubset ? undefined : result.tick;
   let stepping = false;
   let reading = false;
   let editing = false;
@@ -1352,7 +1452,31 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge, fsmAnalysis, analysisTick }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge, fsmAnalysis, analysisTick, openPartial, duplicateFsm, pickPartialStates }) => {
+    if (Array.isArray(openPartial) || duplicateFsm === true) {
+      if (!diagram || viewer.disposed) return;
+      const subset = Array.isArray(openPartial) ? [...new Set(openPartial.filter(
+        (bits): bits is string => typeof bits === "string" && diagramStates.includes(bits),
+      ))] : undefined;
+      if (subset && !subset.length && duplicateFsm !== true) return;
+      // Preserve the original diagram's encodings so the new panel can expand
+      // or restore states outside its initial subset.
+      showStateGraph(code, viewer, { ...result, states: { ...result.states, ...settings()?.states },
+        clock, sequences, rtl }, report, queryRtl, subset);
+      return;
+    }
+    if (initialSubset && Array.isArray(pickPartialStates) && !viewer.disposed) {
+      const included = new Set(pickPartialStates);
+      const candidates = diagramStates.filter(bits => !included.has(bits))
+        .map(bits => ({label: names.get(bits)!, description: bits, bits}));
+      if (!candidates.length) return;
+      try {
+        const added = await code.window.showQuickPick(candidates, { canPickMany: true, title: "Add states to Partial FSM" });
+        if (added?.length && !controller.signal.aborted)
+          await panel.webview.postMessage({addPartialStates: added.map(item => item.bits)});
+      } catch (error) { if (!controller.signal.aborted) report(error); }
+      return;
+    }
     if (fsmAnalysis === "generate" || fsmAnalysis === "import" || fsmAnalysis === "clear") {
       if (viewer.disposed || (!recorded && fsmAnalysis !== "generate")) return;
       analysisLoad?.abort();
