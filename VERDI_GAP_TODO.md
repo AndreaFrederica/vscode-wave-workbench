@@ -10586,6 +10586,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **回归。** 类型检查、构建、FSM 定向回归和全量 `npm test` 通过。全量结果为 1087 项测试，345 项通过，0 项失败，742 项按夹具或外部工具条件跳过。
 - [ ] **原版边界。** 当前条件是工程级可编辑注释。Verdi 原生运行时条件表达式自动推导、边的几何布局优化和原生状态表格式仍需继续对照。
 
+### 长期对齐批次 1239
+
+- [x] **Transition Condition 显示开关。** nState 状态图增加与 Verdi `View -> Transition Condition` 对应的显示切换。隐藏时保留边的位置和编辑入口，重新显示即可恢复条件文本。
+- [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过，125 项中 111 项通过、0 项失败、14 项跳过。
+- [ ] **原版边界。** 当前开关作用于 Workbench 状态图。Verdi 的 Junction、Transition Action、State Action 和自动布局仍需继续对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

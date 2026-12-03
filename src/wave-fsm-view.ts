@@ -160,11 +160,13 @@ export function showStateGraph(
       button.state-edit { color:var(--vscode-textLink-foreground); background:transparent; text-align:left; }
       button.transition-edit { color:var(--vscode-textLink-foreground); background:transparent; }
       button.transition-condition-edit { color:var(--vscode-descriptionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
+      body.hide-transition-conditions .transition-condition-edit { visibility:hidden; }
       #diagram-scroll { max-width:100%; overflow:auto; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
+    <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
     ${diagram ? '<div id="diagram-scroll"><canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas></div>' : ""}
     ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
@@ -177,8 +179,20 @@ export function showStateGraph(
       const states = Array.from(document.querySelectorAll("[data-state]"));
       const current = document.getElementById("current");
       const canvas = document.getElementById("diagram");
+      const toggleConditions = document.getElementById("toggle-conditions");
       const diagram = ${JSON.stringify(diagram ?? null).replace(/</g, "\\u003c")};
       const paths = [];
+      let conditionsVisible = true;
+      function updateConditions() {
+        document.body.classList.toggle("hide-transition-conditions", !conditionsVisible);
+        toggleConditions.textContent = conditionsVisible ? "Hide transition conditions" : "Show transition conditions";
+        toggleConditions.setAttribute("aria-pressed", String(conditionsVisible));
+      }
+      toggleConditions?.addEventListener("click", () => {
+        conditionsVisible = !conditionsVisible;
+        updateConditions();
+      });
+      updateConditions();
       function draw(active) {
         for (const node of states) node.classList.toggle("active", node.dataset.state === active);
         if (!canvas) return;
