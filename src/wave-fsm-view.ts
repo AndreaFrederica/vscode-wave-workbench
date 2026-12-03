@@ -309,7 +309,11 @@ export function showStateGraph(
         property("Sampling", data.mode === "clock" ? data.clock.edge + " " + data.clock.signal +
           " + " + (data.clock.delay ?? "0") + " ticks" : data.mode === "changes" ? "Ordered state changes when available" : "RTL only");
         if (data.first) property("First recorded state in window", names.get(data.first.bits) + " at tick " + data.first.tick);
+        if (data.beforeFirstClock) property("Window start before first clock sample",
+          (names.get(data.beforeFirstClock.bits) ?? data.beforeFirstClock.bits) + " at tick " + data.beforeFirstClock.tick);
         if (data.missingSamples !== "0") property("Samples without recorded values", data.missingSamples);
+        if (data.unknownSamples !== "0") property("Samples with X or Z state bits", data.unknownSamples);
+        if (data.unlistedSamples !== "0") property("Samples with unlisted binary encodings", data.unlistedSamples);
         if (data.omittedStates !== "0" || data.omittedTransitions !== "0")
           property("Occurrences omitted by report limits", data.omittedStates + " state samples, " + data.omittedTransitions + " transitions");
         function table(caption, columns, rows) {
@@ -366,11 +370,15 @@ export function showStateGraph(
           if (total.verdiReports !== "0")
             summary.append(" · Verdi Trap State count " + total.trapCount +
               " · Same-state samples follow the data recorded in each report");
+          if (total.verdiOther) summary.append(" · Verdi Others count " + total.verdiOther.count);
           analysis.append(title, summary,
             table("Accumulated State Report", ["State", "Encoding", "Count"],
               total.states.map(({label, bits, count}) => [label, bits, count])),
             table("Accumulated Transition Report", ["From", "To", "Count"],
               total.transitions.map(({from, to, count}) => [names.get(from) ?? from, names.get(to) ?? to, count])));
+          if (total.verdiOther?.transitions.length) analysis.append(
+            table("Verdi Others transitions", ["From", "To", "Count"],
+              total.verdiOther.transitions.map(({from, to, count}) => [names.get(from) ?? from, names.get(to) ?? to, count])));
         }
         clearAnalysis.hidden = !total;
         saveAnalysis.hidden = false;
@@ -1363,8 +1371,9 @@ export function showStateGraph(
         const currentClock = clock;
         await panel.webview.postMessage({analysisStatus: "Reading state samples…"});
         const descriptor = recorded ? await stateSignal() : undefined;
+        const reportLabels = settings()?.states ?? result.states;
         const current = await analyzeFsm(viewer, result.signal, descriptor,
-          result.window, Object.fromEntries(names), operation, currentClock, currentRtl);
+          result.window, reportLabels, operation, currentClock, currentRtl);
         operation.throwIfAborted();
         const report = accumulateFsmReports(current, inputs, descriptor?.width ?? currentRtl?.width ?? 0);
         priorReports = inputs;

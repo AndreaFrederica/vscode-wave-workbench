@@ -10762,6 +10762,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **原版报告导入和集中回归。** 原版 Verdi 成功导出 `Idle=5`、`Send=1` 的单次报告。Workbench 在 VCS FSDB 和 Verilator VCD 上均合并为 `10/2`，保存再导入为 `15/3`，两条跨状态转移各由 1 累计到 3。Chromium 验证加载、清除、累计行以及文件无效时保留已加载报告。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1266.CpzLuk/verified.ndjson` 和同目录的回归日志。
 - [ ] **原版累计往返。** 原版 `fsmAnalyzeFSM` 对同一实例首次导出返回 1，随后以绝对路径导入刚生成的文件返回 0，见 `/tmp/ww-nstate-1266.CpzLuk/native-recheck/evidence.txt`。原版 GUI 启用 `Report Accumulated Statistics` 后保存的文件仍待对照。Workbench 保留了导入的 Verdi Trap State 计数，当前录波的对应统计口径继续待核对。
 
+### 长期对齐批次 1267
+
+- [x] **原版 nState 默认分支报告。** 原版 Verdi 在状态表中为默认分支输出 `Others=Others`，并可能附带未覆盖状态说明。Workbench 可导入带位宽的状态信号和这些报告段落，保留独立的 `Others` 状态与转移计数，并支持 JSON 保存与重新导入。
+- [x] **录波中可观测的状态。** 报告显示首个时钟样本前的窗口起点值，以及时钟样本的 X/Z 和未列出二进制编码的次数。VCS FSDB 在 0 ns 保存了 `xx`，之后有两次 X/Z 时钟样本和两次未列出的 `10`。同一 RTL 的 Verilator VCD 从 `00` 开始，保留了两次 `10` 样本。原版 Verdi 对 VCS 波形报告 `Others=5`、`Others → Idle=3` 和 `Trap State=0`。证据见 `/tmp/ww-nstate-1267.dN9Hcd/verified.ndjson` 和 `native/native.rpt`。
+- [x] **同一状态对的条件与次数。** 在同一 RTL 中两条独立条件都可触发 `Idle → Active`。原版源码报告显示两条条件，转移统计只给出同一状态对的合计 3 次。Workbench 的 VCS 和 Verilator 报告均显示两条 RTL 候选以及同一状态对的 3 次观测。
+- [x] **集中回归。** Chromium 通过。Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过，覆盖 OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组和 VCS 同 tick 毛刺。
+- [ ] **剩余范围。** Workbench 当前录波的诊断按录波值统计，原版自动将编码归入 `Others` 或 `Trap State` 的规则仍需扩大夹具验证。原版 GUI 保存的累计报告仍待验收。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

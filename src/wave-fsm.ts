@@ -176,7 +176,9 @@ export async function analyzeFsm(
   // selected as an FSM. Declared states and RTL candidates remain reportable.
   const stateLimit = states.size + 4096;
   const edgeLimit = edges.size + 4096;
+  const knownCodes = new Set([...Object.keys(labels), ...Object.keys(rtl?.states ?? {})]);
   let omittedStates = 0n, omittedTransitions = 0n, missingSamples = 0n;
+  let unknownSamples = 0n, unlistedSamples = 0n;
   let previous: string | undefined;
   let first: { bits: string; tick: string } | undefined;
   if (descriptor) for await (const sample of stateSamples(
@@ -190,6 +192,8 @@ export async function analyzeFsm(
     }
     const tick = String(sample.tick);
     first ??= { bits, tick };
+    if (/[xz]/.test(bits)) unknownSamples++;
+    else if (knownCodes.size && !knownCodes.has(bits)) unlistedSamples++;
     if (states.has(bits) || states.size < stateLimit) {
       const entry = state(bits);
       entry.count++;
@@ -204,9 +208,18 @@ export async function analyzeFsm(
     }
     previous = bits;
   }
+  let beforeFirstClock: { bits: string; tick: string } | undefined;
+  if (descriptor && clock && first && BigInt(first.tick) > BigInt(window.start)) {
+    const start = BigInt(window.start);
+    for await (const [, raw] of readSignalEvents(source, descriptor, start, start, operation)) {
+      const bits = digitalValue(raw, descriptor);
+      if (bits !== undefined) beforeFirstClock = { bits, tick: window.start };
+    }
+  }
   operation.throwIfAborted();
   return {
     version: 1, signal, window, scale: source.meta.scale, mode, clock, first, missingSamples: String(missingSamples),
+    beforeFirstClock, unknownSamples: String(unknownSamples), unlistedSamples: String(unlistedSamples),
     omittedStates: String(omittedStates), omittedTransitions: String(omittedTransitions),
     states: [...states].map(([bits, { count, tick }]) => ({
       bits, label: labels[bits] ?? rtl?.states[bits] ?? bits,

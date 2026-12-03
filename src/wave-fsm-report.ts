@@ -6,12 +6,16 @@ import type { analyzeFsm, FsmClock } from "./wave-fsm";
 type Report = Awaited<ReturnType<typeof analyzeFsm>>;
 type CountedState = { bits: string; label: string; count: string };
 type CountedTransition = { from: string; to: string; count: string };
-type Counts = { states: CountedState[]; transitions: CountedTransition[]; runs: string; verdiReports: string; trapCount: string };
+type VerdiOther = { count: string; transitions: CountedTransition[] };
+type Counts = { states: CountedState[]; transitions: CountedTransition[]; runs: string; verdiReports: string; trapCount: string;
+  verdiOther?: VerdiOther };
 export type FsmAnalysisReport = Report & { accumulated?: Counts };
 
 const encoding = /^[01xz]+$/;
 const count = (value: unknown): value is string => typeof value === "string" && /^\d{1,80}$/.test(value);
 const leaf = (signal: string) => signal.split(/[./]/).at(-1);
+const withoutPackedRange = (signal: string | undefined) => signal?.replace(/\[-?\d+:-?\d+\]$/, "");
+const other = "Others";
 const maxReportBytes = 16 * 1024 * 1024;
 
 function readVerdiReport(text: string, current: Report, width: number): Counts {
@@ -22,15 +26,20 @@ function readVerdiReport(text: string, current: Report, width: number): Counts {
   if (!/^Finite State Machine \(.+\) Report$/.test(lines[0]) || table < 0 || stateReport < 0 || transitionReport < 0)
     throw Error("Expected an nState report exported by Verdi.");
   const field = (name: string) => lines.find(line => line.startsWith(name + ":"))?.slice(name.length + 1).trim();
-  if (!current.clock || field("State Signal") !== leaf(current.signal) ||
+  if (!current.clock || withoutPackedRange(field("State Signal")) !== withoutPackedRange(leaf(current.signal)) ||
       field("Clock Polarity")?.toLowerCase() !== current.clock.edge ||
       ![current.clock.signal, ...(current.rtl?.triggers.map(trigger => trigger.signal) ?? [])]
         .some(signal => field("Clock Signal") === leaf(signal)))
     throw Error("The Verdi report uses a different state signal or clock.");
 
   const codes = new Map<string, string>();
+  let hasOther = false;
   for (const line of lines.slice(table + 1, stateReport)) {
     if (/^[=-]+$/.test(line)) break;
+    if (line === "Others=Others") {
+      hasOther = true;
+      continue;
+    }
     const match = /^(.+?)\s*=\s*(\d+)'([bodh])([0-9a-fxz_]+)$/i.exec(line);
     if (!match || Number(match[2]) !== width) throw Error("Unsupported Verdi state encoding: " + line);
     const [, label, , radix, raw] = match;
@@ -48,24 +57,32 @@ function readVerdiReport(text: string, current: Report, width: number): Counts {
   }
   if (!codes.size) throw Error("The Verdi report has no state encodings.");
   function rows(start: number, end: number) {
-    return lines.slice(start, end).filter(line => line && !line.startsWith("//") && !/^-+$/.test(line));
+    const section = lines.slice(start, end);
+    const notes = section.findIndex(line => /^=+$/.test(line));
+    return section.slice(0, notes < 0 ? section.length : notes)
+      .filter(line => line && !line.startsWith("//") && !/^-+$/.test(line));
   }
   let trapCount = "0";
+  let otherCount = "0";
   const states = new Map([...codes].map(([label, bits]) => [label, { bits, label, count: "0" }]));
   for (const line of rows(stateReport + 1, transitionReport)) {
     const [label, total] = line.split(/:(?=\s*\d+$)/).map(value => value.trim());
     if (!count(total)) throw Error("Unsupported Verdi state count: " + line);
     if (label === "(Trap State)") trapCount = total;
+    else if (label === other && hasOther) otherCount = total;
     else if (states.has(label)) states.get(label)!.count = total;
     else throw Error("Unknown Verdi state label: " + label);
   }
-  const transitions = rows(transitionReport + 1, lines.length).map(line => {
+  const transitions: CountedTransition[] = [], otherTransitions: CountedTransition[] = [];
+  const code = (label: string) => codes.get(label) ?? (hasOther && label === other ? other : undefined);
+  for (const line of rows(transitionReport + 1, lines.length)) {
     const match = /^\((.+?)\s*->\s*(.+?)\):\s*(\d+)$/.exec(line);
-    const from = match && codes.get(match[1].trim()), to = match && codes.get(match[2].trim());
+    const from = match && code(match[1].trim()), to = match && code(match[2].trim());
     if (!from || !to || !count(match?.[3])) throw Error("Unsupported Verdi transition count: " + line);
-    return { from, to, count: match![3] };
-  });
-  return { states: [...states.values()], transitions, runs: "1", verdiReports: "1", trapCount };
+    (from === other || to === other ? otherTransitions : transitions).push({ from, to, count: match![3] });
+  }
+  return { states: [...states.values()], transitions, runs: "1", verdiReports: "1", trapCount,
+    ...(hasOther && { verdiOther: { count: otherCount, transitions: otherTransitions } }) };
 }
 
 function compatibleClock(current: Report, previous: Report) {
@@ -89,6 +106,8 @@ export function accumulateFsmReports(current: Report, previousReports: unknown, 
 
   const states = new Map<string, CountedState>();
   const transitions = new Map<string, CountedTransition>();
+  const otherTransitions = new Map<string, CountedTransition>();
+  let otherCount: bigint | undefined;
   let runs = 0n, verdiReports = 0n, trapCount = 0n;
   function add(data: Counts) {
     const validBits = (bits: unknown): bits is string => typeof bits === "string" && bits.length === width && encoding.test(bits);
@@ -103,12 +122,21 @@ export function accumulateFsmReports(current: Report, previousReports: unknown, 
       states.set(state.bits, { bits: state.bits, label: existing?.label ?? state.label,
         count: String(BigInt(existing?.count ?? "0") + BigInt(state.count)) });
     }
-    for (const edge of data.transitions) {
-      if (!edge || !validBits(edge.from) || !validBits(edge.to) || !count(edge.count))
+    function addTransition(edge: CountedTransition, destination: typeof transitions, allowOther: boolean) {
+      if (!edge || !count(edge.count) || !(validBits(edge.from) || (allowOther && edge.from === other)) ||
+          !(validBits(edge.to) || (allowOther && edge.to === other)) ||
+          (allowOther && edge.from !== other && edge.to !== other))
         throw Error("Invalid FSM report transition statistics.");
       const key = edge.from + ">" + edge.to;
-      transitions.set(key, { from: edge.from, to: edge.to,
-        count: String(BigInt(transitions.get(key)?.count ?? "0") + BigInt(edge.count)) });
+      destination.set(key, { from: edge.from, to: edge.to,
+        count: String(BigInt(destination.get(key)?.count ?? "0") + BigInt(edge.count)) });
+    }
+    for (const edge of data.transitions) addTransition(edge, transitions, false);
+    if (data.verdiOther) {
+      if (!count(data.verdiOther.count) || !Array.isArray(data.verdiOther.transitions) || BigInt(data.verdiReports) === 0n)
+        throw Error("Invalid Verdi Others statistics.");
+      otherCount = (otherCount ?? 0n) + BigInt(data.verdiOther.count);
+      for (const edge of data.verdiOther.transitions) addTransition(edge, otherTransitions, true);
     }
     runs += BigInt(data.runs);
     verdiReports += BigInt(data.verdiReports);
@@ -142,5 +170,6 @@ export function accumulateFsmReports(current: Report, previousReports: unknown, 
     }
   }
   return { ...current, accumulated: { states: [...states.values()], transitions: [...transitions.values()],
-    runs: String(runs), verdiReports: String(verdiReports), trapCount: String(trapCount) } };
+    runs: String(runs), verdiReports: String(verdiReports), trapCount: String(trapCount),
+    ...(otherCount !== undefined && { verdiOther: { count: String(otherCount), transitions: [...otherTransitions.values()] } }) } };
 }
