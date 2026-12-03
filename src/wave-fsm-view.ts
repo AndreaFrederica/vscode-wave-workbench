@@ -90,8 +90,9 @@ export function showStateGraph(
     )
     .join("");
   const diagramStates = [...names.keys()];
+  const diagramStateLimit = 256;
   const diagram =
-    diagramStates.length > 1 && diagramStates.length <= 64
+    diagramStates.length > 1 && diagramStates.length <= diagramStateLimit
       ? {
           states: diagramStates.map((bits) => ({
             bits,
@@ -104,8 +105,12 @@ export function showStateGraph(
           })),
         }
       : undefined;
-  const diagramWidth = diagram && diagram.states.length > 24 ? 1100 : 760;
-  const diagramHeight = diagram && diagram.states.length > 24 ? 700 : 480;
+  const grid = diagram !== undefined && diagram.states.length > 24;
+  const columns = grid ? Math.ceil(Math.sqrt(diagram!.states.length)) : 1;
+  const rows = grid ? Math.ceil(diagram!.states.length / columns) : 1;
+  const diagramWidth = grid ? Math.max(1100, columns * 135 + 160) : 760;
+  const diagramHeight = grid ? Math.max(700, rows * 75 + 100) : 480;
+  const diagramOmitted = diagramStates.length > diagramStateLimit;
   const panel = code.window.createWebviewPanel(
     "waveWorkbench.stateGraph",
     result.signal,
@@ -124,11 +129,13 @@ export function showStateGraph(
       span[data-state] { display:inline-block; background:var(--vscode-editorWidget-background); border:1px solid var(--vscode-widget-border); padding:.35rem .6rem; min-width:4rem; text-align:center; }
       span.active { color:var(--vscode-badge-foreground); background:var(--vscode-badge-background); }
       button { font:inherit; cursor:pointer; padding:.3rem .45rem; color:var(--vscode-button-secondaryForeground); background:var(--vscode-button-secondaryBackground); border:0; }
-      canvas { display:block; width:min(100%, 720px); height:auto; cursor:pointer; color:var(--vscode-foreground); }
+      #diagram-scroll { max-width:100%; overflow:auto; }
+      canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
     </style></head><body>
     <h2>${escape(result.signal)}</h2>
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
-    ${diagram ? '<canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas>' : ""}
+    ${diagram ? '<div id="diagram-scroll"><canvas id="diagram" width="' + diagramWidth + '" height="' + diagramHeight + '" aria-label="State transition diagram. The list below has the same transitions."></canvas></div>' : ""}
+    ${diagramOmitted ? "<p>State graph omitted above 256 states. The transition list remains available.</p>" : ""}
     <h3>State transitions</h3><ul>${edges}</ul>
     ${sequences ? "<h3>Sequence matches</h3><ul>" + sequences + "</ul>" : ""}
     ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
