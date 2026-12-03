@@ -10375,3 +10375,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **泛型 modport 真实对照。** VCS T-2022.06-SP2 编译 `generic_modport_tb.sv`，independent KDB 确认显式 sender/receiver view 及 wrapper 转发路径分别绑定 `link.tx` 和 `link.rx`，未公开的 `link.unused` 不被解析。
 - [x] **Verdi FSDB 历史。** 同一运行的 native FSDB backend 验证两个 interface 实例的 `data` 历史分别在 1 ns 和 3 ns 变化，定向 KDB 和 FSDB 测试各 1 项通过。
 - [ ] **边界。** 泛型 interface 数组、virtual interface 运行时换绑和动态对象身份仍需继续对照。
+
+### 长期对齐批次 1200
+
+- [x] **泛型 interface 数组真实对照。** VCS T-2022.06-SP2 编译 `generic_array_tb.sv`，independent KDB 验证 `x[4]`、`x[5]`、`y[3]`、`y[2]` 的 element type、formal bounds 和声明顺序。
+- [x] **Verdi FSDB 元数据与历史。** native FSDB reader 对四个重复声明元素分别找到唯一 `data`，并核对 1、2、3、4 ns 的独立变化历史。定向 KDB 和 FSDB 测试各 1 项通过。
+- [ ] **边界。** virtual interface 运行时换绑、动态对象身份和复杂跨作用域数组访问仍需继续对照。
