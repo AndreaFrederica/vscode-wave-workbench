@@ -10393,3 +10393,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **virtual interface 运行时执行记录。** 使用 VCS T-2022.06-SP2、VPI execution probe 和 `seal-vpi` 生成 15 条 `execution-v2.jsonl` 事件。MCP 回归确认 left 在 1 ns 写入、2 ns 读取，right 在 4 ns 写入、5 ns 读取，`result` 同时保留两次 physical read。
 - [x] **换绑证据。** 执行事件分别记录 interface member、instance、read/write 方向和值变化，补足静态 `unresolvedVirtualInterfaceBinding` 无法提供的运行时实例身份。
 - [ ] **边界。** 动态对象身份、任意外部 C 写入、同 tick 多次 virtual handle 换绑及复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1203
+
+- [x] **RTL trace 计划同步。** Phase 1 计划现在引用 virtual interface 的静态 handle 目标、VPI execution probe 和 MCP execution trace 证据，明确区分可复验的 physical member 访问与需要运行时绑定的 partial frontier。
+- [ ] **剩余边界。** 动态对象身份、任意外部 C 写入、同 tick 多次 virtual handle 换绑及复杂跨作用域数组访问仍需继续对照。
