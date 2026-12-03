@@ -10628,6 +10628,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
 - [ ] **原版边界。** Verdi State Animation 的状态高亮、重复同状态事件、Active Annotation、Fit Select Set 和自动布局仍需继续对照。
 
+### 长期对齐批次 1246
+
+- [x] **nState 加入波形。** 状态图增加 `Add State Signal to Waveform`，将当前状态信号加入现有波形行，并复用当前游标和工程视图。
+- [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过。
+- [ ] **原版边界。** Verdi 同时加入时钟信号、Active Annotation、Fit Select Set、Junction 和自动布局仍需继续对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

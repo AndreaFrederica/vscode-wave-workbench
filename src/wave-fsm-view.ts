@@ -185,6 +185,7 @@ export function showStateGraph(
     <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
+    <p><button type="button" id="add-state-signal">Add State Signal to Waveform</button></p>
     <p><button type="button" id="toggle-conditions" aria-pressed="true">Hide transition conditions</button></p>
     <p><button type="button" id="toggle-transition-actions" aria-pressed="true">Hide transition actions</button></p>
     <p><button type="button" id="toggle-state-actions" aria-pressed="true">Hide state actions</button></p>
@@ -390,6 +391,10 @@ export function showStateGraph(
           host.postMessage({stateStep});
           return;
         }
+        if (event.target.closest("#add-state-signal")) {
+          host.postMessage({addStateSignal: true});
+          return;
+        }
         const tick = event.target.closest("button")?.dataset.tick;
         if (tick !== undefined) host.postMessage({tick});
       });
@@ -468,7 +473,7 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal }) => {
     if (typeof rename === "string") {
       if (!names.has(rename) || viewer.disposed) return;
       const current = names.get(rename)!;
@@ -648,6 +653,15 @@ export function showStateGraph(
       try {
         viewer.panel.reveal(viewer.panel.viewColumn, true);
         await editWaveView(viewer, { action: "cursor", tick: target, reveal: true }, controller.signal);
+      } catch (error) {
+        if (!controller.signal.aborted) report(error);
+      }
+      return;
+    }
+    if (addStateSignal === true) {
+      if (viewer.disposed) return;
+      try {
+        await editWaveView(viewer, { action: "add", signals: [result.signal] }, controller.signal);
       } catch (error) {
         if (!controller.signal.aborted) report(error);
       }
