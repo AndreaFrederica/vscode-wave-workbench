@@ -259,8 +259,9 @@ test("standalone MCP preserves the VCS virtual-interface access gaps and observe
     .filter(({ reason }) => reason === "unresolvedVirtualInterfaceBinding")
     .map(({ location }) => location.range.start.line + 1);
   assert.deepEqual(accessLines(loads), [20, 25]);
-  assert(loads.assignments.every(({ targets }) => !targets.length));
-  assert(loads.signals.every(({ name }) => name !== "write_port"));
+  assert(loads.assignments.every(({ targets }) =>
+    targets.length === 1 && loads.signals[targets[0]].name === "write_port"));
+  assert(loads.frontier.some(({ reason }) => reason === "unresolvedVirtualInterfaceBinding"));
   for (const [index, trace] of reads.entries()) {
     const [, tick, value] = cases[index];
     assert.deepEqual(accessLines(trace), index < 2 ? [21, 26] : []);

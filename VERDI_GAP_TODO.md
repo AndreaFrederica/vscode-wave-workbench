@@ -10381,3 +10381,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **泛型 interface 数组真实对照。** VCS T-2022.06-SP2 编译 `generic_array_tb.sv`，independent KDB 验证 `x[4]`、`x[5]`、`y[3]`、`y[2]` 的 element type、formal bounds 和声明顺序。
 - [x] **Verdi FSDB 元数据与历史。** native FSDB reader 对四个重复声明元素分别找到唯一 `data`，并核对 1、2、3、4 ns 的独立变化历史。定向 KDB 和 FSDB 测试各 1 项通过。
 - [ ] **边界。** virtual interface 运行时换绑、动态对象身份和复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1201
+
+- [x] **virtual interface 静态索引修正。** 真实 VCS/KDB 夹具复验显示，写入 virtual handle 的静态目标现在保留为 `write_port`，同时将物理 interface 绑定保留为 `unresolvedVirtualInterfaceBinding`。更新 MCP 回归，避免把已解析的 handle 目标错误当成缺失。
+- [x] **能力边界。** 运行时从 `left` 换绑到 `right`、物理成员提交顺序和同 tick 外部写入仍必须依赖执行记录或探针，静态结果继续标记 partial。
+- [ ] **边界。** virtual interface 运行时换绑、动态对象身份和复杂跨作用域数组访问仍需继续对照。
