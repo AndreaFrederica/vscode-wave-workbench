@@ -10289,3 +10289,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实 headless MCP 验收。** 使用当前预编译 Rust VCD backend 打开 `examples/demo.vcd`，对 `tb.dut.clk` 传入 `LOW/HIGH` 状态表和 `LOW → HIGH` 序列，返回 10 个状态转移 occurrence、5 个连续序列匹配和完整的截断标志，随后正常关闭会话。
 - [x] **入口证据。** MCP 响应中的 current、状态标签、转移计数、occurrences 和 sequence matches 与 `wave_fsm` 的结构化接口一致。
 - [ ] **原版边界。** 本次是 Workbench headless backend 实测，Verdi nState 图形编辑、FSDB 原生状态表和运行时分支仍需原版对照。
+
+### 长期对齐批次 1186
+
+- [x] **当前构建的工程回填验收。** 直接启动当前仓库构建的 `dist/mcp-headless.js`，通过 stdio JSON-RPC 打开临时 `.waveproj`，不向 `wave_fsm` 传入 `states`，仍从项目 `fsmViews` 取得 `PROJECT_LOW/PROJECT_HIGH` 标签并完成 5 次序列匹配。
+- [x] **实例隔离。** 外部 headless MCP 连接使用另一个工作区的旧进程，曾返回未配置状态表。使用当前构建的隔离进程复验后，项目状态注入、转移 occurrence 和序列结果均正确，旧进程结果不作为当前版本证据。
+- [ ] **原版边界。** Verdi nState 图形编辑、FSDB 原生状态表和运行时分支仍需原版对照。
