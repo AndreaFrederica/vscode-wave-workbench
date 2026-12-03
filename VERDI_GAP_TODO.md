@@ -10387,3 +10387,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **virtual interface 静态索引修正。** 真实 VCS/KDB 夹具复验显示，写入 virtual handle 的静态目标现在保留为 `write_port`，同时将物理 interface 绑定保留为 `unresolvedVirtualInterfaceBinding`。更新 MCP 回归，避免把已解析的 handle 目标错误当成缺失。
 - [x] **能力边界。** 运行时从 `left` 换绑到 `right`、物理成员提交顺序和同 tick 外部写入仍必须依赖执行记录或探针，静态结果继续标记 partial。
 - [ ] **边界。** virtual interface 运行时换绑、动态对象身份和复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1202
+
+- [x] **virtual interface 运行时执行记录。** 使用 VCS T-2022.06-SP2、VPI execution probe 和 `seal-vpi` 生成 15 条 `execution-v2.jsonl` 事件。MCP 回归确认 left 在 1 ns 写入、2 ns 读取，right 在 4 ns 写入、5 ns 读取，`result` 同时保留两次 physical read。
+- [x] **换绑证据。** 执行事件分别记录 interface member、instance、read/write 方向和值变化，补足静态 `unresolvedVirtualInterfaceBinding` 无法提供的运行时实例身份。
+- [ ] **边界。** 动态对象身份、任意外部 C 写入、同 tick 多次 virtual handle 换绑及复杂跨作用域数组访问仍需继续对照。
