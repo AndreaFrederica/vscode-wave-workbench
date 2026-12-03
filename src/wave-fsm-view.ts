@@ -4,7 +4,7 @@ import type { WaveTick } from "./shared/wave-tick";
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { Viewer } from "./viewer";
-import { detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, inspectStateMachine, readFsmClock,
+import { analyzeFsm, detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, inspectStateMachine, readFsmClock,
   readFsmSequences, resolveFsmSequence } from "./wave-fsm";
 import { findExactSignal, findSignal } from "./signal-lookup";
 import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
@@ -212,6 +212,8 @@ export function showStateGraph(
       .fsm-machine { border:1px solid var(--vscode-widget-border); padding:.6rem; margin:.4rem 0; overflow-wrap:anywhere; }
       .fsm-machine [aria-current="true"] { outline:1px solid var(--vscode-focusBorder); color:var(--vscode-textLink-foreground); }
       li { padding:.35rem 0; }
+      #fsm-analysis table { border-collapse:collapse; max-width:100%; }
+      #fsm-analysis th, #fsm-analysis td { padding:.25rem .6rem; text-align:left; border-bottom:1px solid var(--vscode-widget-border); }
       span[data-state] { display:inline-block; background:var(--vscode-editorWidget-background); border:1px solid var(--vscode-widget-border); padding:.35rem .6rem; min-width:4rem; text-align:center; }
       span.active { color:var(--vscode-badge-foreground); background:var(--vscode-badge-background); }
       button { font:inherit; cursor:pointer; padding:.3rem .45rem; color:var(--vscode-button-secondaryForeground); background:var(--vscode-button-secondaryBackground); border:0; }
@@ -263,6 +265,9 @@ export function showStateGraph(
     <h3>State labels</h3><ul id="state-labels">${stateLabels}</ul>
     <h3>State transitions</h3><ul>${edges}</ul>
     ${queryRtl ? '<p><button type="button" id="load-rtl">Load RTL Conditions</button></p><section id="rtl-evidence" aria-label="RTL conditions"></section>' : ''}
+    <p><button type="button" id="analyze-fsm">Analysis Report</button>
+      <button type="button" id="save-fsm-analysis" hidden>Save Analysis Report</button></p>
+    <section id="fsm-analysis" aria-label="FSM analysis report" hidden></section>
     ${sequenceResults ? "<h3>Sequence matches</h3><ul>" + sequenceResults + "</ul>" : ""}
     ${result.transitionTruncated ? "<p>Transition result limit reached.</p>" : ""}
     ${result.sequenceTruncated ? "<p>Sequence match limit reached.</p>" : ""}
@@ -270,6 +275,82 @@ export function showStateGraph(
       const host = acquireVsCodeApi();
       const rtlEvidence = document.getElementById("rtl-evidence");
       document.getElementById("load-rtl")?.addEventListener("click", () => host.postMessage({loadRtl: true}));
+      const analysis = document.getElementById("fsm-analysis");
+      const saveAnalysis = document.getElementById("save-fsm-analysis");
+      document.getElementById("analyze-fsm").addEventListener("click", () => host.postMessage({fsmAnalysis: "generate"}));
+      saveAnalysis.addEventListener("click", () => host.postMessage({fsmAnalysis: "save"}));
+      function renderAnalysis(data) {
+        const heading = document.createElement("h3");
+        heading.textContent = "Machine properties";
+        const properties = document.createElement("dl");
+        function property(name, value) {
+          if (!value) return;
+          const label = document.createElement("dt");
+          const term = document.createElement("dd");
+          label.textContent = name;
+          term.textContent = value;
+          properties.append(label, term);
+        }
+        const names = new Map(data.states.map(({bits, label}) => [bits, label]));
+        property("Current state signal", data.signal);
+        property("Next state signal", data.rtl?.next?.signal);
+        property("RTL triggers", data.rtl?.triggers.map(trigger => trigger.edge + " " + trigger.signal).join(", "));
+        property("Control inputs", data.rtl?.controls.join(", "));
+        property("Action outputs", data.outputs.join(", "));
+        property("Window", data.window.start + "–" + data.window.end + " ticks");
+        property("Sampling", data.mode === "clock" ? data.clock.edge + " " + data.clock.signal +
+          " + " + (data.clock.delay ?? "0") + " ticks" : data.mode === "changes" ? "Ordered state changes when available" : "RTL only");
+        if (data.first) property("First recorded state in window", names.get(data.first.bits) + " at tick " + data.first.tick);
+        if (data.missingSamples !== "0") property("Samples without recorded values", data.missingSamples);
+        if (data.omittedStates !== "0" || data.omittedTransitions !== "0")
+          property("Occurrences omitted by report limits", data.omittedStates + " state samples, " + data.omittedTransitions + " transitions");
+        function table(caption, columns, rows) {
+          const table = document.createElement("table");
+          table.createCaption().textContent = caption;
+          const headers = table.createTHead().insertRow();
+          columns.forEach(name => {
+            const header = document.createElement("th");
+            header.scope = "col";
+            header.textContent = name;
+            headers.append(header);
+          });
+          const body = table.createTBody();
+          rows.forEach(values => {
+            const row = body.insertRow();
+            values.forEach(value => row.insertCell().append(value));
+          });
+          return table;
+        }
+        function occurrence(tick) {
+          if (tick === undefined) return "—";
+          const button = document.createElement("button");
+          button.textContent = tick;
+          button.addEventListener("click", () => host.postMessage({analysisTick: tick}));
+          return button;
+        }
+        const stateTable = table("State Report", ["State", "Encoding", "Count", "First tick", "Actions"],
+          data.states.map(({bits, label, count, tick}) => [
+            label, bits, count ?? "—", occurrence(tick), data.stateActions[bits]?.join(" · ") || "—",
+          ]));
+        const transitionTable = table("Transition Report", ["From", "To", "Count", "First tick", "RTL conditions and actions"],
+          data.transitions.map(({from, to, count, tick, rtlCandidates}) => {
+            const list = document.createElement("ul");
+            for (const index of rtlCandidates) {
+              const candidate = data.candidates[index];
+              const row = document.createElement("li");
+              row.append(candidate, " ");
+              const button = document.createElement("button");
+              button.textContent = "Open transition RTL";
+              button.addEventListener("click", () => host.postMessage({rtlSource: index}));
+              row.append(button);
+              list.append(row);
+            }
+            return [names.get(from) ?? from, names.get(to) ?? to, count ?? "—", occurrence(tick),
+              rtlCandidates.length ? list : "—"];
+          }));
+        analysis.replaceChildren(heading, properties, stateTable, transitionTable);
+        saveAnalysis.hidden = false;
+      }
       function renderRtl(data) {
         const heading = document.createElement("h3");
         heading.textContent = "RTL transition candidates";
@@ -936,6 +1017,15 @@ export function showStateGraph(
         if (tick !== undefined) host.postMessage({tick});
       });
       window.addEventListener("message", ({data}) => {
+        if (data.analysisReport || typeof data.analysisStatus === "string") {
+          analysis.hidden = false;
+          if (data.analysisReport) renderAnalysis(data.analysisReport);
+          else {
+            analysis.textContent = data.analysisStatus;
+            saveAnalysis.hidden = true;
+          }
+          return;
+        }
         if (data.rtl && rtlEvidence) {
           renderRtl(data.rtl);
           return;
@@ -1025,6 +1115,9 @@ export function showStateGraph(
   let openingLink = false;
   let rtl = result.rtl;
   let clock = result.clock;
+  let analysisReport: Awaited<ReturnType<typeof analyzeFsm>> | undefined;
+  let analysisLoad: AbortController | undefined;
+  const analysisTicks = new Set<string>();
   type MachineEdge = { from: string; to: string; tick?: string };
   type NetworkMachine = {
     signal: string; column: number;
@@ -1226,7 +1319,54 @@ export function showStateGraph(
       selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
     });
   }
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode, rtlLink, rtlHop, showFsmNetwork, fsmMachine, fsmEdge, fsmOpen, fsmConnection, fsmHop, rtlStaticEdge, fsmAnalysis, analysisTick }) => {
+    if (fsmAnalysis === "generate") {
+      analysisLoad?.abort();
+      const load = analysisLoad = new AbortController();
+      analysisReport = undefined;
+      analysisTicks.clear();
+      const operation = AbortSignal.any([load.signal, controller.signal, AbortSignal.timeout(30000)]);
+      const currentRtl = rtl;
+      const currentClock = clock;
+      try {
+        await panel.webview.postMessage({analysisStatus: "Reading state samples…"});
+        const report = await analyzeFsm(viewer, result.signal, recorded ? await stateSignal() : undefined,
+          result.window, Object.fromEntries(names), operation, currentClock, currentRtl);
+        operation.throwIfAborted();
+        analysisReport = report;
+        for (const { tick } of [...report.states, ...report.transitions]) if (tick !== undefined) analysisTicks.add(tick);
+        const annotations = settings()?.stateActions ?? result.stateActions;
+        const stateActions = Object.fromEntries(report.states.map(({bits}) => [bits, [
+          ...(annotations?.[bits] ? [annotations[bits]] : []),
+          ...(currentRtl?.stateActions[bits]?.map(action => action.text ?? action.signal) ?? []),
+        ]]));
+        const candidates = currentRtl?.candidates.map(candidate => [
+          candidate.hold && candidate.hold + " hold", rtlCondition(candidate.conditions),
+          ...(candidate.overriddenBy?.map(write => "Overridden when " + (rtlCondition(write.conditions) || "unconditional")) ?? []),
+          ...(candidate.actions?.map(action => action.text ?? action.signal) ?? []),
+        ].filter(Boolean).join(" · ") || "Unconditional RTL candidate") ?? [];
+        const actions = [...Object.values(currentRtl?.stateActions ?? {}).flat(),
+          ...(currentRtl?.candidates.flatMap(candidate => candidate.actions ?? []) ?? [])];
+        const outputs = [...new Set(actions.flatMap(action => [action.signal, ...action.outputConnections]))];
+        await panel.webview.postMessage({analysisReport: {
+          ...report, rtl: currentRtl && { next: currentRtl.next, controls: currentRtl.controls, triggers: currentRtl.triggers },
+          candidates, outputs, stateActions,
+        }});
+      } catch (error) {
+        if (!controller.signal.aborted && !load.signal.aborted)
+          await panel.webview.postMessage({analysisStatus: error instanceof Error ? error.message : String(error)});
+      }
+      return;
+    }
+    if (fsmAnalysis === "save") {
+      const snapshot = analysisReport;
+      if (!snapshot || viewer.disposed) return;
+      try {
+        const uri = await code.window.showSaveDialog({ title: "Save FSM Analysis Report", filters: { JSON: ["json"] } });
+        if (uri) await code.workspace.fs.writeFile(uri, Buffer.from(JSON.stringify(snapshot, null, 2) + "\n"));
+      } catch (error) { if (!controller.signal.aborted) report(error); }
+      return;
+    }
     if (Number.isSafeInteger(rtlStaticEdge)) {
       try { await openRtlSource(staticEdges[rtlStaticEdge]?.source); }
       catch (error) { if (!controller.signal.aborted) report(error); }
@@ -1522,7 +1662,11 @@ export function showStateGraph(
       }
       return;
     }
-    if (!allowed.has(tick) || viewer.disposed) return;
+    if (typeof analysisTick === "string") {
+      if (!analysisTicks.has(analysisTick)) return;
+      tick = analysisTick;
+    } else if (!allowed.has(tick)) return;
+    if (viewer.disposed) return;
     try {
       viewer.panel.reveal(viewer.panel.viewColumn, true);
       await editWaveView(

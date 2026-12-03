@@ -10749,6 +10749,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **仿真与界面验收。** VCS FSDB 和 Verilator VCD 均从三状态机环提取了相同的三条有向链路。原版 `fsdbreport` 确认 15、25、35 ns 的状态分别为 `100`、`010`、`001`。Chromium 验证了三张状态卡、静态节点、反馈连线、跨级源码跳转和游标同步。Node 回归 352 项通过、0 项失败、737 项跳过。证据见 `/tmp/ww-nstate-1264.FBYqPI/`。
 - [ ] **剩余范围。** 连接范围取决于设计索引解析。超过 30 秒时显示已解析的部分图。原版 Verdi nState 的图形交互对照仍待验收。
 
+### 长期对齐批次 1265
+
+- [x] **FSM 分析报告。** 对照本机 Verdi T-2022.06-SP2 命令手册第 672–679 页。状态图可查看当前态、下一态、触发时钟、控制输入、动作输出、状态编码和转移明细，并跳到样本 tick 或转移 RTL。绑定时钟时按边沿和延迟统计状态周期，未绑定时统计录波变化。已解析的 RTL 候选与录波统计在同一报告中显示，可导出 JSON。前台和 headless `wave_fsm` 可通过 `analysisReport: true` 获取报告。
+- [x] **原版及仿真器对照。** 使用 Verdi 自带字体启动 Xvfb，执行 `schCreateWindow -hierFSM -mode all` 后，原版 nSchema 识别了三台状态机，`fsmAnalyzeFSM` 成功导出三份报告。Workbench 从 VCS FSDB 和 Verilator VCD 得到相同的已知状态周期数与跨状态转移次数，逐项与原版报告一致。原版在每台状态机上额外列出一次启动 Trap State。Workbench 的时钟模式从窗口内首个采样边沿开始，保留连续同态的采样次数。实测见 `/tmp/ww-nstate-1265.I9yUrj/native-verified.ndjson`。
+- [x] **集中回归。** TypeScript、构建及 Chromium 通过，覆盖报告刷新、首次采样跳转和 JSON 保存。Node 回归 352 项通过、0 项失败、737 项跳过。启用了 OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组和 VCS 有序毛刺用例。
+- [ ] **剩余范围。** 原版 Trap State 统计、可累计报告导入、源码报告分类、候选条件级覆盖以及原版 nState 图形交互仍待继续对齐。现有计数按状态编码对归并，同一对编码的多条 RTL 分支共用一份计数。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

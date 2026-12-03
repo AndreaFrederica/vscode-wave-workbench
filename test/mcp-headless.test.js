@@ -28,14 +28,29 @@ test("headless wave_fsm reuses the project state table when states are omitted",
       virtualDefinitions: [],
     },
   }));
-  const [, result] = callTraceMcp(directory, [
+  const [, result, sampled] = callTraceMcp(directory, [
     ["wave_open", { path: project }],
-    ["wave_fsm", { signal: "tb.dut.clk", sequenceName: "Named rising" }],
+    ["wave_fsm", { signal: "tb.dut.clk", sequenceName: "Named rising", analysisReport: true }],
+    ["wave_fsm", { signal: "tb.dut.clk", clock: { signal: "tb.dut.clk", edge: "rising" },
+      start: "10", end: "30", analysisReport: true }],
   ]);
   assert.equal(result.current.label, "PROJECT_LOW");
   assert.deepEqual(result.states, { "0": "PROJECT_LOW", "1": "PROJECT_HIGH" });
   assert.equal(result.matches.length, 5);
   assert.equal(result.sequenceName, "Named rising");
+  assert.equal(result.analysisReport.mode, "changes");
+  assert.deepEqual(result.analysisReport.states, [
+    { bits: "0", label: "PROJECT_LOW", count: "6", tick: "0" },
+    { bits: "1", label: "PROJECT_HIGH", count: "5", tick: "5" },
+  ]);
+  assert.equal(sampled.analysisReport.mode, "clock");
+  assert.deepEqual(sampled.analysisReport.states, [
+    { bits: "0", label: "PROJECT_LOW", count: "0" },
+    { bits: "1", label: "PROJECT_HIGH", count: "2", tick: "15" },
+  ]);
+  assert.deepEqual(sampled.analysisReport.transitions, [
+    { from: "1", to: "1", count: "1", tick: "25", rtlCandidates: [] },
+  ]);
   fs.rmSync(directory, { recursive: true, force: true });
 });
 

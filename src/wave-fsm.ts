@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { findSignal } from "./signal-lookup";
-import { inspectFsmRtl, type FsmRtlQuery } from "./wave-fsm-rtl";
+import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
 import type { Signal } from "./shared/protocol";
 import {
   digitalValue,
@@ -146,6 +146,76 @@ async function* stateSamples(
   } finally {
     await samples.return(undefined);
   }
+}
+
+export async function analyzeFsm(
+  source: CompareSource, signal: string, descriptor: Signal | undefined,
+  window: { start: string; end: string }, labels: Record<string, string>,
+  operation: AbortSignal, clock?: FsmClock, rtl?: FsmRtlEvidence,
+) {
+  const mode = !descriptor ? "rtl-only" : clock ? "clock" : "changes";
+  const states = new Map<string, { count: bigint; tick?: string }>();
+  const edges = new Map<string, { from: string; to: string; count: bigint; tick?: string; rtlCandidates: number[] }>();
+  const state = (bits: string) => {
+    if (!states.has(bits)) states.set(bits, { count: 0n });
+    return states.get(bits)!;
+  };
+  const edge = (from: string, to: string) => {
+    const key = from + ">" + to;
+    if (!edges.has(key)) edges.set(key, { from, to, count: 0n, rtlCandidates: [] });
+    return edges.get(key)!;
+  };
+  for (const bits of Object.keys(labels)) state(bits);
+  rtl?.candidates.forEach(({ from, to }, index) => {
+    state(from);
+    state(to);
+    edge(from, to).rtlCandidates.push(index);
+  });
+  // Bound the number of additional distinct values when a wide data bus is
+  // selected as an FSM. Declared states and RTL candidates remain reportable.
+  const stateLimit = states.size + 4096;
+  const edgeLimit = edges.size + 4096;
+  let omittedStates = 0n, omittedTransitions = 0n, missingSamples = 0n;
+  let previous: string | undefined;
+  let first: { bits: string; tick: string } | undefined;
+  if (descriptor) for await (const sample of stateSamples(
+    source, descriptor, BigInt(window.start), BigInt(window.end), operation, clock,
+  )) {
+    const { bits } = sample;
+    if (bits === undefined) {
+      missingSamples++;
+      previous = undefined;
+      continue;
+    }
+    const tick = String(sample.tick);
+    first ??= { bits, tick };
+    if (states.has(bits) || states.size < stateLimit) {
+      const entry = state(bits);
+      entry.count++;
+      entry.tick ??= tick;
+    } else omittedStates++;
+    if (previous !== undefined) {
+      if (edges.has(previous + ">" + bits) || edges.size < edgeLimit) {
+        const entry = edge(previous, bits);
+        entry.count++;
+        entry.tick ??= tick;
+      } else omittedTransitions++;
+    }
+    previous = bits;
+  }
+  operation.throwIfAborted();
+  return {
+    version: 1, signal, window, scale: source.meta.scale, mode, clock, first, missingSamples: String(missingSamples),
+    omittedStates: String(omittedStates), omittedTransitions: String(omittedTransitions),
+    states: [...states].map(([bits, { count, tick }]) => ({
+      bits, label: labels[bits] ?? rtl?.states[bits] ?? bits,
+      count: descriptor ? String(count) : undefined, tick,
+    })),
+    transitions: [...edges.values()].map(({ count, rtlCandidates, ...entry }) => ({
+      ...entry, count: descriptor && (clock || entry.from !== entry.to) ? String(count) : undefined, rtlCandidates,
+    })),
+    rtl,
+  };
 }
 
 async function recentFsmSamples(
@@ -548,8 +618,13 @@ export async function inspectStateMachine(
   const clockSample = clock && descriptor ? await fsmClockAnnotation(source, descriptor, String(cursor), clock, operation) : undefined;
   const stateDelay = clock && descriptor && args.detectStateDelay === true
     ? await detectFsmStateDelay(source, descriptor, clock, operation, start, end) : undefined;
+  const window = { start: String(start), end: String(end) };
+  const analysisReport = args.analysisReport === true
+    ? await analyzeFsm(source, name, descriptor, window, Object.fromEntries(labels), operation, clock, rtl) : undefined;
   return {
     signal: name,
+    window,
+    ...(analysisReport && { analysisReport }),
     ...(!descriptor && { recorded: false as const }),
     ...(rtl && { rtl }),
     ...(clock && { clock }),

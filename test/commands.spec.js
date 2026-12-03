@@ -2147,6 +2147,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const portLocation = {uri: location.uri, range: {start: {line: 12, character: 4}}};
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nstate-links-'));
   const recording = path.join(directory, 'linked.vcd');
+  const analysisFile = path.join(directory, 'analysis.json');
   fs.writeFileSync(recording, fs.readFileSync(path.resolve(__dirname, '../examples/demo.vcd'), 'utf8')
     .replace('$upscope $end\n$enddefinitions', '$scope module linked $end\n$var wire 1 % state $end\n$upscope $end\n$upscope $end\n$enddefinitions')
     .replace('$dumpvars\n', '$dumpvars\n0%\n')
@@ -2182,7 +2183,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         viewer.rtlCursor = {tick: args.time};
       },
     };
-    const code = {ViewColumn: {}, Uri: {parse: uri => uri},
+    const code = {ViewColumn: {}, Uri: {parse: uri => uri}, workspace: {fs: {writeFile: fs.promises.writeFile}},
       Position: class { constructor(line, character) { Object.assign(this, {line, character}); } },
       Range: class { constructor(start) { this.start = start; } }, window: {
       createWebviewPanel: (_type, title) => {
@@ -2198,6 +2199,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         return linkedPanel;
       },
       showTextDocument: async (uri, options) => openedSource.push({uri, ...options.selection.start}),
+      showSaveDialog: async () => analysisFile,
       showQuickPick: async entries => entries[0],
       showInputBox: async ({validateInput}) => {
         const value = inputs.shift();
@@ -2330,6 +2332,19 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await page.getByRole('button', {name: 'Load RTL Conditions'}).click();
     const rtl = page.getByRole('region', {name: 'RTL conditions'});
     await expect(rtl).toContainText('LOW → HIGH · NBA delay 2000000 fs');
+    await page.getByRole('button', {name: 'Analysis Report', exact: true}).click();
+    const analysis = page.getByRole('region', {name: 'FSM analysis report'});
+    await expect(analysis.getByRole('table', {name: 'State Report', exact: true})).toBeVisible();
+    await expect(analysis.getByRole('table', {name: 'Transition Report', exact: true})).toContainText('Overridden when');
+    await analysis.getByRole('button', {name: '12', exact: true}).click();
+    await expect.poll(() => viewer.rtlCursor.tick).toBe(12);
+    await page.getByRole('button', {name: 'Save Analysis Report'}).click();
+    await expect.poll(() => fs.existsSync(analysisFile)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(analysisFile, 'utf8'))).toMatchObject({
+      mode: 'clock', first: {bits: '0', tick: '12'},
+      states: [{bits: '0', count: '1', tick: '12'}, {bits: '1', count: '0'}],
+    });
+    viewer.rtlCursor = {tick: 25};
     const lowToHigh = rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'});
     await lowToHigh.getByRole('button', {name: 'Open RTL', exact: true}).click();
     await lowToHigh.getByRole('button', {name: 'Open overriding write'}).click();
