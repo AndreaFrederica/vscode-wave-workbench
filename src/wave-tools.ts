@@ -463,6 +463,8 @@ export const toolDefinitions = [
       scale: { type: "string" },
       limit: { type: "integer", minimum: 1, maximum: 10000 },
       property: { type: "string", description: "Optional exact assertion property path to summarize." },
+      result: { type: "string", enum: ["pass", "fail", "vacuous", "disabled", "accepted", "incomplete", "no-match", "unknown"], description: "Optional normalized assertion result filter." },
+      nativeStatus: { type: "string", description: "Optional exact native FSDB assertion status filter." },
     },
     ["path"],
   ),

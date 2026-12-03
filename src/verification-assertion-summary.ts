@@ -92,6 +92,15 @@ export async function assertionSummaryTool(
   if (property !== undefined &&
       (typeof property !== "string" || !property || property.length > 4096 || /[\0\r\n]/.test(property)))
     throw Error("Choose a valid assertion property path.");
+  const result = args.result;
+  if (result !== undefined &&
+      (typeof result !== "string" ||
+        !["pass", "fail", "vacuous", "disabled", "accepted", "incomplete", "no-match", "unknown"].includes(result)))
+    throw Error("Choose a valid normalized assertion result.");
+  const nativeStatus = args.nativeStatus;
+  if (nativeStatus !== undefined &&
+      (typeof nativeStatus !== "string" || !nativeStatus || nativeStatus.length > 256 || /[\0\r\n]/.test(nativeStatus)))
+    throw Error("Choose a valid native assertion status.");
   const recording = await readVerificationEvents(resolve(workspace, args.path), {
     scale: typeof args.scale === "string" ? args.scale : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
@@ -101,11 +110,16 @@ export async function assertionSummaryTool(
   const events = property === undefined
     ? recording.events
     : recording.events.filter((event) => event.path === property);
+  const filtered = events.filter((event) =>
+    (result === undefined || event.result === result) &&
+    (nativeStatus === undefined || event.nativeStatus === nativeStatus));
   return {
     filename: recording.filename,
     property,
-    summaries: summarizeAssertionAttempts(events),
-    attempts: assertionAttemptDetails(events),
+    result,
+    nativeStatus,
+    summaries: summarizeAssertionAttempts(filtered),
+    attempts: assertionAttemptDetails(filtered),
     coverage: recording.coverage,
     truncated: recording.truncated,
     invalid: recording.invalid,

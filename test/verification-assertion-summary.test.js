@@ -128,4 +128,12 @@ test("assertion summary tool returns aggregate and per-attempt details", async (
     throw new Error("FSDB backend should not be used for JSONL input");
   });
   assert.deepEqual(empty.summaries, []);
+  const status = await assertionSummaryTool(directory, {
+    path: "assertions.jsonl", result: "accepted", nativeStatus: "accepted",
+  }, AbortSignal.timeout(1000), () => {
+    throw new Error("FSDB backend should not be used for JSONL input");
+  });
+  assert.equal(status.result, "accepted");
+  assert.equal(status.nativeStatus, "accepted");
+  assert.equal(status.attempts.length, 1);
 });

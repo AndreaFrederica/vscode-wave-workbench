@@ -10179,3 +10179,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Assertion property 筛选。** `wave_assertion_summary` 新增可选精确 `property` 参数，统一过滤 JSONL、VPI 和 FSDB 读取结果，同时返回选中的路径、聚合摘要和逐 attempt 详情。
 - [x] **回归。** 类型检查、构建和 6 项 assertion summary 测试通过，覆盖匹配 property、空结果和 metadata 保留。随后全量 `npm test` 通过 340 项、失败 0 项、跳过 736 项，共 1076 项。
 - [ ] **原生筛选边界。** FSDB 后端仍依赖 Verdi NPI 返回的 path/status/time 字段，property 表达式和局部变量继续保持能力缺口。
+
+### 长期对齐批次 1168
+
+- [x] **Assertion 状态筛选。** `wave_assertion_summary` 新增 normalized `result` 和原生 `nativeStatus` 精确过滤，与 property 条件组合后同时作用于 summaries 和 attempts。
+- [x] **回归。** 类型检查、构建和 6 项 assertion summary 测试通过，覆盖 accepted 状态与 native status 的组合筛选。
+- [ ] **原生状态边界。** 未被 Verdi NPI 返回的 property 表达式、子序列和局部变量仍无法由状态筛选推导。
