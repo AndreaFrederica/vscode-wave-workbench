@@ -2150,6 +2150,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       signal: 'tb.dut.clk', tick: '5', states: {0: 'LOW', 1: 'HIGH'},
     }, AbortSignal.timeout(5000));
     const panel = {
+      visible: true,
       webview: {
         postMessage: data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', {data})), data),
         onDidReceiveMessage: callback => {
@@ -2242,6 +2243,9 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await expect(page.getByRole('status')).toHaveText('Match at ticks 25–25');
     await page.getByRole('button', {name: 'Clock and State Delay', exact: true}).click();
     await expect(page.locator('#clock-description')).toHaveText('tb.dut.rst_n · rising · delay 2 ticks');
+    await expect(page.locator('#current')).toHaveText('Cursor A · 25 · LOW · sampled at 12');
+    await page.getByRole('button', {name: 'Detect State Delay', exact: true}).click();
+    await expect(page.getByRole('status')).toHaveText('No consistent delay. Conflicting state change at tick 15.');
     expect(viewer.document.fsmViews[0]).toMatchObject({
       sequences: [{name: 'Upcoming high', states: ['1']}],
       clock: {signal: 'tb.dut.rst_n', edge: 'rising', delay: '2'},

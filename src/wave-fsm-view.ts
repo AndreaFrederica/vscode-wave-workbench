@@ -4,7 +4,7 @@ import type { WaveTick } from "./shared/wave-tick";
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { Viewer } from "./viewer";
-import { findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, readFsmClock,
+import { detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, readFsmClock,
   readFsmSequences, resolveFsmSequence, type inspectStateMachine } from "./wave-fsm";
 import { findSignal } from "./signal-lookup";
 import type { FsmView } from "./project";
@@ -135,9 +135,17 @@ export function showStateGraph(
     )
     .join("");
   const diagramStates = [...names.keys()];
+  const initialBits = result.clock ? result.clockSample?.bits : result.current?.bits;
+  const initialCursor = {
+    tick: result.tick,
+    bits: initialBits,
+    label: initialBits === undefined ? undefined : (names.get(initialBits) ?? initialBits),
+    sampleTick: result.clockSample?.tick,
+    transition: result.clock ? result.clockSample?.transition : result.activeTransition,
+  };
   const diagramStateLimit = 256;
   const diagram =
-    diagramStates.length > 1 && diagramStates.length <= diagramStateLimit
+    diagramStates.length > 0 && diagramStates.length <= diagramStateLimit
       ? {
           states: diagramStates.map((bits) => ({
             bits,
@@ -191,11 +199,13 @@ export function showStateGraph(
     <h2>${escape(result.signal)}</h2>
     <p><button type="button" id="toggle-annotation" aria-pressed="true">Hide active annotation</button> <button type="button" id="toggle-animation" aria-pressed="true">Disable state animation</button></p>
     <p><button type="button" id="toggle-large-font" aria-pressed="false">Large Font</button></p>
-    <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(result.current?.label ?? result.current?.bits ?? "unavailable")}</p>
+    <p id="current" aria-live="polite">Cursor A · ${result.tick} · ${escape(initialCursor.label ?? "unavailable")}</p>
     <p><label for="find-state">Find State</label> <input id="find-state" type="search" placeholder="state name or bits"><button type="button" id="find-state-button">Find</button></p>
     <p><button type="button" data-state-step="previous">Previous State</button> <button type="button" data-state-step="next">Next State</button></p>
     <p><button type="button" id="add-state-signal">Add Signal(s) to Waveform</button>
-      <button type="button" id="state-clock">Clock and State Delay</button> <span id="clock-description"></span></p>
+      <button type="button" id="state-clock">Clock and State Delay</button>
+      <button type="button" id="detect-delay"${result.clock ? "" : " disabled"}>Detect State Delay</button>
+      <span id="clock-description"></span></p>
     <p><label for="search-target">Search for</label> <select id="search-target"></select>
       <button type="button" data-search="previous">Search Backward</button>
       <button type="button" data-search="next">Search Forward</button>
@@ -240,6 +250,7 @@ export function showStateGraph(
       const editSequences = document.getElementById("edit-sequences");
       const searchStatus = document.getElementById("search-status");
       const clockDescription = document.getElementById("clock-description");
+      const detectDelay = document.getElementById("detect-delay");
       const searchStates = new Map(${JSON.stringify([...names]).replace(/</g, "\\u003c")});
       let savedSequences = ${JSON.stringify(result.sequences ?? []).replace(/</g, "\\u003c")};
       let clock = ${JSON.stringify(result.clock ?? null).replace(/</g, "\\u003c")};
@@ -255,6 +266,7 @@ export function showStateGraph(
         if ([...searchTarget.options].some(option => option.value === selected)) searchTarget.value = selected;
         else searchTarget.selectedIndex = 0;
         clockDescription.textContent = clock ? clock.signal + " · " + clock.edge + " · delay " + (clock.delay ?? "0") + " ticks" : "";
+        detectDelay.disabled = !clock;
       }
       updateSearchTargets();
       const toggleLargeFont = document.getElementById("toggle-large-font");
@@ -276,6 +288,7 @@ export function showStateGraph(
           return {...entry, x:80 + index % columns * 135, y:50 + Math.floor(index / columns) * 75};
         }
         const angle = 2 * Math.PI * index / diagram.states.length - Math.PI / 2;
+        if (diagram.states.length === 1) return {...entry, x:380, y:240};
         return {...entry, x:380 + 278 * Math.cos(angle), y:240 + 198 * Math.sin(angle)};
       }) ?? [];
       let diagramZoom = 1;
@@ -368,7 +381,7 @@ export function showStateGraph(
       }
       installToggle(toggleTransitionActions, "hide-transition-actions", "Show transition actions", "Hide transition actions");
       installToggle(toggleStateActions, "hide-state-actions", "Show state actions", "Hide state actions");
-      let cursor = ${JSON.stringify({tick: result.tick, bits: result.current?.bits, label: result.current?.label ?? result.current?.bits, transition: result.activeTransition}).replace(/</g, "\\u003c")};
+      let cursor = ${JSON.stringify(initialCursor).replace(/</g, "\\u003c")};
       let annotationVisible = true;
       let animationEnabled = true;
       const updateAnnotation = () => {
@@ -469,7 +482,8 @@ export function showStateGraph(
       }
       function draw() {
         const active = annotationVisible ? cursor.bits : undefined;
-        current.textContent = "Cursor A · " + cursor.tick + " · " + (cursor.label || "unavailable");
+        current.textContent = "Cursor A · " + cursor.tick + " · " + (cursor.label || "unavailable") +
+          (cursor.sampleTick === undefined ? "" : " · sampled at " + cursor.sampleTick);
         for (const node of states) {
           node.classList.toggle("active", node.dataset.state === active);
           node.classList.toggle("found", selected.has(node.dataset.state));
@@ -483,32 +497,39 @@ export function showStateGraph(
         ctx.lineWidth = 1.4;
         paths.length = 0;
         const transition = annotationVisible ? cursor.transition : undefined;
-        const activeEdge = transition ? diagram.edges.findIndex(edge =>
-          nodes[edge.from].bits === transition.from && nodes[edge.to].bits === transition.to) : -1;
-        diagram.edges.forEach((edge, edgeIndex) => {
+        const edges = [...diagram.edges];
+        const fromIndex = nodes.findIndex(node => node.bits === transition?.from);
+        const toIndex = nodes.findIndex(node => node.bits === transition?.to);
+        let activeEdge = edges.findIndex(edge => edge.from === fromIndex && edge.to === toIndex);
+        if (cursor.sampleTick !== undefined && activeEdge < 0 && fromIndex >= 0 && toIndex >= 0) {
+          activeEdge = edges.length;
+          edges.push({from:fromIndex, to:toIndex});
+        }
+        edges.forEach((edge, edgeIndex) => {
           const from = nodes[edge.from], to = nodes[edge.to];
+          ctx.strokeStyle = edgeIndex === activeEdge ? accent : fg;
+          ctx.lineWidth = edgeIndex === activeEdge ? 3 : 1.4;
           if (edge.from === edge.to) {
             const curve = new Path2D();
-            const top = from.y - nodeHeight / 2;
-            curve.moveTo(from.x + nodeWidth * 0.28, top);
+            const side = from.y < 75 ? 1 : -1;
+            const y = from.y + side * nodeHeight / 2;
+            curve.moveTo(from.x + nodeWidth * 0.28, y);
             curve.bezierCurveTo(
               from.x + nodeWidth * 0.72,
-              top - 54,
+              y + side * 54,
               from.x - nodeWidth * 0.72,
-              top - 54,
+              y + side * 54,
               from.x - nodeWidth * 0.28,
-              top,
+              y,
             );
-            ctx.strokeStyle = edgeIndex === activeEdge ? accent : fg;
             ctx.stroke(curve);
             const arrowX = from.x - nodeWidth * 0.28;
-            const arrowY = top;
             ctx.beginPath();
-            ctx.moveTo(arrowX + 9, arrowY - 4);
-            ctx.lineTo(arrowX, arrowY);
-            ctx.lineTo(arrowX + 9, arrowY + 4);
+            ctx.moveTo(arrowX + 9, y - 4);
+            ctx.lineTo(arrowX, y);
+            ctx.lineTo(arrowX + 9, y + 4);
             ctx.stroke();
-            paths.push({ curve, tick: edge.tick });
+            if (edge.tick !== undefined) paths.push({curve, tick:edge.tick});
             return;
           }
           const dx = to.x - from.x, dy = to.y - from.y;
@@ -521,7 +542,6 @@ export function showStateGraph(
           const startX = from.x + dx * inset, startY = from.y + dy * inset;
           curve.moveTo(startX, startY);
           curve.quadraticCurveTo(cx, cy, x, y);
-          ctx.strokeStyle = edgeIndex === activeEdge ? accent : fg;
           ctx.stroke(curve);
           const angle = Math.atan2(y - cy, x - cx);
           ctx.beginPath();
@@ -529,7 +549,7 @@ export function showStateGraph(
           ctx.lineTo(x, y);
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
-          paths.push({curve, tick:edge.tick});
+          if (edge.tick !== undefined) paths.push({curve, tick:edge.tick});
           if (junctionsVisible) {
             ctx.fillStyle = accent;
             ctx.beginPath();
@@ -542,7 +562,8 @@ export function showStateGraph(
         ctx.font = (largeFont ? "17px " : "13px ") + palette.fontFamily;
         for (const node of nodes) {
           ctx.fillStyle = palette.getPropertyValue("--vscode-editor-background").trim();
-          const highlighted = node.bits === active || selected.has(node.bits);
+          const highlighted = node.bits === active || (cursor.sampleTick !== undefined && node.bits === transition?.from)
+            || selected.has(node.bits);
           ctx.strokeStyle = highlighted ? accent : fg;
           ctx.lineWidth = highlighted ? 3 : 1;
           ctx.beginPath();
@@ -610,6 +631,10 @@ export function showStateGraph(
         }
         if (event.target.closest("#state-clock")) {
           host.postMessage({editClock: true});
+          return;
+        }
+        if (event.target.closest("#detect-delay")) {
+          host.postMessage({detectDelay: true});
           return;
         }
         const search = event.target.closest("[data-search]")?.dataset.search;
@@ -696,6 +721,12 @@ export function showStateGraph(
   function showSearchSettings(target?: string) {
     return panel.webview.postMessage({ searchSettings: { sequences, clock, target } });
   }
+  async function setClock(next: typeof clock) {
+    clock = next;
+    last = undefined;
+    saveSettings({ clock });
+    await showSearchSettings();
+  }
   async function configureClock() {
     const signal = await code.window.showInputBox({
       title: "nState clock signal", value: clock?.signal,
@@ -716,9 +747,21 @@ export function showStateGraph(
       await findFsmClockSignal(viewer, next!);
     }
     if (controller.signal.aborted || viewer.disposed) return;
-    clock = next;
-    saveSettings({ clock });
-    await showSearchSettings();
+    await setClock(next);
+  }
+  async function detectDelay() {
+    if (!clock) return;
+    const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+    await panel.webview.postMessage({ searchStatus: "Detecting state delay…" });
+    const detection = await detectFsmStateDelay(viewer, await stateSignal(), clock, operation);
+    if (controller.signal.aborted || viewer.disposed) return;
+    if (detection.status === "detected") await setClock({ ...clock, delay: detection.delay });
+    const status = detection.status === "detected"
+      ? "Detected " + detection.delay + " ticks across " + detection.observations + " state changes."
+      : detection.status === "ambiguous"
+        ? "No consistent delay. Conflicting state change at tick " + detection.tick + "."
+        : "Need state changes on at least two separate clock cycles to detect delay.";
+    await panel.webview.postMessage({ searchStatus: status });
   }
   async function configureSequences(target: unknown) {
     const operations = ["New sequence", "Modify sequence", "Delete sequence", "Delete all sequences"] as const;
@@ -781,18 +824,33 @@ export function showStateGraph(
       return;
     last = cursor;
     reading = true;
+    const currentClock = clock;
     try {
       const signal = await stateSignal();
-      const [{ stable }, active] = await Promise.all([
-        orderedWaveEvents(viewer, signal, String(cursor), controller.signal, false),
-        findStateTransition(viewer, signal, String(cursor), "active", controller.signal),
-      ]);
-      if (!controller.signal.aborted && viewer.rtlCursor?.tick === cursor) {
+      const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      let bits: string | undefined;
+      let transition: Awaited<ReturnType<typeof findStateTransition>>;
+      let sampleTick: string | undefined;
+      if (currentClock) {
+        const sample = await fsmClockAnnotation(viewer, signal, String(cursor), currentClock, operation);
+        bits = sample?.bits;
+        transition = sample?.transition;
+        sampleTick = sample?.tick;
+      } else {
+        const [{ stable }, active] = await Promise.all([
+          orderedWaveEvents(viewer, signal, String(cursor), operation, false),
+          findStateTransition(viewer, signal, String(cursor), "active", operation),
+        ]);
+        bits = stable;
+        transition = active?.to === stable ? active : undefined;
+      }
+      if (!operation.aborted && viewer.rtlCursor?.tick === cursor && currentClock === clock) {
         await panel.webview.postMessage({
           tick: cursor,
-          bits: stable,
-          label: stable === undefined ? undefined : (names.get(stable) ?? stable),
-          transition: active?.to === stable ? active : undefined,
+          bits,
+          label: bits === undefined ? undefined : (names.get(bits) ?? bits),
+          transition,
+          sampleTick,
         });
       }
     } catch (error) {
@@ -801,12 +859,13 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, search, target }) => {
-    if (editClock === true || editSequences === true) {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target }) => {
+    if (editClock === true || editSequences === true || detect === true) {
       if (viewer.disposed || editing || stepping) return;
       editing = true;
       try {
         if (editClock === true) await configureClock();
+        else if (detect === true) await detectDelay();
         else await configureSequences(target);
       } catch (error) {
         if (!controller.signal.aborted) report(error);

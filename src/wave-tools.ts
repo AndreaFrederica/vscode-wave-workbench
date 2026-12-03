@@ -347,6 +347,7 @@ export const toolDefinitions = [
         signal: { type: "string" }, edge: { type: "string", enum: ["rising", "falling"] },
         delay: { type: "string", description: "Nonnegative sampling delay in waveform ticks." },
       }, required: ["signal", "edge"] },
+      detectStateDelay: { type: "boolean", description: "Measure a consistent state-transition delay from the bound clock in the selected window." },
       sequences: { type: "array", maxItems: 64, items: { type: "object", properties: {
         name: { type: "string" }, states: { type: "array", items: { type: "string" } },
       }, required: ["name", "states"] } },

@@ -5081,10 +5081,10 @@ test("FSM samples unchanged states at delayed clock edges and searches named loo
   const file = path.join(directory, "fsm.vcd");
   await writeFile(file, [
     "$timescale 1ns $end", "$scope module tb $end", "$var reg 2 ! state $end",
-    '$var wire 1 " clk $end', "$upscope $end", "$enddefinitions $end", "#0", "b00 !", '0"',
-    "#5", '1"', "#10", '0"', "#15", '1"', "#17", "b01 !", "#20", '0"',
-    "#25", '1"', "#30", '0"', "#35", '1"', "#37", "b00 !", "b10 !", "#40", '0"',
-    "#45", '1"', "#47", "b00 !", "#50", '0"', "#55", '1"', "#57", "",
+    '$var wire 1 " clk $end', "$var reg 2 % clean $end", "$upscope $end", "$enddefinitions $end", "#0", "b00 !", "b00 %", '0"',
+    "#5", '1"', "#10", '0"', "#15", '1"', "#17", "b01 !", "b01 %", "#20", '0"',
+    "#25", '1"', "#30", '0"', "#35", '1"', "#37", "b00 !", "b10 !", "b10 %", "#40", '0"',
+    "#45", '1"', "#47", "b00 !", "b00 %", "#50", '0"', "#55", '1"', "#57", "",
   ].join("\n"));
   const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend"));
   t.after(() => backend.dispose());
@@ -5106,6 +5106,16 @@ test("FSM samples unchanged states at delayed clock edges and searches named loo
   assert.deepEqual((await inspect("same", { start: "16", end: "27" })).matches, [{ start: "17", end: "27" }]);
   assert.deepEqual((await inspect("fixed", { clock: { ...clock, delay: "0" } })).matches, [{ start: "15", end: "45" }]);
   assert.deepEqual((await inspect("fixed", { clock: undefined })).matches, []);
+  const sample = (await inspect("same", { tick: "33" })).clockSample;
+  assert.deepEqual(sample, { tick: "27", bits: "01", transition: { tick: "27", from: "01", to: "01" } });
+  assert.deepEqual((await inspect("fixed", { detectStateDelay: true })).stateDelay,
+    { status: "ambiguous", observations: 3, offsets: ["2", "2"], tick: "37" });
+  assert.deepEqual((await inspect("fixed", { signal: "tb.clean", detectStateDelay: true })).stateDelay,
+    { status: "detected", delay: "2", observations: 3 });
+  assert.deepEqual((await inspect("fixed", { end: "35", detectStateDelay: true })).stateDelay,
+    { status: "insufficient", observations: 1 });
+  assert.deepEqual((await inspect("fixed", { start: "38", end: "57", detectStateDelay: true })).stateDelay,
+    { status: "insufficient", observations: 1 });
   assert.equal(await findFsmSample(source, signal, "17", "next", clock, operation()), "27");
   assert.equal(await findFsmSample(source, signal, "27", "previous", clock, operation()), "17");
   assert.equal(await findFsmSample(source, signal, "35", "previous", { ...clock, edge: "falling" }, operation()), "32");

@@ -10685,6 +10685,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中验收。** Chromium 验证创建命名序列、游标跳转和时钟配置。VCS T-2022.06-SP2 和 Verilator 5.054 分别生成真实 FSDB 和 VCD。Workbench 的 Verdi SDK、独立 FSDB 和 VCD 三条读取路径均在 7–37 ns 匹配 `IDLE, BUSY:2, DONE`，并在 17、27 ns 的两个 `BUSY` 样本之间双向步进。Node 回归通过 352 项、失败 0 项、按夹具配置跳过 737 项，包括同 tick 毛刺、同 ID 插入重试、跨工作树归组、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。证据见 `/tmp/ww-nstate-1254.l6Vc3V/`。
 - [ ] **原版与剩余范围。** 本机系统 Xvfb 可启动 Verdi，但原版 nState 批处理在超时前未执行探针。原版序列光标和 VS Code VNC 交互仍待验收。Workbench 当前使用手动时钟绑定、手动延迟及采样 tick 末值，精确循环次数支持 1–9999。继续对照原版 State Delay 自动检测、重复状态的转移弧高亮、条件和动作自动提取及端口链接。
 
+### 长期对齐批次 1255
+
+- [x] **State Delay 检测。** 对照 Verdi 命令手册第 671 页，状态图的 `Detect State Delay` 从绑定时钟沿到已知状态变化计算偏移。至少两个独立时钟周期的偏移一致才写入工程。单周期多次变化或偏移冲突会报告歧义，已有配置继续可用。`wave_fsm` 的 `detectStateDelay` 可在指定时间窗返回偏移和观测数。
+- [x] **时钟采样标注。** 绑定时钟后，Active Annotation 显示游标处最近的有效采样时间，并高亮前后状态和对应弧。相邻周期编码相同时画出自环。采样弧由录波计算，原始事件表仍可供定位同 tick 变化。
+- [x] **集中验收。** VCS FSDB 的 Verdi SDK 和独立读者，以及 Verilator VCD 读者，均从三个变化检测到 2 ns 延迟，并在 27 ns 给出 `01 → 01` 自环。Chromium 验证配置后刷新采样标注并显示延迟冲突。类型检查、构建和定向测试通过。Node 回归通过 352 项、失败 0 项、按夹具配置跳过 737 项。证据见 `/tmp/ww-nstate-1255.dUbL5F/`。
+- [x] **原版 nWave 录波对照。** Verdi T-2022.06-SP2 在 VNC `:25` 上运行 `nWave -nogui`，读取 7、17、27、37、47 ns 的状态为 `00、01、01、10、00`，与 Workbench 样本一致。原始输出见 `/tmp/ww-nstate-1255.dUbL5F/original/nwave.out`。
+- [ ] **原版 nState 与剩余范围。** `fsmAnalyzeFSM` 使用模块实例 `fsm_tb.dut` 返回 0。Tcl 手册要求传入 nSchema 识别的完整 FSM 实例，识别探针在 Xvfb 和 VNC 均超时。原版 Detect 结果、序列游标及 VS Code VNC 交互继续待核对。Workbench 的检测基于可见的已知态变化，采样值取 tick 末值。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -10,6 +10,7 @@ import {
 
 type StateTransition = { tick: string; from: string; to: string };
 type StateMatch = { start: string; end: string };
+type StateSample = { tick: bigint; bits: string | undefined };
 export type FsmClock = { signal: string; edge: "rising" | "falling"; delay?: string };
 export type FsmSequence = { name: string; states: string[] };
 
@@ -45,6 +46,65 @@ export function readFsmSequences(value: unknown): FsmSequence[] | undefined {
   });
 }
 
+async function* fsmClockEdges(
+  source: CompareSource, signal: Signal, edge: FsmClock["edge"],
+  start: bigint, end: bigint, operation: AbortSignal,
+) {
+  if (start > end) return;
+  const lower = BigInt(source.meta.start);
+  const before = edge === "rising" ? "0" : "1";
+  const after = edge === "rising" ? "1" : "0";
+  let previous: string | undefined;
+  for await (const [tick, raw] of readSignalEvents(source, signal,
+    start > lower ? start - 1n : start, end, operation, source.meta.supportsOrderedHistory === true)) {
+    const level = digitalValue(raw, signal);
+    if (previous === before && level === after && tick >= start) yield tick;
+    previous = level;
+  }
+}
+
+export async function detectFsmStateDelay(
+  source: CompareSource, state: Signal, clock: FsmClock, operation: AbortSignal,
+  start = BigInt(source.meta.start), end = BigInt(source.meta.end),
+) {
+  const clockSignal = await findFsmClockSignal(source, clock);
+  const edges = fsmClockEdges(source, clockSignal, clock.edge, start, end, operation);
+  let lastBits: string | undefined;
+  let clockTick: bigint | undefined;
+  let lastTransitionEdge: bigint | undefined;
+  let delay: bigint | undefined;
+  let observations = 0;
+  try {
+    let next = await edges.next();
+    for await (const [tick, raw] of readSignalEvents(source, state, start, end, operation,
+      source.meta.supportsOrderedHistory === true)) {
+      const bits = digitalValue(raw, state);
+      const changed = bits !== undefined && lastBits !== undefined && bits !== lastBits &&
+        /^[01]+$/.test(bits) && /^[01]+$/.test(lastBits);
+      lastBits = bits;
+      if (!changed || tick < start) continue;
+      while (next.done === false && next.value <= tick) {
+        clockTick = next.value;
+        next = await edges.next();
+      }
+      if (clockTick === undefined) continue;
+      const offset = tick - clockTick;
+      observations++;
+      if (clockTick === lastTransitionEdge || (delay !== undefined && offset !== delay)) {
+        return { status: "ambiguous" as const, observations,
+          offsets: [String(delay), String(offset)], tick: String(tick) };
+      }
+      delay = offset;
+      lastTransitionEdge = clockTick;
+    }
+  } finally {
+    await edges.return(undefined);
+  }
+  return observations > 1 && delay !== undefined
+    ? { status: "detected" as const, delay: String(delay), observations }
+    : { status: "insufficient" as const, observations };
+}
+
 async function* stateSamples(
   source: CompareSource,
   state: Signal,
@@ -52,7 +112,8 @@ async function* stateSamples(
   end: bigint,
   operation: AbortSignal,
   clock?: FsmClock,
-): AsyncGenerator<{ tick: bigint; bits: string | undefined }> {
+  clockSignal?: Signal,
+): AsyncGenerator<StateSample> {
   const ordered = source.meta.supportsOrderedHistory === true;
   if (!clock) {
     let previous: string | undefined;
@@ -63,25 +124,17 @@ async function* stateSamples(
     }
     return;
   }
-  const clockSignal = await findFsmClockSignal(source, clock);
+  if (start > end) return;
+  clockSignal ??= await findFsmClockSignal(source, clock);
   const delay = BigInt(clock.delay ?? "0");
   const lower = BigInt(source.meta.start);
   if (end - delay < lower) return;
   const firstEdge = start - delay > lower ? start - delay : lower;
-  const before = clock.edge === "rising" ? "0" : "1";
-  const after = clock.edge === "rising" ? "1" : "0";
   const samples = readSignalEvents(source, state, start, end, operation, false);
   try {
     let sample = await samples.next();
     let bits: string | undefined;
-    let previous: string | undefined;
-    for await (const [edge, raw] of readSignalEvents(
-      source, clockSignal, firstEdge > lower ? firstEdge - 1n : firstEdge, end - delay, operation, ordered,
-    )) {
-      const level = digitalValue(raw, clockSignal);
-      const found = previous === before && level === after && edge >= firstEdge;
-      previous = level;
-      if (!found) continue;
+    for await (const edge of fsmClockEdges(source, clockSignal, clock.edge, firstEdge, end - delay, operation)) {
       const tick = edge + delay;
       while (!sample.done && sample.value[0] <= tick) {
         bits = digitalValue(sample.value[1], state);
@@ -94,25 +147,52 @@ async function* stateSamples(
   }
 }
 
+async function recentFsmSamples(
+  source: CompareSource, state: Signal, end: bigint, clock: FsmClock,
+  operation: AbortSignal, count: number, requireValue: boolean,
+) {
+  const clockSignal = await findFsmClockSignal(source, clock);
+  const lower = BigInt(source.meta.start);
+  const recent: StateSample[] = [];
+  // Query disjoint windows from newest to oldest, retaining the latest samples in each.
+  for (let width = 1n; end >= lower && recent.length < count; width *= 4n) {
+    const start = end - width + 1n > lower ? end - width + 1n : lower;
+    const needed = count - recent.length;
+    const samples: StateSample[] = [];
+    for await (const sample of stateSamples(source, state, start, end, operation, clock, clockSignal)) {
+      if (requireValue && sample.bits === undefined) continue;
+      samples.push(sample);
+      if (samples.length > needed) samples.shift();
+    }
+    recent.push(...samples.reverse());
+    end = start - 1n;
+  }
+  return recent;
+}
+
+export async function fsmClockAnnotation(
+  source: CompareSource, state: Signal, cursor: string, clock: FsmClock, operation: AbortSignal,
+) {
+  const [sample, previous] = await recentFsmSamples(source, state, BigInt(cursor), clock, operation, 2, false);
+  if (!sample) return;
+  const tick = String(sample.tick);
+  const transition = sample.bits !== undefined && previous?.bits !== undefined
+    ? { tick, from: previous.bits, to: sample.bits } : undefined;
+  return { tick, bits: sample.bits, transition };
+}
+
 export async function findFsmSample(
   source: CompareSource, state: Signal, tick: string, direction: "previous" | "next",
   clock: FsmClock, operation: AbortSignal,
 ) {
   const cursor = BigInt(tick);
-  const lower = BigInt(source.meta.start);
   if (direction === "next") {
     for await (const sample of stateSamples(source, state, cursor + 1n, BigInt(source.meta.end), operation, clock))
       if (sample.bits !== undefined) return String(sample.tick);
     return;
   }
-  for (let end = cursor - 1n, width = 1n; end >= lower; width *= 4n) {
-    const start = end - width + 1n > lower ? end - width + 1n : lower;
-    let target: bigint | undefined;
-    for await (const sample of stateSamples(source, state, start, end, operation, clock))
-      if (sample.bits !== undefined) target = sample.tick;
-    if (target !== undefined) return String(target);
-    end = start - 1n;
-  }
+  const [target] = await recentFsmSamples(source, state, cursor - 1n, clock, operation, 1, true);
+  if (target) return String(target.tick);
 }
 
 export function resolveFsmSequence(sequence: unknown, width: number, labels: ReadonlyMap<string, string>) {
@@ -352,7 +432,7 @@ export async function inspectStateMachine(
     }
   }
   const clock = readFsmClock(args.clock);
-  if (clock) await findFsmClockSignal(source, clock);
+  if (args.detectStateDelay === true && !clock) throw Error("Bind an FSM clock to detect a state delay.");
   const sequences = readFsmSequences(args.sequences);
   const selected = args.sequenceName === undefined ? undefined
     : sequences?.find(entry => entry.name === args.sequenceName);
@@ -459,9 +539,14 @@ export async function inspectStateMachine(
     invalid: labels.size > 0 && !labels.has(bits),
     action: typeof stateActions?.[bits] === "string" ? stateActions[bits] as string : undefined,
   });
+  const clockSample = clock ? await fsmClockAnnotation(source, descriptor, String(cursor), clock, operation) : undefined;
+  const stateDelay = clock && args.detectStateDelay === true
+    ? await detectFsmStateDelay(source, descriptor, clock, operation, start, end) : undefined;
   return {
     signal: name,
     ...(clock && { clock }),
+    ...(clockSample && { clockSample }),
+    ...(stateDelay && { stateDelay }),
     ...(sequences && { sequences }),
     ...(selected && { sequenceName: selected.name }),
     tick: String(cursor),
