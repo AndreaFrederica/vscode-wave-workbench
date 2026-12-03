@@ -3745,7 +3745,7 @@ Workbench 结果位于 `/tmp/ww-fsdb-table-navigation.pD5Lqr/desktop.json`，Ver
 
 - [x] **互导 Verdi 波形断点。** 对照本机 `Verdi_SVTB_Interactive_Debug.pdf` 第 44–47、93 页及 `tcl.pdf` 第 1004–1006、1010、1013 页。`Manage Simulation Breakpoints` 提供 `.bp` 导入导出。可保存绝对时间、一次性延时、整信号变化和边沿、禁用状态、指定总线位。总线位按真实录波声明在 HDL 位索引与内部位偏移之间转换。导入合并工程已有记录，重复导入不会新增相同条目。未支持的记录可在通知中查看行号和原因。
 - [x] **使用标准 VS Code 启动配置验收。** VS Code 桌面从真实 FSDB 导入 7 条，提示第 3 行周期断点和第 9 行源代码断点被跳过。第二次导入增加 0 条。保存到 `.waveproj` 后用 `launch.json` 的 `breakpointProject` 启动真实 VCS，在 1、2、3、6、7、9、10 ns 停住，禁用的下降沿保持关闭。Verdi T-2022.06-SP2 恢复并逐字节重存 7 条导出记录，独立运行的不同停点时刻一致。
-- [ ] **继续对齐剩余 `.bp` 触发。** 实测 Verdi 生成的 `-relative -repeat` 按周期暂停，6 ns 样本命中 6、12 ns，周期互导见批次 440。源码行及其条件见批次 442。原生 Verdi 在 9 ns 先后报告整信号变化和位边沿，VCS VPI 同槽的报告方式见批次 441。
+- [x] **继续对齐剩余 `.bp` 触发。** 周期触发见批次 440，同槽总线与位边沿见批次 441，源码行及其条件见批次 442，时间与信号条件见批次 443。Verilator 精确时间调度和其他仿真器能力边界继续由后续批次跟踪。
 
 证据位于 `/tmp/ww-verdi-bp.FDUbN6`。桌面启动见 `desktop/verified.json`、`desktop/imported.waveproj` 和 `desktop/.vscode/launch.json`。原生往返见 `desktop/exported.bp` 与 `from-workbench/restored.bp`，逐时刻停止见 `from-workbench/verdiLog/sim.log`，带周期断点的样本见 `native-stops-valid/verdiLog/sim.log`。专门的解析测试覆盖升序和降序总线、负位索引、数组元素及飞秒精度。全量 Node 测试通过 239 项，跳过 369 项。类型检查、构建和空白检查通过。VCS 编译后处理程序 `cfs_ident_exec` 报段错误，仿真及录波均完成。
 
@@ -10351,3 +10351,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Verdi FSDB 可重复回归。** 新增可选 `WAVE_TEST_WILDCARD_FSDB` MCP 测试，打开 native-fsdb、附加 VCS KDB、搜索 wildcard interface 信号，并验证 `result[0]` 到 `link.data[4]` 的按位绑定和 partial coverage。
 - [x] **实测夹具。** 使用本机 VCS/Verdi T-2022.06-SP2 生成的 `/tmp/wave-wildcard-fsdb-LEvW` 夹具运行，测试通过。
 - [ ] **原版边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义和完整 Trace X 图形导出仍需分别对照。
+
+### 长期对齐批次 1196
+
+- [x] **清单状态审计。** 复核 breakpoint 互导记录后，将 batch 439 的过时未完成项改为已完成。后续批次已经覆盖其列出的周期、同 tick、源码和条件触发场景。
+- [x] **保留真实限制。** 周期断点对 VCS 精确调度的依赖、Verilator `exactTimeBreakpoints: false` 和源码列、受保护源码等边界仍保持未完成状态，没有因清理旧 checkbox 而扩大完成声明。
+- [ ] **长期边界。** 不同 VIDE 版本的外部调用字段命名、PLI 回调语义、完整 Trace X 图形导出和 breakpoint 跨会话复杂边界仍需分别对照。
