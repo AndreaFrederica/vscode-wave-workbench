@@ -77,9 +77,10 @@ test("replays a delayed VCS external VPI write at its commit tick", {
     "3",
   );
   const event = replay.events.find(({ kind }) => kind === "external-observation");
+  const events = replay.events.filter(({ kind }) => kind === "external-observation");
   assert.equal(event?.tick, "2");
-  assert.deepEqual(event?.externalWrite?.captured.tick, "2");
-  assert.equal(event?.externalWrite?.value, "10100101");
+  assert.deepEqual(events.map(({ externalWrite }) => externalWrite?.captured.tick), ["2"]);
+  assert.deepEqual(events.map(({ externalWrite }) => externalWrite?.value), ["01011010"]);
 });
 
 test("live attribution matches both writes of a pulse and rejects incomplete probe coverage", async (t) => {

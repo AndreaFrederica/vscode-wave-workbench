@@ -1390,10 +1390,17 @@ void wave_workbench_vpi_external_write(vpiHandle object) {
 
 static void complete_pending_external_write(const struct Watch *watch, const char *value) {
     const uint64_t currentTick = tick();
-    for (size_t index = 0; index < pending_external_write_count; ++index) {
+    for (size_t index = 0; index < pending_external_write_count;) {
         const struct PendingExternalWrite *pending = &pending_external_writes[index];
+        if (pending->hasDueTick && pending->dueTick < currentTick) {
+            pending_external_writes[index] = pending_external_writes[--pending_external_write_count];
+            continue;
+        }
         if (pending->watch != watch || strcmp(pending->value, value) ||
-            (pending->hasDueTick && pending->dueTick != currentTick)) continue;
+            (pending->hasDueTick && pending->dueTick != currentTick)) {
+            ++index;
+            continue;
+        }
         write_external_event(watch, value);
         if (!pending->hasDueTick) {
             pending_external_writes[index] = pending_external_writes[--pending_external_write_count];
