@@ -1,11 +1,62 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { findSignal } from "./signal-lookup";
+import type { Signal } from "./shared/protocol";
 import {
   digitalValue,
   readSignalEvents,
   type CompareSource,
 } from "./wave-compare";
+
+type StateTransition = { tick: string; from: string; to: string };
+
+async function* stateTransitions(
+  source: CompareSource,
+  descriptor: Signal,
+  start: bigint,
+  end: bigint,
+  operation: AbortSignal,
+) {
+  const lower = BigInt(source.meta.start);
+  let previous: string | undefined;
+  for await (const [tick, raw] of readSignalEvents(
+    source, descriptor, start > lower ? start - 1n : start, end,
+    operation, source.meta.supportsOrderedHistory === true,
+  )) {
+    const next = digitalValue(raw, descriptor);
+    if (tick >= start && previous !== undefined && next !== undefined && previous !== next)
+      yield { tick: String(tick), from: previous, to: next };
+    previous = next;
+  }
+}
+
+export async function findStateTransition(
+  source: CompareSource,
+  descriptor: Signal,
+  tick: string,
+  direction: "previous" | "next" | "active",
+  operation: AbortSignal,
+): Promise<StateTransition | undefined> {
+  const lower = BigInt(source.meta.start);
+  const upper = BigInt(source.meta.end);
+  const cursor = BigInt(tick);
+  if (cursor < lower || cursor > upper) throw Error("The cursor is outside the waveform.");
+  if (direction === "next") {
+    for await (const transition of stateTransitions(source, descriptor, cursor + 1n, upper, operation))
+      return transition;
+    return;
+  }
+  let end = direction === "active" ? cursor : cursor - 1n;
+  // Walk backwards in disjoint windows. Sparse histories need only logarithmic seeks.
+  for (let width = 1n; end >= lower; width *= 4n) {
+    const start = end - width + 1n > lower ? end - width + 1n : lower;
+    let latest: StateTransition | undefined;
+    for await (const transition of stateTransitions(source, descriptor, start, end, operation))
+      latest = transition;
+    if (latest) return latest;
+    end = start - 1n;
+  }
+}
 
 const decoderFieldPattern = /\{(\d{1,3}):(\d{1,3}):(hex|dec|signed|bin)\}/g;
 
@@ -89,7 +140,7 @@ export async function inspectStateMachine(
 ) {
   const name = String(args.signal);
   const descriptor = await findSignal(source.backend, name, ".");
-  if (!descriptor.supported || descriptor.real)
+  if (!descriptor.supported || descriptor.real || descriptor.text)
     throw Error("Choose a digital state signal.");
   const lower = BigInt(source.meta.start),
     upper = BigInt(source.meta.end);
@@ -177,6 +228,7 @@ export async function inspectStateMachine(
   const matches = [];
   const recent: { bits: string; tick: string }[] = [];
   let active: string | undefined;
+  let activeTransition: StateTransition | undefined;
   let previous: string | undefined;
   let truncated = false;
   let transitionTruncated = false;
@@ -187,12 +239,21 @@ export async function inspectStateMachine(
     start,
     end,
     operation,
+    source.meta.supportsOrderedHistory === true,
   )) {
     const bits = digitalValue(raw, descriptor);
     if (tick <= cursor) active = bits;
-    if (!bits || bits === previous) continue;
+    if (bits === undefined) {
+      previous = undefined;
+      recent.length = 0;
+      if (tick <= cursor) activeTransition = undefined;
+      continue;
+    }
+    if (bits === previous) continue;
     if (previous !== undefined) {
       const key = previous + ">" + bits;
+      if (tick >= start && tick <= cursor)
+        activeTransition = { tick: String(tick), from: previous, to: bits };
       const existing = transitions.get(key);
       if (existing) {
         existing.count++;
@@ -245,6 +306,7 @@ export async function inspectStateMachine(
     signal: name,
     tick: String(cursor),
     current: active === undefined ? undefined : describe(active),
+    activeTransition: activeTransition?.to === active ? activeTransition : undefined,
     states: Object.fromEntries(labels),
     stateActions: stateActions && Object.fromEntries(Object.entries(stateActions)),
     transitions: [...transitions.values()].map((edge) => ({

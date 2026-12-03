@@ -10671,6 +10671,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中验收。** Chromium 读取 demo VCD，验证选中缩放、上一个视图、窗口变窄后的自动适配和游标标注恢复。合并后的 Node 回归通过 350 项，失败 0 项，按夹具配置跳过 737 项。有序 VCS FSDB 毛刺通过 Verdi SDK 和独立读者复验。同 ID 插入重试、跨工作树归组、OpenTitan/Nova 原生 TL-UL 关联及 OpenTitan 多种子根因归组通过。日志见 `/tmp/ww-nstate-1252-regression.log`。
 - [ ] **剩余范围。** 转移弧仍受 occurrence 保存上限约束。原版 nState 的条件分段、端口链接、自动提取和 VS Code VNC 对照继续跟踪。
 
+### 长期对齐批次 1253
+
+- [x] **按录波跳转和标注。** Previous/Next State 直接查询当前游标前后的录波事件，Active Annotation 使用游标处最近的实际转移。两者均覆盖状态转移列表每条边最多保留 256 条时间记录之后的变化。录波保留同 tick 事件顺序时，以该 tick 的最后一次转移决定活动弧。
+- [x] **集中验收。** 类型检查和构建通过。Chromium 验证前后跳转同步波形游标。Node 回归通过 351 项、失败 0 项、按夹具配置跳过 737 项，覆盖同 tick 毛刺、同 ID 插入重试、跨工作树归组、OpenTitan/Nova 原生 TL-UL 关联和 OpenTitan 多种子根因归组。日志见 `/tmp/ww-nstate-1253-jEZtXQ/regression.log`。
+- [x] **真实录波对照。** VCS T-2022.06-SP2 使用 `+fsdb+delta +fsdb+sequential` 生成 FSDB，Verdi SDK 和独立读者均验证跳到 599 ns，并在 601 ns 识别最后一条弧 `01 → 10`。同一夹具由 Verilator 5.054 生成的 VCD 也能跳到 599 ns，601 ns 处记录槽末变化 `00 → 10`。结果见 `/tmp/ww-nstate-1253-jEZtXQ/verified.ndjson`。
+- [ ] **剩余范围。** 当前游标以 tick 定位。继续对照 Verdi State Animation 的重复同状态采样，以及命名序列、原生条件和动作提取、端口链接。原版 nState 与 VS Code 的 VNC 交互仍待验收，本批原版 nWave 探针因 Xvfb 缺少默认字体未启动。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

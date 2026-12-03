@@ -20,7 +20,7 @@ const { readNCompareReport } = require("../dist/wave-ncompare-report");
 const { comparisonPlotRange, comparisonReport, comparisonSettingsFor, createComparisonRunner } = require("../dist/wave-compare-run");
 const { rankUpstreamWaveforms, traceComparisonDivergence } = require("../dist/wave-divergence");
 const { findWaveEvent, orderedWaveEvents } = require("../dist/wave-find-event");
-const { decoderStateLabels, inspectStateMachine } = require("../dist/wave-fsm");
+const { decoderStateLabels, findStateTransition, inspectStateMachine } = require("../dist/wave-fsm");
 const { firstUnknown } = require("../dist/wave-trace-unknown");
 const { linkVerificationTransactions, readVerificationEvents } = require("../dist/verification-events");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
@@ -5044,6 +5044,35 @@ test("cycle alignment pairs reset-relative sampling edges with different phases 
   assert.deepEqual(fsm.matches, [{ start: "0", end: "4" }]);
   assert.equal(fsm.transitions[1].from.label, "BUSY");
   assert.deepEqual(fsm.transitions[0].occurrences, ["2"]);
+});
+
+test("FSM navigation reads transitions beyond the presentation limit and keeps the last ordered edge", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-fsm-transitions-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "fsm.vcd");
+  await writeFile(file, [
+    "$timescale 1ns $end", "$scope module tb $end", "$var reg 2 ! state $end",
+    "$upscope $end", "$enddefinitions $end", "#0", "b00 !",
+    ...Array.from({ length: 600 }, (_, i) => "#" + (i + 1) + "\nb" + ((i + 1) % 2) + " !"),
+    "#601", "b01 !", "b10 !", "b00 !", "#1000000", "",
+  ].join("\n"));
+  const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend"));
+  t.after(() => backend.dispose());
+  const meta = await backend.request("open", { path: file });
+  assert.equal(meta.supportsOrderedHistory, true);
+  const source = { backend, meta };
+  const signal = meta.signals.find(({ name }) => name === "state[1:0]" || name === "state");
+  const result = await inspectStateMachine(source, { signal: "tb.state", tick: "599" }, operation());
+  const rising = result.transitions.find(({ from, to }) => from.bits === "00" && to.bits === "01");
+  assert.equal(rising.occurrencesTruncated, true);
+  assert.equal(rising.occurrences.at(-1), "511");
+  assert.deepEqual(result.activeTransition, { tick: "599", from: "00", to: "01" });
+  const seek = (tick, direction) => findStateTransition(source, signal, tick, direction, operation());
+  assert.deepEqual(await seek("598", "next"), result.activeTransition);
+  assert.deepEqual(await seek("600", "previous"), result.activeTransition);
+  assert.deepEqual(await seek("999999", "active"), { tick: "601", from: "10", to: "00" });
+  assert.equal(await seek("0", "previous"), undefined);
+  assert.equal(await seek("601", "next"), undefined);
 });
 
 test("FSM decoder labels use only complete-width unbranched rules", () => {

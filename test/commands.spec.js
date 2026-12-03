@@ -2140,6 +2140,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const backend = new Backend(path.resolve(__dirname, '../bin/wave-backend'));
   const errors = [];
   const messages = [];
+  let receive;
   let dispose;
   page.on('pageerror', error => errors.push(error.message));
   try {
@@ -2148,12 +2149,27 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
       signal: 'tb.dut.clk', tick: '5', states: {0: 'LOW', 1: 'HIGH'},
     }, AbortSignal.timeout(5000));
     const panel = {
-      webview: {onDidReceiveMessage: () => ({dispose() {}})},
+      webview: {
+        onDidReceiveMessage: callback => {
+          receive = callback;
+          return {dispose() {}};
+        },
+      },
       onDidDispose: callback => { dispose = callback; },
     };
+    const viewer = {
+      backend, meta, rtlCursor: {tick: 20}, panel: {reveal() {}},
+      async ui(action, args) {
+        expect(action).toBe('cursor');
+        viewer.rtlCursor = {tick: args.time};
+      },
+    };
     showStateGraph({ViewColumn: {}, window: {createWebviewPanel: () => panel}},
-      {}, result, error => errors.push(String(error)));
-    await page.exposeFunction('sendToHost', message => messages.push(message));
+      viewer, result, error => errors.push(String(error)));
+    await page.exposeFunction('sendToHost', async message => {
+      await receive(message);
+      messages.push(message);
+    });
     await page.addInitScript(() => {
       window.acquireVsCodeApi = () => ({postMessage: message => window.sendToHost(message)});
     });
@@ -2206,6 +2222,9 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await expect(page.locator('span.active').first()).toHaveText('LOW');
     await page.getByRole('button', {name: 'Next State', exact: true}).click();
     await expect.poll(() => messages).toContainEqual({stateStep: 'next'});
+    expect(viewer.rtlCursor.tick).toBe(25);
+    await page.getByRole('button', {name: 'Previous State', exact: true}).click();
+    await expect.poll(() => viewer.rtlCursor.tick).toBe(20);
     expect(errors).toEqual([]);
   } finally {
     dispose?.();

@@ -4,7 +4,8 @@ import type { WaveTick } from "./shared/wave-tick";
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
 import type { Viewer } from "./viewer";
-import type { inspectStateMachine } from "./wave-fsm";
+import { findStateTransition, type inspectStateMachine } from "./wave-fsm";
+import { findSignal } from "./signal-lookup";
 import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
 import type { ReportError } from "./wave-extension-types";
@@ -139,10 +140,10 @@ export function showStateGraph(
             bits,
             label: names.get(bits)!,
           })),
-          edges: result.transitions.map(({ from, to, occurrence, occurrences }) => ({
+          edges: result.transitions.map(({ from, to, occurrence }) => ({
             from: diagramStates.indexOf(from.bits),
             to: diagramStates.indexOf(to.bits),
-            ticks: occurrences ?? [occurrence],
+            tick: occurrence,
           })),
         }
       : undefined;
@@ -336,7 +337,7 @@ export function showStateGraph(
       }
       installToggle(toggleTransitionActions, "hide-transition-actions", "Show transition actions", "Hide transition actions");
       installToggle(toggleStateActions, "hide-state-actions", "Show state actions", "Hide state actions");
-      let cursor = ${JSON.stringify({tick: result.tick, bits: result.current?.bits, label: result.current?.label ?? result.current?.bits}).replace(/</g, "\\u003c")};
+      let cursor = ${JSON.stringify({tick: result.tick, bits: result.current?.bits, label: result.current?.label ?? result.current?.bits, transition: result.activeTransition}).replace(/</g, "\\u003c")};
       let annotationVisible = true;
       let animationEnabled = true;
       const updateAnnotation = () => {
@@ -446,23 +447,9 @@ export function showStateGraph(
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         ctx.lineWidth = 1.4;
         paths.length = 0;
-        let activeEdge = -1;
-        if (active !== undefined) {
-          const tick = BigInt(cursor.tick);
-          let latest = -1n;
-          diagram.edges.forEach((edge, index) => {
-            if (nodes[edge.to].bits !== active) return;
-            const occurrence = edge.ticks.findLast(time => BigInt(time) <= tick);
-            if (occurrence === undefined) return;
-            const time = BigInt(occurrence);
-            if (time > latest) {
-              latest = time;
-              activeEdge = index;
-            } else if (time === latest) {
-              activeEdge = -1;
-            }
-          });
-        }
+        const transition = annotationVisible ? cursor.transition : undefined;
+        const activeEdge = transition ? diagram.edges.findIndex(edge =>
+          nodes[edge.from].bits === transition.from && nodes[edge.to].bits === transition.to) : -1;
         diagram.edges.forEach((edge, edgeIndex) => {
           const from = nodes[edge.from], to = nodes[edge.to];
           if (edge.from === edge.to) {
@@ -486,7 +473,7 @@ export function showStateGraph(
             ctx.lineTo(arrowX, arrowY);
             ctx.lineTo(arrowX + 9, arrowY + 4);
             ctx.stroke();
-            paths.push({ curve, tick: edge.ticks[0] });
+            paths.push({ curve, tick: edge.tick });
             return;
           }
           const dx = to.x - from.x, dy = to.y - from.y;
@@ -507,7 +494,7 @@ export function showStateGraph(
           ctx.lineTo(x, y);
           ctx.lineTo(x - 9 * Math.cos(angle + .45), y - 9 * Math.sin(angle + .45));
           ctx.stroke();
-          paths.push({curve, tick:edge.ticks[0]});
+          paths.push({curve, tick:edge.tick});
           if (junctionsVisible) {
             ctx.fillStyle = accent;
             ctx.beginPath();
@@ -626,7 +613,12 @@ export function showStateGraph(
     ...result.transitions.flatMap(({ occurrence, occurrences }) => occurrences ?? [occurrence]),
   ]);
   const controller = new AbortController();
-  let last: WaveTick | undefined;
+  let descriptor: Awaited<ReturnType<typeof findSignal>> | undefined;
+  async function stateSignal() {
+    return descriptor ??= await findSignal(viewer.backend, result.signal, ".");
+  }
+  let last: WaveTick | undefined = result.tick;
+  let stepping = false;
   let reading = false;
   const timer = setInterval(async () => {
     const cursor = viewer.rtlCursor?.tick;
@@ -634,27 +626,26 @@ export function showStateGraph(
       !panel.visible ||
       viewer.disposed ||
       cursor === undefined ||
-      cursor === last ||
+      String(cursor) === String(last) ||
       reading
     )
       return;
     last = cursor;
     reading = true;
     try {
-      const { stable } = await orderedWaveEvents(
-        viewer,
-        result.signal,
-        String(cursor),
-        controller.signal,
-        false,
-      );
-      if (!controller.signal.aborted)
+      const signal = await stateSignal();
+      const [{ stable }, active] = await Promise.all([
+        orderedWaveEvents(viewer, signal, String(cursor), controller.signal, false),
+        findStateTransition(viewer, signal, String(cursor), "active", controller.signal),
+      ]);
+      if (!controller.signal.aborted && viewer.rtlCursor?.tick === cursor) {
         await panel.webview.postMessage({
           tick: cursor,
           bits: stable,
-          label:
-            stable === undefined ? undefined : (names.get(stable) ?? stable),
+          label: stable === undefined ? undefined : (names.get(stable) ?? stable),
+          transition: active?.to === stable ? active : undefined,
         });
+      }
     } catch (error) {
       if (!controller.signal.aborted) report(error);
     } finally {
@@ -829,20 +820,19 @@ export function showStateGraph(
       return;
     }
     if (stateStep === "previous" || stateStep === "next") {
-      if (viewer.disposed) return;
-      const current = viewer.rtlCursor?.tick ?? result.tick;
-      const ticks = result.transitions
-        .flatMap(({ occurrence, occurrences }) => occurrences ?? [occurrence])
-        .sort((left, right) => BigInt(left) < BigInt(right) ? -1 : BigInt(left) > BigInt(right) ? 1 : 0);
-      const target = stateStep === "previous"
-        ? ticks.filter(value => BigInt(value) < BigInt(current)).at(-1)
-        : ticks.find(value => BigInt(value) > BigInt(current));
-      if (target === undefined) return;
+      if (viewer.disposed || stepping) return;
+      const current = String(viewer.rtlCursor?.tick ?? result.tick);
+      stepping = true;
       try {
+        const operation = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+        const target = await findStateTransition(viewer, await stateSignal(), current, stateStep, operation);
+        if (!target || viewer.disposed || String(viewer.rtlCursor?.tick ?? result.tick) !== current) return;
         viewer.panel.reveal(viewer.panel.viewColumn, true);
-        await editWaveView(viewer, { action: "cursor", tick: target, reveal: true }, controller.signal);
+        await editWaveView(viewer, { action: "cursor", tick: target.tick, reveal: true }, operation);
       } catch (error) {
         if (!controller.signal.aborted) report(error);
+      } finally {
+        stepping = false;
       }
       return;
     }
