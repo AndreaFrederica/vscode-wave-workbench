@@ -154,6 +154,14 @@ export async function inspectStateMachine(
           !/^[01xz]+>[01xz]+$/i.test(key) || typeof condition !== "string" || !condition ||
           condition.length > 4096 || /[\x00-\x1f]/.test(condition))))
     throw Error("Use four-state transition keys and conditions of at most 4096 characters.");
+  const transitionActions = args.transitionActions as Record<string, unknown> | undefined;
+  if (transitionActions !== undefined &&
+      (!transitionActions || typeof transitionActions !== "object" || Array.isArray(transitionActions) ||
+        Object.keys(transitionActions).length > 512 ||
+        Object.entries(transitionActions).some(([key, action]) =>
+          !/^[01xz]+>[01xz]+$/i.test(key) || typeof action !== "string" || !action ||
+          action.length > 4096 || /[\x00-\x1f]/.test(action))))
+    throw Error("Use four-state transition keys and actions of at most 4096 characters.");
   const transitions = new Map<
     string,
     { from: string; to: string; occurrence: string; occurrences: string[]; count: number; occurrencesTruncated?: boolean }
@@ -238,6 +246,9 @@ export async function inspectStateMachine(
         : undefined,
       condition: typeof transitionConditions?.[edge.from + ">" + edge.to] === "string"
         ? transitionConditions[edge.from + ">" + edge.to] as string
+        : undefined,
+      action: typeof transitionActions?.[edge.from + ">" + edge.to] === "string"
+        ? transitionActions[edge.from + ">" + edge.to] as string
         : undefined,
     })),
     matches,

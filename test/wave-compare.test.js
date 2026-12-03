@@ -5103,11 +5103,13 @@ test("FSM inspection merges decoder labels with explicit state overrides", async
     signal: "top.state", tick: "2", states: { "01": "OVERRIDE", "10": "EXTRA" },
     transitionLabels: { "00>01": "enter", "01>10": "advance" },
     transitionConditions: { "00>01": "req_valid && ready", "01>10": "grant" },
+    transitionActions: { "00>01": "start_tx", "01>10": "finish_tx" },
   }, operation());
   assert.deepEqual(fsm.states, { "00": "IDLE", "01": "OVERRIDE", "10": "EXTRA" });
   assert.equal(fsm.current.label, "EXTRA");
   assert.deepEqual(fsm.transitions.map(({ label }) => label), ["enter", "advance"]);
   assert.deepEqual(fsm.transitions.map(({ condition }) => condition), ["req_valid && ready", "grant"]);
+  assert.deepEqual(fsm.transitions.map(({ action }) => action), ["start_tx", "finish_tx"]);
 });
 
 test("text comparison keeps same-tick order, exact values and unavailable samples", async (t) => {

@@ -108,7 +108,7 @@ test("Verilator VCD and FST agree on alias values and source locations", { skip:
         radix: "hex", collapsedGroups: [], expandedBuses: [], virtualDefinitions: [],
       };
       const traceProject = { filelist: path.join(directory, "sim.f"), workingDirectory: directory };
-      const fsmViews = [{ signal: "TOP.top.state", states: { "00": "IDLE", "01": "BUSY" }, sequence: ["IDLE", "BUSY"], transitionLabels: { "00>01": "start" }, transitionConditions: { "00>01": "req_valid && ready" } }];
+      const fsmViews = [{ signal: "TOP.top.state", states: { "00": "IDLE", "01": "BUSY" }, sequence: ["IDLE", "BUSY"], transitionLabels: { "00>01": "start" }, transitionConditions: { "00>01": "req_valid && ready" }, transitionActions: { "00>01": "start_tx" } }];
       await saveWaveProject(projectFile, waveform, view, undefined, design.path, designView, traceProject,
         undefined, undefined, undefined, undefined, fsmViews);
       const saved = JSON.parse(fs.readFileSync(projectFile, "utf8"));

@@ -350,6 +350,10 @@ export const toolDefinitions = [
         type: "object",
         description: "Optional condition annotations keyed by from>to four-state encodings.",
       },
+      transitionActions: {
+        type: "object",
+        description: "Optional action annotations keyed by from>to four-state encodings.",
+      },
     },
     ["signal"],
   ),

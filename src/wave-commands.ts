@@ -3955,6 +3955,7 @@ export function registerWaveCommands(
           sequence: stateSequence,
           transitionLabels: saved?.transitionLabels,
           transitionConditions: saved?.transitionConditions,
+          transitionActions: saved?.transitionActions,
         },
         AbortSignal.timeout(30000),
       );
@@ -3968,6 +3969,7 @@ export function registerWaveCommands(
             sequence: stateSequence,
             ...(saved?.transitionLabels && { transitionLabels: saved.transitionLabels }),
             ...(saved?.transitionConditions && { transitionConditions: saved.transitionConditions }),
+            ...(saved?.transitionActions && { transitionActions: saved.transitionActions }),
           },
         ];
         viewer.document.dirty = true;

@@ -10592,6 +10592,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查、构建和 FSM/比较定向回归通过，125 项中 111 项通过、0 项失败、14 项跳过。
 - [ ] **原版边界。** 当前开关作用于 Workbench 状态图。Verdi 的 Junction、Transition Action、State Action 和自动布局仍需继续对照。
 
+### 长期对齐批次 1240
+
+- [x] **nState Transition Action 注释。** 状态边现在支持按 `from>to` 四态编码保存动作文本。MCP、前台工具和桌面状态图均返回动作字段，状态图提供独立编辑按钮，清空输入会删除动作注释。
+- [x] **持久化与回归。** 状态改名、条件或标签编辑、工程保存和重开均保留动作注释。类型检查、构建和 FSM/比较定向回归通过，130 项中 114 项通过、0 项失败、16 项跳过。
+- [ ] **原版边界。** 当前动作是工程级可编辑注释。Verdi 原生 Transition Action、State Action 自动提取、Junction 和自动布局仍需继续对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

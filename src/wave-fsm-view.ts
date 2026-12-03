@@ -85,6 +85,13 @@ export function showStateGraph(
             : ' <button type="button" class="transition-condition-edit" data-transition-condition="' +
               escape(edge.from.bits + ">" + edge.to.bits) +
               '" title="Edit transition condition">{condition}</button>') +
+          (edge.action
+            ? ' <button type="button" class="transition-action-edit" data-transition-action="' +
+              escape(edge.from.bits + ">" + edge.to.bits) +
+              '" title="Edit transition action">' + escape(edge.action) + "</button>"
+            : ' <button type="button" class="transition-action-edit" data-transition-action="' +
+              escape(edge.from.bits + ">" + edge.to.bits) +
+              '" title="Edit transition action">{action}</button>') +
           (edge.occurrencesTruncated ? " <small>(more occurrences omitted)</small>" : "") +
           "</li>"
         );
@@ -160,6 +167,7 @@ export function showStateGraph(
       button.state-edit { color:var(--vscode-textLink-foreground); background:transparent; text-align:left; }
       button.transition-edit { color:var(--vscode-textLink-foreground); background:transparent; }
       button.transition-condition-edit { color:var(--vscode-descriptionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
+      button.transition-action-edit { color:var(--vscode-symbolIcon-functionForeground); background:transparent; font-family:var(--vscode-editor-font-family); }
       body.hide-transition-conditions .transition-condition-edit { visibility:hidden; }
       #diagram-scroll { max-width:100%; overflow:auto; }
       canvas { display:block; height:auto; cursor:pointer; color:var(--vscode-foreground); }
@@ -301,6 +309,11 @@ export function showStateGraph(
           host.postMessage({transition});
           return;
         }
+        const transitionAction = event.target.closest("[data-transition-action]")?.dataset.transitionAction;
+        if (transitionAction !== undefined) {
+          host.postMessage({transitionAction});
+          return;
+        }
         const tick = event.target.closest("button")?.dataset.tick;
         if (tick !== undefined) host.postMessage({tick});
       });
@@ -323,6 +336,11 @@ export function showStateGraph(
         if (data.transitionCondition) {
           const editor = document.querySelector('[data-transition-condition="' + data.transitionCondition + '"]');
           if (editor) editor.textContent = data.condition ? "{" + data.condition + "}" : "{condition}";
+          return;
+        }
+        if (data.transitionAction) {
+          const editor = document.querySelector('[data-transition-action="' + data.transitionAction + '"]');
+          if (editor) editor.textContent = data.action ? data.action : "{action}";
           return;
         }
         current.textContent = "Cursor A · " + data.tick + " · " + (data.label || "unavailable");
@@ -369,7 +387,7 @@ export function showStateGraph(
       reading = false;
     }
   }, 200);
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction }) => {
     if (typeof rename === "string") {
       if (!names.has(rename) || viewer.disposed) return;
       const current = names.get(rename)!;
@@ -395,6 +413,7 @@ export function showStateGraph(
           sequence: existing?.sequence ?? [],
           ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
           ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
+          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
         },
       ];
       viewer.document.dirty = true;
@@ -458,10 +477,43 @@ export function showStateGraph(
           sequence: existing?.sequence ?? [],
           ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
           ...(Object.keys(transitionConditions).length && { transitionConditions }),
+          ...(existing?.transitionActions && { transitionActions: existing.transitionActions }),
         },
       ];
       viewer.document.dirty = true;
       await panel.webview.postMessage({ transitionCondition, condition: condition.trim() });
+      return;
+    }
+    if (typeof transitionAction === "string") {
+      if (!/^[01xz]+>[01xz]+$/i.test(transitionAction) || viewer.disposed) return;
+      const existing = viewer.document.fsmViews?.find((entry) => entry.signal === result.signal);
+      const current = existing?.transitionActions?.[transitionAction] ?? "";
+      const action = await code.window.showInputBox({
+        title: "Edit nState transition action",
+        prompt: "Leave empty to clear the action for " + transitionAction + ".",
+        value: current,
+        validateInput: (value) =>
+          value.length > 4096 || /[\x00-\x1f]/.test(value)
+            ? "Enter at most 4096 characters on one line."
+            : undefined,
+      });
+      if (action === undefined || viewer.disposed) return;
+      const transitionActions = { ...(existing?.transitionActions ?? {}) };
+      if (action.trim()) transitionActions[transitionAction] = action.trim();
+      else delete transitionActions[transitionAction];
+      viewer.document.fsmViews = [
+        ...(viewer.document.fsmViews ?? []).filter((entry) => entry.signal !== result.signal),
+        {
+          signal: result.signal,
+          states: existing?.states ?? result.states,
+          sequence: existing?.sequence ?? [],
+          ...(existing?.transitionLabels && { transitionLabels: existing.transitionLabels }),
+          ...(existing?.transitionConditions && { transitionConditions: existing.transitionConditions }),
+          ...(Object.keys(transitionActions).length && { transitionActions }),
+        },
+      ];
+      viewer.document.dirty = true;
+      await panel.webview.postMessage({ transitionAction, action: action.trim() });
       return;
     }
     if (!allowed.has(tick) || viewer.disposed) return;

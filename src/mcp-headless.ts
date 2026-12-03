@@ -625,6 +625,7 @@ async function main(workspace: string) {
               sequence: args.sequence ?? saved.sequence,
               transitionLabels: args.transitionLabels ?? saved.transitionLabels,
               transitionConditions: args.transitionConditions ?? saved.transitionConditions,
+              transitionActions: args.transitionActions ?? saved.transitionActions,
             }
           : args,
         signal,
