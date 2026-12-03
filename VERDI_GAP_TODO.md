@@ -10207,5 +10207,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1172
 
 - [x] **FSM MCP 实录验证。** 用模拟波形 backend 验证 `wave_fsm` 自动读取 decoder 标签，显式状态表覆盖已有编码并补充新编码，当前状态和转移标签均按合并结果返回。
-- [x] **定向回归。** 类型检查、构建和 FSM decoder、MCP inspection 两项测试通过。
+- [x] **定向回归。** 类型检查、构建和 FSM decoder、MCP inspection 两项测试通过。随后全量 `npm test` 通过 341 项、失败 0 项、跳过 736 项，共 1077 项。
 - [ ] **原版边界。** 更复杂 decoder 分支和 nState 自动布局继续保留原版对照缺口。
