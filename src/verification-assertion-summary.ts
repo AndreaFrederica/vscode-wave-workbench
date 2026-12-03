@@ -88,16 +88,24 @@ export async function assertionSummaryTool(
   backend: VerificationBackend,
 ) {
   if (typeof args.path !== "string" || !args.path) throw Error("Choose an assertion recording.");
+  const property = args.property;
+  if (property !== undefined &&
+      (typeof property !== "string" || !property || property.length > 4096 || /[\0\r\n]/.test(property)))
+    throw Error("Choose a valid assertion property path.");
   const recording = await readVerificationEvents(resolve(workspace, args.path), {
     scale: typeof args.scale === "string" ? args.scale : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
     kind: "assertion",
     backend,
   }, operation);
+  const events = property === undefined
+    ? recording.events
+    : recording.events.filter((event) => event.path === property);
   return {
     filename: recording.filename,
-    summaries: summarizeAssertionAttempts(recording.events),
-    attempts: assertionAttemptDetails(recording.events),
+    property,
+    summaries: summarizeAssertionAttempts(events),
+    attempts: assertionAttemptDetails(events),
     coverage: recording.coverage,
     truncated: recording.truncated,
     invalid: recording.invalid,

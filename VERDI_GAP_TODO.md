@@ -10173,3 +10173,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **FSM decoder 自动状态表。** `wave_fsm` 在未提供 `states` 时复用信号 decoder 中完整宽度、无分支的枚举规则，按 HDL 位宽生成四态编码和状态标签。显式 `states` 仍优先，用于覆盖或补充 decoder 标签。
 - [x] **验证。** 类型检查、构建和 FSM 相关定向回归通过，新增测试覆盖完整宽度、部分 mask、分支和格式化标签过滤。随后全量 `npm test` 通过 339 项、失败 0 项、跳过 736 项，共 1075 项。
 - [ ] **剩余范围。** 带分支字段、格式化标签和不完整 mask 的 decoder 规则仍按未知或显式状态表处理，nState 自动推导的复杂规则继续核对。
+
+### 长期对齐批次 1167
+
+- [x] **Assertion property 筛选。** `wave_assertion_summary` 新增可选精确 `property` 参数，统一过滤 JSONL、VPI 和 FSDB 读取结果，同时返回选中的路径、聚合摘要和逐 attempt 详情。
+- [x] **回归。** 类型检查、构建和 6 项 assertion summary 测试通过，覆盖匹配 property、空结果和 metadata 保留。
+- [ ] **原生筛选边界。** FSDB 后端仍依赖 Verdi NPI 返回的 path/status/time 字段，property 表达式和局部变量继续保持能力缺口。

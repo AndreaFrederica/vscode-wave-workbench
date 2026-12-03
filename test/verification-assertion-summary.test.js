@@ -115,4 +115,17 @@ test("assertion summary tool returns aggregate and per-attempt details", async (
   assert.equal(result.summaries[0].results.accepted, 1);
   assert.deepEqual(result.attempts[0].subsequences, ["request"]);
   assert.deepEqual(result.attempts[0].localVariables, { expected: "1" });
+  const filtered = await assertionSummaryTool(directory, {
+    path: "assertions.jsonl", property: "tb.check",
+  }, AbortSignal.timeout(1000), () => {
+    throw new Error("FSDB backend should not be used for JSONL input");
+  });
+  assert.equal(filtered.property, "tb.check");
+  assert.equal(filtered.summaries.length, 1);
+  const empty = await assertionSummaryTool(directory, {
+    path: "assertions.jsonl", property: "tb.other",
+  }, AbortSignal.timeout(1000), () => {
+    throw new Error("FSDB backend should not be used for JSONL input");
+  });
+  assert.deepEqual(empty.summaries, []);
 });

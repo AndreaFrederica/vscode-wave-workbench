@@ -462,6 +462,7 @@ export const toolDefinitions = [
       path: { type: "string" },
       scale: { type: "string" },
       limit: { type: "integer", minimum: 1, maximum: 10000 },
+      property: { type: "string", description: "Optional exact assertion property path to summarize." },
     },
     ["path"],
   ),
