@@ -10559,8 +10559,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
-- [x] **同值提交边界。** 若延时 VPI 写入的最终值等于目标原值，VCS 不交付 value-change callback，当前 execution recorder 没有可确认的提交事件锚点，因此保留为仿真器可见性限制。
-- [ ] **剩余范围。** 专用 library handle、更复杂调度、同值提交的额外 callback 入口、动态对象身份和跨作用域数组仍需继续对照。
+- [x] **同值提交回退。** recorder 为延时写入注册 `cbAfterDelay`。即使 VCS 不交付 value-change callback，同值写入也能在 due tick 生成 external-observation，已有 value-change 路径会抑制重复事件。
+- [x] **真实验收。** 临时夹具用旧值重复延时写入，VCS 只产生 after-delay 事件，两个事件都保留提交 tick。正式双 writer 夹具的值变化和回退事件均可离线回放。
+- [ ] **剩余范围。** 专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
 
 ### 长期对齐批次 1231
 

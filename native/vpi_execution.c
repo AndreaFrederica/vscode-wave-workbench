@@ -1342,6 +1342,9 @@ struct PendingExternalWrite {
     char value[MAX_PACKED_WIDTH + 1];
     uint64_t dueTick;
     int hasDueTick;
+    int active;
+    s_vpi_time delay;
+    vpiHandle timer;
 };
 static struct PendingExternalWrite pending_external_writes[MAX_PENDING_EXTERNAL_WRITES];
 static size_t pending_external_write_count;
@@ -1379,6 +1382,16 @@ static void write_external_event(const struct Watch *watch, const char *value) {
     ++ordinal;
 }
 
+static PLI_INT32 on_external_delay(p_cb_data callback) {
+    struct PendingExternalWrite *pending =
+        (struct PendingExternalWrite *)callback->user_data;
+    if (!pending || !pending->active) return 0;
+    pending->active = 0;
+    pending->timer = NULL;
+    write_external_event(pending->watch, pending->value);
+    return 0;
+}
+
 void wave_workbench_vpi_external_write(vpiHandle object) {
     if (!recording || failed || !ready || !object) return;
     const struct Watch *watch = external_watch(object);
@@ -1391,9 +1404,13 @@ void wave_workbench_vpi_external_write(vpiHandle object) {
 static void complete_pending_external_write(const struct Watch *watch, const char *value) {
     const uint64_t currentTick = tick();
     for (size_t index = 0; index < pending_external_write_count;) {
-        const struct PendingExternalWrite *pending = &pending_external_writes[index];
+        struct PendingExternalWrite *pending = &pending_external_writes[index];
+        if (!pending->active) {
+            ++index;
+            continue;
+        }
         if (pending->hasDueTick && pending->dueTick < currentTick) {
-            pending_external_writes[index] = pending_external_writes[--pending_external_write_count];
+            pending->active = 0;
             continue;
         }
         if (pending->watch != watch || strcmp(pending->value, value) ||
@@ -1403,14 +1420,14 @@ static void complete_pending_external_write(const struct Watch *watch, const cha
         }
         write_external_event(watch, value);
         if (!pending->hasDueTick) {
-            pending_external_writes[index] = pending_external_writes[--pending_external_write_count];
+            pending->active = 0;
             return;
         }
         for (size_t cursor = 0; cursor < pending_external_write_count;) {
-            const struct PendingExternalWrite *entry = &pending_external_writes[cursor];
-            if (entry->watch == watch && entry->hasDueTick &&
+            struct PendingExternalWrite *entry = &pending_external_writes[cursor];
+            if (entry->active && entry->watch == watch && entry->hasDueTick &&
                 entry->dueTick == currentTick && !strcmp(entry->value, value)) {
-                pending_external_writes[cursor] = pending_external_writes[--pending_external_write_count];
+                entry->active = 0;
                 continue;
             }
             ++cursor;
@@ -1485,10 +1502,15 @@ void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
         return;
     }
     const struct Watch *watch = external_watch(object);
-    if (!watch || pending_external_write_count == MAX_PENDING_EXTERNAL_WRITES)
+    if (!watch) return;
+    size_t slot = 0;
+    for (; slot < pending_external_write_count && pending_external_writes[slot].active; ++slot);
+    if (slot == pending_external_write_count &&
+        pending_external_write_count == MAX_PENDING_EXTERNAL_WRITES)
         return;
-    struct PendingExternalWrite *pending =
-        &pending_external_writes[pending_external_write_count++];
+    if (slot == pending_external_write_count) ++pending_external_write_count;
+    struct PendingExternalWrite *pending = &pending_external_writes[slot];
+    memset(pending, 0, sizeof(*pending));
     pending->watch = watch;
     pending->hasDueTick = delay && delay->type == vpiSimTime;
     pending->dueTick = pending->hasDueTick
@@ -1496,8 +1518,18 @@ void wave_workbench_vpi_external_schedule(vpiHandle object, p_vpi_value value,
       : 0;
     if (!external_value_bits(value, watch->width, pending->value,
                              sizeof(pending->value))) {
-        --pending_external_write_count;
         return;
+    }
+    pending->active = 1;
+    if (pending->hasDueTick && delay) {
+        pending->delay = *delay;
+        s_cb_data callback = {
+            .reason = cbAfterDelay,
+            .cb_rtn = on_external_delay,
+            .time = &pending->delay,
+            .user_data = (PLI_BYTE8 *)pending,
+        };
+        pending->timer = vpi_register_cb(&callback);
     }
 }
 

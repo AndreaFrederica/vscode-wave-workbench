@@ -400,6 +400,8 @@ The delayed variant uses `vcs_external_vpi_delayed_tb.sv` and
 one-nanosecond transport delay, which is reported at the value-change commit
 tick. Run it with
 `WAVE_TEST_VCS_EXTERNAL_VPI_DELAYED="$PWD" node --test --test-name-pattern='delayed VCS external VPI' test/rtl-execution.test.js`.
+The recorder also registers `cbAfterDelay`, so a delayed write that produces
+no value-change callback still receives an execution event at its due tick.
 
 ## VCS full-precision live real members
 
