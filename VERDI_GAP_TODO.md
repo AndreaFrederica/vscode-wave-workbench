@@ -10301,3 +10301,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **自动回归。** `test/mcp-headless.test.js` 新增临时 `.waveproj` 场景，打开项目后省略 `states` 调用 `wave_fsm`，验证当前构建返回项目标签和 5 个序列匹配。
 - [x] **回归结果。** MCP 定向测试覆盖该入口，项目配置注入不再只依赖手工 stdio 验收。
 - [ ] **原版边界。** Verdi nState 图形编辑、FSDB 原生状态表和运行时分支仍需原版对照。
+
+### 长期对齐批次 1188
+
+- [x] **真实 wildcard modport 对照。** VCS T-2022.06-SP2 编译 `wildcard_tb.sv` 生成 KDB 并运行到 4 ns。原生 KDB 和 independent KDB 均确认 `sink.link.selected` 映射到 `link.data[7]` 与 `link.data[5:4]`，组合 modport 测试各 1 项通过。
+- [x] **端到端 RTL trace。** 当前构建的 headless MCP 从同一 VCD 和 KDB 追踪 `wildcard_tb.result[0]` 在 2 ns 的上游，返回 `wildcard_tb.link.data[4]`、`interfacePath=link.selected`、`interfaceRange=[5,4]`、`interfaceComponent=[1,2]` 和按位依赖。输入端的 testbench 过程写入保留为 `unresolvedHierarchicalWrite` frontier，结果标记 partial。
+- [x] **能力边界记录。** wildcard modport 的结构映射和被选位传播已经有真实 VCS/KDB 与 independent 对照。TB 对 interface 实例的过程写入仍依赖执行记录或额外探针，不能从静态 KDB 单独声称已解析。
+- [ ] **原版边界。** Verdi Trace X 的原生 wildcard modport 图形显示、FSDB interface 事件和同 tick 过程写入顺序仍需专项对照。
