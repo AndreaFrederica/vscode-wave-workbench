@@ -10143,3 +10143,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Upward Track 组合属性。** `wave_log_track` 的 related 模式新增 `attributeMode`。默认 `any` 保持现有共享属性追踪，`all` 要求每个选定属性同时匹配，结果回传实际模式供根因报告复现。
 - [x] **输入和 MCP 回归。** 真实格式夹具覆盖同一 `SRC` 不同 `ID` 的排除规则，普通相关搜索、严格组合搜索和 MCP host 均通过。定向日志测试 3/3 通过，MCP 测试 12/12 通过，失败均为 0。
 - [ ] **原版边界。** RDA 的 VIP 属性识别和跨消息自动收集仍需要原版 VIP 插桩及许可证可用时对照，Workbench 继续限定为文本日志中的显式 `NAME(value)` 属性。
+
+### 长期对齐批次 1162
+
+- [x] **桌面组合属性入口。** VS Code 的 **Collect related attribute messages…** 现在先选择任一或全部属性匹配，再把模式写入结果标题并复用同一 `wave_log_track` 逻辑。
+- [x] **实现验证。** 类型检查、构建和 related log 三项测试通过。MCP host 已在批次 1161 验证 12 项通过。
+- [ ] **原版对照。** 当前工作树没有可用的 VIP 插桩和 RDA Apex/Ultra 许可证，原版自动属性识别仍未取得可比结果。

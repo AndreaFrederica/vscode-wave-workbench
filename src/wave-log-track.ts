@@ -72,17 +72,23 @@ export async function showLogTrack(
         const listener = token.onCancellationRequested(() => abort.abort());
         try {
           if (!token.isCancellationRequested) {
+            const mode = await code.window.showQuickPick(
+              ["Any selected attribute", "All selected attributes"],
+              { title: "Match related log attributes" },
+            );
+            if (!mode) return;
             const result = await trackRelatedVerificationLog(
               file,
               {
                 anchorLine: startLine ?? Number.MAX_SAFE_INTEGER,
                 lookback: 4096,
+                attributeMode: mode.startsWith("All") ? "all" : "any",
               },
               abort.signal,
             );
             const entry = {
               name:
-                "Related attributes · " +
+                "Related attributes (" + result.attributeMode + ") · " +
                 Object.entries(result.attributes)
                   .map(([key, value]) => key + "=" + value)
                   .join(", "),
