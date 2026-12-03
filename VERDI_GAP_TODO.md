@@ -10477,3 +10477,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **离线回放语义。** execution reader 接受并报告 `externalWrite`，物理目标查询可将该事件与同 tick 的 value-change callback 一起保留。无匹配 watch 的 VPI 目标不生成伪事件。
 - [x] **验证。** C11 语法检查、构建和 `rtl-execution` 定向测试通过。临时 VCS VPI system-task 夹具生成并 seal 后的 execution log 已成功回放 `tb.q=10100101` 的 `vpi_put_value` 事件。
 - [ ] **边界。** 当前 VCS 外部写入仍需要显式加载 export 或 link wrapper，任意未接入 wrapper 的外部 C 写入、动态对象身份和复杂跨作用域数组访问仍需继续对照。
+
+### 长期对齐批次 1218
+
+- [x] **集中回归。** VPI 外部写入事件合入后执行完整 `npm test`，1085 项中 345 项通过、0 项失败、740 项按夹具或外部工具条件跳过。
+- [ ] **剩余范围。** 跳过项以及未接入 wrapper 的外部 C 写入、动态对象身份和复杂跨作用域数组访问仍需继续对照。
