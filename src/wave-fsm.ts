@@ -40,17 +40,36 @@ export function decoderStateLabels(
   if (!rules) return [] as [string, string][];
   const fullMask = (1n << BigInt(width)) - 1n;
   return rules.flatMap((rule) => {
-    const branchLabels = rule.branches?.map((branch) =>
-      typeof branch === "object" && branch !== null && "label" in branch
-        ? String((branch as { label: unknown }).label)
-        : undefined,
-    );
-    const label = branchLabels?.length && branchLabels.every(value => value === branchLabels[0])
-      ? branchLabels[0]
+    const value = BigInt(rule.value);
+    const validBranch = (branch: unknown) => {
+      if (typeof branch !== "object" || branch === null || !("when" in branch))
+        return false;
+      const conditions = (branch as { when: unknown }).when;
+      return Array.isArray(conditions) && conditions.length > 0 && conditions.every((condition) =>
+        typeof condition === "object" &&
+        condition !== null &&
+        "mask" in condition &&
+        "value" in condition,
+      );
+    };
+    if (rule.branches?.some((branch) => !validBranch(branch))) return [];
+    const selectedBranch = rule.branches?.find((branch) => {
+      const conditions = (branch as { when: unknown }).when;
+      return (conditions as unknown[]).every((condition) => {
+        const match = condition as { mask: unknown; value: unknown };
+        try {
+          const mask = BigInt(String(match.mask));
+          return (value & mask) === BigInt(String(match.value));
+        } catch {
+          return false;
+        }
+      });
+    });
+    const label = selectedBranch && typeof selectedBranch === "object" && "label" in selectedBranch
+      ? String((selectedBranch as { label: unknown }).label)
       : rule.label;
     if (
       label === undefined ||
-      rule.branches?.length && branchLabels?.some(value => value === undefined || value !== branchLabels[0]) ||
       BigInt(rule.mask) !== fullMask
     )
       return [];
