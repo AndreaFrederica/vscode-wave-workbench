@@ -10713,6 +10713,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **VIDE 回归。** 赋值追踪测试 50 项通过，覆盖可排序过程及循环、同过程写入其他目标时的保守处理。
 - [ ] **剩余范围。** 跨过程竞争、循环、过程内时序控制及混合延迟的覆盖顺序仍待实现。原版 nWave 图形探针本次超时。原版 nState 条件表、动作提取和 FSM 端口连接继续待核对。
 
+### 长期对齐批次 1259
+
+- [x] **RTL 状态及转移动作。** `Load RTL Conditions` 联合上游赋值和下游负载追踪，显示由当前状态驱动的组合赋值，以及与状态转移写入共享同一过程和控制分支的动作。保留源语句、可求值的 RHS 和已解析的单级输出端口连接。可打开动作源码，或把动作信号加入波形。前台和 headless `wave_fsm` 的 `rtl: true` 一并返回这些字段。
+- [x] **真实仿真对照。** VCS FSDB 和 Verilator VCD 的提取结果一致。`Idle` 时 `ready=1`、`busy=0`，`Busy` 时相反。`Idle → Busy` 分支关联 `pulse=1` 赋值及顶层连接 `action_tb.pulse`。原版 Verdi `fsdbreport` 确认 11 ns 时脉冲拉高，15 ns 进入 `Busy` 时拉低。Chromium 验证动作源码导航，Node 回归 352 项通过、0 项失败、737 项按夹具配置跳过。证据见 `/tmp/ww-nstate-1259.0ugdo1/`。
+- [ ] **剩余范围。** 动作覆盖顺序、跨过程动作关联、跨 FSM 端口导航以及原版 nState 动作表的直接对照仍待完成。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

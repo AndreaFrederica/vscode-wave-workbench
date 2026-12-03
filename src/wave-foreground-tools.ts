@@ -394,7 +394,7 @@ export function registerWaveForegroundTools(
                     }
                   : args,
                 operation,
-                args.rtl === true ? (request => analysisTools("wave_trace_drivers", {
+                args.rtl === true ? ((request, direction) => analysisTools(direction === "loads" ? "wave_trace_loads" : "wave_trace_drivers", {
                   waveform: viewer.uri.fsPath, signal: args.signal, filelist: args.filelist,
                   simulationDirectory: args.simulationDirectory, videManifest: args.videManifest,
                   maxDepth: 4,

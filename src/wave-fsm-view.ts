@@ -7,7 +7,7 @@ import type { Viewer } from "./viewer";
 import { detectFsmStateDelay, findFsmClockSignal, findFsmSample, findFsmSequence, findStateTransition, fsmClockAnnotation, readFsmClock,
   readFsmSequences, resolveFsmSequence, type inspectStateMachine } from "./wave-fsm";
 import { findSignal } from "./signal-lookup";
-import { extractFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
+import { inspectFsmRtl, type FsmRtlEvidence, type FsmRtlQuery } from "./wave-fsm-rtl";
 import type { FsmView } from "./project";
 import { orderedWaveEvents } from "./wave-find-event";
 import { editWaveView } from "./wave-view-tools";
@@ -255,6 +255,23 @@ export function showStateGraph(
           inputs.append(row);
         });
         const clauses = document.createElement("ul");
+        function actionRows(actions, identity) {
+          const list = document.createElement("ul");
+          actions.forEach((action, rtlAction) => {
+            const row = document.createElement("li");
+            row.textContent = action.text || action.signal;
+            if (action.value !== undefined) row.append(" · RHS " + action.value);
+            if (action.outputConnections.length) row.append(" · " + action.outputConnections.join(", "));
+            for (const [label, mode] of [["Open action RTL", "source"], ["Add action signal to waveform", "waveform"]]) {
+              const button = document.createElement("button");
+              button.textContent = label;
+              button.addEventListener("click", () => host.postMessage({...identity, rtlAction, mode}));
+              row.append(" ", button);
+            }
+            list.append(row);
+          });
+          return list;
+        }
         data.candidates.forEach((edge, index) => {
           const row = document.createElement("li");
           row.textContent = edge.from + " → " + edge.to + (edge.condition ? " · " + edge.condition : "") +
@@ -277,11 +294,29 @@ export function showStateGraph(
             });
             row.append(overrides);
           }
+          if (edge.actions.length) row.append(actionRows(edge.actions, {rtlSource: index}));
           clauses.append(row);
         });
         const status = document.createElement("p");
         status.textContent = data.candidates.length + " candidates · " + data.unresolved + " unresolved assignments";
         rtlEvidence.replaceChildren(heading, machine, inputs, status, clauses);
+        if (data.actionsError) {
+          const error = document.createElement("p");
+          error.textContent = data.actionsError;
+          rtlEvidence.append(error);
+        }
+        if (data.stateActions.length) {
+          const title = document.createElement("h3");
+          title.textContent = "RTL state actions";
+          const list = document.createElement("ul");
+          for (const {bits, label, actions} of data.stateActions) {
+            const row = document.createElement("li");
+            row.textContent = label;
+            row.append(actionRows(actions, {rtlState: bits}));
+            list.append(row);
+          }
+          rtlEvidence.append(title, list);
+        }
       }
       const states = Array.from(document.querySelectorAll("[data-state]"));
       const current = document.getElementById("current");
@@ -921,7 +956,7 @@ export function showStateGraph(
   const rtlCondition = (conditions: FsmRtlEvidence["candidates"][number]["conditions"]) =>
     conditions.map(guard => guard.takenWhenTrue ? guard.text ?? "condition"
       : "!(" + (guard.text ?? "condition") + ")").join(" && ");
-  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride }) => {
+  const subscription = panel.webview.onDidReceiveMessage(async ({ tick, rename, transition, transitionCondition, transitionAction, stateAction, stateStep, addStateSignal, editClock, editSequences, detectDelay: detect, search, target, loadRtl, rtlSource, rtlInput, rtlOverride, rtlState, rtlAction, mode }) => {
     if (loadRtl === true && queryRtl && !rtlLoading && !viewer.disposed) {
       rtlLoading = true;
       rtl = undefined;
@@ -930,11 +965,13 @@ export function showStateGraph(
         await panel.webview.postMessage({ rtlStatus: "Reading RTL trace…" });
         const signal = await stateSignal();
         const labels = settings()?.states ?? result.states;
-        rtl = await extractFsmRtl(await queryRtl(operation), signal.width, labels, operation);
+        rtl = await inspectFsmRtl(queryRtl, signal.width, labels, operation);
         operation.throwIfAborted();
         await panel.webview.postMessage({ rtl: {
           current: rtl.current.signal, next: rtl.next?.signal, triggers: rtl.triggers,
           controls: rtl.controls, unresolved: rtl.unresolved.length,
+          actionsError: rtl.actionsError,
+          stateActions: Object.entries(rtl.stateActions).map(([bits, actions]) => ({bits, actions, label: rtl!.states[bits]})),
           candidates: rtl.candidates.map(edge => ({
             from: rtl!.states[edge.from],
             to: rtl!.states[edge.to],
@@ -942,6 +979,7 @@ export function showStateGraph(
             hold: edge.hold,
             condition: rtlCondition(edge.conditions),
             overrides: edge.overriddenBy?.map(({ conditions }) => rtlCondition(conditions)) ?? [],
+            actions: edge.actions ?? [],
           })),
         } });
       } catch (error) {
@@ -953,11 +991,14 @@ export function showStateGraph(
       }
       return;
     }
-    if (Number.isSafeInteger(rtlSource) || Number.isSafeInteger(rtlInput)) {
+    if (Number.isSafeInteger(rtlSource) || Number.isSafeInteger(rtlInput) || Number.isSafeInteger(rtlAction)) {
       if (viewer.disposed || !rtl) return;
       try {
         const candidate = rtl.candidates[rtlSource];
-        const location = rtlOverride === undefined ? candidate?.source
+        const action = Number.isSafeInteger(rtlAction) ? (typeof rtlState === "string" && /^[01xz]+$/.test(rtlState)
+          ? rtl.stateActions[rtlState]?.[rtlAction] : candidate?.actions?.[rtlAction]) : undefined;
+        const location = Number.isSafeInteger(rtlAction) ? (mode === "source" ? action?.source : undefined)
+          : rtlOverride === undefined ? candidate?.source
           : Number.isSafeInteger(rtlOverride) ? candidate?.overriddenBy?.[rtlOverride]?.source : undefined;
         if (location?.uri.startsWith("file:")) {
           const { line, character } = location.range.start;
@@ -966,7 +1007,8 @@ export function showStateGraph(
             selection: new code.Range(position, position), viewColumn: code.ViewColumn.Beside,
           });
         }
-        const signal = rtl.controls[rtlInput];
+        const signal = Number.isSafeInteger(rtlAction) ? (mode === "waveform" ? action?.signal : undefined)
+          : rtl.controls[rtlInput];
         if (signal) await editWaveView(viewer, { action: "add", signals: [signal] }, controller.signal);
       } catch (error) {
         if (!controller.signal.aborted) report(error);

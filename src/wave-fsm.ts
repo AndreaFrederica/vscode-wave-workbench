@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { findSignal } from "./signal-lookup";
-import { extractFsmRtl, type FsmRtlQuery } from "./wave-fsm-rtl";
+import { inspectFsmRtl, type FsmRtlQuery } from "./wave-fsm-rtl";
 import type { Signal } from "./shared/protocol";
 import {
   digitalValue,
@@ -434,8 +434,7 @@ export async function inspectStateMachine(
     }
   }
   const clock = readFsmClock(args.clock);
-  const rtl = queryRtl ? await extractFsmRtl(await queryRtl(operation), descriptor.width,
-    Object.fromEntries(labels), operation) : undefined;
+  const rtl = queryRtl ? await inspectFsmRtl(queryRtl, descriptor.width, Object.fromEntries(labels), operation) : undefined;
   for (const [bits, name] of Object.entries(rtl?.states ?? {})) {
     if (bits !== name && !labels.has(bits)) labels.set(bits, name);
   }

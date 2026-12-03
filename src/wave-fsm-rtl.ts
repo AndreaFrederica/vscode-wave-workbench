@@ -11,12 +11,23 @@ type Location = Assignment["location"];
 type Trace = Pick<VideTrace, "root" | "signals" | "assignments" | "scope" | "frontier">;
 type Guard = NonNullable<Assignment["guards"]>[number];
 type Condition = { text?: string; takenWhenTrue: boolean; source: Location };
+type RtlAction = { signal: string; source: Location; text?: string; value?: string; outputConnections: string[] };
 
-export type FsmRtlEvidence = Awaited<ReturnType<typeof extractFsmRtl>>;
-export type FsmRtlQuery = (operation: AbortSignal) => Promise<Trace>;
+export type FsmRtlEvidence = Awaited<ReturnType<typeof inspectFsmRtl>>;
+export type FsmRtlQuery = (operation: AbortSignal, direction: "drivers" | "loads") => Promise<Trace>;
+
+export async function inspectFsmRtl(query: FsmRtlQuery, width: number, labels: Record<string, string>, operation: AbortSignal) {
+  const drivers = await query(operation, "drivers");
+  const loads = await query(operation, "loads").catch(error => {
+    operation.throwIfAborted();
+    return { error: error instanceof Error ? error.message : String(error) };
+  });
+  const result = await extractFsmRtl(drivers, width, labels, operation, "error" in loads ? undefined : loads);
+  return { ...result, ...("error" in loads && { actionsError: loads.error }) };
+}
 
 export async function extractFsmRtl(
-  trace: Trace, width: number, labels: Record<string, string>, operation: AbortSignal,
+  trace: Trace, width: number, labels: Record<string, string>, operation: AbortSignal, loads?: Trace,
 ) {
   const declarations = new Map(trace.signals.map(signal => [signal.id, signal]));
   const root = declarations.get(trace.root);
@@ -93,6 +104,7 @@ export async function extractFsmRtl(
     conditions: Condition[];
     overriddenBy?: { conditions: Condition[]; source: Location }[];
     hold?: "explicit" | "implicit";
+    actions?: RtlAction[];
   }[] = [];
   const unresolved = new Set<Assignment>();
   const controls = new Set<string>();
@@ -221,6 +233,62 @@ export async function extractFsmRtl(
     }
   }
   operation.throwIfAborted();
+  const stateActions: Record<string, RtlAction[]> = {};
+  if (loads) {
+    const loadSignals = new Map(loads.signals.map(signal => [signal.id, signal]));
+    const loadRoot = loadSignals.get(loads.root);
+    const loadName = (id: number) => {
+      const signal = loadSignals.get(id);
+      return signal && [signal.instance, signal.name].filter(Boolean).join(".");
+    };
+    const edgeWriters = new Map(writers.map(writer => [JSON.stringify(writer.location), writer]));
+    const guardSite = (guard: Guard) => JSON.stringify([guard.location, guard.takenWhenTrue]);
+    for (const assignment of loads.assignments) {
+      operation.throwIfAborted();
+      const value = entireValue(assignment);
+      const target = loadSignals.get(assignment.targets[0]);
+      if (!value || !target || target.instance !== root.instance || target.id === loads.root ||
+          loadName(target.id) === (nextId === undefined ? undefined : fullName(nextId)) ||
+          !["continuous", "blocking", "nonblocking"].includes(assignment.kind) ||
+          !assignment.inputs.some(input => input.signal === loads.root && input.kind !== "trigger")) continue;
+      const guards = assignment.guards ?? [];
+      if (guards.some(guard => !guard.expression)) continue;
+      const outputConnections = [...new Set(loads.assignments.flatMap(link =>
+        link.kind === "port" && link.inputs.some(input => input.signal === target.id)
+          ? link.targets.map(loadName).filter((name): name is string => !!name) : []))];
+      const evidence = { signal: loadName(target.id)!, source: assignment.location,
+        text: await sourceText(assignment.location), outputConnections };
+      const sites = guards.map(guardSite);
+      const transitions = assignment.process && sites.length ? candidates.filter(candidate => {
+        if (candidate.hold || candidate.from === candidate.to) return false;
+        const writer = edgeWriters.get(JSON.stringify(candidate.source));
+        const edgeSites = writer?.guards?.map(guardSite) ?? [];
+        return writer?.process && process(writer) === process(assignment) && edgeSites.length === sites.length &&
+          edgeSites.every((site, index) => site === sites[index]);
+      }) : [];
+      if (transitions.length) {
+        for (const candidate of transitions) (candidate.actions ??= []).push(evidence);
+        continue;
+      }
+      if (assignment.kind === "nonblocking") continue;
+      const range = target.packedRange;
+      const targetWidth = range ? Math.abs(range[0] - range[1]) + 1 : undefined;
+      for (const [bits] of labelsByBits) {
+        const operand = (id: number): TraceOperand | undefined => {
+          if (id === loads.root) return { bits, width, range: loadRoot?.packedRange, signed: loadRoot?.signed };
+          const signal = loadSignals.get(id);
+          const constant = signal?.enumValue ?? signal?.instanceParameterValue ?? signal?.parameterValue ?? signal?.packageParameterValue;
+          return constant && { ...constant, width: constant.bits.length };
+        };
+        if (!guards.every(guard => {
+          const result = evaluateGuard(guard.expression!, operand);
+          return result !== undefined && (result === 1) === guard.takenWhenTrue;
+        })) continue;
+        const evaluated = evaluateTraceValue(value, targetWidth, operand)?.bits;
+        (stateActions[bits] ??= []).push({ ...evidence, ...(evaluated && { value: evaluated }) });
+      }
+    }
+  }
   return {
     scope: trace.scope,
     states: Object.fromEntries(labelsByBits),
@@ -229,6 +297,7 @@ export async function extractFsmRtl(
     triggers: [...triggers.values()],
     controls: [...controls],
     candidates,
+    stateActions,
     unresolved: [...unresolved].map(assignment => assignment.location),
   };
 }

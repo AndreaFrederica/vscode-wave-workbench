@@ -146,7 +146,7 @@ export function registerWaveCommands(
     traceContentionRange,
     showContentionSchematic,
     traceContext,
-    traceDrivers,
+    traceFsmRtl,
     clockDomains,
     decodeWindow,
     openVcsFailure,
@@ -190,7 +190,7 @@ export function registerWaveCommands(
       args: Record<string, unknown>,
       operation: AbortSignal,
     ) => Promise<unknown>;
-    traceDrivers: (viewer: Viewer, signal: string, operation: AbortSignal) => ReturnType<FsmRtlQuery>;
+    traceFsmRtl: (viewer: Viewer, signal: string, ...query: Parameters<FsmRtlQuery>) => ReturnType<FsmRtlQuery>;
     clockDomains: (
       viewer: Viewer,
       operation: AbortSignal,
@@ -3982,7 +3982,7 @@ export function registerWaveCommands(
         viewer.document.dirty = true;
       }
       if (!viewer.disposed) showStateGraph(vscode, viewer, result, report,
-        operation => traceDrivers(viewer, stateSignal, operation));
+        (operation, direction) => traceFsmRtl(viewer, stateSignal, operation, direction));
     },
     browseTransactionWindow: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, true),

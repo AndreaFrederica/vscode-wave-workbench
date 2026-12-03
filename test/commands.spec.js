@@ -2143,6 +2143,7 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
   const openedSource = [];
   const location = {uri: 'file:///fsm.sv', range: {start: {line: 6, character: 4}}};
   const override = {uri: location.uri, range: {start: {line: 7, character: 4}}};
+  const actionLocation = {uri: location.uri, range: {start: {line: 9, character: 4}}};
   let receive;
   let dispose;
   const inputs = ['Upcoming high', 'HIGH', 'tb.dut.rst_n', '2'];
@@ -2182,10 +2183,12 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
         return value;
       },
     }},
-      viewer, result, error => errors.push(String(error)), async () => ({
+      viewer, result, error => errors.push(String(error)), async (_operation, direction) => ({
         root: 0, scope: 'elaborated',
-        signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location}],
-        assignments: [
+        signals: [{id: 0, name: 'clk', instance: 'tb.dut', declaration: location},
+          {id: 2, name: 'ready', instance: 'tb.dut', packedRange: [0, 0]}],
+        assignments: direction === 'loads' ? [{kind: 'continuous', targets: [2], value: {op: 'signal', args: 0},
+          location: actionLocation, hasUnresolvedOperands: false, inputs: [{signal: 0, kind: 'data'}]}] : [
           {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: true}, '2000000'],
             location, process: location, linearWriteOrder: 1, hasUnresolvedOperands: false, inputs: []},
           {kind: 'nonblocking', targets: [0], delayedNonblockingValue: [{op: 'unsignedBit', args: false}, '2000000'],
@@ -2272,8 +2275,11 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     const lowToHigh = rtl.getByRole('listitem').filter({hasText: 'LOW → HIGH'});
     await lowToHigh.getByRole('button', {name: 'Open RTL', exact: true}).click();
     await lowToHigh.getByRole('button', {name: 'Open overriding write'}).click();
+    await expect(rtl.getByRole('heading', {name: 'RTL state actions'})).toBeVisible();
+    await rtl.getByRole('button', {name: 'Open action RTL'}).first().click();
     await expect.poll(() => openedSource).toEqual([
       {uri: location.uri, line: 6, character: 4}, {uri: override.uri, line: 7, character: 4},
+      {uri: actionLocation.uri, line: 9, character: 4},
     ]);
     expect(errors).toEqual([]);
   } finally {
