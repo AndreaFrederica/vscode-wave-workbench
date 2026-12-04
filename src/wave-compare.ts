@@ -1306,6 +1306,7 @@ type TimeWindow = { start: bigint; end: bigint };
 export type ComparisonMeasurements = {
   candidateCutoffFs?: bigint;
   referenceStartFs?: bigint;
+  pairedCycleStarts?: Map<number, number>;
   conditionWindows?: TimeWindow[];
   conditionHistoryGap?: boolean;
   strobeWindows?: TimeWindow[];
@@ -10746,6 +10747,10 @@ async function* planWaveformGroup(
       } : null)
       : { startFs: String(start - offset), endFs: String(end - offset) },
   }));
+  if (measurements?.pairedCycleStarts) {
+    for (const { index, sampleClocks, firstCycle, lastCycle } of windows)
+      if (sampleClocks && firstCycle <= lastCycle) measurements.pairedCycleStarts.set(index, firstCycle);
+  }
   const candidateRanges = ranges.flatMap(({ candidate }) => candidate ? [candidate] : []);
   const rephased = windows.some(window => window.sampleClocks !== clocks);
   const referenceCycles = rephased

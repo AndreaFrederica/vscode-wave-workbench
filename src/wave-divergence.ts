@@ -194,6 +194,8 @@ async function traceVhdlInputHistory(
       return key;
     });
     const nativeSeed = cycleWindow?.nativeSeed;
+    const nativeWindow = nativeSeed ? nativeSeed.row.window ?? 0 : undefined;
+    const pairedCycleStarts = nativeSeed ? new Map<number, number>() : undefined;
     const seedPair = pairs.length;
     if (nativeSeed) pairs.push(nativeSeed.pair);
     const { ignoreX, ignoreZ, stateMap } = options;
@@ -211,7 +213,7 @@ async function traceVhdlInputHistory(
     } : { startFs: String(start), endFs: String(time), candidateOffsetFs: String(offset) };
     const comparison = await compareWaveforms(sources.reference, sources.candidate, {
       pairs, ignoreX, ignoreZ, stateMap, ...alignment, digitalSampling: "stable",
-    }, operation, 10000);
+    }, operation, 10000, pairedCycleStarts && { samples: new Map(), pairedCycleStarts });
     if (!comparison.range || comparison.truncated ||
         (cycleWindow ? comparison.alignment.mode !== "cycle" || comparison.alignment.clockGap || comparison.alignment.clockHistoryTruncated :
           BigInt(comparison.range.endFs) !== time)) continue;
@@ -223,6 +225,7 @@ async function traceVhdlInputHistory(
       const referenceFs = seed.referenceSampleFs ?? seed.startFs;
       const candidateFs = seed.candidateSampleFs ?? seed.candidateStartFs;
       const matches = comparison.differences.filter(row => row.pair === seedPair &&
+        (row.window ?? 0) === nativeWindow &&
         (row.referenceSampleFs ?? row.startFs) === referenceFs &&
         row.candidateSampleFs === candidateFs &&
         row.endFsExclusive === seed.endFsExclusive &&
@@ -234,6 +237,7 @@ async function traceVhdlInputHistory(
     }
     const byPair = new Map<number, ComparisonDifference[]>();
     for (const difference of comparison.differences) {
+      if (nativeWindow !== undefined && (difference.window ?? 0) !== nativeWindow) continue;
       const rows = byPair.get(difference.pair) ?? [];
       rows.push(difference);
       byPair.set(difference.pair, rows);
@@ -257,7 +261,8 @@ async function traceVhdlInputHistory(
         input.history = {
           onset,
           throughFs: String(time),
-          startsAtWindowBoundary: onset.startFs === comparison.range.startFs ||
+          startsAtWindowBoundary: onset.startFs === cycleWindow.startFs ||
+            nativeWindow !== undefined && onset.cycle === pairedCycleStarts?.get(nativeWindow) ||
             previous >= 0 && rows[previous].cycle === onset.cycle! - 1 && BigInt(rows[previous].startFs) < start,
           sampling: "cycle",
           throughCycle: cycle,
@@ -878,7 +883,6 @@ export async function traceComparisonDivergence(
   const nativeCycle = cycles && result.nativeReport?.resolvedRule && seed.nativeCode === 510 &&
     pairOptions.trigger && !pairOptions.condition &&
     pairOptions.digitalSampling !== "ordered" && !alignment.clockGap &&
-    (pairOptions.timeWindows?.length ?? 1) === 1 &&
     "clock" in pairOptions.trigger.reference && "clock" in pairOptions.trigger.candidate;
   const cycleWindow = cycles && pairOptions.alignment && !pairOptions.trigger && !pairOptions.condition && seed.cycle !== undefined
     ? { ...referenceRange, cycle: seed.cycle }
