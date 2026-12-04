@@ -9,6 +9,8 @@
 #include "npi_fsdb.h"
 #include "npi_fsdb_trans.h"
 #include <algorithm>
+#include <cerrno>
+#include <cctype>
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
@@ -1426,6 +1428,145 @@ static bool packed_struct_leaves(npiHandle type, const std::string& object,
     return true;
 }
 
+struct ReleaseNpiHandle {
+    void operator()(void* handle) const { release_api(handle); }
+};
+using OwnedNpiHandle = std::unique_ptr<void, ReleaseNpiHandle>;
+
+static bool vhdl_name_equal(const std::string& left, const std::string& right) {
+    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(),
+        [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+}
+
+static bool vhdl_coordinate(const char*& cursor, int& result) {
+    if (*cursor != '-' && !std::isdigit(static_cast<unsigned char>(*cursor))) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long number = std::strtol(cursor, &end, 10);
+    if (end == cursor || errno == ERANGE || number < std::numeric_limits<int>::min() ||
+        number > std::numeric_limits<int>::max()) return false;
+    cursor = end;
+    result = static_cast<int>(number);
+    return true;
+}
+
+static bool vhdl_bound(npiHandle range, int relation, int& number) {
+    OwnedNpiHandle expression(handle_api(relation, range));
+    npiValue value = {};
+    value.format = npiIntVal;
+    if (!expression || !get_value || get_int(npiType, expression.get()) != npiVhIntLiteral ||
+        get_value(expression.get(), value, false) != 1) return false;
+    number = value.value.integer;
+    return true;
+}
+
+static OwnedNpiHandle vhdl_field(npiHandle record, const std::string& field) {
+    OwnedNpiHandle result;
+    if (auto iterator = iterate_api(npiVhElemDecl, record)) {
+        while (OwnedNpiHandle member{scan_api(iterator)}) {
+            if (vhdl_name_equal(property(npiName, member.get()), field)) result = std::move(member);
+        }
+    }
+    return result;
+}
+
+static bool vhdl_array_selection(npiHandle type, const char*& cursor, bool& slice) {
+    auto iterator = iterate_api(npiVhConstraint, type);
+    if (!iterator) return false;
+    bool valid = true;
+    bool found = false;
+    while (OwnedNpiHandle bounds{scan_api(iterator)}) {
+        int left, right, first, last;
+        const int direction = get_int(npiVhDirType, bounds.get());
+        found = true;
+        if (!valid || slice || *cursor != '[' ||
+            !vhdl_bound(bounds.get(), npiVhLeftRange, left) ||
+            !vhdl_bound(bounds.get(), npiVhRightRange, right) ||
+            (direction != npiVhToDir && direction != npiVhDowntoDir) ||
+            (direction == npiVhToDir ? left > right : left < right)) {
+            valid = false;
+            continue;
+        }
+        ++cursor;
+        if (!vhdl_coordinate(cursor, first)) {
+            valid = false;
+            continue;
+        }
+        if (*cursor == ':') {
+            slice = true;
+            ++cursor;
+            if (!vhdl_coordinate(cursor, last)) {
+                valid = false;
+                continue;
+            }
+        } else {
+            last = first;
+        }
+        const auto extent = std::minmax(left, right);
+        if (*cursor != ']' || std::min(first, last) < extent.first ||
+            std::max(first, last) > extent.second ||
+            (slice && (direction == npiVhToDir ? first > last : first < last))) {
+            valid = false;
+            continue;
+        }
+        ++cursor;
+    }
+    return valid && found;
+}
+
+// NPI's lookup may collapse a VHDL selection to its base signal. Follow the
+// declared type and verify each FSDB field, index and range before returning it.
+static bool emit_vhdl_member(npiHandle signal, const std::string& path, size_t root_length,
+                             LocationCB callback, void* user) {
+    const char* cursor = path.c_str() + root_length;
+    OwnedNpiHandle type(handle_api(npiVhType, signal));
+    OwnedNpiHandle field;
+    for (int depth = 0; *cursor && depth < 64; ++depth) {
+        if (!type) return false;
+        const auto code = get_int(npiType, type.get());
+        if (*cursor == '.') {
+            const char* start = ++cursor;
+            while (*cursor && *cursor != '.' && *cursor != '[') ++cursor;
+            if (start == cursor) return false;
+            if (code != npiVhRecordTypeDecl) {
+                type.reset(handle_api(npiVhBaseType, type.get()));
+                if (!type || get_int(npiType, type.get()) != npiVhRecordTypeDecl) return false;
+            }
+            field = vhdl_field(type.get(), std::string(start, cursor));
+            if (!field) return false;
+            if (*cursor) type.reset(handle_api(npiVhType, field.get()));
+        } else if (*cursor == '[') {
+            bool slice = false;
+            if (!vhdl_array_selection(type.get(), cursor, slice)) return false;
+            if (slice && *cursor) return false;
+            if (*cursor) {
+                auto element = handle_api(npiVhElemType, type.get());
+                if (!element) {
+                    OwnedNpiHandle base(handle_api(npiVhBaseType, type.get()));
+                    if (base) element = handle_api(npiVhElemType, base.get());
+                }
+                type.reset(element);
+            }
+        } else {
+            return false;
+        }
+    }
+    if (*cursor) return false;
+    auto declaration = field ? field.get() : signal;
+    const auto file = property(npiFile, declaration);
+    const int line = get_int(npiLineNo, declaration);
+    if (file.empty() || line < 1) return false;
+    const auto root = property(npiFullName, signal);
+    const auto instance = root.substr(0, root.rfind('.'));
+    OwnedNpiHandle owner(by_name(instance.c_str(), nullptr));
+    const auto entity = owner ? property(npiVhEntityName, owner.get()) : "";
+    const auto architecture = owner ? property(npiVhArchFile, owner.get()) : "";
+    const int first_line = owner ? get_int(npiVhArchLineNo, owner.get()) : 0;
+    callback(user, path.c_str(), field ? "npiVhElemDecl" : "npiVhSig", file.c_str(), line,
+             entity.c_str(), architecture.c_str(), first_line, instance.c_str(), nullptr, nullptr, nullptr);
+    return true;
+}
+
 extern "C" {
 const char* wave_kdb_error() { return error_text.c_str(); }
 int wave_fsdb_object_signals(const char* home, const char* path, const char* logs, ObjectSignalCB emit, void* user) {
@@ -1611,9 +1752,28 @@ int wave_kdb_load(const char* home, const char* dbdir) {
 }
 int wave_kdb_resolve(const char* fullname, LocationCB cb, void* user) {
     if(!initialized){error_text="No KDB attached";return 0;}
-    auto h=by_name(fullname,nullptr);
-    if(!h){error_text=std::string("KDB object not found: ")+fullname;return 0;}
-    emit(h,cb,user);release_api(h);fflush(stdout);return 1;
+    OwnedNpiHandle object(by_name(fullname, nullptr));
+    const std::string path(fullname);
+    if (object && (get_int(npiType, object.get()) != npiVhSig ||
+                   vhdl_name_equal(property(npiFullName, object.get()), path))) {
+        emit(object.get(), cb, user);
+        fflush(stdout);
+        return 1;
+    }
+    for (size_t boundary = path.find_last_of(".["); boundary != std::string::npos && boundary > 0;
+         boundary = path.find_last_of(".[", boundary - 1)) {
+        const auto prefix = path.substr(0, boundary);
+        OwnedNpiHandle signal(by_name(prefix.c_str(), nullptr));
+        if (!signal || get_int(npiType, signal.get()) != npiVhSig ||
+            !vhdl_name_equal(property(npiFullName, signal.get()), prefix)) continue;
+        if (emit_vhdl_member(signal.get(), path, boundary, cb, user)) {
+            fflush(stdout);
+            return 1;
+        }
+        break;
+    }
+    error_text = "KDB object not found: " + path;
+    return 0;
 }
 int wave_kdb_packed_struct(const char* fullname, void (*cb)(void*, const char*, int), void* user) {
     if (!initialized) return 0;

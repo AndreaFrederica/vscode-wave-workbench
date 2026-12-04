@@ -938,3 +938,31 @@ test('VCS KDB module schematic keeps array ports, slices, constants and hierarch
   assert.deepEqual(detail.nodes.filter((node) => node.kind === 'port')
     .map(({label, direction}) => [label, direction]), [['en', 'input'], ['i', 'input'], ['o', 'output']]);
 });
+
+test("Verdi NPI KDB resolves VHDL field declarations and validates each array coordinate", {
+  skip: independent || !process.env.WAVE_TEST_VHDL_MEMBERS_KDB,
+}, async (t) => {
+  const session = new KdbSession(process.env.WAVE_WORKBENCH_VERDI_BACKEND || binary, process.env.VERDI_HOME);
+  t.after(() => session.dispose());
+  await session.open(process.env.WAVE_TEST_VHDL_MEMBERS_KDB);
+  const scope = "logic_tb.dut.";
+  for (const [suffix, declaration] of [
+    ["ROWS[-1].FLAG", /flag : std_logic/],
+    ["ROWS[-2].PAYLOAD[2:0]", /payload : std_logic_vector/],
+    ["MATRIX[0][-2].PAYLOAD[2:0]", /payload : std_logic_vector/],
+    ["matrix[1][-1].flag", /flag : std_logic/],
+  ]) {
+    const member = await session.resolve(scope + suffix);
+    assert.equal(member.fullname, scope + suffix);
+    assert.equal(member.kind, "npiVhElemDecl");
+    assert.equal(member.instance, "logic_tb.dut");
+    assert.equal(member.module.toLowerCase(), "vhdl_leaf");
+    assert.match(fs.readFileSync(member.file, "utf8").split("\n")[member.line - 1], declaration);
+  }
+  for (const suffix of [
+    "ROWS[-3].FLAG", "ROWS[-2].ABSENT", "MATRIX[0].FLAG", "MATRIX[0][-3].FLAG",
+    "MATRIX[0][-2].PAYLOAD[-1]", "MATRIX[0][-2].PAYLOAD[0:2]",
+  ]) {
+    await assert.rejects(session.resolve(scope + suffix), /KDB object not found/);
+  }
+});

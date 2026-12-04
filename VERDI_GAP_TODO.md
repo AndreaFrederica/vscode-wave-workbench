@@ -10949,6 +10949,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建和类型检查通过。Node 357 项通过、0 项失败、737 项按夹具配置跳过，包含两种后端的同刻毛刺、OpenTitan/Nova TL-UL 和 OpenTitan 跨工作树归类。日志见同目录的 `regression.log`。
 - [ ] **KDB 上游追踪。** 用 `-kdb` 分析并展开批次 1294 的真实 VCS MX 夹具。附加 KDB 成功，Verdi NPI 可定位 `logic_tb.dut.RECS` 的 VHDL 声明，当前桥接用 FSDB 叶路径查找三种成员时未匹配到对象。实测 `RECS(3).TAG` 返回的是整个数组声明，逐叶驱动源仍需验证。证据见 `/tmp/ww-ncompare-vhdl-1294.ryyyKi/kdb-full` 的 `kdb-objects.json` 和 `headless-kdb-trace.json`。
 
+### 长期对齐批次 1296
+
+- [x] **VHDL 成员源码导航。** Verdi NPI 把部分复合路径归并到信号声明。KDB 桥接沿已展开类型逐级解析 FSDB 字段名、数组下标及向量范围。字段路径定位到记录类型中的实际字段，保留完整波形路径。字段不存在、下标越界或范围方向与声明不符时，返回查找失败。
+- [x] **真实 VCS MX 验收。** 用原有记录数组和新增的负下标、升降序混合二维数组实测。VS Code 从 Verdi `.nce` 的基准源码按钮选择 `RECS[3].DATA[0:8]`，打开 `leaf.vhd` 的字段声明。SDK 构建、成员定位用例和集中回归通过。集中回归 357 项通过、0 项失败、737 项跳过，成员定位用例单独通过。证据见 `/tmp/ww-vhdl-kdb-1296.G3miHd` 的 `locations.json`、`desktop-evidence.json`、`members-test.log` 和 `regression.log`。
+- [ ] **VHDL 逐叶驱动源。** 同一 KDB 的 NPI netlist 查询仍将 `RECS[3].TAG` 和 `RECS[2].TAG` 返回为同一个聚合节点。语言模型能枚举整对象赋值，但逐字段的顺序赋值目标在实测夹具中返回 `npiNIY`。现有上游追踪仍缺少逐叶驱动证据。详见同目录的 `drivers.log`、`selected.log` 和 `current-trace.json`。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
