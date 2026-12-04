@@ -11703,6 +11703,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** TypeScript 类型检查、构建通过，既有 Node 回归保持通过。
 - [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树、覆盖优先级可视化和更多离线属性仍需桌面对照。
 
+### 长期对齐批次 1400
+
+- [x] **Factory 覆盖解析摘要。** 离线 Factory View 现在按已核对的时间、实例表达式和录波段规则，为每条设置或创建记录显示关联记录数、覆盖范围、排序依据和当前解析结果。创建记录标出是否存在首选覆盖，设置记录标出是否被已有创建解析为首选规则。支持按首选状态和关联记录数排序。
+- [x] **Analyzer 完整操作返回。** `wave_assertion_summary` 在唯一关联的 Verdi Analyzer 报告中保留全部原生操作，同时继续提供局部变量和命名 sequence 分组。层级引用、注解值、原生 tick、声明位置和位索引现在可由 MCP 直接核查，成功 attempt 若原版导出只含顶层操作则仍按原生内容返回。
+- [x] **定向验证。** POSIX Factory 夹具核对首选覆盖和范围摘要。Analyzer 临时报告核对完整操作列表。TypeScript 类型检查、构建和两项定向 Node 测试通过。
+- [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树布局、更多优先级 tie-break 及成功 Analyzer attempt 的原生局部值仍需真实夹具继续核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

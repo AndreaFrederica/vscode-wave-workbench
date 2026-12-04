@@ -1061,6 +1061,51 @@ export function preferredRecordedUvmFactoryOverride(
   return matches[0];
 }
 
+export type RecordedUvmFactoryResolution = {
+  related: number;
+  scopes: RecordedUvmFactoryRelation["scope"][];
+  orders: RecordedUvmFactoryRelation["order"][];
+  preferred: boolean;
+  unsupported: number;
+};
+
+/**
+ * Summarize the recorded override candidates using the same time, instance,
+ * and segment rules as the Factory View relation browser.
+ */
+export function recordedUvmFactoryResolution(
+  selected: VerificationEvent,
+  events: readonly VerificationEvent[],
+): RecordedUvmFactoryResolution | undefined {
+  if (!selected.uvmFactory) return;
+  const candidates = events.filter(event => event.uvmFactory && event.path === selected.path);
+  const related: { relation: RecordedUvmFactoryRelation; event: VerificationEvent }[] = [];
+  let unsupported = 0;
+  for (const candidate of candidates) {
+    const relation = recordedUvmFactoryRelation(selected, candidate);
+    if (!relation) continue;
+    if (relation.scope === "unsupported") {
+      unsupported++;
+      continue;
+    }
+    related.push({ relation, event: candidate });
+  }
+  const scopes = [...new Set(related.map(({ relation }) => relation.scope))];
+  const orders = [...new Set(related.map(({ relation }) => relation.order))];
+  const preferred = selected.uvmFactory.action === "create"
+    ? preferredRecordedUvmFactoryOverride(selected, candidates)?.candidate
+    : undefined;
+  const preferredFor = selected.uvmFactory.action === "set" && related.some(({ event }) =>
+    event.uvmFactory?.action === "create" && preferredRecordedUvmFactoryOverride(event, candidates)?.candidate.record === selected.record);
+  return {
+    related: related.length,
+    scopes,
+    orders,
+    preferred: selected.uvmFactory.action === "create" ? preferred !== undefined : preferredFor,
+    unsupported,
+  };
+}
+
 export interface UvmFactorySnapshot {
   registeredTypeCount?: number;
   namedTypes: string[];

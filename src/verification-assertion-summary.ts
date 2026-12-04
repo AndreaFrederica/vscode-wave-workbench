@@ -236,6 +236,7 @@ export async function assertionSummaryTool(
           nativeAnalysis: {
             localValues: nativeOperations.filter(row => row.local),
             sequences: nativeOperations.filter(row => row.declaration === "sequence"),
+            operations: nativeOperations,
           },
         }),
       };

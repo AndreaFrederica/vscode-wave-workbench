@@ -6083,6 +6083,8 @@ test("Verdi annotations must identify the exact FSDB and attempt requested", asy
     const summary = await browse();
     assert.equal(summary.analyzerReport.status, "associated");
     assert.equal(summary.attempts[0].nativeAnalysis.sequences[0].expression, "s");
+    assert.equal(summary.attempts[0].nativeAnalysis.operations.length, 2);
+    assert.equal(summary.attempts[0].nativeAnalysis.operations.find(operation => operation.expression === "s").declaration, "sequence");
     assert.equal(summary.attempts[1].nativeAnalysis, undefined);
     assert.equal((await browse("pass")).analyzerReport.status, "filtered");
     attempts.push({ path: "top.check", status: "success", start: "1", end: "5" });

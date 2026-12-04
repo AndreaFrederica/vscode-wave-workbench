@@ -28,7 +28,7 @@ import {
 import {
   activeUvmObjections, hasOrderedUvmObjectionLifecycle, uvmComponentCreationStream, uvmComponentObjectIdStream,
   compareUvmSequences, preferredRecordedUvmFactoryOverride, recordedUvmClassSourceLocations,
-  recordedUvmFactoryRelation, recordedUvmSequenceRows, relatedRecordedUvmFactory, uvmHistoryStream,
+  recordedUvmFactoryRelation, recordedUvmFactoryResolution, recordedUvmSequenceRows, relatedRecordedUvmFactory, uvmHistoryStream,
   uvmSequenceSortColumns, type RecordedUvmCompilationUnit,
   uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
 } from "./verification-uvm-history";
@@ -451,10 +451,19 @@ export function registerWaveCommands(
       const attributes = new Map(Object.entries(event.attributes ?? {}));
       const sequence = event.uvmSequence;
       if (event.uvmFactory) {
+        const resolution = recordedUvmFactoryResolution(event, events);
         attributes.set("Action", event.uvmFactory.action === "set" ? "SET" : "CREATE");
         attributes.set("Original Type", event.uvmFactory.originalType);
         attributes.set("Override Type", event.uvmFactory.overrideType);
         attributes.set("Instance", event.uvmFactory.instance || "<global>");
+        if (resolution) {
+          attributes.set("Related Records", resolution.related);
+          attributes.set("Override Scope", resolution.scopes.join(", ") || "none");
+          attributes.set("Ordering", resolution.orders.join(", ") || "none");
+          attributes.set("Priority", resolution.preferred ? "preferred" : "candidate");
+          if (resolution.unsupported)
+            attributes.set("Unsupported Patterns", resolution.unsupported);
+        }
       }
       if (sequence) {
         if (event.message) attributes.set("Name", event.message);
@@ -505,7 +514,7 @@ export function registerWaveCommands(
       };
     });
     let rows = makeRows();
-    const sortFactoryRows = (column: "Action" | "Original Type" | "Override Type" | "Instance" | "Time", descending: boolean) => {
+    const sortFactoryRows = (column: "Action" | "Original Type" | "Override Type" | "Instance" | "Priority" | "Related Records" | "Time", descending: boolean) => {
       const value = (event: VerificationEvent): string | bigint | undefined => {
         const factory = event.uvmFactory;
         if (column === "Time")
@@ -514,6 +523,8 @@ export function registerWaveCommands(
         if (column === "Action") return factory.action;
         if (column === "Original Type") return factory.originalType;
         if (column === "Override Type") return factory.overrideType;
+        if (column === "Priority") return recordedUvmFactoryResolution(event, events)?.preferred ? "preferred" : "candidate";
+        if (column === "Related Records") return BigInt(recordedUvmFactoryResolution(event, events)?.related ?? 0);
         return factory.instance;
       };
       rows.sort((left, right) => {
@@ -632,14 +643,14 @@ export function registerWaveCommands(
       }
       if (choice === sortFactory) {
         const selectedColumn = await vscode.window.showQuickPick([
-          "Action", "Original Type", "Override Type", "Instance", "Time",
+          "Action", "Original Type", "Override Type", "Instance", "Priority", "Related Records", "Time",
         ], { title: "Sort factory records" });
         if (!selectedColumn || viewer.disposed) continue;
         const direction = await vscode.window.showQuickPick(["Ascending", "Descending"], {
           title: "Sort by " + selectedColumn,
         });
         if (direction === undefined || viewer.disposed) continue;
-        sortFactoryRows(selectedColumn as "Action" | "Original Type" | "Override Type" | "Instance" | "Time",
+        sortFactoryRows(selectedColumn as "Action" | "Original Type" | "Override Type" | "Instance" | "Priority" | "Related Records" | "Time",
           direction === "Descending");
         continue;
       }

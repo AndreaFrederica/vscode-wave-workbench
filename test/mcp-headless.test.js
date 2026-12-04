@@ -11150,7 +11150,7 @@ test("native UVM factory history confines override matches to the recorded insta
 });
 
 test("UVM factory instance matching supports POSIX character classes and ranges", () => {
-  const { recordedUvmFactoryRelation, relatedRecordedUvmFactory } = require("../dist/verification-uvm-history");
+  const { recordedUvmFactoryRelation, recordedUvmFactoryResolution, relatedRecordedUvmFactory } = require("../dist/verification-uvm-history");
   const event = (action, instance) => ({ path: "factory", record: action === "set" ? 1 : 2,
     attributes: {}, uvmFactory: { action, originalType: "payload", overrideType: "general_payload", instance },
     nativeTime: { start: "1", scaleFs: "1" }, nativeTransaction: { id: String(action === "set" ? 1 : 2), segment: { index: 1, path: "factory.fsdb", nativeId: String(action === "set" ? 1 : 2) } } });
@@ -11162,6 +11162,11 @@ test("UVM factory instance matching supports POSIX character classes and ranges"
   }
   const unsupported = recordedUvmFactoryRelation(event("set", "uvm_test_top.{other,exact}"), creation);
   assert.equal(unsupported.scope, "unsupported");
+  const set = event("set", "uvm_test_top.[[:lower:]]ther");
+  const resolution = recordedUvmFactoryResolution(creation, [set, creation]);
+  assert.deepEqual(resolution, {
+    related: 1, scopes: ["glob"], orders: ["time"], preferred: true, unsupported: 0,
+  });
 });
 
 test("a complete UVM factory report preserves printed names and both override routes", {
