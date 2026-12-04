@@ -23,6 +23,7 @@ type ReadOptions = {
   kind?: VerificationEvent["kind"];
   backend?: VerificationBackend;
   assertionQuery?: BackendProtocol["fsdbAssertions"]["args"]["assertionQuery"];
+  assertionWindow?: BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"];
   replayAssertion?: { path: string; startFs: string; endFs: string };
   assertionRecord?: number;
   assertionRecords?: readonly number[];
@@ -312,13 +313,13 @@ export async function readVerificationEvents(
     throw Error("Select the simulator assertion stage log.");
   if (selected !== undefined &&
       (!Number.isSafeInteger(selected) || selected < 1 || options.kind !== "assertion" ||
-       options.assertionQuery || options.replayAssertion))
+       options.assertionQuery || options.assertionWindow || options.replayAssertion))
     throw Error("Specify a positive assertion record number.");
   if (/\.fsdb$/i.test(filename))
     return readFsdbVerification(filename, options, operation);
   if (options.transactionQuery)
     throw Error("Native transaction queries require an FSDB file.");
-  if (options.assertionQuery)
+  if (options.assertionQuery || options.assertionWindow)
     throw Error("An assertion path and start-time query requires an FSDB file.");
   const scaleFs = options.scale
     ? femtosecondsPerTick(options.scale)
@@ -595,13 +596,15 @@ async function readFsdbVerification(
   const createBackend = options.backend;
   const transactionQuery = options.transactionQuery;
   const assertionQuery = options.assertionQuery;
+  const assertionWindow = options.assertionWindow;
   const assertionRecords = options.assertionRecords;
   if (transactionQuery && options.kind && options.kind !== "transaction")
     throw Error("FSDB stream, time and ID queries apply to transactions.");
-  if (assertionQuery && (transactionQuery || (options.kind && options.kind !== "assertion")))
+  if ((assertionQuery || assertionWindow) && (transactionQuery || (options.kind && options.kind !== "assertion")))
     throw Error("FSDB assertion path and start-time filters apply to assertions.");
+  if (assertionQuery && assertionWindow) throw Error("Choose one FSDB assertion filter.");
   if (assertionRecords !== undefined &&
-      (options.kind !== "assertion" || assertionQuery || transactionQuery || options.assertionRecord !== undefined ||
+      (options.kind !== "assertion" || assertionQuery || assertionWindow || transactionQuery || options.assertionRecord !== undefined ||
        !assertionRecords.length || assertionRecords.length > 1000 ||
        assertionRecords.some((record, index) => !Number.isSafeInteger(record) ||
          record < 1 || (index > 0 && record <= assertionRecords[index - 1]))))
@@ -622,6 +625,7 @@ async function readFsdbVerification(
         ...(retainedBackend && { keepAssertionCursor: true }),
         ...(records !== undefined && { assertionRecords: records }),
         ...(method === "fsdbAssertions" && assertionQuery && { assertionQuery }),
+        ...(method === "fsdbAssertions" && assertionWindow && { assertionWindow }),
         ...(method === "fsdbTransactions" &&
           transactionQuery && {
             transactionQuery: {
@@ -701,7 +705,8 @@ async function readFsdbVerification(
   ]);
   const readAssertions = async () => {
     const selected = options.assertionRecord;
-    const paged = (options.failuresOnly || selected !== undefined || assertionRecords !== undefined) && !assertionQuery;
+    const paged = (options.failuresOnly || selected !== undefined || assertionRecords !== undefined) &&
+      !assertionQuery && !assertionWindow;
     const snapshot = paged ? await stat(filename, { bigint: true }) : undefined;
     operation.throwIfAborted();
     let backend: Backend | undefined;
@@ -719,6 +724,8 @@ async function readFsdbVerification(
       let page = direct ?? await query("fsdbAssertions", undefined, backend);
       const scale = page.scale;
       const sourceScale = scaleFor(scale);
+      const first = assertionWindow?.firstStartFs === undefined ? undefined : BigInt(assertionWindow.firstStartFs);
+      const lastStart = assertionWindow?.lastStartFs === undefined ? undefined : BigInt(assertionWindow.lastStartFs);
       const events: VerificationEvent[] = [];
       let record = direct?.recordOffset ?? 0;
       const selectedRecords = assertionRecords && new Set(assertionRecords);
@@ -726,12 +733,24 @@ async function readFsdbVerification(
       let finalized = true;
       let unreadable = 0;
       for (;;) {
+        const records = page.windowApplied ? page.recordNumbers : returned;
+        if (page.windowApplied && (!records || records.length !== page.attempts.length ||
+            records.some((value, index) => !Number.isSafeInteger(value) || value < 1 || (index > 0 && records[index - 1] >= value))))
+          throw Error("The FSDB reader returned invalid assertion window record numbers.");
         finalized &&= page.finalized;
         unreadable = Math.max(unreadable, page.unreadable);
         for (const [index, attempt] of page.attempts.entries()) {
-          record = returned?.[index] ?? record + 1;
+          record = records?.[index] ?? record + 1;
           if (selected !== undefined && record !== selected) continue;
           if (selectedRecords && !selectedRecords.has(record)) continue;
+          if (assertionWindow) {
+            const start = BigInt(attempt.start) * sourceScale;
+            if ((assertionWindow.paths?.length && !assertionWindow.paths.includes(attempt.path)) ||
+                (first !== undefined && start < first) || (lastStart !== undefined && start > lastStart)) {
+              if (page.windowApplied) throw Error("The FSDB reader returned an assertion outside the requested window.");
+              continue;
+            }
+          }
           const result = outcomes.get(attempt.status);
           if (!result) unknown++;
           const time = timing(attempt.start, attempt.end, sourceScale);
@@ -764,8 +783,8 @@ async function readFsdbVerification(
         if (fields.some(field => snapshot[field] !== latest[field]))
           throw Error("The FSDB changed while reading its assertion pages.");
       }
-      const { truncated, queryApplied, visited } = page;
-      return { events, scale, truncated, queryApplied, visited, finalized, unreadable };
+      const { truncated, queryApplied, windowApplied, visited } = page;
+      return { events, scale, truncated, queryApplied, windowApplied, visited, finalized, unreadable };
     } finally {
       backend?.dispose();
     }
@@ -774,7 +793,7 @@ async function readFsdbVerification(
     !transactionQuery && (!options.kind || options.kind === "assertion")
       ? readAssertions()
       : undefined,
-    !assertionQuery && (!options.kind || options.kind === "transaction")
+    !assertionQuery && !assertionWindow && (!options.kind || options.kind === "transaction")
       ? readTransactions()
       : undefined,
   ]);
@@ -879,6 +898,7 @@ async function readFsdbVerification(
       ...(transactions && { visitedTransactions: transactions.visited }),
       ...(transactions?.indexUsed && { transactionIndexUsed: true }),
       ...(assertions?.queryApplied && { assertionQuery, visitedAssertions: assertions.visited }),
+      ...(assertions?.windowApplied && { assertionWindow, visitedAssertions: assertions.visited }),
       scaleFs: String(sourceScale),
       complete:
         finalized &&

@@ -6111,6 +6111,30 @@ test("a saved assertion comparison maps hierarchy before pairing unique displace
   await assert.rejects(run(), /Several candidate assertions map/);
 });
 
+test("assertion windows preserve original record numbers and legacy truncation", async () => {
+  const assertionWindow = { paths: ["top.selected"], firstStartFs: "3000000", lastStartFs: "3000000" };
+  const selected = { path: "top.selected", start: "3", end: "5", status: "failure" };
+  const other = { ...selected, path: "top.other" };
+  const read = response => readVerificationEvents("recording.fsdb", {
+    kind: "assertion", assertionWindow, limit: 1,
+    backend: () => ({
+      request: async (_method, args) => {
+        assert.deepEqual(args.assertionWindow, assertionWindow);
+        return { scale: "1ns", finalized: true, unreadable: 0, ...response };
+      },
+      dispose() {},
+    }),
+  }, operation());
+  const native = await read({ attempts: [selected], windowApplied: true, recordNumbers: [11_004] });
+  assert.equal(native.events[0].record, 11_004);
+  assert.equal(native.coverage.complete, true);
+  assert.deepEqual(native.coverage.assertionWindow, assertionWindow);
+  const old = await read({ attempts: [other], truncated: true });
+  assert.deepEqual(old.events, []);
+  assert.equal(old.coverage.complete, false);
+  await assert.rejects(read({ attempts: [other], windowApplied: true, recordNumbers: [11_004] }), /outside the requested window/);
+});
+
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {
   const operations = parseVerdiAssertionOperations([
     "check/*0*/: assert property(p/*0*//*5*/);",

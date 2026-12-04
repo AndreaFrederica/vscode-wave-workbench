@@ -11192,6 +11192,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 }
 ```
 
+### 长期对齐批次 1329
+
+- [x] **断言属性和起点窗口。** FSDB SDK 后端在返回条数上限前筛选属性路径及闭区间起点，并保留全库记录号。断言比较工程和 MCP 支持 `startFs`、`endFs`，待测侧按配置的时移换算窗口。指定属性的断言汇总也使用此查询。旧版后端在全库读取被截断时仍标为不完整。
+- [x] **真实 VCS、Verdi SDK 和桌面对照。** 候选 FSDB 的 `top.late_check` 是全库第 11,004 条记录。用 `limit: 1` 及其 22,001 ns 起点查询得到唯一目标，桌面点击后到达 22,003 ns。另用批次 1328 的原版 `assertEval` 录波核对路径重映射、时移与闭区间边界。证据见 `/tmp/ww-assertion-window-1329.GCgf7W` 的 `native.jsonl`、`mcp.jsonl`、`mapped.jsonl` 和 `desktop-window-evidence.json`。
+- [x] **集中回归。** 用 GCC Toolset 14 和 GNU ld 重建 Verdi SDK 后端。构建、类型检查和空白检查通过。Node 366 项通过、0 项失败、736 项按夹具配置跳过。
+- [ ] **查询性能边界。** 当前后端按原顺序遍历，以保留全库记录号。超大断言库的索引和窗口跳读仍待核查。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

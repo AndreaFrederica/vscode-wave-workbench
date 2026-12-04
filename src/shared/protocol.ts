@@ -408,6 +408,7 @@ export interface BackendProtocol {
     args: {
       path: string; limit?: number; offset?: number; keepAssertionCursor?: boolean;
       assertionQuery?: { path: string; startFs: string };
+      assertionWindow?: { paths?: string[]; firstStartFs?: string; lastStartFs?: string };
       assertionRecords?: readonly number[];
     };
     result: {
@@ -416,6 +417,7 @@ export interface BackendProtocol {
       truncated: boolean;
       finalized: boolean;
       queryApplied?: boolean;
+      windowApplied?: boolean;
       visited?: number;
       nextOffset?: number | null;
       cursorRetained?: boolean;

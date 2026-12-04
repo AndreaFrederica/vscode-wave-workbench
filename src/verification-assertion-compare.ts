@@ -74,7 +74,7 @@ export async function compareAssertionRecordings(
       throw Error("Select both FSDB assertion recordings.");
     return resolve(workspace, value);
   };
-  const { property, candidateOffsetFs = "0", startToleranceFs = "0", limit = 10000 } = args;
+  const { property, candidateOffsetFs = "0", startToleranceFs = "0", startFs, endFs, limit = 10000 } = args;
   if (property !== undefined && !validPath(property))
     throw Error("Choose a valid assertion property path.");
   if (typeof candidateOffsetFs !== "string" || !/^-?\d{1,30}$/.test(candidateOffsetFs))
@@ -83,11 +83,34 @@ export async function compareAssertionRecordings(
   if (typeof startToleranceFs !== "string" || !/^\d{1,30}$/.test(startToleranceFs))
     throw Error("Specify the nonnegative assertion start tolerance in femtoseconds.");
   const tolerance = BigInt(startToleranceFs);
+  const bound = (value: unknown) => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || !/^-?\d{1,30}$/.test(value))
+      throw Error("Specify assertion comparison bounds in femtoseconds.");
+    return BigInt(value);
+  };
+  const first = bound(startFs);
+  const last = bound(endFs);
+  if (first !== undefined && last !== undefined && first > last)
+    throw Error("Assertion comparison start follows its end.");
   const scopePairs = assertionScopePairs(args.scopePairs);
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10000)
     throw Error("Choose an assertion recording limit between 1 and 10000.");
-  const [reference, candidate] = await Promise.all(sides.map(side =>
-    readVerificationEvents(inputPath(side), { kind: "assertion", backend, limit }, operation)));
+  const [reference, candidate] = await Promise.all(sides.map(side => {
+    const shift = side === "candidate" ? candidateShift : 0n;
+    const mapping = side === "candidate" && typeof property === "string" &&
+      scopePairs.find(pair => within(property, pair.reference));
+    // Include the unchanged path to detect collisions with the mapped input.
+    const paths = typeof property !== "string" ? undefined : [...new Set([
+      property, ...(mapping ? [mapping.candidate + property.slice(mapping.reference.length)] : []),
+    ])];
+    const assertionWindow = paths || first !== undefined || last !== undefined ? {
+      paths,
+      firstStartFs: first === undefined ? undefined : String(first - shift),
+      lastStartFs: last === undefined ? undefined : String(last - shift),
+    } : undefined;
+    return readVerificationEvents(inputPath(side), { kind: "assertion", backend, limit, assertionWindow }, operation);
+  }));
   const runs = { reference, candidate };
   const groups = new Map<string, AttemptPair & Pick<Difference, "path" | "startFs">>();
   function index(side: Side) {
@@ -196,5 +219,6 @@ export async function compareAssertionRecordings(
   }
   differences.sort(byStart);
   return { reference: referenceInfo, candidate: candidateInfo, project, candidateOffsetFs, startToleranceFs, scopePairs,
+    window: first === undefined && last === undefined ? undefined : { startFs: first?.toString(), endFs: last?.toString() },
     complete, matched, firstDifference: differences[0] ?? null, differences };
 }

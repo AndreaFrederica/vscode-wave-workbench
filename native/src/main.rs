@@ -1290,6 +1290,9 @@ struct Request {
     #[serde(rename = "assertionQuery")]
     assertion_query: Option<fsdb_assertions::AssertionQuery>,
     #[cfg(fsdb)]
+    #[serde(rename = "assertionWindow")]
+    assertion_window: Option<fsdb_assertions::AssertionWindowQuery>,
+    #[cfg(fsdb)]
     #[serde(rename = "assertionRecords")]
     assertion_records: Option<Vec<u64>>,
     #[cfg(fsdb)]
@@ -1341,6 +1344,7 @@ fn run(
             r.limit.unwrap_or(10000),
             r.offset.unwrap_or(0),
             r.assertion_query,
+            r.assertion_window,
             r.assertion_records,
             r.keep_assertion_cursor.unwrap_or(false),
         ),

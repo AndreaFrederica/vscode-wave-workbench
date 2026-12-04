@@ -513,6 +513,8 @@ export const toolDefinitions = [
       property: { type: "string", description: "Optional exact assertion property path in the reference hierarchy." },
       candidateOffsetFs: { type: "string", description: "Signed femtoseconds added to candidate times for alignment." },
       startToleranceFs: { type: "string", description: "Maximum difference in aligned start times for a unique pair." },
+      startFs: { type: "string", description: "Inclusive lower bound for aligned attempt start times." },
+      endFs: { type: "string", description: "Inclusive upper bound for aligned attempt start times." },
       scopePairs: { type: "array", maxItems: 32, items: {
         type: "object", properties: { reference: { type: "string" }, candidate: { type: "string" } },
         required: ["reference", "candidate"],

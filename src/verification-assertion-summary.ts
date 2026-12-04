@@ -153,6 +153,7 @@ export async function assertionSummaryTool(
     limit: typeof args.limit === "number" ? args.limit : undefined,
     kind: "assertion",
     backend,
+    ...(typeof property === "string" && /\.fsdb$/i.test(args.path) && { assertionWindow: { paths: [property] } }),
   }, operation);
   const events = property === undefined
     ? recording.events

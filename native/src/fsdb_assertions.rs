@@ -63,6 +63,7 @@ struct Recording {
     truncated: bool,
     scale: String,
     start_fs: Option<u128>,
+    window: Option<AssertionWindow>,
     scale_fs: Option<u128>,
     visited: u64,
     requested_records: Option<std::vec::IntoIter<u64>>,
@@ -98,6 +99,19 @@ extern "C" fn record_attempt(
             return 1;
         }
     }
+    if let Some(window) = recording.window.as_ref() {
+        if !window.paths.is_empty() &&
+            !window.paths.iter().any(|name| unsafe { CStr::from_ptr(path) } == name.as_c_str()) {
+            return 1;
+        }
+        if window.first.is_some() || window.last.is_some() {
+            let Some(scale_fs) = recording.scale_fs else { return 0 };
+            let Some(time) = u128::from(start).checked_mul(scale_fs).and_then(|time| i128::try_from(time).ok()) else { return 1 };
+            if window.first.is_some_and(|first| time < first) || window.last.is_some_and(|last| time > last) {
+                return 1;
+            }
+        }
+    }
     if recording.remaining_skip > 0 {
         recording.remaining_skip -= 1;
         return 1;
@@ -112,6 +126,9 @@ extern "C" fn record_attempt(
         "start": start.to_string(),
         "end": end.to_string(),
     }));
+    if recording.window.is_some() {
+        recording.returned_records.push(recording.visited);
+    }
     if let Some(records) = recording.requested_records.as_mut() {
         recording.returned_records.push(recording.visited);
         recording.next_record = records.next();
@@ -139,6 +156,42 @@ pub(super) fn open_options(path: &str) -> Result<(CString, CString, tempfile::Te
 pub struct AssertionQuery {
     path: String,
     start_fs: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssertionWindowQuery {
+    #[serde(default)]
+    paths: Vec<String>,
+    first_start_fs: Option<String>,
+    last_start_fs: Option<String>,
+}
+
+struct AssertionWindow {
+    paths: Vec<CString>,
+    first: Option<i128>,
+    last: Option<i128>,
+}
+
+impl TryFrom<AssertionWindowQuery> for AssertionWindow {
+    type Error = String;
+
+    fn try_from(query: AssertionWindowQuery) -> Result<Self, String> {
+        let parse = |bound: Option<String>| -> Result<Option<i128>, String> {
+            bound.map(|value| value.parse().map_err(|_| "Invalid assertion window time".into())).transpose()
+        };
+        let first = parse(query.first_start_fs)?;
+        let last = parse(query.last_start_fs)?;
+        if first.zip(last).is_some_and(|(first, last)| first > last) {
+            return Err("Assertion window start follows its end".into());
+        }
+        if query.paths.len() > 2 || query.paths.iter().any(|path| path.is_empty() || path.len() > 4096) {
+            return Err("Invalid assertion window path".into());
+        }
+        let paths = query.paths.into_iter().map(CString::new).collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Invalid assertion window path")?;
+        Ok(Self { paths, first, last })
+    }
 }
 
 pub struct AssertionCursor {
@@ -172,9 +225,14 @@ pub fn read(
     limit: usize,
     offset: usize,
     query: Option<AssertionQuery>,
+    window: Option<AssertionWindowQuery>,
     records: Option<Vec<u64>>,
     keep_cursor: bool,
 ) -> Result<Value, String> {
+    if window.is_some() && (query.is_some() || records.is_some() || keep_cursor || offset != 0) {
+        return Err("An assertion window requires a fresh scan".into());
+    }
+    let window = window.map(AssertionWindow::try_from).transpose()?;
     if let Some(records) = records.as_ref() {
         if keep_cursor || query.is_some() || offset != 0 || records.is_empty() ||
             records.len() > limit.min(1000) || records[0] == 0 ||
@@ -214,6 +272,7 @@ pub fn read(
         truncated: false,
         scale: String::new(),
         start_fs,
+        window,
         scale_fs: None,
         visited: 0,
         requested_records,
@@ -239,7 +298,8 @@ pub fn read(
     if recording.scale.is_empty() {
         return Err("Verdi reported no FSDB time precision".into());
     }
-    if start_fs.is_some() && recording.scale_fs.is_none() {
+    let timed_window = recording.window.as_ref().is_some_and(|window| window.first.is_some() || window.last.is_some());
+    if (start_fs.is_some() || timed_window) && recording.scale_fs.is_none() {
         return Err(format!("Unsupported FSDB time scale: {}", recording.scale));
     }
     let next_offset = if recording.truncated {
@@ -258,11 +318,12 @@ pub fn read(
         "truncated": recording.truncated,
         "finalized": complete != 0,
         "queryApplied": start_fs.is_some(),
+        "windowApplied": recording.window.is_some(),
         "visited": recording.visited,
         "nextOffset": next_offset,
         "cursorRetained": retained,
         "recordOffset": offset,
-        "recordNumbers": recording.requested_records.is_some().then_some(recording.returned_records),
+        "recordNumbers": (recording.requested_records.is_some() || recording.window.is_some()).then_some(recording.returned_records),
         "attempts": recording.events,
     }))
 }
