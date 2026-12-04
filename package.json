@@ -726,6 +726,10 @@
         "title": "Wave Workbench: Browse Recorded UVM History…"
       },
       {
+        "command": "waveWorkbench.browseUvmFactory",
+        "title": "Wave Workbench: Browse Recorded UVM Factory…"
+      },
+      {
         "command": "waveWorkbench.browseUvmSequences",
         "title": "Wave Workbench: Browse Recorded UVM Sequences…"
       },

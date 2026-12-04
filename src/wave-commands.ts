@@ -4262,6 +4262,8 @@ export function registerWaveCommands(
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "native-table"),
     browseUvmHistory: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-history"),
+    browseUvmFactory: (recordingUri?: vscode.Uri) =>
+      vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-factory"),
     browseUvmSequences: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-sequences"),
     browseAssertions: (recordingUri?: vscode.Uri) =>
@@ -4399,17 +4401,18 @@ export function registerWaveCommands(
         throw Error("The assertion time is outside the available waveform ticks.");
       await editWaveView(viewer, { action: "cursor", tick: String(tick), reveal: true }, controller.signal);
     },
-    verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "assertions" | "uvm-history" | "uvm-sequences" | "native-table") => {
+    verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "assertions" | "uvm-history" | "uvm-factory" | "uvm-sequences" | "native-table") => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open the matching waveform first.");
       const windowed = mode === true;
       const assertions = mode === "assertions";
       const uvm = mode === "uvm-history";
+      const factory = mode === "uvm-factory";
       const sequences = mode === "uvm-sequences";
       const nativeTable = mode === "native-table";
       const file = recordingUri ?? (
         await vscode.window.showOpenDialog({
-          title: uvm || sequences ? "Open an FSDB UVM recording" :
+            title: uvm || factory || sequences ? "Open an FSDB UVM recording" :
             windowed ? "Open an FSDB transaction recording" : "Open the verification timeline recording",
           filters: windowed || uvm || sequences || nativeTable ? { "FSDB": ["fsdb", "vf"] } : { "Verification records": ["fsdb", "vf", "jsonl", "log", "txt"] },
         })
@@ -4433,7 +4436,7 @@ export function registerWaveCommands(
         if (!selected || viewer.disposed) return;
         transactionQuery = selected.scope;
       }
-      if (uvm) {
+      if (uvm || factory) {
         if (!isFsdb(file.fsPath)) throw Error("Select an FSDB UVM recording.");
         const catalog = await readVerificationEvents(file.fsPath, {
           backend: createVerificationBackend, transactionQuery: { streamsOnly: true },
@@ -4443,7 +4446,7 @@ export function registerWaveCommands(
         uvmStreams = streams;
         const items = streams.flatMap(stream => {
           const history = uvmHistoryStream(stream);
-          return history ? [{
+          return history && (!factory || history.kind === "factory") ? [{
             label: history.kind + " · " + history.subject,
             description: stream,
             stream,
@@ -4453,7 +4456,9 @@ export function registerWaveCommands(
           void vscode.window.showInformationMessage("No recorded UVM history streams in this FSDB.");
           return;
         }
-        const selected = await vscode.window.showQuickPick(items, { title: "Recorded UVM history streams" });
+        const selected = await vscode.window.showQuickPick(items, {
+          title: factory ? "Recorded UVM factory streams" : "Recorded UVM history streams",
+        });
         if (!selected || viewer.disposed) return;
         transactionQuery = { stream: selected.stream };
       }
@@ -4685,7 +4690,8 @@ export function registerWaveCommands(
             return;
           }
         }
-      } else event = uvm ? await pickUvmHistoryEvent(viewer, events, "Recorded UVM history", coverageNotes,
+      } else event = uvm || factory ? await pickUvmHistoryEvent(viewer, events,
+        factory ? "Recorded UVM factory history" : "Recorded UVM history", coverageNotes,
         !truncated && !invalid, recording.filename, uvmStreams)
         : (await vscode.window.showQuickPick(
         events.map((event) => ({

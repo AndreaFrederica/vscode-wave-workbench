@@ -11678,6 +11678,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查、构建和 POSIX factory 定向测试通过。
 - [ ] **剩余范围。** 更多 UVM 版本的实例表达式、转义实例名和 Verdi Factory View 的优先级显示仍待真实原版核对。
 
+### 长期对齐批次 1396
+
+- [x] **离线 UVM Factory View 入口。** VS Code 新增 `Browse Recorded UVM Factory…` 命令，直接从 FSDB transaction catalog 选择 `FAC_TRACE` 流，只显示 factory 设置和创建记录。现有事件详情、候选覆盖关系、源码定位和波形跳转全部复用。
+- [x] **入口校验。** 该命令沿用 UVM history 的 FSDB 校验、流选择、截断提示和 recording identity 检查，不会把 phase、objection 或 component 流混入 Factory View。
+- [x] **验证。** TypeScript 类型检查、构建、命令清单解析和既有全量 Node 回归通过。
+- [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树、覆盖优先级可视化和更多离线属性仍需桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
