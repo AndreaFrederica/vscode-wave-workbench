@@ -7445,6 +7445,7 @@ async function* planWaveformGroup(
       let retainedCommonApertures: TimeWindow[] | undefined;
       let retainedClockClose: { side: 0 | 1; lastSample: bigint; lastAperture: TimeWindow } | undefined;
       let retainedTerminalClock: { stop: bigint; earlierClose?: bigint } | undefined;
+      let retainedClockOpeningOnly = false;
       if (nativePairLimit !== undefined && !orderedStrobes && offset === 0n && referenceScale === candidateScale &&
           filteredSide === undefined && matchingPoints && singleEnable &&
           "clock" in rules[0] && "clock" in rules[1] &&
@@ -7460,11 +7461,21 @@ async function* planWaveformGroup(
             shorter.enabled.length > 0 && sharedIntervals.length === shorter.enabled.length &&
             shorter.enabled.every((point, index) => point === longer.enabled[index + leading]);
         if (suffix && terminalEdge && (leading === 1 || shorterSide === 0 && leading === 2 && sharedIntervals.length === 1)) {
-          retainedCommonApertures = sharedIntervals;
+          retainedClockOpeningOnly = true;
+          // A one-edge lead keeps the later closing point while the terminal
+          // edge is reserved for the exhaustion record.
+          retainedCommonApertures = leading === 1 ? sharedIntervals.map(window => ({
+            start: window.start,
+            end: max(left.clockIntervals.get(window.start)?.end ?? window.end,
+              right.clockIntervals.get(window.start)?.end ?? window.end),
+          })) : sharedIntervals;
           clippedClockExhaustion = strobeExhaustion(shorterSide, end, end);
           if (shorterSide === 0) {
             const earlierClose = leading === 2 ? longer.clockIntervals.get(longer.enabled[1])?.end : undefined;
-            retainedTerminalClock = { stop: earlierClose === undefined ? end : sharedIntervals[0].end, earlierClose };
+            retainedTerminalClock = {
+              stop: earlierClose === undefined ? end : longer.clockIntervals.get(shorter.enabled[0])?.end ?? sharedIntervals[0].end,
+              earlierClose,
+            };
           }
         } else if (suffix && rules[0].holdFs === rules[1].holdFs) {
           // The golden cursor advances through the secondary's prefix before
@@ -7694,7 +7705,7 @@ async function* planWaveformGroup(
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
         sharedEnables, clockComparisonWindows, synchronizedAperture, clockReplayWindows, independentlyGatedApertures,
-        retainedCommonApertures, retainedClockClose, retainedTerminalClock,
+        retainedCommonApertures, retainedClockClose, retainedTerminalClock, retainedClockOpeningOnly,
         delayedPointReports, apertureFallback, clippedClockExhaustion, apertureOffset,
         earlierShiftedOpening, shiftedBoundary, apertureStart,
         exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
@@ -10517,7 +10528,7 @@ async function* planWaveformGroup(
           operation,
           orderedComparison,
         );
-        const right = physicalEvents(
+        let right = physicalEvents(
           candidate,
           rightSignal,
           replayCandidate ? min(start, candidateEnd) : apertureStart,
@@ -10528,6 +10539,10 @@ async function* planWaveformGroup(
           orderedComparison,
         );
         let left = referenceEvents;
+        if (strobe?.retainedClockOpeningOnly && clockComparisonWindows) {
+          left = strobeOpeningValues(left, clockComparisonWindows);
+          right = strobeOpeningValues(right, clockComparisonWindows);
+        }
         if (candidateSeed && start !== windowStart) {
           // An out-of-recording seek in an unshifted nCompare window
           // resumes with the candidate event already read for the window.
