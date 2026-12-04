@@ -276,7 +276,9 @@ function readSection(filename: string, lines: string[], operation: AbortSignal, 
       const bounds = item[side]!;
       return instant >= BigInt(bounds.startFs) && instant <= BigInt(bounds.endFs);
     })?.index;
-    if (window === undefined && code === "533" && BigInt(endFs) < instant) {
+    // An exhausted cursor can read ahead into a later selection. Its signed
+    // endpoint still identifies the selection whose comparison exhausted.
+    if (code === "533" && BigInt(endFs) < instant) {
       const matches = windows?.filter(item => item[side]?.endFs === endFs);
       if (matches?.length === 1) window = matches[0].index;
     }

@@ -292,10 +292,11 @@ test("nCompare signed widths preserve report endpoints and fit both in the wavef
   await writeFile(file, [
     '201 1 "The time unit of golden waveform file is different from the time unit of secondary waveform file."',
     "010 3 T F 1000 100 T T 0ns 0ns 500ps 2 0ns 15ns 18ns 25ns 2 2",
-    '500 "reference.fsdb" "candidate.fsdb" 100p 1n 1 1 2',
+    '500 "reference.fsdb" "candidate.fsdb" 100p 1n 1 1 4',
     "510 190x100ps 19ns -170x100ps -17ns `/tb/q` `/tb/q` 3 1 2 0 1",
     "510 200x100ps 20ns 5x100ps 0ns `/tb/q` `/tb/q` 3 1 2 0 1",
     "533 4x100ps 10.5x100ps F `/tb/q` 3 1 2",
+    "533 20x100ps -5.5x100ps F `/tb/q` 3 1 2",
   ].join("\n"));
   const mixed = await readNCompareReport(file, operation());
   assert.equal(mixed.complete, true);
@@ -308,7 +309,10 @@ test("nCompare signed widths preserve report endpoints and fit both in the wavef
   ]);
   assert.deepEqual(mixed.conditionExhaustions.map(row => [
     row.window, row.side, row.startFs, row.endFs, row.startTick,
-  ]), [[0, "candidate", "4000000", "14500000", "4"]]);
+  ]), [
+    [0, "candidate", "4000000", "14500000", "4"],
+    [0, "candidate", "20000000", "14500000", "20"],
+  ]);
 });
 
 const operation = () => new AbortController().signal;

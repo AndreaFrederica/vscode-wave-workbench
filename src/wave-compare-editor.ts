@@ -288,6 +288,8 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         escape(item.startFs + " fs") + "</button> " +
         (multiple ? "波形对 " + (reportIndex + 1) + " · " : "") +
         escape((item.side === "reference" ? "基准" : "待测") + " · " + result.pairs[item.pair][item.side] +
+          (item.window !== undefined && (comparisonSettingsFor(result, item.pair).windows?.length ?? 0) > 1
+            ? " · 选区 " + (item.window + 1) : "") +
           " · " + item.startFs + "–" + item.endFs + " fs") + "</li>")).join("") + "</ul>" : ""}
     ${result.nativeReport?.messages.length ? "<h3>nCompare 消息</h3><ul>" + result.nativeReport.messages.map(item =>
       "<li>" + escape([item.code, item.line, item.text].filter(part => part !== undefined).join(" · ")) + "</li>").join("") +
