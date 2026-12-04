@@ -319,16 +319,16 @@ export function registerWaveComparison(
     const controller = new AbortController();
     let result: ComparisonResult | undefined;
     let activePair: number | undefined;
-    let views: [Viewer, Viewer] | undefined;
+    const sideViews: [Viewer?, Viewer?] = [];
     let jumping = false;
     const programmatic = new WeakMap<Viewer, string>();
     const appliedWindow = new WeakMap<Viewer, string>();
     rebound.set(filename, (viewer) => {
-      if (!views || jumping || viewer.disposed) return;
+      if (jumping || viewer.disposed) return;
       for (const side of [0, 1] as const) {
-        const previous = views[side];
-        if (previous.disposed && previous.uri.fsPath === viewer.uri.fsPath) {
-          views[side] = viewer;
+        const previous = sideViews[side];
+        if (previous?.disposed && previous.uri.fsPath === viewer.uri.fsPath) {
+          sideViews[side] = viewer;
           return;
         }
       }
@@ -355,16 +355,15 @@ export function registerWaveComparison(
       const alignment = result && (activePair === undefined ? result.alignment :
         comparisonSettingsFor(result, activePair).alignment);
       if (
-        !views ||
         !alignment ||
         jumping ||
-        !views.includes(viewer) ||
+        !sideViews.includes(viewer) ||
         alignment.mode === "cycle"
       )
         return;
-      const side = Number(views[1] === viewer);
-      const other = views[1 - side];
-      if (other.disposed || !other.panel.visible) return;
+      const side = Number(sideViews[1] === viewer);
+      const other = sideViews[1 - side];
+      if (!other || other === viewer || other.disposed || !other.panel.visible) return;
       const offset = BigInt(alignment.candidateOffsetFs ?? "0");
       const physical =
         BigInt(tick) * femtosecondsPerTick(viewer.meta.scale) +
@@ -386,16 +385,15 @@ export function registerWaveComparison(
         comparisonSettingsFor(result, activePair).alignment);
       if (
         !alignment ||
-        !views ||
         jumping ||
-        !views.includes(viewer) ||
+        !sideViews.includes(viewer) ||
         alignment.mode === "cycle" ||
         BigInt(end) <= BigInt(start)
       )
         return;
-      const side = Number(views[1] === viewer);
-      const other = views[1 - side];
-      if (!other.panel.visible || other.disposed) return;
+      const side = Number(sideViews[1] === viewer);
+      const other = sideViews[1 - side];
+      if (!other || other === viewer || other.disposed || !other.panel.visible) return;
       const scale = femtosecondsPerTick(viewer.meta.scale);
       const targetScale = femtosecondsPerTick(other.meta.scale);
       const offset =
@@ -473,17 +471,22 @@ export function registerWaveComparison(
         jumping = true;
         try {
           const waveProjects = [result.reference.project, result.candidate.project];
-          const open = (side: 0 | 1) => {
+          const open = async (side: 0 | 1) => {
+            const existing = sideViews[side];
+            if (existing && !existing.disposed) return existing;
             const file = waveProjects[side];
-            return /\.waveproj$/i.test(file)
+            const viewer = await (/\.waveproj$/i.test(file)
               ? files.openProject(file, columns[side])
-              : files.openWaveform(file, { column: columns[side] });
+              : files.openWaveform(file, { column: columns[side] }));
+            if (!viewer || viewer.disposed) return;
+            sideViews[side] = viewer;
+            return viewer;
           };
           if (check || action.startsWith("recorded-") || action.startsWith("source-") ||
               action.startsWith("trace-") && action !== "trace-divergence") {
             const side = (check ? check.side === "candidate" : action.endsWith("candidate")) ? 1 : 0;
             const sideName = side ? "candidate" : "reference";
-            const view = views?.[side] && !views[side].disposed ? views[side] : await open(side);
+            const view = await open(side);
             if (!view) return;
             const later = entry?.nativeOutOfWindowValues?.find(value => value.side === sideName);
             if (check || action.startsWith("recorded-")) {
@@ -542,13 +545,11 @@ export function registerWaveComparison(
           }
           if (result.reference.path === result.candidate.path)
             throw Error("Opening both comparison sides requires two distinct waveform files.");
-          if (!views?.every((view) => !view.disposed)) {
-            const left = await open(0);
-            if (!left) return;
-            const right = await open(1);
-            if (!right) return;
-            views = [left, right];
-          }
+          const left = await open(0);
+          if (!left) return;
+          const right = await open(1);
+          if (!right) return;
+          const views = [left, right] as const;
           let names = result.pairs[entry.pair];
           let focus = entry;
           if (action === "trace-divergence") {

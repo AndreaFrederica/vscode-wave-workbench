@@ -18,6 +18,7 @@ const { readNCompareRule } = require("../dist/wave-ncompare");
 const { withNativeNCompareReport } = require("../dist/wave-ncompare-native");
 const { readNCompareReport } = require("../dist/wave-ncompare-report");
 const { comparisonPlotRange, comparisonReport, comparisonSettingsFor, createComparisonRunner } = require("../dist/wave-compare-run");
+const { registerWaveComparison } = require("../dist/wave-compare-editor");
 const { rankUpstreamWaveforms, traceComparisonDivergence } = require("../dist/wave-divergence");
 const { findWaveEvent, orderedWaveEvents } = require("../dist/wave-find-event");
 const { decoderStateLabels, findFsmSample, findFsmSequence, findStateTransition, inspectStateMachine } = require("../dist/wave-fsm");
@@ -8506,4 +8507,81 @@ test("native FSDB parent keys return direct parents independently of the detail 
     assert.equal(format, "text");
     return [id, new Set(value ? value.split(",") : [])];
   })), expected);
+});
+
+test("comparison links viewers opened or replaced by one-sided source actions", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-compare-side-links-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const real = process.env.WAVE_TEST_EXACT_COMPARE;
+  const sources = real ? [path.join(real, "ref/trace.fsdb"), path.join(real, "changed/trace.fsdb")]
+    : ["ref", "changed"].map(name => path.join(directory, name + ".vcd"));
+  const endpoint = real ? "u64_tick_tb.q" : "test.q";
+  const tick = "9007199254740993";
+  const end = "9007199254740994";
+  if (!real) await Promise.all(sources.map((file, side) => writeFile(file, [
+    "$timescale 1 ps $end", "$scope module test $end", "$var wire 1 ! q $end", "$upscope $end",
+    "$enddefinitions $end", "#9007199254740992", "0!", "#" + tick, side ? "0!" : "1!", "#" + end, "0!", "",
+  ].join("\n"))));
+
+  const calls = [];
+  const errors = [];
+  let onMessage;
+  let onDispose;
+  const panel = {
+    reveal() {},
+    onDidDispose(callback) { onDispose = callback; },
+    webview: {
+      onDidReceiveMessage(callback) { onMessage = callback; return { dispose() {} }; },
+      async postMessage() {},
+    },
+  };
+  const context = { subscriptions: [], asAbsolutePath: name => path.resolve(__dirname, "..", name) };
+  const code = {
+    ViewColumn: { One: 1, Two: 2, Three: 3 },
+    Uri: { file: fsPath => ({ fsPath }) },
+    commands: { registerCommand: () => ({ dispose() {} }) },
+    workspace: { getConfiguration: () => ({ get() {} }) },
+    window: { createWebviewPanel: () => panel },
+  };
+  const files = {
+    async openWaveform(filename) {
+      const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend"), {useVerdiLibraries: Boolean(real)});
+      t.after(() => backend.dispose());
+      const meta = await backend.request("open", { path: filename });
+      const viewer = {
+        backend, meta, uri: { fsPath: filename }, panel: { visible: true, reveal() {} },
+        async ui(action, args) { calls.push({ viewer, action, args }); },
+      };
+      opened.push(viewer);
+      return viewer;
+    },
+  };
+  const opened = [];
+  const editor = registerWaveComparison(code, context, files, {async openKdbSource() {}}, {}, async () => {},
+    message => t.diagnostic(message.trim()), error => errors.push(String(error)));
+  const project = {
+    ...parseComparisonOptions({ pairs: [{ reference: endpoint, candidate: endpoint }] }),
+    reference: sources[0], candidate: sources[1],
+  };
+  editor.show(path.join(directory, "compare.waveproj"), project);
+  t.after(() => onDispose?.());
+  for (let attempt = 0; attempt < 100 && !panel.webview.html.includes('data-action="source-reference"') && !errors.length; attempt++)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(errors, []);
+  assert.match(panel.webview.html, /data-action="source-reference"/);
+
+  await onMessage({ action: "source-reference", index: 0 });
+  await onMessage({ action: "source-candidate", index: 0 });
+  assert.deepEqual(opened.map(viewer => viewer.uri.fsPath), sources);
+  editor.syncCursor(opened[0], tick);
+  assert.deepEqual(calls.at(-1), { viewer: opened[1], action: "cursor", args: { time: tick, reveal: true } });
+
+  opened[1].disposed = true;
+  await onMessage({ action: "source-candidate", index: 0 });
+  assert.equal(opened.length, 3);
+  editor.syncCursor(opened[0], end);
+  assert.deepEqual(calls.at(-1), { viewer: opened[2], action: "cursor", args: { time: end, reveal: true } });
+  editor.syncWindow(opened[0], tick, end);
+  assert.deepEqual(calls.at(-1), { viewer: opened[2], action: "window", args: { start: tick, end } });
+  assert.deepEqual(errors, []);
 });
