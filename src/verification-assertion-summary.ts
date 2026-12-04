@@ -4,6 +4,8 @@ import type { VerificationEvent } from "./verification-events";
 import { readVerificationEvents, type VerificationBackend } from "./verification-events";
 import { selectAssertionStages, type AssertionStage } from "./verification-assertion-stages";
 import { resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { readVerdiAssertionReport } from "./verdi-assertion-operations";
 
 export type AssertionAttemptSummary = {
   path: string;
@@ -142,6 +144,10 @@ export async function assertionSummaryTool(
   if (stageLog !== undefined && (typeof stageLog !== "string" || !stageLog || /[\0\r\n]/.test(stageLog) ||
       !/\.fsdb$/i.test(args.path)))
     throw Error("Choose an FSDB attempt recording and its simulator stage log.");
+  const analyzerReport = args.analyzerReport;
+  if (analyzerReport !== undefined && (typeof analyzerReport !== "string" || !analyzerReport || /[\0\r\n]/.test(analyzerReport) ||
+      !/\.fsdb$/i.test(args.path)))
+    throw Error("Choose an FSDB attempt recording and its collected Verdi Analyzer report.");
   const recording = await readVerificationEvents(resolve(workspace, args.path), {
     scale: typeof args.scale === "string" ? args.scale : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
@@ -154,8 +160,30 @@ export async function assertionSummaryTool(
   const filtered = events.filter((event) =>
     (result === undefined || event.result === result) &&
     (nativeStatus === undefined || event.nativeStatus === nativeStatus));
+  const complete = !recording.truncated && !recording.invalid && recording.coverage?.complete === true;
   const stageEvidence = typeof stageLog === "string" ? await assertionStagesForAttempts(resolve(workspace, stageLog),
-    events, !recording.truncated && !recording.invalid && recording.coverage?.complete === true, operation) : undefined;
+    events, complete, operation) : undefined;
+  let nativeAnalysis: { report: string; status: string; record?: number } | undefined;
+  let nativeOperations: Awaited<ReturnType<typeof readVerdiAssertionReport>>["operations"] | undefined;
+  if (typeof analyzerReport === "string") {
+    const report = resolve(workspace, analyzerReport);
+    const { analysis, operations } = await readVerdiAssertionReport(report, operation);
+    const [source, original] = await Promise.all([realpath(recording.filename), realpath(analysis.waveform)]);
+    if (source !== original) throw Error("The collected Verdi analysis belongs to a different waveform.");
+    const physical = (tick: string, scaleFs: string) => BigInt(tick) * BigInt(scaleFs);
+    const start = physical(analysis.start, analysis.scaleFs);
+    const end = physical(analysis.end, analysis.scaleFs);
+    const matches = recording.events.filter(event => {
+      const time = event.nativeTime;
+      return event.path === analysis.path && time?.end !== undefined &&
+        physical(time.start, time.scaleFs) === start && physical(time.end, time.scaleFs) === end;
+    });
+    const record = complete && matches.length === 1 ? matches[0].record : undefined;
+    nativeAnalysis = { report, record, status: !complete ? "incomplete" :
+      matches.length > 1 ? "ambiguous" : record === undefined ? "notObserved" :
+        filtered.some(event => event.record === record) ? "associated" : "filtered" };
+    if (nativeAnalysis.status === "associated") nativeOperations = operations;
+  }
   return {
     filename: recording.filename,
     property,
@@ -164,8 +192,18 @@ export async function assertionSummaryTool(
     summaries: summarizeAssertionAttempts(filtered),
     attempts: assertionAttemptDetails(filtered).map(attempt => {
       const evidence = stageEvidence?.evidence.get(attempt.record);
-      return evidence ? { ...attempt, stageEvidence: evidence } : attempt;
+      return {
+        ...attempt,
+        ...(evidence && { stageEvidence: evidence }),
+        ...(nativeOperations && nativeAnalysis?.record === attempt.record && {
+          nativeAnalysis: {
+            localValues: nativeOperations.filter(row => row.local),
+            sequences: nativeOperations.filter(row => row.declaration === "sequence"),
+          },
+        }),
+      };
     }),
+    ...(nativeAnalysis && { analyzerReport: nativeAnalysis }),
     ...(stageEvidence && { stageLog: { filename: stageEvidence.filename, invalid: stageEvidence.invalid,
       truncated: stageEvidence.truncated } }),
     coverage: recording.coverage,

@@ -11149,6 +11149,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** Node 361 项通过、0 项失败、737 项按夹具配置跳过。最终桌面布局调整后构建、类型检查和桌面验收通过。
 - [ ] **录波边界。** 阶段导航使用显式选择的同次仿真日志及其中的 `WW_SVA_STAGE` 记录。日志格式无运行标识。原生 FSDB/NPI 的 property 子序列和局部变量仍待找到可读取的接口。
 
+### 长期对齐批次 1325
+
+- [x] **原生 Verdi Assertion Analyzer 证据。** `wave_assertion_summary` 可加载收集成功的 `analyzerReport`，核对原始 Analyzer dump、FSDB 文件、断言实例和物理起止时间，把局部变量和命名 sequence 关联到唯一 attempt。重复、过滤或不完整的 attempt 以独立状态返回。桌面原生操作列表标明局部变量、参数和 sequence，并沿用注解行与波形跳转入口。
+- [x] **真实 VCS、Verdi 和桌面对照。** 原生注解只关联到 3–7 ns 的第二次失败。MCP 返回局部变量 `started = 'h3` 和 `s_transaction` 在 7 ns 的值。桌面分别验证波形游标跳到 7 ns 和注解打开第 8 行。局部值没有随附 tick 时按原注解显示。证据位于 `/tmp/ww-native-assertion-evidence-1325.X264Jr` 的 `mcp.jsonl`、`desktop-analyzer-evidence.json` 和 `analyzer-picked.png`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。启用真实 VCS VPI 与 Verdi FSDB 断言夹具，Node 362 项通过、0 项失败、736 项按夹具配置跳过。
+- [ ] **原生 FSDB 边界。** 局部值与 sequence 注解来自单次 Verdi Analyzer 导出，FSDB/NPI attempt 读取接口可见字段仍为路径、状态和时间。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

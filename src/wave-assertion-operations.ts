@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type * as vscode from "vscode";
-import { dirname, resolve } from "node:path";
-import { stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { findExactSignal, normalName } from "./signal-lookup";
-import { parseVerdiAssertionOperations } from "./verdi-assertion-operations";
+import { parseVerdiAssertionReport, readVerdiAssertionReport } from "./verdi-assertion-operations";
 import { femtosecondsPerTick } from "./wave-compare";
 import { editWaveView } from "./wave-view-tools";
 import type { ReportError } from "./wave-extension-types";
@@ -13,27 +12,6 @@ import type { createWaveSourceNavigation } from "./wave-source-navigation";
 import type { Viewer } from "./viewer";
 
 const command = "waveWorkbench.assertionOperations";
-
-function readAnalyzerReport(document: vscode.TextDocument) {
-  try {
-    const { verdiAssertionAnalysis: analysis, waveProject, waveform } = JSON.parse(document.getText());
-    const directory = dirname(document.uri.fsPath);
-    if (analysis?.status === "collected" && typeof waveform === "string" && analysis.waveform === waveform &&
-        waveProject === resolve(directory, "collected.waveproj") &&
-        analysis.annotations === resolve(directory, "verdi-assertion", "annotations.txt") &&
-        typeof analysis.path === "string" && analysis.path.includes(".") &&
-        [analysis.start, analysis.end, analysis.scaleFs].every(
-          value => typeof value === "string" && /^\d{1,20}$/.test(value),
-        ) && BigInt(analysis.start) <= BigInt(analysis.end) && BigInt(analysis.scaleFs) > 0n) {
-      const { annotations, start, end, scaleFs, path } = analysis as Record<
-        "annotations" | "start" | "end" | "scaleFs" | "path", string
-      >;
-      return { annotations, start, end, scaleFs, path, waveform, waveProject: waveProject as string };
-    }
-  } catch {
-    return undefined;
-  }
-}
 
 export function registerWaveAssertionOperations(
   api: typeof vscode, context: vscode.ExtensionContext,
@@ -47,7 +25,7 @@ export function registerWaveAssertionOperations(
   context.subscriptions.push(api.languages.registerCodeLensProvider(
     { scheme: "file", pattern: "**/result.json" },
     { provideCodeLenses(document) {
-      if (!readAnalyzerReport(document)) return [];
+      if (!parseVerdiAssertionReport(document.getText(), dirname(document.uri.fsPath))) return [];
       return [new api.CodeLens(new api.Range(0, 0, 0, 0), {
         title: "Inspect assertion operations", command, arguments: [document.uri],
       })];
@@ -56,17 +34,13 @@ export function registerWaveAssertionOperations(
   context.subscriptions.push(api.commands.registerCommand(command, async (uri?: vscode.Uri) => {
     try {
       const document = uri ? await api.workspace.openTextDocument(uri) : api.window.activeTextEditor?.document;
-      const evidence = document && readAnalyzerReport(document);
-      if (!evidence) throw Error("Open a rerun result containing collected Verdi assertion analysis.");
-      const info = await stat(evidence.annotations);
-      if (!info.isFile() || info.size > 16 * 1024 * 1024)
-        throw Error("The native annotations file is missing or exceeds 16 MiB.");
-      const annotations = await api.workspace.openTextDocument(evidence.annotations);
-      const operations = parseVerdiAssertionOperations(annotations.getText(), evidence.start, evidence.end);
+      if (!document) throw Error("Open a rerun result containing collected Verdi assertion analysis.");
+      const { analysis: evidence, operations } = await readVerdiAssertionReport(document.uri.fsPath, AbortSignal.timeout(30000));
       const items = operations.map(operation => ({
         label: operation.expression + " = " + operation.value,
-        description: operation.tick === undefined ? operation.section :
-          operation.section + " · " + BigInt(operation.tick) * BigInt(evidence.scaleFs) + " fs",
+        description: [operation.local ? "Local " + operation.local : operation.declaration, operation.section,
+          operation.tick === undefined ? undefined : BigInt(operation.tick) * BigInt(evidence.scaleFs) + " fs",
+        ].filter(Boolean).join(" · "),
         detail: "Native annotation · line " + operation.line,
         operation,
       }));
@@ -112,6 +86,7 @@ export function registerWaveAssertionOperations(
           }
         }
       }
+      const annotations = await api.workspace.openTextDocument(evidence.annotations);
       const position = new api.Position((operation?.line ?? 1) - 1, 0);
       await api.window.showTextDocument(annotations, {
         viewColumn: sourceColumn, selection: new api.Range(position, position),

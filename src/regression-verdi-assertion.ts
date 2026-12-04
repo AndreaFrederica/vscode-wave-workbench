@@ -3,6 +3,7 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { findVcsKdb } from "./regression-dvsim";
+import { verdiAssertionDump } from "./verdi-assertion-operations";
 
 export async function collectVerdiAssertionAnalysis(
   output: string, simulation: string, waveform: string, path: string,
@@ -46,13 +47,8 @@ export async function collectVerdiAssertionAnalysis(
     if (!info.isFile() || info.size > 16 * 1024 * 1024)
       throw Error("The Verdi Analyzer log is missing or exceeds 16 MiB.");
     const contents = await readFile(nativeLog, "utf8");
-    const header = /^Assertion Name: (.+)\r?\nCurrent Active FSDB: (.+)\r?\nBegin Time: (\d+)\r?\nEnd +Time: (\d+)\r?$/m.exec(contents);
-    if (!header || header[1] !== path || header[2] !== waveform ||
-        BigInt(header[3]) !== BigInt(timing.start) || BigInt(header[4]) !== BigInt(timing.end))
-      throw Error("The native Analyzer output does not identify the matched FSDB attempt.");
-    const dump = /^\*+ Dump +\*+\r?\n([\s\S]+?)^\*+ End of Dump +\*+\r?$/m.exec(contents.slice(header.index + header[0].length));
-    if (!dump || !dump[1].trim()) throw Error("Verdi returned no annotated property text.");
-    await writeFile(annotations, dump[1], { flag: "wx", mode: 0o600 });
+    const dump = verdiAssertionDump(contents, { path, waveform, start: timing.start, end: timing.end });
+    await writeFile(annotations, dump, { flag: "wx", mode: 0o600 });
     return { status: "collected" as const, ...evidence, exit, annotations };
   } catch (error) {
     return { status: "unavailable" as const, ...evidence, exit, error: String(error) };

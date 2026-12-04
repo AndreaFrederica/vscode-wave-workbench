@@ -499,6 +499,7 @@ export const toolDefinitions = [
       result: { type: "string", enum: ["pass", "fail", "vacuous", "disabled", "accepted", "incomplete", "no-match", "unknown"], description: "Optional normalized assertion result filter." },
       nativeStatus: { type: "string", description: "Optional exact native FSDB assertion status filter." },
       stageLog: { type: "string", description: "Optional simulator log containing WW_SVA_STAGE records for this FSDB." },
+      analyzerReport: { type: "string", description: "Optional collected Verdi Assertion Analyzer result.json for one FSDB attempt." },
     },
     ["path"],
   ),

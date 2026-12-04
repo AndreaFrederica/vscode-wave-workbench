@@ -5985,10 +5985,11 @@ test("Verdi annotations must identify the exact FSDB and attempt requested", asy
   t.after(() => rm(directory, { recursive: true, force: true }));
   const program = path.join(directory, "simv");
   const waveform = path.join(directory, "native.fsdb");
+  await writeFile(waveform, "");
   await mkdir(program + ".daidir");
   await writeFile(path.join(program + ".daidir", "simv.kdb"), "");
   const timing = { start: "1", end: "5", scaleFs: "100000" };
-  const annotations = "sequence s; (1'b1 ##1 ack/*0*//*5*/); endsequence\n";
+  const annotations = "sequence s/*0*/; (1'b1 ##1 ack/*0*//*5*/); endsequence\n";
   for (const [end, status] of [["5", "collected"], ["7", "unavailable"]]) {
     const output = path.join(directory, end);
     await mkdir(output);
@@ -6005,8 +6006,33 @@ test("Verdi annotations must identify the exact FSDB and attempt requested", asy
         return { code: 0, signal: null };
       });
     assert.equal(result.status, status);
-    if (status === "collected") assert.equal(await readFile(result.annotations, "utf8"), annotations);
-    else assert.equal(result.annotations, undefined);
+    if (status !== "collected") {
+      assert.equal(result.annotations, undefined);
+      continue;
+    }
+    assert.equal(await readFile(result.annotations, "utf8"), annotations);
+    const analyzerReport = path.join(output, "result.json");
+    await writeFile(analyzerReport, JSON.stringify({
+      waveform, waveProject: path.join(output, "collected.waveproj"), verdiAssertionAnalysis: result,
+    }));
+    const attempts = [
+      { path: "top.check", status: "failure", start: "1", end: "5" },
+      { path: "top.check", status: "failure", start: "2", end: "5" },
+    ];
+    const browse = (filter = "fail") => assertionSummaryTool(directory,
+      { path: waveform, analyzerReport, result: filter }, operation(), () => ({
+        request: async () => ({ scale: "100ps", attempts, finalized: true }),
+        dispose() {},
+      }));
+    const summary = await browse();
+    assert.equal(summary.analyzerReport.status, "associated");
+    assert.equal(summary.attempts[0].nativeAnalysis.sequences[0].expression, "s");
+    assert.equal(summary.attempts[1].nativeAnalysis, undefined);
+    assert.equal((await browse("pass")).analyzerReport.status, "filtered");
+    attempts.push({ path: "top.check", status: "success", start: "1", end: "5" });
+    assert.equal((await browse()).analyzerReport.status, "ambiguous");
+    await writeFile(result.annotations, annotations + "// altered\n");
+    await assert.rejects(browse(), /annotations differ/);
   }
 });
 
@@ -6029,6 +6055,9 @@ test("Verdi operation annotations keep native timing and exclude local names fro
     ["ack", "x", "5", "s", 9], ["late", "1", undefined, "s", 9],
   ]);
   assert.equal(operations.find(operation => operation.expression === "p" && operation.tick)?.tick, "5");
+  assert.deepEqual(operations.filter(operation => operation.local)
+    .map(({ expression, value, local, section, tick }) => [expression, value, local, section, tick]),
+  [["started", "'h1", "parameter", "p", undefined], ["previous", "'h0", "variable", "p", undefined]]);
 });
 
 const assertionFixture = process.env.WAVE_TEST_NATIVE_ASSERTIONS;
