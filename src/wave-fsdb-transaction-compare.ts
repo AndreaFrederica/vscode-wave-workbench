@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { Json } from "./decoder-runtime/types";
 import type { BackendProtocol } from "./shared/protocol";
@@ -11,6 +10,7 @@ import {
 } from "./verification-events";
 import { compareTransactionRecords } from "./wave-transaction-compare";
 import { femtosecondsPerTick } from "./wave-time";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording, isFsdb } from "./fsdb-recording";
 
 type Selection = {
   path: string;
@@ -36,7 +36,7 @@ function selection(workspace: string, value: unknown): Selection {
   const input = value as Partial<Selection> | undefined;
   if (
     typeof input?.path !== "string" ||
-    !/\.fsdb$/i.test(input.path) ||
+    !isFsdb(input.path) ||
     typeof input.stream !== "string" ||
     !input.stream
   )
@@ -110,14 +110,18 @@ async function readStream(
   limit: number,
   backend: VerificationBackend,
   operation: AbortSignal,
+  snapshot: Awaited<ReturnType<typeof inspectFsdbRecording>>,
+  captureRange: boolean,
   target?: { stream: string; names: string[]; rule: RelationIdentity },
   rename: ReadonlyMap<string, string> = new Map(),
   compareRecordedEnd = false,
 ) {
   const { path, stream, start, end, scale } = selected;
+  const identity = snapshot?.identity;
   const read = async (
     stream: string,
     window?: { start: string; end: string },
+    captureFsdbRange = false,
   ) => {
     const result = await readVerificationEvents(
       path,
@@ -125,6 +129,8 @@ async function readStream(
         backend,
         limit,
         kind: "transaction",
+        recordingIdentity: identity,
+        captureFsdbRange,
         ...(window && { scale }),
         transactionQuery: { stream, ...window },
       },
@@ -138,10 +144,10 @@ async function readStream(
       throw Error("FSDB transaction stream not found: " + stream);
     return result;
   };
-  const before = (target || compareRecordedEnd) && (await stat(path, { bigint: true }));
   const primary = read(
     stream,
     start !== undefined && end !== undefined ? { start, end } : undefined,
+    captureRange,
   );
   const [recording, related] = await Promise.all([
     primary,
@@ -189,7 +195,7 @@ async function readStream(
         operation.throwIfAborted();
         const result = await readVerificationEvents(
           path,
-          { backend, kind: "transaction", limit: ids.length, transactionQuery: { ids } },
+          { backend, kind: "transaction", limit: ids.length, recordingIdentity: identity, transactionQuery: { ids } },
           operation,
         );
         // Older backends ignore the list. Use the established individual lookup there.
@@ -210,6 +216,7 @@ async function readStream(
               {
                 backend,
                 kind: "transaction",
+                recordingIdentity: identity,
                 transactionQuery: { id },
               },
               operation,
@@ -230,19 +237,7 @@ async function readStream(
       );
     }
   }
-  if (before) {
-    const after = await stat(path, { bigint: true });
-    if (
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs ||
-      before.ctimeNs !== after.ctimeNs
-    )
-      throw Error(
-        "The FSDB changed while reading the related transaction streams.",
-      );
-  }
+  await assertFsdbRecordingIdentity(path, identity);
   const unresolved: { id: string; reason: string; endpointIds?: string[] }[] =
     [];
   const mappedNames = new Set(rename.values());
@@ -330,8 +325,9 @@ async function readStream(
     warnings.push(
       failedLookup.size + " related transaction IDs could not be read.",
     );
-  let recordingEndFs: bigint | undefined;
-  if (before && compareRecordedEnd && recording.coverage?.finalized &&
+  const range = recording.coverage && "recordingRange" in recording.coverage ? recording.coverage.recordingRange : undefined;
+  let recordingEndFs = range && compareRecordedEnd && recording.coverage?.finalized ? BigInt(range.endFs) : undefined;
+  if (recordingEndFs === undefined && identity && compareRecordedEnd && recording.coverage?.finalized &&
       transactions.some(record => record.end === null)) {
     const reader = backend(path);
     const dispose = () => reader.dispose();
@@ -339,9 +335,7 @@ async function readStream(
     try {
       operation.throwIfAborted();
       const meta = await reader.request("open", { path });
-      const after = await stat(path, { bigint: true });
-      if ((["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const).some(key => before[key] !== after[key]))
-        throw Error("The FSDB changed while reading its recording end.");
+      await assertFsdbRecordingIdentity(path, identity);
       recordingEndFs = BigInt(meta.end) * femtosecondsPerTick(meta.scale);
     } catch (error) {
       operation.throwIfAborted();
@@ -359,6 +353,8 @@ async function readStream(
     truncated: warnings.length > 0,
     scale: recording.coverage!.scaleFs + "fs",
     recordingEndFs,
+    range,
+    recordingIdentity: snapshot?.segmented ? identity : undefined,
   };
 }
 
@@ -423,12 +419,18 @@ export async function compareFsdbTransactions(
     throw Error("Specify transaction identity attribute names.");
   const compareRecordedEnd = associationMode === "recordingOrder" && timingMode === "verdi" &&
     args.compareStart === false && args.compareEnd !== false && Array.isArray(args.fields) && args.fields.length === 0;
+  const [referenceSnapshot, candidateSnapshot] = await Promise.all([
+    inspectFsdbRecording(reference.path), inspectFsdbRecording(candidate.path),
+  ]);
+  const captureRange = Boolean(referenceSnapshot?.segmented || candidateSnapshot?.segmented);
   const [left, right] = await Promise.all([
     readStream(
       reference,
       limit,
       backend,
       operation,
+      referenceSnapshot,
+      captureRange,
       related && {
         stream: related.referenceStream,
         names: related.attributes,
@@ -442,6 +444,8 @@ export async function compareFsdbTransactions(
       limit,
       backend,
       operation,
+      candidateSnapshot,
+      captureRange,
       related && {
         stream: related.candidateStream,
         names: related.candidateAttributes ?? related.attributes,
@@ -451,6 +455,22 @@ export async function compareFsdbTransactions(
       compareRecordedEnd,
     ),
   ]);
+  const offset = BigInt(String(args.candidateOffsetFs ?? "0"));
+  const retained = (side: typeof left, peer: typeof left, shift: bigint) => {
+    if (!peer.range) return { side, outside: [] };
+    const first = BigInt(peer.range.startFs) + shift;
+    const last = BigInt(peer.range.endFs) + shift;
+    const tickFs = femtosecondsPerTick(side.scale);
+    const transactions: typeof side.transactions = [], outside: typeof side.transactions = [];
+    for (const record of side.transactions) {
+      const start = BigInt(record.start) * tickFs;
+      const end = record.end === null ? null : BigInt(record.end) * tickFs;
+      (start < first || start > last || (end !== null && end > last) ? outside : transactions).push(record);
+    }
+    return { side: { ...side, transactions }, outside };
+  };
+  const referenceRetained = retained(left, right, offset);
+  const candidateRetained = retained(right, left, -offset);
   const mappedNames = new Set(rename.values());
   const fields = args.fields ?? [
     ...new Set([
@@ -498,8 +518,8 @@ export async function compareFsdbTransactions(
       fields,
       identity: related ? [...identity, "$related"] : identity,
     },
-    left,
-    right,
+    referenceRetained.side,
+    candidateRetained.side,
     operation,
     compareField,
     true,
@@ -526,12 +546,35 @@ export async function compareFsdbTransactions(
         row.differences[0] = "unresolvedRelationIdentity";
     }
   }
+  const outside = referenceRetained.outside.length > 0 || candidateRetained.outside.length > 0;
+  const explicitOutside = (selected: Selection, side: typeof left) => {
+    if (!side.range || selected.start === undefined || selected.end === undefined) return false;
+    const tickFs = femtosecondsPerTick(selected.scale ?? side.scale);
+    return BigInt(selected.start) * tickFs < BigInt(side.range.startFs) ||
+      (BigInt(selected.end) - 1n) * tickFs > BigInt(side.range.endFs);
+  };
+  const referenceOutside = explicitOutside(reference, left) || referenceRetained.outside.length > 0;
+  const candidateOutside = explicitOutside(candidate, right) || candidateRetained.outside.length > 0;
   return {
     ...comparison,
     reference,
     candidate,
     referenceScale: left.scale,
     candidateScale: right.scale,
+    ...(left.recordingIdentity || right.recordingIdentity ? {
+      recordingIdentities: { reference: left.recordingIdentity, candidate: right.recordingIdentity },
+    } : {}),
+    ...(outside && { uncompared: {
+      reference: [...(comparison.uncompared?.reference ?? []), ...referenceRetained.outside],
+      candidate: [...(comparison.uncompared?.candidate ?? []), ...candidateRetained.outside],
+    } }),
+    ...(referenceOutside || candidateOutside ? {
+      complete: false,
+      warnings: {
+        reference: [...comparison.warnings.reference, ...(referenceOutside ? ["Reference transactions or requested times extend beyond the retained recording range."] : [])],
+        candidate: [...comparison.warnings.candidate, ...(candidateOutside ? ["Candidate transactions or requested times extend beyond the retained recording range."] : [])],
+      },
+    } : {}),
     relationIdentity: related,
     caseSensitive: caseSensitive !== false,
     ...(associationMode !== undefined && { associationMode }),

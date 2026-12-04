@@ -110,7 +110,7 @@ export async function compareAssertionRecordings(
       firstStartFs: first === undefined ? undefined : String(first - shift),
       lastStartFs: last === undefined ? undefined : String(last - shift),
     } : undefined;
-    return readVerificationEvents(inputPath(side), { kind: "assertion", backend, limit, assertionWindow, captureFsdbRange: true }, operation);
+    return readVerificationEvents(inputPath(side), { kind: "assertion", backend, limit, assertionWindow, captureFsdbRange: "segmented" }, operation);
   }));
   const runs = { reference, candidate };
   const groups = new Map<string, AttemptPair & Pick<Difference, "path" | "startFs">>();

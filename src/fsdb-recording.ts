@@ -49,6 +49,7 @@ function virtualMembers(content: string) {
 export async function inspectFsdbRecording(filename: string) {
   let remaining = memberLimit;
   const ancestors = new Set<string>();
+  const segments: string[] = [];
   const visit = async (path: string, member: boolean): Promise<{ identity: string; segmented: boolean } | undefined> => {
     const file = await open(path, "r").catch(() => undefined);
     if (!file) {
@@ -66,6 +67,7 @@ export async function inspectFsdbRecording(filename: string) {
       const { bytesRead } = await file.read(prefix, 0, prefix.length, 0);
       if (bytesRead !== prefix.length || prefix.toString() !== header) {
         if (isVirtualFsdb(path)) throw Error(`Invalid virtual FSDB manifest ${path}`);
+        if (member) segments.push(path);
         return { identity: metadata, segmented: false };
       }
       if (size > manifestLimit || ancestors.size >= 8 || ancestors.has(metadata))
@@ -90,7 +92,8 @@ export async function inspectFsdbRecording(filename: string) {
     ancestors.delete(metadata);
     return { identity: hash.digest("hex"), segmented: true };
   };
-  return visit(filename, false);
+  const recording = await visit(filename, false);
+  return recording && { ...recording, segments };
 }
 
 export async function assertFsdbRecordingIdentity(filename: string, identity: string | undefined) {

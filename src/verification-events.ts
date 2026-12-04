@@ -28,7 +28,7 @@ type ReadOptions = {
   replayAssertion?: { path: string; startFs: string; endFs: string };
   assertionRecord?: number;
   recordingIdentity?: string;
-  captureFsdbRange?: boolean;
+  captureFsdbRange?: boolean | "segmented";
   assertionRecords?: readonly number[];
   assertionStagesOnly?: boolean;
   textWindow?: LogWindow;
@@ -619,16 +619,17 @@ async function readFsdbVerification(
     throw Error("The FSDB recording changed. Read the current recording before reusing record numbers or transaction IDs.");
   const query = async <M extends "fsdbAssertions" | "fsdbTransactions">(
     method: M, offset?: number, retainedBackend?: Backend, limit = options.limit,
-    records?: readonly number[], indexOptions?: { buildIndex: boolean; index?: unknown },
+    records?: readonly number[], indexOptions?: { buildIndex?: boolean; index?: unknown; streamsOnly?: boolean },
     window: BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"] = assertionWindow,
+    input = filename,
   ) => {
     operation.throwIfAborted();
-    const backend = retainedBackend ?? createBackend(filename);
+    const backend = retainedBackend ?? createBackend(input);
     const dispose = () => backend.dispose();
     operation.addEventListener("abort", dispose, { once: true });
     try {
       return await backend.request(method, {
-        path: filename,
+        path: input,
         limit: Number.isFinite(limit) ? limit : undefined,
         ...(offset !== undefined && { offset }),
         ...(retainedBackend && { keepAssertionCursor: true }),
@@ -636,8 +637,8 @@ async function readFsdbVerification(
         ...(method === "fsdbAssertions" && assertionQuery && { assertionQuery }),
         ...(method === "fsdbAssertions" && window && { assertionWindow: window }),
         ...(method === "fsdbTransactions" &&
-          transactionQuery && {
-            transactionQuery: {
+          (transactionQuery || indexOptions) && {
+            transactionQuery: indexOptions?.streamsOnly ? { streamsOnly: true } : {
               ...transactionQuery,
               ...indexOptions,
               ...(options.scale && {
@@ -652,22 +653,45 @@ async function readFsdbVerification(
     }
   };
   const readTransactions = async () => {
+    let input = filename;
+    if (recording && recording.segments.length > 1) {
+      // NPI can repeat one member's transactions and omit another's under the virtual handle.
+      let source: string | undefined;
+      let empty: BackendProtocol["fsdbTransactions"]["result"] | undefined;
+      for (const segment of recording.segments) {
+        const catalog = await query("fsdbTransactions", undefined, undefined, 1, undefined,
+          { streamsOnly: true }, undefined, segment);
+        if (catalog.unreadable || catalog.truncated)
+          throw Error("Could not verify the transaction stream catalogue in " + segment);
+        if (!catalog.streams?.length) {
+          if (!empty || catalog.finalized === false) empty = catalog;
+          continue;
+        }
+        if (source) throw Error("The virtual FSDB has transactions in multiple segments. Open a physical FSDB segment for transaction analysis.");
+        source = segment;
+      }
+      if (!source) {
+        if (transactionQuery?.stream) throw Error("FSDB transaction stream not found: " + transactionQuery.stream);
+        return empty!;
+      }
+      input = source;
+    }
+    const read = (indexOptions?: { buildIndex: boolean; index?: unknown }) =>
+      query("fsdbTransactions", undefined, undefined, options.limit, undefined, indexOptions, undefined, input);
     if (transactionQuery?.start === undefined || transactionQuery.end === undefined || transactionQuery.streamsOnly ||
         identity === undefined)
-      return query("fsdbTransactions");
-    const key = JSON.stringify(["fsdb-transaction-index-v2", filename, transactionQuery.stream ?? null, identity]);
+      return read();
+    const key = JSON.stringify(["fsdb-transaction-index-v3", filename, input, transactionQuery.stream ?? null, identity]);
     const index = await readReplayCache(key, "transaction");
-    const read = (index?: unknown) =>
-      query("fsdbTransactions", undefined, undefined, options.limit, undefined, { buildIndex: true, index });
     let result: Awaited<ReturnType<typeof read>>;
     try {
-      result = await read(index);
+      result = await read({ buildIndex: true, index });
     } catch (error) {
       if (index === undefined || operation.aborted) throw error;
-      result = await read();
+      result = await read({ buildIndex: true });
     }
     if (identity !== (await inspectFsdbRecording(filename))?.identity) {
-      if (result.indexUsed) return query("fsdbTransactions");
+      if (result.indexUsed) return read();
     } else if (result.index) {
       await writeReplayCache(key, result.index, "transaction");
     }
@@ -806,7 +830,7 @@ async function readFsdbVerification(
       : undefined,
   ]);
   let recordingRange: { startFs: string; endFs: string } | undefined;
-  if (recording?.segmented && options.captureFsdbRange) {
+  if (options.captureFsdbRange === true || (recording?.segmented && options.captureFsdbRange === "segmented")) {
     const backend = createBackend(filename);
     const dispose = () => backend.dispose();
     operation.addEventListener("abort", dispose, { once: true });

@@ -3868,6 +3868,8 @@ export function registerWaveCommands(
           const unprocessed = action === "openUncompared";
           const transaction = unprocessed ? result.uncompared?.[side][row] : result.rows[row]?.[side];
           if (!transaction) return;
+          const identity = result.recordingIdentities?.[side];
+          await assertFsdbRecordingIdentity(result[side].path, identity);
           if (!unprocessed) {
             if (result.rows[row].differences.length) {
               selected = result.rows.slice(0, row).filter(entry => entry.differences.length).length;
@@ -3881,6 +3883,7 @@ export function registerWaveCommands(
           if (action === "select") return;
           const viewer = await openWaveform(result[side].path);
           if (!viewer) return;
+          await assertFsdbRecordingIdentity(result[side].path, identity);
           if (action === "relations") {
             await openTransactionRelations(viewer, result[side].path, transaction.native.id);
             return;
