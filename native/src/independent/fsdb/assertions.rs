@@ -2,6 +2,7 @@
 
 use super::{
     super::bytes::{invalid, Cursor, Input},
+    assertion_index::{Block, Builder, Index},
     declarations::declarations,
     events::{EventReader, Symbols},
     transactions::physical_scale,
@@ -31,6 +32,8 @@ struct Window {
     first_start_fs: Option<String>,
     last_start_fs: Option<String>,
     index_limit: Option<usize>,
+    build_sparse_index: Option<bool>,
+    sparse_index: Option<Index>,
 }
 
 #[derive(Default)]
@@ -166,6 +169,99 @@ fn open_source<'a>(
     Ok(&mut active.back_mut().unwrap().1)
 }
 
+fn assertion_row(path: &str, status: &str, start: u64, end: u64) -> Value {
+    json!({"path": path, "status": status, "start": start.to_string(), "end": end.to_string()})
+}
+
+fn indexed_window(
+    index: Index,
+    sources: &[Source],
+    bounds: &[Option<(u64, u64)>],
+    unit: u128,
+    first: Option<i128>,
+    last: Option<i128>,
+    limit: usize,
+) -> io::Result<Value> {
+    let mut active = VecDeque::new();
+    let mut attempts = Vec::new();
+    let mut records = Vec::new();
+    let mut visited = 0;
+    let mut truncated = false;
+    let time = |tick| i128::try_from(u128::from(tick) * unit).unwrap_or(i128::MAX);
+    'blocks: for block in index.blocks {
+        if first.is_some_and(|first| time(block.max_start) < first)
+            || last.is_some_and(|last| time(block.min_start) > last)
+        {
+            continue;
+        }
+        let Some((start, end)) = bounds[block.source] else {
+            return Err(invalid("Invalid FSDB assertion index source range"));
+        };
+        let OpenSource {
+            file,
+            reader,
+            symbols,
+        } = open_source(&mut active, sources, block.source)?;
+        let samples =
+            reader.read_assertion_group(file, block.checkpoint, block.skip + block.count)?;
+        visited += samples.len();
+        let samples = &samples[block.skip..];
+        if !block.matches(samples)
+            || samples
+                .iter()
+                .any(|sample| sample.end < start || sample.end > end)
+        {
+            return Err(invalid(
+                "The independent FSDB assertion index no longer matches the recording",
+            ));
+        }
+        if symbols.is_none() {
+            *symbols = Some(Symbols::open(file)?);
+        }
+        for (offset, sample) in samples.iter().enumerate() {
+            let time = time(sample.start);
+            if first.is_some_and(|first| time < first) || last.is_some_and(|last| time > last) {
+                continue;
+            }
+            if attempts.len() >= limit {
+                truncated = true;
+                break 'blocks;
+            }
+            let status = symbols.as_ref().unwrap().value(sample.status)?;
+            attempts.push(assertion_row(&block.path, status, sample.start, sample.end));
+            records.push(block.first_record + offset as u64);
+        }
+    }
+    Ok(json!({
+        "scale": index.scale, "unreadable": 0, "truncated": truncated, "finalized": true,
+        "queryApplied": false, "windowApplied": true, "visited": visited,
+        "nextOffset": truncated.then_some(attempts.len()), "cursorRetained": false, "recordOffset": 0,
+        "recordNumbers": records, "attempts": attempts, "assertionSparseIndexUsed": true,
+    }))
+}
+
+fn virtual_ranges(bounds: &[Option<(u64, u64)>], scale: &str) -> io::Result<Value> {
+    let tick = u128::from(
+        physical_scale(scale).ok_or_else(|| invalid("Unsupported FSDB assertion time scale"))?,
+    );
+    let mut ranges: Vec<_> = bounds.iter().copied().flatten().collect();
+    ranges.sort_unstable();
+    let mut continuous: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some((_, previous_end)) = continuous
+            .last_mut()
+            .filter(|(_, previous_end)| start <= *previous_end)
+        {
+            *previous_end = (*previous_end).max(end);
+        } else {
+            continuous.push((start, end));
+        }
+    }
+    Ok(json!(continuous.into_iter().map(|(start, end)| json!({
+        "startFs": (u128::from(start) * tick).to_string(), "endFs": (u128::from(end) * tick).to_string(),
+    })).collect::<Vec<_>>()))
+}
+
 pub fn read_assertions(
     path: impl AsRef<Path>,
     limit: usize,
@@ -195,7 +291,7 @@ pub fn read_assertions(
         return Err(invalid("Invalid selection of FSDB assertion records"));
     }
     let exact: Option<Exact> = exact.map(serde_json::from_value).transpose()?;
-    let window: Option<Window> = window.map(serde_json::from_value).transpose()?;
+    let mut window: Option<Window> = window.map(serde_json::from_value).transpose()?;
     let valid_path = |path: &str| !path.is_empty() && !path.contains('\0') && path.len() <= 4096;
     if exact.as_ref().is_some_and(|query| !valid_path(&query.path))
         || window.as_ref().is_some_and(|query| {
@@ -241,8 +337,31 @@ pub fn read_assertions(
     let mut scale = None;
     let mut finalized = true;
     let mut sources = Vec::with_capacity(paths.len());
+    let mut identity = blake3::Hasher::new();
+    identity.update(match mode {
+        Some(Mode::Switch) => b"switch",
+        Some(Mode::Stitch) => b"stitch",
+        None => b"physical",
+    });
     for path in paths {
         let mut file = FileReader::open(&path)?;
+        let metadata = file.file.metadata()?;
+        identity.update(path.as_os_str().as_encoded_bytes());
+        identity.update(&[0]);
+        identity.update(&metadata.len().to_le_bytes());
+        identity.update(format!("{:?}", metadata.modified()?).as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for field in [
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime() as u64,
+                metadata.ctime_nsec() as u64,
+            ] {
+                identity.update(&field.to_le_bytes());
+            }
+        }
         if scale
             .as_ref()
             .is_some_and(|scale| scale != &file.container.timescale)
@@ -264,13 +383,7 @@ pub fn read_assertions(
         Some(mode) => timeline(&sources, mode)?,
         None => vec![Some((0, u64::MAX))],
     };
-    let files = sources
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(index, _)| mode != Some(Mode::Switch) || bounds[*index].is_some())
-        .map(|(index, source)| FileReader::open(&source.path).map(|file| (index, file)));
-    let properties = property_sources(files, &sources)?;
+    let ranges = mode.map(|_| virtual_ranges(&bounds, &scale)).transpose()?;
     let unit = if exact_time.is_some() || first.is_some() || last.is_some() {
         u128::from(
             physical_scale(&scale)
@@ -279,6 +392,36 @@ pub fn read_assertions(
     } else {
         1
     };
+    let paths = window.as_ref().map_or_else(Vec::new, |window| {
+        let mut paths = window.paths.clone();
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    });
+    let limit = limit.clamp(1, 10_000);
+    let identity = identity.finalize().to_hex().to_string();
+    if let Some(saved) = window
+        .as_mut()
+        .and_then(|window| window.sparse_index.take())
+    {
+        if !finalized || !saved.valid(&scale, &identity, &paths, sources.len()) {
+            return Err(invalid(
+                "The independent FSDB assertion index no longer matches the recording",
+            ));
+        }
+        let mut response = indexed_window(saved, &sources, &bounds, unit, first, last, limit)?;
+        if let Some(ranges) = ranges {
+            response["assertionRanges"] = ranges;
+        }
+        return Ok(response);
+    }
+    let files = sources
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(index, _)| mode != Some(Mode::Switch) || bounds[*index].is_some())
+        .map(|(index, source)| FileReader::open(&source.path).map(|file| (index, file)));
+    let properties = property_sources(files, &sources)?;
     let mut active = VecDeque::new();
     let mut attempts = Vec::new();
     let mut record_numbers = Vec::new();
@@ -294,6 +437,10 @@ pub fn read_assertions(
         .and_then(|query| query.index_limit)
         .map(|limit| limit.min(4096));
     let mut index_overflow = false;
+    let mut sparse = window
+        .as_ref()
+        .is_some_and(|window| window.build_sparse_index == Some(true))
+        .then(Builder::default);
     'properties: for (path, segments) in properties {
         if exact.as_ref().is_some_and(|query| path != query.path) {
             continue;
@@ -320,61 +467,74 @@ pub fn read_assertions(
             if symbols.is_none() {
                 *symbols = Some(Symbols::open(file)?);
             }
-            for sample in samples
-                .into_iter()
-                .filter(|sample| sample.end >= start && sample.end <= end)
-            {
-                let Ok(status) = symbols.as_ref().unwrap().value(sample.status) else {
-                    unreadable += 1;
-                    continue;
-                };
-                visited += 1;
-                let time = u128::from(sample.start) * unit;
-                if !scoped
-                    || exact_time.is_some_and(|wanted| time != wanted)
-                    || requested
-                        .as_mut()
-                        .is_some_and(|records| records.peek() != Some(&visited))
-                {
-                    continue;
-                }
-                let row = || {
-                    json!({
-                        "path": path, "status": status,
-                        "start": sample.start.to_string(), "end": sample.end.to_string(),
-                    })
-                };
-                if let Some(limit) = index_limit {
-                    index_bytes += path.len() + status.len() + 64;
-                    if index.len() >= limit || index_bytes > 2 * 1024 * 1024 {
-                        index.clear();
-                        index_limit = None;
-                        index_overflow = true;
-                    } else {
-                        index.push((visited, row()));
+            for group in samples {
+                let clipped_prefix = group.attempts.partition_point(|sample| sample.end < start);
+                let end = group.attempts.partition_point(|sample| sample.end <= end);
+                let kept = &group.attempts[clipped_prefix..end];
+                if scoped && !kept.is_empty() {
+                    if let Some(builder) = sparse.as_mut() {
+                        if !builder.push(Block::new(
+                            &path,
+                            source_index,
+                            group.checkpoint,
+                            clipped_prefix,
+                            visited + 1,
+                            kept,
+                        )) {
+                            sparse = None;
+                        }
                     }
                 }
-                let time = i128::try_from(time).unwrap_or(i128::MAX);
-                if first.is_some_and(|first| time < first) || last.is_some_and(|last| time > last) {
-                    continue;
-                }
-                if skip != 0 {
-                    skip -= 1;
-                    continue;
-                }
-                if attempts.len() >= limit.clamp(1, 10_000) {
-                    truncated = true;
-                    if index_limit.is_none() {
-                        break 'properties;
+                for sample in kept {
+                    let Ok(status) = symbols.as_ref().unwrap().value(sample.status) else {
+                        unreadable += 1;
+                        continue;
+                    };
+                    visited += 1;
+                    let time = u128::from(sample.start) * unit;
+                    if !scoped
+                        || exact_time.is_some_and(|wanted| time != wanted)
+                        || requested
+                            .as_mut()
+                            .is_some_and(|records| records.peek() != Some(&visited))
+                    {
+                        continue;
                     }
-                    continue;
-                }
-                attempts.push(row());
-                record_numbers.push(visited);
-                if let Some(records) = requested.as_mut() {
-                    records.next();
-                    if records.peek().is_none() {
-                        break 'properties;
+                    let row = || assertion_row(&path, status, sample.start, sample.end);
+                    if let Some(limit) = index_limit {
+                        index_bytes += path.len() + status.len() + 64;
+                        if index.len() >= limit || index_bytes > 2 * 1024 * 1024 {
+                            index.clear();
+                            index_limit = None;
+                            index_overflow = true;
+                        } else {
+                            index.push((visited, row()));
+                        }
+                    }
+                    let time = i128::try_from(time).unwrap_or(i128::MAX);
+                    if first.is_some_and(|first| time < first)
+                        || last.is_some_and(|last| time > last)
+                    {
+                        continue;
+                    }
+                    if skip != 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    if attempts.len() >= limit {
+                        truncated = true;
+                        if index_limit.is_none() && sparse.is_none() {
+                            break 'properties;
+                        }
+                        continue;
+                    }
+                    attempts.push(row());
+                    record_numbers.push(visited);
+                    if let Some(records) = requested.as_mut() {
+                        records.next();
+                        if records.peek().is_none() {
+                            break 'properties;
+                        }
                     }
                 }
             }
@@ -395,32 +555,17 @@ pub fn read_assertions(
         "nextOffset": next_offset, "cursorRetained": false, "recordOffset": offset,
         "recordNumbers": (window.is_some() || records.is_some()).then_some(record_numbers), "attempts": attempts,
     });
-    if mode.is_some() {
-        let tick = u128::from(
-            physical_scale(&scale)
-                .ok_or_else(|| invalid("Unsupported FSDB assertion time scale"))?,
-        );
-        let mut ranges: Vec<_> = bounds.into_iter().flatten().collect();
-        ranges.sort_unstable();
-        let mut continuous: Vec<(u64, u64)> = Vec::new();
-        for (start, end) in ranges {
-            if let Some((_, previous_end)) = continuous
-                .last_mut()
-                .filter(|(_, previous_end)| start <= *previous_end)
-            {
-                *previous_end = (*previous_end).max(end);
-            } else {
-                continuous.push((start, end));
-            }
-        }
-        response["assertionRanges"] = json!(continuous.into_iter().map(|(start, end)| json!({
-            "startFs": (u128::from(start) * tick).to_string(), "endFs": (u128::from(end) * tick).to_string(),
-        })).collect::<Vec<_>>());
+    if let Some(ranges) = ranges {
+        response["assertionRanges"] = ranges;
     }
     if index_overflow {
         response["assertionIndexOverflow"] = json!(true);
     } else if index_limit.is_some() && finalized && unreadable == 0 {
         response["assertionIndex"] = json!(index);
+    }
+    if let Some(builder) = sparse.filter(|_| finalized && unreadable == 0) {
+        response["assertionSparseIndex"] =
+            json!(Index::new(scale, identity, paths, builder.blocks));
     }
     Ok(response)
 }

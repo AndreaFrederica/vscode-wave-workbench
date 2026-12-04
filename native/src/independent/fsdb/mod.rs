@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+mod assertion_index;
 mod assertions;
 mod connections;
 mod declarations;

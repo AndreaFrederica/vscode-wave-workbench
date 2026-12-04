@@ -6258,6 +6258,38 @@ test("a dense FSDB assertion index seeks by completion tick and verifies origina
   }
 });
 
+test("independent assertion indexes reopen a late virtual FSDB window at native packet checkpoints", {
+  skip: !process.env.WAVE_TEST_VCS_SEGMENTED_ASSERTIONS || !process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY,
+}, async () => {
+  const root = process.env.WAVE_TEST_VCS_SEGMENTED_ASSERTIONS;
+  const filename = path.join(root, "manual", "nested.vf");
+  const assertionSegments = { mode: "stitch", paths: [
+    path.join(root, "manual", "second.fsdb"), path.join(root, "manual", "first.fsdb"),
+  ] };
+  const window = { firstStartFs: "22001000000", lastStartFs: "22001000000" };
+  const read = async (assertionWindow, limit = 2) => {
+    const backend = new Backend(process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY, { args: ["--independent"] });
+    try {
+      return await backend.request("fsdbAssertions", { path: filename, assertionSegments, assertionWindow, limit });
+    } finally {
+      backend.dispose();
+    }
+  };
+  const cold = await read({ ...window, buildSparseIndex: true, indexLimit: 4096 }, 1);
+  assert.equal(cold.assertionIndexOverflow, true);
+  assert.equal(cold.truncated, true);
+  const sparseIndex = cold.assertionSparseIndex;
+  const warm = await read({ ...window, sparseIndex });
+  assert.deepEqual(warm.recordNumbers, [11001, 11004]);
+  assert.deepEqual(warm.assertionRanges, cold.assertionRanges);
+  assert.equal(warm.assertionSparseIndexUsed, true);
+  assert.equal(warm.attempts[1].end, "22003");
+  assert.ok(warm.visited < cold.visited / 20);
+  const tampered = structuredClone(sparseIndex);
+  tampered.blocks.pop();
+  await assert.rejects(read({ ...window, sparseIndex: tampered }), /index no longer matches/);
+});
+
 test("virtual FSDB assertion indexes follow member replacement and reject missing members", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-fsdb-stitch-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

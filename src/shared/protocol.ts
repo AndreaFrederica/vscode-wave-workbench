@@ -411,7 +411,7 @@ export interface BackendProtocol {
       path: string; limit?: number; offset?: number; keepAssertionCursor?: boolean;
       assertionQuery?: { path: string; startFs: string };
       assertionWindow?: { paths?: string[]; firstStartFs?: string; lastStartFs?: string; indexLimit?: number;
-        buildSparseIndex?: boolean; sparseIndex?: { scale: string; blocks: unknown[] } };
+        buildSparseIndex?: boolean; sparseIndex?: { scale: string; blocks: unknown[]; kind?: "independent-v1" } };
       assertionRecords?: readonly number[];
       assertionSegments?: { mode: "stitch" | "switch"; paths: string[] };
     };

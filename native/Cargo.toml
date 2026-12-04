@@ -14,10 +14,10 @@ name = "wave-backend"
 path = "src/main.rs"
 
 [features]
-verdi-sdk = ["dep:blake3"]
+verdi-sdk = []
 
 [dependencies]
-blake3 = { version = "1", optional = true }
+blake3 = "1"
 blosc-src = { version = "0.3.8", features = ["lz4", "snappy", "zlib", "zstd"] }
 flate2 = "1"
 fst-reader = "0.17.1"

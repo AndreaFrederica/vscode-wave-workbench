@@ -774,11 +774,10 @@ async function readFsdbVerification(
       backend = paged && !direct ? createBackend(input) : undefined;
       const readWindow = (window: BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"]) =>
         query("fsdbAssertions", undefined, undefined, options.limit, undefined, undefined, window, input);
-      const windowRead = assertionWindow && (assertionSegments
-        ? { page: await readWindow(assertionWindow), indexUsed: undefined }
-        : await readAssertionWindow(
-          createBackend, filename, identity, assertionWindow, options.limit, scaleFor, operation, readWindow,
-        ));
+      const windowRead = assertionWindow && await readAssertionWindow(
+        createBackend, filename, identity, assertionWindow, options.limit, scaleFor, operation, readWindow,
+        options.independentAssertions,
+      );
       let page = direct ?? windowRead?.page ??
         await query("fsdbAssertions", undefined, backend, undefined, undefined, undefined, undefined, input);
       const scale = page.scale;

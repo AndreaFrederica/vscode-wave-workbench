@@ -12,6 +12,7 @@ use std::{
     io,
     sync::Arc,
 };
+use serde::{Deserialize, Serialize};
 
 pub type Events = Vec<(u64, String)>;
 const PAGE: usize = 65536;
@@ -842,47 +843,83 @@ pub(super) struct AssertionAttempt {
     pub(super) status: u32,
 }
 
-fn assertion_packet(
+pub(super) const ASSERTION_GROUP_ROWS: usize = 256;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AssertionCheckpoint {
+    window: usize,
+    address: usize,
+    #[serde(with = "super::assertion_index::decimal")]
+    previous_end: u64,
+}
+
+pub(super) struct AssertionGroup {
+    pub(super) checkpoint: AssertionCheckpoint,
+    pub(super) attempts: Vec<AssertionAttempt>,
+}
+
+fn assertion_sample(
     input: &mut impl Input,
+    deltas: &[u64],
+    sequence: bool,
+    previous_end: u64,
+) -> io::Result<AssertionAttempt> {
+    let (opcode, sequence_width) = event_opcode(input.byte()?, sequence);
+    if opcode >= 0x40 {
+        return Err(invalid("Unrecognized FSDB assertion packet operation"));
+    }
+    let time_width = opcode >> 4;
+    let delay = if time_width == 3 {
+        0
+    } else if deltas.is_empty() {
+        // Switch-dump continuation files store the ending tick and later deltas directly.
+        timestamp(input, 1 << time_width)?
+    } else {
+        delta(input, deltas, 1 << time_width)?
+    };
+    let end = previous_end.checked_add(delay).ok_or_else(|| invalid("FSDB assertion timestamp overflow"))?;
+    if let Some(width) = sequence_width {
+        input.uint(width)?;
+    }
+    let duration = timestamp(input, 1 << ((opcode >> 2) & 3))?;
+    let start = end.checked_sub(duration).ok_or_else(|| invalid("FSDB assertion starts before tick zero"))?;
+    let status = u32::try_from(input.uint(1 << (opcode & 3))?)
+        .map_err(|_| invalid("FSDB assertion status exceeds u32"))?;
+    Ok(AssertionAttempt { start, end, status })
+}
+
+fn assertion_packet(
+    input: &mut PagedInput<'_>,
     deltas: &[u64],
     record: &ExternalRecord,
     sequence: bool,
-) -> io::Result<Vec<AssertionAttempt>> {
+) -> io::Result<Vec<AssertionGroup>> {
     if input.take(6)? != [0x1b, 3, 16, 0, 0, 0] || record.states != 0 {
         return Err(invalid("Unrecognized FSDB assertion packet header"));
     }
-    let mut attempts = Vec::with_capacity(record.count);
-    let (mut end, mut max_delta) = (0u64, 0);
-    for index in 0..record.count {
-        let (opcode, sequence_width) = event_opcode(input.byte()?, sequence);
-        if opcode >= 0x40 {
-            return Err(invalid("Unrecognized FSDB assertion packet operation"));
-        }
-        let time_width = opcode >> 4;
-        let delay = if time_width == 3 {
-            0
-        } else if deltas.is_empty() {
-            // Switch-dump continuation files store the ending tick and later deltas directly.
-            timestamp(input, 1 << time_width)?
-        } else {
-            delta(input, deltas, 1 << time_width)?
+    let mut groups = Vec::with_capacity(record.count.div_ceil(ASSERTION_GROUP_ROWS));
+    let (mut first, mut end, mut max_delta) = (None, 0u64, 0);
+    for offset in (0..record.count).step_by(ASSERTION_GROUP_ROWS) {
+        let checkpoint = AssertionCheckpoint {
+            window: input.window, address: input.page_index * PAGE + input.position, previous_end: end,
         };
-        if index != 0 {
-            max_delta = max_delta.max(delay);
+        let mut attempts = Vec::with_capacity((record.count - offset).min(ASSERTION_GROUP_ROWS));
+        for _ in offset..(offset + ASSERTION_GROUP_ROWS).min(record.count) {
+            let attempt = assertion_sample(input, deltas, sequence, end)?;
+            if first.is_some() {
+                max_delta = max_delta.max(attempt.end - end);
+            } else {
+                first = Some(attempt.end);
+            }
+            end = attempt.end;
+            attempts.push(attempt);
         }
-        end = end.checked_add(delay).ok_or_else(|| invalid("FSDB assertion timestamp overflow"))?;
-        if let Some(width) = sequence_width {
-            input.uint(width)?;
-        }
-        let duration = timestamp(input, 1 << ((opcode >> 2) & 3))?;
-        let start = end.checked_sub(duration).ok_or_else(|| invalid("FSDB assertion starts before tick zero"))?;
-        let status = u32::try_from(input.uint(1 << (opcode & 3))?)
-            .map_err(|_| invalid("FSDB assertion status exceeds u32"))?;
-        attempts.push(AssertionAttempt { start, end, status });
+        groups.push(AssertionGroup { checkpoint, attempts });
     }
     input.expect(0xc1)?;
-    record.check_times(max_delta, attempts[0].end, end)?;
-    Ok(attempts)
+    record.check_times(max_delta, first.unwrap(), end)?;
+    Ok(groups)
 }
 
 impl EventReader {
@@ -1010,7 +1047,7 @@ impl EventReader {
             .is_some_and(|entry| entry.address != 0)
     }
 
-    pub(super) fn read_assertion_chain(&mut self, file: &mut FileReader, signal: u32) -> io::Result<Vec<AssertionAttempt>> {
+    pub(super) fn read_assertion_chain(&mut self, file: &mut FileReader, signal: u32) -> io::Result<Vec<AssertionGroup>> {
         let sequence = file.container.has_event_sequence;
         let mut address = self.table.get(signal as usize)
             .ok_or_else(|| invalid("Unknown FSDB assertion signal"))?.address;
@@ -1032,6 +1069,28 @@ impl EventReader {
             address = previous;
         }
         Ok(segments.into_iter().rev().flatten().collect())
+    }
+
+    pub(super) fn read_assertion_group(
+        &mut self,
+        file: &mut FileReader,
+        checkpoint: AssertionCheckpoint,
+        count: usize,
+    ) -> io::Result<Vec<AssertionAttempt>> {
+        if !(1..=ASSERTION_GROUP_ROWS).contains(&count) {
+            return Err(invalid("Invalid FSDB assertion checkpoint count"));
+        }
+        let sequence = file.container.has_event_sequence;
+        let deltas = &self.dictionaries.get(checkpoint.window)
+            .ok_or_else(|| invalid("Invalid FSDB assertion checkpoint window"))?.deltas;
+        let mut values = PagedInput::new(file, &mut self.cache, PageKind::Value, checkpoint.window,
+            checkpoint.address / PAGE, checkpoint.address % PAGE)?;
+        let mut end = checkpoint.previous_end;
+        (0..count).map(|_| {
+            let row = assertion_sample(&mut values, deltas, sequence, end)?;
+            end = row.end;
+            Ok(row)
+        }).collect()
     }
 
     pub(super) fn events(

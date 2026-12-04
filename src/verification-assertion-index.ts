@@ -8,7 +8,7 @@ type AssertionPage = BackendProtocol["fsdbAssertions"]["result"];
 type IndexedWindow = NonNullable<BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"]>;
 export type AssertionWindow = Omit<IndexedWindow, "indexLimit" | "buildSparseIndex" | "sparseIndex">;
 type IndexedAttempt = { record: number; start: bigint; attempt: AssertionPage["attempts"][number] };
-type AssertionIndex = { scale: string; byStart: IndexedAttempt[] };
+type AssertionIndex = { scale: string; byStart: IndexedAttempt[]; ranges: AssertionPage["assertionRanges"] };
 type SparseIndex = NonNullable<IndexedWindow["sparseIndex"]>;
 
 const maximumAttempts = 4096;
@@ -16,9 +16,10 @@ const maximumScopes = 8;
 // A false entry records that the scope exceeds the native index limits.
 const indexes = new WeakMap<object, Map<string, AssertionIndex | SparseIndex | false>>();
 
-function sparseIndex(value: unknown): value is SparseIndex {
+function sparseIndex(value: unknown, independent: boolean): value is SparseIndex {
   const index = value as SparseIndex | undefined;
-  return !!index && typeof index.scale === "string" && Array.isArray(index.blocks) && index.blocks.length <= 8192;
+  return !!index && (independent ? index.kind === "independent-v1" : index.kind === undefined) &&
+    typeof index.scale === "string" && Array.isArray(index.blocks) && index.blocks.length <= 8192;
 }
 
 function timeBound(attempts: IndexedAttempt[], start: bigint, inclusive: boolean) {
@@ -36,6 +37,7 @@ export async function readAssertionWindow(
   owner: object, filename: string, before: string | undefined, window: AssertionWindow, limit: number | undefined,
   scaleFor: (scale: string) => bigint, operation: AbortSignal,
   read: (query: IndexedWindow) => Promise<AssertionPage>,
+  independent = false,
 ): Promise<{ page: AssertionPage; indexUsed?: true }> {
   const direct = async () => ({ page: await read(window) });
   if (!window.paths?.length && window.firstStartFs === undefined && window.lastStartFs === undefined)
@@ -51,7 +53,8 @@ export async function readAssertionWindow(
 
   operation.throwIfAborted();
   if (before === undefined) return direct();
-  const key = JSON.stringify(["fsdb-assertion-index-v2", filename, before, [...paths].sort()]);
+  const key = JSON.stringify([independent ? "fsdb-independent-assertion-index-v1" : "fsdb-assertion-index-v2",
+    filename, before, [...paths].sort()]);
   let cache = indexes.get(owner);
   if (!cache) indexes.set(owner, cache = new Map());
   const cached = cache.get(key);
@@ -61,7 +64,8 @@ export async function readAssertionWindow(
   }
   if (cached === false) return direct();
   if (cached && "byStart" in cached) {
-    const { scale, byStart } = cached;
+    if (before !== (await inspectFsdbRecording(filename))?.identity) return direct();
+    const { scale, byStart, ranges } = cached;
     const low = first === undefined ? 0 : timeBound(byStart, first, false);
     const high = last === undefined ? byStart.length : timeBound(byStart, last, true);
     const rows = byStart.slice(low, high).sort((a, b) => a.record - b.record);
@@ -69,6 +73,7 @@ export async function readAssertionWindow(
     const attempts = rows.slice(0, capped);
     return { indexUsed: true, page: {
       scale, finalized: true, unreadable: 0, windowApplied: true, visited: 0,
+      ...(ranges && { assertionRanges: ranges }),
       truncated: rows.length > capped, attempts: attempts.map(row => row.attempt),
       recordNumbers: attempts.map(row => row.record),
     } };
@@ -82,7 +87,7 @@ export async function readAssertionWindow(
   const saved = cached ?? await readReplayCache(key, "assertion");
   operation.throwIfAborted();
   if (before !== (await inspectFsdbRecording(filename))?.identity) return direct();
-  if (sparseIndex(saved)) {
+  if (sparseIndex(saved, independent)) {
     try {
       const page = await read({ ...window, sparseIndex: saved });
       if (page.assertionSparseIndexUsed && before !== (await inspectFsdbRecording(filename))?.identity) return direct();
@@ -90,8 +95,10 @@ export async function readAssertionWindow(
       return { page, indexUsed: page.assertionSparseIndexUsed };
     } catch (error) {
       if (operation.aborted) throw error;
-      remember(false);
-      return direct();
+      if (!independent) {
+        remember(false);
+        return direct();
+      }
     }
   }
 
@@ -109,12 +116,12 @@ export async function readAssertionWindow(
     const ticks = scaleFor(page.scale);
     const byStart = rows.map(([record, attempt]) => ({ record, attempt, start: BigInt(attempt.start) * ticks }));
     byStart.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.record - b.record);
-    remember({ scale: page.scale, byStart });
-  } else if (sparseIndex(sparse) && page.finalized && !page.unreadable) {
+    remember({ scale: page.scale, byStart, ranges: page.assertionRanges });
+  } else if (sparseIndex(sparse, independent) && page.finalized && !page.unreadable) {
     remember(sparse);
   } else if (page.assertionIndexOverflow) {
     remember(false);
   }
-  if (sparseIndex(sparse) && page.finalized && !page.unreadable) await writeReplayCache(key, sparse, "assertion");
+  if (sparseIndex(sparse, independent) && page.finalized && !page.unreadable) await writeReplayCache(key, sparse, "assertion");
   return { page };
 }
