@@ -1877,12 +1877,15 @@ test("nCompare reports the original missing-clock declaration after a project ro
 test("nCompare retains clock progress across empty and overlapping windows", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-compare-clock-windows-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const open = async (name, rising, end, data = 0) => {
+  const open = async (name, rising, end, data = 0, dataAt) => {
     const filename = path.join(directory, name + ".vcd");
+    const changes = rising.flatMap(tick => [[tick, "1!"], [tick + 1, "0!"]]);
+    if (dataAt !== undefined) changes.push([dataAt, data + "%"]);
+    changes.sort(([left], [right]) => left - right);
     await writeFile(filename, [
       "$timescale 1ns $end", "$scope module tb $end", "$var wire 1 ! clk $end",
-      "$var wire 1 % data $end", "$upscope $end", "$enddefinitions $end", "#0", "0!", data + "%",
-      ...rising.flatMap(tick => ["#" + tick, "1!", "#" + (tick + 1), "0!"]),
+      "$var wire 1 % data $end", "$upscope $end", "$enddefinitions $end", "#0", "0!", (dataAt === undefined ? data : 0) + "%",
+      ...changes.flatMap(([tick, value]) => ["#" + tick, value]),
       "#" + end, "",
     ].join("\n"));
     const backend = new Backend(path.resolve(__dirname, "../bin/wave-backend-independent"));
@@ -1931,6 +1934,32 @@ test("nCompare retains clock progress across empty and overlapping windows", asy
     ["5000000", "5000000", undefined, undefined],
     ["8000000", "8000000", "11000000", "9000000"],
   ]);
+
+  const [touchingReference, touchingCandidate] = await Promise.all([
+    open("touching-reference", [20, 40, 60, 80], 110),
+    open("touching-candidate", [30, 50, 70, 90], 120, 1, 55),
+  ]);
+  await writeFile(filename, [
+    "cmpOpenFsdb touching-reference.vcd touching-candidate.vcd",
+    "cmpSetCmpOption -time (0ns,62ns) (62ns,100ns)",
+    "cmpSetCmpTrigger GOLDEN -clock tb.clk -setup 1ns -hold 1ns -sample 2ns",
+    "cmpSetCmpTrigger SECONDARY -clock tb.clk -setup 1ns -hold 1ns -sample 3ns",
+    "cmpSetSignalPair tb.data", "cmpCompare",
+  ].join("\n"));
+  const touching = await compareWaveforms(touchingReference, touchingCandidate, await readNCompareRule(filename), operation());
+  const positions = result => result.differences.map(({ window, referenceTick, candidateTick, endFsExclusive }) =>
+    [window, referenceTick, candidateTick, endFsExclusive]);
+  assert.deepEqual(positions(touching), [[1, "62", "73", "63000000"], [1, "82", "93", "83000000"]]);
+  const report = path.join(directory, "touching.nce");
+  await writeFile(report, [
+    "011 1 T `G:/tb/clk` R 1ns 1ns 2ns F 100ns 0ns 50ns F ``",
+    "011 2 T `S:/tb/clk` R 1ns 1ns 3ns F 100ns 0ns 50ns F ``",
+    "010 3 F F 1000 100 T T 0ns 0ns 0ns 2 0ns 62ns 62ns 100ns 2 2",
+    '500 "touching-reference.vcd" "touching-candidate.vcd" 1n 1n 1 1 2',
+    "510 62ns 73ns 1ns 1ns `/tb/data` `/tb/data` 3 1 2 0 1",
+    "510 82ns 93ns 1ns 1ns `/tb/data` `/tb/data` 3 1 2 0 1",
+  ].join("\n"));
+  assert.deepEqual(positions(await readNCompareReport(report, operation())), positions(touching));
 
   await writeFile(filename, [
     "cmpOpenFsdb dense.vcd short.vcd",

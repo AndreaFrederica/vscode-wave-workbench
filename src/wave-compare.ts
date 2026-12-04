@@ -5165,7 +5165,11 @@ async function* planWaveformGroup(
       const referenceShift = clockSampleOffset(0);
       const overlappingClockWindow = nativeClockPair && previousClockWindow &&
         window.start < previousClockWindow.end;
-      const retainedReference = overlappingClockWindow && previousClockWindow?.reference === firstCycle;
+      // An unpaired sample at a shared boundary is still pending when the next window opens.
+      const retainedReference = nativeClockPair && previousClockWindow?.reference === firstCycle &&
+        (overlappingClockWindow || window.start === previousClockWindow.end &&
+          previousClockWindow.pairedReference !== firstCycle &&
+          clockSampleTime(sampleClocks[0], firstCycle, referenceScale) === window.start);
       const referenceOpening = mixedZeroClock && zeroClock[0] && window.requestedStart !== undefined
         ? max(window.start, window.candidateStart + offset) : window.start;
       const referenceFirst = referenceOpening + (retainedReference ? 0n : max(0n, referenceShift));

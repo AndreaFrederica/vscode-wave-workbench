@@ -208,6 +208,15 @@ function readSection(filename: string, lines: string[], operation: AbortSignal, 
             const windows = options.get(fields[6])?.windows;
             let window = windows?.find(({ reference }) =>
               start >= BigInt(reference.startFs) && start <= BigInt(reference.endFs))?.index;
+            // The reference anchor alone cannot identify which selection paired this boundary sample.
+            if (code === "510" && window !== undefined && windows && summary.pairTriggers[pair].every(trigger =>
+              trigger.clock && !trigger.cycle && !trigger.condition)) {
+              const current = windows[window];
+              const next = windows[window + 1];
+              if (current.reference.endFs === String(start) && next?.reference.startFs === String(start) &&
+                  current.candidate && next.candidate && candidateStart > BigInt(current.candidate.endFs) &&
+                  candidateStart <= BigInt(next.candidate.endFs)) window = next.index;
+            }
             if (duration < 0n && candidateDuration < 0n) {
               // A reopened gate can put both anchors in a later selection
               // while both signed endpoints still identify the originating selection.
