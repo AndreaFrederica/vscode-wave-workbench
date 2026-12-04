@@ -11032,6 +11032,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面与集中回归。** VS Code 打开真实 `.nce`，从基准 `STAGE` 保持违例跳到 tick 185，从待测 `ALT` 保持违例和待测 `STAGE` 采样耗尽分别跳到 tick 395。构建和类型检查通过。Node 360 项通过、0 项失败、737 项按夹具配置跳过。证据见 `/tmp/ww-native-clock-diagnostics-1307.TIuEWE` 的 `stability-baseline.jsonl`、`stability.jsonl`、`comparison.jsonl`、`desktop-diagnostics-evidence.json` 和 `regression.log`。
 - [ ] **剩余时序范围。** 组合触发、门控、同刻有序采样及逐边因果仍待对齐。本轮时钟规则未生成周期稳定性记录 `532`。
 
+### 长期对齐批次 1308
+
+- [x] **单侧条件门控下的 VHDL 活动扇入回溯。** 对双时钟组合触发重放，先按原生报告核验种子及活动输入的采样，再用同一窗口中的配对拍号寻找持续差异。回溯下界使用实际采样时间，保留两侧录波 tick 与原始报告锚点。
+- [x] **VCS MX、Verdi nCompare 和 VS Code。** 门控分别放在基准侧和待测侧，另测带 100 ps 保持窗的规则。三个用例都从两侧 6/7 ns 回溯至 4/5 ns。桌面从真实 `.nce` 选取 VHDL `ALT` 后跳到 tick 400/500。双侧门控和有序采样的对照用例仍显示报告锚点。证据见 `/tmp/ww-vhdl-combined-history-1308.HvzTEm` 的 `*-divergence-600.json`、`one-baseline-600.json` 和 `desktop-gated-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 360 项通过、0 项失败、737 项按夹具配置跳过。
+- [ ] **剩余时序范围。** 双侧独立门控、同刻有序采样、录波精度混合和逐边因果仍待对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -865,9 +865,11 @@ export function createComparisonRunner(
           for (const row of rows) {
             const key = nativeDifferenceKey(row);
             const sample = counts.get(key) === 1 ? samples.get(key) : undefined;
-            const verified = sample?.candidateSampleFs !== undefined && sample.referenceSampleFs !== undefined
-              ? withNativeSample(row, sample) : row;
-            differences.push({ ...verified, pair });
+            if (sample?.candidateSampleFs !== undefined && sample.referenceSampleFs !== undefined) {
+              const verified = withNativeSample(row, sample);
+              if (replay && "pairedClockSamples" in replay && replay.pairedClockSamples) verified.cycle = sample.cycle;
+              differences.push({ ...verified, pair });
+            } else differences.push({ ...row, pair });
           }
           for (const row of source.stabilityViolations) {
             if (includes(row.pair)) stabilityViolations.push({ ...row, pair });

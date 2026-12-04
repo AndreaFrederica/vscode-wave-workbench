@@ -168,7 +168,9 @@ async function traceVhdlInputHistory(
   start: bigint,
   offset: bigint,
   operation: AbortSignal,
-  cycleWindow?: { startFs: string; endFs: string; cycle?: number; nativeSeed?: { pair: Pair; row: ComparisonDifference } },
+  cycleWindow?: { startFs: string; endFs: string; cycle?: number; nativeSeed?: {
+    pair: Pair; row: ComparisonDifference; compare?: NonNullable<ComparisonResult["compareNativeFanIn"]>;
+  } },
 ) {
   const referenceScale = femtosecondsPerTick(sources.reference.meta.scale);
   const candidateScale = femtosecondsPerTick(sources.candidate.meta.scale);
@@ -194,6 +196,7 @@ async function traceVhdlInputHistory(
       return key;
     });
     const nativeSeed = cycleWindow?.nativeSeed;
+    const combinedReplay = nativeSeed?.compare;
     const nativeWindow = nativeSeed ? nativeSeed.row.window ?? 0 : undefined;
     const pairedCycleStarts = nativeSeed ? new Map<number, number>() : undefined;
     const seedPair = pairs.length;
@@ -211,12 +214,13 @@ async function traceVhdlInputHistory(
       startFs: cycleWindow.startFs,
       endFs: cycleWindow.endFs,
     } : { startFs: String(start), endFs: String(time), candidateOffsetFs: String(offset) };
-    const comparison = await compareWaveforms(sources.reference, sources.candidate, {
-      pairs, ignoreX, ignoreZ, stateMap, ...alignment, digitalSampling: "stable",
-    }, operation, 10000, pairedCycleStarts && { samples: new Map(), pairedCycleStarts });
+    const comparison = combinedReplay ? await combinedReplay(pairs, sources, operation) :
+      await compareWaveforms(sources.reference, sources.candidate, {
+        pairs, ignoreX, ignoreZ, stateMap, ...alignment, digitalSampling: "stable",
+      }, operation, 10000, pairedCycleStarts && { samples: new Map(), pairedCycleStarts });
     if (!comparison.range || comparison.truncated ||
-        (cycleWindow ? comparison.alignment.mode !== "cycle" || comparison.alignment.clockGap || comparison.alignment.clockHistoryTruncated :
-          BigInt(comparison.range.endFs) !== time)) continue;
+        (cycleWindow ? (!combinedReplay && comparison.alignment.mode !== "cycle") ||
+          comparison.alignment.clockGap || comparison.alignment.clockHistoryTruncated : BigInt(comparison.range.endFs) !== time)) continue;
     const unavailable = new Set(comparison.issues.map(issue => issue.pair));
     let cycle = cycleWindow?.cycle;
     if (nativeSeed) {
@@ -246,7 +250,8 @@ async function traceVhdlInputHistory(
       const pair = indices.get(keys[index])!;
       if (unavailable.has(pair)) continue;
       const rows = byPair.get(pair);
-      if (!rows?.length) continue;
+      if (!rows?.length || combinedReplay && rows.some(row => row.cycle === undefined)) continue;
+      if (combinedReplay) rows.sort((a, b) => a.cycle! - b.cycle!);
       const terminal = cycleWindow ? rows.findIndex(row => row.cycle === cycle &&
         row.referenceTick === input.reference.cursorTick && row.candidateTick === input.candidate.cursorTick) : rows.length - 1;
       let onset = rows[terminal];
@@ -254,16 +259,18 @@ async function traceVhdlInputHistory(
       if (cycleWindow) {
         let previous = terminal - 1;
         while (previous >= 0 && rows[previous].cycle === onset.cycle! - 1 &&
-               BigInt(rows[previous].startFs) >= start) {
+               BigInt(rows[previous].referenceSampleFs ?? rows[previous].startFs) >= start) {
           onset = rows[previous--];
         }
         if (onset === rows[terminal]) continue;
         input.history = {
           onset,
           throughFs: String(time),
-          startsAtWindowBoundary: onset.startFs === cycleWindow.startFs ||
+          startsAtWindowBoundary: (onset.referenceSampleFs ?? onset.startFs) === cycleWindow.startFs ||
+            Boolean(combinedReplay && onset.cycle === 0) ||
             nativeWindow !== undefined && onset.cycle === pairedCycleStarts?.get(nativeWindow) ||
-            previous >= 0 && rows[previous].cycle === onset.cycle! - 1 && BigInt(rows[previous].startFs) < start,
+            previous >= 0 && rows[previous].cycle === onset.cycle! - 1 &&
+              BigInt(rows[previous].referenceSampleFs ?? rows[previous].startFs) < start,
           sampling: "cycle",
           throughCycle: cycle,
         };
@@ -884,10 +891,14 @@ export async function traceComparisonDivergence(
     pairOptions.trigger && !pairOptions.condition &&
     pairOptions.digitalSampling !== "ordered" && !alignment.clockGap &&
     "clock" in pairOptions.trigger.reference && "clock" in pairOptions.trigger.candidate;
+  const combinedClock = result.compareNativeFanIn && result.nativeReport?.pairTriggers[seed.pair]?.every(trigger =>
+    trigger.clock && !trigger.cycle);
   const cycleWindow = cycles && pairOptions.alignment && !pairOptions.trigger && !pairOptions.condition && seed.cycle !== undefined
     ? { ...referenceRange, cycle: seed.cycle }
-    : nativeCycle ? { ...referenceRange, nativeSeed: { pair: names, row: seed } } : undefined;
-  if (vhdlInputDifferences.length && (!cycles || cycleWindow)) {
+    : nativeCycle || combinedClock && pairOptions.digitalSampling !== "ordered" && hasComparedSamples(seed) && !seed.changeOrders
+      ? { ...referenceRange, nativeSeed: { pair: names, row: seed, compare: combinedClock ? result.compareNativeFanIn : undefined } }
+      : undefined;
+  if (vhdlInputDifferences.length && ((!cycles && !combinedClock) || cycleWindow)) {
     try {
       await traceVhdlInputHistory(vhdlInputDifferences, sources, pairOptions, historyStart, offset, operation, cycleWindow);
     } catch (error) {
@@ -897,7 +908,10 @@ export async function traceComparisonDivergence(
   }
   const earliestVhdlInputDifference = vhdlInputDifferences
     .filter(row => row.history !== undefined)
-    .sort((left, right) => compareTicks(BigInt(left.history!.onset.startFs), BigInt(right.history!.onset.startFs)))[0];
+    .sort((left, right) => compareTicks(
+      BigInt(left.history!.onset.referenceSampleFs ?? left.history!.onset.startFs),
+      BigInt(right.history!.onset.referenceSampleFs ?? right.history!.onset.startFs),
+    ))[0];
   const candidates = new Map<
     string,
     { pair: Pair; observations: Evidence[] }
