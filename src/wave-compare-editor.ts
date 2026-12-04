@@ -421,6 +421,9 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       }]));
       function comparePath(left, right) {
         for (let index = 0; index < Math.min(left.length, right.length); index++) {
+          const leftIsScope = index < left.length - 1;
+          const rightIsScope = index < right.length - 1;
+          if (leftIsScope !== rightIsScope) return leftIsScope ? 1 : -1;
           const difference = compare(left[index], right[index]);
           if (difference) return difference;
         }
