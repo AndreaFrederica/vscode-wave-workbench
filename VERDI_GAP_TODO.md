@@ -10836,6 +10836,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实录波及报告验收。** VCS FSDB 和 Verilator VCD 分别用同一 RTL 夹具录制。Verdi 原生 nCompare 在 10、30、50 ns 输出三条差异，涉及两对信号。实际 VS Code 桌面分别打开两种波形的比较工程和原生 `.nce`，验证四向导航、关闭同步后保持 10 ns、双击跳到 50 ns，以及只显示一对信号时仍能把两对都加入波形。原版证据来自批处理报告。桌面脚本、原始报告及截图位于 `/tmp/ww-ncompare-nav-1278.8GR4lt`。
 - [x] **集中回归。** 类型检查及构建通过。Node 353 项通过、0 项失败、737 项按夹具配置跳过。两种 FSDB 读者的同 tick 毛刺、同 ID 插入重试、跨工作树源码和 OpenTitan 多种子归组、OpenTitan/Nova 原生 TL-UL 均通过。
 
+### 长期对齐批次 1279
+
+- [x] **差异筛选和属性。** 对照 Verdi T-2022.06-SP2 `verdi.pdf` pp. 799–803。支持选择基准或待测侧、实例路径、相对层数和基准时间范围。时间默认按 ns 解释，可指定单位并精确比较整数飞秒。可在上次高级筛选结果中继续筛选，可仅显示匹配或保留全部并高亮匹配。属性面板列出双侧波形文件、信号、差异区间、原始 tick、已知采样位置和该信号对适用的规则。加载 `.nce` 时也列出报告保存的原始规则条目。
+- [x] **真实录波和原版 GUI。** 实际 VS Code 通过 VCS FSDB、Verilator VCD 及原生 `.nce` 验证属性、时间单位、叠加筛选、高亮、重置及重置后双击跳转。原版 Verdi GUI 载入同一 `.nce`，筛选 20–30 ns 后仅保留从 30 ns 开始的 `nav_tb.beta` 差异。证据见 `/tmp/ww-ncompare-properties-1279.33p7wM` 的 `desktop-evidence.json` 和 `verdi-filtered-detail.png`。
+- [x] **高位时间及集中回归。** 实际 VS Code 对 VCS FSDB 分别筛选精确的 `9007199254740993ps` 和下一 tick `9007199254740994ps`，前者保留差异，后者排除已结束差异。类型检查及构建通过。Node 353 项通过、0 项失败、737 项按夹具配置跳过，包含三项优先缺陷和 OpenTitan/Nova 定向用例。日志见同目录的 `regression-final.log`。
+- [ ] **剩余范围。** 按 HDL 语言和同一报告中的多个波形对筛选仍待对齐。原版属性对话框中的字段与多选差异行为仍待逐项实测。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

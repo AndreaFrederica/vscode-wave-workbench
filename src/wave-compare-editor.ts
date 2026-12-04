@@ -21,6 +21,7 @@ import {
 } from "./wave-compare-project";
 import { comparisonWaveSignal, comparisonWaveSignals, femtosecondsPerTick } from "./wave-compare";
 import { readNCompareRule } from "./wave-ncompare";
+import { timeFs } from "./wave-time";
 import { mappedChangeOrders } from "./wave-ordered-projection";
 import { traceComparisonDivergence } from "./wave-divergence";
 import type { Viewer } from "./viewer";
@@ -38,19 +39,61 @@ const escape = (value: string) =>
       ]!,
   );
 
+function differenceTimes(result: ComparisonResult, item: ComparisonResult["differences"][number]) {
+  const { alignment } = comparisonSettingsFor(result, item.pair);
+  const offset = BigInt(alignment.candidateOffsetFs ?? "0");
+  const candidateSample = item.candidateSampleFs ?? (alignment.mode === "cycle"
+    ? String(BigInt(item.candidateTick) * femtosecondsPerTick(result.candidate.scale)) : undefined);
+  const candidateStart = item.candidateStartFs ?? candidateSample ?? String(BigInt(item.startFs) - offset);
+  const candidateEnd = item.candidateEndFsExclusive ?? (candidateSample === undefined
+    ? String(BigInt(item.endFsExclusive) - offset) : candidateStart);
+  return { candidateSample, candidateStart, candidateEnd };
+}
+
+function differenceProperties(result: ComparisonResult, item: ComparisonResult["differences"][number]) {
+  const pair = result.pairs[item.pair];
+  const settings = comparisonSettingsFor(result, item.pair);
+  const { candidateSample, candidateStart, candidateEnd } = differenceTimes(result, item);
+  const window = settings.windows?.find(({ index }) => index === item.window);
+  const interval = (start: string, end: string) => start === end
+    ? start + " fs" : start + " → " + end + " fs";
+  const value = (side: "reference" | "candidate") => item.orderedChanges?.[side]?.join(" → ") ||
+    (side === "reference" ? item.referenceValue : item.candidateValue);
+  const entries = [
+    ["基准波形", result.reference.path],
+    ["待测波形", result.candidate.path],
+    ["基准信号", pair.reference],
+    ["待测信号", pair.candidate],
+    ["基准差异时间", interval(item.startFs, item.endFsExclusive)],
+    ["待测差异时间", interval(candidateStart, candidateEnd)],
+    ["基准原始 tick", item.referenceTick],
+    ["待测原始 tick", item.candidateTick],
+    ["基准值", value("reference")],
+    ["待测值", value("candidate")],
+  ];
+  if (item.referenceSampleFs !== undefined) entries.push(["基准采样", item.referenceSampleFs + " fs"]);
+  if (candidateSample !== undefined) entries.push(["待测采样", candidateSample + " fs"]);
+  if (item.cycle !== undefined) entries.push(["拍号（从 0 开始）", String(item.cycle)]);
+  if (item.nativeCode !== undefined) entries.push(["nCompare 记录类型", String(item.nativeCode)]);
+  const referenceRange = window?.reference ?? settings.range;
+  const candidateRange = window ? window.candidate : settings.candidateRange;
+  if (referenceRange) entries.push(["基准比较窗", interval(referenceRange.startFs, referenceRange.endFs)]);
+  if (candidateRange) entries.push(["待测比较窗", interval(candidateRange.startFs, candidateRange.endFs)]);
+  const nativeSettings = result.nativeReport?.pairSettings?.[item.pair]?.filter(Boolean);
+  return {
+    entries,
+    settings: JSON.stringify({ digitalSampling: settings.digitalSampling, alignment: settings.alignment,
+      options: settings.options }, null, 2),
+    nativeSettings: nativeSettings?.join("\n"),
+  };
+}
+
 function resultPage(result: ComparisonResult, nonce: string) {
   const failed = result.ruleDiagnostics?.length || result.nativeReport?.messages.some(item => item.code === "101");
-  const candidateScale = femtosecondsPerTick(result.candidate.scale);
   const rows = result.differences
     .map((item, index) => {
       const pair = result.pairs[item.pair];
-      const { alignment } = comparisonSettingsFor(result, item.pair);
-      const offset = BigInt(alignment.candidateOffsetFs ?? "0");
-      const candidateSample = item.candidateSampleFs ?? (alignment.mode === "cycle"
-        ? String(BigInt(item.candidateTick) * candidateScale) : undefined);
-      const candidateStart = item.candidateStartFs ?? candidateSample ?? String(BigInt(item.startFs) - offset);
-      const candidateEnd = item.candidateEndFsExclusive ?? (candidateSample === undefined
-        ? String(BigInt(item.endFsExclusive) - offset) : candidateStart);
+      const { candidateSample, candidateStart, candidateEnd } = differenceTimes(result, item);
       const referenceNegative = BigInt(item.endFsExclusive) < BigInt(item.startFs);
       const candidateNegative = BigInt(candidateEnd) < BigInt(candidateStart);
       const candidateTime = candidateStart === candidateEnd ? candidateStart : candidateStart + " → " + candidateEnd;
@@ -70,9 +113,9 @@ function resultPage(result: ComparisonResult, nonce: string) {
             ' · <button data-action="recorded-' + side + '">定位选区外取值 ' + escape(later.recordedFs) + " fs</button></span>" : "");
       };
       return (
-        '<tr data-index="' +
-        index +
-        '">' +
+        '<tr data-index="' + index + '" data-start="' + escape(item.startFs) +
+        '" data-end="' + escape(item.endFsExclusive) +
+        '" data-reference="' + escape(pair.reference) + '" data-candidate="' + escape(pair.candidate) + '">' +
         '<td><button data-action="jump">' +
         (item.cycle === undefined
           ? item.startFs
@@ -115,8 +158,20 @@ function resultPage(result: ComparisonResult, nonce: string) {
       header p, #status { color:var(--vscode-descriptionForeground); overflow-wrap:anywhere; }
       .tools { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; margin:.65rem 0; }
       [hidden] { display:none !important; }
-      button,input { font:inherit; padding:.3rem .5rem; border:1px solid var(--vscode-widget-border); }
+      #actions.no-selection { visibility:hidden; }
+      button,input,select { font:inherit; padding:.3rem .5rem; border:1px solid var(--vscode-widget-border); }
       #filter { color:var(--vscode-input-foreground); background:var(--vscode-input-background); width:100%; min-width:0; box-sizing:border-box; }
+      form input,select { color:var(--vscode-input-foreground); background:var(--vscode-input-background); box-sizing:border-box; }
+      dialog { color:var(--vscode-foreground); background:var(--vscode-editor-background); border:1px solid var(--vscode-widget-border); max-width:90%; }
+      dialog::backdrop { background:rgb(0 0 0 / .4); }
+      dialog h3 { margin-top:0; }
+      dialog dl { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:.35rem 1rem; }
+      dialog dt { font-weight:bold; }
+      dialog dd { margin:0; overflow-wrap:anywhere; }
+      dialog pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+      #filter-form { display:grid; gap:.65rem; }
+      #filter-form label { display:grid; gap:.2rem; }
+      #filter-error { color:var(--vscode-errorForeground); }
       button { background:var(--vscode-button-secondaryBackground); color:var(--vscode-button-secondaryForeground); cursor:pointer; }
       button:hover { background:var(--vscode-button-secondaryHoverBackground); }
       th,td { text-align:left; padding:.4rem .6rem; border-bottom:1px solid var(--vscode-widget-border); }
@@ -130,6 +185,7 @@ function resultPage(result: ComparisonResult, nonce: string) {
         th:first-child { width:37%; }
         th,td { padding:.35rem .25rem; }
       }
+      tr.filter-match { background:var(--vscode-diffEditor-insertedTextBackground); }
       tr.selected { background:var(--vscode-list-activeSelectionBackground); color:var(--vscode-list-activeSelectionForeground); }
     </style></head><body>
     <header><h2>波形比较</h2><p>基准 ${escape(result.reference.project)}<br>待测 ${escape(result.candidate.project)}</p></header>
@@ -145,16 +201,40 @@ function resultPage(result: ComparisonResult, nonce: string) {
       result.alignment.mode === "time" ? "<p>数字信号比较 · " + (result.digitalSampling === "ordered" ? "含同刻有序变化" : "槽末稳定值") + "</p>" : ""}
     ${result.alignment.mode === "cycle" ? "<p>时钟边沿对齐 · 基准 " + result.alignment.referenceCycles + " 拍 · 待测 " + result.alignment.candidateCycles + " 拍" + (result.alignment.clockGap ? " · 比较覆盖不完整" : "") + "</p>" : ""}
     <div class="tools"><input id="filter" aria-label="按信号、实例、时间或值筛选" placeholder="按信号、实例、时间或值筛选">
+    ${rows ? '<button id="filter-open">高级筛选</button><button id="filter-reset" disabled>重置筛选</button><output id="filter-count" aria-live="polite" hidden></output>' : ""}
     <button id="first">首个差异</button><button id="previous">上一个差异</button>
     <button id="next">下一个差异</button><button id="last">末个差异</button>
     ${rows ? '<label><input type="checkbox" id="sync-waveform" checked> 同步波形视图</label><button id="all-errors">添加全部差异信号</button>' : ""}
     ${rows ? '<button data-action="trace-divergence">追踪上游分叉</button>' : ""}
     <button id="json">导出 JSON</button><button id="text">导出文本</button></div>
-    <div class="tools" id="actions" hidden>
+    <div class="tools no-selection" id="actions" ${rows ? "" : "hidden"}>
       <button data-action="jump">定位两边波形</button>
+      <button data-action="properties">差异属性</button>
       <button data-action="source-reference">基准源码</button><button data-action="source-candidate">待测源码</button>
       <button data-action="trace-reference">追踪基准</button><button data-action="trace-candidate">追踪待测</button>
     </div><p id="status" role="status"></p>
+    <dialog id="filter-dialog" aria-labelledby="filter-title">
+      <h3 id="filter-title">差异筛选</h3>
+      <form id="filter-form">
+        <label>查找侧<select name="side"><option value="both">任一侧</option><option value="reference">基准</option><option value="candidate">待测</option></select></label>
+        <label>实例路径<input name="scope" placeholder="例如 top.dut"></label>
+        <label>相对层数<input name="depth" type="number" min="0" step="1" placeholder="0 为本层，留空为所有层"></label>
+        <label>基准起点<input name="from" placeholder="例如 20 ns，默认 ns"></label>
+        <label>基准终点<input name="to" placeholder="例如 30 ns，默认 ns"></label>
+        <label>搜索范围<select name="search"><option value="all">全部差异</option><option value="previous">上次筛选结果</option></select></label>
+        <label>显示模式<select name="display"><option value="filtered">仅显示匹配</option><option value="all">显示全部并高亮匹配</option></select></label>
+        <div class="tools">
+          <button type="submit">应用</button><button type="button" id="filter-cancel">取消</button>
+        </div>
+        <output id="filter-error" role="alert"></output>
+      </form>
+    </dialog>
+    <dialog id="properties-dialog" aria-labelledby="properties-title">
+      <h3 id="properties-title">差异属性</h3><dl id="properties-values"></dl>
+      <details open><summary>比较选项</summary><pre id="properties-settings"></pre></details>
+      <details id="properties-native" hidden><summary>nCompare 原始选项</summary><pre></pre></details>
+      <form method="dialog"><button>关闭</button></form>
+    </dialog>
     <table><thead><tr><th>基准开始 (fs)</th><th>基准结束，不含 (fs)</th><th>基准值</th><th>待测值和时间</th></tr></thead>
     <tbody>${rows}</tbody></table>
     ${result.stabilityViolations?.length
@@ -225,14 +305,26 @@ function resultPage(result: ComparisonResult, nonce: string) {
       const actions = document.getElementById("actions");
       const sync = document.getElementById("sync-waveform");
       const navigation = ["first", "previous", "next", "last"].map(id => document.getElementById(id));
+      const quickFilter = document.getElementById("filter");
+      const filterDialog = document.getElementById("filter-dialog");
+      const filterForm = document.getElementById("filter-form");
+      const filterError = document.getElementById("filter-error");
+      const filterOpen = document.getElementById("filter-open");
+      const filterReset = document.getElementById("filter-reset");
+      const filterCount = document.getElementById("filter-count");
+      const propertiesDialog = document.getElementById("properties-dialog");
       let selected;
       let visible = rows;
+      let advanced;
+      let appliedFilter;
+      let pendingFilter;
+      let filterRequest = 0;
       function updateNavigation() {
         const current = visible.indexOf(selected);
         navigation[0].disabled = navigation[1].disabled = !visible.length || current === 0;
         navigation[2].disabled = navigation[3].disabled = !visible.length || current === visible.length - 1;
       }
-      function select(row, action) {
+      function select(row, action, scroll = false) {
         if (!row) return;
         if (selected) {
           selected.classList.remove("selected");
@@ -241,35 +333,126 @@ function resultPage(result: ComparisonResult, nonce: string) {
         selected = row;
         row.classList.add("selected");
         row.setAttribute("aria-selected", "true");
-        row.scrollIntoView({block:"nearest"});
-        actions.hidden = false;
+        if (scroll) row.scrollIntoView({block:"nearest"});
+        actions.classList.remove("no-selection");
         updateNavigation();
         if (action) host.postMessage({action, index:Number(row.dataset.index)});
       }
-      document.getElementById("filter").oninput = (event) => {
-        const filter = event.target.value.toLowerCase().trim();
+      function refreshFilter() {
+        const filter = quickFilter.value.toLowerCase().trim();
+        const filtering = Boolean(filter || advanced);
+        let matches = 0;
         visible = rows.filter(row => {
-          row.hidden = !row.textContent.toLowerCase().includes(filter);
+          const textMatches = !filter || row.textContent.toLowerCase().includes(filter);
+          const matched = textMatches && (!advanced || advanced.rows.has(row));
+          if (matched) matches++;
+          row.hidden = !textMatches || (advanced?.display === "filtered" && !matched);
+          row.classList.toggle("filter-match", advanced?.display === "all" && matched);
           return !row.hidden;
         });
         if (selected?.hidden) {
           selected.classList.remove("selected");
           selected.removeAttribute("aria-selected");
           selected = undefined;
-          actions.hidden = true;
+          actions.classList.add("no-selection");
+        }
+        if (filterCount) {
+          filterCount.hidden = !filtering;
+          filterCount.textContent = matches + " / " + rows.length + " 处差异匹配";
+          filterReset.disabled = !filtering;
         }
         updateNavigation();
+      }
+      quickFilter.oninput = refreshFilter;
+      function hierarchy(path) {
+        return path.replaceAll("/", ".").split(".").filter(Boolean);
+      }
+      function matchesScope(path, scope, depth) {
+        const owner = hierarchy(path).slice(0, -1);
+        return owner.length >= scope.length && scope.every((name, index) => name === owner[index]) &&
+          (depth === undefined || owner.length - scope.length === depth);
+      }
+      function overlaps(row, from, to) {
+        if (from === undefined && to === undefined) return true;
+        const start = BigInt(row.dataset.start);
+        const end = BigInt(row.dataset.end);
+        const low = start <= end ? start : end;
+        const high = start <= end ? end : start;
+        return (to === undefined || low <= to) &&
+          (from === undefined || high > from || (high === low && low === from));
+      }
+      function openFilter() {
+        pendingFilter = undefined;
+        filterForm.reset();
+        if (appliedFilter) {
+          for (const [name, value] of appliedFilter) filterForm.elements.namedItem(name).value = value;
+        }
+        filterForm.elements.namedItem("search").querySelector('[value="previous"]').disabled = !advanced;
+        filterError.textContent = "";
+        filterDialog.showModal();
+      }
+      if (filterOpen) {
+        filterOpen.onclick = openFilter;
+        filterReset.onclick = () => {
+          advanced = undefined;
+          appliedFilter = undefined;
+          quickFilter.value = "";
+          refreshFilter();
+        };
+      }
+      document.getElementById("filter-cancel").onclick = () => filterDialog.close();
+      filterForm.onsubmit = event => {
+        event.preventDefault();
+        const values = new FormData(filterForm);
+        const depthText = values.get("depth");
+        const depth = depthText === "" ? undefined : Number(depthText);
+        if (depth !== undefined && !Number.isSafeInteger(depth)) {
+          filterError.textContent = "层数超出范围";
+          return;
+        }
+        const index = ++filterRequest;
+        pendingFilter = { index, values, depth };
+        host.postMessage({ action: "filter-time", index, from: values.get("from").trim(), to: values.get("to").trim() });
       };
+      function applyFilter({ index, from, to, error }) {
+        if (!filterDialog.open || pendingFilter?.index !== index) return;
+        const { values, depth } = pendingFilter;
+        pendingFilter = undefined;
+        if (error) {
+          filterError.textContent = error;
+          return;
+        }
+        const start = from === undefined ? undefined : BigInt(from);
+        const end = to === undefined ? undefined : BigInt(to);
+        const scope = hierarchy(values.get("scope").trim());
+        const side = values.get("side");
+        const source = values.get("search") === "previous" && advanced ? [...advanced.rows] : rows;
+        const matched = source.filter(row =>
+          overlaps(row, start, end) && (
+            (side !== "candidate" && matchesScope(row.dataset.reference, scope, depth)) ||
+            (side !== "reference" && matchesScope(row.dataset.candidate, scope, depth))
+          ));
+        advanced = { rows: new Set(matched), display: values.get("display") };
+        appliedFilter = values;
+        filterDialog.close();
+        refreshFilter();
+      }
       function move(position) {
         const current = visible.indexOf(selected);
         const index = position === "first" ? 0 : position === "last" ? visible.length - 1 :
           position === "previous" ? (current < 0 ? visible.length - 1 : current - 1) : current + 1;
-        select(visible[index], sync?.checked ? "navigate" : undefined);
+        select(visible[index], sync?.checked ? "navigate" : undefined, true);
       }
       for (const button of navigation) button.onclick = () => move(button.id);
       document.addEventListener("keydown", event => {
-        if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey ||
-          event.target.closest("input, textarea, [contenteditable]")) return;
+        if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey || filterDialog.open || propertiesDialog.open)
+          return;
+        if (event.key.toLowerCase() === "f" && filterOpen) {
+          event.preventDefault();
+          openFilter();
+          return;
+        }
+        if (event.target.closest("input, textarea, [contenteditable]")) return;
         const position = {Home: "first", ArrowUp: "previous", ArrowDown: "next", End: "last"}[event.key];
         if (!position) return;
         event.preventDefault();
@@ -295,7 +478,25 @@ function resultPage(result: ComparisonResult, nonce: string) {
           select(event.target.closest("tbody tr"), "jump");
       };
       window.addEventListener("message", event => {
-        document.getElementById("status").textContent = event.data.message;
+        const { properties, message, filterTime } = event.data;
+        if (filterTime) applyFilter(filterTime);
+        if (properties) {
+          const values = document.getElementById("properties-values");
+          values.replaceChildren();
+          for (const [label, value] of properties.entries) {
+            const term = document.createElement("dt");
+            const detail = document.createElement("dd");
+            term.textContent = label;
+            detail.textContent = value;
+            values.append(term, detail);
+          }
+          document.getElementById("properties-settings").textContent = properties.settings;
+          const native = document.getElementById("properties-native");
+          native.hidden = !properties.nativeSettings;
+          native.querySelector("pre").textContent = properties.nativeSettings ?? "";
+          if (!propertiesDialog.open) propertiesDialog.showModal();
+        }
+        if (message !== undefined) document.getElementById("status").textContent = message;
       });
     </script></body></html>`;
 }
@@ -462,9 +663,30 @@ export function registerWaveComparison(
       ).catch((error) => log(String(error)));
     });
     const messages = panel.webview.onDidReceiveMessage(
-      async function handleMessage({ action, index }: { action: string; index: number }) {
+      async function handleMessage({ action, index, from, to }: {
+        action: string; index: number; from?: string; to?: string;
+      }) {
         if (action === "stop-navigation") {
           pendingNavigation = undefined;
+          return;
+        }
+        if (action === "properties") {
+          const item = Number.isSafeInteger(index) ? result?.differences[index] : undefined;
+          if (result && item)
+            await panel.webview.postMessage({ properties: differenceProperties(result, item) });
+          return;
+        }
+        if (action === "filter-time") {
+          let filterTime: { index: number; from?: string; to?: string; error?: string };
+          try {
+            const start = from ? timeFs(from, 1000000n) : undefined;
+            const end = to ? timeFs(to, 1000000n) : undefined;
+            filterTime = start !== undefined && end !== undefined && BigInt(start) > BigInt(end)
+              ? { index, error: "起点须早于或等于终点" } : { index, from: start, to: end };
+          } catch {
+            filterTime = { index, error: "请输入可换算为整数飞秒的时间，例如 20 ns" };
+          }
+          await panel.webview.postMessage({ filterTime });
           return;
         }
         if (result && (action === "export-json" || action === "export-text")) {
