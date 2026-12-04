@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 export function femtosecondsPerTick(scale: string) {
-  const units = { s: 15, ms: 12, us: 9, ns: 6, ps: 3, fs: 0 };
+  const units = { s: 15, m: 12, u: 9, n: 6, p: 3, f: 0 };
   const match =
-    /^\s*(\d{1,24})(?:\.(\d{1,24}))?(?:e([+-]?\d{1,2}))?\s*(s|ms|us|ns|ps|fs)\s*$/i.exec(
+    /^\s*(\d{1,24})(?:\.(\d{1,24}))?(?:e([+-]?\d{1,2}))?\s*(s|[munpf]s?)\s*$/i.exec(
       scale,
     );
   if (!match) throw Error("Unsupported comparison timescale: " + scale);
   const [, whole, fraction = "", exponent = "0", unit] = match;
   const shift =
-    units[unit.toLowerCase() as keyof typeof units] +
+    units[unit[0].toLowerCase() as keyof typeof units] +
     Number(exponent) -
     fraction.length;
   const integer = BigInt(whole + fraction);

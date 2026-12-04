@@ -71,6 +71,7 @@ import { importDvsimRegressionTool } from "./regression-dvsim";
 import { regressionRerunTool } from "./regression-rerun";
 import { verificationLogTrackTool } from "./verification-log-track";
 import { assertionSummaryTool } from "./verification-assertion-summary";
+import { compareAssertionRecordings } from "./verification-assertion-compare";
 import type { ClipContext, Metadata, WaveState } from "./shared/protocol";
 import { restoreView } from "./view-state";
 import {
@@ -568,6 +569,8 @@ async function main(workspace: string) {
       return verificationLogTrackTool(workspace, args, signal);
     if (name === "wave_assertion_summary")
       return assertionSummaryTool(workspace, args, signal, createVerificationBackend);
+    if (name === "wave_compare_assertions")
+      return compareAssertionRecordings(workspace, args, signal, createVerificationBackend);
     if (name === "wave_vcs_ucli")
       return args.action === "openFailure"
         ? openRegressionVcsFailure(vcsUcli, workspace, args, signal, createVerificationBackend)

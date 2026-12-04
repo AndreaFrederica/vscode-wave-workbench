@@ -26,6 +26,7 @@ const { firstUnknown } = require("../dist/wave-trace-unknown");
 const { linkVerificationTransactions, readVerificationEvents } = require("../dist/verification-events");
 const { assertionSummaryTool } = require("../dist/verification-assertion-summary");
 const { collectRecordedVerdiAssertion } = require("../dist/regression-rerun");
+const { compareAssertionRecordings } = require("../dist/verification-assertion-compare");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
 const { protocolTransactionKey } = require("../dist/shared/protocol-transaction-key");
 const { DecoderScheduler } = require("../dist/decoder-runtime/scheduler");
@@ -6057,6 +6058,29 @@ test("direct Verdi analysis verifies all native attempts at the selected interva
   attempts.shift();
   await assert.rejects(collect(), /one uniquely identified FSDB attempt/);
   await assert.rejects(collect(false), /could not verify/);
+});
+
+test("assertion comparison preserves original ticks and ambiguous same-start observations", async () => {
+  const native = (path, start, end, status = "failure") => ({ path, start, end, status });
+  const reference = [native("top.check", "1", "3", "success"), native("top.duplicate", "5", "7"),
+    native("top.duplicate", "5", "8"), native("top.old", "8", "9")];
+  const candidate = [native("top.check", "8", "28"), native("top.duplicate", "48", "68"),
+    native("top.duplicate", "48", "88"), native("top.new", "98", "108")];
+  const compare = (finalized = true) => compareAssertionRecordings("/workspace", {
+    reference: "reference.fsdb", candidate: "candidate.fsdb", candidateOffsetFs: "200000",
+  }, operation(), filename => ({
+    request: async () => filename.endsWith("reference.fsdb")
+      ? { scale: "1n", attempts: reference, finalized } : { scale: "100ps", attempts: candidate, finalized: true },
+    dispose() {},
+  }));
+  const compared = await compare();
+  assert.equal(compared.complete, true);
+  assert.equal(compared.matched, 1);
+  assert.deepEqual(compared.differences.map(row => row.kind), ["changed", "ambiguous", "referenceOnly", "candidateOnly"]);
+  assert.equal(compared.firstDifference.candidate[0].nativeTime.start, "8");
+  assert.equal(compared.firstDifference.candidate[0].startFs, "800000");
+  assert.equal(compared.firstDifference.startFs, "1000000");
+  assert.equal((await compare(false)).differences[0].kind, "unverified");
 });
 
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {

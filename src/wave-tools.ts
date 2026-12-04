@@ -504,6 +504,18 @@ export const toolDefinitions = [
     ["path"],
   ),
   tool(
+    "wave_compare_assertions",
+    "Compare recorded FSDB assertion attempts by hierarchical path and physical start time. Returns changed outcomes or ends, unmatched attempts, and ambiguous or unverified records with their original ticks.",
+    {
+      reference: { type: "string" },
+      candidate: { type: "string" },
+      property: { type: "string", description: "Optional exact assertion property path." },
+      candidateOffsetFs: { type: "string", description: "Signed femtoseconds added to candidate times for alignment." },
+      limit: { type: "integer", minimum: 1, maximum: 10000, description: "Maximum attempts read from each recording." },
+    },
+    ["reference", "candidate"],
+  ),
+  tool(
     "wave_compare",
     "Run a comparison .waveproj or Verdi .ncr, or read a Verdi .nce report. Times are in femtoseconds and cursors in each original waveform's ticks.",
     {

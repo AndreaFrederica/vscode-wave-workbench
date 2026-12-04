@@ -709,6 +709,10 @@
         "title": "Wave Workbench: Browse Assertion Attempts…"
       },
       {
+        "command": "waveWorkbench.compareAssertions",
+        "title": "Wave Workbench: Compare FSDB Assertion Attempts…"
+      },
+      {
         "command": "waveWorkbench.vcsUvmPhaseStates",
         "title": "Wave Workbench: Show Live UVM Phase States…"
       },

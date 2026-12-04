@@ -36,6 +36,7 @@ import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexV
 import { collectRecordedVerdiAssertion, regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
 import { showLogTrack } from "./wave-log-track";
 import { assertionStagesForAttempts, summarizeAssertionAttempts } from "./verification-assertion-summary";
+import { compareAssertionRecordings } from "./verification-assertion-compare";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
 import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
@@ -1878,6 +1879,35 @@ export function registerWaveCommands(
         ...(fanin.unmapped.length ? [`${fanin.unmapped.length} unmapped`] : []),
         ...(!fanin.complete ? ["partial trace evidence"] : []),
       ].join(" · "));
+  }
+
+  async function openRecordedAssertionAnalyzer(file: vscode.Uri, attempt: VerificationEvent, viewer?: Viewer) {
+    const kdb = file.fsPath === viewer?.uri.fsPath
+      ? viewer.kdb?.kind === "kdb" ? viewer.kdb.path : viewer.document.savedKdb
+      : undefined;
+    const simulation = kdb?.endsWith(".daidir") ? kdb.slice(0, -".daidir".length) :
+      (await vscode.window.showOpenDialog({ title: "Select the VCS executable for this FSDB", canSelectMany: false }))?.[0]?.fsPath;
+    if (!simulation) return;
+    const verdiHome = vscode.workspace.getConfiguration("waveWorkbench", file).get<string>("verdiHome");
+    const analysis = await vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification, title: "Collecting Verdi assertion analysis", cancellable: true,
+    }, async (_, token) => {
+      const controller = new AbortController();
+      const cancel = token.onCancellationRequested(() => controller.abort());
+      try {
+        return await collectRecordedVerdiAssertion(file.fsPath, simulation, attempt,
+          createVerificationBackend, controller.signal, verdiHome || undefined);
+      } finally {
+        cancel.dispose();
+      }
+    });
+    const document = await vscode.workspace.openTextDocument(analysis.report);
+    await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+    const native = analysis.verdiAssertionAnalysis;
+    if (native.status === "collected")
+      await vscode.commands.executeCommand("waveWorkbench.assertionOperations", document.uri);
+    else void vscode.window.showWarningMessage(("error" in native ? native.error : native.exit?.error) ??
+      "Verdi did not return assertion annotations. Open the run log from the report.");
   }
 
   for (const [id, handler] of Object.entries({
@@ -4028,6 +4058,69 @@ export function registerWaveCommands(
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-sequences"),
     browseAssertions: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "assertions"),
+    compareAssertions: async (referenceUri?: vscode.Uri, candidateUri?: vscode.Uri) => {
+      const selectFsdb = async (title: string) => (await vscode.window.showOpenDialog({
+        title, canSelectMany: false, filters: { FSDB: ["fsdb"] },
+      }))?.[0];
+      const reference = referenceUri ?? await selectFsdb("Select the reference assertion FSDB");
+      if (!reference) return;
+      const candidate = candidateUri ?? await selectFsdb("Select the candidate assertion FSDB");
+      if (!candidate) return;
+      const controller = new AbortController();
+      const result = await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title: "Comparing FSDB assertion attempts", cancellable: true,
+      }, async (_, token) => {
+        const cancel = token.onCancellationRequested(() => controller.abort());
+        try {
+          return await compareAssertionRecordings(dirname(reference.fsPath), {
+            reference: reference.fsPath, candidate: candidate.fsPath,
+          }, controller.signal, createVerificationBackend);
+        } finally {
+          cancel.dispose();
+        }
+      });
+      if (!result.differences.length) {
+        void vscode.window.showInformationMessage(result.complete
+          ? result.matched + " matching assertion attempts."
+          : "No verified assertion differences in the available records.");
+        return;
+      }
+      const categories = {
+        changed: "Changed", referenceOnly: "Reference only", candidateOnly: "Candidate only",
+        ambiguous: "Ambiguous", unverified: "Unverified",
+      };
+      const choice = await vscode.window.showQuickPick(result.differences.map(difference => ({
+        label: categories[difference.kind] + " · " + difference.path,
+        description: difference.startFs + " fs",
+        detail: (["reference", "candidate"] as const).map(side => side + " " +
+          (difference[side].map(attempt => attempt.nativeStatus ?? attempt.result ?? "unknown").join(", ") || "—")).join(" · "),
+        difference,
+      })), { title: "FSDB assertion differences", matchOnDescription: true, matchOnDetail: true });
+      if (!choice) return;
+      const attempts = (["reference", "candidate"] as const).flatMap(side => choice.difference[side].map(attempt => ({
+        label: (side === "reference" ? "Reference" : "Candidate") + " · " + (attempt.nativeStatus ?? attempt.result ?? "unknown"),
+        description: (attempt.endFs ?? attempt.startFs) + " fs · record " + attempt.record,
+        filename: result[side].filename,
+        attempt,
+        analyze: false,
+      })));
+      const analyze = vscode.workspace.isTrusted ? attempts.filter(item => item.attempt.nativeTime?.end !== undefined)
+        .map(item => ({ ...item, label: "Analyze " + item.label, analyze: true })) : [];
+      const selected = await vscode.window.showQuickPick([...attempts, ...analyze], {
+        title: choice.difference.path, matchOnDescription: true,
+      });
+      if (!selected) return;
+      if (selected.analyze) return openRecordedAssertionAnalyzer(vscode.Uri.file(selected.filename),
+        { ...selected.attempt, kind: "assertion" }, getCurrent());
+      const viewer = await openWaveform(selected.filename);
+      if (!viewer) return;
+      const physical = BigInt(selected.attempt.endFs ?? selected.attempt.startFs);
+      const scale = femtosecondsPerTick(viewer.meta.scale);
+      const tick = physical / scale;
+      if (physical % scale || tick < BigInt(viewer.meta.start) || tick > BigInt(viewer.meta.end))
+        throw Error("The assertion time is outside the available waveform ticks.");
+      await editWaveView(viewer, { action: "cursor", tick: String(tick), reveal: true }, controller.signal);
+    },
     verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "assertions" | "uvm-history" | "uvm-sequences" | "native-table") => {
       const viewer = getCurrent();
       if (!viewer) throw Error("Open the matching waveform first.");
@@ -4294,35 +4387,7 @@ export function registerWaveCommands(
             })),
           ], { title: "Inspect assertion attempt", matchOnDescription: true });
           if (!selectedStage || viewer.disposed) return;
-          if (selectedStage.analyze) {
-            const kdb = file.fsPath === viewer.uri.fsPath
-              ? viewer.kdb?.kind === "kdb" ? viewer.kdb.path : viewer.document.savedKdb
-              : undefined;
-            const simulation = kdb?.endsWith(".daidir") ? kdb.slice(0, -".daidir".length) :
-              (await vscode.window.showOpenDialog({ title: "Select the VCS executable for this FSDB", canSelectMany: false }))?.[0]?.fsPath;
-            if (!simulation || viewer.disposed) return;
-            const verdiHome = vscode.workspace.getConfiguration("waveWorkbench", file).get<string>("verdiHome");
-            const attempt = event;
-            const analysis = await vscode.window.withProgress({
-              location: vscode.ProgressLocation.Notification, title: "Collecting Verdi assertion analysis", cancellable: true,
-            }, async (_, token) => {
-              const cancel = token.onCancellationRequested(() => controller.abort());
-              try {
-                return await collectRecordedVerdiAssertion(file.fsPath, simulation, attempt,
-                  createVerificationBackend, controller.signal, verdiHome || undefined);
-              } finally {
-                cancel.dispose();
-              }
-            });
-            const document = await vscode.workspace.openTextDocument(analysis.report);
-            await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
-            const native = analysis.verdiAssertionAnalysis;
-            if (native.status === "collected")
-              await vscode.commands.executeCommand("waveWorkbench.assertionOperations", document.uri);
-            else void vscode.window.showWarningMessage(("error" in native ? native.error : native.exit?.error) ??
-              "Verdi did not return assertion annotations. Open the run log from the report.");
-            return;
-          }
+          if (selectedStage.analyze) return openRecordedAssertionAnalyzer(file, event, viewer);
           if (selectedStage.stage && stageEvidence) {
             const stage = selectedStage.stage;
             const physical = BigInt(stage.tickFs);

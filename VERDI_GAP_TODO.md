@@ -11163,6 +11163,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建、类型检查和空白检查通过。启用真实 VCS 和 Verdi 断言夹具后，Node 363 项通过、0 项失败、736 项按夹具配置跳过。
 - [ ] **运行边界。** 本机已验收 VCS FSDB、对应的 VCS 可执行文件和 KDB，以及 Verdi T-2022.06-SP2。其他仿真器录波仍待验证。
 
+### 长期对齐批次 1327
+
+- [x] **双录波断言 attempts 对照。** 基于 Verdi 手册的多录波断言统计和 attempt 导航工作流，新增 VS Code 的 `Compare FSDB Assertion Attempts…` 和 MCP `wave_compare_assertions`。以实例路径和物理起点配对，保留各侧原始 tick、结束时间和状态。重复起点有冲突时显示歧义，输入不完整时标明待验证。桌面可从差异跳到任一侧的原始波形或打开 Verdi Analyzer。
+- [x] **真实 VCS、Verdi 和桌面对照。** 同一 VCS 夹具的两次运行经 `assertEval` 生成包括成功状态的 FSDB。`top.status_check` 在 1–3 ns 由成功变为失败，另有单侧记录。桌面点击变化后跳到待测侧 3 ns，并从原 VCS FSDB 的新增失败生成原生 1–3 ns Analyzer 报告。修复原版紧凑时标 `1n` 的游标换算。证据见 `/tmp/ww-compare-assertions-1327.JYJojs` 的 `evaluated.jsonl`、`mcp.jsonl`、两侧 `statistics.txt` 和 `desktop-compare-evidence.json`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。Node 364 项通过、0 项失败、736 项按夹具配置跳过。
+- [ ] **数据边界。** 原 VCS `fsdbDumpSVA` 样本只含失败，`assertEval` 样本另含成功。双侧比较以各录波实际返回的记录为准。工程内保存断言实例重映射及跨不同启动时间的 attempt 关联仍待验收。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
