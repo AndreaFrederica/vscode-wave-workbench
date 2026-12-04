@@ -20,7 +20,7 @@ import {
   type ComparisonProject,
 } from "./wave-compare-project";
 import { comparisonWaveSignal, comparisonWaveSignals, femtosecondsPerTick } from "./wave-compare";
-import { readNCompareRule } from "./wave-ncompare";
+import { compileNCompareRules } from "./wave-ncompare";
 import { timeFs } from "./wave-time";
 import { mappedChangeOrders } from "./wave-ordered-projection";
 import { traceComparisonDivergence } from "./wave-divergence";
@@ -1042,7 +1042,9 @@ export function registerWaveComparison(
       windows.delete(filename);
     });
     panel.webview.html = project ? "<p>正在比较波形…</p>" : "<p>正在读取 nCompare 报告…</p>";
-    void (project ? runner.run(project, controller.signal).then(report => [report]) : runner.runNativeReports(filename, controller.signal))
+    const load = project ? runner.run(project, controller.signal).then(report => [report]) :
+      /\.ncr$/i.test(filename) ? runner.runRuleFile(filename, controller.signal) : runner.runNativeReports(filename, controller.signal);
+    void load
       .then((data) => {
         if (controller.signal.aborted) return;
         results = data;
@@ -1066,7 +1068,12 @@ export function registerWaveComparison(
           canSelectMany: false,
         }))?.[0];
         if (!input) return;
-        const project = await readNCompareRule(input.fsPath);
+        const { sections } = await compileNCompareRules(input.fsPath);
+        if (sections.length > 1 || sections[0].comparisonCount > 1) {
+          show(input.fsPath);
+          return;
+        }
+        const { project } = sections[0];
         const selection = await code.window.showSaveDialog({
           defaultUri: code.Uri.file(input.fsPath.replace(/\.ncr$/i, "") + ".waveproj"),
           filters: { "Wave Workbench": ["waveproj"] },

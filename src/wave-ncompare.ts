@@ -27,7 +27,16 @@ export async function readNCompareRule(filename: string, signal?: AbortSignal): 
   return (await compileNCompareRule(filename, signal)).project;
 }
 
-export async function compileNCompareRule(filename: string, signal?: AbortSignal) {
+export async function compileNCompareRule(filename: string, signal?: AbortSignal, waveformPair?: number) {
+  const { sections } = await compileNCompareRules(filename, signal);
+  if (waveformPair === undefined && sections.length !== 1)
+    throw Error("Choose a waveform pair from the nCompare rule.");
+  const section = sections[waveformPair ?? 0];
+  if (!section) throw Error("Specify a valid zero-based nCompare waveform pair.");
+  return section;
+}
+
+export async function compileNCompareRules(filename: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const file = await open(filename, "r");
   let script: string;
@@ -47,6 +56,9 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
   let variables: Record<string, NameCapture> = {};
   let noCase = false;
   let compared = false;
+  let comparisonCount = 0;
+  let commandStart = 0;
+  const sections: ReturnType<typeof finishSection>[] = [];
   let compareLine: number | undefined;
   let unpairedTriggers = false;
   let maxErrors = ncompareDefaultMaxErrors;
@@ -221,13 +233,22 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
   }
 
   function dispatch(command: string, args: string[], line?: number) {
-    if (compared) throw Error("Commands after cmpCompare require a separate comparison.");
     switch (command) {
       case "__ncompareUnknown":
         throw Error("Unsupported nCompare command " + args[0] + ".");
       case "cmpOpenFsdb": {
-        if (waves.length || !args.length || args.length > 2)
-          throw Error("Specify one cmpOpenFsdb with one or two waveform paths.");
+        if (!args.length || args.length > 2)
+          throw Error("Specify one or two waveform paths for cmpOpenFsdb.");
+        if (waves.length) {
+          sections.push(finishSection());
+          commandStart = commands.length;
+          groups.length = pairCommands.length = ruleChecks.length = 0;
+          compareLine = undefined;
+          comparisonCount = 0;
+          compared = unpairedTriggers = execution.nativeOnly = execution.mixedTriggers = false;
+          applied = undefined;
+          appliedSettings = undefined;
+        }
         const [left, right = left] = args;
         waves = [resolve(directory, left), resolve(directory, right)];
         setTrigger([]);
@@ -369,6 +390,7 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
         break;
       case "cmpSetSignalPair": {
         if (!waves.length) throw Error("Open the waveforms before selecting nCompare pairs.");
+        compared = false;
         const endpoints = [];
         let recursive: boolean | undefined;
         let offset: string | undefined;
@@ -482,29 +504,15 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
         appliedMaxErrors = maxErrors;
         compareLine = line;
         compared = true;
+        comparisonCount++;
+        applied = undefined;
+        appliedSettings = undefined;
         break;
     }
     return "TRUE";
   }
 
-  const runner = new TclRunner(async (command, args, _directory, line) => {
-    try {
-      const values = args.map(({ value }) => value);
-      const response = dispatch(command, values, line);
-      commands.push({ command, args: command === "cmpOpenFsdb" ? waves : values, line });
-      return response;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      problem ??= Error(command === "__ncompareUnknown" ? message : command + ": " + message);
-      throw problem;
-    }
-  }, { mode: "ncompare" });
-  const cancel = () => runner.dispose();
-  signal?.addEventListener("abort", cancel, { once: true });
-  try {
-    signal?.throwIfAborted();
-    await runner.run(script.replace(/^\uFEFF/, ""), directory);
-    if (problem) throw problem;
+  function finishSection() {
     if (!compared || !waves.length) throw Error("Expected cmpOpenFsdb and cmpCompare.");
     const addBounds = (clock: NonNullable<typeof clockTriggers[number]>, side: 0 | 1) => {
       const { setupFs, holdFs, sampleFs } = clock;
@@ -546,11 +554,37 @@ export async function compileNCompareRule(filename: string, signal?: AbortSignal
     const options = parseComparisonOptions({
       ...(groups.length === 1 ? groups[0] : groups.length ? { groups } : { pairs: [] }),
       nativeMaxErrors: appliedMaxErrors,
-      ncompareRuleChecks: ruleChecks,
+      ncompareRuleChecks: [...ruleChecks],
     });
     const project: ComparisonProject = { ...options, reference: waves[0], candidate: waves[1],
       ...(execution.nativeOnly && { ncompareRule: filename }) };
-    return { project, commands, pairCommands, mixedTriggers: execution.mixedTriggers };
+    return {
+      project, commands: commands.slice(commandStart),
+      pairCommands: pairCommands.map(pair => ({ ...pair, index: pair.index - commandStart })),
+      mixedTriggers: execution.mixedTriggers, comparisonCount,
+    };
+  }
+
+  const runner = new TclRunner(async (command, args, _directory, line) => {
+    try {
+      const values = args.map(({ value }) => value);
+      const response = dispatch(command, values, line);
+      commands.push({ command, args: command === "cmpOpenFsdb" ? waves : values, line });
+      return response;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      problem ??= Error(command === "__ncompareUnknown" ? message : command + ": " + message);
+      throw problem;
+    }
+  }, { mode: "ncompare" });
+  const cancel = () => runner.dispose();
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    await runner.run(script.replace(/^\uFEFF/, ""), directory);
+    if (problem) throw problem;
+    sections.push(finishSection());
+    return { sections, commands };
   } catch (error) {
     signal?.throwIfAborted();
     const reason = problem ?? error;

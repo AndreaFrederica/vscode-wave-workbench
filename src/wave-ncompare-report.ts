@@ -9,6 +9,7 @@ export const ncompareMixedTimeUnitsWarning = "The time unit of golden waveform f
 
 export interface NCompareReportSummary {
   path: string;
+  waveformPair?: number;
   rule?: string;
   resolvedRule?: string;
   combinedTriggers?: boolean;
@@ -82,10 +83,11 @@ export async function readNCompareReports(filename: string, operation: AbortSign
     (section ?? header).push(line);
   }
   if (!sections.length) return [readSection(filename, header, operation, limit)];
-  return sections.map(section => readSection(filename, [...header, ...section], operation, limit, sections.length > 1));
+  return sections.map((section, index) =>
+    readSection(filename, [...header, ...section], operation, limit, sections.length > 1 ? index : undefined));
 }
 
-function readSection(filename: string, lines: string[], operation: AbortSignal, limit: number, multiple = false): ComparisonResult {
+function readSection(filename: string, lines: string[], operation: AbortSignal, limit: number, waveformPair?: number): ComparisonResult {
   const options = new Map<string, Options>();
   const triggerOptions = new Map<string, NCompareReportSummary["pairTriggers"][number][number]>();
   const rawOptions = new Map<string, string>();
@@ -97,6 +99,7 @@ function readSection(filename: string, lines: string[], operation: AbortSignal, 
   const stabilityViolations: ComparisonResult["stabilityViolations"] = [];
   const conditionExhaustions: ComparisonResult["conditionExhaustions"] = [];
   const summary: NCompareReportSummary = { path: filename, comparedSignals: 0, mismatchedSignals: 0, mismatches: 0, messages: [], pairTriggers: [] };
+  if (waveformPair !== undefined) summary.waveformPair = waveformPair;
   const settings: string[][] = [];
   let reference: ComparisonResult["reference"] | undefined;
   let candidate: ComparisonResult["candidate"] | undefined;
@@ -259,7 +262,7 @@ function readSection(filename: string, lines: string[], operation: AbortSignal, 
     else stabilityViolations.push({ pair, side, window, startFs, endFs, startTick,
       kind: code === "530" ? "setup" : code === "531" ? "hold" : "cycle" });
   }
-  const applicableOptions = multiple
+  const applicableOptions = waveformPair !== undefined
     ? [...new Set(pairOptions)].flatMap(id => options.get(id) ?? [])
     : [...options.values()];
   const reportWindows = applicableOptions.flatMap(option => option.windows);

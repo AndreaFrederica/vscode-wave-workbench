@@ -14,7 +14,7 @@ const {
   saveComparisonProject,
 } = require("../dist/wave-compare-project");
 const { compileNamePattern, parseNameCaptures } = require("../dist/wave-compare-name-pattern");
-const { readNCompareRule } = require("../dist/wave-ncompare");
+const { compileNCompareRules, readNCompareRule } = require("../dist/wave-ncompare");
 const { withNativeNCompareReport } = require("../dist/wave-ncompare-native");
 const { readNCompareReport, readNCompareReports } = require("../dist/wave-ncompare-report");
 const { comparisonPlotRange, comparisonReport, comparisonSettingsFor, createComparisonRunner } = require("../dist/wave-compare-run");
@@ -183,6 +183,35 @@ test("nCompare waveform pairs keep separate bounds, ticks and one-sided evidence
   assert.equal(reports[1].conditionExhaustions[0].pair, 0);
   assert.deepEqual(reports[1].stabilityViolations, []);
   await assert.rejects(readNCompareReport(filename, operation()), /Select a waveform pair/);
+});
+
+test("nCompare reopens waveforms with fresh pairs and time bounds while keeping comparison preferences", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-ncr-sections-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "multi.ncr");
+  await writeFile(filename, [
+    "cmpOpenFsdb one/ref.fsdb one/test.fsdb",
+    "cmpSetScopePath tb",
+    "cmpSetCmpOption -x T -time (1ns,10ns)",
+    "cmpSetSignalPair q",
+    "cmpCompare",
+    "cmpSetSignalPair r",
+    "cmpCompare",
+    "cmpOpenFsdb two/ref.fsdb two/test.fsdb",
+    "cmpSetSignalPair q",
+    "cmpCompare",
+  ].join("\n"));
+  const { sections, commands } = await compileNCompareRules(filename, operation());
+  assert.deepEqual(sections.map(section => section.comparisonCount), [2, 1]);
+  assert.deepEqual(sections[0].project.groups.map(group => group.pairs[0].reference), ["tb.q", "tb.r"]);
+  assert.deepEqual(sections[0].project.groups[0].timeWindows, [{ startFs: "1000000", endFs: "10000000" }]);
+  assert.equal(sections[1].project.pairs[0].reference, "tb.q");
+  assert.equal(sections[1].project.timeWindows, undefined);
+  assert.equal(sections[1].project.ignoreX, false);
+  assert.deepEqual(commands.filter(command => command.command === "cmpOpenFsdb").map(command => command.args[0]),
+    [path.join(directory, "one/ref.fsdb"), path.join(directory, "two/ref.fsdb")]);
+  assert.equal(sections[1].commands[sections[1].pairCommands[0].index].command, "cmpSetSignalPair");
+  await assert.rejects(readNCompareRule(filename, operation()), /Choose a waveform pair/);
 });
 
 test("nCompare mixed-precision one-sided reports restore the affected waveform ticks", async t => {
