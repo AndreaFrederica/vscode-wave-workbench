@@ -3,6 +3,7 @@
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { findVcsKdb } from "./regression-dvsim";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording } from "./fsdb-recording";
 import { verdiAssertionDump } from "./verdi-assertion-operations";
 
 export async function collectVerdiAssertionAnalysis(
@@ -20,6 +21,7 @@ export async function collectVerdiAssertionAnalysis(
   if (!(await findVcsKdb(simulation)))
     return { status: "unavailable" as const, ...report, error: "The rerun executable has no VCS KDB." };
 
+  const recordingIdentity = (await inspectFsdbRecording(waveform))?.identity;
   const directory = resolve(output, "verdi-assertion");
   await mkdir(directory);
   const script = resolve(directory, "analyze.tcl");
@@ -27,7 +29,7 @@ export async function collectVerdiAssertionAnalysis(
   const logDirectory = resolve(directory, "verdiLog");
   const nativeLog = resolve(logDirectory, "turbo.log");
   const annotations = resolve(directory, "annotations.txt");
-  const evidence = { ...report, script, log, nativeLog };
+  const evidence = { ...report, script, log, nativeLog, ...(recordingIdentity && { recordingIdentity }) };
   await writeFile(script, [
     'if {![llength [info commands srcDumpAssertDebWin]]} {puts stderr "Verdi Analyzer dump command is unavailable."; exit 2}',
     'if {![srcAssertDebOpen -AssertName {' + path + '} -beginTime ' + timing.start + ' -endTime ' + timing.end + ']} {exit 3}',
@@ -43,6 +45,7 @@ export async function collectVerdiAssertionAnalysis(
     return { status: "unavailable" as const, ...evidence, exit };
 
   try {
+    await assertFsdbRecordingIdentity(waveform, recordingIdentity);
     const info = await stat(nativeLog);
     if (!info.isFile() || info.size > 16 * 1024 * 1024)
       throw Error("The Verdi Analyzer log is missing or exceeds 16 MiB.");

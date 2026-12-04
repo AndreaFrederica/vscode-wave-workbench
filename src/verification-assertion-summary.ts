@@ -180,14 +180,21 @@ export async function assertionSummaryTool(
     const physical = (tick: string, scaleFs: string) => BigInt(tick) * BigInt(scaleFs);
     const start = physical(analysis.start, analysis.scaleFs);
     const end = physical(analysis.end, analysis.scaleFs);
-    const matches = recording.events.filter(event => {
+    const evidence = complete ? recording : await readVerificationEvents(recording.filename, {
+      kind: "assertion", backend: independent ? independentBackend : backend, independentAssertions: independent,
+      recordingIdentity: analysis.recordingIdentity,
+      assertionWindow: { paths: [analysis.path], firstStartFs: String(start), lastStartFs: String(start) },
+    }, operation);
+    const evidenceComplete = !evidence.truncated && !evidence.invalid && evidence.coverage?.complete === true;
+    const matches = evidence.events.filter(event => {
       const time = event.nativeTime;
       return event.path === analysis.path && time?.end !== undefined &&
         physical(time.start, time.scaleFs) === start && physical(time.end, time.scaleFs) === end;
     });
-    const record = complete && matches.length === 1 ? matches[0].record : undefined;
-    nativeAnalysis = { report, record, status: !complete ? "incomplete" :
+    const record = evidenceComplete && matches.length === 1 ? matches[0].record : undefined;
+    nativeAnalysis = { report, record, status: !evidenceComplete ? "incomplete" :
       matches.length > 1 ? "ambiguous" : record === undefined ? "notObserved" :
+        !recording.events.some(event => event.record === record) ? "outsidePage" :
         filtered.some(event => event.record === record) ? "associated" : "filtered" };
     if (nativeAnalysis.status === "associated") nativeOperations = operations;
   }

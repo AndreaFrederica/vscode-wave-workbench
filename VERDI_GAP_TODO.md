@@ -11344,7 +11344,8 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 检查、TypeScript 构建和类型检查通过。Node 395 项通过、0 项失败、723 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。证据见同目录的 `regression-final.log` 和 `rust-tests.log`。
 - [x] **多段虚拟 FSDB 的断言读取。** 分段记录、全局记录号和时段覆盖见批次 1350。
 - [x] **独立稀疏索引。** 索引实现和验收见批次 1351。
-- [ ] **剩余范围。** 更多断言记录布局与 SVA Analyzer 的子序列和局部变量仍待独立对照。
+- [x] **SVA Analyzer 注解导航。** 嵌套 sequence、局部声明与动态位选验收见批次 1352。
+- [ ] **剩余范围。** 更多断言记录布局及独立读取原生子序列和局部变量仍待对照。
 
 ### 长期对齐批次 1350
 
@@ -11360,6 +11361,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实 VCS 与 Verdi 对照。** 普通、分段、嵌套及带事件序号的录波共 20 个窗口，冷读和索引读的尝试、记录号与截断标记一致。末段窗口的断言解码量从 11,004 条降到普通录波的 252 条和分段录波的 116 条。复测覆盖无匹配、选定属性、跨切换边界及损坏索引。证据见 `/tmp/ww-independent-sparse-1351.FMOL3L/verify.jsonl`。
 - [x] **索引重启及录波替换。** 独立进程重启后重用同一索引。以相同内容原子替换续段后重新构建索引，随后再次复用。每次查询均保留第 11,001 和 11,004 条记录。证据见 `/tmp/ww-independent-sparse-1351.FMOL3L/restart.jsonl`。
 - [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 检查、TypeScript 构建和类型检查通过。Node 397 项通过、0 项失败、723 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。证据见同目录的 `regression.log` 和 `rust-tests.log`。
+
+### 长期对齐批次 1352
+
+- [x] **Analyzer 注解联动。** 对照本机《Verdi and Siloti Command Reference Manual》的 Assertion Analyzer 和 Analyzer Pane。选择命名 property 或 sequence 的调用可跳到注解中的定义，并保留原生波形时刻。局部变量和参数跳到各自声明。简单位选使用原生注解记录的确定索引，未知索引保留原表达式。
+- [x] **断言 attempt 绑定。** 新 Analyzer 报告记录录波身份，并在生成和读取时复查。当摘要达到数量上限时，按属性和物理起点单独核对报告对应的 attempt。独立后端在 SDK 路径不可用时也能关联已经导出的报告。原路径替换为内容相同的录波后，旧报告被拒绝。
+- [x] **VCS、Verdi 和 VS Code 验收。** 对 3–7 ns 的失败生成真实 Analyzer 报告。VS Code 打开 `inner` 定义时把波形游标移到 7 ns。从 `cache` 的原生注解打开局部声明，选择 `ack[3]` 时显示该位。真实注解的 `cache` 在 5 ns 记录为 `'h8`。证据见 `/tmp/ww-analyzer-1352.8NVUQx` 的 `real-evidence.jsonl`、`desktop-analyzer-evidence.json` 和 `analyzer-picked.png`。
+- [x] **集中回归。** TypeScript 构建和类型检查通过。Node 397 项通过、0 项失败、723 项按夹具配置跳过，见同目录的 `regression.log`。
+- [ ] **剩余范围。** 当前子序列和局部值仍依赖 Analyzer 导出。原生成功尝试的受控夹具只导出顶层状态，失败夹具可导出完整分层注解。继续对照更多原生布局及可独立读取的数据。
 
 ### 长期对齐批次 1233
 

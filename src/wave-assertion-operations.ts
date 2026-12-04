@@ -2,7 +2,7 @@
 
 import type * as vscode from "vscode";
 import { dirname } from "node:path";
-import { findExactSignal, normalName } from "./signal-lookup";
+import { findExactSignal, findSignal, normalName } from "./signal-lookup";
 import { parseVerdiAssertionReport, readVerdiAssertionReport } from "./verdi-assertion-operations";
 import { femtosecondsPerTick } from "./wave-compare";
 import { editWaveView } from "./wave-view-tools";
@@ -37,11 +37,13 @@ export function registerWaveAssertionOperations(
       if (!document) throw Error("Open a rerun result containing collected Verdi assertion analysis.");
       const { analysis: evidence, operations } = await readVerdiAssertionReport(document.uri.fsPath, AbortSignal.timeout(30000));
       const items = operations.map(operation => ({
-        label: operation.expression + " = " + operation.value,
+        label: operation.expression + (operation.bitIndex === undefined ? "" : "[" + operation.bitIndex + "]") + " = " + operation.value,
         description: [operation.local ? "Local " + operation.local : operation.declaration, operation.section,
           operation.tick === undefined ? undefined : BigInt(operation.tick) * BigInt(evidence.scaleFs) + " fs",
         ].filter(Boolean).join(" · "),
-        detail: "Native annotation · line " + operation.line,
+        detail: "Native annotation · line " + operation.line +
+          (operation.declarationLine && operation.declarationLine !== operation.line
+            ? " · declaration line " + operation.declarationLine : ""),
         operation,
       }));
       const choice = await api.window.showQuickPick(
@@ -74,9 +76,11 @@ export function registerWaveAssertionOperations(
             .filter(signal => signal?.supported);
           if (signals.length === 1 && signals[0]) {
             const [signal] = signals;
-            await viewer.ui("addSignals", { signals: [signal] });
-            await viewer.ui("selectSignals", { signals: [signal], reveal: true });
             const fullname = normalName(signal.scope + "." + signal.name, ".");
+            const displayed = operation.bitIndex === undefined ? signal :
+              await findSignal(viewer.backend, fullname + "[" + operation.bitIndex + "]", ".").catch(() => signal);
+            await viewer.ui("addSignals", { signals: [displayed] });
+            await viewer.ui("selectSignals", { signals: [displayed], reveal: true });
             try {
               await openKdbSource(viewer, fullname, "declaration", sourceColumn);
               return;
@@ -87,7 +91,7 @@ export function registerWaveAssertionOperations(
         }
       }
       const annotations = await api.workspace.openTextDocument(evidence.annotations);
-      const position = new api.Position((operation?.line ?? 1) - 1, 0);
+      const position = new api.Position((operation?.declarationLine ?? operation?.line ?? 1) - 1, 0);
       await api.window.showTextDocument(annotations, {
         viewColumn: sourceColumn, selection: new api.Range(position, position),
       });

@@ -6471,7 +6471,7 @@ test("Verdi operation annotations keep native timing and exclude local names fro
     "endproperty",
     "======",
     "sequence s/*0*/(started);",
-    "(1'b1 ##1 ack/*x*//*5*/ && late/*1*//*7*/);",
+    "(1'b1 ##1 ack/*x*//*5*/[started/*'h3*/] && late/*1*//*7*/);",
     "endsequence",
   ].join("\n"), "1", "5");
   assert.deepEqual(operations.filter(operation => operation.reference)
@@ -6482,7 +6482,11 @@ test("Verdi operation annotations keep native timing and exclude local names fro
   assert.equal(operations.find(operation => operation.expression === "p" && operation.tick)?.tick, "5");
   assert.deepEqual(operations.filter(operation => operation.local)
     .map(({ expression, value, local, section, tick }) => [expression, value, local, section, tick]),
-  [["started", "'h1", "parameter", "p", undefined], ["previous", "'h0", "variable", "p", undefined]]);
+  [["started", "'h1", "parameter", "p", undefined], ["previous", "'h0", "variable", "p", undefined],
+    ["started", "'h3", "parameter", "s", undefined]]);
+  assert.equal(operations.find(operation => operation.reference === "ack").bitIndex, 3);
+  assert.equal(operations.find(operation => operation.expression === "s" && operation.tick).declarationLine, 8);
+  assert.equal(operations.find(operation => operation.expression === "previous").declarationLine, 4);
 });
 
 const assertionFixture = process.env.WAVE_TEST_NATIVE_ASSERTIONS;

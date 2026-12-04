@@ -2,6 +2,7 @@
 
 import { readFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { assertFsdbRecordingIdentity } from "./fsdb-recording";
 
 export interface VerdiAssertionOperation {
   expression: string;
@@ -12,6 +13,8 @@ export interface VerdiAssertionOperation {
   reference?: string;
   local?: "variable" | "parameter";
   declaration?: "assertion" | "property" | "sequence";
+  declarationLine?: number;
+  bitIndex?: number;
 }
 
 type AssertionAnalysisLocation = { path: string; waveform: string; start: string; end: string };
@@ -40,7 +43,10 @@ export function parseVerdiAssertionReport(contents: string, directory: string) {
     const { annotations, start, end, scaleFs, path } = analysis as Record<
       "annotations" | "start" | "end" | "scaleFs" | "path", string
     >;
-    return { annotations, nativeLog, start, end, scaleFs, path, waveform, waveProject: waveProject as string };
+    const identity = analysis.recordingIdentity;
+    if (identity !== undefined && (typeof identity !== "string" || identity.length > 512)) return;
+    return { annotations, nativeLog, start, end, scaleFs, path, waveform, waveProject: waveProject as string,
+      recordingIdentity: identity as string | undefined };
   } catch {
     return;
   }
@@ -58,13 +64,17 @@ export async function readVerdiAssertionReport(filename: string, signal: AbortSi
   const [nativeLog, annotations] = await Promise.all([read(analysis.nativeLog), read(analysis.annotations)]);
   if (verdiAssertionDump(nativeLog, analysis) !== annotations)
     throw Error("The saved annotations differ from the native Analyzer output.");
+  await assertFsdbRecordingIdentity(analysis.waveform, analysis.recordingIdentity);
   return { analysis, operations: parseVerdiAssertionOperations(annotations, analysis.start, analysis.end) };
 }
 
 export function parseVerdiAssertionOperations(contents: string, start: string, end: string) {
   const operations: VerdiAssertionOperation[] = [];
-  const sections = new Map<string, VerdiAssertionOperation["declaration"]>();
-  const locals = new Map<string, Map<string, VerdiAssertionOperation["local"]>>();
+  type Declaration = { kind: NonNullable<VerdiAssertionOperation["declaration"]>; line: number };
+  type Local = { kind: NonNullable<VerdiAssertionOperation["local"]>; line: number };
+  const sections = new Map<string, Declaration[]>();
+  const localScopes = new Map<VerdiAssertionOperation, Map<string, Local>>();
+  let locals = new Map<string, Local>();
   let section = "";
   let sectionStart = true;
   const lines = contents.split(/\r?\n/);
@@ -77,20 +87,24 @@ export function parseVerdiAssertionOperations(contents: string, start: string, e
     if (sectionStart) {
       const header = /^\s*(?:(property|sequence)\s+)?([\w$]+)/.exec(line);
       section = header?.[2] ?? "";
-      sections.set(section, header?.[1] === "property" || header?.[1] === "sequence" ? header[1] : "assertion");
-      const names = new Map<string, VerdiAssertionOperation["local"]>();
-      locals.set(section, names);
+      if (section) {
+        const kind = header?.[1] === "property" || header?.[1] === "sequence" ? header[1] : "assertion";
+        const definitions = sections.get(section) ?? [];
+        definitions.push({ kind, line: index + 1 });
+        sections.set(section, definitions);
+      }
+      locals = new Map();
       const parameters = /^\s*(?:property|sequence)\s+[\w$]+(?:\/\*[^*]*\*\/)*\s*\(([^()]*)\)/.exec(line);
       for (const parameter of parameters?.[1].split(",") ?? []) {
         const name = /([a-zA-Z_][\w$]*)\s*(?:=.+)?$/.exec(parameter.trim());
-        if (name) names.set(name[1], "parameter");
+        if (name) locals.set(name[1], { kind: "parameter", line: index + 1 });
       }
       sectionStart = false;
     }
     const declaration = /^\s*(?:(?:local|var|const)\s+)*(?:time|int|integer|bit|reg|logic|byte|shortint|longint|real|realtime|string)\b([^;]*);/.exec(line);
     for (const name of declaration?.[1].split(",") ?? []) {
       const declared = /([a-zA-Z_][\w$]*)\s*(?:\s*=[\s\S]*)?$/.exec(name.trim());
-      if (declared) locals.get(section)?.set(declared[1], "variable");
+      if (declared) locals.set(declared[1], { kind: "variable", line: index + 1 });
     }
     // Skip SV strings and comments before looking for vendor annotations.
     const tokens = /"(?:\\.|[^"\\])*"|\/\/.*|\/\*[^*]*\*\/|(?<![\w$])([a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*)(?:\/\*([^*]+)\*\/)(?:\/\*(\d{1,20})\*\/)?/g;
@@ -98,19 +112,48 @@ export function parseVerdiAssertionOperations(contents: string, start: string, e
       const [, expression, value, tick] = match;
       if (!expression || !/^(?:NF|[01xXzZ]|(?:\d*)'[sS]?[bBoOdDhH][\da-fA-F_xXzZ?+-]+|\d+)$/.test(value))
         continue;
-      operations.push({
+      const bitIndex = annotatedBitIndex(line.slice(match.index + match[0].length));
+      const operation = {
         expression, value, line: index + 1, section,
         tick: tick !== undefined && BigInt(tick) >= BigInt(start) && BigInt(tick) <= BigInt(end) ? tick : undefined,
-      });
+        ...(bitIndex === undefined ? {} : { bitIndex }),
+      };
+      operations.push(operation);
+      localScopes.set(operation, locals);
     }
   }
   for (const operation of operations) {
     const root = operation.expression.split(".")[0];
-    const local = locals.get(operation.section)?.get(root);
-    const declaration = sections.get(operation.expression);
-    if (local) operation.local = local;
-    else if (declaration) operation.declaration = declaration;
-    else if (!operation.expression.startsWith("$")) operation.reference = operation.expression;
+    const local = localScopes.get(operation)?.get(root);
+    const definitions = sections.get(operation.expression);
+    const declaration = definitions?.find(entry => entry.line === operation.line) ??
+      (definitions?.length === 1 ? definitions[0] : undefined);
+    if (local) {
+      operation.local = local.kind;
+      operation.declarationLine = local.line;
+    } else if (declaration) {
+      operation.declaration = declaration.kind;
+      operation.declarationLine = declaration.line;
+    }
+    else if (!definitions && !operation.expression.startsWith("$")) operation.reference = operation.expression;
   }
   return operations;
+}
+
+function annotatedBitIndex(tail: string) {
+  const match = /^\s*\[\s*(?:(-?\d+)|[a-zA-Z_$][\w$]*\/\*([^*]+)\*\/(?:\/\*\d{1,20}\*\/)?)\s*\]/.exec(tail);
+  if (!match) return;
+  const raw = match[1] ?? match[2];
+  if (raw.length > 24) return;
+  const based = /^\d*'([bBoOdDhH])([\da-fA-F_]+)$/.exec(raw);
+  const digits = based?.[2].replaceAll("_", "");
+  const base = based?.[1].toLowerCase();
+  let index: number;
+  if (/^-?\d+$/.test(raw)) index = Number(raw);
+  else if (base === "h" && digits) index = Number("0x" + digits);
+  else if (base === "b" && digits) index = Number("0b" + digits);
+  else if (base === "o" && digits) index = Number("0o" + digits);
+  else if (base === "d" && digits && /^\d+$/.test(digits)) index = Number(digits);
+  else return;
+  if (Number.isSafeInteger(index)) return index;
 }
