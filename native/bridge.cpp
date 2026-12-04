@@ -16,35 +16,47 @@
 #include <limits>
 #include <locale>
 #include <sstream>
-using SigCB = void (*)(void*, uint32_t, const char*, const char*, uint32_t, int);
+using SigCB = void (*)(void*, uint32_t, const char*, const char*, uint32_t, int, int);
 using EventCB = int (*)(void*, uint64_t, const char*, int64_t);
 struct Reader {
     ffrObject* obj = nullptr;
     SigCB cb; void* user;
-    std::vector<std::string> scopes;
+    std::vector<std::pair<std::string, int>> scopes;
     ~Reader() { if (obj) obj->ffrClose(); }
 };
 static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
     auto* r = static_cast<Reader*>(user);
-    if (type == FSDB_TREE_CBT_SCOPE) r->scopes.emplace_back(static_cast<fsdbTreeCBDataScope*>(data)->name);
+    if (type == FSDB_TREE_CBT_SCOPE) {
+        auto* scope = static_cast<fsdbTreeCBDataScope*>(data);
+        int language = r->scopes.empty() ? 0 : r->scopes.back().second;
+        if (scope->type >= FSDB_ST_VHDL_ARCHITECTURE && scope->type <= FSDB_ST_VHDL_GENERATE)
+            language = 2;
+        else if (scope->type <= FSDB_ST_VCD_GENERATE ||
+                 (scope->type >= FSDB_ST_SV_INTERFACE && scope->type <= FSDB_ST_SV_MODPORT_PORT))
+            language = 1;
+        r->scopes.emplace_back(scope->name, language);
+    }
     // Struct members use leaf names in the SDK. Retain their containing
     // struct so members with the same name in one module remain distinct.
     else if (type == FSDB_TREE_CBT_STRUCT_BEGIN)
-        r->scopes.emplace_back(static_cast<fsdbTreeCBDataStructBegin*>(data)->name);
+        r->scopes.emplace_back(static_cast<fsdbTreeCBDataStructBegin*>(data)->name,
+                               r->scopes.empty() ? 0 : r->scopes.back().second);
     else if (type == FSDB_TREE_CBT_UPSCOPE || type == FSDB_TREE_CBT_STRUCT_END) {
         if (!r->scopes.empty()) r->scopes.pop_back();
     }
     else if (type == FSDB_TREE_CBT_VAR) {
         auto* v = static_cast<fsdbTreeCBDataVar*>(data);
         std::string scope;
-        for (auto& s : r->scopes) { if (!scope.empty()) scope += "."; scope += s; }
+        for (const auto& s : r->scopes) { if (!scope.empty()) scope += "."; scope += s.first; }
         uint32_t width = std::abs(v->lbitnum - v->rbitnum) + 1;
         const bool real = v->type == FSDB_VT_VCD_REAL &&
             (v->bytes_per_bit == FSDB_BYTES_PER_BIT_4B || v->bytes_per_bit == FSDB_BYTES_PER_BIT_8B);
         const bool digital = v->bytes_per_bit == FSDB_BYTES_PER_BIT_1B && width <= 65536;
         const bool object_reference = v->type == FSDB_VT_STRING && v->is_class_in_obj != 0;
+        const int language = v->type >= FSDB_VT_VHDL_SIGNAL && v->type <= FSDB_VT_VHDL_MEMORY_RANGE
+            ? 2 : r->scopes.empty() ? 0 : r->scopes.back().second;
         r->cb(r->user, v->u.idcode, scope.c_str(), v->name, width,
-              object_reference ? -1 : real ? 2 : digital ? 1 : 0);
+              object_reference ? -1 : real ? 2 : digital ? 1 : 0, language);
     }
     return 1;
 }

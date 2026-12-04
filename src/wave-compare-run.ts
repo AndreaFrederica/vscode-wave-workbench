@@ -353,8 +353,42 @@ export function createComparisonRunner(
     }
   }
 
+  async function signalLanguages(result: ComparisonResult, side: "reference" | "candidate", signal: AbortSignal) {
+    const indices = [...new Set(result.differences.map(row => row.pair))];
+    const languages: Record<number, "verilog" | "vhdl"> = {};
+    if (!indices.length) return languages;
+    const readers = createReaders(signal);
+    try {
+      const { backend } = await readers.open(result[side].path);
+      const descriptors = new Map<string, ReturnType<typeof findComparisonSignal>>();
+      for (let offset = 0; offset < indices.length; offset += 32) {
+        signal.throwIfAborted();
+        const resolved = await Promise.all(indices.slice(offset, offset + 32).map(async index => {
+          const name = result.pairs[index][side];
+          if (!descriptors.has(name)) descriptors.set(name, findComparisonSignal(backend, name));
+          const descriptor = await descriptors.get(name)?.catch(() => undefined);
+          return descriptor ? [{ index, descriptor }] : [];
+        }));
+        const batch = resolved.flat();
+        if (!batch.length) continue;
+        const values = await backend.request("hdlLanguages", {
+          descriptors: batch.map(({ descriptor: { id, scope, name } }) => ({ id, scope, name })),
+        });
+        for (const [index, language] of values.entries())
+          if (language === "verilog" || language === "vhdl") languages[batch[index].index] = language;
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      log("Unable to read HDL language for " + result[side].path + ". " + String(error));
+    } finally {
+      readers.dispose();
+    }
+    return languages;
+  }
+
   return {
     run,
+    signalLanguages,
     runNativeReport,
     runNativeReports,
     runRuleFile,

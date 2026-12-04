@@ -39,7 +39,7 @@ mod native {
     extern "C" {
         fn wave_open(
             path: *const c_char,
-            cb: extern "C" fn(*mut c_void, u32, *const c_char, *const c_char, u32, i32),
+            cb: extern "C" fn(*mut c_void, u32, *const c_char, *const c_char, u32, i32, i32),
             user: *mut c_void,
         ) -> *mut c_void;
         fn wave_close(p: *mut c_void);
@@ -85,9 +85,11 @@ mod native {
         name: *const c_char,
         width: u32,
         supported: i32,
+        language: i32,
     ) {
         unsafe {
-            (&mut *(user as *mut Vec<Signal>)).push(Signal {
+            let declarations = &mut *user.cast::<(Vec<Signal>, Vec<u8>)>();
+            declarations.0.push(Signal {
                 id: id.to_string(),
                 scope: CStr::from_ptr(scope).to_string_lossy().into_owned(),
                 name: CStr::from_ptr(name).to_string_lossy().into_owned(),
@@ -98,6 +100,7 @@ mod native {
                 real: supported == 2,
                 unit: None,
             });
+            declarations.1.push(language as u8);
         }
     }
     struct Collector {
@@ -140,6 +143,7 @@ mod native {
     pub struct Fsdb {
         ptr: NonNull<c_void>,
         pub signals: Vec<Signal>,
+        pub languages: Vec<u8>,
         pub start: u64,
         pub end: u64,
         pub scale: String,
@@ -154,15 +158,16 @@ mod native {
             let glitch_recording =
                 wavebench_reader::fsdb_container::Container::glitch_recording(path).unwrap_or(false);
             let filename = CString::new(path).map_err(|_| "Invalid path")?;
-            let mut signals = vec![];
+            let mut declarations = (Vec::<Signal>::new(), Vec::<u8>::new());
             let ptr = NonNull::new(unsafe {
-                wave_open(filename.as_ptr(), signal, &mut signals as *mut _ as *mut c_void)
+                wave_open(filename.as_ptr(), signal, (&mut declarations as *mut (Vec<Signal>, Vec<u8>)).cast())
             })
             .ok_or("FSDB Reader failed to open file; check SDK compatibility/licensing")?;
             let event_sequence = unsafe { wave_has_sequence(ptr.as_ptr()) != 0 };
             let mut result = Self {
                 ptr,
-                signals,
+                signals: declarations.0,
+                languages: declarations.1,
                 start: unsafe { wave_bound(ptr.as_ptr(), 0) },
                 end: unsafe { wave_bound(ptr.as_ptr(), 1) },
                 ordered: event_sequence || glitch_recording,
@@ -1355,6 +1360,34 @@ fn run(
             Database::Vendor(wave) => wave.hdl_locations(),
             _ => Ok(json!([])),
         },
+        "hdlLanguages" => {
+            let store = db.as_ref().ok_or("No open database")?;
+            let descriptors = r.descriptors.unwrap_or_default();
+            if descriptors.len() > 10000 {
+                return Err("Too many HDL language descriptors".into());
+            }
+            #[cfg(fsdb)]
+            if let Database::Fsdb(reader) = &store.database {
+                let languages: Vec<_> = descriptors.iter().map(|descriptor| {
+                    let mut matches = store.ids.get(&descriptor.id)?.iter().filter_map(|&index| {
+                        let signal = &reader.signals[index];
+                        if descriptor.scope.as_ref() != Some(&signal.scope) ||
+                            descriptor.name.as_ref() != Some(&signal.name) {
+                            return None;
+                        }
+                        reader.languages.get(index).copied()
+                    });
+                    let language = matches.next()?;
+                    if matches.any(|other| other != language) {
+                        return None;
+                    }
+                    match language { 1 => Some("verilog"), 2 => Some("vhdl"), _ => None }
+                }).collect();
+                return Ok(json!(languages));
+            }
+            let _ = store;
+            Ok(json!(vec![Option::<&str>::None; descriptors.len()]))
+        }
         "scopeSignals" => Ok(db.as_mut().ok_or("No open database")?.scope_signals(
             r.query.unwrap_or_default(),
             r.offset.unwrap_or(0),

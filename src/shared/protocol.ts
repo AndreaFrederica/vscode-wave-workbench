@@ -459,6 +459,10 @@ export interface BackendProtocol {
     result: { end: string; changed: boolean };
   };
   hdlLocations: { args: Record<string, never>; result: HdlLocation[] };
+  hdlLanguages: {
+    args: { descriptors: Pick<Signal, "id" | "scope" | "name">[] };
+    result: ("verilog" | "vhdl" | null)[];
+  };
   query: {
     args: {
       signals: string[];

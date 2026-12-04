@@ -117,7 +117,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
             ' · <button data-action="recorded-' + side + '">定位选区外取值 ' + escape(later.recordedFs) + " fs</button></span>" : "");
       };
       return (
-        '<tr data-index="' + index + '" data-report="' + reportIndex + '" data-start="' + escape(item.startFs) +
+        '<tr data-index="' + index + '" data-report="' + reportIndex + '" data-pair="' + item.pair + '" data-start="' + escape(item.startFs) +
         '" data-end="' + escape(item.endFsExclusive) +
         '" data-reference="' + escape(pair.reference) + '" data-candidate="' + escape(pair.candidate) +
         '" data-reference-path="' + pathAttribute(pair.reference) + '" data-candidate-path="' + pathAttribute(pair.candidate) + '">' +
@@ -235,6 +235,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
           results.map((report, index) => '<option value="' + index + '">' + (index + 1) + " · " + pairSummary(report) + '</option>').join("") +
           '</select></label>' : ""}
         <label>查找侧<select name="side"><option value="both">任一侧</option><option value="reference">基准</option><option value="candidate">待测</option></select></label>
+        <label>HDL 语言<select name="language"><option value="">全部语言</option><option value="verilog">Verilog / SystemVerilog</option><option value="vhdl">VHDL</option></select></label>
         <label>实例路径<input name="scope" placeholder="例如 top.dut"></label>
         <label>相对层数<input name="depth" type="number" min="0" step="1" placeholder="0 为本层，留空为所有层"></label>
         <label>基准起点<input name="from" placeholder="例如 20 ns，默认 ns"></label>
@@ -404,7 +405,8 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         }
         if (filterCount) {
           filterCount.hidden = !filtering;
-          filterCount.textContent = matches + " / " + rows.length + " 处差异匹配";
+          filterCount.textContent = matches + " / " + rows.length + " 处差异匹配" +
+            (advanced?.unknown ? " · " + advanced.unknown + " 处语言未知" : "");
           filterReset.disabled = !filtering;
         }
         for (const check of document.querySelectorAll("li[data-report]")) {
@@ -535,9 +537,10 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         const index = ++filterRequest;
         pendingFilter = { index, values, depth };
         host.postMessage({ action: "filter-time", index, from: values.get("from").trim(), to: values.get("to").trim(),
-          scope: values.get("scope").trim() });
+          scope: values.get("scope").trim(), filterSide: values.get("side"), language: values.get("language"),
+          reportIndex: values.get("waveformPair") ? Number(values.get("waveformPair")) : undefined });
       };
-      function applyFilter({ index, from, to, scope, error }) {
+      function applyFilter({ index, from, to, scope, languages, error }) {
         if (!filterDialog.open || pendingFilter?.index !== index) return;
         const { values, depth } = pendingFilter;
         pendingFilter = undefined;
@@ -548,16 +551,22 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         const start = from === undefined ? undefined : BigInt(from);
         const end = to === undefined ? undefined : BigInt(to);
         const side = values.get("side");
+        const language = values.get("language");
         const waveformPair = values.get("waveformPair") ?? "";
         const source = values.get("search") === "previous" && advanced ? [...advanced.rows] : rows;
+        let unknown = 0;
         const matched = source.filter(row => {
+          if ((waveformPair && row.dataset.report !== waveformPair) || !overlaps(row, start, end)) return false;
           const path = sortKeys.get(row);
-          return (!waveformPair || row.dataset.report === waveformPair) && overlaps(row, start, end) && (
-            (side !== "candidate" && matchesScope(path.reference, scope, depth)) ||
-            (side !== "reference" && matchesScope(path.candidate, scope, depth))
-          );
+          const matchingSides = ["reference", "candidate"].filter(name =>
+            (side === "both" || side === name) && matchesScope(path[name], scope, depth));
+          if (!language) return matchingSides.length > 0;
+          const types = matchingSides.map(name => languages?.[path.report]?.[name]?.[row.dataset.pair]);
+          if (types.includes(language)) return true;
+          if (types.includes(undefined)) unknown++;
+          return false;
         });
-        advanced = { rows: new Set(matched), display: values.get("display"), waveformPair };
+        advanced = { rows: new Set(matched), display: values.get("display"), waveformPair, unknown };
         appliedFilter = values;
         filterDialog.close();
         refreshFilter();
@@ -834,9 +843,12 @@ export function registerWaveComparison(
         message: "已添加报告中的 " + added + " 对差异信号" + (reports.some(report => report.truncated) ? "（报告已截断）" : ""),
       });
     }
+    const languageCache = new Map<ComparisonResult, Map<"reference" | "candidate",
+      ReturnType<typeof runner.signalLanguages>>>();
     const messages = panel.webview.onDidReceiveMessage(
-      async function handleMessage({ action, index, from, to, scope, reportIndex }: {
+      async function handleMessage({ action, index, from, to, scope, reportIndex, filterSide, language }: {
         action: string; index: number; from?: string; to?: string; scope?: string; reportIndex?: number;
+        filterSide?: "both" | "reference" | "candidate"; language?: string;
       }) {
         if (action === "stop-navigation") {
           pendingNavigation = undefined;
@@ -861,7 +873,37 @@ export function registerWaveComparison(
           } catch {
             filterTime = { index, error: "请输入可换算为整数飞秒的时间，例如 20 ns" };
           }
-          await panel.webview.postMessage({ filterTime });
+          if (!filterTime.error && (language === "verilog" || language === "vhdl")) {
+            const byReport: Record<number, Partial<Record<"reference" | "candidate", Record<number, string>>>> = {};
+            const reports = reportIndex === undefined ? results.entries() :
+              (requested ? [[requestedIndex, requested] as const] : []);
+            try {
+              for (const [ordinal, report] of reports) {
+                let cached = languageCache.get(report);
+                if (!cached) {
+                  cached = new Map();
+                  languageCache.set(report, cached);
+                }
+                const languages = byReport[ordinal] = {};
+                for (const side of ["reference", "candidate"] as const) {
+                  if (filterSide && filterSide !== "both" && filterSide !== side) continue;
+                  let read = cached.get(side);
+                  if (!read) {
+                    read = runner.signalLanguages(report, side, controller.signal);
+                    cached.set(side, read);
+                  }
+                  languages[side] = await read;
+                }
+              }
+            } catch (error) {
+              if (controller.signal.aborted) return;
+              log(String(error));
+              filterTime = { index, error: "无法读取波形的 HDL 语言" };
+            }
+            await panel.webview.postMessage({ filterTime: { ...filterTime, languages: byReport } });
+          } else {
+            await panel.webview.postMessage({ filterTime });
+          }
           return;
         }
         if (results.length && (action === "export-json" || action === "export-text")) {
