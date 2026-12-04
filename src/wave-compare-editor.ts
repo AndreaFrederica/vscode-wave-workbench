@@ -116,7 +116,7 @@ function resultPage(result: ComparisonResult, nonce: string) {
       .tools { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; margin:.65rem 0; }
       [hidden] { display:none !important; }
       button,input { font:inherit; padding:.3rem .5rem; border:1px solid var(--vscode-widget-border); }
-      input { color:var(--vscode-input-foreground); background:var(--vscode-input-background); width:100%; min-width:0; box-sizing:border-box; }
+      #filter { color:var(--vscode-input-foreground); background:var(--vscode-input-background); width:100%; min-width:0; box-sizing:border-box; }
       button { background:var(--vscode-button-secondaryBackground); color:var(--vscode-button-secondaryForeground); cursor:pointer; }
       button:hover { background:var(--vscode-button-secondaryHoverBackground); }
       th,td { text-align:left; padding:.4rem .6rem; border-bottom:1px solid var(--vscode-widget-border); }
@@ -145,7 +145,9 @@ function resultPage(result: ComparisonResult, nonce: string) {
       result.alignment.mode === "time" ? "<p>数字信号比较 · " + (result.digitalSampling === "ordered" ? "含同刻有序变化" : "槽末稳定值") + "</p>" : ""}
     ${result.alignment.mode === "cycle" ? "<p>时钟边沿对齐 · 基准 " + result.alignment.referenceCycles + " 拍 · 待测 " + result.alignment.candidateCycles + " 拍" + (result.alignment.clockGap ? " · 比较覆盖不完整" : "") + "</p>" : ""}
     <div class="tools"><input id="filter" aria-label="按信号、实例、时间或值筛选" placeholder="按信号、实例、时间或值筛选">
-    <button id="previous">上一个差异</button><button id="next">下一个差异</button>
+    <button id="first">首个差异</button><button id="previous">上一个差异</button>
+    <button id="next">下一个差异</button><button id="last">末个差异</button>
+    ${rows ? '<label><input type="checkbox" id="sync-waveform" checked> 同步波形视图</label><button id="all-errors">添加全部差异信号</button>' : ""}
     ${rows ? '<button data-action="trace-divergence">追踪上游分叉</button>' : ""}
     <button id="json">导出 JSON</button><button id="text">导出文本</button></div>
     <div class="tools" id="actions" hidden>
@@ -221,35 +223,76 @@ function resultPage(result: ComparisonResult, nonce: string) {
       const host = acquireVsCodeApi();
       const rows = Array.from(document.querySelectorAll("tbody tr"));
       const actions = document.getElementById("actions");
+      const sync = document.getElementById("sync-waveform");
+      const navigation = ["first", "previous", "next", "last"].map(id => document.getElementById(id));
       let selected;
+      let visible = rows;
+      function updateNavigation() {
+        const current = visible.indexOf(selected);
+        navigation[0].disabled = navigation[1].disabled = !visible.length || current === 0;
+        navigation[2].disabled = navigation[3].disabled = !visible.length || current === visible.length - 1;
+      }
       function select(row, action) {
         if (!row) return;
-        selected?.classList.remove("selected");
+        if (selected) {
+          selected.classList.remove("selected");
+          selected.removeAttribute("aria-selected");
+        }
         selected = row;
         row.classList.add("selected");
+        row.setAttribute("aria-selected", "true");
         row.scrollIntoView({block:"nearest"});
         actions.hidden = false;
-        host.postMessage({action, index:Number(row.dataset.index)});
+        updateNavigation();
+        if (action) host.postMessage({action, index:Number(row.dataset.index)});
       }
       document.getElementById("filter").oninput = (event) => {
         const filter = event.target.value.toLowerCase().trim();
-        for (const row of rows) row.hidden = !row.textContent.toLowerCase().includes(filter);
+        visible = rows.filter(row => {
+          row.hidden = !row.textContent.toLowerCase().includes(filter);
+          return !row.hidden;
+        });
+        if (selected?.hidden) {
+          selected.classList.remove("selected");
+          selected.removeAttribute("aria-selected");
+          selected = undefined;
+          actions.hidden = true;
+        }
+        updateNavigation();
       };
-      function move(direction) {
-        const visible = rows.filter(row => !row.hidden);
+      function move(position) {
         const current = visible.indexOf(selected);
-        const index = current < 0 ? (direction > 0 ? 0 : visible.length - 1) : current + direction;
-        select(visible[index], "jump");
+        const index = position === "first" ? 0 : position === "last" ? visible.length - 1 :
+          position === "previous" ? (current < 0 ? visible.length - 1 : current - 1) : current + 1;
+        select(visible[index], sync?.checked ? "navigate" : undefined);
       }
-      document.getElementById("previous").onclick = () => move(-1);
-      document.getElementById("next").onclick = () => move(1);
+      for (const button of navigation) button.onclick = () => move(button.id);
+      document.addEventListener("keydown", event => {
+        if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey ||
+          event.target.closest("input, textarea, [contenteditable]")) return;
+        const position = {Home: "first", ArrowUp: "previous", ArrowDown: "next", End: "last"}[event.key];
+        if (!position) return;
+        event.preventDefault();
+        move(position);
+      });
+      if (sync) document.getElementById("all-errors").onclick = () => host.postMessage({action:"all-errors"});
+      if (sync) sync.onchange = () => {
+        if (!sync.checked) host.postMessage({action:"stop-navigation"});
+      };
+      updateNavigation();
       for (const format of ["json", "text"])
         document.getElementById(format).onclick = () => host.postMessage({action:"export-" + format});
       document.onclick = (event) => {
         const button = event.target.closest("button[data-action]");
+        const row = event.target.closest("tbody tr");
         if (button?.dataset.check !== undefined)
           host.postMessage({action: button.dataset.action, index: Number(button.dataset.check)});
-        else if (button) select(button.closest("tr") || selected || rows[0], button.dataset.action);
+        else if (button) select(row || selected || visible[0], button.dataset.action);
+        else if (row) select(row, sync?.checked ? "navigate" : undefined);
+      };
+      document.ondblclick = (event) => {
+        if (!sync?.checked && !event.target.closest("button"))
+          select(event.target.closest("tbody tr"), "jump");
       };
       window.addEventListener("message", event => {
         document.getElementById("status").textContent = event.data.message;
@@ -321,6 +364,7 @@ export function registerWaveComparison(
     let activePair: number | undefined;
     const sideViews: [Viewer?, Viewer?] = [];
     let jumping = false;
+    let pendingNavigation: number | undefined;
     const programmatic = new WeakMap<Viewer, string>();
     const appliedWindow = new WeakMap<Viewer, string>();
     rebound.set(filename, (viewer) => {
@@ -418,7 +462,11 @@ export function registerWaveComparison(
       ).catch((error) => log(String(error)));
     });
     const messages = panel.webview.onDidReceiveMessage(
-      async ({ action, index }) => {
+      async function handleMessage({ action, index }: { action: string; index: number }) {
+        if (action === "stop-navigation") {
+          pendingNavigation = undefined;
+          return;
+        }
         if (result && (action === "export-json" || action === "export-text")) {
           const json = action === "export-json";
           try {
@@ -444,12 +492,19 @@ export function registerWaveComparison(
           }
           return;
         }
+        if (jumping && action === "navigate" && Number.isSafeInteger(index)) {
+          pendingNavigation = index;
+          return;
+        }
+        const addAll = action === "all-errors";
         if (
           !result ||
-          !Number.isSafeInteger(index) ||
+          (!addAll && !Number.isSafeInteger(index)) ||
           jumping ||
           ![
             "jump",
+            "navigate",
+            "all-errors",
             "stability-jump",
             "condition-jump",
             "recorded-reference",
@@ -467,7 +522,7 @@ export function registerWaveComparison(
         const condition = action === "condition-jump" ? result.conditionExhaustions[index] : undefined;
         const check = stability ?? condition;
         const isCheck = action === "stability-jump" || action === "condition-jump";
-        if (isCheck ? !check : !entry) return;
+        if (addAll ? !result.differences.length : isCheck ? !check : !entry) return;
         jumping = true;
         try {
           const waveProjects = [result.reference.project, result.candidate.project];
@@ -550,6 +605,28 @@ export function registerWaveComparison(
           const right = await open(1);
           if (!right) return;
           const views = [left, right] as const;
+          if (addAll) {
+            const { differences, pairs, truncated } = result;
+            const mismatched = [...new Set(differences.map(item => item.pair))];
+            await Promise.all(views.map(async (view, side) => {
+              const key = side === 0 ? "reference" : "candidate";
+              const endpoints = [...new Set(mismatched.map(pair => pairs[pair][key]))];
+              const signals = new Set<string>();
+              for (let start = 0; start < endpoints.length; start += 32) {
+                controller.signal.throwIfAborted();
+                const batch = await Promise.all(endpoints.slice(start, start + 32)
+                  .map(endpoint => comparisonWaveSignals(view.backend, endpoint)));
+                for (const names of batch) for (const name of names) signals.add(name);
+              }
+              view.panel.reveal(columns[side], true);
+              await editWaveView(view, { action: "add", signals: [...signals] }, controller.signal);
+            }));
+            panel.reveal(code.ViewColumn.Three, true);
+            await panel.webview.postMessage({
+              message: "已添加报告中的 " + mismatched.length + " 对差异信号" + (truncated ? "（报告已截断）" : ""),
+            });
+            return;
+          }
           let names = result.pairs[entry.pair];
           let focus = entry;
           if (action === "trace-divergence") {
@@ -635,7 +712,7 @@ export function registerWaveComparison(
             comparisonWaveSignals(views[0].backend, names.reference),
             comparisonWaveSignals(views[1].backend, names.candidate),
           ]);
-          if (action === "jump" || action === "trace-divergence") {
+          if (action === "jump" || action === "navigate" || action === "trace-divergence") {
             activePair = entry.pair;
             const { alignment } = comparisonSettingsFor(result, entry.pair);
             const anchor = BigInt(focus.startFs);
@@ -686,6 +763,10 @@ export function registerWaveComparison(
           }
         } finally {
           jumping = false;
+          const pending = pendingNavigation;
+          pendingNavigation = undefined;
+          if (pending !== undefined && !controller.signal.aborted)
+            void handleMessage({ action: "navigate", index: pending });
         }
       },
     );
