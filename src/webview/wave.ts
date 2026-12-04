@@ -2610,12 +2610,6 @@ function renderUvmSequenceTracks() {
   renderedUvmTracks = uvmSequenceTracks;
   renderedUvmWindow = window;
   const scale = femtosecondsPerTick(meta.scale);
-  const alignedTick = (fs: string | undefined) => {
-    if (fs === undefined) return;
-    const physical = BigInt(fs);
-    const tick = physical / scale;
-    if (physical % scale === 0n && tick >= BigInt(meta.start) && tick <= BigInt(meta.end)) return tick;
-  };
   showUvmSequenceTracks(container, uvmSequenceTracks, windowStart * scale, windowEnd * scale,
     BigInt(meta.end) * scale,
     fs => BigInt(fs) % scale === 0n ? timeLabel(BigInt(fs) / scale) : fs + " fs",
@@ -2631,15 +2625,7 @@ function renderUvmSequenceTracks() {
       request();
     },
     (track, execution, open) => {
-      selectedUvmExecution = { track: uvmSequenceTrackKey(track), id: execution.id };
-      highlightUvmExecution();
-      if (!open) {
-        const start = alignedTick(execution.startFs);
-        const end = alignedTick(execution.endFs);
-        void uiAction("markTransactionBoundaries", { start: start?.toString(), end: end?.toString() });
-        if (start !== undefined) void uiAction("cursor", { time: String(start), reveal: true });
-      }
-      vscode.postMessage({ type: "uvmSequenceTrackSelection", track: selectedUvmExecution.track, id: execution.id, open });
+      vscode.postMessage({ type: "uvmSequenceTrackSelection", track: uvmSequenceTrackKey(track), id: execution.id, open });
     });
   highlightUvmExecution();
 }
@@ -3958,6 +3944,27 @@ async function uiAction(name, p) {
     publishProjectState();
     request();
     return snapshot();
+  }
+  if (name === "selectUvmSequenceExecution") {
+    const track = uvmSequenceTracks.find(track => uvmSequenceTrackKey(track) === p.track);
+    const execution = track?.executions.find(event => event.id === p.id);
+    if (!execution || !meta) return false;
+    selectedUvmExecution = { track: p.track, id: p.id };
+    highlightUvmExecution();
+    if (p.position) {
+      const scale = femtosecondsPerTick(meta.scale);
+      const alignedTick = (fs: string | undefined) => {
+        if (fs === undefined) return undefined;
+        const physical = BigInt(fs);
+        const tick = physical / scale;
+        return physical % scale === 0n && tick >= BigInt(meta.start) && tick <= BigInt(meta.end)
+          ? String(tick) : undefined;
+      };
+      const start = alignedTick(execution.startFs);
+      await uiAction("markTransactionBoundaries", { start, end: alignedTick(execution.endFs) });
+      if (start !== undefined) await uiAction("cursor", { time: start, reveal: true });
+    }
+    return true;
   }
   if (name === "markTransactionBoundaries") {
     const startTick = parseWaveTick(p.start);

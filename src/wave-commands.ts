@@ -586,6 +586,7 @@ export function registerWaveCommands(
         transactionId?: string;
         details?: true;
         navigator?: true;
+        openSegment?: true;
         timeline?: true;
         addSequence?: true;
         frame?: { file: string; line: number };
@@ -616,6 +617,9 @@ export function registerWaveCommands(
       items.push({ label: "Recorded attributes", description: String(attributes.length), details: true });
       items.push({ label: "Open transaction relations", navigator: true });
       items.push({ label: "Open FSDB transaction timeline", timeline: true });
+      const segment = current.nativeTransaction.segment;
+      if (segment && current.nativeTime && resolve(viewer.uri.fsPath) !== resolve(segment.path))
+        items.push({ label: "Open recorded segment at transaction start", description: basename(segment.path), openSegment: true });
       if (current.uvmSequence) items.push({
         label: "Go to recorded " + current.uvmSequence.kind + " class declaration",
         description: current.uvmSequence.className,
@@ -797,6 +801,15 @@ export function registerWaveCommands(
       } else if (choice.navigator) {
         await openTransactionRelations(viewer, recording.filename, id, recordingIdentity);
         return;
+      } else if (choice.openSegment && segment && current.nativeTime) {
+        const target = await openWaveform(segment.path);
+        if (!target) return;
+        await assertFsdbRecordingIdentity(recording.filename, recordingIdentity);
+        const physical = BigInt(current.nativeTime.start) * BigInt(current.nativeTime.scaleFs);
+        const scale = femtosecondsPerTick(target.meta.scale);
+        if (physical % scale) throw Error("The transaction start does not align with the segment time axis.");
+        await editWaveView(target, { action: "cursor", tick: String(physical / scale), reveal: true }, AbortSignal.timeout(30000));
+        return;
       } else if (choice.addSequence && addToWaveform) {
         await addToWaveform([current]);
         return;
@@ -871,6 +884,7 @@ export function registerWaveCommands(
       throw Error("The UVM track recording changed. Add the executions from the current FSDB.");
     await assertFsdbRecordingIdentity(track.recording, identity);
     if (viewer.disposed) return;
+    if (!await viewer.ui("selectUvmSequenceExecution", { track: key, id, position: !open })) return;
     if (!open) {
       selectTransaction(transactionSelections, transactionRecording(track.recording, identity), id);
       return;
