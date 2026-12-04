@@ -7436,6 +7436,12 @@ async function* planWaveformGroup(
         left.intervals.length === right.intervals.length &&
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
       const sharedIntervals = intersectWindows(left.intervals, right.intervals);
+      // Synchronous enabled edges share the shorter of the two hold windows.
+      const unequalClockHold = nativePairLimit !== undefined && !orderedStrobes && offset === 0n &&
+        referenceScale === candidateScale && filteredSide === undefined && matchingPoints && sameEnabledPoints &&
+        sharedIntervals.length > 0 && !samePositiveWindows &&
+        rules.every(rule => "clock" in rule && BigInt(rule.setupFs ?? "0") === 0n &&
+          BigInt(rule.holdFs ?? "0") > 0n && BigInt(rule.sampleFs ?? "0") === 0n);
       let retainedCommonApertures: TimeWindow[] | undefined;
       let retainedClockClose: { side: 0 | 1; lastSample: bigint; lastAperture: TimeWindow } | undefined;
       if (nativePairLimit !== undefined && !orderedStrobes && offset === 0n && referenceScale === candidateScale &&
@@ -7510,7 +7516,7 @@ async function* planWaveformGroup(
         rules.every(rule => "periodFs" in rule && BigInt(rule.widthFs ?? "0") > 0n) &&
         conditions[0][0].start === conditions[1][0].start && conditions[0][0].end === conditions[1][0].end &&
         conditions[0][0].end < end ? conditions[0][0].end : undefined;
-      if (retainedCommonApertures || independentlyGatedPoints || independentlyGatedApertures ||
+      if (unequalClockHold || retainedCommonApertures || independentlyGatedPoints || independentlyGatedApertures ||
           initialPeriods || shiftedWindows || disjoint || disjointExhaustion) {
         // The retained clock windows are compared separately below.
       } else if (empty !== undefined && isolatedEnables[empty] !== undefined) {
@@ -7554,7 +7560,7 @@ async function* planWaveformGroup(
         }
       }
       const intervals = exhausted || isolatedEnables.some(at => at !== undefined) ? [] :
-        shiftedWindows ?? (clippedCycle || orderedClosing ? sharedIntervals : left.intervals);
+        shiftedWindows ?? (unequalClockHold || clippedCycle || orderedClosing ? sharedIntervals : left.intervals);
       const synchronizedClockWindows = filteredSide === undefined && matchingPoints && (enable.synchronized || gateTransparent) &&
         rules.every(rule => "clock" in rule) && sharedEnables &&
         !shiftedWindows && !exhausted && !heldSpan && !closingStrobe &&
@@ -7666,7 +7672,7 @@ async function* planWaveformGroup(
       // A shared clock edge on the selection end closes a mismatch that
       // retains its values after the final positive-width aperture.
       const terminalClockOpening = nativePairLimit !== undefined && !orderedStrobes && offset === 0n &&
-        referenceScale === candidateScale && filteredSide === undefined && matchingPoints && samePositiveWindows &&
+        referenceScale === candidateScale && filteredSide === undefined && matchingPoints && (samePositiveWindows || unequalClockHold) &&
         left.points.at(-1) === end &&
         enable.traces.every(trace => trace.at(-1)?.active) &&
         rules.every(rule => "clock" in rule && BigInt(rule.setupFs ?? "0") === 0n && BigInt(rule.holdFs ?? "0") > 0n &&
