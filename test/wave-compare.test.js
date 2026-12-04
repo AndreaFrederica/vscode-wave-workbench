@@ -6219,7 +6219,7 @@ test("virtual FSDB assertion indexes follow member replacement and reject missin
   const first = path.join(directory, "first.fsdb");
   const second = path.join(directory, "second part.fsdb");
   await writeFile(filename, "@FSDB rc file Version 1.0\n[VRTL_FILE_HEADER]\nVersion = 1\n" +
-    "[VRTL_FILE_SOURCE]\nFileType = stitch\nFile1 = second part.fsdb\nFile2 = first.fsdb\n");
+    "[VRTL_FILE_SOURCE]\nFileType = switch\nFile1 = second part.fsdb\nFile2 = first.fsdb\n");
   await writeFile(first, "segment 1");
   await writeFile(second, "segment 2");
   let calls = 0;

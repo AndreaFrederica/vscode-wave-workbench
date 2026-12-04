@@ -73,7 +73,8 @@ import { verificationLogTrackTool } from "./verification-log-track";
 import { assertionSummaryTool } from "./verification-assertion-summary";
 import { compareAssertionRecordings } from "./verification-assertion-compare";
 import type { ClipContext, Metadata, WaveState } from "./shared/protocol";
-import { restoreView } from "./view-state";
+import { restoreRecordingView, restoreView } from "./view-state";
+import { inspectFsdbRecording } from "./fsdb-recording";
 import {
   readClip,
   serializeClip,
@@ -92,6 +93,7 @@ interface OpenWaveform {
   project?: Awaited<ReturnType<typeof readWaveProject>>;
   projectPath?: string;
   requestedBackend?: WaveBackend;
+  recordingIdentity?: string;
 }
 
 async function main(workspace: string) {
@@ -338,10 +340,14 @@ async function main(workspace: string) {
         "Expected an accessible waveform file or SHM database directory.",
       );
     const previous = sessions.get(filename);
+    const recording = isFsdb(filename) ? await inspectFsdbRecording(filename) : undefined;
+    const recordingIdentity = recording?.segmented ? recording.identity : undefined;
+    const refreshing = !project && previous && recordingIdentity !== previous.recordingIdentity;
     if (
       previous &&
       !previous.backend.closed &&
       !project &&
+      !refreshing &&
       preference === previous.requestedBackend
     )
       return previous;
@@ -385,8 +391,12 @@ async function main(workspace: string) {
     signal.addEventListener("abort", dispose, { once: true });
     try {
       signal.throwIfAborted();
+      if (recordingIdentity && recordingIdentity !== (await inspectFsdbRecording(filename))?.identity)
+        throw Error("The virtual FSDB changed while opening the waveform.");
       const projectView = project
         ? await restoreView(backend, project.view, meta, isShm(filename))
+        : refreshing
+          ? await restoreRecordingView(backend, previous.projectView, previous.meta, meta)
         : (previous &&
             isShm(filename) &&
             (await restoreView(backend, previous.projectView, meta, true))) ||
@@ -398,15 +408,15 @@ async function main(workspace: string) {
         filename,
         projectView,
         (database) => attachDesign(session, database),
-        project && { rtlBinding: project.rtlBinding },
+        project ? { rtlBinding: project.rtlBinding } : refreshing ? previous.state.document : undefined,
       );
       const session: OpenWaveform = {
         filename,
         meta,
         backend,
         state,
-        project,
-        projectPath,
+        project: project ?? (refreshing ? previous.project : undefined),
+        projectPath: projectPath ?? (refreshing ? previous.projectPath : undefined),
         get view() {
           return state.clipContext();
         },
@@ -414,9 +424,11 @@ async function main(workspace: string) {
           return state.snapshot;
         },
         requestedBackend: preference,
+        recordingIdentity,
       };
-      if (project?.kdb || project?.verilator) {
-        await state.attachKdb();
+      const design = refreshing ? previous.state.kdb?.path : undefined;
+      if (project?.kdb || project?.verilator || design) {
+        await state.attachKdb(design);
         if (signal.aborted) {
           closeSession(session);
           signal.throwIfAborted();

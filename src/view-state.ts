@@ -186,4 +186,12 @@ async function registerVirtuals(backend: Backend, definitions: Signal[]) {
       throw Error("Virtual definition identity mismatch");
   }
 }
+export function restoreRecordingView(backend: Backend, state: WaveState, previous: Metadata, meta: Metadata) {
+  if (meta.scale !== previous.scale) throw Error("The refreshed waveform has a different time unit.");
+  const fullRange = BigInt(state.start) === BigInt(previous.start) && BigInt(state.end) === BigInt(previous.end);
+  return restoreView(backend, fullRange ? {
+    ...state, start: waveTick(BigInt(meta.start)), end: waveTick(BigInt(meta.end)),
+  } : state, meta, true);
+}
+
 export { restoreView, registerVirtuals };

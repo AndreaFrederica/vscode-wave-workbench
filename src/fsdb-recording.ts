@@ -11,7 +11,7 @@ const header = "@FSDB rc file Version 1.0";
 const manifestLimit = 1024 * 1024;
 const memberLimit = 1024;
 
-function stitchedMembers(content: string) {
+function virtualMembers(content: string) {
   const lines = content.split(/\r?\n/);
   if (lines.shift()?.trim() !== header) return;
   let section = "";
@@ -40,7 +40,7 @@ function stitchedMembers(content: string) {
       members.set(number, value);
     } else return;
   }
-  if (version !== "1" || type !== "stitch" || !members.size || members.size > memberLimit) return;
+  if (version !== "1" || (type !== "stitch" && type !== "switch") || !members.size || members.size > memberLimit) return;
   const paths = Array.from({ length: members.size }, (_, index) => members.get(index + 1));
   if (paths.every((path): path is string => path !== undefined)) return paths;
 }
@@ -73,7 +73,7 @@ export async function inspectFsdbRecording(filename: string) {
       const content = Buffer.alloc(Number(size));
       const read = await file.read(content, 0, content.length, 0);
       if (read.bytesRead !== content.length) throw Error(`FSDB manifest changed while reading ${path}`);
-      members = stitchedMembers(content.toString("utf8"));
+      members = virtualMembers(content.toString("utf8"));
       if (!members) throw Error(`Unsupported virtual FSDB manifest ${path}`);
     } finally {
       await file.close();

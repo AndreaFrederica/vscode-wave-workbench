@@ -15,7 +15,8 @@ import {
 } from "./backend-selection";
 import type { DesignSession } from "./kdb";
 import type { Metadata, WaveState } from "./shared/protocol";
-import { restoreView } from "./view-state";
+import { restoreRecordingView, restoreView } from "./view-state";
+import { inspectFsdbRecording, isFsdb } from "./fsdb-recording";
 import type { Viewer, WaveDocument } from "./viewer";
 import { cacheBudgets } from "./wave-cache";
 import { configureWaveDesign } from "./wave-design";
@@ -62,6 +63,7 @@ export function configureWaveEditorBackend(
   const filename = document.uri.fsPath;
   let preference = cfg.get<WaveBackend>(backendSetting(filename)) ?? "auto";
   let initialOpen: ReturnType<typeof readWithFallback> | undefined;
+  let recordingIdentity: string | undefined;
 
   const { openKdb, restoreInitialDesign } = configureWaveDesign(
     vscode,
@@ -79,6 +81,7 @@ export function configureWaveEditorBackend(
     },
   );
   const readMetadata = async (backend: Backend, launch: WaveBackendPlan) => {
+    const recording = isFsdb(filename) ? await inspectFsdbRecording(filename) : undefined;
     const meta = await backend.request("open", {
       path: filename,
       cadenceShm: launch.cadenceShm || undefined,
@@ -91,7 +94,12 @@ export function configureWaveEditorBackend(
         vscode.workspace.getConfiguration("waveWorkbench", document.uri),
       ),
     );
-    return actions.orderedLive ? { ...meta, supportsOrderedHistory: true } : meta;
+    if (recording?.segmented && recording.identity !== (await inspectFsdbRecording(filename))?.identity)
+      throw Error("The virtual FSDB changed while opening the waveform.");
+    return {
+      meta: actions.orderedLive ? { ...meta, supportsOrderedHistory: true } : meta,
+      identity: recording?.segmented ? recording.identity : undefined,
+    };
   };
   const readWithFallback = async (
     preferred: ReturnType<typeof choosePlan>,
@@ -102,7 +110,7 @@ export function configureWaveEditorBackend(
       return {
         plan: preferred,
         backend,
-        meta: await readMetadata(backend, preferred),
+        ...await readMetadata(backend, preferred),
       };
     } catch (error) {
       const fallbackChoice = backendFallback(filename, preferred.kind, choice);
@@ -115,7 +123,7 @@ export function configureWaveEditorBackend(
         return {
           plan: fallback,
           backend: reader,
-          meta: await readMetadata(reader, fallback),
+          ...await readMetadata(reader, fallback),
         };
       } catch (readerError) {
         reader.dispose();
@@ -167,13 +175,13 @@ export function configureWaveEditorBackend(
     }
   };
   let switching = false;
-  viewer.switchBackend = async (choice) => {
+  const replaceBackend = async (choice: WaveBackend, refresh: boolean) => {
     if (actions.live) throw Error("The live editor uses the VCD backend.");
     let next = choosePlan(choice);
     if (
       viewer.meta &&
       !viewer.backend.closed &&
-      next.kind === viewer.backendKind
+      next.kind === viewer.backendKind && !refresh
     ) {
       preference = choice;
       return next.label;
@@ -194,7 +202,7 @@ export function configureWaveEditorBackend(
       const previousMeta = viewer.meta;
       if (
         previousMeta &&
-        ((!isShm(filename) &&
+        ((!refresh && !isShm(filename) &&
           (meta.start !== previousMeta.start ||
             meta.end !== previousMeta.end)) ||
           meta.scale !== previousMeta.scale)
@@ -205,7 +213,7 @@ export function configureWaveEditorBackend(
         string,
         Awaited<ReturnType<DesignSession["children"]>>
       >();
-      if (attached && !(isShm(filename) && attached.path === filename)) {
+      if (attached && !refresh && !(isShm(filename) && attached.path === filename)) {
         candidateKdb = await openKdb(
           attached.path,
           next,
@@ -225,9 +233,9 @@ export function configureWaveEditorBackend(
         ? await viewer.ui("snapshot")
         : undefined;
       const documentView = document.view;
-      const restored = view
-        ? await restoreView(candidate, view, meta, isShm(filename))
-        : undefined;
+      const restored = !view ? undefined : refresh && previousMeta
+        ? await restoreRecordingView(candidate, view, previousMeta, meta)
+        : await restoreView(candidate, view, meta, isShm(filename));
       if (
         viewer.disposed ||
         viewer.kdb !== attached ||
@@ -242,6 +250,7 @@ export function configureWaveEditorBackend(
       viewer.backendKind = next.kind;
       plan = next;
       preference = choice;
+      recordingIdentity = opened.identity;
       candidate = undefined;
       previousBackend.dispose();
       if (candidateKdb) {
@@ -270,6 +279,35 @@ export function configureWaveEditorBackend(
       switching = false;
     }
   };
+  viewer.switchBackend = choice => replaceBackend(choice, false);
+
+  if (!actions.live && isFsdb(filename)) {
+    let refreshing: Promise<void> | undefined;
+    let reportedError: string | undefined;
+    viewer.refreshRecording = () => {
+      if (!recordingIdentity || viewer.disposed || !viewer.meta || switching || viewer.running || viewer.attaching)
+        return Promise.resolve();
+      return refreshing ??= (async () => {
+        try {
+          const latest = await inspectFsdbRecording(filename);
+          if (latest?.segmented && latest.identity !== recordingIdentity && !viewer.disposed &&
+              !switching && !viewer.running && !viewer.attaching)
+            await replaceBackend(preference, true);
+          reportedError = undefined;
+        } catch (error) {
+          const message = String(error);
+          if (!viewer.disposed && message !== reportedError) log(message + "\n");
+          reportedError = message;
+        } finally {
+          refreshing = undefined;
+        }
+      })();
+    };
+    const timer = setInterval(() => {
+      if (viewer.panel.visible) void viewer.refreshRecording?.();
+    }, 1500);
+    viewer.panel.onDidDispose(() => clearInterval(timer));
+  }
 
   async function openInitial(backend: Backend) {
     const opened = await (initialOpen ??= readWithFallback(
@@ -284,6 +322,7 @@ export function configureWaveEditorBackend(
     plan = opened.plan;
     viewer.backend = opened.backend;
     viewer.backendKind = plan.kind;
+    recordingIdentity = opened.identity;
     return opened;
   }
   return { openInitial, initialize, metadataMessage };

@@ -128,6 +128,7 @@ export function createWaveFiles(
           filters: {
             Waveforms: [
               "fsdb",
+              "vf",
               "fst",
               "vcd",
               "dsn",
@@ -192,6 +193,7 @@ export function createWaveFiles(
     if (viewer) {
       viewer.panel.reveal?.(column, preserveFocus);
       await viewer.ready;
+      await viewer.refreshRecording?.();
       if (viewer.meta && !viewer.disposed) await rememberFile(filename);
       return viewer;
     }

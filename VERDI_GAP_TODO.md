@@ -11220,7 +11220,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **索引与缺段。** 断言和事务窗口索引纳入清单及各段文件身份。原版 NPI 在缺失第一段时仍报告完成，将候选最后一条断言从第 11,004 条改报为第 6,004 条。现在读取前报告缺失文件，分段验证查询期间发现输入变化也会失败。替换后段而保持清单原样时，MCP 重新扫描并正确消除候选侧差异。
 - [x] **真实 VCS 和桌面对照。** VCS 在 10,000 ns 用 `fsdbSwitchDumpfile` 切换录波，原版 SDK 经 `.vf` 读取 11,004 条断言。重启 MCP 后末段窗口只解码 252 条，保留记录号 11,001、11,004。VS Code 点击第 11,004 条后直接打开 `.vf`，游标到达 22,003 ns。证据见 `/tmp/ww-segmented-assertions-1332.UyW3yF` 的 `native-check.jsonl`、`mcp.jsonl`、`path-resolution.jsonl` 和 `desktop-window-evidence.json`。
 - [x] **集中回归。** Verdi SDK 后端、构建、类型检查和空白检查通过。Node 369 项通过、0 项失败、736 项按夹具配置跳过。
-- [ ] **自动分段及在线刷新。** 本批验证手动切换生成的 `stitch` 清单。VCS UCLI 在本机拒绝该夹具中以小数秒调用 `fsdbAutoSwitchDumpfile` 的写法，自动轮换和已打开窗口的分段动态刷新仍待独立验收。
+- [x] **自动分段及在线刷新。** 自动切换产生的 `switch` 清单及桌面在线刷新见批次 1333。
+
+### 长期对齐批次 1333
+
+- [x] **自动分段文件。** 本机《Linking Novas Files with Simulators and Enabling FSDB Dumping》规定按大小切换最低 10 MB，按墙钟时间最低 30 秒。VCS 用 HDL 调用 `$fsdbAutoSwitchDumpfile(10, "switch.fsdb", 0, "switch.log")`，在 800,000 ns 录波中产生五段，写入 `FileType = switch` 清单。轮询捕获到仿真结束前依次发布各段。完整录波的 NPI 断言汇总读取 1,563 条记录。证据见 `/tmp/ww-auto-fsdb-1333.BXlDbD` 的 `switch.log`、`lifecycle.jsonl` 和 `mcp-progressive.jsonl`。
+- [x] **桌面在线刷新及 MCP 重开。** 可见波形窗口每 1.5 秒检查已打开的分段录波。真实 VCS 尚在运行时，桌面读取到 200,000 ns。录波继续写入后，原窗口自动扩展到 800,000 ns，并保留已选信号和游标。另一轮用真实分段逐步更新清单，临时缺段期间保留上次视图，新段齐备后恢复读取，同时保留标记。无桌面的 MCP 可用同一个 `wave_open` 刷新。证据见同目录的 `desktop-live-evidence.json`、`desktop-window-evidence.json` 和 `actual-vcs-desktop.png`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。Node 369 项通过、0 项失败、736 项按夹具配置跳过。
+- [ ] **有上限的循环覆盖。** 本批实测按文件大小追加分段，周期模式、达到文件数上限后覆盖旧段，以及旧段消失时断言和事务记录号的行为仍待验收。
 
 ### 长期对齐批次 1233
 

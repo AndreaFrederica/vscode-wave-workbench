@@ -70,6 +70,7 @@ export interface Viewer {
   backend: Backend;
   backendKind: "independent" | "verdi" | "cadence" | "vcd" | "fst" | "analog";
   switchBackend: (choice: WaveBackend) => Promise<string>;
+  refreshRecording?: () => Promise<void>;
   meta: Metadata;
   uri: vscode.Uri;
   kdb: DesignSession;

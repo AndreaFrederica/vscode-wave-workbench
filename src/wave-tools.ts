@@ -1297,7 +1297,7 @@ export const toolDefinitions = [
   tool("wave_list", "List open waveform files and the selected view.", {}, []),
   tool(
     "wave_open",
-    "Open an FSDB, FST or VCD file or restore a .waveproj project in Wave Workbench.",
+    "Open an FSDB, virtual FSDB (.vf), FST or VCD file or restore a .waveproj project. Reopen a virtual FSDB to refresh it in headless mode.",
     {
       path: { type: "string" },
       backend: {
