@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import { femtosecondsPerTick } from "./wave-compare";
@@ -14,6 +13,7 @@ import { assertionStagePrefix, readAssertionStage, type AssertionStage } from ".
 import { readAssertionWindow, type AssertionWindow } from "./verification-assertion-index";
 import type { LogWindow } from "./verification-log-index";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
+import { inspectFsdbRecording, isFsdb } from "./fsdb-recording";
 import { parseUvmFactorySnapshot, recordedUvmSequence, uvmHistoryStream,
   type RecordedUvmSequence, type UvmFactorySnapshot, type UvmHistoryStream } from "./verification-uvm-history";
 
@@ -310,13 +310,13 @@ export async function readVerificationEvents(
 ) {
   operation.throwIfAborted();
   const selected = options.assertionRecord;
-  if (options.assertionStagesOnly && /\.fsdb$/i.test(filename))
+  if (options.assertionStagesOnly && isFsdb(filename))
     throw Error("Select the simulator assertion stage log.");
   if (selected !== undefined &&
       (!Number.isSafeInteger(selected) || selected < 1 || options.kind !== "assertion" ||
        options.assertionQuery || options.assertionWindow || options.replayAssertion))
     throw Error("Specify a positive assertion record number.");
-  if (/\.fsdb$/i.test(filename))
+  if (isFsdb(filename))
     return readFsdbVerification(filename, options, operation);
   if (options.transactionQuery)
     throw Error("Native transaction queries require an FSDB file.");
@@ -610,6 +610,8 @@ async function readFsdbVerification(
        assertionRecords.some((record, index) => !Number.isSafeInteger(record) ||
          record < 1 || (index > 0 && record <= assertionRecords[index - 1]))))
     throw Error("Specify 1 to 1000 distinct FSDB assertion records in ascending order.");
+  const recording = await inspectFsdbRecording(filename);
+  const identity = recording?.identity;
   const query = async <M extends "fsdbAssertions" | "fsdbTransactions">(
     method: M, offset?: number, retainedBackend?: Backend, limit = options.limit,
     records?: readonly number[], indexOptions?: { buildIndex: boolean; index?: unknown },
@@ -645,12 +647,10 @@ async function readFsdbVerification(
     }
   };
   const readTransactions = async () => {
-    if (transactionQuery?.start === undefined || transactionQuery.end === undefined || transactionQuery.streamsOnly)
+    if (transactionQuery?.start === undefined || transactionQuery.end === undefined || transactionQuery.streamsOnly ||
+        identity === undefined)
       return query("fsdbTransactions");
-    const fields = ["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const;
-    const before = await stat(filename, { bigint: true });
-    const key = JSON.stringify(["fsdb-transaction-index-v1", filename,
-      transactionQuery.stream ?? null, ...fields.map(field => String(before[field]))]);
+    const key = JSON.stringify(["fsdb-transaction-index-v2", filename, transactionQuery.stream ?? null, identity]);
     const index = await readReplayCache(key, "transaction");
     const read = (index?: unknown) =>
       query("fsdbTransactions", undefined, undefined, options.limit, undefined, { buildIndex: true, index });
@@ -661,8 +661,7 @@ async function readFsdbVerification(
       if (index === undefined || operation.aborted) throw error;
       result = await read();
     }
-    const after = await stat(filename, { bigint: true });
-    if (fields.some(field => before[field] !== after[field])) {
+    if (identity !== (await inspectFsdbRecording(filename))?.identity) {
       if (result.indexUsed) return query("fsdbTransactions");
     } else if (result.index) {
       await writeReplayCache(key, result.index, "transaction");
@@ -709,7 +708,6 @@ async function readFsdbVerification(
     const selected = options.assertionRecord;
     const paged = (options.failuresOnly || selected !== undefined || assertionRecords !== undefined) &&
       !assertionQuery && !assertionWindow;
-    const snapshot = paged ? await stat(filename, { bigint: true }) : undefined;
     operation.throwIfAborted();
     let backend: Backend | undefined;
     try {
@@ -724,7 +722,7 @@ async function readFsdbVerification(
       const direct = returned ? requestedPage : (single && single.recordOffset === offset ? single : undefined);
       backend = paged && !direct ? createBackend(filename) : undefined;
       const windowRead = assertionWindow && await readAssertionWindow(
-        createBackend, filename, assertionWindow, options.limit, scaleFor, operation,
+        createBackend, filename, identity, assertionWindow, options.limit, scaleFor, operation,
         window => query("fsdbAssertions", undefined, undefined, options.limit, undefined, undefined, window),
       );
       let page = direct ?? windowRead?.page ?? await query("fsdbAssertions", undefined, backend);
@@ -783,10 +781,8 @@ async function readFsdbVerification(
         if (page.scale !== scale || !page.attempts.length)
           throw Error("The FSDB assertion pages describe different recordings.");
       }
-      if (snapshot && (direct || record !== page.attempts.length)) {
-        const latest = await stat(filename, { bigint: true });
-        const fields = ["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const;
-        if (fields.some(field => snapshot[field] !== latest[field]))
+      if (paged && (direct || record !== page.attempts.length)) {
+        if (identity !== (await inspectFsdbRecording(filename))?.identity)
           throw Error("The FSDB changed while reading its assertion pages.");
       }
       const { truncated, queryApplied, windowApplied, visited } = page;
@@ -805,6 +801,8 @@ async function readFsdbVerification(
       : undefined,
   ]);
   operation.throwIfAborted();
+  if (recording?.segmented && identity !== (await inspectFsdbRecording(filename))?.identity)
+    throw Error("The virtual FSDB changed while reading verification records.");
   if (transactionQuery?.id !== undefined &&
       (transactions?.transactions.length !== 1 ||
         transactions.transactions[0]?.id !== transactionQuery.id))
@@ -1084,7 +1082,7 @@ export async function decoderVerificationResult(
     {
       scale,
       backend,
-      ...(/\.fsdb$/i.test(args.verificationPath) && {
+      ...(isFsdb(args.verificationPath) && {
         kind: "transaction" as const,
       }),
     },

@@ -6,6 +6,7 @@ import { selectAssertionStages, type AssertionStage } from "./verification-asser
 import { resolve } from "node:path";
 import { realpath } from "node:fs/promises";
 import { readVerdiAssertionReport } from "./verdi-assertion-operations";
+import { isFsdb } from "./fsdb-recording";
 
 export type AssertionAttemptSummary = {
   path: string;
@@ -142,18 +143,18 @@ export async function assertionSummaryTool(
     throw Error("Choose a valid native assertion status.");
   const stageLog = args.stageLog;
   if (stageLog !== undefined && (typeof stageLog !== "string" || !stageLog || /[\0\r\n]/.test(stageLog) ||
-      !/\.fsdb$/i.test(args.path)))
+      !isFsdb(args.path)))
     throw Error("Choose an FSDB attempt recording and its simulator stage log.");
   const analyzerReport = args.analyzerReport;
   if (analyzerReport !== undefined && (typeof analyzerReport !== "string" || !analyzerReport || /[\0\r\n]/.test(analyzerReport) ||
-      !/\.fsdb$/i.test(args.path)))
+      !isFsdb(args.path)))
     throw Error("Choose an FSDB attempt recording and its collected Verdi Analyzer report.");
   const recording = await readVerificationEvents(resolve(workspace, args.path), {
     scale: typeof args.scale === "string" ? args.scale : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
     kind: "assertion",
     backend,
-    ...(typeof property === "string" && /\.fsdb$/i.test(args.path) && { assertionWindow: { paths: [property] } }),
+    ...(typeof property === "string" && isFsdb(args.path) && { assertionWindow: { paths: [property] } }),
   }, operation);
   const events = property === undefined
     ? recording.events

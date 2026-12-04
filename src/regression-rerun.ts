@@ -5,7 +5,7 @@ import { copyFile, cp, mkdir, mkdtemp, open, readFile, realpath, stat, writeFile
 import { constants } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, resolve } from "node:path";
-import { isWaveform } from "./backend-selection";
+import { isFsdb, isWaveform } from "./backend-selection";
 import { readWaveProject, saveWaveProject } from "./project";
 import { sourceWithin } from "./regression-source-changes";
 import {
@@ -96,7 +96,7 @@ export async function collectRecordedVerdiAssertion(
   operation: AbortSignal, verdiHome?: string,
 ) {
   const timing = event.nativeTime;
-  if (!/\.fsdb$/i.test(waveform) || event.kind !== "assertion" || timing?.end === undefined)
+  if (!isFsdb(waveform) || event.kind !== "assertion" || timing?.end === undefined)
     throw Error("Select a completed FSDB assertion attempt.");
   const physical = (tick: string, scale: string) => BigInt(tick) * BigInt(scale);
   const startFs = physical(timing.start, timing.scaleFs);

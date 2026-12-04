@@ -1108,7 +1108,7 @@
       "explorer/context": [
         {
           "command": "waveWorkbench.open",
-          "when": "resourceExtname == .fsdb || resourceExtname == .fst || resourceExtname == .vcd || resourceExtname == .wdb || resourceExtname == .wlf || resourceExtname == .raw || resourceExtname == .psfascii || resourceExtname == .tran || resourceFilename =~ /\\.tran\\.dat$/i || resourceExtname == .dsn || resourceExtname == .trn || resourceExtname == .psfxl || resourceExtname == .shm || resourceExtname == .psfbin || resourceExtname == .psf || resourceExtname == .ac || resourceExtname == .dc || resourceExtname == .noise || resourceExtname == .info || resourceExtname == .pz || resourceExtname == .xf || resourceExtname == .stb || resourceExtname == .sparam || resourceExtname == .sp || resourceExtname == .sweep",
+          "when": "resourceExtname == .fsdb || resourceExtname == .vf || resourceExtname == .fst || resourceExtname == .vcd || resourceExtname == .wdb || resourceExtname == .wlf || resourceExtname == .raw || resourceExtname == .psfascii || resourceExtname == .tran || resourceFilename =~ /\\.tran\\.dat$/i || resourceExtname == .dsn || resourceExtname == .trn || resourceExtname == .psfxl || resourceExtname == .shm || resourceExtname == .psfbin || resourceExtname == .psf || resourceExtname == .ac || resourceExtname == .dc || resourceExtname == .noise || resourceExtname == .info || resourceExtname == .pz || resourceExtname == .xf || resourceExtname == .stb || resourceExtname == .sparam || resourceExtname == .sp || resourceExtname == .sweep",
           "group": "navigation"
         },
         {
@@ -1133,7 +1133,7 @@
         },
         {
           "command": "waveWorkbench.selectBackend",
-          "when": "activeCustomEditorId == waveWorkbench.viewer && (resourceExtname =~ /^(\\.fsdb|\\.shm|\\.dsn|\\.trn|\\.psfxl|\\.tran)$/i || resourceFilename =~ /\\.tran\\.dat$/i)",
+          "when": "activeCustomEditorId == waveWorkbench.viewer && (resourceExtname =~ /^(\\.fsdb|\\.vf|\\.shm|\\.dsn|\\.trn|\\.psfxl|\\.tran)$/i || resourceFilename =~ /\\.tran\\.dat$/i)",
           "group": "navigation@4"
         },
         {
@@ -1212,6 +1212,9 @@
         "selector": [
           {
             "filenamePattern": "*.fsdb"
+          },
+          {
+            "filenamePattern": "*.vf"
           },
           {
             "filenamePattern": "*.vcd"

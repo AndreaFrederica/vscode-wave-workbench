@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { stat } from "node:fs/promises";
 import type { BackendProtocol } from "./shared/protocol";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
+import { inspectFsdbRecording } from "./fsdb-recording";
 
 type AssertionPage = BackendProtocol["fsdbAssertions"]["result"];
 type IndexedWindow = NonNullable<BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"]>;
@@ -21,15 +21,6 @@ function sparseIndex(value: unknown): value is SparseIndex {
   return !!index && typeof index.scale === "string" && Array.isArray(index.blocks) && index.blocks.length <= 8192;
 }
 
-async function identity(filename: string) {
-  try {
-    const { dev, ino, size, mtimeNs, ctimeNs } = await stat(filename, { bigint: true });
-    return [dev, ino, size, mtimeNs, ctimeNs].join(":");
-  } catch {
-    return undefined;
-  }
-}
-
 function timeBound(attempts: IndexedAttempt[], start: bigint, inclusive: boolean) {
   let first = 0, last = attempts.length;
   while (first < last) {
@@ -42,7 +33,7 @@ function timeBound(attempts: IndexedAttempt[], start: bigint, inclusive: boolean
 }
 
 export async function readAssertionWindow(
-  owner: object, filename: string, window: AssertionWindow, limit: number | undefined,
+  owner: object, filename: string, before: string | undefined, window: AssertionWindow, limit: number | undefined,
   scaleFor: (scale: string) => bigint, operation: AbortSignal,
   read: (query: IndexedWindow) => Promise<AssertionPage>,
 ): Promise<{ page: AssertionPage; indexUsed?: true }> {
@@ -58,10 +49,9 @@ export async function readAssertionWindow(
   if ((first !== undefined && last !== undefined && first > last) || paths.length > 2 ||
       paths.some(path => !path || path.includes("\0") || Buffer.byteLength(path) > 4096)) return direct();
 
-  const before = await identity(filename);
   operation.throwIfAborted();
   if (before === undefined) return direct();
-  const key = JSON.stringify(["fsdb-assertion-index-v1", filename, before, [...paths].sort()]);
+  const key = JSON.stringify(["fsdb-assertion-index-v2", filename, before, [...paths].sort()]);
   let cache = indexes.get(owner);
   if (!cache) indexes.set(owner, cache = new Map());
   const cached = cache.get(key);
@@ -91,11 +81,11 @@ export async function readAssertionWindow(
   };
   const saved = cached ?? await readReplayCache(key, "assertion");
   operation.throwIfAborted();
-  if (before !== await identity(filename)) return direct();
+  if (before !== (await inspectFsdbRecording(filename))?.identity) return direct();
   if (sparseIndex(saved)) {
     try {
       const page = await read({ ...window, sparseIndex: saved });
-      if (page.assertionSparseIndexUsed && before !== await identity(filename)) return direct();
+      if (page.assertionSparseIndexUsed && before !== (await inspectFsdbRecording(filename))?.identity) return direct();
       remember(page.assertionSparseIndexUsed ? saved : false);
       return { page, indexUsed: page.assertionSparseIndexUsed };
     } catch (error) {
@@ -108,7 +98,8 @@ export async function readAssertionWindow(
   const page = await read({ ...window, indexLimit: maximumAttempts, buildSparseIndex: true });
   const rows = page.assertionIndex;
   const sparse = page.assertionSparseIndex;
-  if (!page.windowApplied || (!rows && !page.assertionIndexOverflow && !sparse) || before !== await identity(filename))
+  if (!page.windowApplied || (!rows && !page.assertionIndexOverflow && !sparse) ||
+      before !== (await inspectFsdbRecording(filename))?.identity)
     return { page };
   operation.throwIfAborted();
   if (rows) {

@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { Backend } from "./backend";
 import { KdbSession } from "./kdb";
+import { isFsdb, isVirtualFsdb } from "./fsdb-recording";
+export { isFsdb } from "./fsdb-recording";
 
 export type FsdbBackend = "auto" | "independent" | "verdi";
 export type ShmBackend = "auto" | "independent" | "cadence";
@@ -46,7 +48,6 @@ export const shmBackendChoices = [
   },
 ] as const;
 
-export const isFsdb = (filename: string) => /\.fsdb$/i.test(filename);
 export function isShm(filename: string) {
   return (
     /\.(?:shm|dsn|trn|psfxl|tran\.dat)$/i.test(filename) ||
@@ -57,7 +58,7 @@ export function isShm(filename: string) {
 export const backendSetting = (filename = "") =>
   isShm(filename) ? "shmBackend" : "fsdbBackend";
 export const isWaveform = (filename: string) =>
-  /\.(?:fsdb|fst|vcd|wdb|wlf|shm|raw|psfascii|tran|tran\.dat|psfxl|psfbin|psf|ac|dc|noise|info|pz|xf|stb|sparam|sp|sweep)$/i.test(
+  /\.(?:fsdb|vf|fst|vcd|wdb|wlf|shm|raw|psfascii|tran|tran\.dat|psfxl|psfbin|psf|ac|dc|noise|info|pz|xf|stb|sparam|sp|sweep)$/i.test(
     filename,
   ) || /\.shm[\\/][^\\/]+\.(?:dsn|trn)$/i.test(filename);
 
@@ -70,6 +71,8 @@ export function backendPlan(
     "auto",
 ) {
   const shm = isShm(filename);
+  const virtual = isVirtualFsdb(filename);
+  if (virtual && choice === "independent") throw Error("Virtual FSDB requires the Verdi backend.");
   if ((choice === "cadence" && !shm) || (choice === "verdi" && shm))
     throw Error("This backend does not support the selected waveform format.");
   const defaultBinary = context.asAbsolutePath(
@@ -87,7 +90,7 @@ export function backendPlan(
     existsSync(context.asAbsolutePath("bin/verdi-sdk"));
   const verdiConfigured = Boolean(binary || (home && useBundledVerdi));
   const preferIndependent =
-    choice === "independent" || (choice === "auto" && !verdiConfigured);
+    choice === "independent" || (choice === "auto" && !virtual && !verdiConfigured);
   const standalone = context.asAbsolutePath(
     `bin/wave-backend-independent${process.platform === "win32" ? ".exe" : ""}`,
   );
@@ -187,7 +190,7 @@ export function backendFallback(
   kind: ReturnType<typeof backendPlan>["kind"],
   choice: WaveBackend,
 ) {
-  if (choice !== "auto") return undefined;
+  if (choice !== "auto" || isVirtualFsdb(filename)) return undefined;
   if (kind === "verdi") return "independent";
   if (
     kind === "independent" &&

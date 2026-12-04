@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { splitHdlPath } from "./hdl-path";
 import { assertionAttemptDetails, summarizeAssertionAttempts, type AssertionAttemptDetail } from "./verification-assertion-summary";
 import { readVerificationEvents, type VerificationBackend } from "./verification-events";
+import { isFsdb } from "./fsdb-recording";
 
 const sides = ["reference", "candidate"] as const;
 type Side = typeof sides[number];
@@ -70,7 +71,7 @@ export async function compareAssertionRecordings(
   }
   const inputPath = (side: Side) => {
     const value = args[side];
-    if (typeof value !== "string" || !/\.fsdb$/i.test(value) || /[\0\r\n]/.test(value))
+    if (typeof value !== "string" || !isFsdb(value) || /[\0\r\n]/.test(value))
       throw Error("Select both FSDB assertion recordings.");
     return resolve(workspace, value);
   };

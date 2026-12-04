@@ -521,8 +521,11 @@ impl Database {
             let signals = std::mem::take(&mut reader.signals);
             return Ok(Self::Fst(RefCell::new(reader), signals));
         }
-        if path.to_lowercase().ends_with(".fsdb") {
+        if matches!(kind.as_str(), "fsdb" | "vf") {
             if independent {
+                if kind == "vf" {
+                    return Err("Virtual FSDB requires the Verdi backend".into());
+                }
                 return IndependentFsdb::open(path).map(Self::IndependentFsdb);
             }
             #[cfg(fsdb)]

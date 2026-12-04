@@ -11,12 +11,14 @@ import type { BackendProtocol } from "./shared/protocol";
 import { spawn } from "node:child_process";
 import * as readline from "node:readline";
 import * as path from "node:path";
+import { inspectFsdbRecording, isFsdb } from "./fsdb-recording";
 interface BackendOptions extends SpawnOptionsWithoutStdio {
   onLog?: (text: string) => void;
   args?: string[];
   useVerdiLibraries?: boolean;
 }
 class Backend {
+  private failure?: Error;
   pending: Map<
     number,
     {
@@ -58,6 +60,7 @@ class Backend {
       env,
     });
     const fail = (error: Error) => {
+      this.failure ??= error;
       this.closed = true;
       for (const p of this.pending.values()) {
         clearTimeout(p.timer);
@@ -99,6 +102,10 @@ class Backend {
       ? [args?: BackendProtocol[M]["args"]]
       : [args: BackendProtocol[M]["args"]]
   ): Promise<BackendProtocol[M]["result"]> {
+    if (method === "open") {
+      const filename = (args as BackendProtocol["open"]["args"]).path;
+      if (isFsdb(filename)) return inspectFsdbRecording(filename).then(() => this.send(method, args));
+    }
     return this.send(method, args);
   }
 
@@ -114,7 +121,7 @@ class Backend {
     args: BackendProtocol[M]["args"] | undefined,
     chunks: readonly Uint8Array[] = [],
   ): Promise<BackendProtocol[M]["result"]> {
-    if (this.closed) return Promise.reject(new Error("Wave backend is closed"));
+    if (this.closed) return Promise.reject(this.failure ?? new Error("Wave backend is closed"));
     return new Promise((resolve, reject) => {
       const id = ++this.sequence;
       const line = JSON.stringify({ id, method, ...args }) + "\n";

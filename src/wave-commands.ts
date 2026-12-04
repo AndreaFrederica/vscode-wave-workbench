@@ -3436,7 +3436,7 @@ export function registerWaveCommands(
         const uri = (
           await vscode.window.showOpenDialog({
             title: "Select verification records for this waveform",
-            filters: { "Verification records": ["fsdb", "jsonl", "log", "txt"] },
+          filters: { "Verification records": ["fsdb", "vf", "jsonl", "log", "txt"] },
           })
         )?.[0];
         if (!uri) return;
@@ -3656,7 +3656,7 @@ export function registerWaveCommands(
       const pickStream = async (side: string) => {
         const file = (await vscode.window.showOpenDialog({
           title: "Open the " + side + " FSDB recording",
-          filters: { FSDB: ["fsdb"] },
+          filters: { FSDB: ["fsdb", "vf"] },
         }))?.[0];
         if (!file) return;
         const catalog = await readVerificationEvents(file.fsPath, {
@@ -4066,7 +4066,7 @@ export function registerWaveCommands(
     },
     compareAssertions: async (referenceUri?: vscode.Uri, candidateUri?: vscode.Uri, project?: vscode.Uri) => {
       const selectFsdb = async (title: string) => (await vscode.window.showOpenDialog({
-        title, canSelectMany: false, filters: { FSDB: ["fsdb"] },
+        title, canSelectMany: false, filters: { FSDB: ["fsdb", "vf"] },
       }))?.[0];
       let args: Record<string, string>;
       if (project) args = { project: project.fsPath };
@@ -4144,7 +4144,7 @@ export function registerWaveCommands(
         await vscode.window.showOpenDialog({
           title: uvm || sequences ? "Open an FSDB UVM recording" :
             windowed ? "Open an FSDB transaction recording" : "Open the verification timeline recording",
-          filters: windowed || uvm || sequences || nativeTable ? { "FSDB": ["fsdb"] } : { "Verification records": ["fsdb", "jsonl", "log", "txt"] },
+          filters: windowed || uvm || sequences || nativeTable ? { "FSDB": ["fsdb", "vf"] } : { "Verification records": ["fsdb", "vf", "jsonl", "log", "txt"] },
         })
       )?.[0];
       if (!file) return;

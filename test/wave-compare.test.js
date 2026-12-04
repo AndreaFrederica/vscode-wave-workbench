@@ -6212,6 +6212,38 @@ test("a dense FSDB assertion index seeks by completion tick and verifies origina
   }
 });
 
+test("virtual FSDB assertion indexes follow member replacement and reject missing members", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-fsdb-stitch-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "capture.vf");
+  const first = path.join(directory, "first.fsdb");
+  const second = path.join(directory, "second part.fsdb");
+  await writeFile(filename, "@FSDB rc file Version 1.0\n[VRTL_FILE_HEADER]\nVersion = 1\n" +
+    "[VRTL_FILE_SOURCE]\nFileType = stitch\nFile1 = second part.fsdb\nFile2 = first.fsdb\n");
+  await writeFile(first, "segment 1");
+  await writeFile(second, "segment 2");
+  let calls = 0;
+  const backend = () => ({
+    request: async () => {
+      const attempt = { path: "dut.check", status: "failure", start: "3", end: "4" };
+      const record = ++calls;
+      return { scale: "1ns", finalized: true, unreadable: 0, windowApplied: true, recordNumbers: [record],
+        attempts: [attempt], assertionIndex: [[record, attempt]] };
+    },
+    dispose() {},
+  });
+  const read = () => readVerificationEvents(filename, {
+    kind: "assertion", backend, assertionWindow: { paths: ["dut.check"] },
+  }, operation());
+  assert.equal((await read()).events[0].record, 1);
+  assert.equal((await read()).coverage.assertionIndexUsed, true);
+  await writeFile(second, "replaced segment 2");
+  assert.equal((await read()).events[0].record, 2);
+  await rm(first);
+  await assert.rejects(read(), /Cannot read FSDB segment.*first\.fsdb/);
+  assert.equal(calls, 2);
+});
+
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {
   const operations = parseVerdiAssertionOperations([
     "check/*0*/: assert property(p/*0*//*5*/);",
