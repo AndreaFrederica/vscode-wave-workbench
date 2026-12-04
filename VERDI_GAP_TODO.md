@@ -11716,6 +11716,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **定向验证。** 合成仿真日志核对 `payload` 的类型覆盖、`uvm_test_top.exact` 的实例覆盖及注册总数。TypeScript 类型检查、构建和日志解析定向测试通过。
 - [ ] **剩余范围。** 原生 Factory View 的树形节点展开、注册类型来源文件和完整 priority tie-break 仍需真实桌面对照。
 
+### 长期对齐批次 1402
+
+- [x] **Factory snapshot 分层呈现。** 选择日志中的 `[UVM/FACTORY/PRINT]` 快照后，Factory View 以注册类型、实例覆盖和类型覆盖三个分层区块打开文本视图，并在选择器中显示各区块计数。原始快照字段和覆盖关系保持可核查。
+- [x] **验证。** 日志型 Factory View 解析、TypeScript 类型检查和构建通过。已有全量回归保持通过。
+- [ ] **剩余范围。** Verdi 原生节点展开动作、注册类型来源文件以及多条同优先级覆盖的 tie-break 仍需真实桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

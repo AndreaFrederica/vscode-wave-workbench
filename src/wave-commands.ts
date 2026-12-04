@@ -464,6 +464,12 @@ export function registerWaveCommands(
           if (resolution.unsupported)
             attributes.set("Unsupported Patterns", resolution.unsupported);
         }
+      } else if (event.uvmFactorySnapshot) {
+        const snapshot = event.uvmFactorySnapshot;
+        attributes.set("Action", "FACTORY SNAPSHOT");
+        attributes.set("Registered Types", snapshot.registeredTypeCount ?? snapshot.namedTypes.length);
+        attributes.set("Instance Overrides", snapshot.overrides.filter(override => override.instance !== undefined).length);
+        attributes.set("Type Overrides", snapshot.overrides.filter(override => override.instance === undefined).length);
       }
       if (sequence) {
         if (event.message) attributes.set("Name", event.message);
@@ -4822,9 +4828,25 @@ export function registerWaveCommands(
         return;
       }
       if (event.uvmFactorySnapshot) {
+        const snapshot = event.uvmFactorySnapshot;
+        const instanceOverrides = snapshot.overrides.filter(override => override.instance !== undefined);
+        const typeOverrides = snapshot.overrides.filter(override => override.instance === undefined);
+        const lines = [
+          "UVM Factory Configuration",
+          "",
+          "Registered Types (" + (snapshot.registeredTypeCount ?? snapshot.namedTypes.length) + ")",
+          ...snapshot.namedTypes.map(type => "  " + type),
+          "",
+          "Instance Overrides (" + instanceOverrides.length + ")",
+          ...instanceOverrides.map(override => "  " + override.originalType + "  " + override.instance + "  " + override.overrideType),
+          "",
+          "Type Overrides (" + typeOverrides.length + ")",
+          ...typeOverrides.map(override => "  " + override.originalType + "  " + override.overrideType),
+          "",
+        ];
         const document = await vscode.workspace.openTextDocument({
-          language: "json",
-          content: JSON.stringify(event, null, 2),
+          language: "text",
+          content: lines.join("\n"),
         });
         await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
         return;
