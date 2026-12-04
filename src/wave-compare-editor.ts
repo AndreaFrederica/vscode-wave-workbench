@@ -1228,7 +1228,7 @@ export function registerWaveComparison(
                 ...inputDifferences.flatMap(input => input.history ? [{
                   label: input.reference.signal,
                   description: (input.history.startsAtWindowBoundary ? "窗口起点已有差异 · " : "持续差异起点 · ") +
-                    input.history.onset.startFs + " fs",
+                    (input.history.sampling === "cycle" ? "拍 " + input.history.onset.cycle : input.history.onset.startFs + " fs"),
                   detail: input.history.onset.referenceValue + " ↔ " + input.history.onset.candidateValue,
                   input,
                   onset: input.history.onset,

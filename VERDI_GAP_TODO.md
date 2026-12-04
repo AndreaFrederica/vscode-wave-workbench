@@ -10997,6 +10997,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建和类型检查通过。Node 360 项通过、0 项失败、737 项按夹具配置跳过。
 - [ ] **剩余时序范围。** 原版 `tfgNodeTrMisByComp -JmpToEarliest` 在测试设计上接受 `ALT`，实测 nWave 游标仍为 6 ns，未导出逐边求值时刻。Workbench 的持续区间来自双侧 FSDB 的稳定值比较。按拍回溯、同刻事件顺序和完整的因果归因仍待完成。
 
+### 长期对齐批次 1303
+
+- [x] **按拍回溯 VHDL 活动输入。** 对配置了两侧时钟的比较工程，按原比较窗口重放配对边沿。仅沿查询拍之前连续失配的比较拍回溯，检查查询拍的两侧 tick，并保留起点拍号和两个录波 tick。VS Code 从持续差异起点按各自时间定位。
+- [x] **真实 VCS MX、Verdi nCompare 和桌面对照。** 两侧时钟相差 1 ns。`STAGE` 的差异在两侧 6 和 7 ns 进入比较，`ALT` 的持续拍差异起点在两侧 4 和 5 ns，与原版双时钟 nCompare 报告一致。对调基准和待测侧后，MCP 返回 5 和 4 ns。桌面核验双侧分别跳转至 tick 400 和 500。证据见 `/tmp/ww-vhdl-cycle-1303.Oo6Dh8` 的 `native.nce`、`divergence.json`、`reverse.json` 和 `desktop-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 360 项通过、0 项失败、737 项按夹具配置跳过。
+- [ ] **剩余时序范围。** 本批实现面向 Workbench 双时钟对齐工程。原生报告的复杂触发和门控组合、同刻事件顺序及逐边因果仍待对齐。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -156,6 +156,8 @@ type VhdlInputDifference = ReturnType<typeof compareVhdlInputs>[number] & {
     onset: ComparisonDifference;
     throughFs: string;
     startsAtWindowBoundary: boolean;
+    sampling?: "cycle";
+    throughCycle?: number;
   };
 };
 
@@ -166,13 +168,14 @@ async function traceVhdlInputHistory(
   start: bigint,
   offset: bigint,
   operation: AbortSignal,
+  cycleWindow?: { startFs: string; endFs: string; cycle: number },
 ) {
   const referenceScale = femtosecondsPerTick(sources.reference.meta.scale);
   const candidateScale = femtosecondsPerTick(sources.candidate.meta.scale);
   const bySample = new Map<bigint, VhdlInputDifference[]>();
   for (const input of inputs) {
     const time = BigInt(input.reference.cursorTick) * referenceScale;
-    if (time <= start || time !== BigInt(input.candidate.cursorTick) * candidateScale + offset) continue;
+    if (time <= start || !cycleWindow && time !== BigInt(input.candidate.cursorTick) * candidateScale + offset) continue;
     const group = bySample.get(time) ?? [];
     group.push(input);
     bySample.set(time, group);
@@ -191,11 +194,17 @@ async function traceVhdlInputHistory(
       return key;
     });
     const { ignoreX, ignoreZ, stateMap } = options;
+    const alignment = cycleWindow ? {
+      alignment: options.alignment,
+      startFs: cycleWindow.startFs,
+      endFs: cycleWindow.endFs,
+    } : { startFs: String(start), endFs: String(time), candidateOffsetFs: String(offset) };
     const comparison = await compareWaveforms(sources.reference, sources.candidate, {
-      pairs, ignoreX, ignoreZ, stateMap,
-      startFs: String(start), endFs: String(time), candidateOffsetFs: String(offset), digitalSampling: "stable",
+      pairs, ignoreX, ignoreZ, stateMap, ...alignment, digitalSampling: "stable",
     }, operation, 10000);
-    if (!comparison.range || comparison.truncated || BigInt(comparison.range.endFs) !== time) continue;
+    if (!comparison.range || comparison.truncated ||
+        (cycleWindow ? comparison.alignment.clockGap || comparison.alignment.clockHistoryTruncated :
+          BigInt(comparison.range.endFs) !== time)) continue;
     const unavailable = new Set(comparison.issues.map(issue => issue.pair));
     const byPair = new Map<number, ComparisonDifference[]>();
     for (const difference of comparison.differences) {
@@ -207,10 +216,30 @@ async function traceVhdlInputHistory(
       const pair = indices.get(keys[index])!;
       if (unavailable.has(pair)) continue;
       const rows = byPair.get(pair);
-      let onset = rows?.at(-1);
-      if (!onset || BigInt(onset.endFsExclusive) < time) continue;
+      if (!rows?.length) continue;
+      const terminal = cycleWindow ? rows.findIndex(row => row.cycle === cycleWindow.cycle &&
+        row.referenceTick === input.reference.cursorTick && row.candidateTick === input.candidate.cursorTick) : rows.length - 1;
+      let onset = rows[terminal];
+      if (!onset || (!cycleWindow && BigInt(onset.endFsExclusive) < time)) continue;
+      if (cycleWindow) {
+        let previous = terminal - 1;
+        while (previous >= 0 && rows[previous].cycle === onset.cycle! - 1 &&
+               BigInt(rows[previous].startFs) >= start) {
+          onset = rows[previous--];
+        }
+        if (onset === rows[terminal]) continue;
+        input.history = {
+          onset,
+          throughFs: String(time),
+          startsAtWindowBoundary: onset.startFs === comparison.range.startFs ||
+            previous >= 0 && rows[previous].cycle === onset.cycle! - 1 && BigInt(rows[previous].startFs) < start,
+          sampling: "cycle",
+          throughCycle: cycleWindow.cycle,
+        };
+        continue;
+      }
       // Follow overlapping or adjacent mismatch spans back to the last agreement.
-      for (let prior = rows!.length - 2; prior >= 0; prior--) {
+      for (let prior = terminal - 1; prior >= 0; prior--) {
         const difference = rows![prior];
         if (BigInt(difference.endFsExclusive) < BigInt(onset.startFs)) break;
         onset = difference;
@@ -819,9 +848,12 @@ export async function traceComparisonDivergence(
       }));
     }
   }
-  if (vhdlInputDifferences.length && !cycles) {
+  // Preserve the original cycle origin when replaying plain paired clocks.
+  const cycleWindow = cycles && pairOptions.alignment && !pairOptions.trigger && !pairOptions.condition && seed.cycle !== undefined
+    ? { ...referenceRange, cycle: seed.cycle } : undefined;
+  if (vhdlInputDifferences.length && (!cycles || cycleWindow)) {
     try {
-      await traceVhdlInputHistory(vhdlInputDifferences, sources, pairOptions, historyStart, offset, operation);
+      await traceVhdlInputHistory(vhdlInputDifferences, sources, pairOptions, historyStart, offset, operation, cycleWindow);
     } catch (error) {
       operation.throwIfAborted();
       issues.push({ reason: "VHDL input history could not be checked: " + String(error) });
