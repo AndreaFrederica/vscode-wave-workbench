@@ -251,7 +251,8 @@ function vcsSourceInventoryLines(text: string) {
         escaped = true;
         continue;
       }
-      if (character === '"' || character === "'") {
+      if ((character === '"' || character === "'") &&
+          (activeQuote || index === 0 || /\s/.test(raw[index - 1]))) {
         activeQuote = activeQuote === character ? "" : activeQuote || character;
         continue;
       }

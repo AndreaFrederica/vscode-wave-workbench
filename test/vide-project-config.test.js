@@ -166,13 +166,14 @@ test("VCS source inventory combines language-specific debug lists and preserves 
   await Promise.all([
     fs.writeFile(path.join(debug, "src_files_verilog"), "\uFEFF# generated\n  rtl/top.sv  // generated source\n\"rtl/#shared file.svh\" # quoted path\n"),
     fs.writeFile(path.join(debug, "src_files_vhdl"), "// generated\nrtl/pkg.vhd\n  rtl/#shared file.svh\n\n"),
-    fs.writeFile(path.join(debug, "src_files_c"), "; generated\ndpi/wave.c\n dpi/wave.h \n"),
+    fs.writeFile(path.join(debug, "src_files_c"), "; generated\ndpi/wave.c\n dpi/wave.h \nrtl/owner's.c // apostrophe in path\n"),
   ]);
   const inventory = await readVcsSourceInventory(path.join(database, "vcs_rebuild"), root);
   assert.equal(inventory.inputs.length, 3);
   assert.deepEqual(inventory.files, [
     path.join(root, "dpi/wave.c"),
     path.join(root, "dpi/wave.h"),
+    path.join(root, "rtl/owner's.c"),
     path.join(root, "rtl/pkg.vhd"),
     path.join(root, "rtl/#shared file.svh"),
     path.join(root, "rtl/top.sv"),
