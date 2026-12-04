@@ -5564,6 +5564,37 @@ for (const { name, binary, options } of [
   });
 }
 
+test("recorded UVM transactions resolve only their own native FSDB class members", {
+  skip: !process.env.WAVE_TEST_VCS_UVM_CLASS_TRANSACTION_FSDB || !process.env.WAVE_WORKBENCH_VERDI_BACKEND,
+}, async (t) => {
+  const { recordedUvmObjectMembers } = require("../dist/verification-uvm-wave");
+  const file = process.env.WAVE_TEST_VCS_UVM_CLASS_TRANSACTION_FSDB;
+  const backend = () => new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND, { useVerdiLibraries: true });
+  const wave = backend();
+  t.after(() => wave.dispose());
+  const meta = await wave.request("open", { path: file });
+  const recording = await readVerificationEvents(file, { backend, kind: "transaction" }, operation());
+  const parents = recording.events.filter(row => row.message === "parent_sequence" && row.uvmSequence &&
+    row.nativeTime.start !== "9").sort((a, b) => Number(a.uvmSequence.objectId) - Number(b.uvmSequence.objectId));
+  assert.deepEqual(parents.map(row => [row.uvmSequence.objectId, row.uvmSequence.runtimeId]), [["1", "630"], ["2", "642"]]);
+  const identities = [];
+  for (const parent of parents) {
+    const result = await recordedUvmObjectMembers(wave, meta, parent, operation());
+    assert.equal(result.start, parent.nativeTime.start);
+    assert.ok(result.signals.every(signal => signal.scope.includes(`.parent_sequence@${parent.uvmSequence.objectId}`)));
+    assert.ok(result.signals.some(signal => signal.text && signal.name === "wave_label"));
+    const state = result.signals.find(signal => signal.displayName === "super.super.m_sequence_state");
+    assert.ok(state);
+    identities.push(state.id);
+  }
+  assert.notEqual(identities[0], identities[1]);
+  const [first, second] = parents;
+  const wrongObject = { ...first, uvmSequence: { ...first.uvmSequence, runtimeId: second.uvmSequence.runtimeId } };
+  assert.equal(await recordedUvmObjectMembers(wave, meta, wrongObject, operation()), undefined);
+  const undumped = { ...first, uvmSequence: { ...first.uvmSequence, objectId: "3" } };
+  assert.equal(await recordedUvmObjectMembers(wave, meta, undumped, operation()), undefined);
+});
+
 test("analog comparison uses an explicit grid and keeps gaps without a linear endpoint", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-analog-compare-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

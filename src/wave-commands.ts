@@ -31,6 +31,7 @@ import {
   uvmSequenceSortColumns, type RecordedUvmCompilationUnit,
   uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
 } from "./verification-uvm-history";
+import { recordedUvmObjectMembers } from "./verification-uvm-wave";
 import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
 import { collectRecordedVerdiAssertion, regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
@@ -591,6 +592,7 @@ export function registerWaveCommands(
         segmentTimeFs?: bigint;
         timeline?: true;
         addSequence?: true;
+        addSequenceMembers?: true;
         frame?: { file: string; line: number };
         phaseBreakpoint?: true;
         liveSequence?: true;
@@ -658,6 +660,8 @@ export function registerWaveCommands(
       });
       if (current.uvmSequence && addToWaveform)
         items.push({ label: "Add sequence execution to waveform", addSequence: true });
+      if (current.uvmSequence && current.nativeTime)
+        items.push({ label: "Add recorded sequence members to waveform", addSequenceMembers: true });
       if (current.uvmSequence?.kind === "sequence" && active?.type === liveDebugType &&
           active.configuration.backend === "vcs-ucli")
         items.push({ label: "Inspect matching live sequence…", liveSequence: true });
@@ -837,6 +841,25 @@ export function registerWaveCommands(
         return;
       } else if (choice.addSequence && addToWaveform) {
         await addToWaveform([current]);
+        return;
+      } else if (choice.addSequenceMembers) {
+        const filename = segment ?? recording.filename;
+        const snapshot = (await inspectFsdbRecording(filename))?.identity;
+        const target = await openWaveform(filename);
+        if (!target || target.disposed) return;
+        const operation = AbortSignal.timeout(30000);
+        const members = await recordedUvmObjectMembers(target.backend, target.meta, current, operation);
+        await assertFsdbRecordingIdentity(recording.filename, recordingIdentity);
+        await assertFsdbRecordingIdentity(filename, snapshot);
+        if (transactionRecording(recording.filename, recordingIdentity) !== syncRecording)
+          throw Error("The FSDB recording changed. Reopen the sequence browser.");
+        if (target.disposed) return;
+        if (!members) {
+          void vscode.window.showInformationMessage("No recorded member history can be verified for this sequence object.");
+          continue;
+        }
+        await target.ui("batchAdd", { signals: members.signals });
+        await editWaveView(target, { action: "cursor", tick: members.start, reveal: true }, operation);
         return;
       } else if (choice.timeline) {
         // A linked endpoint can live outside the stream or window that opened the browser.

@@ -11276,6 +11276,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建、类型检查和空白检查通过。Node 376 项通过、0 项失败、732 项按夹具配置跳过。真实 VCS UVM 线程录制及绑定用例通过，见同目录的 `regression.log`。
 - [ ] **其他线程来源。** 仍需独立核查可持久化记录线程的其他仿真器和 UVM 版本，以及跳过基类 `start` 的自定义序列。
 
+### 长期对齐批次 1341
+
+- [x] **从录制序列添加对象成员。** 对照《Verdi UVM Debug User Guide》第 74–75 页，序列事务详情新增 **Add recorded sequence members to waveform**。在事务所属 FSDB 查找类实例路径，使用录制的继承成员 `m_inst_id` 核对运行时身份。字段按对象分组，保留继承路径及字符串、引用等类型。选中 `.vf` 的分段事务时，在对应物理段添加字段。
+- [x] **真实 VCS、Verdi 和桌面验收。** VCS T-2022.06-SP2 在同一份 FSDB 记录 UVM 事务，并从 11 ns 起录制两个同类对象。两套 `m_inst_id` 分别为 630 和 642。13 ns 的 `m_sequence_state` 分别保留七次和四次变化，Workbench 与 Verdi Tcl NPI 的顺序和值一致。VS Code 从事务 `47`、`49` 分别添加 47 条字段，重复添加去重，重开 `.waveproj` 后还原两组字段。从分段事务 `2:47` 跳到后段的 13 ns 并添加第一组字段，前段保持在 16 ns 且没有新增字段。证据见 `/tmp/ww-sequence-class-1341.TbkjBr` 的 `combined.log`、`ordered-compare.json`、`desktop-window-evidence.json` 和 `desktop-segment.png`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。Node 377 项通过、0 项失败、732 项按夹具配置跳过，见同目录的 `regression-final.log`。新增用例验证两个实例的字段、运行时 ID 不匹配和实例缺录。
+- [ ] **兼容性。** 当前合并录波通过 Verdi SDK 读取。现有独立后端对此样本报 `unrecognized FSDB declaration snapshot`。参数化类命名、其他仿真器和未录制对象的在线按需转储仍待核查。实时字段采集见批次 704–707。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
