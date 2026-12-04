@@ -7445,7 +7445,7 @@ async function* planWaveformGroup(
       let retainedCommonApertures: TimeWindow[] | undefined;
       let retainedClockClose: { side: 0 | 1; lastSample: bigint; lastAperture: TimeWindow } | undefined;
       let clockGapExhaustion: { side: 0 | 1; aperture: TimeWindow; close: bigint; reopen: bigint; referenceHoldEnd: bigint } | undefined;
-      let retainedTerminalClock: { stop: bigint; earlierClose?: bigint } | undefined;
+      let retainedTerminalClock: { stop: bigint; sample?: bigint; earlierClose?: bigint } | undefined;
       let retainedClockOpeningOnly = false;
       const stableClockHolds = nativePairLimit !== undefined && !orderedStrobes && offset === 0n &&
         referenceScale === candidateScale && filteredSide === undefined && matchingPoints &&
@@ -7482,7 +7482,28 @@ async function* planWaveformGroup(
         const suffix = conditions.every(gates => gates[0].end === end) && leading > 0 &&
             shorter.enabled.length > 0 && sharedIntervals.length === shorter.enabled.length &&
             shorter.enabled.every((point, index) => point === longer.enabled[index + leading]);
-        if (suffix && terminalEdge && (leading === 1 || shorterSide === 0 && leading === 2 && sharedIntervals.length === 1)) {
+        const previousSelection = windows[index - 1];
+        const previousTraces = enables[index - 1]?.traces;
+        const sharedClose = previousTraces?.[0]?.find(change => !change.active)?.time;
+        let resumedSecondaryEdge: bigint | undefined;
+        if (suffix && shorterSide === 0 && leading === 1 && previousSelection && sharedClose !== undefined &&
+            previousTraces?.[1]?.find(change => !change.active)?.time === sharedClose &&
+            previousTraces.every(trace => trace[0]?.active) &&
+            conditions[1][0].start === start && conditions[0][0].start > start) {
+          const secondaryOpening = await enable.openingBeforeSelection[1]();
+          if (secondaryOpening > sharedClose) {
+            resumedSecondaryEdge = timing[1]?.sampleTimes?.find(sample =>
+              sample >= secondaryOpening && sample < conditions[0][0].start);
+          }
+        }
+        if (resumedSecondaryEdge !== undefined && previousSelection.end < resumedSecondaryEdge) {
+          // The resumed selection checks its last edge only for a fresh change.
+          const last = sharedIntervals.at(-1)!;
+          retainedCommonApertures = sharedIntervals.slice(0, -1);
+          retainedClockOpeningOnly = true;
+          retainedTerminalClock = { sample: last.start, stop: last.end };
+          clippedClockExhaustion = strobeExhaustion(shorterSide, last.start, end);
+        } else if (suffix && terminalEdge && (leading === 1 || shorterSide === 0 && leading === 2 && sharedIntervals.length === 1)) {
           retainedClockOpeningOnly = true;
           // A one-edge lead keeps the later closing point while the terminal
           // edge is reserved for the exhaustion record.
@@ -7499,7 +7520,7 @@ async function* planWaveformGroup(
               earlierClose,
             };
           }
-        } else if (suffix && rules[0].holdFs === rules[1].holdFs) {
+        } else if (suffix && (rules[0].holdFs === rules[1].holdFs || resumedSecondaryEdge !== undefined)) {
           // The golden cursor advances through the secondary's prefix before
           // comparing shared apertures. A secondary prefix can exhaust the golden cursor.
           retainedCommonApertures = shorterSide === 0 ? [] : sharedIntervals.slice(0, Math.max(0, sharedIntervals.length - leading));
@@ -10663,15 +10684,16 @@ async function* planWaveformGroup(
               conditionExhaustions.push({ pair, ...windowIdentity, ...strobeExhaustion(side, anchor, end) });
             }
             if (retainedTerminal && !truncated) {
-              const tick = end / referenceScale;
+              const sampleFs = retainedTerminal.sample ?? end;
+              const tick = sampleFs / referenceScale;
               const samples = [sampledValues(reference, leftSignal, [tick], 0, 0, operation, true),
                 sampledValues(candidate, rightSignal, [tick], 0, 0, operation, true)];
               try {
                 const [a, b] = (await Promise.all(samples.map(sample => sample.next()))).map(item => item.value);
                 if (a?.value !== undefined && b?.value !== undefined && (a.changed || b.changed) && !sameValue(a.value, b.value, options)) {
                   if (differences.length >= maxDifferences) truncated = true;
-                  else differences.push({ pair, ...windowIdentity, startFs: String(end), endFsExclusive: String(retainedTerminal.stop),
-                    candidateStartFs: String(end), candidateEndFsExclusive: String(retainedTerminal.stop),
+                  else differences.push({ pair, ...windowIdentity, startFs: String(sampleFs), endFsExclusive: String(retainedTerminal.stop),
+                    candidateStartFs: String(sampleFs), candidateEndFsExclusive: String(retainedTerminal.stop),
                     referenceTick: String(tick), candidateTick: String(tick), referenceValue: a.value, candidateValue: b.value });
                 }
               } finally {
