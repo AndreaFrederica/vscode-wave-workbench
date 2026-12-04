@@ -11629,6 +11629,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** Native Rust 单元测试 14 项、主程序测试 6 项，真实多父与关系方向定向测试 2 项通过。
 - [ ] **剩余范围。** 多关系同名的原版排序 tie-break 和递归父链仍需更多真实 Verdi 结果核对。
 
+### 长期对齐批次 1389
+
+- [x] **关系方向语义对齐。** 真实 Verdi SDK 矩阵确认 `relation:from:<name>` 表示事务作为关系 slave 的入边，`relation:to:<name>` 表示事务作为 master 的出边。独立后端此前将两者反置，现已修正并与前端关系角色一致。
+- [x] **真实双后端核对。** 在 `relations.fsdb` 上，SDK 与独立后端均返回 `from: 0,1,3,10`、`to: 1,2,280`，`both` 和 `any` 集合也逐项一致。多父夹具的方向键和 `parents` 键定向测试继续通过。
+- [x] **验证。** Native Rust 单元测试 14 项、主程序测试 6 项，关系方向和多父定向 Node 测试 2 项通过，TypeScript 构建通过。
+- [ ] **剩余范围。** 多关系同名的原版排序 tie-break 和递归父链仍需更多真实 Verdi 结果核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

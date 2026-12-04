@@ -564,8 +564,8 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
                 };
                 relations.iter().any(|relation| {
                     let named = relation.get("name").and_then(Value::as_str) == Some(name);
-                    let from = relation.get("master").and_then(Value::as_str) == Some(id);
-                    let to = relation.get("slave").and_then(Value::as_str) == Some(id);
+                    let from = relation.get("slave").and_then(Value::as_str) == Some(id);
+                    let to = relation.get("master").and_then(Value::as_str) == Some(id);
                     named && ((direction == "from" && from) || (direction == "to" && to) ||
                         (direction == "both" && (from || to)))
                 })

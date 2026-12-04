@@ -10680,8 +10680,8 @@ test("independent FSDB relation sort keys follow endpoint direction", {
       const result = await backend.request("fsdbTransactions", { path: file, limit: 1, transactionQuery: { orderKey } });
       return result.orderKeys.filter(([, value]) => value).map(([id]) => id);
     };
-    assert.deepEqual(await tagged("relation:from:parent-child"), ["1", "2", "280"]);
-    assert.deepEqual(await tagged("relation:to:parent-child"), ["0", "1", "3", "10"]);
+    assert.deepEqual(await tagged("relation:from:parent-child"), ["0", "1", "3", "10"]);
+    assert.deepEqual(await tagged("relation:to:parent-child"), ["1", "2", "280"]);
     assert.deepEqual(await tagged("relation:both:parent-child"), ["0", "1", "2", "3", "10", "280"]);
     assert.deepEqual(await tagged("relation:any"), ["0", "1", "2", "3", "4", "5", "10", "263", "264", "266", "267", "269", "270", "280"]);
     const parents = await backend.request("fsdbTransactions", {
