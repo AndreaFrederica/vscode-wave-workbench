@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { traceSchematic } from "./rtl-schematic";
 import { kdbModuleSchematic, kdbSchematicRoots } from "./kdb-schematic";
 import { type TraceProjectSelection } from "./project";
+import { splitHdlPath } from "./hdl-path";
 import { findSignal, readSignalsAt } from "./signal-lookup";
 import { queryVhdlTrace, type VhdlTracePosition } from "./wave-vhdl-trace";
 import { digitalValue, readSignalEventRecords } from "./wave-compare";
@@ -51,6 +52,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
     | "openTraceBuildProject"
     | "openSimulationTrace"
     | "traceWaveSignal"
+    | "dumpScope"
   >,
   bindings: Pick<
     AnalysisBindings<V>,
@@ -62,6 +64,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
     openTraceBuildProject,
     openSimulationTrace,
     traceWaveSignal,
+    dumpScope,
   } = projects;
   const { bindTraceObservations, focusWaveTrace } = bindings;
 
@@ -376,6 +379,39 @@ export function createAnalysisDesign<V extends AnalysisView>(
       const sites = await Promise.all(report.sites.map(resolveSite));
       const active = report.active;
       if (active?.source) active.source = await resolveSite(active.source);
+      if (active?.behavior) {
+        const rows = Object.values(active.behavior.groups).flat();
+        const values = new Map<string, { signal: string; recordedTick?: string; cursorValue?: string }>();
+        const paths = [...new Set(rows.map(row => row.reportedPath))];
+        for (let offset = 0; offset < paths.length; offset += 32) {
+          operation.throwIfAborted();
+          await Promise.all(paths.slice(offset, offset + 32).map(async reportedPath => {
+            const parts = splitHdlPath(reportedPath, "/");
+            const leaf = parts.pop();
+            if (!leaf) return;
+            const scope = dumpScope(viewer, parts.join("."));
+            const name = [scope, leaf].filter(Boolean).join(".");
+            const descriptor = await findSignal(viewer.backend, name, ".").catch(error => {
+              if (!String(error).includes("Dumped signal not found:")) throw error;
+              return undefined;
+            });
+            if (!descriptor) return;
+            const signal = [descriptor.scope, descriptor.name].filter(Boolean).join(".");
+            let recordedTick: string | undefined;
+            let cursorValue: string | undefined;
+            for await (const [tick, raw] of readSignalEventRecords(viewer, descriptor,
+              BigInt(active.cursorTick), BigInt(active.cursorTick), operation, false)) {
+              const value = digitalValue(raw, descriptor);
+              if (value !== undefined) {
+                recordedTick = String(tick);
+                cursorValue = value;
+              }
+            }
+            values.set(reportedPath, { signal, recordedTick, cursorValue });
+          }));
+        }
+        for (const row of rows) Object.assign(row, values.get(row.reportedPath));
+      }
       operation.throwIfAborted();
       if (viewer.disposed || viewer.kdb !== design || viewer.document?.rtlBinding !== binding)
         throw Error("The waveform design changed during source tracing.");

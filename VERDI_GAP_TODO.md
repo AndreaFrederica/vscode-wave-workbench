@@ -10969,6 +10969,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建和类型检查通过。Node 359 项通过、0 项失败、737 项按夹具配置跳过。日志见同目录的 `regression.log`。
 - [ ] **剩余时序范围。** Verdi 的 `srcActiveTrace` 返回一个活动源位置，逐 delta 写入、一次多源的完整列表、VHDL 时序扇入图和分支证据仍需对齐。原版 Behavior Trace Tcl 在同 tick 夹具上返回成功，`tfgGetWindow` 返回 0，未取得可逐边核验的图结果。见 `/tmp/ww-vhdl-flow-1298.WKLlzc/flow.txt`。
 
+### 长期对齐批次 1299
+
+- [x] **VHDL Behavior Trace 信号组。** 对照 Verdi T-2022.06-SP2 `tcl.pdf` pp. 830–833。以已核验的波形游标运行 Behavior Analysis，读取 nWave 新增的活动扇入、控制信号、数据通路和活动值路径。按录波路径绑定后返回游标值和该值对应的录波 tick。VS Code 可从结果直接加入所选波形并定位到查询时刻。
+- [x] **真实 VCS MX 对照。** 时钟驱动的 `STAGE` 在 2 ns 的数据通路包含 `SRC`，6 ns 切到 `ALT`。两次控制组均包含 `CLK` 和 `CE`。MCP 核对了这些组和录波数据。VS Code 选择 `ALT` 后显示游标值 0，并在 6 ns 打开波形。原版对 `RECS[3].DATA[0:8]` 的四类查询均不给出信号，Workbench 保留 Active Driver 位置并标示各组不可用。证据见 `/tmp/ww-vhdl-behavior-1299.VVEy1q` 的 `clocked/behavior.txt`、`mcp-behavior.json` 和 `desktop-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 359 项通过、0 项失败、737 项按夹具配置跳过。日志见同目录的 `regression.log`。
+- [ ] **逐边时序。** 原生导出的信号组能核验活动扇入和分支，逐边求值时刻、同 tick 写入顺序及完整扇入图仍待对齐。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

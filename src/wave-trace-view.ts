@@ -11,6 +11,7 @@ import * as path from "node:path";
 
 import { type TraceProjectSelection } from "./project";
 import { findSignal } from "./signal-lookup";
+import { editWaveView } from "./wave-view-tools";
 import * as WaveSignal from "./shared/signals";
 import { mapPrefix } from "./kdb";
 import {
@@ -836,7 +837,16 @@ export function createWaveTraceView(
       const [staticTrace] = traces;
       if (staticTrace) {
         const active = staticTrace.active;
-        if (!staticTrace.sites.length && !active?.source) {
+        const behavior = active?.behavior;
+        const inputs = behavior ? Object.entries(behavior.groups).flatMap(([group, entries]) => entries.flatMap(row =>
+          row.signal && row.signal !== staticTrace.signal ? [{
+            label: row.signal,
+            description: { fanin: "Active fan-in", control: "Control", data: "Data path", activeValue: "Active value" }[group],
+            detail: row.cursorValue === undefined ? undefined : "Cursor value " + row.cursorValue,
+            signal: row.signal,
+          }] : [],
+        )) : [];
+        if (!staticTrace.sites.length && !active?.source && !inputs.length) {
           void vscode.window.showInformationMessage(active?.issue ?? "Verdi found no VHDL " + direction + " for " + fullname + ".");
           return;
         }
@@ -846,22 +856,27 @@ export function createWaveTraceView(
           detail: site.statement,
           site,
         }));
-        const candidates = active?.source ? [{
+        const candidates = [...(active?.source ? [{
           label: active.source.reportedFile + ":" + active.source.line,
           description: "Active Driver · " + active.source.instance,
           detail: "Cursor " + active.cursorTick + " · recorded " + active.waveformTick + " · " + active.value,
           site: active.source,
-        }, ...sites] : sites;
+        }] : []), ...inputs, ...sites];
         const picked = await vscode.window.showQuickPick<(typeof candidates)[number]>(candidates, {
           title: "VHDL " + direction + " · " + fullname,
           placeHolder: active?.issue ?? (mode === "context" && !active?.source ? "Static source locations" : undefined),
         });
-        if (picked?.site.file) {
+        if (picked && "signal" in picked && active) {
+          const operation = new AbortController().signal;
+          await editWaveView(viewer, { action: "add", signals: [picked.signal] }, operation);
+          await editWaveView(viewer, { action: "cursor", tick: active.cursorTick }, operation);
+          viewer.panel.reveal();
+        } else if (picked && "site" in picked && picked.site.file) {
           const position = new vscode.Position(picked.site.line - 1, 0);
           await vscode.window.showTextDocument(vscode.Uri.file(picked.site.file), {
             selection: new vscode.Range(position, position),
           });
-        } else if (picked) {
+        } else if (picked && "site" in picked) {
           void vscode.window.showInformationMessage("No local source path for " + picked.site.reportedFile + ".");
         }
         return;

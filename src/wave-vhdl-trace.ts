@@ -34,6 +34,14 @@ export type VhdlActiveTrace = {
   value?: string;
   source?: Pick<Site, "instance" | "reportedFile" | "file" | "line">;
   issue?: string;
+  behavior?: VhdlBehaviorTrace;
+};
+
+const behaviorGroups = ["fanin", "control", "data", "activeValue"] as const;
+type BehaviorSignal = { reportedPath: string; signal?: string; recordedTick?: string; cursorValue?: string };
+export type VhdlBehaviorTrace = {
+  groups: Record<(typeof behaviorGroups)[number], BehaviorSignal[]>;
+  unavailable: (typeof behaviorGroups)[number][];
 };
 
 type ActiveRequest = VhdlActiveTrace & { timeFs?: string };
@@ -53,6 +61,27 @@ function parseActiveTrace(text: string, request: ActiveRequest): VhdlActiveTrace
   if (result !== "source" || location.length !== 3 || !instance || !reportedFile || !Number.isSafeInteger(line) || line < 1)
     return { ...evidence, issue: "Verdi returned an unsupported active-driver result." };
   return { ...evidence, source: { instance, reportedFile, line } };
+}
+
+function parseBehaviorTrace(text: string): VhdlBehaviorTrace {
+  const lines = text.trimEnd().split("\n");
+  const groups = {} as VhdlBehaviorTrace["groups"];
+  const unavailable: VhdlBehaviorTrace["unavailable"] = [];
+  for (const group of behaviorGroups) {
+    const count = lines.shift();
+    groups[group] = [];
+    if (count === "-1") {
+      unavailable.push(group);
+      continue;
+    }
+    if (!count || !/^\d+$/.test(count) || Number(count) > 512 || lines.length < Number(count))
+      throw Error("Invalid Verdi Behavior Trace signal group.");
+    groups[group] = lines.splice(0, Number(count)).map(value => ({
+      reportedPath: Buffer.from(value, "hex").toString("utf8"),
+    }));
+  }
+  if (lines.length) throw Error("Unexpected entries in the Verdi Behavior Trace report.");
+  return { groups, unavailable };
 }
 
 export function parseVhdlTraceReport(text: string, signal: string, direction: TraceDirection): VhdlTraceReport {
@@ -122,7 +151,25 @@ export async function queryVhdlTrace(
       "set activeReady [expr {[wvSetWindowTimeUnit 1 fs] == 1}]",
       "srcSetPreference -traceActiveSnapTransition on",
       "srcSetPreference -traceActiveShowInactive off",
+      "proc writeBehaviorGroup {out ready args} {",
+      "  set before [wvGetDisplaySignals -all]",
+      "  if {!$ready || [catch {uplevel 1 $args} status] || $status ne {1}} { puts $out -1; return }",
+      "  set after [wvGetDisplaySignals -all]",
+      "  set first [llength $before]",
+      "  if {$first > [llength $after] || [lrange $after 0 [expr {$first - 1}]] ne $before} { puts $out -1; return }",
+      "  set added [lrange $after $first end]",
+      "  if {[llength $added] > 512} { puts $out -1; return }",
+      "  puts $out [llength $added]",
+      "  foreach row $added { binary scan [encoding convertto utf-8 $row] H* hex; puts $out $hex }",
+      "}",
     ] : [];
+    if (needsActive) {
+      const scopes = [...new Set(signals.map(signal => signal.split(".")[0]))];
+      const scopeWords = scopes.map(scope => tclWord(scope)).join(" ");
+      commands.push("set behaviorReady 0",
+        "if {$activeReady && ![catch {tfgBehaviorAnalysis -scope [list " + scopeWords +
+          "]} status] && $status eq {1}} { set behaviorReady 1 }");
+    }
     for (const [index, name] of signals.entries()) {
       const endpoint = tclWord(name);
       commands.push("if {[" + command + " " + endpoint + " -output trace-" + index + ".txt] != 1} { exit 2 }");
@@ -143,6 +190,13 @@ export async function queryVhdlTrace(
         "if {$result eq {source}} { set fields [concat $fields $site] }",
         "foreach field $fields { binary scan [encoding convertto utf-8 $field] H* hex; puts $out $hex }",
         "close $out",
+        "set ref " + endpoint + "#" + time,
+        "set out [open behavior-" + index + ".txt w]",
+        "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayFaninSignal $ref -active",
+        "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayCtrl $ref",
+        "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayDP $ref",
+        "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayTraceActive $ref -mode signal -stopLevel 8",
+        "close $out",
       );
     }
     await writeFile(script, commands.concat("exit").join("\n") + "\n", { mode: 0o600 });
@@ -159,7 +213,7 @@ export async function queryVhdlTrace(
         throw Error("VHDL source tracing requires Verdi. Set waveWorkbench.verdiHome.");
       throw Error("Verdi batch source trace failed.", { cause: error });
     }
-    const reports = [];
+    const reports: VhdlTraceReport[] = [];
     for (const [index, signal] of signals.entries()) {
       const file = join(directory, "trace-" + index + ".txt");
       const info = await stat(file);
@@ -171,6 +225,12 @@ export async function queryVhdlTrace(
         const { size } = await stat(filename);
         if (size > 64 * 1024) throw Error("Invalid Verdi active-driver report size.");
         report.active = parseActiveTrace(await readFile(filename, { encoding: "utf8", signal: operation }), request);
+        if (report.active.issue !== "Verdi did not confirm the requested cursor time.") {
+          const filename = join(directory, "behavior-" + index + ".txt");
+          const { size } = await stat(filename);
+          if (size > 4 * 1024 * 1024) throw Error("Invalid Verdi Behavior Trace report size.");
+          report.active.behavior = parseBehaviorTrace(await readFile(filename, { encoding: "utf8", signal: operation }));
+        }
       } else if (request) {
         report.active = request;
       }

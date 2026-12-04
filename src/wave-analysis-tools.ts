@@ -593,7 +593,7 @@ export function createAnalysisTools<V extends AnalysisView>(
         return { staticTrace, ...(position && {
           activeTrace: active,
           complete: false,
-          reason: active?.issue ?? "Verdi returned an active source location. The temporal fan-in graph is unavailable.",
+          reason: active?.issue ?? "Verdi Behavior Trace provides signal groups. Per-edge evaluation times are unavailable.",
         }) };
       }
     }
