@@ -4554,6 +4554,26 @@ test("time comparison reports single-tick glitches even at the requested start",
   );
   assert.equal(fallback.digitalSampling, "stable");
   assert.equal(fallback.firstDifference, null);
+  const slotEnd = source => ({ ...source, meta: { ...source.meta, supportsOrderedHistory: false } });
+  const nativeGlitch = {
+    ...options, digitalSampling: "ordered", nativeMaxErrorsPerSignal: 100,
+    edgeTolerance: { earlyFs: "0", lateFs: "0" },
+  };
+  for (const [reference, candidate, expectedHistory, expectedValue] of [
+    [slotEnd(steady), glitch, { reference: false, candidate: true }, ["0", "1"]],
+    [glitch, slotEnd(steady), { reference: true, candidate: false }, ["1", "0"]],
+    [slotEnd(steady), slotEnd(high), { reference: false, candidate: false }, ["0", "1"]],
+  ]) {
+    const replay = await compareWaveforms(reference, candidate, nativeGlitch, operation());
+    assert.equal(replay.complete, true);
+    assert.deepEqual(replay.orderedHistory, expectedHistory);
+    assert.deepEqual([replay.firstDifference.referenceValue, replay.firstDifference.candidateValue], expectedValue);
+    for (const side of ["reference", "candidate"]) {
+      if (!expectedHistory[side]) assert.equal(replay.firstDifference.changeOrders?.[side], undefined);
+    }
+  }
+  await assert.rejects(compareWaveforms(slotEnd(steady), glitch,
+    { ...options, digitalSampling: "ordered" }, operation()), /requires event history/);
   const stable = await compareWaveforms(
     steady,
     glitch,

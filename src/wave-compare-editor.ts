@@ -176,6 +176,10 @@ function resultPage(results: ComparisonResult[], nonce: string) {
     })
     .join("")).join("");
   const pairSummary = (report: ComparisonResult) => escape(report.reference.project) + " ↔ " + escape(report.candidate.project);
+  const recordingHistory = ({ orderedHistory }: ComparisonResult) => orderedHistory
+    ? "基准录波 · " + (orderedHistory.reference ? "有序事件" : "槽末值") +
+      "，待测录波 · " + (orderedHistory.candidate ? "有序事件" : "槽末值")
+    : "";
   return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
     <style nonce="${nonce}">
@@ -216,8 +220,10 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       .hierarchy-group button { background:transparent; color:inherit; text-align:left; overflow-wrap:anywhere; }
     </style></head><body>
     <header><h2>波形比较</h2>${multiple
-      ? "<ol>" + results.map(report => "<li>" + pairSummary(report) + "</li>").join("") + "</ol>"
-      : "<p>基准 " + escape(result.reference.project) + "<br>待测 " + escape(result.candidate.project) + "</p>"}</header>
+      ? "<ol>" + results.map(report => "<li>" + pairSummary(report) +
+        (report.orderedHistory ? "<br>" + recordingHistory(report) : "") + "</li>").join("") + "</ol>"
+      : "<p>基准 " + escape(result.reference.project) + "<br>待测 " + escape(result.candidate.project) + "</p>" +
+        (result.orderedHistory ? "<p>" + recordingHistory(result) + "</p>" : "")}</header>
     <p>${failed ? "比较失败 · 比较信号 " + results.reduce((total, report) => total + (report.nativeReport?.comparedSignals ?? 0), 0) :
       result.reason === "noOverlap" ? "两次运行没有重叠时间窗" :
       results.reduce((total, report) => total + report.differences.length, 0) + " 处差异" +

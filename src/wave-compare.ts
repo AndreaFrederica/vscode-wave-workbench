@@ -269,6 +269,7 @@ export async function* readSignalEvents(
   ordered = false,
   limit = 4096,
 ): AsyncGenerator<[bigint, string]> {
+  ordered &&= source.meta?.supportsOrderedHistory !== false;
   if (descriptor.members) {
     const members = descriptor.members;
     const events = members.map(signal => readSignalEvents(source, signal, start, end, operation, ordered, limit));
@@ -5006,11 +5007,16 @@ async function* planWaveformGroup(
         ),
       ])
     : undefined;
-  const orderedHistory =
-    reference.meta.supportsOrderedHistory === true &&
-    candidate.meta.supportsOrderedHistory === true;
-  const ordered = !combined && !clocks && options.digitalSampling !== "stable" && orderedHistory;
-  if (options.digitalSampling === "ordered" && !ordered && !(options.trigger && orderedHistory))
+  const orderedHistory = {
+    reference: reference.meta.supportsOrderedHistory === true,
+    candidate: candidate.meta.supportsOrderedHistory === true,
+  };
+  const bothOrdered = orderedHistory.reference && orderedHistory.candidate;
+  // nCompare accepts a mixture of slot-end and ordered streams. A native
+  // glitch rule pairs the events each recording actually contains.
+  const nativeGlitch = options.nativeMaxErrorsPerSignal !== undefined && options.digitalSampling === "ordered";
+  const ordered = !combined && !clocks && options.digitalSampling !== "stable" && (bothOrdered || nativeGlitch);
+  if (options.digitalSampling === "ordered" && !ordered && !(options.trigger && (bothOrdered || nativeGlitch)))
     throw Error("Ordered digital comparison requires event history from both waveforms and no clock alignment.");
   const overlapStart = clocks
     ? referenceStart
@@ -11092,6 +11098,20 @@ async function* planWaveformGroup(
     truncated = limitNativeErrors(differences, stabilityViolations, conditionExhaustions, options.nativeMaxErrors) || truncated;
   if (sharedZeroPeriod) differences.sort(compareMixedZeroClockReport);
   if (gateOnZeroSide) conditionExhaustions.sort(compareMixedZeroClockReport);
+  if (nativeGlitch && !bothOrdered) {
+    for (const row of differences) {
+      if (row.changeOrders) {
+        const { reference, candidate } = row.changeOrders;
+        row.changeOrders = orderedHistory.reference && reference !== undefined ? { reference } :
+          orderedHistory.candidate && candidate !== undefined ? { candidate } : undefined;
+      }
+      if (row.orderedChanges) {
+        const reference = orderedHistory.reference ? row.orderedChanges.reference : [];
+        const candidate = orderedHistory.candidate ? row.orderedChanges.candidate : [];
+        row.orderedChanges = reference.length || candidate.length ? { reference, candidate } : undefined;
+      }
+    }
+  }
   const ranges = windows.map(({ index, start, end, sampleClocks, firstCycle, lastCycle, candidateFirst }) => ({
     index,
     reference: { startFs: String(start), endFs: String(end) },
@@ -11141,7 +11161,9 @@ async function* planWaveformGroup(
     } : null,
     windows: options.timeWindows ? ranges : undefined,
     reason: !ranges.length ? "noOverlap" : undefined,
-    digitalSampling: clocks ? "cycle" : ordered || orderedStrobes ? "ordered" : "stable",
+    digitalSampling: clocks ? "cycle" : (ordered || orderedStrobes) && (orderedHistory.reference || orderedHistory.candidate)
+      ? "ordered" : "stable",
+    ...(nativeGlitch && !bothOrdered && { orderedHistory }),
     alignment: {
       rule: options.alignment,
       mode: clocks ? "cycle" : "time",
@@ -11178,8 +11200,9 @@ async function finishWaveformGroup(plan: ReturnType<typeof planWaveformGroup>, o
 }
 
 type GroupResult = Awaited<ReturnType<typeof finishWaveformGroup>>;
-type ComparisonOutput = Omit<GroupResult, "digitalSampling"> & {
+type ComparisonOutput = Omit<GroupResult, "digitalSampling" | "orderedHistory"> & {
   digitalSampling: GroupResult["digitalSampling"] | "mixed";
+  orderedHistory?: GroupResult["orderedHistory"];
   ruleDiagnostics?: {
     code: "101";
     line?: number;
@@ -11188,7 +11211,9 @@ type ComparisonOutput = Omit<GroupResult, "digitalSampling"> & {
     text: string;
   }[];
   groups?: (Pick<GroupResult, "range" | "candidateRange" | "windows" | "alignment" |
-    "options" | "digitalSampling"> & { firstPair: number; pairCount: number; complete?: boolean })[];
+    "options" | "digitalSampling"> & {
+      firstPair: number; pairCount: number; complete?: boolean; orderedHistory?: GroupResult["orderedHistory"];
+    })[];
 };
 
 export async function compareWaveforms(
@@ -11440,7 +11465,7 @@ export async function compareWaveforms(
       for (let pair = 0; pair < partial.pairs.length; pair++) reverseExhaustionGroups.set(firstPair + pair, firstPair);
     groups.push({ firstPair, pairCount: partial.pairs.length, complete: partial.complete, range: partial.range,
       candidateRange: partial.candidateRange, windows: partial.windows, alignment: partial.alignment,
-      digitalSampling: partial.digitalSampling, options: partial.options });
+      digitalSampling: partial.digitalSampling, orderedHistory: partial.orderedHistory, options: partial.options });
     for (const row of partial.differences) differences.push({ ...row, pair: row.pair + firstPair });
     for (const row of partial.stabilityViolations)
       stabilityViolations.push({ ...row, pair: row.pair + firstPair });
@@ -11549,6 +11574,7 @@ export async function compareWaveforms(
     pairs, groups, options: appliedOptions, range, candidateRange, windows: undefined,
     reason: range ? undefined : "noOverlap", alignment,
     digitalSampling: groups.every(group => group.digitalSampling === firstSampling) ? firstSampling : "mixed",
+    orderedHistory: groups.find(group => group.orderedHistory)?.orderedHistory,
     differences, stabilityViolations, conditionExhaustions, firstDifference: differences[0] ?? null, issues, mappingIssues,
     omittedMappingIssues, truncated, complete: complete && !truncated,
   };

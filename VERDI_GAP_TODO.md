@@ -11134,7 +11134,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **有序模式的门控时钟交接。** 开启 `-glitch T` 时，同样保留不等保持宽度、跨选区的游标状态及 533 耗尽。配对的恢复沿读取该 tick 的第一条有序变化，报告保留实际变化序号。共同保持窗、门控重开点和末沿分别沿用原版的零宽、保持宽度与负宽度报告行为。
 - [x] **VCS、Verdi nCompare 和 VS Code 验收。** 用 `+fsdb+delta` 录制 11 个同 tick 脉冲，81 条规则的 510 和 530–533 记录在 SDK 与独立 FSDB 后端均逐条匹配。Stable 模式复验 162 条双选区规则及 180 条单选区规则。桌面显示待测侧 `terminal_pulse` 的第 1 次变化，点击 13 ns 至 11.6 ns 的负宽度记录后，两侧游标均跳到 13 ns。证据位于 `/tmp/ww-ordered-reopen-1322.kFcJWQ` 的 `pulses/comparison.jsonl`、`independent/comparison.jsonl` 和 `pulses/desktop-ordered-evidence.json`。
 - [x] **集中回归。** 构建、类型检查和空白检查通过。Node 361 项通过、0 项失败、737 项按夹具配置跳过。
-- [ ] **录波能力差异。** 108 条规则另用仅保留槽末值的 FSDB 对照。原版接受 `-glitch T` 并生成报告。Workbench 在两侧录波缺少有序事件历史时报告能力缺口。该样本无法验证同 tick 的波形事件顺序。
+- [x] **仅保留槽末值的录波兼容。** 原有 108 条规则已在批次 1323 复验通过。
+
+### 长期对齐批次 1323
+
+- [x] **按两侧录波能力比较。** nCompare 的 `-glitch T` 规则比较每侧实际录到的事件。只有一侧有序时，该侧毛刺和变化序号仍可定位。两侧均只有槽末值时，按已有槽末值比较。Workbench 结果、原版报告视图和文本导出标明每侧的数据类型。
+- [x] **VCS、Verdi nCompare 和 VS Code 验收。** 76 条规则覆盖两侧录波类型的四种组合、普通时间比较和门控时钟选区交接。Verdi SDK 与独立 FSDB 后端的 510 和 530–533 记录均与原版逐条匹配。原有 108 条槽末录波规则和 81 条有序规则全部复验通过。VS Code 显示基准侧为槽末值、待测侧为有序事件。点击待测侧 `terminal_pulse` 的第 1 次变化后，两侧游标均跳到 13 ns。证据位于 `/tmp/ww-mixed-glitch-1323.cuOgWZ` 的各组 `comparison.jsonl`、`input-capabilities.jsonl` 和 `desktop-mixed-evidence.json`。
+- [x] **集中回归。** 修复回归中发现的无元数据分页读者兼容问题，复跑通过。构建、类型检查和空白检查通过。Node 361 项通过、0 项失败、737 项按夹具配置跳过，见 `regression-verified.log`。
 
 ### 长期对齐批次 1233
 

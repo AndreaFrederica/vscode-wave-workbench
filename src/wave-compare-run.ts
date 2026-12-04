@@ -289,16 +289,17 @@ export function createComparisonRunner(
 
   async function enrichNativeReport(result: ComparisonResult, signal: AbortSignal): Promise<ComparisonResult> {
     await inspectNativeOutOfWindowValues(result, signal);
+    if (!result.groups?.some(group => group.digitalSampling === "ordered")) return result;
     const rows = result.differences.filter(row => row.nativeCode === 510 &&
       result.groups?.[row.pair]?.digitalSampling === "ordered");
-    if (!rows.length) return result;
     const readers = createReaders(signal);
     const sides = ["reference", "candidate"] as const;
     try {
       const evidence = await Promise.allSettled(sides.map(async side => {
         const input = result[side];
         const source = await readers.open(input.path);
-        if (!source.meta.supportsOrderedHistory) throw Error("The waveform reader has no ordered history.");
+        if (!source.meta.supportsOrderedHistory) return { ordered: false, rows: [] };
+        if (!rows.length) return { ordered: true, rows: [] };
         const scale = femtosecondsPerTick(source.meta.scale);
         if (scale !== femtosecondsPerTick(input.scale)) throw Error("The waveform time unit differs from the report.");
         const descriptors = new Map<string, ReturnType<typeof findComparisonSignal>>();
@@ -332,12 +333,19 @@ export function createComparisonRunner(
           }
           output.push(match);
         }
-        return output;
+        return { ordered: true, rows: output };
       }));
       signal.throwIfAborted();
+      const [reference, candidate] = evidence;
+      if (reference.status === "fulfilled" && candidate.status === "fulfilled" &&
+          (!reference.value.ordered || !candidate.value.ordered)) {
+        result.orderedHistory = { reference: reference.value.ordered, candidate: candidate.value.ordered };
+      }
       const matchAt = (side: number, index: number): NativeChangeEvidence => {
         const outcome = evidence[side];
-        return outcome.status === "fulfilled" ? outcome.value[index] : { status: "unavailable", reason: String(outcome.reason) };
+        return outcome.status === "fulfilled" ? outcome.value.rows[index] ??
+          { status: "unavailable", reason: "The waveform reader has no ordered history." } :
+          { status: "unavailable", reason: String(outcome.reason) };
       };
       for (const [index, row] of rows.entries()) {
         const reference = matchAt(0, index);
@@ -1229,6 +1237,9 @@ export function comparisonReport(result: ComparisonResult) {
     "Result " + (failed ? "failed" : result.complete ? "complete" : "partial"),
     "Alignment " + JSON.stringify(result.alignment),
     "Digital sampling " + result.digitalSampling,
+    ...(result.orderedHistory ? ["Recording history · reference " +
+      (result.orderedHistory.reference ? "ordered events" : "slot-end values") + " · candidate " +
+      (result.orderedHistory.candidate ? "ordered events" : "slot-end values")] : []),
     "Comparison options " + JSON.stringify(result.options),
     ...(result.groups?.map((group, index) =>
       "Group " + (index + 1) + " " + JSON.stringify(group)) ?? []),
