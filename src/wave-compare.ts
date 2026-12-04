@@ -7444,24 +7444,34 @@ async function* planWaveformGroup(
           BigInt(rule.holdFs ?? "0") > 0n && BigInt(rule.sampleFs ?? "0") === 0n);
       let retainedCommonApertures: TimeWindow[] | undefined;
       let retainedClockClose: { side: 0 | 1; lastSample: bigint; lastAperture: TimeWindow } | undefined;
+      let retainedTerminalClock: { stop: bigint; earlierClose?: bigint } | undefined;
       if (nativePairLimit !== undefined && !orderedStrobes && offset === 0n && referenceScale === candidateScale &&
           filteredSide === undefined && matchingPoints && singleEnable &&
           "clock" in rules[0] && "clock" in rules[1] &&
           BigInt(rules[0].setupFs ?? "0") === 0n && BigInt(rules[1].setupFs ?? "0") === 0n &&
-          BigInt(rules[0].holdFs ?? "0") > 0n && rules[0].holdFs === rules[1].holdFs &&
+          BigInt(rules[0].holdFs ?? "0") > 0n && BigInt(rules[1].holdFs ?? "0") > 0n &&
           sampleDelays.every(delay => delay === 0n)) {
         const shorterSide = left.enabled.length < right.enabled.length ? 0 : 1;
         const shorter = shorterSide === 0 ? left : right;
         const longer = shorterSide === 0 ? right : left;
         const leading = longer.enabled.length - shorter.enabled.length;
-        if (conditions.every(gates => gates[0].end === end) && leading > 0 &&
+        const terminalEdge = left.points.at(-1) === end && enable.traces.every(trace => trace.at(-1)?.active);
+        const suffix = conditions.every(gates => gates[0].end === end) && leading > 0 &&
             shorter.enabled.length > 0 && sharedIntervals.length === shorter.enabled.length &&
-            shorter.enabled.every((point, index) => point === longer.enabled[index + leading])) {
+            shorter.enabled.every((point, index) => point === longer.enabled[index + leading]);
+        if (suffix && terminalEdge && (leading === 1 || shorterSide === 0 && leading === 2 && sharedIntervals.length === 1)) {
+          retainedCommonApertures = sharedIntervals;
+          clippedClockExhaustion = strobeExhaustion(shorterSide, end, end);
+          if (shorterSide === 0) {
+            const earlierClose = leading === 2 ? longer.clockIntervals.get(longer.enabled[1])?.end : undefined;
+            retainedTerminalClock = { stop: earlierClose === undefined ? end : sharedIntervals[0].end, earlierClose };
+          }
+        } else if (suffix && rules[0].holdFs === rules[1].holdFs) {
           // The golden cursor advances through the secondary's prefix before
           // comparing shared apertures. A secondary prefix can exhaust the golden cursor.
           retainedCommonApertures = shorterSide === 0 ? [] : sharedIntervals.slice(0, Math.max(0, sharedIntervals.length - leading));
           clippedClockExhaustion = strobeExhaustion(shorterSide, shorter.enabled.at(-1)!, end);
-        } else if (conditions.every(gates => gates[0].end === end) && sameEnabledPoints && left.enabled.length > 0 &&
+        } else if (rules[0].holdFs === rules[1].holdFs && conditions.every(gates => gates[0].end === end) && sameEnabledPoints && left.enabled.length > 0 &&
             conditions[1][0].start === start) {
           const [goldenOpening, secondaryOpening] = await Promise.all(conditions.map(([gate], side) =>
             gate.start === start ? enable.openingBeforeSelection[side]() : gate.start));
@@ -7471,7 +7481,7 @@ async function* planWaveformGroup(
             retainedCommonApertures = [];
             clippedClockExhaustion = strobeExhaustion(0, left.enabled.at(-1)!, end);
           }
-        } else if (conditions[0][0].end !== conditions[1][0].end) {
+        } else if (rules[0].holdFs === rules[1].holdFs && conditions[0][0].end !== conditions[1][0].end) {
           const side = conditions[0][0].end < conditions[1][0].end ? 0 : 1;
           const stopped = side === 0 ? left : right;
           const peer = side === 0 ? right : left;
@@ -7684,7 +7694,7 @@ async function* planWaveformGroup(
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
         sharedEnables, clockComparisonWindows, synchronizedAperture, clockReplayWindows, independentlyGatedApertures,
-        retainedCommonApertures, retainedClockClose,
+        retainedCommonApertures, retainedClockClose, retainedTerminalClock,
         delayedPointReports, apertureFallback, clippedClockExhaustion, apertureOffset,
         earlierShiftedOpening, shiftedBoundary, apertureStart,
         exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
@@ -10555,6 +10565,7 @@ async function* planWaveformGroup(
               nativePairLimit !== undefined && !options.trigger && options.condition !== undefined && !enable?.exhausted,
               clockComparisonWindows && strobe?.synchronizedAperture?.setup ? strobe.synchronizedAperture : undefined);
           const retainedClose = strobe?.retainedClockClose;
+          const retainedTerminal = strobe?.retainedTerminalClock;
           let terminalMismatch = false;
           try {
             for (;;) {
@@ -10565,6 +10576,8 @@ async function* planWaveformGroup(
               }
               const row = entry.value;
               if (retainedClose && BigInt(row.endFsExclusive) === retainedClose.lastAperture.end) terminalMismatch = true;
+              if (retainedTerminal?.earlierClose !== undefined)
+                row.endFsExclusive = row.candidateEndFsExclusive = String(retainedTerminal.earlierClose);
               if (projectedClockWindows) {
                 const referenceReportScale = max(referenceScale, candidateScale);
                 const referenceTime = floorToTick(BigInt(row.startFs), referenceReportScale);
@@ -10591,6 +10604,22 @@ async function* planWaveformGroup(
               const { side, lastSample, lastAperture } = retainedClose;
               conditionExhaustions.push({ pair, ...windowIdentity,
                 ...strobeExhaustion(side, terminalMismatch ? lastAperture.start : lastSample, end) });
+            }
+            if (retainedTerminal && !truncated) {
+              const tick = end / referenceScale;
+              const samples = [sampledValues(reference, leftSignal, [tick], 0, 0, operation, true),
+                sampledValues(candidate, rightSignal, [tick], 0, 0, operation, true)];
+              try {
+                const [a, b] = (await Promise.all(samples.map(sample => sample.next()))).map(item => item.value);
+                if (a?.value !== undefined && b?.value !== undefined && (a.changed || b.changed) && !sameValue(a.value, b.value, options)) {
+                  if (differences.length >= maxDifferences) truncated = true;
+                  else differences.push({ pair, ...windowIdentity, startFs: String(end), endFsExclusive: String(retainedTerminal.stop),
+                    candidateStartFs: String(end), candidateEndFsExclusive: String(retainedTerminal.stop),
+                    referenceTick: String(tick), candidateTick: String(tick), referenceValue: a.value, candidateValue: b.value });
+                }
+              } finally {
+                await Promise.all(samples.map(sample => sample.return(undefined)));
+              }
             }
           } catch (error) {
             operation.throwIfAborted();
