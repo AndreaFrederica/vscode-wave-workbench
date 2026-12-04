@@ -7444,14 +7444,32 @@ async function* planWaveformGroup(
           BigInt(rule.holdFs ?? "0") > 0n && BigInt(rule.sampleFs ?? "0") === 0n);
       let retainedCommonApertures: TimeWindow[] | undefined;
       let retainedClockClose: { side: 0 | 1; lastSample: bigint; lastAperture: TimeWindow } | undefined;
+      let clockGapExhaustion: { side: 0 | 1; aperture: TimeWindow; close: bigint; reopen: bigint; referenceHoldEnd: bigint } | undefined;
       let retainedTerminalClock: { stop: bigint; earlierClose?: bigint } | undefined;
       let retainedClockOpeningOnly = false;
-      if (nativePairLimit !== undefined && !orderedStrobes && offset === 0n && referenceScale === candidateScale &&
-          filteredSide === undefined && matchingPoints && singleEnable &&
-          "clock" in rules[0] && "clock" in rules[1] &&
-          BigInt(rules[0].setupFs ?? "0") === 0n && BigInt(rules[1].setupFs ?? "0") === 0n &&
-          BigInt(rules[0].holdFs ?? "0") > 0n && BigInt(rules[1].holdFs ?? "0") > 0n &&
-          sampleDelays.every(delay => delay === 0n)) {
+      const stableClockHolds = nativePairLimit !== undefined && !orderedStrobes && offset === 0n &&
+        referenceScale === candidateScale && filteredSide === undefined && matchingPoints &&
+        rules.every(rule => "clock" in rule && BigInt(rule.setupFs ?? "0") === 0n &&
+          BigInt(rule.holdFs ?? "0") > 0n && BigInt(rule.sampleFs ?? "0") === 0n);
+      if (stableClockHolds && conditions.every(gates => gates.length > 0) && sharedIntervals.length === 1) {
+        const [aperture] = sharedIntervals;
+        const close = conditions[0][0].end;
+        const leftStayedClosed = conditions[0].length === 1 && conditions[1].length === 2;
+        const rightStayedClosed = conditions[1].length === 1 && conditions[0].length === 2;
+        if ((leftStayedClosed || rightStayedClosed) && conditions[1][0].end === close) {
+          const side = leftStayedClosed ? 0 : 1;
+          const [closed, reopened] = leftStayedClosed ? [left, right] : [right, left];
+          const extra = reopened.enabled[1];
+          const referenceHoldEnd = left.clockIntervals.get(aperture.start)?.end;
+          if (closed.enabled.length === 1 && reopened.enabled.length === 2 &&
+              closed.enabled[0] === aperture.start && reopened.enabled[0] === aperture.start &&
+              aperture.end < close && extra >= conditions[1 - side][1].start && referenceHoldEnd !== undefined) {
+            retainedCommonApertures = sharedIntervals;
+            clockGapExhaustion = { side, aperture, close, reopen: extra, referenceHoldEnd };
+          }
+        }
+      }
+      if (stableClockHolds && singleEnable && "clock" in rules[0] && "clock" in rules[1]) {
         const shorterSide = left.enabled.length < right.enabled.length ? 0 : 1;
         const shorter = shorterSide === 0 ? left : right;
         const longer = shorterSide === 0 ? right : left;
@@ -7705,7 +7723,7 @@ async function* planWaveformGroup(
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
         sharedEnables, clockComparisonWindows, synchronizedAperture, clockReplayWindows, independentlyGatedApertures,
-        retainedCommonApertures, retainedClockClose, retainedTerminalClock, retainedClockOpeningOnly,
+        retainedCommonApertures, retainedClockClose, retainedTerminalClock, retainedClockOpeningOnly, clockGapExhaustion,
         delayedPointReports, apertureFallback, clippedClockExhaustion, apertureOffset,
         earlierShiftedOpening, shiftedBoundary, apertureStart,
         exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
@@ -10581,7 +10599,9 @@ async function* planWaveformGroup(
               clockComparisonWindows && strobe?.synchronizedAperture?.setup ? strobe.synchronizedAperture : undefined);
           const retainedClose = strobe?.retainedClockClose;
           const retainedTerminal = strobe?.retainedTerminalClock;
+          const gapExhaustion = strobe?.clockGapExhaustion;
           let terminalMismatch = false;
+          let apertureRow: ComparisonDifference | undefined;
           try {
             for (;;) {
               const entry = await edges.next();
@@ -10605,9 +10625,12 @@ async function* planWaveformGroup(
                 row.candidateEndFsExclusive = String(candidateEnd);
                 row.candidateTick = String(candidateTime / candidateScale);
               }
-              differences.push({ pair, ...windowIdentity, ...row, ...(stableSharedAperture &&
+              const difference = { pair, ...windowIdentity, ...row, ...(stableSharedAperture &&
                 row.startFs === row.candidateStartFs && { referenceSampleFs: row.startFs, candidateSampleFs: row.startFs,
-                  ...(apertureCycles?.has(row.startFs) && { cycle: apertureCycles.get(row.startFs) }) }) });
+                  ...(apertureCycles?.has(row.startFs) && { cycle: apertureCycles.get(row.startFs) }) }) };
+              differences.push(difference);
+              if (gapExhaustion && BigInt(row.startFs) === gapExhaustion.aperture.start &&
+                  BigInt(row.endFsExclusive) === gapExhaustion.aperture.end) apertureRow = difference;
               if (differences.length > maxDifferences) {
                 differences.sort(compareDifferences);
                 const latest = differences.pop()!;
@@ -10619,6 +10642,22 @@ async function* planWaveformGroup(
               const { side, lastSample, lastAperture } = retainedClose;
               conditionExhaustions.push({ pair, ...windowIdentity,
                 ...strobeExhaustion(side, terminalMismatch ? lastAperture.start : lastSample, end) });
+            }
+            if (gapExhaustion && !truncated) {
+              const { side, aperture, close, reopen, referenceHoldEnd } = gapExhaustion;
+              const [referenceNext, candidateNext] = await Promise.all([
+                nextRecordedChange(reference, leftSignal, aperture.end - referenceScale, referenceScale, operation),
+                nextRecordedChange(candidate, rightSignal, aperture.end - candidateScale, candidateScale, operation),
+              ]);
+              const held = apertureRow && referenceNext === undefined && candidateNext === undefined;
+              const anchor = side === 1 ? candidateNext ?? (held ? reopen : aperture.start) :
+                referenceNext !== undefined && referenceNext <= end ? referenceNext : held ? reopen : aperture.start;
+              if (apertureRow && referenceNext === undefined) {
+                const stop = held || side === 1 && candidateNext !== undefined && candidateNext > end ? close :
+                  side === 0 && candidateNext !== undefined && candidateNext > end ? referenceHoldEnd : aperture.end;
+                apertureRow.endFsExclusive = apertureRow.candidateEndFsExclusive = String(stop);
+              }
+              conditionExhaustions.push({ pair, ...windowIdentity, ...strobeExhaustion(side, anchor, end) });
             }
             if (retainedTerminal && !truncated) {
               const tick = end / referenceScale;
@@ -10646,6 +10685,7 @@ async function* planWaveformGroup(
             conditionExhaustions.push({ ...enable.exhausted, pair, ...windowIdentity });
             break;
           }
+          if (gapExhaustion) break;
           continue;
         }
         let active: ComparisonDifference | undefined;
