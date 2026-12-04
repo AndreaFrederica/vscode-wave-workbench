@@ -8,6 +8,8 @@ import {
   type NativeChangeEvidence,
 } from "./wave-compare";
 
+import { readVhdlAggregateTick } from "./wave-aggregate-events";
+
 export async function recordedChangeMatches(
   source: CompareSource,
   descriptor: Awaited<ReturnType<typeof findComparisonSignal>>,
@@ -18,6 +20,15 @@ export async function recordedChangeMatches(
   const expected = value.toLowerCase();
   if (!descriptor.supported || descriptor.real || !/^[01xz]+$/.test(expected) || expected.length !== descriptor.width)
     return { status: "unavailable", reason: "The report value is not a full digital value for the waveform signal." };
+  if (descriptor.vhdlAggregate && descriptor.members) {
+    const samples = await readVhdlAggregateTick(source, descriptor.members, tick, operation, true);
+    const orders = [];
+    for (const sample of samples)
+      if (sample.compared === expected) orders.push(sample.order);
+    if (orders.length > 1) return { status: "ambiguous", orders };
+    if (orders.length === 1) return { status: "matched", order: orders[0] };
+    return { status: "valueNotRecorded" };
+  }
   let previous: string | undefined;
   let order = 0;
   let seen = false;

@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { findVhdlComparisonAggregate, vhdlAggregateShape, vhdlAggregateValue } from "./wave-compare-array";
-import { femtosecondsPerTick, sameValue, type CompareSource, type ComparisonDifference } from "./wave-compare";
+import { readVhdlAggregateTick } from "./wave-aggregate-events";
+import { femtosecondsPerTick, firstDifferentIntermediate, sameValue, type CompareSource, type ComparisonDifference } from "./wave-compare";
 import { comparisonSettingsFor, nativeReportNeedsSample, type ComparisonResult } from "./wave-compare-run";
 
 const sides = ["reference", "candidate"] as const;
 type Side = (typeof sides)[number];
+type MemberSample = {
+  signal: string;
+  tick: string;
+  recorded: string;
+  compared: string;
+  orderAtTick?: number;
+  traceOrderAtTick?: number;
+  aggregateSequence?: number;
+};
 
 export async function vhdlAggregateTraceMembers(
   result: ComparisonResult,
@@ -24,9 +34,11 @@ export async function vhdlAggregateTraceMembers(
   if (!reference || !candidate || vhdlAggregateShape(reference) !== vhdlAggregateShape(candidate))
     throw Error("The two recordings do not describe the same VHDL aggregate shape.");
   const settings = comparisonSettingsFor(result, difference.pair);
-  if (settings.digitalSampling === "ordered" || difference.orderedChanges || difference.changeOrders ||
-      difference.nativeChangeEvidence)
-    throw Error("VHDL aggregate trace requires stable samples. Ordered member changes need individual event evidence.");
+  const nativeOrdered = difference.nativeChangeEvidence !== undefined;
+  const intermediate = !difference.changeOrders && difference.orderedChanges
+    ? firstDifferentIntermediate(difference.orderedChanges.reference, difference.orderedChanges.candidate,
+      difference.referenceValue, difference.candidateValue, settings.options)
+    : undefined;
   if (difference.nativeOutOfWindowValues?.length ||
       nativeReportNeedsSample(result, difference.pair) &&
       (difference.referenceSampleFs === undefined || difference.candidateSampleFs === undefined))
@@ -43,12 +55,37 @@ export async function vhdlAggregateTraceMembers(
     if (tick < BigInt(meta.start) || tick > BigInt(meta.end))
       throw Error("The " + side + " aggregate sample lies outside the recording.");
     const { members } = aggregates[side];
-    const samples: { signal: string; tick: string; recorded: string; compared: string }[] = [];
+    if (members.some(member => !member.vhdlStdLogic))
+      throw Error("VHDL aggregate trace requires recorded std_logic members.");
+    const memberName = (index: number) => [members[index].scope, members[index].name].filter(Boolean).join(".");
+    const changes = difference.orderedChanges?.[side];
+    const intermediateValue = intermediate === undefined ? undefined : changes?.[intermediate];
+    const reported = (intermediateValue ?? (side === "reference" ? difference.referenceValue : difference.candidateValue)).toLowerCase();
+    const order = difference.changeOrders?.[side] ?? (intermediateValue !== undefined ? intermediate! + 1 : undefined);
+    if (nativeOrdered && order === undefined) {
+      const evidence = difference.nativeChangeEvidence![side];
+      const reason = evidence.status === "ambiguous" ? "Choose a " + side + " aggregate change (" + evidence.orders.join(", ") + ")."
+        : evidence.status === "unavailable" ? evidence.reason : "The reported " + side + " aggregate change is unavailable.";
+      throw Error(reason);
+    }
+    if (order !== undefined) {
+      const events = await readVhdlAggregateTick(sources[side], members, tick, operation, nativeOrdered);
+      for (const event of events) {
+        if (event.order !== order) continue;
+        if (event.compared !== reported) break;
+        return event.memberValues().map(({ value, order, traceOrder }, index): MemberSample => ({
+          signal: memberName(index), tick: String(tick), recorded: value, compared: vhdlAggregateValue(value),
+          orderAtTick: order,
+          ...(traceOrder !== undefined && { traceOrderAtTick: traceOrder }),
+          ...(event.sequence !== undefined && { aggregateSequence: event.sequence }),
+        }));
+      }
+      throw Error("The " + side + " aggregate change does not reconstruct the reported value.");
+    }
+    const samples: MemberSample[] = [];
     for (let offset = 0; offset < members.length; offset += 64) {
       operation.throwIfAborted();
       const batch = members.slice(offset, offset + 64);
-      if (batch.some(member => !member.vhdlStdLogic))
-        throw Error("VHDL aggregate trace requires recorded std_logic members.");
       const blocks = await backend.request("query", {
         signals: [...new Set(batch.map(member => member.id))],
         start: String(tick), end: String(tick), sampleOnly: true, rawLogic: true,
@@ -63,8 +100,7 @@ export async function vhdlAggregateTraceMembers(
         samples.push({ signal, tick: String(tick), recorded: value, compared: vhdlAggregateValue(value) });
       }
     }
-    const reported = side === "reference" ? difference.referenceValue : difference.candidateValue;
-    if (samples.map(sample => sample.compared).join("") !== reported.toLowerCase())
+    if (samples.map(sample => sample.compared).join("") !== reported)
       throw Error("The " + side + " aggregate member values do not reconstruct the reported value.");
     return samples;
   }));

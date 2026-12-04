@@ -1074,16 +1074,31 @@ export function registerWaveComparison(
             if (/fsdb/i.test(view.meta.backend) && await findVhdlComparisonAggregate(view.backend, path)) {
               const other = await open(side ? 0 : 1);
               if (!other) return;
-              const members = await vhdlAggregateTraceMembers(result, entry, {
+              const changeOrders = { ...entry.changeOrders };
+              for (const selectionSide of ["reference", "candidate"] as const) {
+                if (entry.nativeChangeEvidence?.[selectionSide]?.status !== "ambiguous") continue;
+                const choice = await pickChange(entry, selectionSide);
+                if (!choice || controller.signal.aborted) return;
+                changeOrders[selectionSide] = choice.order;
+              }
+              const seed = Object.keys(changeOrders).length ? { ...entry, changeOrders } : entry;
+              const members = await vhdlAggregateTraceMembers(result, seed, {
                 reference: side ? other : view, candidate: side ? view : other,
               }, controller.signal);
               const selected = await code.window.showQuickPick((members ?? []).map(member => ({
                 label: member[sideName].signal,
                 description: member[sideName].recorded,
                 tick: member[sideName].tick,
+                order: member[sideName].traceOrderAtTick,
+                recordedOrder: member[sideName].orderAtTick,
               })), { title: "选择要追踪的差异成员" });
-              if (!selected || !view.kdb && !(await view.attachKdb())) return;
-              await trace.showSignalTrace(view, selected.label, "context", selected.tick);
+              if (!selected) return;
+              if (selected.recordedOrder && selected.order === undefined)
+                throw Error("该成员的录波变化在四态 RTL 追踪中没有对应的跳变。");
+              if (!view.kdb && !(await view.attachKdb())) return;
+              const tick = selected.order === 0 && BigInt(selected.tick) > BigInt(view.meta.start)
+                ? String(BigInt(selected.tick) - 1n) : selected.tick;
+              await trace.showSignalTrace(view, selected.label, "context", tick, undefined, selected.order || undefined);
               return;
             }
             let changeOrder = entry.changeOrders?.[sideName];

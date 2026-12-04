@@ -535,6 +535,7 @@ export async function traceComparisonDivergence(
       }
       const traces = [];
       for (const [index, signal] of retained.entries()) {
+        const memberSample = aggregateMembers?.[index]?.[side];
         const orderAtTick = projectedOrders?.[index];
         if (orderAtTick !== undefined) {
           projectedTransitions.push({ side, signal, orderAtTick });
@@ -542,10 +543,13 @@ export async function traceComparisonDivergence(
         }
         try {
           operation.throwIfAborted();
-          const at = BigInt(aggregateMembers?.[index]?.[side].tick ?? tick);
-          const traceTick = changeOrder === 0 && at > floor ? at - 1n : at;
+          const at = BigInt(memberSample?.tick ?? tick);
+          const memberOrder = memberSample ? memberSample.traceOrderAtTick : changeOrder;
+          if (memberSample?.orderAtTick && memberOrder === undefined)
+            throw Error("The recorded member change has no four-state RTL transition.");
+          const traceTick = memberOrder === 0 && at > floor ? at - 1n : at;
           let traceStart = lower < floor ? floor : lower > traceTick ? traceTick : lower;
-          if (seedSampleSource === "verifiedSample" && options.startFs === undefined && changeOrder === 0 && traceStart > floor) {
+          if (seedSampleSource === "verifiedSample" && options.startFs === undefined && memberOrder === 0 && traceStart > floor) {
             // Recover the held seed's provenance even when its last change
             // precedes the selected comparison window or shifted run start.
             // The comparison and ranking still use historyStart.
@@ -560,7 +564,7 @@ export async function traceComparisonDivergence(
               signal,
               tick: String(traceTick),
               historyStart: String(traceStart),
-              changeOrder: selection.bits ? orderAtTick : changeOrder || undefined,
+              changeOrder: memberSample ? memberOrder || undefined : selection.bits ? orderAtTick : changeOrder || undefined,
               maxDepth: options.maxDepth ?? 8,
               maxSignals: 512,
               maxAssignments: 1024,

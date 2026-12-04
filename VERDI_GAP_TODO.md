@@ -10940,7 +10940,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **从整对象差异追踪叶成员。** 按比较报告的双侧取样时刻读取 FSDB 叶成员，用录波声明顺序重建报告值。确认报告值后，按原比较规则筛出发生差异的成员，并保留双侧路径、时刻和原始九态值。双侧追踪使用这些成员作为入口。
 - [x] **原版报告与桌面验收。** 从 VCS MX 和 Verdi nCompare 的记录数组报告发起追踪。SDK 与独立 FSDB 后端在 6 ns 均识别出 3 个差异成员，排除第 4 个成员。实际 VS Code 选择其中一个成员后，双侧波形均只添加所选成员并定位到 6 ns。无 KDB 的 headless 实测返回相同的 3 个成员，并报告缺少上游追踪所需的设计数据库。证据见 `/tmp/ww-ncompare-vhdl-1294.ryyyKi` 的 `backend-trace-evidence.json`、`desktop-evidence.json` 和 `headless-trace-evidence.json`。
 - [x] **集中回归。** 构建和类型检查通过。Node 356 项通过、0 项失败、737 项按夹具配置跳过。日志见同目录的 `regression-final.log`。
-- [ ] **剩余范围。** 整对象同 tick 事件仍缺少可核验的逐成员顺序证据。VHDL 叶成员的 KDB 上游追踪仍待验收。
+- [ ] **剩余范围。** 整对象同 tick 事件证据和 KDB 探查见批次 1295。
+
+### 长期对齐批次 1295
+
+- [x] **同 tick 整记录差异追踪。** 原版 nCompare 报告的整对象值可用 FSDB 事件序号和叶成员历史还原。跨成员顺序缺少证据时报告缺口。一个报告值有多个可核验事件时，VS Code 和 MCP 均可指定匹配位置。Workbench 自算结果按比较时的逐成员变化序号重放。追踪入口使用叶成员的四态变化序号，四态值未变时保留录波证据并报告追踪缺口。
+- [x] **真实 VCS MX、Verdi 与 VS Code 验收。** 两种 FSDB 后端读取到相同的 5 ns 叶成员事件及序号。Verdi nCompare 在该 tick 报出整记录值 `001` 和 `111`。MCP 核对 `001` 的两次匹配，FSDB 序号为 4 和 6，分别对应 `TAG` 第 1 和第 3 次变化。`111` 的匹配包含 `DATA[0:1]` 和 `TAG`。VS Code 选择第二次匹配后，双侧都显示 `TAG`，游标为 5 ns。证据位于 `/tmp/ww-ncompare-vhdl-1295.xLeNsi`，含 `order.nce`、`ordered-trace-*.json` 和 `desktop-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 357 项通过、0 项失败、737 项按夹具配置跳过，包含两种后端的同刻毛刺、OpenTitan/Nova TL-UL 和 OpenTitan 跨工作树归类。日志见同目录的 `regression.log`。
+- [ ] **KDB 上游追踪。** 用 `-kdb` 分析并展开批次 1294 的真实 VCS MX 夹具。附加 KDB 成功，Verdi NPI 可定位 `logic_tb.dut.RECS` 的 VHDL 声明，当前桥接用 FSDB 叶路径查找三种成员时未匹配到对象。实测 `RECS(3).TAG` 返回的是整个数组声明，逐叶驱动源仍需验证。证据见 `/tmp/ww-ncompare-vhdl-1294.ryyyKi/kdb-full` 的 `kdb-objects.json` 和 `headless-kdb-trace.json`。
 
 ### 长期对齐批次 1233
 
