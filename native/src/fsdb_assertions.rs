@@ -71,6 +71,25 @@ struct Recording {
     returned_records: Vec<u64>,
 }
 
+struct AssertionIndexBuilder {
+    limit: usize,
+    bytes: usize,
+    records: Vec<(u64, Value)>,
+    overflow: bool,
+}
+
+impl AssertionIndexBuilder {
+    fn collect(&mut self, record: u64, bytes: usize, row: impl FnOnce() -> Value) {
+        if self.records.len() == self.limit || self.bytes + bytes > 2 * 1024 * 1024 {
+            self.records.clear();
+            self.overflow = true;
+        } else {
+            self.bytes += bytes;
+            self.records.push((record, row()));
+        }
+    }
+}
+
 fn text(pointer: *const c_char) -> String {
     unsafe { CStr::from_ptr(pointer).to_string_lossy().into_owned() }
 }
@@ -99,10 +118,26 @@ extern "C" fn record_attempt(
             return 1;
         }
     }
-    if let Some(window) = recording.window.as_ref() {
+    let row = || json!({
+        "path": text(path),
+        "status": text(result),
+        "start": start.to_string(),
+        "end": end.to_string(),
+    });
+    let mut building_index = false;
+    if let Some(window) = recording.window.as_mut() {
         if !window.paths.is_empty() &&
             !window.paths.iter().any(|name| unsafe { CStr::from_ptr(path) } == name.as_c_str()) {
             return 1;
+        }
+        if let Some(index) = window.index.as_mut().filter(|index| !index.overflow) {
+            let bytes = unsafe { CStr::from_ptr(path).count_bytes() + CStr::from_ptr(result).count_bytes() };
+            index.collect(recording.visited, bytes + 64, row);
+            building_index = !index.overflow;
+        }
+        // An index covers the property scope even if the returned window is already full.
+        if recording.truncated {
+            return i32::from(building_index);
         }
         if window.first.is_some() || window.last.is_some() {
             let Some(scale_fs) = recording.scale_fs else { return 0 };
@@ -118,14 +153,9 @@ extern "C" fn record_attempt(
     }
     if recording.events.len() == recording.limit {
         recording.truncated = true;
-        return 0;
+        return i32::from(building_index);
     }
-    recording.events.push(json!({
-        "path": text(path),
-        "status": text(result),
-        "start": start.to_string(),
-        "end": end.to_string(),
-    }));
+    recording.events.push(row());
     if recording.window.is_some() {
         recording.returned_records.push(recording.visited);
     }
@@ -165,12 +195,14 @@ pub struct AssertionWindowQuery {
     paths: Vec<String>,
     first_start_fs: Option<String>,
     last_start_fs: Option<String>,
+    index_limit: Option<usize>,
 }
 
 struct AssertionWindow {
     paths: Vec<CString>,
     first: Option<i128>,
     last: Option<i128>,
+    index: Option<AssertionIndexBuilder>,
 }
 
 impl TryFrom<AssertionWindowQuery> for AssertionWindow {
@@ -190,7 +222,10 @@ impl TryFrom<AssertionWindowQuery> for AssertionWindow {
         }
         let paths = query.paths.into_iter().map(CString::new).collect::<Result<Vec<_>, _>>()
             .map_err(|_| "Invalid assertion window path")?;
-        Ok(Self { paths, first, last })
+        let index = query.index_limit.map(|limit| AssertionIndexBuilder {
+            limit: limit.clamp(1, 4096), bytes: 0, records: Vec::new(), overflow: false,
+        });
+        Ok(Self { paths, first, last, index })
     }
 }
 
@@ -312,7 +347,7 @@ pub fn read(
         cursor.offset = next;
         *session = Some(cursor);
     }
-    Ok(json!({
+    let mut result = json!({
         "scale": recording.scale,
         "unreadable": unreadable,
         "truncated": recording.truncated,
@@ -325,7 +360,15 @@ pub fn read(
         "recordOffset": offset,
         "recordNumbers": (recording.requested_records.is_some() || recording.window.is_some()).then_some(recording.returned_records),
         "attempts": recording.events,
-    }))
+    });
+    if let Some(index) = recording.window.and_then(|window| window.index) {
+        if index.overflow {
+            result["assertionIndexOverflow"] = json!(true);
+        } else if complete != 0 && unreadable == 0 {
+            result["assertionIndex"] = json!(index.records);
+        }
+    }
+    Ok(result)
 }
 
 struct Transactions {

@@ -6135,6 +6135,51 @@ test("assertion windows preserve original record numbers and legacy truncation",
   await assert.rejects(read({ attempts: [other], windowApplied: true, recordNumbers: [11_004] }), /outside the requested window/);
 });
 
+test("assertion indexes apply inclusive windows in record order and follow FSDB replacement", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-assertion-index-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "assertions.fsdb");
+  await writeFile(filename, "first recording");
+  const attempt = (path, start, end) => ({ path, start, end, status: "failure" });
+  let attempts = [[51, attempt("dut.check", "6", "7")], [52, attempt("dut.check", "3", "4")],
+    [70, attempt("top.check", "3", "5")]];
+  const calls = [];
+  const backend = () => ({
+    request: async (_method, { assertionWindow, limit }) => {
+      calls.push(assertionWindow);
+      const rows = attempts.filter(([, row]) => assertionWindow.paths.includes(row.path) &&
+        (assertionWindow.firstStartFs === undefined || BigInt(row.start) * 1000000n >= BigInt(assertionWindow.firstStartFs)) &&
+        (assertionWindow.lastStartFs === undefined || BigInt(row.start) * 1000000n <= BigInt(assertionWindow.lastStartFs)));
+      return { scale: "1ns", finalized: true, unreadable: 0, visited: 70, windowApplied: true,
+        truncated: rows.length > limit, attempts: rows.slice(0, limit).map(row => row[1]),
+        recordNumbers: rows.slice(0, limit).map(row => row[0]), assertionIndex: attempts };
+    },
+    dispose() {},
+  });
+  const read = (firstStartFs, lastStartFs, limit = 1, paths = ["top.check", "dut.check"]) =>
+    readVerificationEvents(filename, { kind: "assertion", assertionWindow: { paths, firstStartFs, lastStartFs },
+      backend, limit }, operation());
+  const original = await read("3000000", "3000000");
+  assert.deepEqual(original.events.map(row => row.record), [52]);
+  assert.equal(original.coverage.complete, false);
+  const wider = await read("3000000", "6000000", 1, ["dut.check", "top.check"]);
+  assert.deepEqual(wider.events.map(row => row.record), [51]);
+  assert.equal(wider.coverage.assertionIndexUsed, true);
+  assert.equal(wider.coverage.visitedAssertions, 0);
+  assert.equal(wider.truncated, true);
+  assert.deepEqual((await read(undefined, "3000000", 2)).events.map(row => row.record), [52, 70]);
+  assert.deepEqual((await read("6000001", undefined)).events, []);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].indexLimit, 4096);
+
+  await writeFile(filename, "replacement recording");
+  attempts = [[81, attempt("top.check", "4", "5")]];
+  const replaced = await read("4000000", "4000000");
+  assert.deepEqual(replaced.events.map(row => row.record), [81]);
+  assert.equal(replaced.coverage.assertionIndexUsed, undefined);
+  assert.equal(calls.length, 2);
+});
+
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {
   const operations = parseVerdiAssertionOperations([
     "check/*0*/: assert property(p/*0*//*5*/);",

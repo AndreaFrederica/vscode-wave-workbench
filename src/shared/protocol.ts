@@ -408,7 +408,7 @@ export interface BackendProtocol {
     args: {
       path: string; limit?: number; offset?: number; keepAssertionCursor?: boolean;
       assertionQuery?: { path: string; startFs: string };
-      assertionWindow?: { paths?: string[]; firstStartFs?: string; lastStartFs?: string };
+      assertionWindow?: { paths?: string[]; firstStartFs?: string; lastStartFs?: string; indexLimit?: number };
       assertionRecords?: readonly number[];
     };
     result: {
@@ -424,6 +424,8 @@ export interface BackendProtocol {
       recordOffset?: number;
       recordNumbers?: number[] | null;
       attempts: { path: string; status: string; start: string; end: string }[];
+      assertionIndex?: [record: number, attempt: BackendProtocol["fsdbAssertions"]["result"]["attempts"][number]][];
+      assertionIndexOverflow?: true;
     };
   };
   decoderInit: {

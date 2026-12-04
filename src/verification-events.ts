@@ -11,6 +11,7 @@ import type { BackendProtocol } from "./shared/protocol";
 import { VcsFailureReader, vcsDiagnosticTail, type VcsFailure } from "./verification-vcs-failures";
 import { assertionSamplePrefix, associateAssertionSamples, readAssertionSample, type AssertionSample } from "./verification-assertion-samples";
 import { assertionStagePrefix, readAssertionStage, type AssertionStage } from "./verification-assertion-stages";
+import { readAssertionWindow, type AssertionWindow } from "./verification-assertion-index";
 import type { LogWindow } from "./verification-log-index";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
 import { parseUvmFactorySnapshot, recordedUvmSequence, uvmHistoryStream,
@@ -23,7 +24,7 @@ type ReadOptions = {
   kind?: VerificationEvent["kind"];
   backend?: VerificationBackend;
   assertionQuery?: BackendProtocol["fsdbAssertions"]["args"]["assertionQuery"];
-  assertionWindow?: BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"];
+  assertionWindow?: AssertionWindow;
   replayAssertion?: { path: string; startFs: string; endFs: string };
   assertionRecord?: number;
   assertionRecords?: readonly number[];
@@ -612,6 +613,7 @@ async function readFsdbVerification(
   const query = async <M extends "fsdbAssertions" | "fsdbTransactions">(
     method: M, offset?: number, retainedBackend?: Backend, limit = options.limit,
     records?: readonly number[], indexOptions?: { buildIndex: boolean; index?: unknown },
+    window: BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"] = assertionWindow,
   ) => {
     operation.throwIfAborted();
     const backend = retainedBackend ?? createBackend(filename);
@@ -625,7 +627,7 @@ async function readFsdbVerification(
         ...(retainedBackend && { keepAssertionCursor: true }),
         ...(records !== undefined && { assertionRecords: records }),
         ...(method === "fsdbAssertions" && assertionQuery && { assertionQuery }),
-        ...(method === "fsdbAssertions" && assertionWindow && { assertionWindow }),
+        ...(method === "fsdbAssertions" && window && { assertionWindow: window }),
         ...(method === "fsdbTransactions" &&
           transactionQuery && {
             transactionQuery: {
@@ -721,7 +723,11 @@ async function readFsdbVerification(
         throw Error("The FSDB reader returned unexpected assertion record numbers.");
       const direct = returned ? requestedPage : (single && single.recordOffset === offset ? single : undefined);
       backend = paged && !direct ? createBackend(filename) : undefined;
-      let page = direct ?? await query("fsdbAssertions", undefined, backend);
+      const windowRead = assertionWindow && await readAssertionWindow(
+        createBackend, filename, assertionWindow, options.limit, scaleFor, operation,
+        window => query("fsdbAssertions", undefined, undefined, options.limit, undefined, undefined, window),
+      );
+      let page = direct ?? windowRead?.page ?? await query("fsdbAssertions", undefined, backend);
       const scale = page.scale;
       const sourceScale = scaleFor(scale);
       const first = assertionWindow?.firstStartFs === undefined ? undefined : BigInt(assertionWindow.firstStartFs);
@@ -784,7 +790,8 @@ async function readFsdbVerification(
           throw Error("The FSDB changed while reading its assertion pages.");
       }
       const { truncated, queryApplied, windowApplied, visited } = page;
-      return { events, scale, truncated, queryApplied, windowApplied, visited, finalized, unreadable };
+      return { events, scale, truncated, queryApplied, windowApplied, visited, finalized, unreadable,
+        indexUsed: windowRead?.indexUsed };
     } finally {
       backend?.dispose();
     }
@@ -899,6 +906,7 @@ async function readFsdbVerification(
       ...(transactions?.indexUsed && { transactionIndexUsed: true }),
       ...(assertions?.queryApplied && { assertionQuery, visitedAssertions: assertions.visited }),
       ...(assertions?.windowApplied && { assertionWindow, visitedAssertions: assertions.visited }),
+      ...(assertions?.indexUsed && { assertionIndexUsed: true }),
       scaleFs: String(sourceScale),
       complete:
         finalized &&
