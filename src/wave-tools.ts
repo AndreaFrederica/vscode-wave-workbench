@@ -477,7 +477,7 @@ export const toolDefinitions = [
       limit: { type: "integer", minimum: 1, maximum: 10000 },
       stream: { type: "string", description: "Exact native FSDB transaction stream, including its full hierarchy." },
       streamsOnly: { type: "boolean", description: "List native FSDB transaction streams without loading transaction records." },
-      backend: { type: "string", enum: ["verdi", "independent"], description: "Select a reader for FSDB transactions. The independent reader supports stream catalogues and basic transaction rows. Defaults to Verdi." },
+      backend: { type: "string", enum: ["verdi", "independent"], description: "Select a reader for FSDB assertions or transactions. Defaults to Verdi." },
       transactionId: { type: "string", description: "Look up one FSDB transaction by its decimal ID or the segment-qualified ID returned by a virtual recording, such as 2:0." },
       transactionIds: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 512, description: "Look up FSDB transactions by returned IDs, with missing IDs reported separately." },
       assertionRecord: { type: "integer", minimum: 1, description: "Look up an assertion by its recording-local record number." },
@@ -496,6 +496,7 @@ export const toolDefinitions = [
     "Summarize assertion attempts by property path and return each available attempt detail, including normalized and native result statuses, physical time range, subsequences, local variables, records, and native coverage.",
     {
       path: { type: "string" },
+      backend: { type: "string", enum: ["verdi", "independent"], description: "Select a reader for FSDB assertions. Defaults to Verdi." },
       scale: { type: "string" },
       limit: { type: "integer", minimum: 1, maximum: 10000 },
       property: { type: "string", description: "Optional exact assertion property path to summarize." },
@@ -511,6 +512,7 @@ export const toolDefinitions = [
     "Compare recorded FSDB assertion attempts by hierarchical path and physical start time. Returns changed outcomes or ends, unmatched attempts, and ambiguous or unverified records with their original ticks.",
     {
       project: { type: "string", description: "Load a saved assertion comparison JSON project in place of inline settings." },
+      backend: { type: "string", enum: ["verdi", "independent"], description: "Select the reader for both FSDB recordings. Defaults to Verdi." },
       reference: { type: "string" },
       candidate: { type: "string" },
       property: { type: "string", description: "Optional exact assertion property path in the reference hierarchy." },

@@ -1288,16 +1288,12 @@ struct Request {
     names: Option<Vec<String>>,
     #[serde(rename = "transactionQuery")]
     transaction_query: Option<Value>,
-    #[cfg(fsdb)]
     #[serde(rename = "assertionQuery")]
-    assertion_query: Option<fsdb_assertions::AssertionQuery>,
-    #[cfg(fsdb)]
+    assertion_query: Option<Value>,
     #[serde(rename = "assertionWindow")]
-    assertion_window: Option<fsdb_assertions::AssertionWindowQuery>,
-    #[cfg(fsdb)]
+    assertion_window: Option<Value>,
     #[serde(rename = "assertionRecords")]
     assertion_records: Option<Vec<u64>>,
-    #[cfg(fsdb)]
     #[serde(rename = "keepAssertionCursor")]
     keep_assertion_cursor: Option<bool>,
 }
@@ -1339,14 +1335,24 @@ fn run(
                 .lookup(method, &query)
                 .map_err(|err| err.to_string())
         }
+        "fsdbAssertions" if independent => {
+            use wavebench_reader::independent::fsdb::{read_assertions, AssertionSelection};
+            read_assertions(r.path.ok_or("Missing assertion FSDB path")?, r.limit.unwrap_or(10000), AssertionSelection {
+                offset: r.offset.unwrap_or_default(),
+                exact: r.assertion_query,
+                window: r.assertion_window,
+                records: r.assertion_records,
+                keep_cursor: r.keep_assertion_cursor.unwrap_or_default(),
+            }).map_err(|error| error.to_string())
+        }
         #[cfg(fsdb)]
         "fsdbAssertions" => fsdb_assertions::read(
             assertion_cursor,
             &r.path.ok_or("Missing assertion FSDB path")?,
             r.limit.unwrap_or(10000),
             r.offset.unwrap_or(0),
-            r.assertion_query,
-            r.assertion_window,
+            r.assertion_query.map(serde_json::from_value).transpose().map_err(|error| error.to_string())?,
+            r.assertion_window.map(serde_json::from_value).transpose().map_err(|error| error.to_string())?,
             r.assertion_records,
             r.keep_assertion_cursor.unwrap_or(false),
         ),

@@ -10421,6 +10421,28 @@ const independentRowsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION
 const independentAttributesFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ATTRIBUTES;
 const independentRelationsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_RELATIONS;
 
+const denseAssertionFixture = process.env.WAVE_TEST_VCS_DENSE_ASSERTIONS;
+test("independent FSDB reads a late assertion by record and shares the result with summary and comparison", {
+  skip: !denseAssertionFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, () => {
+  const workspace = path.dirname(path.dirname(denseAssertionFixture));
+  const candidate = "candidate/assertions.fsdb";
+  const property = "top.late_check";
+  const [selected, summary, comparison] = callTraceMcp(workspace, [
+    ["wave_events", { backend: "independent", path: candidate, assertionRecord: 11004 }],
+    ["wave_assertion_summary", { backend: "independent", path: candidate, property, limit: 1 }],
+    ["wave_compare_assertions", { backend: "independent", reference: "reference/assertions.fsdb", candidate,
+      property, startFs: "22001000000", endFs: "22001000000", limit: 1 }],
+  ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(workspace, "unused-verdi") });
+  assert.deepEqual(selected.events.map(row => [row.record, row.path, row.tick, row.endTick, row.nativeStatus]),
+    [[11004, property, "22001", "22003", "failure"]]);
+  assert.equal(selected.invalid, 0);
+  assert.equal(summary.attempts[0].record, 11004);
+  assert.equal(comparison.complete, true);
+  assert.deepEqual(comparison.differences.map(row => [row.kind, row.candidate[0].record]),
+    [["candidateOnly", 11004]]);
+});
+
 test("independent FSDB reads directed relation endpoints, including ordered and segmented recordings", {
   skip: !independentRelationsFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
 }, t => {

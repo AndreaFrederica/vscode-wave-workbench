@@ -25,6 +25,7 @@ type ReadOptions = {
   kind?: VerificationEvent["kind"];
   backend?: VerificationBackend;
   independentTransactions?: boolean;
+  independentAssertions?: boolean;
   assertionQuery?: BackendProtocol["fsdbAssertions"]["args"]["assertionQuery"];
   assertionWindow?: AssertionWindow;
   replayAssertion?: { path: string; startFs: string; endFs: string };
@@ -597,7 +598,7 @@ async function readFsdbVerification(
 ) {
   if (!options.backend)
     throw Error(
-      "Reading verification records from FSDB requires the Verdi SDK backend.",
+      "Reading verification records from FSDB requires a configured FSDB backend.",
     );
   const createBackend = options.backend;
   const transactionQuery = options.transactionQuery;
@@ -748,6 +749,10 @@ async function readFsdbVerification(
     ["no-match", "no-match"],
   ]);
   const readAssertions = async () => {
+    if (options.independentAssertions && recording && recording.segments.length > 1)
+      throw Error("Independent assertion reads currently require a single physical FSDB segment.");
+    const input = options.independentAssertions && recording?.segments.length === 1
+      ? recording.segments[0] : filename;
     const selected = options.assertionRecord;
     const paged = (options.failuresOnly || selected !== undefined || assertionRecords !== undefined) &&
       !assertionQuery && !assertionWindow;
@@ -755,20 +760,22 @@ async function readFsdbVerification(
     let backend: Backend | undefined;
     try {
       const offset = selected === undefined ? undefined : selected - 1;
-      const single = offset === undefined ? undefined : await query("fsdbAssertions", offset, undefined, 1);
+      const single = offset === undefined ? undefined :
+        await query("fsdbAssertions", offset, undefined, 1, undefined, undefined, undefined, input);
       const requestedPage = assertionRecords === undefined ? undefined :
-        await query("fsdbAssertions", undefined, undefined, assertionRecords.length, assertionRecords);
+        await query("fsdbAssertions", undefined, undefined, assertionRecords.length, assertionRecords, undefined, undefined, input);
       const returned = requestedPage?.recordNumbers;
       if (returned && (returned.length !== requestedPage.attempts.length ||
           returned.some((record, index) => record !== assertionRecords?.[index])))
         throw Error("The FSDB reader returned unexpected assertion record numbers.");
       const direct = returned ? requestedPage : (single && single.recordOffset === offset ? single : undefined);
-      backend = paged && !direct ? createBackend(filename) : undefined;
+      backend = paged && !direct ? createBackend(input) : undefined;
       const windowRead = assertionWindow && await readAssertionWindow(
         createBackend, filename, identity, assertionWindow, options.limit, scaleFor, operation,
-        window => query("fsdbAssertions", undefined, undefined, options.limit, undefined, undefined, window),
+        window => query("fsdbAssertions", undefined, undefined, options.limit, undefined, undefined, window, input),
       );
-      let page = direct ?? windowRead?.page ?? await query("fsdbAssertions", undefined, backend);
+      let page = direct ?? windowRead?.page ??
+        await query("fsdbAssertions", undefined, backend, undefined, undefined, undefined, undefined, input);
       const scale = page.scale;
       const sourceScale = scaleFor(scale);
       const first = assertionWindow?.firstStartFs === undefined ? undefined : BigInt(assertionWindow.firstStartFs);
@@ -820,7 +827,8 @@ async function readFsdbVerification(
         const offset = page.nextOffset;
         if (!page.truncated || offset !== record)
           throw Error("Invalid FSDB assertion page boundary.");
-        page = await query("fsdbAssertions", offset, page.cursorRetained ? backend : undefined);
+        page = await query("fsdbAssertions", offset, page.cursorRetained ? backend : undefined,
+          undefined, undefined, undefined, undefined, input);
         if (page.scale !== scale || !page.attempts.length)
           throw Error("The FSDB assertion pages describe different recordings.");
       }
@@ -1003,9 +1011,12 @@ export function verificationEventsTool(
 ) {
   const { stream, start, end, streamsOnly, transactionId, transactionIds } = args;
   const filename = resolve(workspace, String(args.path));
-  if (args.backend === "independent") {
-    if (!isFsdb(filename) || args.assertionRecord !== undefined || (args.kind !== undefined && args.kind !== "transaction"))
-      throw Error("Select FSDB transactions for the independent verification backend.");
+  const independent = args.backend === "independent";
+  const kind = (args.kind ?? (args.assertionRecord !== undefined ? "assertion" :
+    independent ? "transaction" : undefined)) as VerificationEvent["kind"] | undefined;
+  if (independent) {
+    if (!isFsdb(filename) || (kind !== "transaction" && kind !== "assertion"))
+      throw Error("Select FSDB assertions or transactions for the independent verification backend.");
     backend = independentBackend;
   }
   const transactionQuery =
@@ -1029,12 +1040,12 @@ export function verificationEventsTool(
     {
       scale: args.scale as string | undefined,
       limit: args.limit as number | undefined,
-      kind: args.kind === undefined && args.assertionRecord !== undefined ? "assertion" :
-        args.backend === "independent" ? "transaction" : args.kind as VerificationEvent["kind"] | undefined,
+      kind,
       assertionRecord: args.assertionRecord as number | undefined,
       recordingIdentity: args.recordingIdentity as string | undefined,
       backend,
-      independentTransactions: args.backend === "independent",
+      independentTransactions: independent && kind === "transaction",
+      independentAssertions: independent && kind === "assertion",
       transactionQuery,
     },
     operation,

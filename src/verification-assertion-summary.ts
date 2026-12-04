@@ -126,8 +126,12 @@ export async function assertionSummaryTool(
   args: Record<string, unknown>,
   operation: AbortSignal,
   backend: VerificationBackend,
+  independentBackend?: VerificationBackend,
 ) {
   if (typeof args.path !== "string" || !args.path) throw Error("Choose an assertion recording.");
+  const independent = args.backend === "independent";
+  if (independent && (!independentBackend || !isFsdb(args.path)))
+    throw Error("Select an FSDB recording and configure the independent assertion backend.");
   const property = args.property;
   if (property !== undefined &&
       (typeof property !== "string" || !property || property.length > 4096 || /[\0\r\n]/.test(property)))
@@ -153,7 +157,8 @@ export async function assertionSummaryTool(
     scale: typeof args.scale === "string" ? args.scale : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
     kind: "assertion",
-    backend,
+    backend: independent ? independentBackend : backend,
+    independentAssertions: independent,
     ...(typeof property === "string" && isFsdb(args.path) && { assertionWindow: { paths: [property] } }),
   }, operation);
   const events = property === undefined

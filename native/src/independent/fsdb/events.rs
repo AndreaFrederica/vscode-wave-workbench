@@ -836,6 +836,48 @@ fn relation_packet(
     Ok(pairs)
 }
 
+pub(super) struct AssertionAttempt {
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) status: u32,
+}
+
+fn assertion_packet(
+    input: &mut impl Input,
+    deltas: &[u64],
+    record: &ExternalRecord,
+    sequence: bool,
+) -> io::Result<Vec<AssertionAttempt>> {
+    if input.take(6)? != [0x1b, 3, 16, 0, 0, 0] || record.states != 0 {
+        return Err(invalid("Unrecognized FSDB assertion packet header"));
+    }
+    let mut attempts = Vec::with_capacity(record.count);
+    let (mut end, mut max_delta) = (0u64, 0);
+    for index in 0..record.count {
+        let (opcode, sequence_width) = event_opcode(input.byte()?, sequence);
+        if opcode >= 0x40 {
+            return Err(invalid("Unrecognized FSDB assertion packet operation"));
+        }
+        let time_width = opcode >> 4;
+        let delay = if time_width == 3 { 0 } else { delta(input, deltas, 1 << time_width)? };
+        if index != 0 {
+            max_delta = max_delta.max(delay);
+        }
+        end = end.checked_add(delay).ok_or_else(|| invalid("FSDB assertion timestamp overflow"))?;
+        if let Some(width) = sequence_width {
+            input.uint(width)?;
+        }
+        let duration = timestamp(input, 1 << ((opcode >> 2) & 3))?;
+        let start = end.checked_sub(duration).ok_or_else(|| invalid("FSDB assertion starts before tick zero"))?;
+        let status = u32::try_from(input.uint(1 << (opcode & 3))?)
+            .map_err(|_| invalid("FSDB assertion status exceeds u32"))?;
+        attempts.push(AssertionAttempt { start, end, status });
+    }
+    input.expect(0xc1)?;
+    record.check_times(max_delta, attempts[0].end, end)?;
+    Ok(attempts)
+}
+
 impl EventReader {
     pub(super) fn open(file: &mut FileReader, has_class_text: bool) -> io::Result<Self> {
         let mut remaining = file.container.dictionary_decoded_bytes as usize;
@@ -953,6 +995,30 @@ impl EventReader {
         self.table
             .get(signal as usize)
             .is_some_and(|entry| entry.address != 0)
+    }
+
+    pub(super) fn read_assertion_chain(&mut self, file: &mut FileReader, signal: u32) -> io::Result<Vec<AssertionAttempt>> {
+        let sequence = file.container.has_event_sequence;
+        let mut address = self.table.get(signal as usize)
+            .ok_or_else(|| invalid("Unknown FSDB assertion signal"))?.address;
+        let mut segments = Vec::new();
+        let mut count = 0;
+        while address != 0 {
+            let (mut input, window, flags, previous) =
+                index_record(file, &mut self.cache, &self.index_bases, address)?;
+            if flags & 0xc0 == 0xc0 {
+                return Err(invalid("Unsupported FSDB inline assertion record"));
+            }
+            let record = ExternalRecord::read(&mut input, window, flags, true)?;
+            count += record.count;
+            if count > 1_000_000 {
+                return Err(invalid("FSDB assertion exceeds decoded attempt budget"));
+            }
+            let mut values = record.values(input, window)?;
+            segments.push(assertion_packet(&mut values, &self.dictionaries[window].deltas, &record, sequence)?);
+            address = previous;
+        }
+        Ok(segments.into_iter().rev().flatten().collect())
     }
 
     pub(super) fn events(

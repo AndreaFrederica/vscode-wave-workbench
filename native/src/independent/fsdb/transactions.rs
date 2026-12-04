@@ -313,7 +313,7 @@ fn read_rows(file: &mut FileReader, catalog: &TransactionCatalog, symbols: &Symb
     Ok(rows)
 }
 
-fn physical_scale(value: &str) -> Option<u64> {
+pub(super) fn physical_scale(value: &str) -> Option<u64> {
     let end = value.find(|c: char| !c.is_ascii_digit())?;
     let unit = match value[end..].trim() {
         "s" => 1_000_000_000_000_000, "ms" => 1_000_000_000_000, "us" => 1_000_000_000,

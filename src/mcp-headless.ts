@@ -212,6 +212,8 @@ async function main(workspace: string) {
   };
   const createVerificationBackend = (file: string) =>
     backendPlan(extension, config, file, log, "verdi").createWave();
+  const createIndependentBackend = (file: string) =>
+    backendPlan(extension, config, file, log, "independent").createWave();
   const traceComparison = createComparisonTracer(
     open,
     (source, args, operation) => analysisTools(
@@ -564,8 +566,7 @@ async function main(workspace: string) {
       return interpreter.run(String(args.script), signal);
     }
     if (name === "wave_events")
-      return verificationEventsTool(workspace, args, signal, createVerificationBackend,
-        file => backendPlan(extension, config, file, log, "independent").createWave());
+      return verificationEventsTool(workspace, args, signal, createVerificationBackend, createIndependentBackend);
     if (name === "wave_fsdb_transaction_compare")
       return compareFsdbTransactions(workspace, args, signal, createVerificationBackend);
     if (name === "wave_regression_triage")
@@ -581,9 +582,9 @@ async function main(workspace: string) {
     if (name === "wave_log_track")
       return verificationLogTrackTool(workspace, args, signal);
     if (name === "wave_assertion_summary")
-      return assertionSummaryTool(workspace, args, signal, createVerificationBackend);
+      return assertionSummaryTool(workspace, args, signal, createVerificationBackend, createIndependentBackend);
     if (name === "wave_compare_assertions")
-      return compareAssertionRecordings(workspace, args, signal, createVerificationBackend);
+      return compareAssertionRecordings(workspace, args, signal, createVerificationBackend, createIndependentBackend);
     if (name === "wave_vcs_ucli")
       return args.action === "openFailure"
         ? openRegressionVcsFailure(vcsUcli, workspace, args, signal, createVerificationBackend)

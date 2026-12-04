@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+mod assertions;
 mod connections;
 mod declarations;
 mod events;
@@ -13,6 +14,7 @@ use super::{
     codec::{Codec, Compression, MAX_BLOCK},
 };
 use crate::fsdb_container::Container;
+pub use assertions::{read_assertions, AssertionSelection};
 pub use declarations::{Declaration, HdlLanguage};
 pub use events::Events;
 pub use transactions::read_transactions;

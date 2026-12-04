@@ -4176,7 +4176,13 @@ export function registerWaveCommands(
       }, async (_, token) => {
         const cancel = token.onCancellationRequested(() => controller.abort());
         try {
-          return await compareAssertionRecordings(dirname(args.project ?? args.reference), args, controller.signal, createVerificationBackend);
+          return await compareAssertionRecordings(
+            dirname(args.project ?? args.reference), args, controller.signal, createVerificationBackend,
+            file => backendPlan(
+              context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
+              file, (message) => console.debug(message), "independent",
+            ).createWave(),
+          );
         } finally {
           cancel.dispose();
         }

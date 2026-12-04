@@ -56,7 +56,9 @@ function nearbyLaunches(source: Difference[], target: Difference[], tolerance: b
 
 export async function compareAssertionRecordings(
   workspace: string, args: Record<string, unknown>, operation: AbortSignal, backend: VerificationBackend,
+  independentBackend?: VerificationBackend,
 ) {
+  const requestedBackend = args.backend;
   let project: string | undefined;
   if (args.project !== undefined) {
     if (!validPath(args.project)) throw Error("Select an assertion comparison project.");
@@ -69,6 +71,8 @@ export async function compareAssertionRecordings(
     args = saved;
     workspace = dirname(project);
   }
+  const independent = (requestedBackend ?? args.backend) === "independent";
+  if (independent && !independentBackend) throw Error("Configure the independent assertion backend.");
   const inputPath = (side: Side) => {
     const value = args[side];
     if (typeof value !== "string" || !isFsdb(value) || /[\0\r\n]/.test(value))
@@ -110,7 +114,10 @@ export async function compareAssertionRecordings(
       firstStartFs: first === undefined ? undefined : String(first - shift),
       lastStartFs: last === undefined ? undefined : String(last - shift),
     } : undefined;
-    return readVerificationEvents(inputPath(side), { kind: "assertion", backend, limit, assertionWindow, captureFsdbRange: "segmented" }, operation);
+    return readVerificationEvents(inputPath(side), {
+      kind: "assertion", backend: independent ? independentBackend : backend,
+      independentAssertions: independent, limit, assertionWindow, captureFsdbRange: "segmented",
+    }, operation);
   }));
   const runs = { reference, candidate };
   const groups = new Map<string, AttemptPair & Pick<Difference, "path" | "startFs">>();

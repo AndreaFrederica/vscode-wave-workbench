@@ -147,6 +147,10 @@ export function registerWaveForegroundTools(
         context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
         file, (message) => output.append(message), "verdi",
       ).createWave();
+      const createIndependentBackend = (file: string) => backendPlan(
+        context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
+        file, (message) => output.append(message), "independent",
+      ).createWave();
       const analysisTools = createAnalysisTools(workspace, (filename) =>
         filename
           ? [...viewers].find((viewer) => viewer.uri.fsPath === filename)
@@ -239,10 +243,7 @@ export function registerWaveForegroundTools(
 
             if (isLiveTool(name)) return handleLiveTool(name, args, operation);
             if (name === "wave_events")
-              return verificationEventsTool(workspace, args, operation, createVerificationBackend, file => backendPlan(
-                context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
-                file, message => output.append(message), "independent",
-              ).createWave());
+              return verificationEventsTool(workspace, args, operation, createVerificationBackend, createIndependentBackend);
             if (name === "wave_fsdb_transaction_compare")
               return compareFsdbTransactions(workspace, args, operation, createVerificationBackend);
             if (name === "wave_regression_triage")
@@ -259,9 +260,9 @@ export function registerWaveForegroundTools(
             if (name === "wave_log_track")
               return verificationLogTrackTool(workspace, args, operation);
             if (name === "wave_assertion_summary")
-              return assertionSummaryTool(workspace, args, operation, createVerificationBackend);
+              return assertionSummaryTool(workspace, args, operation, createVerificationBackend, createIndependentBackend);
             if (name === "wave_compare_assertions")
-              return compareAssertionRecordings(workspace, args, operation, createVerificationBackend);
+              return compareAssertionRecordings(workspace, args, operation, createVerificationBackend, createIndependentBackend);
             if (name === "wave_decoder_compare")
               return compareTransactions(
                 args,

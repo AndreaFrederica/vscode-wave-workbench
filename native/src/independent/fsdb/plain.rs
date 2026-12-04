@@ -248,6 +248,7 @@ impl Groups<'_> {
             text: false,
             object_reference: false,
             class_member: false,
+            assertion: false,
             language: Some(HdlLanguage::Verilog),
             std_logic: false,
             aggregates: None,

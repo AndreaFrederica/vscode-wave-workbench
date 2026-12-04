@@ -40,6 +40,8 @@ pub struct Declaration {
     #[serde(skip)]
     pub class_member: bool,
     #[serde(skip)]
+    pub(super) assertion: bool,
+    #[serde(skip)]
     pub language: Option<HdlLanguage>,
     #[serde(skip)]
     pub(super) std_logic: bool,
@@ -56,7 +58,7 @@ struct Scope {
 
 enum Variable {
     Typed { id: u32, index: usize },
-    Literal { id: u32, atom: Atom, hidden: bool },
+    Literal { id: u32, atom: Atom, hidden: bool, assertion: bool },
     ClassMember { id: u32, atom: Atom, instance: Arc<str>, kind: ClassMemberKind },
 }
 
@@ -115,10 +117,10 @@ pub(super) fn declarations(
                 recorded.len() == slots.len()
             });
             for variable in group {
-                let (id, atom, hidden, instance) = match variable {
-                    Variable::Literal { id, atom, hidden } => (*id, atom, *hidden, None),
+                let (id, atom, hidden, assertion, instance) = match variable {
+                    Variable::Literal { id, atom, hidden, assertion } => (*id, atom, *hidden, *assertion, None),
                     Variable::ClassMember { id, atom, instance, kind } => {
-                        (*id, atom, false, Some((instance.as_ref(), *kind)))
+                        (*id, atom, false, false, Some((instance.as_ref(), *kind)))
                     }
                     Variable::Typed { id, index } => {
                         let atom = scope
@@ -131,7 +133,7 @@ pub(super) fn declarations(
                                     scope.fullname
                                 ))
                             })?;
-                        (*id, atom, false, None)
+                        (*id, atom, false, false, None)
                     }
                 };
                 let mut fullname = scope.fullname.clone();
@@ -158,6 +160,7 @@ pub(super) fn declarations(
                     text: instance.is_some_and(|(_, kind)| kind != ClassMemberKind::Numeric),
                     object_reference: instance.is_some_and(|(_, kind)| kind == ClassMemberKind::Reference),
                     class_member: instance.is_some(),
+                    assertion,
                     language: if instance.is_some() { Some(HdlLanguage::Verilog) } else { scope.language },
                     std_logic: atom.std_logic,
                     aggregates: (complete_templates && !atom.aggregates.is_empty()).then(|| {
@@ -217,9 +220,9 @@ fn scope_snapshot(
         let start = cursor.pos as u64;
         let code = cursor.byte()?;
         match code {
-            0 | 3 | 7 | 0x1f..=0x22 | 0x80 | 0xfa | 0xfb => {
+            0 | 1 | 3 | 7 | 0x1f..=0x22 | 0x80 | 0xfa | 0xfb => {
                 let parent = stack.last().map(|&index| &rows[index]);
-                let (name, template) = if matches!(code, 0 | 3 | 7 | 0x1f..=0x22 | 0x80) {
+                let (name, template) = if matches!(code, 0 | 1 | 3 | 7 | 0x1f..=0x22 | 0x80) {
                     if code == 0x80 {
                         cursor.expect(0)?;
                     }
@@ -328,8 +331,7 @@ fn scope_snapshot(
             }
             0xff if stack.is_empty() => {
                 if detached {
-                    cursor.expect(0xff)?;
-                    if !cursor.remaining().is_empty() {
+                    if !matches!(cursor.remaining(), [] | [0xff]) {
                         return Err(invalid("Unrecognized detached FSDB scope footer"));
                     }
                     return Ok((rows, None));
@@ -537,6 +539,7 @@ fn variable_groups(
                                 id,
                                 atom,
                                 hidden: false,
+                                assertion: false,
                             },
                         )
                     }
@@ -559,11 +562,11 @@ fn variable_groups(
                     0..=63 => {
                         let name = input.string()?;
                         let shape = input.byte()?;
-                        let assertion = shape == 0x64
+                        let assertion = matches!(shape, 0x54 | 0x64)
                             && matches!(tag, 0x24 | 0x30..=0x34 | 0x36 | 0x38 | 0x3e);
                         let (id, width, hidden) = if assertion {
                             input.expect(1)?;
-                            let id = input.uint(4)? as u32;
+                            let id = input.uint(if shape == 0x54 { 2 } else { 4 })? as u32;
                             if input.take(7)? != [3, 0, 0, 0, 0, 0, 0] {
                                 return Err(invalid("Unrecognized FSDB assertion declaration"));
                             }
@@ -599,7 +602,7 @@ fn variable_groups(
                             std_logic: false,
                             aggregates: Vec::new(),
                         };
-                        (id, Variable::Literal { id, atom, hidden })
+                        (id, Variable::Literal { id, atom, hidden, assertion })
                     }
                     _ => {
                         return Err(invalid(format!(
