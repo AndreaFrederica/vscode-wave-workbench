@@ -43,6 +43,8 @@ pub struct Declaration {
     pub language: Option<HdlLanguage>,
     #[serde(skip)]
     pub(super) std_logic: bool,
+    #[serde(skip)]
+    pub aggregates: Option<Box<[String]>>,
 }
 
 struct Scope {
@@ -104,6 +106,14 @@ pub(super) fn declarations(
                     entry.insert(templates.atoms(key)?);
                 }
             }
+            let complete_templates = scope.language == Some(HdlLanguage::Vhdl) &&
+                scope.template.and_then(|key| atoms.get(&key)).is_some_and(|slots| {
+                let recorded: HashSet<_> = group.iter().filter_map(|variable| match variable {
+                    Variable::Typed { index, .. } => Some(*index),
+                    _ => None,
+                }).collect();
+                recorded.len() == slots.len()
+            });
             for variable in group {
                 let (id, atom, hidden, instance) = match variable {
                     Variable::Literal { id, atom, hidden } => (*id, atom, *hidden, None),
@@ -150,6 +160,9 @@ pub(super) fn declarations(
                     class_member: instance.is_some(),
                     language: if instance.is_some() { Some(HdlLanguage::Verilog) } else { scope.language },
                     std_logic: atom.std_logic,
+                    aggregates: (complete_templates && !atom.aggregates.is_empty()).then(|| {
+                        atom.aggregates.iter().rev().map(|path| format!("{}.{path}", scope.fullname)).collect()
+                    }),
                 };
                 if hidden {
                     hidden_declarations.push(declaration);
@@ -573,6 +586,7 @@ fn variable_groups(
                             supported: !assertion && tag != 63,
                             real: tag == 3,
                             std_logic: false,
+                            aggregates: Vec::new(),
                         };
                         (id, Variable::Literal { id, atom, hidden })
                     }

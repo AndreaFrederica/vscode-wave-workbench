@@ -4,7 +4,7 @@ import type { Backend } from "./backend";
 import type { Signal } from "./shared/protocol";
 import { normalName } from "./signal-lookup";
 import { compileNamePattern } from "./wave-compare-name-pattern";
-import { comparisonArrayDeclarations, type ComparisonArray } from "./wave-compare-array";
+import { comparisonArrayDeclarations, vhdlComparisonAggregate, type ComparisonArray } from "./wave-compare-array";
 import {
   comparisonSelection,
   expandCoordinatePair,
@@ -41,6 +41,7 @@ async function catalog(
   recursive: boolean,
   noCase: boolean,
   operation: AbortSignal,
+  wholeAggregates: boolean,
 ) {
   const scopes = new Map<string, Map<string, Signal[]>>();
   const prefix = scope ? scope + "." : "";
@@ -56,13 +57,15 @@ async function catalog(
           query,
           ...bounds,
         })
-      : await backend.request("scopeSignals", { query: scope, ...bounds });
+      : await backend.request("scopeSignals", { query: scope, ...bounds, includeVhdlMembers: wholeAggregates });
     operation.throwIfAborted();
     for (const signal of page.signals) {
-      const root = signal.scope.slice(0, scope.length);
+      const aggregate = wholeAggregates ? signal.vhdlAggregates?.[0] : undefined;
+      const owner = aggregate?.slice(0, aggregate.lastIndexOf(".")) ?? signal.scope;
+      const root = owner.slice(0, scope.length);
       const matchesScope = noCase ? root.toLowerCase() === scope.toLowerCase() : root === scope;
-      if (scope && (!matchesScope || (signal.scope !== root &&
-          (!recursive || signal.scope[scope.length] !== "."))))
+      if (scope && (!matchesScope || (owner !== root &&
+          (!recursive || owner[scope.length] !== "."))))
         continue;
       const name = fullname(signal).slice(prefix.length);
       const entries = scopes.get(root) ?? new Map<string, Signal[]>();
@@ -80,9 +83,32 @@ async function catalog(
     if (!page.signals.length) break;
   }
   const actual = scopes.has(scope) ? scope : scopes.size === 1 ? scopes.keys().next().value! : scope;
+  const entries = scopes.get(actual) ?? new Map<string, Signal[]>();
+  if (wholeAggregates && !limited) {
+    const aggregates = new Map<string, Signal[]>();
+    for (const [name, matches] of entries) {
+      const member = matches.length === 1 ? matches[0] : undefined;
+      const declaration = member?.vhdlAggregates?.[0];
+      if (!declaration) continue;
+      const group = aggregates.get(declaration) ?? [];
+      group.push(member!);
+      aggregates.set(declaration, group);
+      entries.delete(name);
+    }
+    for (const [declaration, members] of aggregates) {
+      const aggregate = vhdlComparisonAggregate(declaration, members);
+      if (aggregate) {
+        const key = normalName(declaration, ".").slice(prefix.length);
+        const matches = entries.get(key) ?? [];
+        entries.set(key, [...matches, aggregate]);
+      } else for (const member of members) {
+        entries.set(fullname(member).slice(prefix.length), [member]);
+      }
+    }
+  }
   return {
     scope: actual,
-    entries: scopes.get(actual) ?? new Map<string, Signal[]>(),
+    entries,
     ambiguous: !scopes.has(scope) && scopes.size > 1,
     limited,
   };
@@ -150,6 +176,7 @@ export async function resolveComparisonPairs(
         rule.recursive !== false,
         rule.noCase === true,
         operation,
+        !rule.signalPattern,
       ),
       catalog(
         candidate,
@@ -157,6 +184,7 @@ export async function resolveComparisonPairs(
         rule.recursive !== false,
         rule.noCase === true,
         operation,
+        !rule.signalPattern,
       ),
     ]);
     for (const [side, result] of [

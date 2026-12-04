@@ -366,6 +366,8 @@ impl Shm {
                     object_reference: false,
                     real: true,
                     supported: trace.count != 0,
+                    vhdl_std_logic: false,
+                    vhdl_aggregates: None,
                     unit: trace.unit.clone(),
                 });
             }

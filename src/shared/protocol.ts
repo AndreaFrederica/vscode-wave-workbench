@@ -38,6 +38,8 @@ export interface Signal {
   real?: boolean;
   text?: boolean;
   objectReference?: boolean;
+  vhdlAggregates?: string[];
+  vhdlStdLogic?: boolean;
   unit?: string;
   analogScale?: AnalogScale;
   group?: string;
@@ -491,7 +493,7 @@ export interface BackendProtocol {
     result: SearchResult;
   };
   scopeSignals: {
-    args: { query: string; offset: number; limit: number };
+    args: { query: string; offset: number; limit: number; includeVhdlMembers?: boolean };
     result: SearchResult;
   };
   matchNames: {

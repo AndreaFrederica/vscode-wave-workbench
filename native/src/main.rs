@@ -40,7 +40,7 @@ mod native {
     extern "C" {
         fn wave_open(
             path: *const c_char,
-            cb: extern "C" fn(*mut c_void, u32, *const c_char, *const c_char, u32, i32, i32),
+            cb: extern "C" fn(*mut c_void, u32, *const c_char, *const c_char, u32, i32, i32, bool, *const *const c_char, usize),
             user: *mut c_void,
         ) -> *mut c_void;
         fn wave_close(p: *mut c_void);
@@ -89,6 +89,9 @@ mod native {
         width: u32,
         supported: i32,
         language: i32,
+        std_logic: bool,
+        aggregates: *const *const c_char,
+        aggregate_count: usize,
     ) {
         unsafe {
             let declarations = &mut *user.cast::<(Vec<Signal>, Vec<u8>)>();
@@ -101,6 +104,12 @@ mod native {
                 text: false,
                 object_reference: supported == -1,
                 real: supported == 2,
+                vhdl_std_logic: std_logic,
+                vhdl_aggregates: (aggregate_count > 0).then(|| {
+                    std::slice::from_raw_parts(aggregates, aggregate_count).iter()
+                        .map(|&path| CStr::from_ptr(path).to_string_lossy().into_owned())
+                        .collect()
+                }),
                 unit: None,
             });
             declarations.1.push(language as u8);
@@ -125,6 +134,8 @@ mod native {
             real: encoding == 2,
             text: encoding == 1,
             object_reference: false,
+            vhdl_std_logic: false,
+            vhdl_aggregates: None,
             unit: None,
         });
     }
@@ -343,6 +354,8 @@ impl IndependentFsdb {
                 text: row.text,
                 object_reference: row.object_reference,
                 real: row.real,
+                vhdl_std_logic: session.is_vhdl_logic(row.native_id),
+                vhdl_aggregates: row.aggregates.clone(),
                 unit: None,
             });
         }
@@ -627,7 +640,7 @@ struct Store {
     cache: cache::Cache,
     ids: HashMap<String, Vec<usize>>,
     search: Option<(String, bool, Vec<usize>)>,
-    scope_search: Option<(String, Vec<usize>)>,
+    scope_search: Option<(String, bool, Vec<usize>)>,
     live_vcd: Option<std::fs::File>,
 }
 impl Store {
@@ -1011,6 +1024,8 @@ impl Store {
             text: false,
             object_reference: false,
             real: definition.real == Some(true),
+            vhdl_std_logic: false,
+            vhdl_aggregates: None,
             unit: None,
         };
         let v = Virtual {
@@ -1156,11 +1171,11 @@ impl Store {
         }
         Ok(json!({"matches":matches,"truncated":truncated}))
     }
-    fn scope_signals(&mut self, scope: String, offset: usize, limit: usize) -> Value {
+    fn scope_signals(&mut self, scope: String, offset: usize, limit: usize, include_vhdl_members: bool) -> Value {
         if self
             .scope_search
             .as_ref()
-            .map(|(s, _)| s != &scope)
+            .map(|(s, include, _)| s != &scope || *include != include_vhdl_members)
             .unwrap_or(true)
         {
             let found = self
@@ -1168,12 +1183,15 @@ impl Store {
                 .signals()
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.scope == scope)
+                .filter(|(_, s)| s.scope == scope || include_vhdl_members &&
+                    s.vhdl_aggregates.as_ref().and_then(|paths| paths.first())
+                        .and_then(|root| root.rsplit_once('.'))
+                        .is_some_and(|(owner, _)| owner == scope))
                 .map(|(i, _)| i)
                 .collect();
-            self.scope_search = Some((scope.clone(), found));
+            self.scope_search = Some((scope.clone(), include_vhdl_members, found));
         }
-        let found = &self.scope_search.as_ref().unwrap().1;
+        let found = &self.scope_search.as_ref().unwrap().2;
         json!({"scope":scope,"offset":offset,"total":found.len(),"signals":found.iter().skip(offset).take(limit).map(|&i|&self.database.signals()[i]).collect::<Vec<_>>()})
     }
     fn search(&mut self, query: String, offset: usize, limit: usize, starts_with: bool) -> Value {
@@ -1252,6 +1270,8 @@ struct Request {
     sample_only: Option<bool>,
     #[serde(rename = "rawLogic")]
     raw_logic: Option<bool>,
+    #[serde(rename = "includeVhdlMembers")]
+    include_vhdl_members: Option<bool>,
     query: Option<String>,
     #[serde(rename = "startsWith")]
     starts_with: Option<bool>,
@@ -1467,6 +1487,7 @@ fn run(
             r.query.unwrap_or_default(),
             r.offset.unwrap_or(0),
             r.limit.unwrap_or(512).clamp(1, 1500),
+            r.include_vhdl_members.unwrap_or(false),
         )),
         "search" => {
             let store = db.as_mut().ok_or("No open database")?;

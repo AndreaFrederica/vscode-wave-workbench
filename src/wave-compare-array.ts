@@ -4,10 +4,55 @@ import type { Backend } from "./backend";
 import type { Signal } from "./shared/protocol";
 import { normalName } from "./signal-lookup";
 
-export type ComparisonArray = Signal & { members: Signal[]; declaration: string };
+export type ComparisonArray = Signal & { members: Signal[]; declaration: string; vhdlAggregate?: true };
 
 const elementLimit = 512;
 const elementSuffix = /^(?:\[-?\d+\])+$/;
+
+export function vhdlComparisonAggregate(declaration: string, members: Signal[]): ComparisonArray | undefined {
+  if (!members.length || members.length > elementLimit ||
+      members.some(signal => !signal.supported || signal.real || signal.text)) return;
+  const boundary = declaration.lastIndexOf(".");
+  return {
+    id: "aggregate:" + declaration,
+    name: declaration.slice(boundary + 1),
+    scope: declaration.slice(0, boundary),
+    width: members.reduce((width, signal) => width + signal.width, 0),
+    supported: true,
+    members,
+    declaration,
+    vhdlAggregate: true,
+  };
+}
+
+export async function findVhdlComparisonAggregate(
+  backend: Backend, name: string, noCase = false,
+): Promise<ComparisonArray | undefined> {
+  const query = normalName(name, ".");
+  const key = (path: string) => noCase ? path.toLowerCase() : path;
+  const matches = new Map<string, Signal[]>();
+  let offset = 0;
+  do {
+    const page = await backend.request("search", { query, startsWith: true, offset, limit: elementLimit });
+    for (const member of page.signals) {
+      for (const declaration of member.vhdlAggregates ?? []) {
+        if (key(declaration) !== key(name) && key(normalName(declaration, ".")) !== key(name)) continue;
+        let members = matches.get(declaration);
+        if (!members) matches.set(declaration, members = []);
+        members.push(member);
+        if (members.length > elementLimit) throw Error("Comparison array exceeds the element limit: " + name);
+      }
+    }
+    offset += page.signals.length;
+    if (!page.signals.length || offset >= page.total) break;
+    if (offset >= 10000) throw Error("Comparison array exceeds the element limit: " + name);
+  } while (true);
+  const exact = matches.get(name);
+  if (exact) return vhdlComparisonAggregate(name, exact);
+  if (matches.size > 1) throw Error("Comparison array declaration is ambiguous: " + name);
+  const [match] = matches;
+  return match && vhdlComparisonAggregate(...match);
+}
 
 function recordedArray(name: string, signals: Signal[]): ComparisonArray | undefined {
   const boundary = name.lastIndexOf(".");

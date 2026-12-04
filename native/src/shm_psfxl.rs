@@ -255,6 +255,8 @@ impl ShmPsfxl {
                 text: false,
                 object_reference: false,
                 real: true,
+                vhdl_std_logic: false,
+                vhdl_aggregates: None,
                 unit: None,
                 supported: true,
             });

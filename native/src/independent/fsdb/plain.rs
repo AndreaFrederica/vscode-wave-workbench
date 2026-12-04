@@ -250,6 +250,7 @@ impl Groups<'_> {
             class_member: false,
             language: Some(HdlLanguage::Verilog),
             std_logic: false,
+            aggregates: None,
         });
         Ok(())
     }

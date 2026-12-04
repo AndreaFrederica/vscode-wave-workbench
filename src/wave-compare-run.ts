@@ -372,6 +372,9 @@ export function createComparisonRunner(
         }));
         const batch = resolved.flat();
         if (!batch.length) continue;
+        for (const { index, descriptor } of batch) {
+          if (descriptor.vhdlAggregate) languages[index] = "vhdl";
+        }
         const values = await backend.request("hdlLanguages", {
           descriptors: batch.map(({ descriptor: { id, scope, name } }) => ({ id, scope, name })),
         });

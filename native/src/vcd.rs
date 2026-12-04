@@ -26,6 +26,10 @@ pub struct Signal {
     pub text: bool,
     #[serde(rename = "objectReference", skip_serializing_if = "std::ops::Not::not")]
     pub object_reference: bool,
+    #[serde(rename = "vhdlStdLogic", skip_serializing_if = "std::ops::Not::not")]
+    pub vhdl_std_logic: bool,
+    #[serde(rename = "vhdlAggregates", skip_serializing_if = "Option::is_none")]
+    pub vhdl_aggregates: Option<Box<[String]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
 }
@@ -101,6 +105,8 @@ pub fn parse_vcd(text: &str) -> Result<Vcd, String> {
                         real: matches!(args[0], "real" | "realtime" | "shortreal" | "wreal"),
                         text,
                         object_reference: false,
+                        vhdl_std_logic: false,
+                        vhdl_aggregates: None,
                         unit: None,
                     });
                     v.data.entry(id).or_default();
@@ -213,6 +219,8 @@ impl Vcd {
             real,
             text,
             object_reference: false,
+            vhdl_std_logic: false,
+            vhdl_aggregates: None,
             unit: None,
         });
         self.data.insert(id, Vec::new());

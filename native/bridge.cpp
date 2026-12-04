@@ -17,15 +17,35 @@
 #include <locale>
 #include <sstream>
 #include <unordered_set>
-using SigCB = void (*)(void*, uint32_t, const char*, const char*, uint32_t, int, int);
+using SigCB = void (*)(void*, uint32_t, const char*, const char*, uint32_t, int, int,
+                       bool, const char* const*, size_t);
 using EventCB = int (*)(void*, uint64_t, const char*, int64_t);
 struct Reader {
     ffrObject* obj = nullptr;
     SigCB cb; void* user;
     std::vector<std::pair<std::string, int>> scopes;
+    std::vector<std::pair<std::string, bool>> aggregates;
+    size_t partial_aggregates = 0;
     std::unordered_set<uint32_t> vhdl_logic;
     ~Reader() { if (obj) obj->ffrClose(); }
 };
+static std::string scope_path(const Reader& reader) {
+    std::string path;
+    for (const auto& scope : reader.scopes) {
+        if (!path.empty()) path += ".";
+        path += scope.first;
+    }
+    return path;
+}
+static void begin_aggregate(Reader& reader, const char* name, bool partial, bool vhdl) {
+    reader.aggregates.emplace_back(vhdl && !partial ? scope_path(reader) + "." + name : "", partial);
+    if (partial) ++reader.partial_aggregates;
+}
+static void end_aggregate(Reader& reader) {
+    if (reader.aggregates.empty()) return;
+    if (reader.aggregates.back().second) --reader.partial_aggregates;
+    reader.aggregates.pop_back();
+}
 static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
     auto* r = static_cast<Reader*>(user);
     if (type == FSDB_TREE_CBT_SCOPE) {
@@ -44,16 +64,25 @@ static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
     else if (type == FSDB_TREE_CBT_STRUCT_BEGIN)
         r->scopes.emplace_back(static_cast<fsdbTreeCBDataStructBegin*>(data)->name,
                                r->scopes.empty() ? 0 : r->scopes.back().second);
-    else if (type == FSDB_TREE_CBT_RECORD_BEGIN)
-        r->scopes.emplace_back(static_cast<fsdbTreeCBDataRecordBegin*>(data)->name, 2);
+    else if (type == FSDB_TREE_CBT_RECORD_BEGIN) {
+        auto* record = static_cast<fsdbTreeCBDataRecordBegin*>(data);
+        begin_aggregate(*r, record->name, record->is_partial_dumped, true);
+        r->scopes.emplace_back(record->name, 2);
+    }
+    else if (type == FSDB_TREE_CBT_ARRAY_BEGIN) {
+        auto* array = static_cast<fsdbTreeCBDataArrayBegin*>(data);
+        const bool vhdl = !r->scopes.empty() && r->scopes.back().second == 2;
+        begin_aggregate(*r, array->name, vhdl && array->is_partial_dumped, vhdl);
+    }
+    else if (type == FSDB_TREE_CBT_ARRAY_END) end_aggregate(*r);
     else if (type == FSDB_TREE_CBT_UPSCOPE || type == FSDB_TREE_CBT_STRUCT_END ||
              type == FSDB_TREE_CBT_RECORD_END) {
         if (!r->scopes.empty()) r->scopes.pop_back();
+        if (type == FSDB_TREE_CBT_RECORD_END) end_aggregate(*r);
     }
     else if (type == FSDB_TREE_CBT_VAR) {
         auto* v = static_cast<fsdbTreeCBDataVar*>(data);
-        std::string scope;
-        for (const auto& s : r->scopes) { if (!scope.empty()) scope += "."; scope += s.first; }
+        const auto scope = scope_path(*r);
         uint32_t width = std::abs(v->lbitnum - v->rbitnum) + 1;
         const bool real = v->type == FSDB_VT_VCD_REAL &&
             (v->bytes_per_bit == FSDB_BYTES_PER_BIT_4B || v->bytes_per_bit == FSDB_BYTES_PER_BIT_8B);
@@ -61,11 +90,17 @@ static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
         const bool object_reference = v->type == FSDB_VT_STRING && v->is_class_in_obj != 0;
         const int language = v->type >= FSDB_VT_VHDL_SIGNAL && v->type <= FSDB_VT_VHDL_MEMORY_RANGE
             ? 2 : r->scopes.empty() ? 0 : r->scopes.back().second;
-        if (digital && v->dtidcode >= FSDB_DT_VHDL_STD_ULOGIC &&
-            v->dtidcode <= FSDB_DT_VHDL_STD_LOGIC_VECTOR)
-            r->vhdl_logic.insert(v->u.idcode);
+        const bool std_logic = digital && v->dtidcode >= FSDB_DT_VHDL_STD_ULOGIC &&
+            v->dtidcode <= FSDB_DT_VHDL_STD_LOGIC_VECTOR;
+        if (std_logic) r->vhdl_logic.insert(v->u.idcode);
+        std::vector<const char*> aggregates;
+        if (language == 2 && !r->partial_aggregates) {
+            for (const auto& path : r->aggregates)
+                if (!path.first.empty()) aggregates.push_back(path.first.c_str());
+        }
         r->cb(r->user, v->u.idcode, scope.c_str(), v->name, width,
-              object_reference ? -1 : real ? 2 : digital ? 1 : 0, language);
+              object_reference ? -1 : real ? 2 : digital ? 1 : 0, language,
+              std_logic, aggregates.data(), aggregates.size());
     }
     return 1;
 }

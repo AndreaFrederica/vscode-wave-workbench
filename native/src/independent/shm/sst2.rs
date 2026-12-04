@@ -972,6 +972,8 @@ impl Sst2 {
                     Encoding::Real | Encoding::ShortReal
                 ),
                 supported: true,
+                vhdl_std_logic: false,
+                vhdl_aggregates: None,
                 unit: None,
             });
             ordered.push(binding);

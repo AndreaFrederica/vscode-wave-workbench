@@ -31,6 +31,7 @@ type Ranges = Vec<(i64, i64)>;
 enum Template {
     Packed(Ranges, bool),
     Array(ValueType, Ranges, bool),
+    VhdlArray(ValueType, Ranges),
     Aggregate(Vec<Variable>, usize),
     Record(Vec<Variable>),
     Enum(ValueType),
@@ -44,6 +45,7 @@ pub(super) struct Atom {
     pub(super) supported: bool,
     pub(super) real: bool,
     pub(super) std_logic: bool,
+    pub(super) aggregates: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,7 +125,7 @@ impl Templates {
                 let key = input.uint(2)? as u32;
                 let element = value_type(input, flags)?;
                 let dimensions = input.byte()?;
-                (key, Template::Array(element, parse_ranges(input, dimensions)?, false))
+                (key, Template::VhdlArray(element, parse_ranges(input, dimensions)?))
             }
             0x0f | 0x10 => {
                 let flags = input.byte()?;
@@ -323,7 +325,7 @@ impl Templates {
             if kind == ClassMemberKind::Numeric {
                 self.expand(&field.name, field.value, true, &mut Vec::new(), &mut atoms)?;
             } else {
-                atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: true, std_logic: false });
+                atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: true, std_logic: false, aggregates: Vec::new() });
             }
             if members.len() + atoms.len() > MAX_ENTRIES {
                 return Err(invalid("FSDB class member expansion exceeds budget"));
@@ -341,6 +343,7 @@ impl Templates {
                 supported: true,
                 real: false,
                 std_logic: false,
+                aggregates: Vec::new(),
             });
         }
         if !matches!(self.get(key)?, Template::Packed(_, _)) {
@@ -384,6 +387,7 @@ impl Templates {
                     supported: supported || dtype == 16,
                     real: dtype == 16,
                     std_logic: dtype == 0x44,
+                    aggregates: Vec::new(),
                 });
                 return Ok(());
             }
@@ -406,6 +410,7 @@ impl Templates {
                     supported: true,
                     real: false,
                     std_logic: *std_logic,
+                    aggregates: Vec::new(),
                 });
             }
             Template::Enum(value) => self.expand(name, *value, class_member, active, atoms)?,
@@ -420,12 +425,17 @@ impl Templates {
                 }
             }
             Template::Record(members) => {
+                let start = atoms.len();
                 for member in members {
                     let path = format!("{name}.{}", member.name);
                     self.expand(&path, member.value, class_member, active, atoms)?;
                 }
+                for atom in &mut atoms[start..] {
+                    atom.aggregates.push(name.to_owned());
+                }
             }
-            Template::Array(value, ranges, _) => {
+            Template::Array(value, ranges, _) | Template::VhdlArray(value, ranges) => {
+                let start = atoms.len();
                 let count = range_width(ranges, 1)?;
                 if count > MAX_ENTRIES {
                     return Err(invalid("FSDB array exceeds expansion budget"));
@@ -444,6 +454,13 @@ impl Templates {
                 }
                 for name in names {
                     self.expand(&name, *value, class_member, active, atoms)?;
+                }
+                if matches!(self.get(key)?, Template::VhdlArray(_, _)) {
+                    let (left, right) = ranges[0];
+                    let declaration = format!("{name}[{left}:{right}]");
+                    for atom in &mut atoms[start..] {
+                        atom.aggregates.push(declaration.clone());
+                    }
                 }
             }
             Template::Scope(_) | Template::Class(_) => return Err(invalid("FSDB scope or class template used as value")),

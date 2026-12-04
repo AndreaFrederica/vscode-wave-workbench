@@ -183,6 +183,8 @@ impl SpiceRaw {
                     text: false,
                     object_reference: false,
                     real: true,
+                    vhdl_std_logic: false,
+                    vhdl_aggregates: None,
                     unit: match kind.as_str() {
                         "voltage" => Some("V".into()),
                         "current" => Some("A".into()),
@@ -299,6 +301,8 @@ impl SpiceRaw {
                         text: false,
                         object_reference: false,
                         real: true,
+                        vhdl_std_logic: false,
+                        vhdl_aggregates: None,
                         unit: match kind {
                             "V" | "I" => Some(if kind == "V" { "V" } else { "A" }.into()),
                             _ => None,

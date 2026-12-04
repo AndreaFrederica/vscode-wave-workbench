@@ -11,7 +11,7 @@ import {
   type AlignmentSide, type ComparisonGroup, type ComparisonOptions, type ComparisonTrigger, type NCompareRuleCheck,
 } from "./wave-compare-project";
 import { resolveComparisonPairs } from "./wave-compare-mapping";
-import { findComparisonArray, type ComparisonArray } from "./wave-compare-array";
+import { findComparisonArray, findVhdlComparisonAggregate, type ComparisonArray } from "./wave-compare-array";
 import { compileComparisonCondition, type ComparisonCondition } from "./wave-compare-condition";
 import { evaluateTraceValue } from "./rtl-trace-values";
 import { femtosecondsPerTick } from "./wave-time";
@@ -23,6 +23,7 @@ type CompareSignal = Signal & {
   slice?: { offset: number; width: number } | { offsets: number[]; width: number };
   members?: ComparisonArray["members"];
   declaration?: string;
+  vhdlAggregate?: true;
 };
 
 async function findPackedRecord(backend: Backend, name: string, width: number,
@@ -90,7 +91,8 @@ export async function findComparisonSignal(backend: Backend, name: string, noCas
     signal = await findSignal(backend, lookup, ".", noCase);
   } catch (error) {
     if (bits || comparisonSignalIssue(error as Error) !== "missingSignal") throw error;
-    const array = await findComparisonArray(backend, lookup, noCase);
+    const array = await findVhdlComparisonAggregate(backend, name, noCase) ??
+      await findComparisonArray(backend, lookup, noCase);
     if (!array || isRange && (noCase ? array.declaration.toLowerCase() !== name.toLowerCase() :
       array.declaration !== name)) throw error;
     return array;
@@ -127,7 +129,8 @@ export async function comparisonWaveSignal(backend: Backend, endpoint: string) {
 export async function comparisonWaveSignals(backend: Backend, endpoint: string) {
   const selection = comparisonSelection(endpoint);
   if (!selection.coordinates && !selection.bits && !await findExactSignal(backend, endpoint)) {
-    const array = await findComparisonArray(backend, selection.range ? selection.name : endpoint);
+    const array = await findVhdlComparisonAggregate(backend, endpoint) ??
+      await findComparisonArray(backend, selection.range ? selection.name : endpoint);
     if (array && (!selection.range || array.declaration === endpoint))
       return array.members.map(member => normalName(member.scope + "." + member.name, "."));
   }
@@ -291,7 +294,12 @@ export async function* readSignalEvents(
             }
             next[index] = head;
           }));
-          if (values.every(value => value !== undefined)) yield [tick, values.join("")];
+          if (values.every(value => value !== undefined)) {
+            const value = values.join("");
+            // Verdi compares aggregate members using the low two bits of each IEEE 1164 code.
+            yield [tick, descriptor.vhdlAggregate ?
+              value.replace(/[ux01zwlh-]/gi, bit => "01xz"["ux01zwlh-".indexOf(bit.toLowerCase()) & 3]) : value];
+          }
         } while (ordered && next.some(head => !head.done && head.value[0] === tick));
       }
     } finally {
@@ -7724,6 +7732,25 @@ async function* planWaveformGroup(
             ),
           ]);
       if (!leftSignal || !rightSignal) continue;
+      if (leftSignal.vhdlAggregate || rightSignal.vhdlAggregate) {
+        if ([leftSignal, rightSignal].some(signal =>
+          signal.vhdlAggregate && signal.members!.some(member => !member.vhdlStdLogic))) {
+          issues.push({ pair, reason: "VHDL aggregate comparison requires recorded std_logic members." });
+          continue;
+        }
+        const shape = (signal: CompareSignal) => {
+          if (!signal.vhdlAggregate) return;
+          const root = normalName(signal.declaration!, ".");
+          return JSON.stringify(signal.members!.map(member => [
+            (member.scope + "." + member.name).slice(root.length),
+            member.width,
+          ]));
+        };
+        if (shape(leftSignal) !== shape(rightSignal)) {
+          issues.push({ pair, reason: "incompatibleSignal" });
+          continue;
+        }
+      }
       const textPair = leftSignal.text && rightSignal.text;
       if ((names.textValuePairs || names.objectReferenceAnchors) &&
           (!textPair || groupOptions.trigger || nativePairLimit !== undefined)) {
@@ -7762,6 +7789,7 @@ async function* planWaveformGroup(
         names.candidate = rightSignal.declaration ?? names.candidate;
       }
       const differences: ComparisonDifference[] = nativePairLimit === undefined ? allDifferences : [];
+      const pairDifferenceStart = differences.length;
       const stabilityViolations: StabilityViolation[] = nativePairLimit === undefined ? allStabilityViolations : [];
       const conditionExhaustions: ConditionExhaustion[] = nativePairLimit === undefined ? allConditionExhaustions : [];
       let measuredStrobeWindows = 0;
@@ -10671,6 +10699,12 @@ async function* planWaveformGroup(
       }
       for (const side of unmapped)
         issues.push({ pair, side, reason: "unmappedObjectReference" });
+      if (leftSignal.vhdlAggregate && rightSignal.vhdlAggregate) {
+        for (const row of differences.slice(pairDifferenceStart)) {
+          row.referenceValue = row.referenceValue.toUpperCase();
+          row.candidateValue = row.candidateValue.toUpperCase();
+        }
+      }
       if (measurements && requiredStrobeWindows && measuredStrobeWindows === requiredStrobeWindows) {
         measurements.completeStrobeDurations ??= new Set();
         measurements.completeStrobeDurations.add(pair);

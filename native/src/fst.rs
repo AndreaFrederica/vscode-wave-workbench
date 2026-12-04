@@ -79,6 +79,8 @@ impl Fst {
                         text: false,
                         object_reference: false,
                         real,
+                        vhdl_std_logic: false,
+                        vhdl_aggregates: None,
                         unit: None,
                     });
                 }
