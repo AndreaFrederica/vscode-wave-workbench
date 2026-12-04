@@ -11685,6 +11685,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** TypeScript 类型检查、构建、命令清单解析和既有全量 Node 回归通过。
 - [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树、覆盖优先级可视化和更多离线属性仍需桌面对照。
 
+### 长期对齐批次 1397
+
+- [x] **Factory View 离线字段。** 离线 `FAC_TRACE` 行现在显式显示 `Action`、`Original Type`、`Override Type` 和 `Instance`，全局规则显示为 `<global>`。这些字段同时参与现有属性筛选和详情展示。
+- [x] **验证。** TypeScript 类型检查、构建和既有 Node 回归通过。
+- [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树、覆盖优先级可视化和更多离线属性仍需桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -450,6 +450,12 @@ export function registerWaveCommands(
       events.map(event => ({ event, depth: 0, parentUnavailable: false }))).map(({ event, depth, parentUnavailable }) => {
       const attributes = new Map(Object.entries(event.attributes ?? {}));
       const sequence = event.uvmSequence;
+      if (event.uvmFactory) {
+        attributes.set("Action", event.uvmFactory.action === "set" ? "SET" : "CREATE");
+        attributes.set("Original Type", event.uvmFactory.originalType);
+        attributes.set("Override Type", event.uvmFactory.overrideType);
+        attributes.set("Instance", event.uvmFactory.instance || "<global>");
+      }
       if (sequence) {
         if (event.message) attributes.set("Name", event.message);
         attributes.set("Kind", sequence.kind);
