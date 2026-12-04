@@ -239,7 +239,10 @@ export function registerWaveForegroundTools(
 
             if (isLiveTool(name)) return handleLiveTool(name, args, operation);
             if (name === "wave_events")
-              return verificationEventsTool(workspace, args, operation, createVerificationBackend);
+              return verificationEventsTool(workspace, args, operation, createVerificationBackend, file => backendPlan(
+                context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
+                file, message => output.append(message), "independent",
+              ).createWave());
             if (name === "wave_fsdb_transaction_compare")
               return compareFsdbTransactions(workspace, args, operation, createVerificationBackend);
             if (name === "wave_regression_triage")

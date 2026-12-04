@@ -564,7 +564,8 @@ async function main(workspace: string) {
       return interpreter.run(String(args.script), signal);
     }
     if (name === "wave_events")
-      return verificationEventsTool(workspace, args, signal, createVerificationBackend);
+      return verificationEventsTool(workspace, args, signal, createVerificationBackend,
+        file => backendPlan(extension, config, file, log, "independent").createWave());
     if (name === "wave_fsdb_transaction_compare")
       return compareFsdbTransactions(workspace, args, signal, createVerificationBackend);
     if (name === "wave_regression_triage")

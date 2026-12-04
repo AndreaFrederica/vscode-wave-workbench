@@ -5,6 +5,7 @@ mod declarations;
 mod events;
 mod plain;
 mod templates;
+mod transactions;
 
 use super::{
     bytes::invalid,
@@ -13,6 +14,7 @@ use super::{
 use crate::fsdb_container::Container;
 pub use declarations::{Declaration, HdlLanguage};
 pub use events::Events;
+pub use transactions::transaction_catalog;
 use std::collections::HashMap;
 use std::{
     fs::File,

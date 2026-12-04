@@ -1286,9 +1286,8 @@ struct Request {
     definition: Option<derived::Definition>,
     name: Option<String>,
     names: Option<Vec<String>>,
-    #[cfg(fsdb)]
     #[serde(rename = "transactionQuery")]
-    transaction_query: Option<fsdb_assertions::TransactionQuery>,
+    transaction_query: Option<Value>,
     #[cfg(fsdb)]
     #[serde(rename = "assertionQuery")]
     assertion_query: Option<fsdb_assertions::AssertionQuery>,
@@ -1351,11 +1350,29 @@ fn run(
             r.assertion_records,
             r.keep_assertion_cursor.unwrap_or(false),
         ),
+        "fsdbTransactions" if independent => {
+            let query = r.transaction_query.as_ref().and_then(Value::as_object);
+            if !query.is_some_and(|query| query.get("streamsOnly").and_then(Value::as_bool) == Some(true) &&
+                query.keys().all(|key| matches!(key.as_str(), "streamsOnly" | "scaleFs"))) {
+                return Err("The independent FSDB transaction reader supports the stream catalogue only".into());
+            }
+            let catalog = wavebench_reader::independent::fsdb::transaction_catalog(
+                r.path.ok_or("Missing transaction FSDB path")?,
+            ).map_err(|error| error.to_string())?;
+            let mut result = serde_json::to_value(catalog).map_err(|error| error.to_string())?;
+            result["transactions"] = json!([]);
+            result["relations"] = json!([]);
+            result["visited"] = json!(0);
+            result["unreadable"] = json!(0);
+            result["truncated"] = json!(false);
+            Ok(result)
+        }
         #[cfg(fsdb)]
         "fsdbTransactions" => fsdb_assertions::read_transactions(
             &r.path.ok_or("Missing transaction FSDB path")?,
             r.limit.unwrap_or(10000),
-            r.transaction_query.unwrap_or_default(),
+            r.transaction_query.map(serde_json::from_value).transpose()
+                .map_err(|error| error.to_string())?.unwrap_or_default(),
         ),
         #[cfg(fsdb)]
         "kdbOpen" => native_kdb.open(&r.path.ok_or("Missing KDB directory")?),

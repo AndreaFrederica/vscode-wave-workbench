@@ -657,7 +657,7 @@ async function readFsdbVerification(
   let transactionSegments: TransactionSegment[] | undefined;
   let transactionSource: string | undefined;
   const readTransactions = async () => {
-    let input = filename;
+    let input = transactionQuery?.streamsOnly && recording?.segments.length === 1 ? recording.segments[0] : filename;
     if (recording && recording.segments.length > 1) {
       // NPI can repeat one member's transactions and omit another's under the virtual handle.
       const sources: TransactionSegment[] = [];
@@ -995,8 +995,16 @@ export function verificationEventsTool(
   args: Record<string, unknown>,
   operation: AbortSignal,
   backend?: VerificationBackend,
+  independentBackend?: VerificationBackend,
 ) {
   const { stream, start, end, streamsOnly, transactionId, transactionIds } = args;
+  const filename = resolve(workspace, String(args.path));
+  if (args.backend === "independent") {
+    if (!isFsdb(filename) || streamsOnly !== true || [stream, start, end, transactionId, transactionIds, args.assertionRecord]
+        .some(value => value !== undefined) || (args.kind !== undefined && args.kind !== "transaction"))
+      throw Error("The independent FSDB reader supports transaction stream catalogues with streamsOnly enabled.");
+    backend = independentBackend;
+  }
   const transactionQuery =
     transactionId !== undefined ||
     transactionIds !== undefined ||
@@ -1014,7 +1022,7 @@ export function verificationEventsTool(
         }
       : undefined;
   return readVerificationEvents(
-    resolve(workspace, String(args.path)),
+    filename,
     {
       scale: args.scale as string | undefined,
       limit: args.limit as number | undefined,

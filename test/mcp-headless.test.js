@@ -10391,6 +10391,32 @@ test("native FSDB reads several transaction IDs together and reports missing IDs
 });
 
 const transactionWindowFixture = process.env.WAVE_TEST_VCS_TRANSACTION_WINDOW;
+const independentCatalogueFixture = process.env.WAVE_TEST_VCS_TRANSACTION_CATALOGUE;
+test("independent FSDB transaction catalogue reads physical and virtual recordings", {
+  skip: !independentCatalogueFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-fsdb-catalogue-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  for (const name of ["first.fsdb", "second.fsdb"])
+    fs.copyFileSync(path.join(independentCatalogueFixture, name), path.join(workspace, name));
+  const manifest = "@FSDB rc file Version 1.0\n[VRTL_FILE_HEADER]\nVersion = 1\n[VRTL_FILE_SOURCE]\nFileType = switch\n";
+  fs.writeFileSync(path.join(workspace, "one.vf"), manifest + "File1 = first.fsdb\n");
+  fs.writeFileSync(path.join(workspace, "both.vf"), manifest + "File1 = first.fsdb\nFile2 = second.fsdb\n");
+  const [physical, single, segmented] = callTraceMcp(workspace, ["first.fsdb", "one.vf", "both.vf"].map(file =>
+    ["wave_events", { path: file, streamsOnly: true, backend: "independent" }],
+  ), 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(workspace, "unused-verdi") });
+  assert.deepEqual(physical.transactionStreams, ["$trans_root.tb.left"]);
+  assert.deepEqual(single.transactionStreams, physical.transactionStreams);
+  assert.deepEqual(segmented.transactionStreams, ["$trans_root.tb.left", "$trans_root.tb.right"]);
+  for (const result of [physical, single, segmented]) {
+    assert.deepEqual(result.transactionRelationNames, ["annotate-to", "belong-to", "parent-child", "succ-predecessor"]);
+    assert.deepEqual(result.events, []);
+    assert.deepEqual(result.relations, []);
+    assert.equal(result.coverage.finalized, true);
+    assert.equal(result.coverage.visitedTransactions, 0);
+  }
+});
+
 test("FSDB transaction windows retain overlapping and unfinished rows with exact tick conversion", {
   skip: !transactionWindowFixture,
 }, () => {

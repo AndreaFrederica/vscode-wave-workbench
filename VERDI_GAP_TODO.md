@@ -11295,7 +11295,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **UVM 成员和槽末值索引。** VCS T-2022.06-SP2 以模板类型 7 录制 `longint unsigned request_stream`。带事务的 FSDB 在仅记录槽末值时也可能设置索引位置的高标志位。独立后端按 64 位读取该成员，并在已识别事务目录的文件中接受该标志位。录波的同 tick 历史能力沿用波形头部的标志。
 - [x] **真实录波对照。** 三份原先报错的 UVM 录波和一对并行手工事务录波均可打开。Verdi SDK 与独立后端的 `request_stream`、所查 `m_sequence_state` 和 RTL 时钟历史一致。VS Code 从两类录波分别添加 `request_stream` 和 `tb.clk`，保存并重开工程后恢复 2 ns 和 7 ns 的选中游标。证据见 `/tmp/ww-fsdb-uvm-layout-1343.BCRYwm` 的 `native-values.jsonl` 和 `desktop-window-evidence.json`。
 - [x] **集中回归。** 独立后端 Release 构建通过。Rust 20 项通过、0 项失败、1 项忽略。Node 384 项通过、0 项失败、727 项按夹具配置跳过，见同目录的 `rust-tests.log` 和 `regression.log`。
-- [ ] **剩余范围。** 事务目录、事务关系和断言记录的独立读取仍待验收。
+- [x] **事务目录。** 事务流和关系类型的独立读取见批次 1344。
+
+### 长期对齐批次 1344
+
+- [x] **独立事务目录。** `wave_events` 传入 `streamsOnly: true` 和 `backend: "independent"` 可读取完整事务流路径及声明的关系类型。单段与多段 `.vf` 逐个读取物理成员。原有事务详情继续使用 Verdi SDK。
+- [x] **真实 VCS 对照。** 五份物理录波覆盖手工事务、两条独立流和 UVM 自动录制。独立后端读出的流路径及关系类型与 Verdi SDK 逐项一致，其中 UVM 录波包含 `ce_link` 类型。MCP 将 SDK 路径设为无效路径后，单文件和两类虚拟清单仍能返回目录。证据见 `/tmp/ww-fsdb-independent-tx-1344.L6GSZa` 的 `oracle.jsonl` 和 `independent.jsonl`。
+- [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 构建检查和 TypeScript 类型检查通过。Node 385 项通过、0 项失败、727 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。见同目录 `regression.log` 和 `rust-tests.log`。
+- [ ] **剩余范围。** 事务 ID、时间区间、属性、关系端点和断言记录的独立解码仍待实现和验收。
 
 ### 长期对齐批次 1233
 
