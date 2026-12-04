@@ -7437,9 +7437,10 @@ async function* planWaveformGroup(
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
       const sharedIntervals = intersectWindows(left.intervals, right.intervals);
       let retainedCommonApertures: TimeWindow[] | undefined;
+      let retainedClockClose: { side: 0 | 1; lastSample: bigint; lastAperture: TimeWindow } | undefined;
       if (nativePairLimit !== undefined && !orderedStrobes && offset === 0n && referenceScale === candidateScale &&
-          filteredSide === undefined && matchingPoints && singleEnable && conditions.every(gates => gates[0].end === end) &&
-          !sameEnabledPoints && "clock" in rules[0] && "clock" in rules[1] &&
+          filteredSide === undefined && matchingPoints && singleEnable &&
+          "clock" in rules[0] && "clock" in rules[1] &&
           BigInt(rules[0].setupFs ?? "0") === 0n && BigInt(rules[1].setupFs ?? "0") === 0n &&
           BigInt(rules[0].holdFs ?? "0") > 0n && rules[0].holdFs === rules[1].holdFs &&
           sampleDelays.every(delay => delay === 0n)) {
@@ -7447,13 +7448,35 @@ async function* planWaveformGroup(
         const shorter = shorterSide === 0 ? left : right;
         const longer = shorterSide === 0 ? right : left;
         const leading = longer.enabled.length - shorter.enabled.length;
-        if (leading > 0 && shorter.enabled.length > 0 && sharedIntervals.length === shorter.enabled.length &&
-            (shorterSide === 1 || leading >= sharedIntervals.length) &&
+        if (conditions.every(gates => gates[0].end === end) && leading > 0 &&
+            shorter.enabled.length > 0 && sharedIntervals.length === shorter.enabled.length &&
             shorter.enabled.every((point, index) => point === longer.enabled[index + leading])) {
-          // The earlier gate consumes the pending samples before the common
-          // apertures open. Those samples reduce the later cursor's remaining comparisons.
-          retainedCommonApertures = sharedIntervals.slice(0, Math.max(0, sharedIntervals.length - leading));
+          // The golden cursor advances through the secondary's prefix before
+          // comparing shared apertures. A secondary prefix can exhaust the golden cursor.
+          retainedCommonApertures = shorterSide === 0 ? [] : sharedIntervals.slice(0, Math.max(0, sharedIntervals.length - leading));
           clippedClockExhaustion = strobeExhaustion(shorterSide, shorter.enabled.at(-1)!, end);
+        } else if (conditions.every(gates => gates[0].end === end) && sameEnabledPoints && left.enabled.length > 0 &&
+            conditions[1][0].start === start) {
+          const [goldenOpening, secondaryOpening] = await Promise.all(conditions.map(([gate], side) =>
+            gate.start === start ? enable.openingBeforeSelection[side]() : gate.start));
+          if (timing[1]?.sampleTimes?.some(sample => sample >= secondaryOpening && sample < goldenOpening && sample < start)) {
+            // A selection beginning after an unmatched secondary edge keeps
+            // the exhaustion of the golden cursor from that earlier opening.
+            retainedCommonApertures = [];
+            clippedClockExhaustion = strobeExhaustion(0, left.enabled.at(-1)!, end);
+          }
+        } else if (conditions[0][0].end !== conditions[1][0].end) {
+          const side = conditions[0][0].end < conditions[1][0].end ? 0 : 1;
+          const stopped = side === 0 ? left : right;
+          const peer = side === 0 ? right : left;
+          const lastAperture = sharedIntervals.at(-1);
+          if (lastAperture && stopped.enabled.at(-1) === lastAperture.start &&
+              peer.enabled.at(-1)! > lastAperture.start && sharedIntervals.every(window =>
+                left.clockIntervals.get(window.start)?.end === window.end &&
+                right.clockIntervals.get(window.start)?.end === window.end)) {
+            retainedCommonApertures = sharedIntervals;
+            retainedClockClose = { side, lastSample: stopped.points.at(-1)!, lastAperture };
+          }
         }
       }
       const overlappingClockEnable = options.nativeMaxErrorsPerSignal !== undefined &&
@@ -7646,7 +7669,7 @@ async function* planWaveformGroup(
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
         sharedEnables, clockComparisonWindows, synchronizedAperture, clockReplayWindows, independentlyGatedApertures,
-        retainedCommonApertures,
+        retainedCommonApertures, retainedClockClose,
         delayedPointReports, apertureFallback, clippedClockExhaustion, apertureOffset,
         earlierShiftedOpening, shiftedBoundary, apertureStart,
         exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
@@ -10516,6 +10539,8 @@ async function* planWaveformGroup(
               operation, condition, orderedComparison && overlaps ? enable?.earlierOpeningSides : undefined,
               nativePairLimit !== undefined && !options.trigger && options.condition !== undefined && !enable?.exhausted,
               clockComparisonWindows && strobe?.synchronizedAperture?.setup ? strobe.synchronizedAperture : undefined);
+          const retainedClose = strobe?.retainedClockClose;
+          let terminalMismatch = false;
           try {
             for (;;) {
               const entry = await edges.next();
@@ -10524,6 +10549,7 @@ async function* planWaveformGroup(
                 break;
               }
               const row = entry.value;
+              if (retainedClose && BigInt(row.endFsExclusive) === retainedClose.lastAperture.end) terminalMismatch = true;
               if (projectedClockWindows) {
                 const referenceReportScale = max(referenceScale, candidateScale);
                 const referenceTime = floorToTick(BigInt(row.startFs), referenceReportScale);
@@ -10545,6 +10571,11 @@ async function* planWaveformGroup(
                 truncated = true;
                 if (!replayAperture && BigInt(latest.startFs) <= BigInt(row.startFs)) break;
               }
+            }
+            if (retainedClose) {
+              const { side, lastSample, lastAperture } = retainedClose;
+              conditionExhaustions.push({ pair, ...windowIdentity,
+                ...strobeExhaustion(side, terminalMismatch ? lastAperture.start : lastSample, end) });
             }
           } catch (error) {
             operation.throwIfAborted();
