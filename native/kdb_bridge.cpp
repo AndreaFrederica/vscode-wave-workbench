@@ -950,6 +950,8 @@ struct AssertionReader {
     decltype(&npi_fsdb_sig_property_str) signal_string;
     decltype(&npi_fsdb_create_vct) create_cursor;
     decltype(&npi_fsdb_release_vct) free_cursor;
+    decltype(&npi_fsdb_sig_by_name) by_name;
+    decltype(&npi_fsdb_goto_time) seek;
     decltype(&npi_fsdb_goto_first) first;
     decltype(&npi_fsdb_goto_next) next;
     decltype(&npi_fsdb_vct_duration) duration;
@@ -1018,6 +1020,35 @@ struct AssertionReader {
                 cursor = nullptr;
             }
         }
+    }
+
+    bool read_block(npiFsdbFileHandle file, const char* path, uint64_t first_end,
+                    unsigned rows, AssertionCB emit, void* user) {
+        if (!by_name || !seek) return false;
+        auto signal = by_name(file, path, nullptr);
+        NPI_INT32 kind;
+        if (!signal || !signal_property(npiFsdbSigAssertionType, signal, &kind)) return false;
+        auto full_name = signal_string(npiFsdbSigFullName, signal);
+        if (!full_name || std::strcmp(full_name, path) != 0) return false;
+        std::unique_ptr<void, decltype(free_cursor)> block(create_cursor(signal), free_cursor);
+        if (!block) return false;
+        const auto handle = block.get();
+        if (!(first_end && seek(handle, first_end - 1)) && !first(handle)) return false;
+        npiFsdbTime start, end;
+        for (unsigned skipped = 0;; ++skipped) {
+            if (!duration(handle, &start, &end) || end > first_end) return false;
+            if (end == first_end) break;
+            if (skipped == 4096 || !next(handle)) return false;
+        }
+        for (unsigned i = 0; i < rows; ++i) {
+            npiFsdbValue status = {};
+            value_format(handle, status.format);
+            if (end < start || (status.format != npiFsdbStringVal && status.format != npiFsdbEnumStrVal) ||
+                !value(handle, &status) || !status.value.str || !emit(user, path, status.value.str, start, end))
+                return false;
+            if (i + 1 < rows && (!next(handle) || !duration(handle, &start, &end))) return false;
+        }
+        return true;
     }
 };
 
@@ -1614,6 +1645,8 @@ void* wave_fsdb_open_assertions(const char* home, const char* path, const char* 
         !bind(reader.duration, "_Z21npi_fsdb_vct_durationPvPyS0_") ||
         !bind(reader.value_format, "_Z25npi_fsdb_vct_value_formatPvR14npiFsdbValType") ||
         !bind(reader.value, "_Z18npi_fsdb_vct_valuePvP12npiFsdbValue")) return nullptr;
+    reader.by_name = reinterpret_cast<decltype(reader.by_name)>(dlsym(lib, "_Z20npi_fsdb_sig_by_namePvPKcS_"));
+    reader.seek = reinterpret_cast<decltype(reader.seek)>(dlsym(lib, "_Z18npi_fsdb_goto_timePvy"));
     try {
         const auto file = scan->database.file;
         reader.signals = reader.top_signals(file);
@@ -1636,6 +1669,25 @@ int wave_fsdb_assertion_page(void* handle, AssertionCB emit, const char* request
         return 1;
     } catch (...) {
         error_text = "Verdi could not traverse FSDB assertion outcomes";
+        return 0;
+    }
+}
+
+int wave_fsdb_assertion_metadata(void* handle, void (*scale)(void*, const char*), void* user, int* file_complete) {
+    try {
+        static_cast<AssertionScan*>(handle)->database.metadata(scale, user, file_complete);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int wave_fsdb_assertion_block(void* handle, const char* path, uint64_t first_end, unsigned rows,
+                             AssertionCB emit, void* user) {
+    auto& scan = *static_cast<AssertionScan*>(handle);
+    try {
+        return scan.reader.read_block(scan.database.file, path, first_end, rows, emit, user);
+    } catch (...) {
         return 0;
     }
 }

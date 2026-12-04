@@ -6180,6 +6180,38 @@ test("assertion indexes apply inclusive windows in record order and follow FSDB 
   assert.equal(calls.length, 2);
 });
 
+test("a dense FSDB assertion index seeks by completion tick and verifies original ordinals", {
+  skip: !process.env.WAVE_TEST_VCS_DENSE_ASSERTIONS,
+}, async () => {
+  const backend = new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND ??
+    path.resolve(__dirname, "../bin/wave-backend"), { useVerdiLibraries: true });
+  const filename = process.env.WAVE_TEST_VCS_DENSE_ASSERTIONS;
+  const read = (assertionWindow, limit = 1) => backend.request("fsdbAssertions", { path: filename, limit, assertionWindow });
+  const window = { firstStartFs: "22001000000", lastStartFs: "22001000000" };
+  try {
+    const { assertionIndexOverflow, assertionSparseIndex: sparseIndex } =
+      await read({ ...window, indexLimit: 4096, buildSparseIndex: true });
+    assert.equal(assertionIndexOverflow, true);
+    assert.ok(sparseIndex.blocks.length > 1);
+    const normal = await read(window, 2);
+    const sought = await read({ ...window, sparseIndex }, 2);
+    assert.deepEqual(normal.recordNumbers, [11001, 11004]);
+    assert.deepEqual(sought.recordNumbers, normal.recordNumbers);
+    assert.deepEqual(sought.attempts, normal.attempts);
+    assert.equal(sought.attempts[1].end, "22003");
+    assert.equal(sought.truncated, false);
+    assert.equal(sought.assertionSparseIndexUsed, true);
+    assert.ok(sought.visited < normal.visited / 20);
+    const limited = await read({ ...window, sparseIndex });
+    assert.deepEqual(limited.recordNumbers, [11001]);
+    assert.equal(limited.truncated, true);
+    sparseIndex.blocks.at(-1).digest = "0".repeat(64);
+    await assert.rejects(read({ ...window, sparseIndex }, 2), /index no longer matches/);
+  } finally {
+    backend.dispose();
+  }
+});
+
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {
   const operations = parseVerdiAssertionOperations([
     "check/*0*/: assert property(p/*0*//*5*/);",

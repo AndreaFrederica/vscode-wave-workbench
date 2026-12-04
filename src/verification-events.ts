@@ -791,7 +791,7 @@ async function readFsdbVerification(
       }
       const { truncated, queryApplied, windowApplied, visited } = page;
       return { events, scale, truncated, queryApplied, windowApplied, visited, finalized, unreadable,
-        indexUsed: windowRead?.indexUsed };
+        indexUsed: windowRead?.indexUsed, sparseIndexUsed: page.assertionSparseIndexUsed };
     } finally {
       backend?.dispose();
     }
@@ -907,6 +907,7 @@ async function readFsdbVerification(
       ...(assertions?.queryApplied && { assertionQuery, visitedAssertions: assertions.visited }),
       ...(assertions?.windowApplied && { assertionWindow, visitedAssertions: assertions.visited }),
       ...(assertions?.indexUsed && { assertionIndexUsed: true }),
+      ...(assertions?.sparseIndexUsed && { assertionSparseIndexUsed: true }),
       scaleFs: String(sourceScale),
       complete:
         finalized &&

@@ -19,7 +19,9 @@ function digest(data: string | Buffer) {
   return createHash("sha256").update(data).digest("hex");
 }
 
-async function cacheSlot(key: string, type: "execution" | "transaction" = "execution") {
+type CacheType = "execution" | "transaction" | "assertion";
+
+async function cacheSlot(key: string, type: CacheType = "execution") {
   const directory =
     process.env.WAVE_WORKBENCH_REPLAY_CACHE_DIR ??
     path.join(homedir(), ".wave-workbench", "execution-index-v1");
@@ -33,10 +35,10 @@ async function cacheSlot(key: string, type: "execution" | "transaction" = "execu
   )
     return;
   const slot = Number.parseInt(digest(key).slice(0, 8), 16) % slotCount;
-  return path.join(directory, (type === "transaction" ? "transaction-" : "") + slot + ".json");
+  return path.join(directory, (type === "execution" ? "" : type + "-") + slot + ".json");
 }
 
-export async function readReplayCache(key: string, type?: "transaction"): Promise<unknown> {
+export async function readReplayCache(key: string, type?: CacheType): Promise<unknown> {
   try {
     const filename = await cacheSlot(key, type);
     if (!filename || !(await lstat(filename)).isFile()) return;
@@ -66,7 +68,7 @@ export async function readReplayCache(key: string, type?: "transaction"): Promis
   }
 }
 
-export async function writeReplayCache(key: string, value: unknown, type?: "transaction") {
+export async function writeReplayCache(key: string, value: unknown, type?: CacheType) {
   let temporary: string | undefined;
   try {
     const filename = await cacheSlot(key, type);

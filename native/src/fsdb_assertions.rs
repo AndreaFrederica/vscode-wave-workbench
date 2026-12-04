@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::os::unix::fs::MetadataExt;
 
+mod assertion_sparse;
+
 extern "C" {
     fn wave_kdb_error() -> *const c_char;
     fn wave_fsdb_open_assertions(
@@ -135,6 +137,13 @@ extern "C" fn record_attempt(
             index.collect(recording.visited, bytes + 64, row);
             building_index = !index.overflow;
         }
+        if let Some(sparse) = window.sparse.as_mut() {
+            let (path, status) = unsafe { (CStr::from_ptr(path), CStr::from_ptr(result)) };
+            if !sparse.collect(recording.visited, path, status, start, end) {
+                window.sparse = None;
+            }
+            building_index |= window.sparse.is_some();
+        }
         // An index covers the property scope even if the returned window is already full.
         if recording.truncated {
             return i32::from(building_index);
@@ -196,6 +205,8 @@ pub struct AssertionWindowQuery {
     first_start_fs: Option<String>,
     last_start_fs: Option<String>,
     index_limit: Option<usize>,
+    build_sparse_index: Option<bool>,
+    sparse_index: Option<assertion_sparse::Index>,
 }
 
 struct AssertionWindow {
@@ -203,6 +214,8 @@ struct AssertionWindow {
     first: Option<i128>,
     last: Option<i128>,
     index: Option<AssertionIndexBuilder>,
+    sparse: Option<assertion_sparse::Builder>,
+    saved_index: Option<assertion_sparse::Index>,
 }
 
 impl TryFrom<AssertionWindowQuery> for AssertionWindow {
@@ -225,7 +238,8 @@ impl TryFrom<AssertionWindowQuery> for AssertionWindow {
         let index = query.index_limit.map(|limit| AssertionIndexBuilder {
             limit: limit.clamp(1, 4096), bytes: 0, records: Vec::new(), overflow: false,
         });
-        Ok(Self { paths, first, last, index })
+        let sparse = (query.build_sparse_index == Some(true) && query.sparse_index.is_none()).then(Default::default);
+        Ok(Self { paths, first, last, index, sparse, saved_index: query.sparse_index })
     }
 }
 
@@ -267,7 +281,8 @@ pub fn read(
     if window.is_some() && (query.is_some() || records.is_some() || keep_cursor || offset != 0) {
         return Err("An assertion window requires a fresh scan".into());
     }
-    let window = window.map(AssertionWindow::try_from).transpose()?;
+    let mut window = window.map(AssertionWindow::try_from).transpose()?;
+    let saved_index = window.as_mut().and_then(|window| window.saved_index.take());
     if let Some(records) = records.as_ref() {
         if keep_cursor || query.is_some() || offset != 0 || records.is_empty() ||
             records.len() > limit.min(1000) || records[0] == 0 ||
@@ -316,20 +331,28 @@ pub fn read(
     };
     let mut unreadable = 0;
     let mut complete = 0;
-    let ok = unsafe {
-        wave_fsdb_assertion_page(
-            cursor.handle.as_ptr(),
-            record_attempt,
-            requested_path.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
-            record_scale,
-            (&mut recording as *mut Recording).cast(),
-            &mut unreadable,
-            &mut complete,
-        )
+    let index_visited = if let Some(index) = saved_index {
+        let visited = assertion_sparse::read(cursor.handle.as_ptr(), &mut recording, index)
+            .ok_or("The FSDB assertion index no longer matches the recording")?;
+        complete = 1;
+        Some(visited)
+    } else {
+        let ok = unsafe {
+            wave_fsdb_assertion_page(
+                cursor.handle.as_ptr(),
+                record_attempt,
+                requested_path.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+                record_scale,
+                (&mut recording as *mut Recording).cast(),
+                &mut unreadable,
+                &mut complete,
+            )
+        };
+        if ok == 0 {
+            return Err(text(unsafe { wave_kdb_error() }));
+        }
+        None
     };
-    if ok == 0 {
-        return Err(text(unsafe { wave_kdb_error() }));
-    }
     if recording.scale.is_empty() {
         return Err("Verdi reported no FSDB time precision".into());
     }
@@ -354,18 +377,27 @@ pub fn read(
         "finalized": complete != 0,
         "queryApplied": start_fs.is_some(),
         "windowApplied": recording.window.is_some(),
-        "visited": recording.visited,
+        "visited": index_visited.unwrap_or(recording.visited),
         "nextOffset": next_offset,
         "cursorRetained": retained,
         "recordOffset": offset,
         "recordNumbers": (recording.requested_records.is_some() || recording.window.is_some()).then_some(recording.returned_records),
         "attempts": recording.events,
     });
-    if let Some(index) = recording.window.and_then(|window| window.index) {
-        if index.overflow {
-            result["assertionIndexOverflow"] = json!(true);
-        } else if complete != 0 && unreadable == 0 {
-            result["assertionIndex"] = json!(index.records);
+    if index_visited.is_some() {
+        result["assertionSparseIndexUsed"] = json!(true);
+    } else if let Some(window) = recording.window {
+        if let Some(index) = window.index {
+            if index.overflow {
+                result["assertionIndexOverflow"] = json!(true);
+            } else if complete != 0 && unreadable == 0 {
+                result["assertionIndex"] = json!(index.records);
+            }
+        }
+        if complete != 0 && unreadable == 0 {
+            if let Some(sparse) = window.sparse {
+                result["assertionSparseIndex"] = json!(sparse.finish(recording.scale));
+            }
         }
     }
     Ok(result)
