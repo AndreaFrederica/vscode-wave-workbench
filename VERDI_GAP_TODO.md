@@ -10876,6 +10876,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面上游追踪及游标联动。** 预先打开带 RTL 绑定的两侧波形工程。在真实 VS Code 桌面分别打开 VCS FSDB 生成的多波形对 `.ncr` 和 `.nce`，从截至 8 ns、7 ns 的两轮差异各发起追踪。四次均显示 `zero_rank_tb.drive` 及 4 ns 的已核验待测取样。选择候选后，两边波形均显示 `drive`，A 游标分别为 0 ns 和 4 ns。证据见 `/tmp/ww-ncompare-desktop-1284.srDw4K` 的 `ncr-evidence.json`、`desktop-evidence.json` 和四张截图。
 - [x] **集中回归。** 构建、类型检查和空白检查通过。Node 355 项通过、0 项失败、737 项按夹具配置跳过。此夹具的追踪整体覆盖仍为部分。
 
+### 长期对齐批次 1285
+
+- [x] **按时间和按层次浏览差异。** 对照 Verdi `verdi.pdf` pp. 797–798。在每个波形对内，按时间模式使用精确的基准时刻排序，同刻按基准信号路径排序。按层次模式显示可独立折叠的实例与信号，同一基准信号下按时间排序。切换视图保留选中记录，筛选、导航、属性和波形动作使用同一条原始记录。
+- [x] **Verdi GUI 和 VS Code 桌面对照。** Verdi GUI 在真实 VCS FSDB 报告中把 `alpha` 的两条差异与 `beta` 的一条差异分组。VS Code 在包含同一波形对的双波形报告中验证 10、30、50 ns 的时间顺序和 10、50、30 ns 的层次顺序。展开、折叠、筛选、切换后保留选择及从层次视图跳到双侧 30 ns 通过。第二对的 `9007199254740993 ps` 跳转也通过。证据见 `/tmp/ww-ncompare-view-1285.w7kFqA` 的 `desktop-evidence.json`、`verdi-hierarchy.png` 和 `desktop-hierarchy.png`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。Node 355 项通过、0 项失败、737 项按夹具配置跳过。复杂 HDL 转义路径的原版排序仍待对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -190,6 +190,8 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       }
       tr.filter-match { background:var(--vscode-diffEditor-insertedTextBackground); }
       tr.selected { background:var(--vscode-list-activeSelectionBackground); color:var(--vscode-list-activeSelectionForeground); }
+      .hierarchy-group th { background:var(--vscode-sideBarSectionHeader-background); font-weight:normal; }
+      .hierarchy-group button { background:transparent; color:inherit; text-align:left; overflow-wrap:anywhere; }
     </style></head><body>
     <header><h2>波形比较</h2>${multiple
       ? "<ol>" + results.map(report => "<li>" + pairSummary(report) + "</li>").join("") + "</ol>"
@@ -209,6 +211,8 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       result.alignment.mode === "time" ? "<p>数字信号比较 · " + (result.digitalSampling === "ordered" ? "含同刻有序变化" : "槽末稳定值") + "</p>" : ""}
     ${result.alignment.mode === "cycle" ? "<p>时钟边沿对齐 · 基准 " + result.alignment.referenceCycles + " 拍 · 待测 " + result.alignment.candidateCycles + " 拍" + (result.alignment.clockGap ? " · 比较覆盖不完整" : "") + "</p>" : ""}
     <div class="tools"><input id="filter" aria-label="按信号、实例、时间或值筛选" placeholder="按信号、实例、时间或值筛选">
+    ${rows ? '<label>差异视图 <select id="view-order"><option value="time">按时间</option><option value="hierarchy">按层次</option></select></label>' +
+      '<button id="expand-hierarchy" hidden>展开全部</button><button id="collapse-hierarchy" hidden>折叠全部</button>' : ""}
     ${rows ? '<button id="filter-open">高级筛选</button><button id="filter-reset" disabled>重置筛选</button><output id="filter-count" aria-live="polite" hidden></output>' : ""}
     <button id="first">首个差异</button><button id="previous">上一个差异</button>
     <button id="next">下一个差异</button><button id="last">末个差异</button>
@@ -247,7 +251,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       <form method="dialog"><button>关闭</button></form>
     </dialog>
     <table><thead><tr><th>基准开始 (fs)</th><th>基准结束，不含 (fs)</th><th>基准值</th><th>待测值和时间</th></tr></thead>
-    <tbody>${rows}</tbody></table>
+    <tbody id="differences">${rows}</tbody></table>
     ${results.some(report => report.stabilityViolations?.length)
       ? "<h3>稳定性违例</h3><ul>" + results.flatMap((result, reportIndex) => (result.stabilityViolations ?? []).map((item, index) =>
         '<li data-report="' + reportIndex + '"><button data-action="stability-jump" data-check="' + index + '">' +
@@ -314,7 +318,11 @@ function resultPage(results: ComparisonResult[], nonce: string) {
     }
     <script nonce="${nonce}">
       const host = acquireVsCodeApi();
-      const rows = Array.from(document.querySelectorAll("tbody tr"));
+      const tableBody = document.getElementById("differences");
+      const rows = Array.from(tableBody.rows);
+      const order = document.getElementById("view-order");
+      const expand = document.getElementById("expand-hierarchy");
+      const collapse = document.getElementById("collapse-hierarchy");
       const actions = document.getElementById("actions");
       const sync = document.getElementById("sync-waveform");
       const navigation = ["first", "previous", "next", "last"].map(id => document.getElementById(id));
@@ -328,6 +336,10 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       const propertiesDialog = document.getElementById("properties-dialog");
       let selected;
       let visible = rows;
+      let orderedRows = rows;
+      const collapsed = new Set();
+      const branches = new Map();
+      const rowBranches = new Map();
       let advanced;
       let appliedFilter;
       let pendingFilter;
@@ -355,12 +367,30 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         const filter = quickFilter.value.toLowerCase().trim();
         const filtering = Boolean(filter || advanced);
         let matches = 0;
-        visible = rows.filter(row => {
+        const displayRows = orderedRows.filter(row => {
           const textMatches = !filter || row.textContent.toLowerCase().includes(filter);
           const matched = textMatches && (!advanced || advanced.rows.has(row));
           if (matched) matches++;
-          row.hidden = !textMatches || (advanced?.display === "filtered" && !matched);
+          const display = textMatches && (advanced?.display !== "filtered" || matched);
           row.classList.toggle("filter-match", advanced?.display === "all" && matched);
+          return display;
+        });
+        const displayed = new Set(displayRows);
+        const byHierarchy = order?.value === "hierarchy";
+        const counts = new Map();
+        for (const row of displayRows) {
+          for (const branch of rowBranches.get(row) ?? [])
+            counts.set(branch, (counts.get(branch) ?? 0) + 1);
+        }
+        for (const [key, branch] of branches) {
+          const count = counts.get(key) ?? 0;
+          const expanded = !collapsed.has(key);
+          branch.row.hidden = !byHierarchy || !count || branch.parents.some(parent => collapsed.has(parent));
+          branch.button.setAttribute("aria-expanded", String(expanded));
+          branch.button.textContent = (expanded ? "▾ " : "▸ ") + branch.label + " · " + count;
+        }
+        visible = orderedRows.filter(row => {
+          row.hidden = !displayed.has(row) || (byHierarchy && rowBranches.get(row).some(branch => collapsed.has(branch)));
           return !row.hidden;
         });
         if (selected?.hidden) {
@@ -383,6 +413,78 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       quickFilter.oninput = refreshFilter;
       function hierarchy(path) {
         return path.replaceAll("/", ".").split(".").filter(Boolean);
+      }
+      const compare = (left, right) => left < right ? -1 : left > right ? 1 : 0;
+      const sortKeys = new Map(rows.map(row => [row, {
+        report: Number(row.dataset.report), tick: BigInt(row.dataset.start),
+        reference: hierarchy(row.dataset.reference), candidate: hierarchy(row.dataset.candidate),
+      }]));
+      function comparePath(left, right) {
+        for (let index = 0; index < Math.min(left.length, right.length); index++) {
+          const difference = compare(left[index], right[index]);
+          if (difference) return difference;
+        }
+        return compare(left.length, right.length);
+      }
+      const multipleReports = new Set(rows.map(row => row.dataset.report)).size > 1;
+      function hierarchyRows(row, fragment) {
+        const { report, reference } = sortKeys.get(row);
+        const path = reference.length ? reference : [row.dataset.candidate];
+        const levels = multipleReports ? ["波形对 " + (report + 1), ...path] : path;
+        const keys = [];
+        for (let depth = 0; depth < levels.length; depth++) {
+          const key = JSON.stringify([report, levels.slice(0, depth + 1), depth === levels.length - 1]);
+          if (!branches.has(key)) {
+            const heading = document.createElement("tr");
+            heading.className = "hierarchy-group";
+            const cell = document.createElement("th");
+            cell.colSpan = 4;
+            const button = document.createElement("button");
+            button.type = "button";
+            button.style.marginInlineStart = Math.min(depth, 12) + "rem";
+            button.onclick = () => {
+              if (collapsed.has(key)) collapsed.delete(key);
+              else collapsed.add(key);
+              refreshFilter();
+            };
+            cell.append(button);
+            heading.append(cell);
+            branches.set(key, { row: heading, button, label: levels[depth], parents: [...keys] });
+            fragment.append(heading);
+          }
+          keys.push(key);
+        }
+        rowBranches.set(row, keys);
+      }
+      function applyView() {
+        const byHierarchy = order?.value === "hierarchy";
+        orderedRows = [...rows].sort((left, right) => {
+          const a = sortKeys.get(left);
+          const b = sortKeys.get(right);
+          const path = comparePath(a.reference, b.reference);
+          const time = compare(a.tick, b.tick);
+          return compare(a.report, b.report) || (byHierarchy ? path || time : time || path) ||
+            comparePath(a.candidate, b.candidate);
+        });
+        branches.clear();
+        rowBranches.clear();
+        const fragment = document.createDocumentFragment();
+        for (const row of orderedRows) {
+          if (byHierarchy) hierarchyRows(row, fragment);
+          fragment.append(row);
+        }
+        tableBody.replaceChildren(fragment);
+        if (expand) expand.hidden = collapse.hidden = !byHierarchy;
+        for (const branch of rowBranches.get(selected) ?? []) collapsed.delete(branch);
+        refreshFilter();
+      }
+      if (order) {
+        order.onchange = applyView;
+        expand.onclick = () => { collapsed.clear(); refreshFilter(); };
+        collapse.onclick = () => {
+          for (const key of branches.keys()) collapsed.add(key);
+          refreshFilter();
+        };
       }
       function matchesScope(path, scope, depth) {
         const owner = hierarchy(path).slice(0, -1);
@@ -483,12 +585,12 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       if (sync) sync.onchange = () => {
         if (!sync.checked) host.postMessage({action:"stop-navigation"});
       };
-      updateNavigation();
+      applyView();
       for (const format of ["json", "text"])
         document.getElementById(format).onclick = () => host.postMessage({action:"export-" + format});
       document.onclick = (event) => {
         const button = event.target.closest("button[data-action]");
-        const row = event.target.closest("tbody tr");
+        const row = event.target.closest("tr[data-index]");
         if (button?.dataset.check !== undefined)
           host.postMessage({action: button.dataset.action, index: Number(button.dataset.check),
             reportIndex: Number(button.closest("li[data-report]").dataset.report)});
@@ -497,7 +599,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       };
       document.ondblclick = (event) => {
         if (!sync?.checked && !event.target.closest("button"))
-          select(event.target.closest("tbody tr"), "jump");
+          select(event.target.closest("tr[data-index]"), "jump");
       };
       window.addEventListener("message", event => {
         const { properties, message, filterTime } = event.data;
