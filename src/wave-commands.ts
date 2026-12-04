@@ -505,6 +505,29 @@ export function registerWaveCommands(
       };
     });
     let rows = makeRows();
+    const sortFactoryRows = (column: "Action" | "Original Type" | "Override Type" | "Instance" | "Time", descending: boolean) => {
+      const value = (event: VerificationEvent): string | bigint | undefined => {
+        const factory = event.uvmFactory;
+        if (column === "Time")
+          return event.nativeTime ? BigInt(event.nativeTime.start) * BigInt(event.nativeTime.scaleFs) : undefined;
+        if (!factory) return;
+        if (column === "Action") return factory.action;
+        if (column === "Original Type") return factory.originalType;
+        if (column === "Override Type") return factory.overrideType;
+        return factory.instance;
+      };
+      rows.sort((left, right) => {
+        const a = value(left.event);
+        const b = value(right.event);
+        if (a === undefined) return b === undefined ? 0 : 1;
+        if (b === undefined) return -1;
+        const result = typeof a === "bigint" && typeof b === "bigint"
+          ? a < b ? -1 : a > b ? 1 : 0
+          : String(a).localeCompare(String(b));
+        return (descending ? -result : result) || left.event.record - right.event.record;
+      });
+      sortedBy = column + " · " + (descending ? "descending" : "ascending");
+    };
     const filters = new Map<string, Attribute>();
     const factoryView = title.toLowerCase().includes("factory");
     let factoryAction: "set" | "create" | undefined;
@@ -513,6 +536,7 @@ export function registerWaveCommands(
     const allFactory = { label: "Show all factory records" };
     const setupFactory = { label: "Show override setup records" };
     const creationFactory = { label: "Show creation records" };
+    const sortFactory = { label: "Sort factory records" };
     const enableActive = { label: "Active objections at waveform cursor" };
     const enableVerdi = { label: "Verdi active objection rows at waveform cursor" };
     const disableActive = { label: "Show all objection records" };
@@ -564,6 +588,7 @@ export function registerWaveCommands(
           ? [sequenceCursorFs === undefined ? enableSequences : disableSequences] : []),
         ...(sequenceView ? [sort] : []),
         ...(factoryView ? [
+          sortFactory,
           ...(factoryAction ? [allFactory] : []),
           ...(factoryAction !== "set" ? [setupFactory] : []),
           ...(factoryAction !== "create" ? [creationFactory] : []),
@@ -603,6 +628,19 @@ export function registerWaveCommands(
       }
       if (choice === allFactory || choice === setupFactory || choice === creationFactory) {
         factoryAction = choice === allFactory ? undefined : choice === setupFactory ? "set" : "create";
+        continue;
+      }
+      if (choice === sortFactory) {
+        const selectedColumn = await vscode.window.showQuickPick([
+          "Action", "Original Type", "Override Type", "Instance", "Time",
+        ], { title: "Sort factory records" });
+        if (!selectedColumn || viewer.disposed) continue;
+        const direction = await vscode.window.showQuickPick(["Ascending", "Descending"], {
+          title: "Sort by " + selectedColumn,
+        });
+        if (direction === undefined || viewer.disposed) continue;
+        sortFactoryRows(selectedColumn as "Action" | "Original Type" | "Override Type" | "Instance" | "Time",
+          direction === "Descending");
         continue;
       }
       if (choice === enableActive || choice === enableVerdi || choice === enableSequences) {

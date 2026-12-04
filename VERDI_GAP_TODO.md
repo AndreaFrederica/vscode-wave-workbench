@@ -11697,6 +11697,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** TypeScript 类型检查和构建通过，现有 Node 回归保持通过。
 - [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树、覆盖优先级可视化和更多离线属性仍需桌面对照。
 
+### 长期对齐批次 1399
+
+- [x] **Factory 表格排序。** 离线 Factory View 新增按动作、原始类型、覆盖类型、实例范围和物理时间升降序排序，排序结果保留现有动作筛选、属性筛选和候选关系。
+- [x] **验证。** TypeScript 类型检查、构建通过，既有 Node 回归保持通过。
+- [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树、覆盖优先级可视化和更多离线属性仍需桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
