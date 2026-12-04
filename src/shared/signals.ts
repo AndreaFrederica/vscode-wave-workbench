@@ -43,12 +43,11 @@ function project(raw: string | undefined, s: Signal) {
     !Number.isInteger(s.bitOffset)
   )
     return raw;
-  if (!/^[01xz]+$/i.test(raw)) return "x";
+  if (!/^[01xzuwlh-]+$/i.test(raw)) return "x";
   const bits = raw
-    .toLowerCase()
     .padStart(
       s.sourceWidth ?? s.width,
-      /^[xz]/i.test(raw) ? raw[0].toLowerCase() : "0",
+      /^[xzuw-]/i.test(raw) ? raw[0] : "0",
     );
   return bits[bits.length - 1 - s.bitOffset] || "x";
 }

@@ -471,6 +471,8 @@ export interface BackendProtocol {
       limit?: number;
       preserveSameTick?: boolean;
       includeEventSequence?: boolean;
+      /** Preserve the recorded IEEE 1164 logic symbols in FSDB responses. */
+      rawLogic?: boolean;
       /** Request only the stable value at start === end. Its tick can be the requested tick. */
       sampleOnly?: boolean;
     };

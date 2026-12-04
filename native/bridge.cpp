@@ -88,8 +88,11 @@ uint64_t wave_bound(void* ptr, int maximum) {
 }
 // Only requested signals are loaded. SDK view-window support varies by FSDB version;
 // traversal always seeks to start and stops at end even when SDK loads extra blocks.
+int wave_is_vhdl_logic(void* ptr, uint32_t id) {
+    return static_cast<Reader*>(ptr)->vhdl_logic.count(id) != 0;
+}
 int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, int ordered,
-               int include_sequence, EventCB cb, void* user) {
+               int include_sequence, int raw_logic, EventCB cb, void* user) {
     const auto* reader = static_cast<Reader*>(ptr);
     auto* o = reader->obj;
     const bool vhdl_logic = reader->vhdl_logic.count(id) != 0;
@@ -153,8 +156,9 @@ int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, int ordered
                 std::string value(h->ffrGetBitSize(), 'x');
                 for (size_t i = 0; i < value.size(); ++i) {
                     if (vhdl_logic) {
-                        constexpr char states[] = "xx01zx01x";
-                        if (raw[i] < sizeof(states) - 1) value[i] = states[raw[i]];
+                        constexpr char states[] = "UX01ZWLH-";
+                        constexpr char projected[] = "xx01zx01x";
+                        if (raw[i] < sizeof(states) - 1) value[i] = raw_logic ? states[raw[i]] : projected[raw[i]];
                     } else {
                         switch(raw[i]) { case FSDB_BT_VCD_0: value[i]='0'; break; case FSDB_BT_VCD_1: value[i]='1'; break; case FSDB_BT_VCD_Z: value[i]='z'; break; default: break; }
                     }

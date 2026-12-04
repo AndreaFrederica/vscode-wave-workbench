@@ -10911,7 +10911,15 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **实例或信号路径与层数。** 同一 VCS MX 报告在 Verdi T-2022.06-SP2 和 VS Code 中按 `/mixed_tb` 筛选时，层数 0、1、2 分别保留 5、2、5 条差异。按 `/mixed_tb/dut` 保留 3 条，完整信号路径 `/mixed_tb/stimulus` 保留 1 条，`/mixed_tb/d*` 没有命中。原版对 `/mixed_tb/dut` 使用两种 Language Type 时均保留 3 条。Workbench 将录波元数据筛选明确标作“声明语言”。
 - [x] **独立后端读取混合语言 FSDB。** 识别 VCS MX 的 VHDL 架构作用域和标量 `std_logic`。两个 FSDB 后端均返回同样的 2 个 Verilog / SystemVerilog 和 3 个 VHDL 声明与事件。另用原版 `fsdbreport` 确认 9 种 `std_logic` 状态，两个后端的四态映射按时间返回 `x,x,0,1,z,x,0,1,x`。VS Code 使用独立后端直接比较两份原始 FSDB，与 Verdi 的 5 条差异逐项一致，选择 VHDL 差异后双侧均定位 10 ns。
 - [x] **集中回归。** 构建和类型检查通过。Node 356 项通过、0 项失败、737 项按夹具配置跳过。Rust 13 项通过、0 项失败、1 项忽略。桌面、后端和回归证据位于 `/tmp/ww-ncompare-hierarchy-1290.kEOFcY`。
-- [ ] **剩余范围。** 波形协议以四态表示 `std_logic`，保留全部九态的显示与比较仍待对齐。独立后端的 VHDL 复合类型、无独立索引的 `std_logic` 和更多混合层次形态仍需单独支持与验收。
+- [ ] **剩余范围。** 标量 `std_logic` 九态显示与比较已在批次 1291 验收。独立后端的 VHDL 复合类型、无独立索引的 `std_logic` 和更多混合层次形态仍需单独支持与验收。
+
+### 长期对齐批次 1291
+
+- [x] **保留九态标量。** 两种 FSDB 后端以可选查询模式返回 `U X 0 1 Z W L H -`。桌面波形和比较使用录波原值。已有四态查询仍可供逻辑分析和转换使用。单比特波形保留强弱状态标签，`H`、`L` 分别落在高、低电平线上。
+- [x] **原版比较规则。** VCS MX 生成一份遍历九态及一份固定九态的 FSDB。原版 nCompare 的四组 X/Z 设置产生 19、18、18、15 条差异。Workbench 使用 SDK 或独立 FSDB 后端时，逐条匹配信号、区间和两侧值。默认比较分别对待 `U`、`W`、`L`、`H`；`-` 在逻辑比较中为通配符。显式要求驱动强度比较的原生规则交由 Verdi 执行。
+- [x] **桌面对照。** 实际 VS Code 分别使用两种 FSDB 后端，在 0–8 ns 的 A 游标逐个显示全部九种状态。证据在 `/tmp/ww-ncompare-vhdl-1291.HPj4ym` 的 `desktop-sdk-evidence.json`、`desktop-independent-evidence.json` 和 `oracle-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 356 项通过、737 项按夹具配置跳过。Rust 13 项通过、1 项忽略。两套回归均零失败。
+- [ ] **剩余范围。** 对 VHDL 矢量、记录和数组进行独立后端验收。密集波形概览和四态分析工具仍使用四态投影。
 
 ### 长期对齐批次 1233
 

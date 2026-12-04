@@ -47,6 +47,7 @@ mod native {
         fn wave_scale(p: *mut c_void) -> *const c_char;
         fn wave_bound(p: *mut c_void, max: i32) -> u64;
         fn wave_has_sequence(p: *mut c_void) -> i32;
+        fn wave_is_vhdl_logic(p: *mut c_void, id: u32) -> i32;
         fn wave_query(
             p: *mut c_void,
             id: u32,
@@ -54,6 +55,7 @@ mod native {
             end: u64,
             ordered: i32,
             include_sequence: i32,
+            raw_logic: i32,
             cb: extern "C" fn(*mut c_void, u64, *const c_char, i64) -> i32,
             user: *mut c_void,
         ) -> i32;
@@ -233,13 +235,25 @@ mod native {
             limit: usize,
             ordered: bool,
         ) -> Result<(Events, bool), String> {
-            let (block, truncated) = self.collect(id, start, end, limit, ordered, false)?;
+            let (block, truncated) = self.collect(id, start, end, limit, ordered, false, false)?;
             Ok((block.events, truncated))
         }
         pub fn sequence_block(&self, id: &str, start: u64, end: u64, limit: usize) -> Result<Value, String> {
-            let (block, truncated) = self.collect(id, start, end, limit, true, true)?;
+            self.logic_block(id, start, end, limit, true, true, false)
+        }
+        pub fn is_vhdl_logic(&self, id: &str) -> bool {
+            id.parse().is_ok_and(|id| unsafe { wave_is_vhdl_logic(self.ptr.as_ptr(), id) != 0 })
+        }
+        pub fn logic_block(&self, id: &str, start: u64, end: u64, limit: usize,
+            ordered: bool, sequence: bool, raw_logic: bool,
+        ) -> Result<Value, String> {
+            let (block, truncated) = self.collect(id, start, end, limit, ordered, sequence, raw_logic)?;
             let events: Vec<_> = block.events.iter().map(|(tick, value)| (tick.to_string(), value)).collect();
-            Ok(json!({"events":events,"truncated":truncated,"eventSequence":block.sequence}))
+            let mut output = json!({"events":events,"truncated":truncated});
+            if let Some(sequence) = block.sequence {
+                output["eventSequence"] = json!(sequence);
+            }
+            Ok(output)
         }
         fn collect(
             &self,
@@ -249,6 +263,7 @@ mod native {
             limit: usize,
             ordered: bool,
             sequence: bool,
+            raw_logic: bool,
         ) -> Result<(Collector, bool), String> {
             let mut c = Collector {
                 events: vec![],
@@ -273,6 +288,7 @@ mod native {
                     end,
                     i32::from(ordered),
                     i32::from(sequence),
+                    i32::from(raw_logic),
                     event,
                     &mut c as *mut _ as *mut c_void,
                 ) }
@@ -655,11 +671,58 @@ impl Store {
         preserve_same_tick: bool,
         include_event_sequence: bool,
         sample_only: bool,
+        raw_logic: bool,
     ) -> Result<Value, String> {
         if ids.len() > 64 || start > end || limit == 0 || limit > 100000 {
             return Err("Invalid query bounds (max 64 signals, 100000 events each)".into());
         }
         let mut output = serde_json::Map::new();
+        if raw_logic {
+            let ordered = preserve_same_tick && self.database.can_read_ordered();
+            let mut projected = Vec::new();
+            for id in ids {
+                let block = match &self.database {
+                    #[cfg(fsdb)]
+                    Database::Fsdb(reader) if reader.is_vhdl_logic(id) => {
+                        Some(reader.logic_block(id, start, end, limit, ordered,
+                            ordered && include_event_sequence && reader.event_sequence, true)?)
+                    }
+                    Database::IndependentFsdb(reader) => {
+                        let native_id = reader.native_id(id).ok();
+                        let mut session = reader.session.borrow_mut();
+                        if let Some(native_id) = native_id.filter(|&id| session.is_vhdl_logic(id)) {
+                            let (events, truncated, sequence) = if ordered {
+                                session.query_ordered_with_logic(native_id, start, end, limit)
+                            } else {
+                                session.query_with_logic(native_id, start, end, limit)
+                                    .map(|(events, truncated)| (events, truncated, None))
+                            }.map_err(|error| error.to_string())?;
+                            let events: Vec<_> = events.into_iter().map(|(tick, value)| (tick.to_string(), value)).collect();
+                            let mut block = json!({"events":events,"truncated":truncated});
+                            if let Some(sequence) = sequence.filter(|_| include_event_sequence) {
+                                block["eventSequence"] = json!(sequence);
+                            }
+                            Some(block)
+                        } else { None }
+                    }
+                    _ => None,
+                };
+                if let Some(block) = block {
+                    output.insert(id.clone(), block);
+                    self.cache.stats.reads += 1;
+                } else {
+                    projected.push(id.clone());
+                }
+            }
+            if !output.is_empty() {
+                if !projected.is_empty() {
+                    let rest = self.query(&projected, start, end, limit, preserve_same_tick,
+                        include_event_sequence, sample_only, false)?;
+                    output.extend(rest.as_object().expect("wave query returns a map").clone());
+                }
+                return Ok(Value::Object(output));
+            }
+        }
         if sample_only && start == end && !preserve_same_tick {
             if let Database::IndependentFsdb(reader) = &self.database {
                 if !ids.iter().any(|id| self.virtuals.contains_key(id)) {
@@ -1187,6 +1250,8 @@ struct Request {
     include_event_sequence: Option<bool>,
     #[serde(rename = "sampleOnly")]
     sample_only: Option<bool>,
+    #[serde(rename = "rawLogic")]
+    raw_logic: Option<bool>,
     query: Option<String>,
     #[serde(rename = "startsWith")]
     starts_with: Option<bool>,
@@ -1558,6 +1623,7 @@ fn run(
             r.preserve_same_tick.unwrap_or(false),
             r.include_event_sequence.unwrap_or(false),
             r.sample_only.unwrap_or(false),
+            r.raw_logic.unwrap_or(false),
         ),
         _ => Err("Unknown method".into()),
     }

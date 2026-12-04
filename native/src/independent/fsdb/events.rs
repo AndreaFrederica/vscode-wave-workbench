@@ -237,12 +237,11 @@ fn push_scalar(
     delta: u64,
     std_logic: bool,
 ) -> io::Result<()> {
-    // Project the VHDL states to the four-state waveform protocol.
-    let states = if std_logic { b"xx01zx01x".as_slice() } else { STATES };
+    let states = if std_logic { b"UX01ZWLH-".as_slice() } else { STATES };
     let value = states[state as usize - 1];
     let flags = match value {
-        b'x' => 8,
-        b'z' => 16,
+        b'x' | b'U' | b'X' | b'W' | b'-' => 8,
+        b'z' | b'Z' => 16,
         _ => 0,
     };
     packet.push(char::from(value).to_string(), delta, flags)?;
@@ -960,10 +959,10 @@ mod tests {
     }
 
     #[test]
-    fn vhdl_std_logic_packet_projects_all_nine_states() {
+    fn vhdl_std_logic_packet_retains_all_nine_states() {
         let bytes = [0x31, 2, 1, 3, 1, 4, 1, 5, 1, 6, 1, 7, 1, 8, 1, 9, 1, 0xc1];
         let (block, _) = scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 9, 24, STABLE, true).unwrap();
-        let expected: Vec<_> = "xx01zx01x".chars().enumerate()
+        let expected: Vec<_> = "UX01ZWLH-".chars().enumerate()
             .map(|(index, value)| (index as u64 * 5, value.to_string()))
             .collect();
         assert_eq!(block.events, expected);

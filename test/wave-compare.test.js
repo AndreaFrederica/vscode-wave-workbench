@@ -5311,7 +5311,7 @@ test("text comparison keeps same-tick order, exact values and unavailable sample
     return { backend, meta: await backend.request("open", { path: filename }) };
   }
   const [reference, candidate] = await Promise.all([
-    wave("ref", '"Wait for x"', "x"), wave("cand", '"Wait for X"', "1"),
+    wave("ref", '"Wait-for x"', "x"), wave("cand", '"Wait for x"', "1"),
   ]);
   const options = {
     pairs: [
@@ -5328,8 +5328,8 @@ test("text comparison keeps same-tick order, exact values and unavailable sample
     [0, "2000000", "2000000"], [0, "4000000", "6000000"],
   ]);
   assert.deepEqual(ordered.firstDifference.orderedChanges, {
-    reference: ['"Wait for x"', '"start"'],
-    candidate: ['"Wait for X"', '"start"'],
+    reference: ['"Wait-for x"', '"start"'],
+    candidate: ['"Wait for x"', '"start"'],
   });
   assert.deepEqual(ordered.differences.slice(1).map(row => [row.referenceValue, row.candidateValue]), [
     ['"x"', '"X"'],
@@ -5340,7 +5340,7 @@ test("text comparison keeps same-tick order, exact values and unavailable sample
   const mappedOptions = parseComparisonOptions({
     ...options,
     pairs: [{ ...options.pairs[0], textValuePairs: [
-      { reference: "Wait for x", candidate: "Wait for X" },
+      { reference: "Wait-for x", candidate: "Wait for x" },
       { reference: "x", candidate: "X" },
     ] }, options.pairs[1]],
   });

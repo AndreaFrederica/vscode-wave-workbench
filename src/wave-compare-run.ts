@@ -143,7 +143,7 @@ export function createComparisonRunner(
           .some(pair => pair.textValuePairs || pair.objectReferenceAnchors))
         throw Error("Text value pairs and object reference anchors require a Workbench comparison project.");
       const native = await compileNCompareRule(project.ncompareRule, signal);
-      if (!native.project.ncompareRule) throw Error("The saved rule no longer contains combined triggers. Reimport the rule.");
+      if (!native.project.ncompareRule) throw Error("The saved rule no longer requires Verdi nCompare. Reimport the rule.");
       const expected = await Promise.all([native.project.reference, native.project.candidate].map(file => realpath(file)));
       const actual = await Promise.all(filenames.map(file => realpath(file)));
       if (expected.some((file, index) => file !== actual[index]))
@@ -151,6 +151,7 @@ export function createComparisonRunner(
       const portableRule = (native.project.groups ?? [native.project])
         .every(group => zeroPeriodCondition(group) || declaredNCompareClockGate(group));
       if (engine === "workbench" || portableRule && filenames.some(file => !isFsdb(file))) {
+        if (native.strength) throw Error("Strength comparison requires Verdi nCompare.");
         if (native.mixedTriggers || project.startFs !== undefined || project.endFs !== undefined)
           throw Error("Mixed condition and strobe assignments or overridden range require Verdi nCompare.");
         const { ncompareRule: _rule, ...rules } = native.project;
@@ -164,7 +165,7 @@ export function createComparisonRunner(
       if (result.nativeReport) {
         result.nativeReport.path = project.ncompareRule;
         result.nativeReport.rule = project.ncompareRule;
-        result.nativeReport.combinedTriggers = true;
+        result.nativeReport.combinedTriggers = native.combinedTriggers;
         for (const message of result.nativeReport.messages)
           if (message.line) message.line = native.commands[message.line - 1]?.line ?? message.line;
       }

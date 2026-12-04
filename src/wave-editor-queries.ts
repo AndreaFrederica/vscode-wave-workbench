@@ -135,6 +135,7 @@ export function createWaveEditorQueries(
       signals: msg.signals,
       start: String(start),
       end: String(end),
+      rawLogic: true,
       sampleOnly:
         start === end &&
         typeof msg.request === "string" &&

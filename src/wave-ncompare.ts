@@ -78,7 +78,8 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
   const groups: ComparisonGroup[] = [];
   let timeUnit: bigint | undefined;
   let problem: Error | undefined;
-  const execution = { nativeOnly: false, mixedTriggers: false };
+  const execution = { nativeOnly: false, mixedTriggers: false, strength: false };
+  let compareStrength = false;
   const commands: { command: string; args: string[]; line?: number }[] = [];
   const pairCommands: { index: number; group: number; reference: string; candidate: string; scope: boolean; recursive: boolean;
     pattern?: boolean; shift?: string; delimiter: string }[] = [];
@@ -250,7 +251,7 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
           comparisonCount = 0;
           rounds.length = 0;
           roundGroupStart = 0;
-          compared = unpairedTriggers = execution.nativeOnly = execution.mixedTriggers = false;
+          compared = unpairedTriggers = execution.nativeOnly = execution.mixedTriggers = execution.strength = false;
           applied = undefined;
           appliedSettings = undefined;
         }
@@ -323,6 +324,7 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
           const { stateMap } = settings;
           settings = { ...defaults(), stateMap };
           noCase = false;
+          compareStrength = false;
           maxErrors = ncompareDefaultMaxErrors;
         }
         for (let index = 0; index < args.length; index++) {
@@ -334,6 +336,7 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
             case "-x": settings.ignoreX = !booleanSetting(args[++index]); break;
             case "-z": settings.ignoreZ = !booleanSetting(args[++index]); break;
             case "-glitch": settings.digitalSampling = booleanSetting(args[++index]) ? "ordered" : "stable"; break;
+            case "-strength": compareStrength = booleanSetting(args[++index]); break;
             case "-maxerror":
             case "-maxerrorpersignal": {
               const value = args[++index] ?? "";
@@ -510,6 +513,7 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
         appliedMaxErrors = maxErrors;
         compareLine = line;
         compared = true;
+        execution.strength ||= compareStrength;
         comparisonCount++;
         const roundGroups = groups.slice(roundGroupStart);
         if (roundGroups.length || ruleChecks.length)
@@ -569,7 +573,7 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
       ncompareRuleChecks: checks,
     });
     return { ...options, reference: waves[0], candidate: waves[1],
-      ...(execution.nativeOnly && { ncompareRule: filename }) } satisfies ComparisonProject;
+      ...((execution.nativeOnly || execution.strength) && { ncompareRule: filename }) } satisfies ComparisonProject;
   }
 
   function finishSection() {
@@ -578,7 +582,8 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
     return {
       project, commandStart, commands: commands.slice(commandStart),
       pairCommands: pairCommands.map(pair => ({ ...pair, index: pair.index - commandStart })),
-      mixedTriggers: execution.mixedTriggers, comparisonCount, rounds: [...rounds],
+      combinedTriggers: execution.nativeOnly, mixedTriggers: execution.mixedTriggers,
+      strength: execution.strength, comparisonCount, rounds: [...rounds],
     };
   }
 

@@ -137,6 +137,18 @@ impl Session {
         end: u64,
         limit: usize,
     ) -> io::Result<(Events, bool)> {
+        let mut block = self.query_with_logic(id, start, end, limit)?;
+        if self.is_vhdl_logic(id) {
+            project_std_logic(&mut block.0);
+        }
+        Ok(block)
+    }
+
+    pub fn is_vhdl_logic(&self, id: u32) -> bool {
+        self.encodings.get(&id) == Some(&events::Encoding::VhdlStdLogic)
+    }
+
+    pub fn query_with_logic(&mut self, id: u32, start: u64, end: u64, limit: usize) -> io::Result<(Events, bool)> {
         if start > end || !(1..=100_000).contains(&limit) {
             return Err(invalid("Invalid FSDB query bounds"));
         }
@@ -156,8 +168,10 @@ impl Session {
         }
         let events = self.stable_events(id, start, end, None)?;
         let first = events.partition_point(|event| event.0 <= start).saturating_sub(1);
+        let std_logic = self.is_vhdl_logic(id);
         for (tick, value) in events[first..].iter().take_while(|event| event.0 <= end) {
-            visit(*tick, value);
+            if std_logic { visit(*tick, project_std_logic_value(value)); }
+            else { visit(*tick, value); }
         }
         Ok(())
     }
@@ -165,7 +179,9 @@ impl Session {
     pub fn sample(&mut self, id: u32, tick: u64) -> io::Result<Option<String>> {
         let events = self.stable_events(id, tick, tick, Some(tick))?;
         let end = events.partition_point(|event| event.0 <= tick);
-        Ok(events[..end].last().map(|(_, value)| value.clone()))
+        Ok(events[..end].last().map(|(_, value)| {
+            if self.is_vhdl_logic(id) { project_std_logic_value(value).to_owned() } else { value.clone() }
+        }))
     }
 
     fn stable_events(
@@ -206,8 +222,18 @@ impl Session {
         end: u64,
         limit: usize,
     ) -> io::Result<(Events, bool, Option<Vec<u32>>)> {
+        let mut block = self.query_ordered_with_logic(id, start, end, limit)?;
+        if self.is_vhdl_logic(id) {
+            project_std_logic(&mut block.0);
+        }
+        Ok(block)
+    }
+
+    pub fn query_ordered_with_logic(
+        &mut self, id: u32, start: u64, end: u64, limit: usize,
+    ) -> io::Result<(Events, bool, Option<Vec<u32>>)> {
         if !self.file.container.has_event_sequence && !self.file.container.has_glitches {
-            let (events, truncated) = self.query(id, start, end, limit)?;
+            let (events, truncated) = self.query_with_logic(id, start, end, limit)?;
             return Ok((events, truncated, None));
         }
         if start > end || !(1..=100_000).contains(&limit) {
@@ -246,5 +272,20 @@ impl Session {
             return Err(invalid("Unsupported FSDB signal encoding"));
         }
         Ok(encoding)
+    }
+}
+
+fn project_std_logic_value(value: &str) -> &str {
+    match value {
+        "L" => "0", "H" => "1", "Z" => "z", "U" | "X" | "W" | "-" => "x", _ => value,
+    }
+}
+
+fn project_std_logic(events: &mut Events) {
+    for (_, value) in events {
+        let projected = project_std_logic_value(value);
+        if projected != value.as_str() {
+            *value = projected.to_owned();
+        }
     }
 }

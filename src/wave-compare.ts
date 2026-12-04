@@ -238,7 +238,7 @@ type ClockReplayWindow = TimeWindow & { sample: bigint; cycle?: number };
 
 export function digitalValue(raw: string | undefined, descriptor: CompareSignal) {
   if (descriptor.slice) {
-    if (!raw || !/^[01xz]+$/i.test(raw) || raw.length > descriptor.slice.width)
+    if (!raw || !/^[01xzuwlh-]+$/i.test(raw) || raw.length > descriptor.slice.width)
       return undefined;
     const bits = raw.toLowerCase().padStart(descriptor.slice.width, /^[xz]/i.test(raw) ? raw[0].toLowerCase() : "0");
     if ("offsets" in descriptor.slice)
@@ -247,7 +247,7 @@ export function digitalValue(raw: string | undefined, descriptor: CompareSignal)
     return bits.slice(end - descriptor.width, end);
   }
   const value = project(raw, descriptor)?.toLowerCase();
-  if (!value || !/^[01xz]+$/.test(value) || value.length > descriptor.width)
+  if (!value || !/^[01xzuwlh-]+$/.test(value) || value.length > descriptor.width)
     return undefined;
   return value.padStart(descriptor.width, /^[xz]/.test(value) ? value[0] : "0");
 }
@@ -315,6 +315,7 @@ export async function* readSignalEventRecords(
       end: String(end),
       limit,
       preserveSameTick: ordered,
+      rawLogic: true,
       ...(includeSequence && { includeEventSequence: true }),
     });
     operation.throwIfAborted();
@@ -956,9 +957,9 @@ type DigitalMatchOptions = Pick<
 
 export function sameValue(a: string, b: string, options: DigitalMatchOptions) {
   if (options.matchTextValues) return options.matchTextValues(a, b);
-  if (!options.ignoreX && !options.ignoreZ && !options.stateMap) return a === b;
+  if (!options.ignoreX && !options.ignoreZ && !options.stateMap && !a.includes("-") && !b.includes("-")) return a === b;
   const wildcard = (bit: string) =>
-    (options.ignoreX && bit === "x") || (options.ignoreZ && bit === "z");
+    bit === "-" || (options.ignoreX && bit === "x") || (options.ignoreZ && bit === "z");
   for (let index = 0; index < a.length; index++) {
     const rule = options.stateMap?.[a[index] + b[index]];
     if (rule === "different") return false;
@@ -7745,11 +7746,12 @@ async function* planWaveformGroup(
           continue;
         }
       }
-      // Four-state rules apply only to bit vectors. Text labels compare as exact values.
+      // HDL logic rules apply only to bit vectors. Text labels compare as exact values.
       const options = textPair
         ? { ...groupOptions, ignoreX: false, ignoreZ: false, stateMap: undefined,
-            matchTextValues: textValuePairs && textValueMatcher(textValuePairs,
-              names.objectReferenceAnchors ? side => { unmapped.add(side); } : undefined) }
+            matchTextValues: textValuePairs ? textValueMatcher(textValuePairs,
+              names.objectReferenceAnchors ? side => { unmapped.add(side); } : undefined) :
+              (reference: string, candidate: string) => reference === candidate }
         : groupOptions;
       const aggregate = Boolean(leftSignal.members || rightSignal.members);
       const requiresNativeAggregateTrigger = aggregate && !declaredClockGate && !nativeClockPair && !gateOnZeroSide && options.trigger &&

@@ -2814,8 +2814,8 @@ function draw() {
           Math.min(traceEnd, Number(events[index + 1]?.[0] ?? traceEnd)),
         );
         if (right < left) continue;
-        const invalid = !s.text && /[xz]/i.test(v),
-          color = !s.text && /x/i.test(v)
+        const invalid = !s.text && /[xzuw-]/i.test(v),
+          color = !s.text && /[xuw-]/i.test(v)
             ? theme.error
             : !s.text && /z/i.test(v)
               ? theme.warning
@@ -2826,7 +2826,7 @@ function draw() {
         lastPixel = Math.floor(left);
         ctx.beginPath();
         if (s.width === 1 && !s.text && !invalid) {
-          const level = v === "1" ? high : low;
+          const level = v === "1" || v === "H" ? high : low;
           ctx.moveTo(left, high);
           ctx.lineTo(left, low);
           ctx.moveTo(left, level);
@@ -2842,7 +2842,7 @@ function draw() {
           ctx.closePath();
         }
         ctx.stroke();
-        if ((s.text || s.width > 1) && right - left >= 10) {
+        if ((s.text || s.width > 1 || /^[UWLH-]$/.test(v)) && right - left >= 10) {
           const decoded =
             showDecodedValues.checked &&
             s.decoder &&
