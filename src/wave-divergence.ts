@@ -3,7 +3,7 @@
 import type { ObservedContext } from "./wave-analysis-observations";
 import { comparisonSettingsFor, nativeReportNeedsSample, referenceWindowFor, type ComparisonResult } from "./wave-compare-run";
 import { comparisonSelection, zeroPeriodCondition, type ComparisonGroup, type ComparisonProject } from "./wave-compare-project";
-import type { VhdlTraceReport, VhdlTracePosition } from "./wave-vhdl-trace";
+import type { VhdlActiveTrace, VhdlTraceReport, VhdlTracePosition } from "./wave-vhdl-trace";
 import type { VideTrace } from "./rtl-trace";
 import type { BackendProtocol } from "./shared/protocol";
 import { compareDutBoundary } from "./wave-dut-boundary";
@@ -30,6 +30,7 @@ type TraceReply = {
   assignments?: VideTrace["assignments"];
   signals?: VideTrace["signals"];
   staticTrace?: VhdlTraceReport;
+  activeTrace?: VhdlActiveTrace;
 };
 type Trace = (
   side: Side,
@@ -116,6 +117,40 @@ type Observation = {
   path: string[];
 };
 type Pair = ComparisonResult["pairs"][number];
+function compareVhdlInputs(target: Pair, traces: Record<Side, VhdlActiveTrace>,
+  options: Parameters<typeof sameValue>[2], peer: (signal: string) => string | undefined) {
+  const observations = (side: Side) => {
+    const { behavior, cursorTick } = traces[side];
+    const observed = new Map<string, {
+      signal: string; cursorTick: string; recordedTick?: string; cursorValue: string;
+      groups: string[]; markers: { tick: string; value: string }[];
+    }>();
+    for (const [group, rows] of Object.entries(behavior!.groups)) {
+      for (const { signal, cursorValue, recordedTick, markers } of rows) {
+        if (!signal || cursorValue === undefined ||
+            comparisonSelection(signal).name === comparisonSelection(target[side]).name) continue;
+        const sample = observed.get(signal) ?? { signal, cursorTick, cursorValue, recordedTick, groups: [], markers: [] };
+        if (!sample.groups.includes(group)) sample.groups.push(group);
+        for (const marker of markers ?? []) {
+          if (marker.status === "verified" && marker.value !== undefined && !sample.markers.some(row => row.tick === marker.tick))
+            sample.markers.push({ tick: marker.tick, value: marker.value });
+        }
+        observed.set(signal, sample);
+      }
+    }
+    return observed;
+  };
+  const reference = observations("reference");
+  const candidate = observations("candidate");
+  return [...reference].flatMap(([signal, left]) => {
+    const name = peer(signal);
+    const right = name && candidate.get(name);
+    if (!right || left.cursorValue.length !== right.cursorValue.length || sameValue(left.cursorValue, right.cursorValue, options))
+      return [];
+    return [{ target, reference: left, candidate: right }];
+  });
+}
+
 type Evidence = Observation & { side: Side; heldAtTick?: string };
 export type DivergenceSource = {
   side: Side;
@@ -601,7 +636,7 @@ export async function traceComparisonDivergence(
             operation,
             aggregateMembers !== undefined,
           )) as TraceReply;
-          if (reply.staticTrace) staticSourceTraces.push({ side, ...reply.staticTrace });
+          if (reply.staticTrace) staticSourceTraces.push({ side, ...reply.staticTrace, active: reply.activeTrace ?? reply.staticTrace.active });
           if (!reply.context?.temporalTrace)
             issues.push({ side, signal: selection.bits || aggregateMembers ? signal : undefined, reason: "noTemporalTrace" });
           traces.push({
@@ -674,6 +709,36 @@ export async function traceComparisonDivergence(
         mappingsByBase[side].set(base, mappings);
       }
     }
+  const reportsBySide = {
+    reference: new Map(staticSourceTraces.filter(row => row.side === "reference").map(row => [row.signal, row])),
+    candidate: new Map(staticSourceTraces.filter(row => row.side === "candidate").map(row => [row.signal, row])),
+  };
+  const vhdlInputDifferences = [];
+  if (seedSampleSource !== "reportAnchor") {
+    const targetPairs = aggregateMembers?.map(({ reference, candidate }) => ({
+      reference: reference.signal, candidate: candidate.signal,
+    })) ?? [names];
+    for (const target of targetPairs) {
+      const reference = reportsBySide.reference.get(target.reference)?.active;
+      const candidate = reportsBySide.candidate.get(target.candidate)?.active;
+      if (!reference?.behavior || !candidate?.behavior) continue;
+      const matchesSample = (side: Side, active: VhdlActiveTrace) => {
+        const sampled = side === "reference" ? seed.referenceSampleFs : seed.candidateSampleFs;
+        return sampled === undefined || BigInt(active.cursorTick) * scales[side] === BigInt(sampled);
+      };
+      if (!matchesSample("reference", reference) || !matchesSample("candidate", candidate)) continue;
+      vhdlInputDifferences.push(...compareVhdlInputs(target, { reference, candidate }, pairOptions, signal => {
+        const known = pairsBySide.reference.get(canonicalBit(signal));
+        if (known && known.size !== 1) return;
+        const explicit = known?.values().next().value;
+        const prefix = scopes.reference ? scopes.reference + "." : undefined;
+        const peer = explicit ?? (prefix && scopes.candidate && signal.startsWith(prefix)
+          ? scopes.candidate + "." + signal.slice(prefix.length) : signal);
+        const inverse = pairsBySide.candidate.get(canonicalBit(peer));
+        return !inverse || inverse.size === 1 && inverse.has(canonicalBit(signal)) ? peer : undefined;
+      }));
+    }
+  }
   const candidates = new Map<
     string,
     { pair: Pair; observations: Evidence[] }
@@ -1045,6 +1110,7 @@ export async function traceComparisonDivergence(
     seed: { pair: names, difference: seed },
     ...(aggregateMembers && { aggregateMembers }),
     ...(staticSourceTraces.length && { staticSourceTraces: staticSourceTraces.sort((a, b) => sides.indexOf(a.side) - sides.indexOf(b.side)) }),
+    ...(vhdlInputDifferences.length && { vhdlInputDifferences }),
     ...(seedSampleSource && { seedSampleSource }),
     ...(result.nativeReport?.resolvedRule && { nativeRule: result.nativeReport.resolvedRule }),
     ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),

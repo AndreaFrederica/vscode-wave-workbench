@@ -1208,6 +1208,7 @@ export function registerWaveComparison(
                   }] : []),
                 ];
               }) ?? [] : [];
+            const inputDifferences = "vhdlInputDifferences" in divergence ? divergence.vhdlInputDifferences ?? [] : [];
             await panel.webview.postMessage({
               message:
                 (divergence.upstream.length
@@ -1216,13 +1217,20 @@ export function registerWaveComparison(
                 status +
                 (aggregateMembers ? " · 已核验 " + aggregateMembers.length + " 个差异成员" : "") +
                 (staticSites.length ? " · 驱动源码 " + staticSites.length + " 处" : "") +
+                (inputDifferences.length ? " · 活动扇入取值差异 " + inputDifferences.length : "") +
                 sample +
                 (unverified ? " · " + unverified + " 条上游取样待核验" : "") +
                 (reason ? " · " + reason : ""),
             });
             if (!divergence.upstream.length) {
-              if (!aggregateMembers?.length && !staticSites.length) return;
+              if (!aggregateMembers?.length && !staticSites.length && !inputDifferences.length) return;
               const choice = await code.window.showQuickPick([
+                ...inputDifferences.map(input => ({
+                  label: input.reference.signal,
+                  description: "活动扇入 · " + input.reference.cursorValue + " ↔ " + input.candidate.cursorValue,
+                  detail: input.candidate.signal,
+                  input,
+                })),
                 ...(aggregateMembers ?? []).map(item => ({
                   label: item.reference.signal,
                   description: item.reference.recorded + " ↔ " + item.candidate.recorded,
@@ -1237,9 +1245,15 @@ export function registerWaveComparison(
                 await code.window.showTextDocument(code.Uri.file(choice.site.file!), { selection: new code.Range(position, position) });
                 return;
               }
-              const { reference, candidate } = choice.item;
-              names = { reference: reference.signal, candidate: candidate.signal };
-              focus = { ...traceSeed, referenceTick: reference.tick, candidateTick: candidate.tick };
+              if ("input" in choice) {
+                const { reference, candidate } = choice.input;
+                names = { reference: reference.signal, candidate: candidate.signal };
+                focus = { ...traceSeed, referenceTick: reference.cursorTick, candidateTick: candidate.cursorTick };
+              } else {
+                const { reference, candidate } = choice.item;
+                names = { reference: reference.signal, candidate: candidate.signal };
+                focus = { ...traceSeed, referenceTick: reference.tick, candidateTick: candidate.tick };
+              }
             } else {
               const choice = await code.window.showQuickPick(
                 divergence.upstream.map((item, position) => ({
