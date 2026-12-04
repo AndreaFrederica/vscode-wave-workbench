@@ -6287,6 +6287,61 @@ test("virtual FSDB transactions preserve segment-qualified IDs, relations and pa
   assert.deepEqual(lookup.missingTransactionIds, ["2:999"]);
 });
 
+test("virtual FSDB sequence threads stay with their physical recordings when runtime IDs and ticks repeat", async t => {
+  const { matchRecordedUvmSequenceThreads, readRecordedUvmSequenceExecution, saveUvmSequenceThreads } =
+    require("../dist/uvm-sequence-thread-recording");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-segmented-uvm-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "capture.vf");
+  const first = path.join(directory, "first.fsdb");
+  const second = path.join(directory, "second.fsdb");
+  await writeFile(filename, "@FSDB rc file Version 1.0\n[VRTL_FILE_HEADER]\nVersion = 1\n" +
+    "[VRTL_FILE_SOURCE]\nFileType = switch\nFile1 = first.fsdb\nFile2 = second.fsdb\n");
+  const stream = "$trans_root.sequencer";
+  for (const [file, thread] of [[first, 7], [second, 17]]) {
+    await writeFile(file, path.basename(file));
+    await saveUvmSequenceThreads(file, [["start", "2", thread], ["body", "3", thread + 1], ["end", "5", thread]]
+      .map(([phase, tick, thread]) => ({ phase, tick, thread, scale: "1ns", object: "30", name: "sequence", pass: 1 })), 0);
+  }
+  let duplicate = false;
+  let secondHasTransactions = true;
+  const backend = () => ({
+    request: async (_method, { path: source, transactionQuery: query }) => {
+      const available = source !== second || secondHasTransactions;
+      const attributes = Object.entries({ snps_object_id: "sequence @1 (@30)",
+        sequencer_type: "sequencer @2 (@40)", starting_phase: "N/A" })
+        .map(([name, value]) => ({ name, value, format: "string" }));
+      const ids = duplicate && source === second ? ["20", "21"] : ["20"];
+      const transactions = available && !query.streamsOnly ? ids.filter(id => !query.id || id === query.id)
+        .map(id => ({ id, stream, label: "sequence", start: "2", end: "5", attributes })) : [];
+      if (query.start !== undefined) assert.deepEqual([query.start, query.end, query.scaleFs], ["2", "3", "1000000"]);
+      return { scale: "1ns", finalized: true, unreadable: 0, truncated: false, visited: transactions.length,
+        streams: available ? [stream] : [], transactions, relations: [] };
+    },
+    dispose() {},
+  });
+  const read = (transactionQuery = {}) => readVerificationEvents(filename, { backend, kind: "transaction", transactionQuery }, operation());
+  const recording = await read();
+  const lookup = await read({ id: "2:20" });
+  const { matches } = await matchRecordedUvmSequenceThreads(recording, operation());
+  assert.deepEqual([...matches].map(([row, events]) => [row.nativeTransaction.id, events[1].thread]), [["1:20", 8], ["2:20", 18]]);
+  assert.equal((await readRecordedUvmSequenceExecution(lookup, lookup.events[0], backend, operation())).execution[1].thread, 18);
+
+  duplicate = true;
+  assert.equal((await readRecordedUvmSequenceExecution(lookup, lookup.events[0], backend, operation())).execution, undefined);
+
+  secondHasTransactions = false;
+  const single = await read();
+  assert.equal(single.transactionSource, first);
+  assert.equal((await matchRecordedUvmSequenceThreads(single, operation())).matches.get(single.events[0])[1].thread, 8);
+  secondHasTransactions = true;
+  await writeFile(second, "replaced");
+  await assert.rejects(matchRecordedUvmSequenceThreads(recording, operation()), /FSDB recording changed/);
+  const changed = await matchRecordedUvmSequenceThreads(await read(), operation());
+  assert.deepEqual([...changed.matches.keys()].map(row => row.nativeTransaction.id), ["1:20"]);
+  assert.match(changed.notes[0], /Segment 2.*different FSDB fingerprint/);
+});
+
 test("wave projects preserve segment-qualified selections and reject changed member contents", async t => {
   const { cp } = require("node:fs/promises");
   const { readWaveProject, saveWaveProject } = require("../dist/project");

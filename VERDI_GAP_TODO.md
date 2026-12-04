@@ -11269,6 +11269,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **选择前校验。** 轨道选择在扩展验证录波摘要后才更新高亮、事务边界和游标。改变前段文件后单击后段执行会提示录波过期，游标停在先前设定的 45 ns。证据见 `/tmp/ww-vf-uvm-1339.rla8AZ` 的 `actual-uvm.jsonl`、`sequences.waveproj`、`desktop-window-evidence.json` 和 `desktop.png`。
 - [x] **集中回归。** 构建、类型检查和空白检查通过。Node 371 项通过、0 项失败、736 项按夹具配置跳过。
 
+### 长期对齐批次 1340
+
+- [x] **分段序列的线程历史。** 对照《Verdi UVM Debug User Guide》第 68–69 页的 Sequence View Thread 列，`.vf` 中每笔执行按物理段读取本段的线程附加文件，并校验 FSDB 的 SHA-256。两次 VCS UVM 1.2 正向运行都使用对象 630，并在 9–13 ns 和 13–17 ns 使用相同线程号。Verdi SDK 读取的 `1:43`、`1:53`、`2:43`、`2:53` 四笔记录均绑定所属段。测试另覆盖单个事务段、同段重复执行歧义、录波替换和一段线程签名不匹配时保留其他段。
+- [x] **桌面导航和恢复。** VS Code 序列浏览器从 `2:43` 的 `body` 打开第二份物理录波的 9 ns，第一份波形仍保留在 16 ns。保存并重开 `.waveproj` 后，从轨道双击 `2:53` 并选择线程 19 的 `end`，跳到第二份录波的 17 ns。证据见 `/tmp/ww-vf-uvm-threads-1340.vHrtAD` 的 `native.jsonl`、`desktop-window-evidence.json`、`browser-thread.png` 和 `desktop.png`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。Node 376 项通过、0 项失败、732 项按夹具配置跳过。真实 VCS UVM 线程录制及绑定用例通过，见同目录的 `regression.log`。
+- [ ] **其他线程来源。** 仍需独立核查可持久化记录线程的其他仿真器和 UVM 版本，以及跳过基类 `start` 的自定义序列。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

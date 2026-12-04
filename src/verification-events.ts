@@ -655,6 +655,7 @@ async function readFsdbVerification(
     }
   };
   let transactionSegments: TransactionSegment[] | undefined;
+  let transactionSource: string | undefined;
   const readTransactions = async () => {
     let input = filename;
     if (recording && recording.segments.length > 1) {
@@ -686,6 +687,7 @@ async function readFsdbVerification(
       }
       input = sources[0].path;
     }
+    if (recording?.segmented) transactionSource = recording.segments.length === 1 ? recording.segments[0] : input;
     const read = (indexOptions?: { buildIndex: boolean; index?: unknown }) =>
       query("fsdbTransactions", undefined, undefined, options.limit, undefined, indexOptions, undefined, input);
     if (transactionQuery?.start === undefined || transactionQuery.end === undefined || transactionQuery.streamsOnly ||
@@ -954,6 +956,7 @@ async function readFsdbVerification(
     issues: [],
     relations,
     ...(requestedIds && { idBatchApplied, missingTransactionIds }),
+    ...(transactionSource && { transactionSource }),
     transactionStreams: transactions?.streams ?? [],
     ...(transactions?.relationNames && { transactionRelationNames: transactions.relationNames }),
     ...(transactions?.overview && { transactionOverview: transactions.overview }),

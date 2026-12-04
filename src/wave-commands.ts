@@ -79,7 +79,9 @@ import { isHierarchyRowMode, isVerdiHierarchyMode, separatesTransactionMessages 
 import { transactionDisplayRows, transactionHierarchyRows } from "./wave-transaction-display-rows";
 import { readNativeVerdiTransactionRows, verifyVerdiTransactionRows } from "./wave-verdi-transaction-rows";
 import { fsdbContentHash, waveformHash } from "./rtl-execution";
-import { matchUvmSequenceThreads, readUvmSequenceThreads } from "./uvm-sequence-thread-recording";
+import {
+  matchRecordedUvmSequenceThreads, readRecordedUvmSequenceExecution, uvmSequenceSegment, type UvmSequenceThreadMatches,
+} from "./uvm-sequence-thread-recording";
 import { uvmSequenceTrackKey, type UvmSequenceTrack } from "./shared/uvm-sequence-track";
 import { validDecoderInstances, type DecoderInstance } from "./decoder-runtime/types";
 import type { WaveState } from "./shared/protocol";
@@ -330,7 +332,7 @@ export function registerWaveCommands(
     streams?: readonly string[],
     sequenceView?: {
       relations: Parameters<typeof recordedUvmSequenceRows>[1];
-      threads?: ReturnType<typeof matchUvmSequenceThreads>;
+      threads?: UvmSequenceThreadMatches;
       addToWaveform?: (rows: VerificationEvent[]) => Promise<void>;
     },
   ): Promise<VerificationEvent | undefined> {
@@ -543,7 +545,7 @@ export function registerWaveCommands(
     selected: VerificationEvent,
     uvmStreams?: readonly string[],
     scope?: TransactionScope,
-    sequenceThreads?: ReturnType<typeof matchUvmSequenceThreads>,
+    sequenceThreads?: UvmSequenceThreadMatches,
     addToWaveform?: (rows: VerificationEvent[]) => Promise<void>,
   ) {
     const recordingIdentity = recording.coverage && "recordingIdentity" in recording.coverage
@@ -586,7 +588,7 @@ export function registerWaveCommands(
         transactionId?: string;
         details?: true;
         navigator?: true;
-        openSegment?: true;
+        segmentTimeFs?: bigint;
         timeline?: true;
         addSequence?: true;
         frame?: { file: string; line: number };
@@ -596,30 +598,53 @@ export function registerWaveCommands(
         recordedClass?: { component: string } | { className: string };
         uvmRelated?: { stream: string; matches?: (event: VerificationEvent) => boolean; title: string };
       })[] = [];
-      for (const [boundary, tick] of [["start", current.tick], ["end", current.endTick]]) {
-        if (tick !== undefined &&
+      const segment = uvmSequenceSegment(details, current);
+      const openSegment = segment && resolve(viewer.uri.fsPath) !== resolve(segment);
+      for (const [boundary, tick, nativeTick] of [
+        ["start", current.tick, current.nativeTime?.start], ["end", current.endTick, current.nativeTime?.end],
+      ]) {
+        if (openSegment && current.nativeTime && nativeTick !== undefined)
+          items.push({ label: "Go to " + boundary + " · " + (tick ?? nativeTick), description: basename(segment),
+            segmentTimeFs: BigInt(nativeTick) * BigInt(current.nativeTime.scaleFs) });
+        else if (tick !== undefined &&
             BigInt(tick) >= BigInt(viewer.meta.start) && BigInt(tick) <= BigInt(viewer.meta.end))
           items.push({ label: "Go to " + boundary + " · " + tick, tick });
       }
-      if (viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep") {
-        const scale = femtosecondsPerTick(viewer.meta.scale);
-        for (const event of sequenceThreads?.get(current) ?? []) {
+      let threadNote: string | undefined;
+      if (current.uvmSequence?.kind === "sequence" &&
+          (openSegment || (viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep"))) {
+        let execution = sequenceThreads?.get(current);
+        if (!sequenceThreads || !recording.events.includes(current)) {
+          try {
+            const history = await readRecordedUvmSequenceExecution(details, current, createVerificationBackend, AbortSignal.timeout(30000));
+            execution = history.execution;
+            threadNote = history.note;
+          } catch (error) {
+            threadNote = error instanceof Error ? error.message : String(error);
+          }
+          if (viewer.disposed) return;
+          await assertFsdbRecordingIdentity(recording.filename, recordingIdentity);
+        }
+        const scale = openSegment ? undefined : femtosecondsPerTick(viewer.meta.scale);
+        for (const event of execution ?? []) {
           const time = BigInt(event.tick) * femtosecondsPerTick(event.scale);
-          const tick = time / scale;
-          const aligned = time % scale === 0n && tick >= BigInt(viewer.meta.start) && tick <= BigInt(viewer.meta.end);
+          const tick = scale && time % scale === 0n ? time / scale : undefined;
+          const aligned = tick !== undefined && tick >= BigInt(viewer.meta.start) && tick <= BigInt(viewer.meta.end);
           items.push({
-            label: (aligned ? "Go to " : "") + event.phase + " · Thread " + event.thread,
-            description: event.tick + " × " + event.scale,
-            ...(aligned && { tick: String(tick) }),
+            label: (openSegment || aligned ? "Go to " : "") + event.phase + " · Thread " + event.thread,
+            description: event.tick + " × " + event.scale + (openSegment ? " · " + basename(segment) : ""),
+            ...(openSegment ? { segmentTimeFs: time } : aligned ? { tick: String(tick) } : {}),
           });
         }
       }
       items.push({ label: "Recorded attributes", description: String(attributes.length), details: true });
       items.push({ label: "Open transaction relations", navigator: true });
       items.push({ label: "Open FSDB transaction timeline", timeline: true });
-      const segment = current.nativeTransaction.segment;
-      if (segment && current.nativeTime && resolve(viewer.uri.fsPath) !== resolve(segment.path))
-        items.push({ label: "Open recorded segment at transaction start", description: basename(segment.path), openSegment: true });
+      if (openSegment && current.nativeTime) items.push({
+        label: "Open recorded segment at transaction start",
+        description: basename(segment),
+        segmentTimeFs: BigInt(current.nativeTime.start) * BigInt(current.nativeTime.scaleFs),
+      });
       if (current.uvmSequence) items.push({
         label: "Go to recorded " + current.uvmSequence.kind + " class declaration",
         description: current.uvmSequence.className,
@@ -738,6 +763,7 @@ export function registerWaveCommands(
       const choice = await vscode.window.showQuickPick(items, {
         title: (title || stream) + " · " + id,
         matchOnDescription: true,
+        placeHolder: threadNote,
       });
       if (!choice || viewer.disposed) return;
       await assertFsdbRecordingIdentity(recording.filename, recordingIdentity);
@@ -801,14 +827,13 @@ export function registerWaveCommands(
       } else if (choice.navigator) {
         await openTransactionRelations(viewer, recording.filename, id, recordingIdentity);
         return;
-      } else if (choice.openSegment && segment && current.nativeTime) {
-        const target = await openWaveform(segment.path);
+      } else if (choice.segmentTimeFs !== undefined && segment) {
+        const target = await openWaveform(segment);
         if (!target) return;
         await assertFsdbRecordingIdentity(recording.filename, recordingIdentity);
-        const physical = BigInt(current.nativeTime.start) * BigInt(current.nativeTime.scaleFs);
         const scale = femtosecondsPerTick(target.meta.scale);
-        if (physical % scale) throw Error("The transaction start does not align with the segment time axis.");
-        await editWaveView(target, { action: "cursor", tick: String(physical / scale), reveal: true }, AbortSignal.timeout(30000));
+        if (choice.segmentTimeFs % scale) throw Error("The recorded time does not align with the segment time axis.");
+        await editWaveView(target, { action: "cursor", tick: String(choice.segmentTimeFs / scale), reveal: true }, AbortSignal.timeout(30000));
         return;
       } else if (choice.addSequence && addToWaveform) {
         await addToWaveform([current]);
@@ -4315,19 +4340,8 @@ export function registerWaveCommands(
             : "No UVM sequence records in the selected recording range.");
           return;
         }
-        let sequenceThreads: ReturnType<typeof matchUvmSequenceThreads> | undefined;
-        let threadNote = "";
-        if (!truncated && !invalid && coverage?.finalized) {
-          try {
-            const history = await readUvmSequenceThreads(recording.filename);
-            if (history) {
-              sequenceThreads = matchUvmSequenceThreads(sequenceEvents, history.events);
-              if (history.dropped) threadNote = history.dropped + " earlier thread events dropped";
-            }
-          } catch (error) {
-            threadNote = error instanceof Error ? error.message : String(error);
-          }
-        }
+        const { matches: sequenceThreads, notes: threadNotes } =
+          await matchRecordedUvmSequenceThreads(recording, controller.signal);
         if (viewer.disposed) return;
         const addToWaveform = sequenceVersion !== undefined && coverage?.finalized &&
           viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep"
@@ -4335,7 +4349,7 @@ export function registerWaveCommands(
             "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined)
           : undefined;
         const event = await pickUvmHistoryEvent(viewer, sequenceEvents, "Recorded UVM sequences",
-          [coverageNotes, threadNote].filter(Boolean).join(" · "), false, recording.filename, undefined, {
+          [coverageNotes, ...threadNotes].filter(Boolean).join(" · "), false, recording.filename, undefined, {
             relations: "relations" in recording ? recording.relations ?? [] : [],
             threads: sequenceThreads, addToWaveform,
           });
