@@ -167,11 +167,11 @@ export function activate(context: vscode.ExtensionContext) {
     files,
     source,
     trace,
-    (viewer, args, operation) =>
+    (viewer, args, operation, attachedDesignOnly) =>
       analyses.tools(
         vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
         () => viewer,
-        (view) => view.kdb ? Promise.resolve(view.kdb) : view.attachKdb(),
+        attachedDesignOnly ? undefined : (view) => view.kdb ? Promise.resolve(view.kdb) : view.attachKdb(),
       )("wave_trace_context", args, operation),
     (message) => output.append(message),
     report,

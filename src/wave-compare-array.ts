@@ -6,6 +6,18 @@ import { normalName } from "./signal-lookup";
 
 export type ComparisonArray = Signal & { members: Signal[]; declaration: string; vhdlAggregate?: true };
 
+export function vhdlAggregateValue(value: string) {
+  return value.replace(/[ux01zwlh-]/gi, bit => "01xz"["ux01zwlh-".indexOf(bit.toLowerCase()) & 3]);
+}
+
+export function vhdlAggregateShape(aggregate: Pick<ComparisonArray, "declaration" | "members">) {
+  const root = normalName(aggregate.declaration, ".");
+  return JSON.stringify(aggregate.members.map(member => [
+    (member.scope + "." + member.name).slice(root.length),
+    member.width,
+  ]));
+}
+
 const elementLimit = 512;
 const elementSuffix = /^(?:\[-?\d+\])+$/;
 

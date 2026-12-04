@@ -11,7 +11,7 @@ import {
   type AlignmentSide, type ComparisonGroup, type ComparisonOptions, type ComparisonTrigger, type NCompareRuleCheck,
 } from "./wave-compare-project";
 import { resolveComparisonPairs } from "./wave-compare-mapping";
-import { findComparisonArray, findVhdlComparisonAggregate, type ComparisonArray } from "./wave-compare-array";
+import { findComparisonArray, findVhdlComparisonAggregate, vhdlAggregateShape, vhdlAggregateValue, type ComparisonArray } from "./wave-compare-array";
 import { compileComparisonCondition, type ComparisonCondition } from "./wave-compare-condition";
 import { evaluateTraceValue } from "./rtl-trace-values";
 import { femtosecondsPerTick } from "./wave-time";
@@ -297,8 +297,7 @@ export async function* readSignalEvents(
           if (values.every(value => value !== undefined)) {
             const value = values.join("");
             // Verdi compares aggregate members using the low two bits of each IEEE 1164 code.
-            yield [tick, descriptor.vhdlAggregate ?
-              value.replace(/[ux01zwlh-]/gi, bit => "01xz"["ux01zwlh-".indexOf(bit.toLowerCase()) & 3]) : value];
+            yield [tick, descriptor.vhdlAggregate ? vhdlAggregateValue(value) : value];
           }
         } while (ordered && next.some(head => !head.done && head.value[0] === tick));
       }
@@ -7738,14 +7737,8 @@ async function* planWaveformGroup(
           issues.push({ pair, reason: "VHDL aggregate comparison requires recorded std_logic members." });
           continue;
         }
-        const shape = (signal: CompareSignal) => {
-          if (!signal.vhdlAggregate) return;
-          const root = normalName(signal.declaration!, ".");
-          return JSON.stringify(signal.members!.map(member => [
-            (member.scope + "." + member.name).slice(root.length),
-            member.width,
-          ]));
-        };
+        const shape = (signal: CompareSignal) => signal.vhdlAggregate &&
+          vhdlAggregateShape({ declaration: signal.declaration!, members: signal.members! });
         if (shape(leftSignal) !== shape(rightSignal)) {
           issues.push({ pair, reason: "incompatibleSignal" });
           continue;

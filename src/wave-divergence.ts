@@ -7,6 +7,7 @@ import type { VideTrace } from "./rtl-trace";
 import type { BackendProtocol } from "./shared/protocol";
 import { compareDutBoundary } from "./wave-dut-boundary";
 import { mappedChangeOrders } from "./wave-ordered-projection";
+import { vhdlAggregateTraceMembers } from "./wave-aggregate-trace";
 import {
   compareWaveforms,
   digitalValue,
@@ -32,6 +33,7 @@ type Trace = (
   side: Side,
   args: Record<string, unknown>,
   operation: AbortSignal,
+  attachedDesignOnly?: boolean,
 ) => Promise<unknown>;
 type TraceOptions = {
   difference?: number;
@@ -465,6 +467,15 @@ export async function traceComparisonDivergence(
     candidate: femtosecondsPerTick(sources.candidate.meta.scale),
   };
   const issues: { side?: Side; signal?: string; reason: string }[] = [];
+  let aggregateMembers: Awaited<ReturnType<typeof vhdlAggregateTraceMembers>>;
+  let aggregateUnavailable = false;
+  try {
+    aggregateMembers = await vhdlAggregateTraceMembers(result, seed, sources, operation);
+  } catch (error) {
+    operation.throwIfAborted();
+    aggregateUnavailable = true;
+    issues.push({ reason: String(error instanceof Error ? error.message : error) });
+  }
   const needsNativeSample = nativeReportNeedsSample(result, seed.pair);
   const seedSampleSource = needsNativeSample
     ? seed.candidateSampleFs !== undefined ? "verifiedSample" : "reportAnchor"
@@ -472,6 +483,7 @@ export async function traceComparisonDivergence(
   const projectedTransitions: { side: Side; signal: string; orderAtTick: number }[] = [];
   const contexts = (await Promise.all(
     sides.map(async (side) => {
+      if (aggregateUnavailable) return [];
       const outOfWindow = seed.nativeOutOfWindowValues?.find(value => value.side === side);
       if (outOfWindow) {
         issues.push({ side, reason: "The waveform holds " + outOfWindow.anchorValue +
@@ -487,11 +499,11 @@ export async function traceComparisonDivergence(
         return [];
       }
       const selection = comparisonSelection(names[side]);
-      const signals = selection.bits?.flatMap((bit, index) =>
+      const signals = aggregateMembers?.map(member => member[side].signal) ?? selection.bits?.flatMap((bit, index) =>
         !mismatch || !sameValue(mismatch.reference[index], mismatch.candidate[index], pairOptions)
           ? [selection.name + "[" + bit + "]"] : [],
       ) ?? [names[side]];
-      if (signals.length > 32) issues.push({ side, reason: "mappedSeedBitLimit" });
+      if (signals.length > 32) issues.push({ side, reason: aggregateMembers ? "aggregateSeedMemberLimit" : "mappedSeedBitLimit" });
       const retained = signals.slice(0, 32);
       const tick =
         side === "reference" ? seed.referenceTick : seed.candidateTick;
@@ -530,7 +542,7 @@ export async function traceComparisonDivergence(
         }
         try {
           operation.throwIfAborted();
-          const at = BigInt(tick);
+          const at = BigInt(aggregateMembers?.[index]?.[side].tick ?? tick);
           const traceTick = changeOrder === 0 && at > floor ? at - 1n : at;
           let traceStart = lower < floor ? floor : lower > traceTick ? traceTick : lower;
           if (seedSampleSource === "verifiedSample" && options.startFs === undefined && changeOrder === 0 && traceStart > floor) {
@@ -557,9 +569,10 @@ export async function traceComparisonDivergence(
               output: "trace",
             },
             operation,
+            aggregateMembers !== undefined,
           )) as TraceReply;
           if (!reply.context?.temporalTrace)
-            issues.push({ side, signal: selection.bits && signal, reason: "noTemporalTrace" });
+            issues.push({ side, signal: selection.bits || aggregateMembers ? signal : undefined, reason: "noTemporalTrace" });
           traces.push({
             side,
             signal,
@@ -570,7 +583,7 @@ export async function traceComparisonDivergence(
           operation.throwIfAborted();
           issues.push({
             side,
-            signal: selection.bits && signal,
+            signal: selection.bits || aggregateMembers ? signal : undefined,
             reason: error instanceof Error ? error.message : String(error),
           });
           traces.push({ side, signal, context: undefined, sourceEvidence: [] });
@@ -614,7 +627,8 @@ export async function traceComparisonDivergence(
     return selection.range?.[0] === selection.range?.[1] && selection.range
       ? selection.name + "[" + selection.range[0] + "]" : name;
   };
-  for (const pair of result.pairs)
+  for (const pair of [...result.pairs, ...(aggregateMembers ?? []).map(({ reference, candidate }) =>
+    ({ reference: reference.signal, candidate: candidate.signal }))])
     for (const side of sides) {
       const otherSide = side === "reference" ? "candidate" : "reference";
       const signal = canonicalBit(pair[side]);
@@ -683,7 +697,9 @@ export async function traceComparisonDivergence(
       for (const { pair, value } of mapped.length ? mapped : [{ pair: fallback, value: observation.value }]) {
         if (
           canonicalBit(pair.reference) === canonicalBit(names.reference) &&
-          canonicalBit(pair.candidate) === canonicalBit(names.candidate)
+          canonicalBit(pair.candidate) === canonicalBit(names.candidate) ||
+          aggregateMembers?.some(member => canonicalBit(pair.reference) === canonicalBit(member.reference.signal) &&
+            canonicalBit(pair.candidate) === canonicalBit(member.candidate.signal))
         ) continue;
         const key = JSON.stringify([pair.reference, pair.candidate]);
         const entry = candidates.get(key) ?? { pair, observations: [] };
@@ -987,7 +1003,7 @@ export async function traceComparisonDivergence(
   }
   const coverage = contexts.map(({ side, signal, context }) => ({
     side,
-    ...(comparisonSelection(names[side]).bits && { signal }),
+    ...((comparisonSelection(names[side]).bits || aggregateMembers) && { signal }),
     sourceMatch: context?.sourceMatch,
     temporal: context?.temporalTrace?.coverage,
     historyStart: context?.historyStart,
@@ -996,6 +1012,7 @@ export async function traceComparisonDivergence(
   const unverifiedUpstreamSamples = upstream.filter(row => row.sampleSource === "reportAnchor").length;
   return {
     seed: { pair: names, difference: seed },
+    ...(aggregateMembers && { aggregateMembers }),
     ...(seedSampleSource && { seedSampleSource }),
     ...(result.nativeReport?.resolvedRule && { nativeRule: result.nativeReport.resolvedRule }),
     ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),

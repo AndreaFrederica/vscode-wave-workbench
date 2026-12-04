@@ -24,6 +24,8 @@ import { comparisonWaveSignal, comparisonWaveSignals, femtosecondsPerTick } from
 import { compileNCompareRules } from "./wave-ncompare";
 import { timeFs } from "./wave-time";
 import { mappedChangeOrders } from "./wave-ordered-projection";
+import { vhdlAggregateTraceMembers } from "./wave-aggregate-trace";
+import { findVhdlComparisonAggregate } from "./wave-compare-array";
 import { traceComparisonDivergence } from "./wave-divergence";
 import type { Viewer } from "./viewer";
 import type { createWaveFiles } from "./wave-files";
@@ -700,6 +702,7 @@ export function registerWaveComparison(
     view: Viewer,
     args: Record<string, unknown>,
     operation: AbortSignal,
+    attachedDesignOnly?: boolean,
   ) => Promise<unknown>,
   log: (message: string) => void,
   report: ReportError,
@@ -1057,12 +1060,32 @@ export function registerWaveComparison(
             const path = await comparisonWaveSignal(view.backend, result.pairs[entry.pair][sideName]);
             const selection = comparisonSelection(path);
             if (action.startsWith("source")) {
-              await source.openKdbSource(view, selection.bits ? selection.name : path);
+              const aggregate = /fsdb/i.test(view.meta.backend) && await findVhdlComparisonAggregate(view.backend, path);
+              if (aggregate) {
+                const names = aggregate.members.map(member => member.scope + "." + member.name);
+                const chosen = await code.window.showQuickPick(names, { title: "选择要查看源码的成员" });
+                if (chosen) await source.openKdbSource(view, chosen);
+              } else await source.openKdbSource(view, selection.bits ? selection.name : path);
               return;
             }
             if (later) throw Error("该侧报告值记录于选区外 " + later.recordedFs + " fs。可在差异列表中定位该取值。");
             let signal = path;
             let tick = side ? entry.candidateTick : entry.referenceTick;
+            if (/fsdb/i.test(view.meta.backend) && await findVhdlComparisonAggregate(view.backend, path)) {
+              const other = await open(side ? 0 : 1);
+              if (!other) return;
+              const members = await vhdlAggregateTraceMembers(result, entry, {
+                reference: side ? other : view, candidate: side ? view : other,
+              }, controller.signal);
+              const selected = await code.window.showQuickPick((members ?? []).map(member => ({
+                label: member[sideName].signal,
+                description: member[sideName].recorded,
+                tick: member[sideName].tick,
+              })), { title: "选择要追踪的差异成员" });
+              if (!selected || !view.kdb && !(await view.attachKdb())) return;
+              await trace.showSignalTrace(view, selected.label, "context", selected.tick);
+              return;
+            }
             let changeOrder = entry.changeOrders?.[sideName];
             const evidence = entry.nativeChangeEvidence?.[sideName];
             if (evidence?.status === "ambiguous") {
@@ -1128,11 +1151,12 @@ export function registerWaveComparison(
             const divergence = await traceComparisonDivergence(
               traceInput,
               { reference, candidate },
-              (side, args, signal) =>
+              (side, args, signal, attachedDesignOnly) =>
                 traceContext(
                   side === "reference" ? reference : candidate,
                   args,
                   signal,
+                  attachedDesignOnly,
                 ),
               controller.signal,
               { difference: index, ...choices },
@@ -1146,43 +1170,58 @@ export function registerWaveComparison(
               ? " · 待测取样 " + traceSeed.candidateSampleFs + " fs"
               : "seedSampleSource" in divergence && divergence.seedSampleSource === "reportAnchor" ? " · 采样时刻待核验" : "";
             const unverified = "scope" in divergence ? divergence.scope?.unverifiedUpstreamSamples : undefined;
+            const aggregateMembers = "aggregateMembers" in divergence ? divergence.aggregateMembers : undefined;
             await panel.webview.postMessage({
               message:
                 (divergence.upstream.length
                   ? "上游分叉候选 " + divergence.upstream.length
                   : "未找到有采样证据的上游差异") +
                 status +
+                (aggregateMembers ? " · 已核验 " + aggregateMembers.length + " 个差异成员" : "") +
                 sample +
                 (unverified ? " · " + unverified + " 条上游取样待核验" : "") +
                 (reason ? " · " + reason : ""),
             });
-            if (!divergence.upstream.length) return;
-            const choice = await code.window.showQuickPick(
-              divergence.upstream.map((item, position) => ({
-                label: (position === 0 ? "最早 · " : "") + item.pair.reference,
-                description:
-                  item.comparisonTimeFs +
-                  " fs · " +
-                  (item.difference.orderedChanges?.reference.join(" → ") ||
-                    item.difference.referenceValue) +
-                  " ↔ " +
-                  (item.difference.orderedChanges?.candidate.join(" → ") ||
-                    item.difference.candidateValue),
-                detail: (item.sampleSource === "verifiedSample" ? "已核验取样 " + item.difference.candidateSampleFs + " fs · " :
-                  item.sampleSource === "nativeDifferenceStart" ? "由原生差异起点采样 · " :
-                  item.sampleSource === "reportAnchor" ? "使用报告锚点 · " : "") +
-                  item.evidence[0].path.join(" → "),
+            if (!divergence.upstream.length) {
+              if (!aggregateMembers?.length) return;
+              const choice = await code.window.showQuickPick(aggregateMembers.map(item => ({
+                label: item.reference.signal,
+                description: item.reference.recorded + " ↔ " + item.candidate.recorded,
+                detail: item.candidate.signal,
                 item,
-              })),
-              {
-                title: "上游分叉" + status,
-                matchOnDescription: true,
-                matchOnDetail: true,
-              },
-            );
-            if (!choice || controller.signal.aborted) return;
-            names = choice.item.pair;
-            focus = choice.item.difference;
+              })), { title: "定位已核验的差异成员" });
+              if (!choice || controller.signal.aborted) return;
+              const { reference, candidate } = choice.item;
+              names = { reference: reference.signal, candidate: candidate.signal };
+              focus = { ...traceSeed, referenceTick: reference.tick, candidateTick: candidate.tick };
+            } else {
+              const choice = await code.window.showQuickPick(
+                divergence.upstream.map((item, position) => ({
+                  label: (position === 0 ? "最早 · " : "") + item.pair.reference,
+                  description:
+                    item.comparisonTimeFs +
+                    " fs · " +
+                    (item.difference.orderedChanges?.reference.join(" → ") ||
+                      item.difference.referenceValue) +
+                    " ↔ " +
+                    (item.difference.orderedChanges?.candidate.join(" → ") ||
+                      item.difference.candidateValue),
+                  detail: (item.sampleSource === "verifiedSample" ? "已核验取样 " + item.difference.candidateSampleFs + " fs · " :
+                    item.sampleSource === "nativeDifferenceStart" ? "由原生差异起点采样 · " :
+                    item.sampleSource === "reportAnchor" ? "使用报告锚点 · " : "") +
+                    item.evidence[0].path.join(" → "),
+                  item,
+                })),
+                {
+                  title: "上游分叉" + status,
+                  matchOnDescription: true,
+                  matchOnDetail: true,
+                },
+              );
+              if (!choice || controller.signal.aborted) return;
+              names = choice.item.pair;
+              focus = choice.item.difference;
+            }
           }
           const ticks = [focus.referenceTick, focus.candidateTick];
           const paths = await Promise.all([
