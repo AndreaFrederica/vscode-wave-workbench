@@ -573,11 +573,15 @@ export function registerWaveCommands(
     };
     const filters = new Map<string, Attribute>();
     let factoryAction: "set" | "create" | undefined;
+    let factoryType: "all" | "user" | "override" = "all";
     const filter = { label: "Filter history by attribute" };
     const clear = { label: "Clear history filters" };
     const allFactory = { label: "Show all factory records" };
     const setupFactory = { label: "Show override setup records" };
     const creationFactory = { label: "Show creation records" };
+    const allFactoryTypes = { label: "All Types" };
+    const userFactoryTypes = { label: "User Types Only" };
+    const overrideFactoryTypes = { label: "Override Types Only" };
     const sortFactory = { label: "Sort factory records" };
     const enableActive = { label: "Active objections at waveform cursor" };
     const enableVerdi = { label: "Verdi active objection rows at waveform cursor" };
@@ -609,7 +613,16 @@ export function registerWaveCommands(
           if (sequenceCursorFs < start || (end !== undefined &&
               sequenceCursorFs >= end && sequenceCursorFs !== start)) return false;
         }
+        const action = row.attributes.get("Action");
+        const originalType = row.attributes.get("Original Type");
+        const overrideType = row.attributes.get("Override Type");
+        const overrideRecord = action === "REGISTERED OVERRIDE" || action === "SET" ||
+          action === "CREATE" && originalType !== overrideType;
+        const typeVisible = factoryType === "all" || factoryType === "user"
+          ? action !== "FACTORY SNAPSHOT"
+          : overrideRecord;
         return (!visible || visible.has(row.event)) &&
+          (!factoryView || typeVisible) &&
           (!factoryAction || row.event.uvmFactory?.action === factoryAction) &&
           conditions.every(([key, value]) => row.attributes.get(key) === value);
       });
@@ -630,6 +643,9 @@ export function registerWaveCommands(
           ? [sequenceCursorFs === undefined ? enableSequences : disableSequences] : []),
         ...(sequenceView ? [sort] : []),
         ...(factoryView ? [
+          ...(factoryType !== "all" ? [allFactoryTypes] : []),
+          ...(factoryType !== "user" ? [userFactoryTypes] : []),
+          ...(factoryType !== "override" ? [overrideFactoryTypes] : []),
           sortFactory,
           ...(factoryAction ? [allFactory] : []),
           ...(factoryAction !== "set" ? [setupFactory] : []),
@@ -670,6 +686,10 @@ export function registerWaveCommands(
       }
       if (choice === allFactory || choice === setupFactory || choice === creationFactory) {
         factoryAction = choice === allFactory ? undefined : choice === setupFactory ? "set" : "create";
+        continue;
+      }
+      if (choice === allFactoryTypes || choice === userFactoryTypes || choice === overrideFactoryTypes) {
+        factoryType = choice === allFactoryTypes ? "all" : choice === userFactoryTypes ? "user" : "override";
         continue;
       }
       if (choice === sortFactory) {
