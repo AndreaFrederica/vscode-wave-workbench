@@ -347,6 +347,33 @@ const objectReaders = [
     fixture: process.env.WAVE_TEST_INDEPENDENT_OBJECT_FSDB, uvm: process.env.WAVE_TEST_INDEPENDENT_UVM_OBJECT_FSDB },
 ];
 
+for (const [description, fixture, scope, name, width] of [
+  ["64-bit unsigned UVM member", process.env.WAVE_TEST_VCS_UVM_STABLE_TRANSACTION_FSDB,
+    "$object_root.vcs_uvm_transactions_tb.transfer_driver.transfer_driver@1", "request_stream", 64],
+  ["RTL clock beside manually recorded transactions", process.env.WAVE_TEST_VCS_STABLE_TRANSACTION_FSDB, "tb", "clk", 1],
+]) {
+  test(`independent FSDB reads ${description} in stable recordings`, { skip: !fixture }, async t => {
+    const histories = await Promise.all(objectReaders.map(async ({ name: readerName, binary, options }) => {
+      const backend = new Backend(binary, options);
+      t.after(() => backend.dispose());
+      const wave = await backend.request("open", { path: fixture });
+      assert.equal(wave.backend, readerName === "Independent" ? "rust-independent-fsdb" : "native-fsdb");
+      assert.equal(wave.supportsOrderedHistory ?? false, false);
+      const { signals } = await backend.request("search", { query: scope + "." + name, startsWith: true });
+      const signal = signals.find(row => row.scope === scope && row.name === name);
+      assert.equal(signal.width, width);
+      assert.equal(signal.supported, true);
+      const result = await backend.request("query", { signals: [signal.id], start: wave.start, end: wave.end,
+        preserveSameTick: true, includeEventSequence: true });
+      assert.equal(result[signal.id].truncated, false);
+      assert.ok(result[signal.id].events.length > 1);
+      assert.ok(result[signal.id].events.every(([, value]) => value.length === width));
+      return { scale: wave.scale, ...result[signal.id] };
+    }));
+    assert.deepEqual(histories[0], histories[1]);
+  });
+}
+
 const extractedFsdb = process.env.WAVE_TEST_PACKED_DUT_BOUNDARY;
 test("Verdi and independent readers agree on extracted packed FSDB snapshots", {
   skip: !extractedFsdb || !fs.existsSync(path.join(extractedFsdb, "partial-records", "slab.fsdb")),

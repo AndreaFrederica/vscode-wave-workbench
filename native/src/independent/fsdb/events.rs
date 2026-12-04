@@ -568,14 +568,15 @@ fn locations(file: &mut FileReader) -> io::Result<Vec<Location>> {
     }
     let mut cursor = Cursor::new(&bytes);
     let mut records = Vec::with_capacity(bytes.len() / 9);
+    // VCS also sets the upper location bit in transaction recordings with stable values only.
+    let known_flags = if file.container.has_glitches || file.container.has_event_sequence || file.container.has_transactions {
+        7
+    } else {
+        3
+    };
     while !cursor.remaining().is_empty() {
         let address = cursor.uint(8)?;
         let flags = cursor.byte()?;
-        let known_flags = if file.container.has_glitches || file.container.has_event_sequence {
-            7
-        } else {
-            3
-        };
         if flags & !known_flags != 0 || records.is_empty() && address != 0 {
             return Err(invalid(
                 "Invalid FSDB index-location flags or initial address",

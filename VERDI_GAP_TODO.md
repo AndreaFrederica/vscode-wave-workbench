@@ -11288,7 +11288,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **独立后端读取合并录波的波形。** VCS T-2022.06-SP2 合并录波的声明表包含事务索引尾部、独立的波形类型模板段，以及带自身结束标记的类作用域快照。按记录边界处理三处结构后，独立后端可读取批次 1341 的物理 FSDB。两个对象各 47 条字段的路径与 Verdi SDK 一致。抽查的对象状态、字符串、引用、对象 ID 和 RTL 时钟值均一致，状态和文本的同刻变化序号也一致。
 - [x] **VS Code 使用独立波形后端。** 从两个事务添加 94 条成员波形，保存并重开工程后恢复两组对象；在引用两个受支持物理文件的 `.vf` 中选择 `2:47`，在后段的 13 ns 添加 47 条成员。验证事件的事务目录仍由 Verdi SDK 提供。证据见 `/tmp/ww-fsdb-class-catalog-1342.foMDJZ` 的 `combined-ordered.jsonl`、`desktop-window-evidence.json` 和 `desktop-segment.png`。
 - [x] **集中回归。** 独立后端 Release 构建和空白检查通过。Rust 20 项通过、0 项失败、1 项忽略。Node 382 项通过、0 项失败、727 项按夹具配置跳过。OpenTitan 失败归类也通过，见同目录的 `rust-tests.log` 和 `regression-final.log`。
-- [ ] **其余录波布局。** 对带 `UVM_AWARE+COMPWAVE` 的三份旧 UVM 样本继续读到模板类型 7 后报错。另一份手工事务和 RTL 合并录波报索引地址错误。对应文件和错误见同目录的 `layout-probe.jsonl`。独立事务目录、断言读出以及其他录波布局仍需独立验收。
+- [x] **其余已复现的波形布局。** 三份旧 UVM 样本的模板类型 7 和手工事务录波的索引错误见同目录的 `layout-probe.jsonl`。修复和复验见批次 1343。
+
+### 长期对齐批次 1343
+
+- [x] **UVM 成员和槽末值索引。** VCS T-2022.06-SP2 以模板类型 7 录制 `longint unsigned request_stream`。带事务的 FSDB 在仅记录槽末值时也可能设置索引位置的高标志位。独立后端按 64 位读取该成员，并在已识别事务目录的文件中接受该标志位。录波的同 tick 历史能力沿用波形头部的标志。
+- [x] **真实录波对照。** 三份原先报错的 UVM 录波和一对并行手工事务录波均可打开。Verdi SDK 与独立后端的 `request_stream`、所查 `m_sequence_state` 和 RTL 时钟历史一致。VS Code 从两类录波分别添加 `request_stream` 和 `tb.clk`，保存并重开工程后恢复 2 ns 和 7 ns 的选中游标。证据见 `/tmp/ww-fsdb-uvm-layout-1343.BCRYwm` 的 `native-values.jsonl` 和 `desktop-window-evidence.json`。
+- [x] **集中回归。** 独立后端 Release 构建通过。Rust 20 项通过、0 项失败、1 项忽略。Node 384 项通过、0 项失败、727 项按夹具配置跳过，见同目录的 `rust-tests.log` 和 `regression.log`。
+- [ ] **剩余范围。** 事务目录、事务关系和断言记录的独立读取仍待验收。
 
 ### 长期对齐批次 1233
 

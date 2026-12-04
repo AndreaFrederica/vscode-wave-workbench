@@ -326,7 +326,8 @@ impl Templates {
                 _ => ClassMemberKind::Numeric,
             };
             if kind == ClassMemberKind::Numeric {
-                self.expand(&field.name, field.value, true, &mut Vec::new(), &mut atoms)?;
+                self.expand(&field.name, field.value, true, &mut Vec::new(), &mut atoms)
+                    .map_err(|error| invalid(format!("FSDB class template {key} field {}: {error}", field.name)))?;
             } else {
                 atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: true, std_logic: false, aggregates: Vec::new() });
             }
@@ -545,7 +546,7 @@ fn primitive_width(dtype: u8) -> io::Result<usize> {
     match dtype {
         // VCS MX records scalar VHDL std_logic as primitive 0x44.
         0 | 1 | 4 | 5 | 20 | 0x44 => Ok(1),
-        6 | 18 => Ok(64),
+        6 | 7 | 18 => Ok(64),
         8 | 9 | 10 => Ok(32),
         12 => Ok(16),
         14 => Ok(8),
