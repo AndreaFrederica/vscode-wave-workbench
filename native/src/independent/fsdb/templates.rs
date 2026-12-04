@@ -29,9 +29,10 @@ pub(super) struct Scope {
 
 type Ranges = Vec<(i64, i64)>;
 enum Template {
-    Packed(Ranges),
+    Packed(Ranges, bool),
     Array(ValueType, Ranges, bool),
     Aggregate(Vec<Variable>, usize),
+    Record(Vec<Variable>),
     Enum(ValueType),
     Scope(Scope),
     Class(Vec<Variable>),
@@ -106,6 +107,24 @@ impl Templates {
 
     fn record(&self, tag: u8, input: &mut Cursor<'_>) -> io::Result<(u32, Template)> {
         let result = match tag {
+            0x0e => {
+                let flags = input.byte()?;
+                let key = input.uint(2)? as u32;
+                input.expect(0x44)?; // std_logic element type.
+                if flags > 0x0f || flags >> 2 == 3 || flags & 3 == 3 {
+                    return Err(invalid("Unrecognized FSDB VHDL vector bounds"));
+                }
+                let left = signed_bound(input, 1 << (flags >> 2))?;
+                let right = signed_bound(input, 1 << (flags & 3))?;
+                (key, Template::Packed(vec![(left, right)], true))
+            }
+            0x16 => {
+                let flags = input.byte()?;
+                let key = input.uint(2)? as u32;
+                let element = value_type(input, flags)?;
+                let dimensions = input.byte()?;
+                (key, Template::Array(element, parse_ranges(input, dimensions)?, false))
+            }
             0x0f | 0x10 => {
                 let flags = input.byte()?;
                 let key = input.uint(2)? as u32;
@@ -113,7 +132,7 @@ impl Templates {
                 let dimensions = input.byte()?;
                 let ranges = parse_ranges(input, dimensions)?;
                 let template = match (tag, value) {
-                    (0x0f, ValueType::Primitive(0 | 1 | 4 | 5)) => Template::Packed(ranges),
+                    (0x0f, ValueType::Primitive(0 | 1 | 4 | 5)) => Template::Packed(ranges, false),
                     (0x0f, ValueType::Primitive(_)) => {
                         return Err(invalid("Unrecognized FSDB packed vector type"))
                     }
@@ -121,7 +140,7 @@ impl Templates {
                 };
                 (key, template)
             }
-            0x11..=0x13 | 0x19 => {
+            0x11..=0x13 | 0x17 | 0x19 => {
                 let descriptor = input.byte()?;
                 if descriptor > 1 {
                     return Err(invalid("Unrecognized FSDB structure descriptor"));
@@ -148,7 +167,7 @@ impl Templates {
                 let mut members = Vec::with_capacity(count);
                 let mut total_width = 0usize;
                 for value in values {
-                    if tag != 0x19 {
+                    if !matches!(tag, 0x17 | 0x19) {
                         total_width = total_width
                             .checked_add(self.width(value, 0)?)
                             .ok_or_else(|| invalid("FSDB structure width overflow"))?;
@@ -160,6 +179,11 @@ impl Templates {
                 }
                 if tag == 0x19 {
                     (key, Template::Class(members))
+                } else if tag == 0x17 {
+                    if count == 0 {
+                        return Err(invalid("Empty FSDB VHDL record"));
+                    }
+                    (key, Template::Record(members))
                 } else {
                     if count == 0 || width != total_width {
                         return Err(invalid("FSDB structure width disagrees with member widths"));
@@ -257,7 +281,7 @@ impl Templates {
         match value {
             ValueType::Primitive(dtype) => primitive_width(dtype),
             ValueType::Template(key) => match self.get(key)? {
-                Template::Packed(ranges) => range_width(ranges, 1),
+                Template::Packed(ranges, _) => range_width(ranges, 1),
                 Template::Array(value, ranges, true) => {
                     range_width(ranges, self.width(*value, depth + 1)?)
                 }
@@ -319,7 +343,7 @@ impl Templates {
                 std_logic: false,
             });
         }
-        if !matches!(self.get(key)?, Template::Packed(_)) {
+        if !matches!(self.get(key)?, Template::Packed(_, _)) {
             return Err(invalid("Unsupported type in FSDB selected variable"));
         }
         let mut atoms = Vec::new();
@@ -369,7 +393,7 @@ impl Templates {
         }
         active.push(key);
         match self.get(key)? {
-            Template::Packed(ranges) => {
+            Template::Packed(ranges, std_logic) => {
                 let mut name = name.to_owned();
                 if !class_member {
                     for (left, right) in ranges {
@@ -381,7 +405,7 @@ impl Templates {
                     width: range_width(ranges, 1)?,
                     supported: true,
                     real: false,
-                    std_logic: false,
+                    std_logic: *std_logic,
                 });
             }
             Template::Enum(value) => self.expand(name, *value, class_member, active, atoms)?,
@@ -392,6 +416,12 @@ impl Templates {
                     } else {
                         member.name.clone()
                     };
+                    self.expand(&path, member.value, class_member, active, atoms)?;
+                }
+            }
+            Template::Record(members) => {
+                for member in members {
+                    let path = format!("{name}.{}", member.name);
                     self.expand(&path, member.value, class_member, active, atoms)?;
                 }
             }
@@ -429,6 +459,11 @@ fn value_type(input: &mut Cursor<'_>, flags: u8) -> io::Result<ValueType> {
         0x10 => Ok(ValueType::Template(input.uint(2)? as u32)),
         _ => Err(invalid("Unrecognized FSDB value type flags")),
     }
+}
+
+fn signed_bound(input: &mut Cursor<'_>, size: usize) -> io::Result<i64> {
+    let value = input.uint(size)?;
+    Ok(if size == 4 { value as i32 as i64 } else { value as i64 })
 }
 
 fn parse_ranges(input: &mut Cursor<'_>, count: u8) -> io::Result<Ranges> {

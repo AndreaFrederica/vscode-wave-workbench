@@ -96,7 +96,7 @@ impl Session {
                 (true, true, _) => events::Encoding::ClassText { reference: row.object_reference },
                 (true, false, real) => events::Encoding::ClassNumeric { width, real },
                 (false, _, true) => events::Encoding::Real,
-                (false, _, false) if row.std_logic => events::Encoding::VhdlStdLogic,
+                (false, _, false) if row.std_logic => events::Encoding::VhdlStdLogic(width),
                 (false, _, false) => events::Encoding::Digital(width),
             };
             let entry = widths
@@ -145,7 +145,7 @@ impl Session {
     }
 
     pub fn is_vhdl_logic(&self, id: u32) -> bool {
-        self.encodings.get(&id) == Some(&events::Encoding::VhdlStdLogic)
+        matches!(self.encodings.get(&id), Some(events::Encoding::VhdlStdLogic(_)))
     }
 
     pub fn query_with_logic(&mut self, id: u32, start: u64, end: u64, limit: usize) -> io::Result<(Events, bool)> {
@@ -170,7 +170,7 @@ impl Session {
         let first = events.partition_point(|event| event.0 <= start).saturating_sub(1);
         let std_logic = self.is_vhdl_logic(id);
         for (tick, value) in events[first..].iter().take_while(|event| event.0 <= end) {
-            if std_logic { visit(*tick, project_std_logic_value(value)); }
+            if std_logic { visit(*tick, &project_std_logic_value(value)); }
             else { visit(*tick, value); }
         }
         Ok(())
@@ -180,7 +180,7 @@ impl Session {
         let events = self.stable_events(id, tick, tick, Some(tick))?;
         let end = events.partition_point(|event| event.0 <= tick);
         Ok(events[..end].last().map(|(_, value)| {
-            if self.is_vhdl_logic(id) { project_std_logic_value(value).to_owned() } else { value.clone() }
+            if self.is_vhdl_logic(id) { project_std_logic_value(value) } else { value.clone() }
         }))
     }
 
@@ -198,7 +198,7 @@ impl Session {
             Ok(Arc::new(Vec::new()))
         } else if encoding == events::Encoding::Real {
             Err(invalid("FSDB real signal has no indexed samples"))
-        } else if encoding == events::Encoding::VhdlStdLogic {
+        } else if matches!(encoding, events::Encoding::VhdlStdLogic(_)) {
             Err(invalid("FSDB VHDL std_logic has no indexed samples"))
         } else {
             if self.connections.is_none() {
@@ -241,7 +241,7 @@ impl Session {
         }
         let encoding = self.encoding(id)?;
         if !self.events.indexed(id) {
-            if encoding == events::Encoding::VhdlStdLogic {
+            if matches!(encoding, events::Encoding::VhdlStdLogic(_)) {
                 return Err(invalid("FSDB VHDL std_logic has no indexed samples"));
             }
             if encoding.is_class_member() {
@@ -264,7 +264,7 @@ impl Session {
     fn encoding(&self, id: u32) -> io::Result<events::Encoding> {
         let &encoding = self.encodings.get(&id).ok_or_else(|| invalid("Unknown FSDB signal ID"))?;
         let supported = match encoding {
-            events::Encoding::Digital(_) | events::Encoding::VhdlStdLogic => self.widths[&id].1,
+            events::Encoding::Digital(_) | events::Encoding::VhdlStdLogic(_) => self.widths[&id].1,
             events::Encoding::ClassNumeric { width, real: false } => (1..=65536).contains(&width),
             _ => true,
         };
@@ -275,17 +275,14 @@ impl Session {
     }
 }
 
-fn project_std_logic_value(value: &str) -> &str {
-    match value {
-        "L" => "0", "H" => "1", "Z" => "z", "U" | "X" | "W" | "-" => "x", _ => value,
-    }
+fn project_std_logic_value(value: &str) -> String {
+    value.chars().map(|bit| match bit {
+        'L' => '0', 'H' => '1', 'Z' => 'z', 'U' | 'X' | 'W' | '-' => 'x', _ => bit,
+    }).collect()
 }
 
 fn project_std_logic(events: &mut Events) {
     for (_, value) in events {
-        let projected = project_std_logic_value(value);
-        if projected != value.as_str() {
-            *value = projected.to_owned();
-        }
+        *value = project_std_logic_value(value);
     }
 }

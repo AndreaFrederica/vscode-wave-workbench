@@ -16,6 +16,7 @@ use std::{
 pub type Events = Vec<(u64, String)>;
 const PAGE: usize = 65536;
 const STATES: &[u8; 4] = b"01xz";
+const STD_LOGIC: &[u8; 9] = b"UX01ZWLH-";
 
 #[derive(Default)]
 pub(super) struct EventBlock {
@@ -237,16 +238,19 @@ fn push_scalar(
     delta: u64,
     std_logic: bool,
 ) -> io::Result<()> {
-    let states = if std_logic { b"UX01ZWLH-".as_slice() } else { STATES };
+    let states = if std_logic { STD_LOGIC.as_slice() } else { STATES };
     let value = states[state as usize - 1];
-    let flags = match value {
+    packet.push(char::from(value).to_string(), delta, logic_state_flags(value))?;
+    *history = [history[1], (state, delta)];
+    Ok(())
+}
+
+fn logic_state_flags(value: u8) -> u8 {
+    match value {
         b'x' | b'U' | b'X' | b'W' | b'-' => 8,
         b'z' | b'Z' => 16,
         _ => 0,
-    };
-    packet.push(char::from(value).to_string(), delta, flags)?;
-    *history = [history[1], (state, delta)];
-    Ok(())
+    }
 }
 
 fn vector_packet(
@@ -256,14 +260,18 @@ fn vector_packet(
     states: u8,
     width: usize,
     format: EventFormat,
+    std_logic: bool,
 ) -> io::Result<(EventBlock, u64)> {
     let encoding = input.uint(2)?;
-    if !matches!(encoding, 4 | 0x0a | 0x0b | 0x19 | 0x1a) || input.uint(4)? != width as u64 {
+    if !(if std_logic { encoding == 6 } else { matches!(encoding, 4 | 0x0a | 0x0b | 0x19 | 0x1a) })
+        || input.uint(4)? != width as u64 {
         return Err(invalid("FSDB vector width or encoding mismatch"));
     }
     let byte_packed = matches!(encoding, 0x0b | 0x1a);
     let xor = matches!(encoding, 0x19 | 0x1a);
-    let plane_bytes = if byte_packed {
+    let plane_bytes = if std_logic {
+        0
+    } else if byte_packed {
         width.div_ceil(8)
     } else {
         width.div_ceil(32) * 4
@@ -279,9 +287,9 @@ fn vector_packet(
             0xc1 => return packet.finish(states),
             0x30 | 0x38
                 if (format.glitches || packet.block.events.is_empty())
-                    && (opcode == 0x30 || encoding != 4) => 0,
+                    && (opcode == 0x30 || !matches!(encoding, 4 | 6)) => 0,
             0 | 0x10 | 0x20 => delta(input, deltas, 1 << (opcode >> 4))?,
-            8 | 0x18 | 0x28 if encoding != 4 => delta(input, deltas, 1 << (opcode >> 4))?,
+            8 | 0x18 | 0x28 if !matches!(encoding, 4 | 6) => delta(input, deltas, 1 << (opcode >> 4))?,
             _ => {
                 return Err(invalid(format!(
                     "Unrecognized FSDB vector operation {opcode:#x}"
@@ -289,6 +297,20 @@ fn vector_packet(
             }
         };
         format.read_value_metadata(input, &mut packet, sequence_width)?;
+        if std_logic {
+            let packed = input.take(width.div_ceil(2))?;
+            let mut bits = String::with_capacity(width);
+            let mut flags = 0;
+            for bit in 0..width {
+                let code = (packed[bit / 2] >> (4 * (bit % 2))) & 15;
+                let state = *STD_LOGIC.get(usize::from(code))
+                    .ok_or_else(|| invalid("Invalid FSDB VHDL vector state"))?;
+                flags |= logic_state_flags(state);
+                bits.push(char::from(state));
+            }
+            packet.push(bits, delay, flags)?;
+            continue;
+        }
         if encoding == 4 {
             let literal = input.take(width)?;
             let mut bits = String::with_capacity(width);
@@ -351,7 +373,7 @@ fn vector_packet(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Encoding {
     Digital(usize),
-    VhdlStdLogic,
+    VhdlStdLogic(usize),
     Real,
     ClassNumeric { width: usize, real: bool },
     ClassText { reference: bool },
@@ -488,9 +510,9 @@ fn packet(
         input.expect(0x28)?;
     }
     let width = match encoding {
-        Encoding::Digital(1) | Encoding::VhdlStdLogic => {
+        Encoding::Digital(1) | Encoding::VhdlStdLogic(1) => {
             input.expect(0)?;
-            return scalar_packet(input, deltas, count, states, format, encoding == Encoding::VhdlStdLogic);
+            return scalar_packet(input, deltas, count, states, format, encoding == Encoding::VhdlStdLogic(1));
         }
         Encoding::Real | Encoding::ClassNumeric { real: true, .. } => {
             return real_packet(input, deltas, count, states, format);
@@ -499,12 +521,13 @@ fn packet(
             let symbols = symbols.ok_or_else(|| invalid("Missing FSDB class symbol table"))?;
             return text_packet(input, deltas, count, states, format, symbols, reference);
         }
-        Encoding::Digital(width) | Encoding::ClassNumeric { width, real: false } => width,
+        Encoding::Digital(width) | Encoding::VhdlStdLogic(width) |
+        Encoding::ClassNumeric { width, real: false } => width,
     };
     if count.checked_mul(width).is_none_or(|size| size > MAX_BLOCK) {
         return Err(invalid("FSDB packet exceeds decoded bit budget"));
     }
-    vector_packet(input, deltas, count, states, width, format)
+    vector_packet(input, deltas, count, states, width, format, matches!(encoding, Encoding::VhdlStdLogic(_)))
 }
 
 #[derive(Clone, Copy)]
@@ -785,7 +808,7 @@ impl EventReader {
                 || if wide {
                     dictionary.mode != 8
                         || previous == 0
-                        || !matches!(encoding, Encoding::Digital(1) | Encoding::VhdlStdLogic | Encoding::Real)
+                        || !matches!(encoding, Encoding::Digital(1) | Encoding::VhdlStdLogic(1) | Encoding::Real)
                 } else {
                     dictionary.mode != 4
                 }
@@ -967,6 +990,16 @@ mod tests {
             .collect();
         assert_eq!(block.events, expected);
         assert!(scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 9, 0, STABLE, true).is_err());
+    }
+
+    #[test]
+    fn vhdl_vector_packet_preserves_declaration_order_and_odd_width() {
+        let bytes = [6, 0, 3, 0, 0, 0, 0x30, 0x20, 7, 0, 1, 0x43, 6, 0xc1];
+        let (block, _) = vector_packet(&mut Cursor::new(&bytes), &[0, 5], 2, 24, 3, STABLE, true).unwrap();
+        assert_eq!(block.events, [(0, "U0H".into()), (5, "1ZL".into())]);
+        let mut invalid = bytes;
+        invalid[8] = 9;
+        assert!(vector_packet(&mut Cursor::new(&invalid), &[0, 5], 2, 24, 3, STABLE, true).is_err());
     }
 
     #[test]

@@ -129,6 +129,8 @@ pub(super) fn declarations(
                 if let Some((instance, _)) = instance {
                     fullname.push('.');
                     fullname.push_str(instance);
+                }
+                if instance.is_some() || scope.language == Some(HdlLanguage::Vhdl) {
                     if let Some((member_scope, leaf)) = name.rsplit_once('.') {
                         fullname.push('.');
                         fullname.push_str(member_scope);
@@ -250,13 +252,13 @@ fn scope_snapshot(
                 if !matches!(
                     flags,
                     0 | 1 | 4 | 5 | 0xc | 0xd | 0x11 | 0x15 | 0x1d | 0x40 | 0x41 | 0x4c | 0x4d
-                        | 0x81 | 0x85 | 0x8d | 0x2d
+                        | 0x81 | 0x85 | 0x8d | 0x2d | 0x3d
                 ) {
                     return Err(invalid(format!("Unrecognized FSDB scope flags {flags:#x} for {name} at {start}")));
                 }
                 let language = match (code, flags) {
                     // VCS MX writes VHDL architecture scopes as template references with this flag.
-                    (0xfa | 0xfb, 0x2d) => Some(HdlLanguage::Vhdl),
+                    (0xfa | 0xfb, 0x2d | 0x3d) => Some(HdlLanguage::Vhdl),
                     (_, 0x40 | 0x41 | 0x4c | 0x4d) | (0x80, _) => parent.and_then(|scope| scope.language),
                     _ => Some(HdlLanguage::Verilog),
                 };

@@ -44,7 +44,10 @@ static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
     else if (type == FSDB_TREE_CBT_STRUCT_BEGIN)
         r->scopes.emplace_back(static_cast<fsdbTreeCBDataStructBegin*>(data)->name,
                                r->scopes.empty() ? 0 : r->scopes.back().second);
-    else if (type == FSDB_TREE_CBT_UPSCOPE || type == FSDB_TREE_CBT_STRUCT_END) {
+    else if (type == FSDB_TREE_CBT_RECORD_BEGIN)
+        r->scopes.emplace_back(static_cast<fsdbTreeCBDataRecordBegin*>(data)->name, 2);
+    else if (type == FSDB_TREE_CBT_UPSCOPE || type == FSDB_TREE_CBT_STRUCT_END ||
+             type == FSDB_TREE_CBT_RECORD_END) {
         if (!r->scopes.empty()) r->scopes.pop_back();
     }
     else if (type == FSDB_TREE_CBT_VAR) {
