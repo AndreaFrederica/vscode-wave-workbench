@@ -498,6 +498,7 @@ export const toolDefinitions = [
       property: { type: "string", description: "Optional exact assertion property path to summarize." },
       result: { type: "string", enum: ["pass", "fail", "vacuous", "disabled", "accepted", "incomplete", "no-match", "unknown"], description: "Optional normalized assertion result filter." },
       nativeStatus: { type: "string", description: "Optional exact native FSDB assertion status filter." },
+      stageLog: { type: "string", description: "Optional simulator log containing WW_SVA_STAGE records for this FSDB." },
     },
     ["path"],
   ),

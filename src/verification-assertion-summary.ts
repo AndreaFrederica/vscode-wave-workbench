@@ -2,6 +2,7 @@
 
 import type { VerificationEvent } from "./verification-events";
 import { readVerificationEvents, type VerificationBackend } from "./verification-events";
+import { selectAssertionStages, type AssertionStage } from "./verification-assertion-stages";
 import { resolve } from "node:path";
 
 export type AssertionAttemptSummary = {
@@ -27,6 +28,42 @@ export type AssertionAttemptDetail = {
   localVariables?: VerificationEvent["localVariables"];
   offendingExpressions?: string[];
 };
+
+export async function assertionStagesForAttempts(
+  filename: string, attempts: readonly VerificationEvent[], complete: boolean, operation: AbortSignal,
+) {
+  const log = await readVerificationEvents(filename, { kind: "assertion", assertionStagesOnly: true }, operation);
+  const recorded = "assertionStageLog" in log ? log.assertionStageLog : undefined;
+  const atStart = (path: string, startFs: string) => JSON.stringify([path, startFs]);
+  const timings = attempts.flatMap(event => {
+    const time = event.nativeTime;
+    if (event.kind !== "assertion" || !time) return [];
+    return [{ event, startFs: String(BigInt(time.start) * BigInt(time.scaleFs)),
+      endFs: time.end === undefined ? undefined : String(BigInt(time.end) * BigInt(time.scaleFs)) }];
+  });
+  const attemptCounts = new Map<string, number>();
+  for (const { event, startFs } of timings) {
+    const key = atStart(event.path, startFs);
+    attemptCounts.set(key, (attemptCounts.get(key) ?? 0) + 1);
+  }
+  const stagesByStart = new Map<string, AssertionStage[]>();
+  for (const stage of recorded?.stages ?? []) {
+    const key = atStart(stage.path, stage.startFs);
+    const stages = stagesByStart.get(key);
+    if (stages) stages.push(stage);
+    else stagesByStart.set(key, [stage]);
+  }
+  const evidence = new Map<number, ReturnType<typeof selectAssertionStages>>();
+  for (const { event, startFs, endFs } of timings) {
+    if (endFs === undefined) continue;
+    const key = atStart(event.path, startFs);
+    evidence.set(event.record, selectAssertionStages({
+      complete: complete && (recorded?.complete ?? true),
+      stages: stagesByStart.get(key) ?? [],
+    }, event.path, startFs, endFs, attemptCounts.get(key) ?? 0));
+  }
+  return { filename: log.filename, evidence, invalid: recorded?.invalid ?? 0, truncated: recorded?.truncated ?? false };
+}
 
 export function assertionAttemptDetails(events: readonly VerificationEvent[]) {
   return events
@@ -101,6 +138,10 @@ export async function assertionSummaryTool(
   if (nativeStatus !== undefined &&
       (typeof nativeStatus !== "string" || !nativeStatus || nativeStatus.length > 256 || /[\0\r\n]/.test(nativeStatus)))
     throw Error("Choose a valid native assertion status.");
+  const stageLog = args.stageLog;
+  if (stageLog !== undefined && (typeof stageLog !== "string" || !stageLog || /[\0\r\n]/.test(stageLog) ||
+      !/\.fsdb$/i.test(args.path)))
+    throw Error("Choose an FSDB attempt recording and its simulator stage log.");
   const recording = await readVerificationEvents(resolve(workspace, args.path), {
     scale: typeof args.scale === "string" ? args.scale : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
@@ -113,13 +154,20 @@ export async function assertionSummaryTool(
   const filtered = events.filter((event) =>
     (result === undefined || event.result === result) &&
     (nativeStatus === undefined || event.nativeStatus === nativeStatus));
+  const stageEvidence = typeof stageLog === "string" ? await assertionStagesForAttempts(resolve(workspace, stageLog),
+    events, !recording.truncated && !recording.invalid && recording.coverage?.complete === true, operation) : undefined;
   return {
     filename: recording.filename,
     property,
     result,
     nativeStatus,
     summaries: summarizeAssertionAttempts(filtered),
-    attempts: assertionAttemptDetails(filtered),
+    attempts: assertionAttemptDetails(filtered).map(attempt => {
+      const evidence = stageEvidence?.evidence.get(attempt.record);
+      return evidence ? { ...attempt, stageEvidence: evidence } : attempt;
+    }),
+    ...(stageEvidence && { stageLog: { filename: stageEvidence.filename, invalid: stageEvidence.invalid,
+      truncated: stageEvidence.truncated } }),
     coverage: recording.coverage,
     truncated: recording.truncated,
     invalid: recording.invalid,

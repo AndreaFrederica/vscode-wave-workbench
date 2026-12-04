@@ -35,7 +35,7 @@ import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
 import { regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
 import { showLogTrack } from "./wave-log-track";
-import { summarizeAssertionAttempts } from "./verification-assertion-summary";
+import { assertionStagesForAttempts, summarizeAssertionAttempts } from "./verification-assertion-summary";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
 import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
@@ -4126,7 +4126,8 @@ export function registerWaveCommands(
             return await readVerificationEvents(
               file.fsPath,
               { scale: viewer.meta.scale, backend: createVerificationBackend, transactionQuery,
-                ...(nativeTable && { kind: "transaction" as const }) },
+                ...(nativeTable && { kind: "transaction" as const }),
+                ...(assertions && { kind: "assertion" as const }) },
               controller.signal,
             );
           } finally {
@@ -4236,22 +4237,78 @@ export function registerWaveCommands(
           summary,
         })), { title: "Assertion attempts", matchOnDescription: true, matchOnDetail: true });
         if (!selected || viewer.disposed) return;
-        event = (await vscode.window.showQuickPick(filteredEvents.filter(candidate =>
-          candidate.path === selected.summary.path).map(candidate => ({
-          label: (candidate.result ?? candidate.nativeStatus ?? "unknown") + " · " +
-            (candidate.endTick ?? candidate.tick ?? "Untimed"),
-          description: candidate.attempt && "Attempt " + candidate.attempt,
-          detail: [
-            "Record " + candidate.record,
-            candidate.offendingExpressions?.join(" | "),
-            candidate.subsequences?.length && "Subsequences " + candidate.subsequences.join(", "),
-            candidate.localVariables &&
-              "Locals " + Object.entries(candidate.localVariables)
-                .map(([name, value]) => name + "=" + String(value))
-                .join(", "),
-          ].filter(Boolean).join(" · "),
-          event: candidate,
-        })), { title: selected.summary.path + " · Assertion attempts", matchOnDetail: true }))?.event;
+        let stageEvidence: Awaited<ReturnType<typeof assertionStagesForAttempts>> | undefined;
+        const choices = filteredEvents.filter(candidate => candidate.path === selected.summary.path);
+        for (;;) {
+          const items: (vscode.QuickPickItem & { event?: VerificationEvent })[] = choices.map(candidate => {
+            const stages = stageEvidence?.evidence.get(candidate.record);
+            return {
+              label: (candidate.result ?? candidate.nativeStatus ?? "unknown") + " · " +
+                (candidate.endTick ?? candidate.tick ?? "Untimed"),
+              description: candidate.attempt && "Attempt " + candidate.attempt,
+              detail: [
+                "Record " + candidate.record,
+                candidate.offendingExpressions?.join(" | "),
+                candidate.subsequences?.length && "Subsequences " + candidate.subsequences.join(", "),
+                candidate.localVariables &&
+                  "Locals " + Object.entries(candidate.localVariables)
+                    .map(([name, value]) => name + "=" + String(value))
+                    .join(", "),
+                stages && (stages.status === "associated" ? stages.stages.length + " recorded stages" :
+                  "Stage evidence · " + stages.status),
+              ].filter(Boolean).join(" · "),
+              event: candidate,
+            };
+          });
+          if (isFsdb(file.fsPath)) items.unshift({
+            label: stageEvidence ? "Change simulator stage log…" : "Load simulator stage log…",
+            description: stageEvidence?.filename, detail: "", event: undefined,
+          });
+          const choice = await vscode.window.showQuickPick(items, {
+            title: selected.summary.path + " · Assertion attempts", matchOnDetail: true,
+          });
+          if (!choice || viewer.disposed) return;
+          if (choice.event) {
+            event = choice.event;
+            break;
+          }
+          const [stageLog] = await vscode.window.showOpenDialog({
+            title: "Select the simulator log for this FSDB",
+            filters: { "Simulator logs": ["log", "txt", "jsonl"] },
+          }) ?? [];
+          if (stageLog) stageEvidence = await assertionStagesForAttempts(stageLog.fsPath,
+            assertionEvents.filter(candidate => candidate.path === selected.summary.path),
+            !truncated && !invalid && coverage?.complete === true, controller.signal);
+        }
+        const stages = stageEvidence?.evidence.get(event.record)?.stages;
+        if (stageEvidence && stages?.length) {
+          const selectedStage = await vscode.window.showQuickPick([
+            { label: "Attempt end", description: "", stage: undefined },
+            ...stages.map(stage => ({
+              label: stage.sequence + " · " + stage.stage,
+              description: stage.tickFs + " fs · log line " + stage.record,
+              stage,
+            })),
+          ], { title: "Assertion attempt stages", matchOnDescription: true });
+          if (!selectedStage || viewer.disposed) return;
+          if (selectedStage.stage) {
+            const stage = selectedStage.stage;
+            const physical = BigInt(stage.tickFs);
+            const scale = femtosecondsPerTick(viewer.meta.scale);
+            const tick = physical / scale;
+            if (viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep" &&
+                physical % scale === 0n && tick >= BigInt(viewer.meta.start) && tick <= BigInt(viewer.meta.end)) {
+              viewer.panel.reveal(viewer.panel.viewColumn, true);
+              await editWaveView(viewer, { action: "cursor", tick: String(tick), reveal: true }, controller.signal);
+            }
+            const document = await vscode.workspace.openTextDocument(stageEvidence.filename);
+            const position = new vscode.Position(stage.record - 1, 0);
+            await vscode.window.showTextDocument(document, {
+              viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(position, position),
+            });
+            return;
+          }
+        }
       } else event = uvm ? await pickUvmHistoryEvent(viewer, events, "Recorded UVM history", coverageNotes,
         !truncated && !invalid, recording.filename, uvmStreams)
         : (await vscode.window.showQuickPick(

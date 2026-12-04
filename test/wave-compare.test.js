@@ -24,6 +24,7 @@ const { findWaveEvent, orderedWaveEvents } = require("../dist/wave-find-event");
 const { decoderStateLabels, findFsmSample, findFsmSequence, findStateTransition, inspectStateMachine } = require("../dist/wave-fsm");
 const { firstUnknown } = require("../dist/wave-trace-unknown");
 const { linkVerificationTransactions, readVerificationEvents } = require("../dist/verification-events");
+const { assertionSummaryTool } = require("../dist/verification-assertion-summary");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
 const { protocolTransactionKey } = require("../dist/shared/protocol-transaction-key");
 const { DecoderScheduler } = require("../dist/decoder-runtime/scheduler");
@@ -5956,10 +5957,16 @@ test("sequence stages stay with the unique FSDB attempt start", async t => {
   assert.deepEqual(first.event.offendingExpressions, ["ack"]);
   assert.deepEqual(first.stageEvidence.stages.map(({ stage, tickFs }) => [stage, tickFs]),
     [["request", "1000000"], ["wait", "3000000"], ["check enable", "3000000"]]);
+  const browse = () => assertionSummaryTool(directory,
+    { path: "replay.fsdb", stageLog: "sim.log", result: "fail", property: original.path }, operation(), backend);
+  const summary = await browse();
+  assert.equal(summary.stageLog.filename, log);
+  assert.deepEqual(summary.attempts.map(attempt => attempt.stageEvidence.stages.map(stage => stage.record)), [[1, 3, 4], [2]]);
   attempts.push({ path: original.path, status: "success", start: "1", end: "6" });
   const ambiguous = await getEvidence();
   assert.equal(ambiguous.stageEvidence.status, "ambiguous");
   assert.deepEqual(ambiguous.stageEvidence.stages, []);
+  assert.equal((await browse()).attempts[0].stageEvidence.status, "ambiguous");
   attempts.pop();
   await writeFile(log, [...lines, step(1, 6, "late")].join("\n"));
   assert.equal((await getEvidence()).stageEvidence.status, "outsideAttempt");
@@ -5968,6 +5975,9 @@ test("sequence stages stay with the unique FSDB attempt start", async t => {
   assert.equal(malformed.stageEvidence.status, "incomplete");
   assert.equal(malformed.stageEvidence.invalid, 1);
   assert.deepEqual(malformed.event.offendingExpressions, ["ack"]);
+  const invalidSummary = await browse();
+  assert.equal(invalidSummary.stageLog.invalid, 1);
+  assert.equal(invalidSummary.attempts[0].stageEvidence.status, "incomplete");
 });
 
 test("Verdi annotations must identify the exact FSDB and attempt requested", async t => {

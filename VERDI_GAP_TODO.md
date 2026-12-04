@@ -11142,6 +11142,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **VCS、Verdi nCompare 和 VS Code 验收。** 76 条规则覆盖两侧录波类型的四种组合、普通时间比较和门控时钟选区交接。Verdi SDK 与独立 FSDB 后端的 510 和 530–533 记录均与原版逐条匹配。原有 108 条槽末录波规则和 81 条有序规则全部复验通过。VS Code 显示基准侧为槽末值、待测侧为有序事件。点击待测侧 `terminal_pulse` 的第 1 次变化后，两侧游标均跳到 13 ns。证据位于 `/tmp/ww-mixed-glitch-1323.cuOgWZ` 的各组 `comparison.jsonl`、`input-capabilities.jsonl` 和 `desktop-mixed-evidence.json`。
 - [x] **集中回归。** 修复回归中发现的无元数据分页读者兼容问题，复跑通过。构建、类型检查和空白检查通过。Node 361 项通过、0 项失败、737 项按夹具配置跳过，见 `regression-verified.log`。
 
+### 长期对齐批次 1324
+
+- [x] **Assertion Attempts 联动 sequence 阶段。** 对照本机 Verdi 手册的 Assertion Debug Statistics Pane 和 Analyzer Pane。Workbench 在 FSDB attempt 浏览器中可加载同次仿真的阶段日志，从单次 attempt 跳到 sequence 阶段的波形时刻，并在旁边打开原日志行。MCP `wave_assertion_summary` 可用 `stageLog` 返回相同的逐 attempt 阶段证据。
+- [x] **关联和验收。** 用断言实例路径、物理起点和终点核对日志。结果筛选前统计同起点的全部 attempts。测试覆盖同起点歧义、越界、坏记录和同 tick 日志顺序。真实 VCS 的两个重叠失败分别起于 1 ns 和 3 ns，各返回自己的 `request` 和 `wait`。Verdi Analyzer 的同一夹具标出命名 sequence。VS Code 从第一条 attempt 的 `wait` 阶段跳到 3 ns，并打开日志第 23 行。证据见 `/tmp/ww-assertion-stages-1324.mrKcgj` 的 `mcp.jsonl`、`desktop-stages-evidence.json` 和 `stage-selected.png`。
+- [x] **集中回归。** Node 361 项通过、0 项失败、737 项按夹具配置跳过。最终桌面布局调整后构建、类型检查和桌面验收通过。
+- [ ] **录波边界。** 阶段导航使用显式选择的同次仿真日志及其中的 `WW_SVA_STAGE` 记录。日志格式无运行标识。原生 FSDB/NPI 的 property 子序列和局部变量仍待找到可读取的接口。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

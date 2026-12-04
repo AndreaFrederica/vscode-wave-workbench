@@ -26,6 +26,7 @@ type ReadOptions = {
   replayAssertion?: { path: string; startFs: string; endFs: string };
   assertionRecord?: number;
   assertionRecords?: readonly number[];
+  assertionStagesOnly?: boolean;
   textWindow?: LogWindow;
   failuresOnly?: boolean;
   visitFailure?: (event: VerificationEvent) => void | Promise<void>;
@@ -307,6 +308,8 @@ export async function readVerificationEvents(
 ) {
   operation.throwIfAborted();
   const selected = options.assertionRecord;
+  if (options.assertionStagesOnly && /\.fsdb$/i.test(filename))
+    throw Error("Select the simulator assertion stage log.");
   if (selected !== undefined &&
       (!Number.isSafeInteger(selected) || selected < 1 || options.kind !== "assertion" ||
        options.assertionQuery || options.replayAssertion))
@@ -360,6 +363,7 @@ export async function readVerificationEvents(
       }
       if (selected !== undefined && record !== 1 && record < selected) continue;
       const line = raw.trim();
+      if (options.assertionStagesOnly && !line.startsWith(assertionStagePrefix)) continue;
       if (factoryReport) {
         if (line === "####") {
           const snapshot = parseUvmFactorySnapshot(factoryReport.lines);
