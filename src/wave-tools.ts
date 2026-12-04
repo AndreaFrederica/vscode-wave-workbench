@@ -479,6 +479,8 @@ export const toolDefinitions = [
       streamsOnly: { type: "boolean", description: "List native FSDB transaction streams without loading transaction records." },
       transactionId: { type: "string", description: "Look up one native FSDB transaction by its decimal ID, independently of the time window." },
       transactionIds: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 512, description: "Look up native FSDB transactions by decimal ID, with missing IDs reported separately." },
+      assertionRecord: { type: "integer", minimum: 1, description: "Look up an assertion by its recording-local record number." },
+      recordingIdentity: { type: "string", description: "Require the virtual FSDB snapshot returned in coverage before following a record number or transaction ID." },
       start: { type: "string", description: "FSDB transaction window start tick, inclusive. Uses scale when supplied." },
       end: { type: "string", description: "FSDB transaction window end tick, exclusive. Uses scale when supplied." },
       kind: {

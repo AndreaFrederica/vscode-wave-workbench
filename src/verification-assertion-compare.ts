@@ -110,7 +110,7 @@ export async function compareAssertionRecordings(
       firstStartFs: first === undefined ? undefined : String(first - shift),
       lastStartFs: last === undefined ? undefined : String(last - shift),
     } : undefined;
-    return readVerificationEvents(inputPath(side), { kind: "assertion", backend, limit, assertionWindow }, operation);
+    return readVerificationEvents(inputPath(side), { kind: "assertion", backend, limit, assertionWindow, captureFsdbRange: true }, operation);
   }));
   const runs = { reference, candidate };
   const groups = new Map<string, AttemptPair & Pick<Difference, "path" | "startFs">>();
@@ -155,7 +155,16 @@ export async function compareAssertionRecordings(
   }
   const referenceInfo = index("reference");
   const candidateInfo = index("candidate");
-  const complete = referenceInfo.complete && candidateInfo.complete;
+  const readingsComplete = referenceInfo.complete && candidateInfo.complete;
+  const contains = (side: Side, start: bigint, end: bigint) => {
+    const coverage = runs[side].coverage;
+    if (!coverage || !("recordingRange" in coverage) || !coverage.recordingRange) return true;
+    const range = coverage.recordingRange;
+    const shift = side === "candidate" ? candidateShift : 0n;
+    return start >= BigInt(range.startFs) + shift && end <= BigInt(range.endFs) + shift;
+  };
+  let complete = readingsComplete && sides.every(side =>
+    (first === undefined || contains(side, first, first)) && (last === undefined || contains(side, last, last)));
   const differences: Difference[] = [];
   const displaced = new Map<string, Record<Side, Difference[]>>();
   let matched = 0;
@@ -180,11 +189,19 @@ export async function compareAssertionRecordings(
     const candidateOnly = [...candidateBySignature.values()].flat();
     if (!referenceOnly.length && !candidateOnly.length) continue;
     const missingEnd = [...referenceOnly, ...candidateOnly].some(attempt => attempt.endFs === undefined);
+    const start = BigInt(group.startFs);
+    const interval = (side: Side, attempts: Attempt[]) => attempts.every(attempt => {
+      const end = attempt.endFs === undefined ? start : BigInt(attempt.endFs) + (side === "candidate" ? candidateShift : 0n);
+      const peer = side === "candidate" ? "reference" : "candidate";
+      return contains(side, start, end) && contains(peer, start - tolerance, end + tolerance);
+    });
+    const covered = interval("reference", referenceOnly) && interval("candidate", candidateOnly);
+    if (!covered) complete = false;
     // Identical observations can cancel as a multiset. A changed observation
     // needs a unique attempt on each side of the launch time.
     const ambiguous = group.reference.length > 1 && group.candidate.length > 0 ||
       group.candidate.length > 1 && group.reference.length > 0;
-    const kind = !complete || missingEnd ? "unverified" : ambiguous ? "ambiguous" :
+    const kind = !readingsComplete || !covered || missingEnd ? "unverified" : ambiguous ? "ambiguous" :
       referenceOnly.length && candidateOnly.length ? "changed" : referenceOnly.length ? "referenceOnly" : "candidateOnly";
     const row: Difference = { path: group.path, startFs: group.startFs, kind,
       reference: ambiguous ? group.reference : referenceOnly, candidate: ambiguous ? group.candidate : candidateOnly };

@@ -92,3 +92,8 @@ export async function inspectFsdbRecording(filename: string) {
   };
   return visit(filename, false);
 }
+
+export async function assertFsdbRecordingIdentity(filename: string, identity: string | undefined) {
+  if (identity !== undefined && identity !== (await inspectFsdbRecording(filename))?.identity)
+    throw Error("The FSDB recording changed. Read the current recording before reusing record numbers or transaction IDs.");
+}

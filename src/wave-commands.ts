@@ -89,6 +89,7 @@ import { basename, dirname, resolve } from "node:path";
 import { resolveBoundSource } from "./rtl-project-binding";
 import { readSimulationFilelist } from "./vide-project-config";
 import { readAdjacentTraceBuildManifest, readTraceBuildManifest } from "./rtl-build-verification";
+import { assertFsdbRecordingIdentity } from "./fsdb-recording";
 
 import type { GetViewer, ReportError } from "./wave-extension-types";
 import type { Viewer } from "./viewer";
@@ -545,6 +546,9 @@ export function registerWaveCommands(
     sequenceThreads?: ReturnType<typeof matchUvmSequenceThreads>,
     addToWaveform?: (rows: VerificationEvent[]) => Promise<void>,
   ) {
+    const recordingIdentity = recording.coverage && "recordingIdentity" in recording.coverage
+      ? recording.coverage.recordingIdentity : undefined;
+    await assertFsdbRecordingIdentity(recording.filename, recordingIdentity);
     const byId = new Map(recording.events.flatMap((event) =>
       event.nativeTransaction ? [[event.nativeTransaction.id, event] as const] : [],
     ));
@@ -732,6 +736,7 @@ export function registerWaveCommands(
         matchOnDescription: true,
       });
       if (!choice || viewer.disposed) return;
+      await assertFsdbRecordingIdentity(recording.filename, recordingIdentity);
       if (choice.recordedClass) {
         await openRecordedClass(viewer, recording.filename, current, choice.recordedClass, uvmStreams);
         return;
@@ -753,6 +758,7 @@ export function registerWaveCommands(
           backend: createVerificationBackend,
           kind: "transaction",
           scale: viewer.meta.scale,
+          recordingIdentity,
           transactionQuery: { id: choice.transactionId },
         }, AbortSignal.timeout(30000));
         current = details.events[0];
@@ -766,6 +772,7 @@ export function registerWaveCommands(
           backend: createVerificationBackend,
           kind: "transaction",
           scale: viewer.meta.scale,
+          recordingIdentity,
           transactionQuery: { stream: relatedStream },
         }, AbortSignal.timeout(30000));
         if (viewer.disposed) return;
@@ -4112,6 +4119,7 @@ export function registerWaveCommands(
         description: (attempt.endFs ?? attempt.startFs) + " fs · record " + attempt.record,
         detail: attempt.path,
         filename: result[side].filename,
+        coverage: result[side].coverage,
         attempt,
         analyze: false,
       })));
@@ -4121,10 +4129,14 @@ export function registerWaveCommands(
         title: choice.difference.path, matchOnDescription: true, matchOnDetail: true,
       });
       if (!selected) return;
+      const { coverage } = selected;
+      const identity = coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined;
+      await assertFsdbRecordingIdentity(selected.filename, identity);
       if (selected.analyze) return openRecordedAssertionAnalyzer(vscode.Uri.file(selected.filename),
         { ...selected.attempt, kind: "assertion" }, getCurrent());
       const viewer = await openWaveform(selected.filename);
       if (!viewer) return;
+      await assertFsdbRecordingIdentity(selected.filename, identity);
       const physical = BigInt(selected.attempt.endFs ?? selected.attempt.startFs);
       const scale = femtosecondsPerTick(viewer.meta.scale);
       const tick = physical / scale;
@@ -4398,6 +4410,8 @@ export function registerWaveCommands(
             })),
           ], { title: "Inspect assertion attempt", matchOnDescription: true });
           if (!selectedStage || viewer.disposed) return;
+          await assertFsdbRecordingIdentity(recording.filename,
+            coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined);
           if (selectedStage.analyze) return openRecordedAssertionAnalyzer(file, event, viewer);
           if (selectedStage.stage && stageEvidence) {
             const stage = selectedStage.stage;
@@ -4459,6 +4473,8 @@ export function registerWaveCommands(
         },
       ))?.event;
       if (!event || viewer.disposed) return;
+      await assertFsdbRecordingIdentity(recording.filename,
+        coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined);
       if (event.nativeTransaction) {
         await browseNativeTransaction(viewer, recording, event, uvmStreams, transactionQuery);
         return;

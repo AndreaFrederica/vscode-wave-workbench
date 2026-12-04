@@ -6232,13 +6232,18 @@ test("virtual FSDB assertion indexes follow member replacement and reject missin
     },
     dispose() {},
   });
-  const read = () => readVerificationEvents(filename, {
-    kind: "assertion", backend, assertionWindow: { paths: ["dut.check"] },
+  const read = recordingIdentity => readVerificationEvents(filename, {
+    kind: "assertion", backend, assertionWindow: { paths: ["dut.check"] }, recordingIdentity,
   }, operation());
-  assert.equal((await read()).events[0].record, 1);
-  assert.equal((await read()).coverage.assertionIndexUsed, true);
+  const original = await read();
+  assert.equal(original.events[0].record, 1);
+  assert.match(original.coverage.recordingIdentity, /^[a-z0-9]{64}$/);
+  assert.equal((await read(original.coverage.recordingIdentity)).coverage.assertionIndexUsed, true);
   await writeFile(second, "replaced segment 2");
-  assert.equal((await read()).events[0].record, 2);
+  await assert.rejects(read(original.coverage.recordingIdentity), /FSDB recording changed/);
+  const refreshed = await read();
+  assert.equal(refreshed.events[0].record, 2);
+  assert.notEqual(refreshed.coverage.recordingIdentity, original.coverage.recordingIdentity);
   await rm(first);
   await assert.rejects(read(), /Cannot read FSDB segment.*first\.fsdb/);
   assert.equal(calls, 2);

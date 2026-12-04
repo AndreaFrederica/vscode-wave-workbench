@@ -27,6 +27,8 @@ type ReadOptions = {
   assertionWindow?: AssertionWindow;
   replayAssertion?: { path: string; startFs: string; endFs: string };
   assertionRecord?: number;
+  recordingIdentity?: string;
+  captureFsdbRange?: boolean;
   assertionRecords?: readonly number[];
   assertionStagesOnly?: boolean;
   textWindow?: LogWindow;
@@ -318,6 +320,7 @@ export async function readVerificationEvents(
     throw Error("Specify a positive assertion record number.");
   if (isFsdb(filename))
     return readFsdbVerification(filename, options, operation);
+  if (options.recordingIdentity !== undefined) throw Error("A recording identity requires FSDB input.");
   if (options.transactionQuery)
     throw Error("Native transaction queries require an FSDB file.");
   if (options.assertionQuery || options.assertionWindow)
@@ -612,6 +615,8 @@ async function readFsdbVerification(
     throw Error("Specify 1 to 1000 distinct FSDB assertion records in ascending order.");
   const recording = await inspectFsdbRecording(filename);
   const identity = recording?.identity;
+  if (options.recordingIdentity !== undefined && options.recordingIdentity !== identity)
+    throw Error("The FSDB recording changed. Read the current recording before reusing record numbers or transaction IDs.");
   const query = async <M extends "fsdbAssertions" | "fsdbTransactions">(
     method: M, offset?: number, retainedBackend?: Backend, limit = options.limit,
     records?: readonly number[], indexOptions?: { buildIndex: boolean; index?: unknown },
@@ -800,8 +805,24 @@ async function readFsdbVerification(
       ? readTransactions()
       : undefined,
   ]);
+  let recordingRange: { startFs: string; endFs: string } | undefined;
+  if (recording?.segmented && options.captureFsdbRange) {
+    const backend = createBackend(filename);
+    const dispose = () => backend.dispose();
+    operation.addEventListener("abort", dispose, { once: true });
+    try {
+      operation.throwIfAborted();
+      const metadata = await backend.request("open", { path: filename });
+      const tickFs = scaleFor(metadata.scale);
+      recordingRange = { startFs: String(BigInt(metadata.start) * tickFs), endFs: String(BigInt(metadata.end) * tickFs) };
+    } finally {
+      operation.removeEventListener("abort", dispose);
+      dispose();
+    }
+  }
   operation.throwIfAborted();
-  if (recording?.segmented && identity !== (await inspectFsdbRecording(filename))?.identity)
+  if ((recording?.segmented || options.recordingIdentity !== undefined) &&
+      identity !== (await inspectFsdbRecording(filename))?.identity)
     throw Error("The virtual FSDB changed while reading verification records.");
   if (transactionQuery?.id !== undefined &&
       (transactions?.transactions.length !== 1 ||
@@ -900,6 +921,8 @@ async function readFsdbVerification(
       unaligned,
       unknown,
       missingEndpoints,
+      ...(recording?.segmented && { recordingIdentity: identity }),
+      ...(recordingRange && { recordingRange }),
       ...(transactions && { visitedTransactions: transactions.visited }),
       ...(transactions?.indexUsed && { transactionIndexUsed: true }),
       ...(assertions?.queryApplied && { assertionQuery, visitedAssertions: assertions.visited }),
@@ -947,7 +970,10 @@ export function verificationEventsTool(
     {
       scale: args.scale as string | undefined,
       limit: args.limit as number | undefined,
-      kind: args.kind as VerificationEvent["kind"] | undefined,
+      kind: args.kind === undefined && args.assertionRecord !== undefined ? "assertion" :
+        args.kind as VerificationEvent["kind"] | undefined,
+      assertionRecord: args.assertionRecord as number | undefined,
+      recordingIdentity: args.recordingIdentity as string | undefined,
       backend,
       transactionQuery,
     },
