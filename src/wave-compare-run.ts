@@ -239,8 +239,21 @@ export function createComparisonRunner(
     return [sections[pair]];
   }
 
+  async function runNativeRuleCommands(
+    commands: Awaited<ReturnType<typeof compileNCompareRules>>["commands"],
+    reference: string, signal: AbortSignal, limit?: number, pair?: number,
+  ) {
+    const installation = configFor(reference).get<string>("verdiHome") || process.env.VERDI_HOME || process.env.NOVAS_HOME;
+    return withNativeNCompareReport(commands, installation, signal, report => runNativeReports(report, signal, limit, pair));
+  }
+
   async function runRuleFile(filename: string, signal: AbortSignal, limit?: number, engine?: "workbench", pair?: unknown) {
-    const { sections, commands } = await compileNCompareRules(filename, signal);
+    return runCompiledRule(filename, await compileNCompareRules(filename, signal), signal, limit, engine, pair);
+  }
+
+  async function runCompiledRule(filename: string, { sections, commands }: Awaited<ReturnType<typeof compileNCompareRules>>,
+    signal: AbortSignal, limit?: number, engine?: "workbench", pair?: unknown,
+  ) {
     const selected = selectWaveformPair(sections, pair);
     const needsNative = selected.some(section => section.comparisonCount > 1 ||
       sections.length > 1 && section.project.ncompareRule);
@@ -248,16 +261,16 @@ export function createComparisonRunner(
       if (selected.some(section => section.comparisonCount > 1))
         throw Error("Repeated cmpCompare on the same open waveforms requires Verdi nCompare.");
     } else if (needsNative) {
-      const installation = configFor(selected[0].project.reference).get<string>("verdiHome") || process.env.VERDI_HOME || process.env.NOVAS_HOME;
-      const reports = await withNativeNCompareReport(commands, installation, signal,
-        report => runNativeReports(report, signal, limit));
+      const ordinal = pair === undefined ? undefined : sections.indexOf(selected[0]);
+      const replay = ordinal === undefined ? commands : commands.slice(0, selected[0].commandStart + selected[0].commands.length);
+      const reports = await runNativeRuleCommands(replay, selected[0].project.reference, signal, limit, ordinal);
       for (const result of reports) {
         const summary = result.nativeReport!;
         summary.path = summary.rule = filename;
         for (const message of summary.messages)
           if (message.line) message.line = commands[message.line - 1]?.line ?? message.line;
       }
-      return selectWaveformPair(reports, pair);
+      return reports;
     }
     const results = [];
     for (const { project, mixedTriggers } of selected) {
@@ -419,6 +432,17 @@ export function createComparisonRunner(
     return left === expectedLeft && right === expectedRight;
   }
 
+  async function matchingRules(rule: Awaited<ReturnType<typeof compileNCompareRules>>,
+    reference: string, candidate: string, signal: AbortSignal) {
+    const matches = [];
+    for (const [index, section] of rule.sections.entries()) {
+      signal.throwIfAborted();
+      if (await matchesWaveforms(section.project, reference, candidate).catch(() => false))
+        matches.push(index);
+    }
+    return matches;
+  }
+
   async function findNativeRule(native: NCompareReportSummary) {
     const base = dirname(native.path);
     for (const candidate of [native.rule && resolve(base, native.rule), native.path.replace(/\.nce$/i, ".ncr")]) {
@@ -441,11 +465,20 @@ export function createComparisonRunner(
       if (matches.length !== 1) return;
       result = await enrichNativeReport(matches[0], signal);
       project = { reference, candidate, pairs: result.pairs };
+    } else if (/\.ncr$/i.test(filename)) {
+      const compiled = await compileNCompareRules(filename, signal);
+      const matches = await matchingRules(compiled, reference, candidate, signal);
+      if (matches.length !== 1) return;
+      const [index] = matches;
+      const section = compiled.sections[index];
+      project = { ...section.project, reference, candidate };
+      if (section.comparisonCount === 1 && (compiled.sections.length === 1 || !section.project.ncompareRule))
+        result = await run(project, signal);
+      else
+        [result] = await runCompiledRule(filename, compiled, signal, undefined, undefined, index);
     } else {
       const input = await readComparisonInput(filename, signal);
-      if (!input || (/\.ncr$/i.test(filename)
-        ? !await matchesWaveforms(input, reference, candidate)
-        : input.reference !== reference || input.candidate !== candidate)) return;
+      if (!input || input.reference !== reference || input.candidate !== candidate) return;
       project = { ...input, reference, candidate };
       result = await run(project, signal);
     }
@@ -455,10 +488,13 @@ export function createComparisonRunner(
     const rule = await findNativeRule(report);
     if (!rule) return { project, result };
     try {
-      const input = await readComparisonInput(rule, signal);
-      if (!input || !await matchesWaveforms(input, reference, candidate)) return { project, result };
-      const bound = { ...input, reference, candidate };
-      return { project, result: await verifyNativeSamples(result, bound, signal, reportInput) };
+      const compilation = await compileNCompareRules(rule, signal);
+      const matches = await matchingRules(compilation, reference, candidate, signal);
+      const ordinal = report.waveformPair;
+      const index = ordinal !== undefined && matches.includes(ordinal) ? ordinal : matches.length === 1 ? matches[0] : undefined;
+      if (index === undefined) return { project, result };
+      const bound = { ...compilation.sections[index].project, reference, candidate };
+      return { project, result: await verifyNativeSamples(result, bound, signal, reportInput, undefined, compilation, index) };
     } catch (error) {
       signal.throwIfAborted();
       log("Unable to load the original comparison rule: " + String(error));
@@ -467,9 +503,16 @@ export function createComparisonRunner(
   }
 
   async function verifyNativeSamples(result: ComparisonResult, bound: ComparisonProject, signal: AbortSignal,
-    reportInput: boolean, selected?: number): Promise<ComparisonResult> {
+    reportInput: boolean, selected?: number, compilation?: Awaited<ReturnType<typeof compileNCompareRules>>,
+    sectionIndex?: number): Promise<ComparisonResult> {
     try {
-      const replay = await run(bound, signal, undefined, "workbench");
+      const section = sectionIndex === undefined ? undefined : compilation?.sections[sectionIndex];
+      if (section && section.comparisonCount > 1) return result;
+      const scoped = Boolean(compilation && compilation.sections.length > 1);
+      const { ncompareRule, ...portable } = bound;
+      if (scoped && (section?.mixedTriggers ||
+          !(bound.groups ?? [bound]).every(group => zeroPeriodCondition(group) || declaredNCompareClockGate(group)))) return result;
+      const replay = await run(scoped ? portable : bound, signal, undefined, "workbench");
       if (replay.truncated || replay.ruleDiagnostics?.length || !replay.differences.length) return result;
       const readers = createReaders(signal);
       const aliases = await Promise.all((["reference", "candidate"] as const).map(async side => {
@@ -506,7 +549,9 @@ export function createComparisonRunner(
       const nativeIdentity = (comparison: ComparisonResult, row: ComparisonResult["differences"][number]) => JSON.stringify([
         comparison.pairs[row.pair], identity(comparison, row), row.nativeCode, comparison.nativeReport?.pairSettings?.[row.pair],
       ]);
-      const replayedReport = reportInput ? await run(bound, signal) : result;
+      const replayedReport = !reportInput ? result : scoped && compilation && ncompareRule
+        ? (await runCompiledRule(ncompareRule, compilation, signal, undefined, undefined, sectionIndex))[0]
+        : await run(bound, signal);
       if (!replayedReport.nativeReport || !replayedReport.complete) return result;
       const verified = new Map<string, number | undefined>();
       for (const row of replayedReport.differences) {
@@ -627,15 +672,15 @@ export function createComparisonRunner(
     const base = dirname(native.path);
     const rule = files.rule ?? await findNativeRule(native) ?? await files.chooseRule?.();
     if (!rule || !/\.ncr$/i.test(rule)) throw Error("Provide the original .ncr rule to trace this report.");
-    const { sections } = await compileNCompareRules(resolve(base, rule), operation);
-    const ordinal = native.waveformPair !== undefined ? sections[native.waveformPair] : undefined;
-    const matchingSections = [];
-    for (const section of sections) {
-      if (await matchesWaveforms(section.project, report.reference.path, report.candidate.path).catch(() => false))
-        matchingSections.push(section);
-    }
-    const compiled = sections.length === 1 ? sections[0] :
-      ordinal && matchingSections.includes(ordinal) ? ordinal : matchingSections.length === 1 ? matchingSections[0] : undefined;
+    const rulePath = resolve(base, rule);
+    const compilation = await compileNCompareRules(rulePath, operation);
+    const { sections, commands } = compilation;
+    const matchingSections = await matchingRules(compilation, report.reference.path, report.candidate.path, operation);
+    const ordinal = native.waveformPair;
+    const sectionIndex = sections.length === 1 ? 0 :
+      ordinal !== undefined && matchingSections.includes(ordinal) ? ordinal :
+      matchingSections.length === 1 ? matchingSections[0] : undefined;
+    const compiled = sectionIndex === undefined ? undefined : sections[sectionIndex];
     if (!compiled) throw Error(matchingSections.length ? "Several rule sections match the reported waveforms." :
       "The rule names different waveforms from those recorded in the report.");
     const original = compiled.project;
@@ -652,17 +697,17 @@ export function createComparisonRunner(
     };
     await Promise.all([verify(project.reference, "reference"), verify(project.candidate, "candidate")]);
     if (original.ncompareRule) {
-      if (sections.length > 1 || compiled.comparisonCount > 1)
-        throw Error("Replaying combined native triggers requires a rule with a single comparison.");
+      const earlierSections = commands.slice(0, compiled.commandStart);
+      const runProbe = async (probe: typeof commands, signal: AbortSignal) =>
+        (await runNativeRuleCommands(probe, report.reference.path, signal, 10000, sectionIndex))[0];
       if (needsNativeSample(report, seed)) {
         const fromArchivedReport = !native.combinedTriggers || native.path !== original.ncompareRule;
-        report = await verifyNativeSamples(report, project, operation, fromArchivedReport, difference);
+        report = await verifyNativeSamples(report, project, operation, fromArchivedReport, difference, compilation, sectionIndex);
       }
       const pair = report.pairs[seed.pair];
       const signature = JSON.stringify(native.pairSettings?.[seed.pair]);
       const sameSettings = (result: ComparisonResult, index: number) =>
         JSON.stringify(result.nativeReport?.pairSettings?.[index]) === signature;
-      const installation = configFor(report.reference.path).get<string>("verdiHome") || process.env.VERDI_HOME || process.env.NOVAS_HOME;
       const declarations = compiled.pairCommands.filter(selection => {
         const reference = comparisonSelection(pair.reference).name;
         const requested = comparisonSelection(selection.reference).name;
@@ -686,14 +731,17 @@ export function createComparisonRunner(
       for (const keepPreviousPairs of [false, true]) {
         for (const selection of declarations) {
           const preceding = compiled.commands.slice(0, selection.index);
-          if (keepPreviousPairs && !preceding.some(row => row.command === "cmpSetSignalPair")) continue;
-          const prefix = keepPreviousPairs ? preceding : preceding.filter(row => row.command !== "cmpSetSignalPair");
+          const block = preceding.findLastIndex(row => row.command === "cmpCompare") + 1;
+          const current = preceding.slice(block);
+          if (keepPreviousPairs && !current.some(row => row.command === "cmpSetSignalPair")) continue;
+          const prefix = [...earlierSections, ...preceding.slice(0, block),
+            ...(keepPreviousPairs ? current : current.filter(row => row.command !== "cmpSetSignalPair"))];
           const { group, shift, delimiter } = selection;
           const selectionKey = JSON.stringify([prefix, group, shift, delimiter]);
           if (matches.has(selectionKey)) continue;
-          const replay = await withNativeNCompareReport([
+          const replay = await runProbe([
             ...prefix, compiled.commands[selection.index], { command: "cmpCompare", args: [] },
-          ], installation, operation, filename => readNCompareReport(filename, operation, 10000));
+          ], operation);
           if (reproduces(replay)) matches.set(selectionKey, { prefix, group, shift, delimiter });
         }
         if (matches.size) break;
@@ -712,7 +760,7 @@ export function createComparisonRunner(
           commands?: { command: string; args: string[] }[] };
         const probes = new Map<number, Probe>();
         const replays = new Map<number, Awaited<ReturnType<typeof replayProbe>>>();
-        const hasPreviousPairs = selected.prefix.some(row => row.command === "cmpSetSignalPair");
+        const hasPreviousPairs = selected.prefix.slice(compiled.commandStart).some(row => row.command === "cmpSetSignalPair");
         const takeRows = ({ result: source, includes }: Probe, pair: number) => {
           const replay = replays.get(pair);
           const samples = new Map<string, ComparisonResult["differences"][number] | undefined>();
@@ -758,8 +806,7 @@ export function createComparisonRunner(
                 ...(selected.shift ? ["-shift", selected.shift + "fs"] : [])] },
               { command: "cmpCompare", args: [] },
             ];
-            const result = await withNativeNCompareReport(commands, installation, signal,
-              filename => runNativeReport(filename, signal, 10000));
+            const result = await runProbe(commands, signal);
             return { result, commands };
           }));
           signal.throwIfAborted();
@@ -809,8 +856,9 @@ export function createComparisonRunner(
             return { reason: "incompleteNativeFanIn" } as const;
           try {
             const replay = probe.commands
-              ? await withNCompareRuleFile(probe.commands, signal, filename => compileNCompareRule(filename, signal))
+              ? await withNCompareRuleFile(probe.commands, signal, filename => compileNCompareRule(filename, signal, sectionIndex))
               : compiled;
+            if (replay.comparisonCount > 1) return { reason: "nativeSamplingPlanUnavailable" } as const;
             const { project, mixedTriggers } = replay;
             // Replay the entire rule for its trigger context, then measure only
             // the settings group containing the selected or appended declaration.

@@ -559,7 +559,7 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
     const project: ComparisonProject = { ...options, reference: waves[0], candidate: waves[1],
       ...(execution.nativeOnly && { ncompareRule: filename }) };
     return {
-      project, commands: commands.slice(commandStart),
+      project, commandStart, commands: commands.slice(commandStart),
       pairCommands: pairCommands.map(pair => ({ ...pair, index: pair.index - commandStart })),
       mixedTriggers: execution.mixedTriggers, comparisonCount,
     };
