@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { timeFs } from "./wave-time";
 import type { TraceDirection } from "./rtl-trace";
 
 type Site = {
@@ -22,7 +23,37 @@ export type VhdlTraceReport = {
   direction: TraceDirection;
   provider: "verdiKdb";
   sites: Site[];
+  active?: VhdlActiveTrace;
 };
+
+export type VhdlTracePosition = { tick: string; changeOrder?: number };
+
+export type VhdlActiveTrace = {
+  cursorTick: string;
+  waveformTick?: string;
+  value?: string;
+  source?: Pick<Site, "instance" | "reportedFile" | "file" | "line">;
+  issue?: string;
+};
+
+type ActiveRequest = VhdlActiveTrace & { timeFs?: string };
+
+function parseActiveTrace(text: string, request: ActiveRequest): VhdlActiveTrace {
+  const [cursorTick, unit, result, ...location] = text.trimEnd().split("\n").map(value =>
+    Buffer.from(value, "hex").toString("utf8"));
+  const evidence = { cursorTick: request.cursorTick, waveformTick: request.waveformTick, value: request.value };
+  let matched = false;
+  try {
+    matched = unit === "1fs" && timeFs(cursorTick, 1n) === request.timeFs;
+  } catch { /* Unsupported native cursor spelling or precision. */ }
+  if (!matched) return { ...evidence, issue: "Verdi did not confirm the requested cursor time." };
+  if (result === "none") return { ...evidence, issue: "Verdi returned no active driver source." };
+  const [instance, reportedFile, rawLine] = location;
+  const line = Number(rawLine);
+  if (result !== "source" || location.length !== 3 || !instance || !reportedFile || !Number.isSafeInteger(line) || line < 1)
+    return { ...evidence, issue: "Verdi returned an unsupported active-driver result." };
+  return { ...evidence, source: { instance, reportedFile, line } };
+}
 
 export function parseVhdlTraceReport(text: string, signal: string, direction: TraceDirection): VhdlTraceReport {
   const [header, ...lines] = text.trimEnd().split(/\r?\n/);
@@ -75,6 +106,7 @@ export function parseVhdlTraceReport(text: string, signal: string, direction: Tr
 export async function queryVhdlTrace(
   database: string, signals: string[], direction: TraceDirection,
   verdiHome: string | undefined, operation: AbortSignal,
+  active?: { waveform: string; requests: (ActiveRequest | undefined)[] },
 ) {
   operation.throwIfAborted();
   if (!signals.length || signals.length > 32 || signals.some(name => !name.length || name.length > 4096 || /[\r\n\0]/.test(name)))
@@ -83,14 +115,41 @@ export async function queryVhdlTrace(
   try {
     const command = direction === "drivers" ? "npiSrcTraceDriver" : "npiSrcTraceLoad";
     const script = join(directory, "trace.tcl");
-    await writeFile(script, signals.map((name, index) => {
-      const encoded = Buffer.from(name).toString("hex");
-      return "if {[" + command + " [encoding convertfrom utf-8 [binary format H* " + encoded +
-        "]] -output trace-" + index + ".txt] != 1} { exit 2 }";
-    }).join("\n") + "\nexit\n", { mode: 0o600 });
+    const tclWord = (value: string) => "[encoding convertfrom utf-8 [binary format H* " +
+      Buffer.from(value).toString("hex") + "]]";
+    const needsActive = active?.requests.some(request => request?.timeFs !== undefined);
+    const commands = needsActive ? [
+      "set activeReady [expr {[wvSetWindowTimeUnit 1 fs] == 1}]",
+      "srcSetPreference -traceActiveSnapTransition on",
+      "srcSetPreference -traceActiveShowInactive off",
+    ] : [];
+    for (const [index, name] of signals.entries()) {
+      const endpoint = tclWord(name);
+      commands.push("if {[" + command + " " + endpoint + " -output trace-" + index + ".txt] != 1} { exit 2 }");
+      const time = active?.requests[index]?.timeFs;
+      if (time === undefined) continue;
+      if (!/^\d{1,40}$/.test(time)) throw Error("Invalid active trace time.");
+      commands.push(
+        "set cursor { }",
+        "set result error",
+        "if {$activeReady && [wvSetCursor " + time + "] == 1} {",
+        "  set cursor [wvGetCursor]",
+        "  if {[catch {srcActiveTrace " + endpoint + "} site] == 0} {",
+        "    if {$site eq {0}} { set result none } elseif {[llength $site] == 3} { set result source }",
+        "  }",
+        "}",
+        "set out [open active-" + index + ".txt w]",
+        "set fields [list [lindex $cursor 1] [lindex $cursor 3] $result]",
+        "if {$result eq {source}} { set fields [concat $fields $site] }",
+        "foreach field $fields { binary scan [encoding convertto utf-8 $field] H* hex; puts $out $hex }",
+        "close $out",
+      );
+    }
+    await writeFile(script, commands.concat("exit").join("\n") + "\n", { mode: 0o600 });
     const binary = verdiHome ? join(verdiHome, "bin", "verdi") : "verdi";
     try {
-      await promisify(execFile)(binary, ["-batch", "-nologo", "-dbdir", database, "-play", script], {
+      await promisify(execFile)(binary, ["-batch", "-nologo", "-dbdir", database,
+        ...(needsActive && active ? ["-ssf", active.waveform] : []), "-play", script], {
         cwd: directory, signal: operation, timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
         env: verdiHome ? { ...process.env, VERDI_HOME: verdiHome } : process.env,
       });
@@ -105,7 +164,17 @@ export async function queryVhdlTrace(
       const file = join(directory, "trace-" + index + ".txt");
       const info = await stat(file);
       if (!info.isFile() || info.size > 4 * 1024 * 1024) throw Error("Invalid Verdi trace report size.");
-      reports.push(parseVhdlTraceReport(await readFile(file, { encoding: "utf8", signal: operation }), signal, direction));
+      const report = parseVhdlTraceReport(await readFile(file, { encoding: "utf8", signal: operation }), signal, direction);
+      const request = active?.requests[index];
+      if (request?.timeFs !== undefined) {
+        const filename = join(directory, "active-" + index + ".txt");
+        const { size } = await stat(filename);
+        if (size > 64 * 1024) throw Error("Invalid Verdi active-driver report size.");
+        report.active = parseActiveTrace(await readFile(filename, { encoding: "utf8", signal: operation }), request);
+      } else if (request) {
+        report.active = request;
+      }
+      reports.push(report);
     }
     return reports;
   } finally {

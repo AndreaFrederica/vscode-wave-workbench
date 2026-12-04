@@ -582,11 +582,20 @@ export function createAnalysisTools<V extends AnalysisView>(
       return design.queryDesign(workspace, viewer, name, args, operation);
     if (name === "wave_trace_drivers" || name === "wave_trace_loads" || name === "wave_trace_context") {
       const direction = name === "wave_trace_loads" ? "loads" : "drivers";
-      const staticTrace = (await design.vhdlSourceTrace(viewer, [String(args.signal)], direction, operation))?.[0];
-      if (staticTrace) return { staticTrace, ...(name === "wave_trace_context" && {
-        complete: false,
-        reason: "VHDL time-dependent driver attribution is unavailable.",
-      }) };
+      const position = name === "wave_trace_context" ? {
+        tick: String(args.tick ?? viewer.meta.start),
+        changeOrder: args.changeOrder === undefined ? undefined : Number(args.changeOrder),
+      } : undefined;
+      const report = (await design.vhdlSourceTrace(viewer, [String(args.signal)], direction,
+        operation, position && [position]))?.[0];
+      if (report) {
+        const { active, ...staticTrace } = report;
+        return { staticTrace, ...(position && {
+          activeTrace: active,
+          complete: false,
+          reason: active?.issue ?? "Verdi returned an active source location. The temporal fan-in graph is unavailable.",
+        }) };
+      }
     }
     if (
       name === "wave_trace_drivers" ||

@@ -3,7 +3,7 @@
 import type { ObservedContext } from "./wave-analysis-observations";
 import { comparisonSettingsFor, nativeReportNeedsSample, referenceWindowFor, type ComparisonResult } from "./wave-compare-run";
 import { comparisonSelection, zeroPeriodCondition, type ComparisonGroup, type ComparisonProject } from "./wave-compare-project";
-import type { VhdlTraceReport } from "./wave-vhdl-trace";
+import type { VhdlTraceReport, VhdlTracePosition } from "./wave-vhdl-trace";
 import type { VideTrace } from "./rtl-trace";
 import type { BackendProtocol } from "./shared/protocol";
 import { compareDutBoundary } from "./wave-dut-boundary";
@@ -37,7 +37,8 @@ type Trace = (
   operation: AbortSignal,
   attachedDesignOnly?: boolean,
 ) => Promise<unknown>;
-type StaticTrace<Owner> = (owner: Owner, signals: string[], operation: AbortSignal) => Promise<VhdlTraceReport[] | undefined>;
+export type VhdlSourceTrace<Owner> = (owner: Owner, signals: string[], operation: AbortSignal,
+  positions?: (VhdlTracePosition | undefined)[]) => Promise<VhdlTraceReport[] | undefined>;
 type TraceOptions = {
   difference?: number;
   referenceChangeOrder?: number;
@@ -63,7 +64,7 @@ export function createComparisonTracer<Source extends CompareSource>(
     scope: string,
     operation: AbortSignal,
   ) => Promise<BackendProtocol["kdbPortLinks"]["result"]>,
-  staticTrace?: StaticTrace<Source>,
+  staticTrace?: VhdlSourceTrace<Source>,
 ) {
   return async (
     project: ComparisonProject,
@@ -83,7 +84,7 @@ export function createComparisonTracer<Source extends CompareSource>(
     const sources = { reference, candidate };
     const divergence = await traceComparisonDivergence(
       result, sources, (side, args, signal) => trace(sources[side], args, signal),
-      operation, options, staticTrace && ((side, signals, signal) => staticTrace(sources[side], signals, signal)),
+      operation, options, staticTrace && ((side, signals, signal, positions) => staticTrace(sources[side], signals, signal, positions)),
     );
     if (!options.dutScope || !scanPorts || !("scope" in divergence))
       return divergence;
@@ -398,7 +399,7 @@ export async function traceComparisonDivergence(
   trace: Trace | undefined,
   operation: AbortSignal,
   options: TraceOptions = {},
-  staticTrace?: StaticTrace<Side>,
+  staticTrace?: VhdlSourceTrace<Side>,
 ) {
   const reported = result.differences[options.difference ?? 0];
   const chosenOrders = { ...reported?.changeOrders };
@@ -513,10 +514,15 @@ export async function traceComparisonDivergence(
       const retained = signals.slice(0, 32);
       if (aggregateMembers && staticTrace) {
         try {
-          const reports = await staticTrace(side, retained, operation);
+          const positions = aggregateMembers.slice(0, retained.length).map(member => {
+            const sample = member[side];
+            const before = sample.orderAtTick === 0 && BigInt(sample.tick) > BigInt(sources[side].meta.start);
+            return before ? { tick: String(BigInt(sample.tick) - 1n) } : { tick: sample.tick, changeOrder: sample.orderAtTick };
+          });
+          const reports = await staticTrace(side, retained, operation, positions);
           if (reports) {
             for (const report of reports) staticSourceTraces.push({ ...report, side });
-            issues.push({ side, reason: "VHDL time-dependent driver attribution is unavailable." });
+            issues.push({ side, reason: "The VHDL temporal fan-in graph is unavailable." });
             return retained.map(signal => ({ side, signal, context: undefined, sourceEvidence: [] }));
           }
         } catch (error) {

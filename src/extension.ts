@@ -175,7 +175,7 @@ export function activate(context: vscode.ExtensionContext) {
       )("wave_trace_context", args, operation),
     (message) => output.append(message),
     report,
-    (viewer, signals, operation) => analyses.vhdlSourceTrace(viewer, signals, "drivers", operation),
+    (viewer, signals, operation, positions) => analyses.vhdlSourceTrace(viewer, signals, "drivers", operation, positions),
   );
   const schematics = createWaveSchematics(vscode, {
     context,
@@ -330,7 +330,7 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),
         () => viewer,
       )("wave_trace_context", args, operation),
-    traceVhdlSources: (viewer, signals, operation) => analyses.vhdlSourceTrace(viewer, signals, "drivers", operation),
+    traceVhdlSources: (viewer, signals, operation, positions) => analyses.vhdlSourceTrace(viewer, signals, "drivers", operation, positions),
     traceFsmRtl: (viewer, signal, operation, direction) =>
       analyses.tools(
         vscode.workspace.getWorkspaceFolder(viewer.uri)?.uri.fsPath ?? dirname(viewer.uri.fsPath),

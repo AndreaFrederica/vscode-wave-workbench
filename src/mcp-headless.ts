@@ -215,7 +215,7 @@ async function main(workspace: string) {
       "wave_trace_context", { ...args, waveform: source.filename }, operation,
     ),
     (source, scope, operation) => scanDutPorts(source.state, scope, operation),
-    (source, signals, operation) => analyses.vhdlSourceTrace(source.state, signals, "drivers", operation),
+    (source, signals, operation, positions) => analyses.vhdlSourceTrace(source.state, signals, "drivers", operation, positions),
   );
   const exists = async (filename: string) =>
     fs.stat(filename).then(

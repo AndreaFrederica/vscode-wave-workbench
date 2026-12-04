@@ -9,7 +9,9 @@ import { traceSchematic } from "./rtl-schematic";
 import { kdbModuleSchematic, kdbSchematicRoots } from "./kdb-schematic";
 import { type TraceProjectSelection } from "./project";
 import { findSignal, readSignalsAt } from "./signal-lookup";
-import { queryVhdlTrace } from "./wave-vhdl-trace";
+import { queryVhdlTrace, type VhdlTracePosition } from "./wave-vhdl-trace";
+import { digitalValue, readSignalEventRecords } from "./wave-compare";
+import { femtosecondsPerTick } from "./wave-time";
 import { VerilatorDesign } from "./verilator";
 import { KdbSession, mapPrefix } from "./kdb";
 import {
@@ -286,6 +288,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
     signals: string[],
     direction: TraceDirection,
     operation: AbortSignal,
+    positions?: (VhdlTracePosition | undefined)[],
   ) {
     await viewer.ready;
     const design = viewer.kdb;
@@ -300,8 +303,42 @@ export function createAnalysisDesign<V extends AnalysisView>(
     const binding = viewer.document?.rtlBinding;
     const mappings = boundHierarchyMappings(binding, cfg.get("hierarchyMappings"));
     const targets = signals.map(signal => mapPrefix(signal, mappings));
+    const requests = positions && await Promise.all(positions.map(async (position, index) => {
+      if (!position) return;
+      const cursorTick = position.tick;
+      const unsupported = (issue: string) => ({ cursorTick, issue });
+      if (!/^\d{1,20}$/.test(cursorTick)) return unsupported("Invalid VHDL trace tick.");
+      const tick = BigInt(cursorTick);
+      if (tick < BigInt(viewer.meta.start) || tick > BigInt(viewer.meta.end))
+        return unsupported("The active trace tick is outside the waveform.");
+      if (position.changeOrder !== undefined)
+        return unsupported("Verdi active source trace has no same-tick event selector.");
+      const descriptor = declarations[index]!;
+      const ordered = viewer.meta.supportsOrderedHistory === true;
+      let last: { tick: bigint; value: string } | undefined;
+      for await (const [observed, raw] of readSignalEventRecords(viewer, descriptor, tick, tick, operation, ordered)) {
+        const value = digitalValue(raw, descriptor);
+        if (value !== undefined) last = { tick: observed, value };
+      }
+      if (!last) return unsupported("The VHDL signal has no recorded value at the cursor.");
+      if (ordered) {
+        let previous: string | undefined;
+        let changes = 0;
+        for await (const [observed, raw] of readSignalEventRecords(
+          viewer, descriptor, last.tick, last.tick, operation, true,
+        )) {
+          const value = digitalValue(raw, descriptor);
+          if (observed === last.tick && value !== previous && ++changes > 1)
+            return unsupported("The last recorded tick has multiple VHDL changes.");
+          previous = value;
+        }
+      }
+      return { cursorTick, waveformTick: String(last.tick), value: last.value,
+        timeFs: String(tick * femtosecondsPerTick(viewer.meta.scale)) };
+    }));
     const reports = await queryVhdlTrace(design.path, targets, direction,
-      cfg.get<string>("verdiHome") || process.env.VERDI_HOME || process.env.NOVAS_HOME, operation);
+      cfg.get<string>("verdiHome") || process.env.VERDI_HOME || process.env.NOVAS_HOME, operation,
+      requests && { waveform: viewer.uri.fsPath, requests });
     const declarationsByScope = new Map<string, Promise<Location | undefined>>();
     const lookup = (scope: string) => {
       let entry = declarationsByScope.get(scope);
@@ -314,11 +351,13 @@ export function createAnalysisDesign<V extends AnalysisView>(
     const checked = new Map<string, Promise<number | undefined>>();
     return Promise.all(reports.map(async (report, index) => {
       const source = await lookup(targets[index]);
-      const sites = await Promise.all(report.sites.map(async site => {
+      const resolveSite = async <T extends { instance: string; reportedFile: string; line: number }>(site: T) => {
         operation.throwIfAborted();
         const owner = await lookup(site.instance);
+        const sourceInstance = source?.instance || mapPrefix(declarations[index]!.scope, mappings);
         const anchors = [owner?.definitionFile, owner?.file,
-          ...(site.instance === source?.instance ? [source.definitionFile, source.file] : [])];
+          ...(site.instance === sourceInstance || site.instance.startsWith(sourceInstance + ".")
+            ? [source?.definitionFile, source?.file] : [])];
         const matches = path.isAbsolute(site.reportedFile) ? [site.reportedFile] :
           anchors.filter((file): file is string => !!file &&
             (file === site.reportedFile || file.endsWith(path.sep + site.reportedFile)));
@@ -333,7 +372,10 @@ export function createAnalysisDesign<V extends AnalysisView>(
         }
         const lineCount = await length;
         return lineCount !== undefined && site.line <= lineCount ? { ...site, file } : site;
-      }));
+      };
+      const sites = await Promise.all(report.sites.map(resolveSite));
+      const active = report.active;
+      if (active?.source) active.source = await resolveSite(active.source);
       operation.throwIfAborted();
       if (viewer.disposed || viewer.kdb !== design || viewer.document?.rtlBinding !== binding)
         throw Error("The waveform design changed during source tracing.");

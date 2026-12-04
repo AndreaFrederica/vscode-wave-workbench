@@ -823,7 +823,8 @@ export function createWaveTraceView(
           const cancel = token.onCancellationRequested(() => operation.abort());
           try {
             if (token.isCancellationRequested) return;
-            return await vhdlSourceTrace(viewer, [fullname], direction, operation.signal) ?? [];
+            return await vhdlSourceTrace(viewer, [fullname], direction, operation.signal,
+              mode === "context" && tick !== undefined ? [{ tick, changeOrder }] : undefined) ?? [];
           } catch (error) {
             if (!operation.signal.aborted) throw error;
           } finally {
@@ -834,8 +835,9 @@ export function createWaveTraceView(
       if (!traces || viewer.disposed) return;
       const [staticTrace] = traces;
       if (staticTrace) {
-        if (!staticTrace.sites.length) {
-          void vscode.window.showInformationMessage("Verdi found no VHDL " + direction + " for " + fullname + ".");
+        const active = staticTrace.active;
+        if (!staticTrace.sites.length && !active?.source) {
+          void vscode.window.showInformationMessage(active?.issue ?? "Verdi found no VHDL " + direction + " for " + fullname + ".");
           return;
         }
         const sites = staticTrace.sites.map(site => ({
@@ -844,8 +846,16 @@ export function createWaveTraceView(
           detail: site.statement,
           site,
         }));
-        const picked = await vscode.window.showQuickPick<(typeof sites)[number]>(sites, { title: "VHDL " + direction + " · " + fullname,
-          placeHolder: mode === "context" ? "Static source locations" : undefined });
+        const candidates = active?.source ? [{
+          label: active.source.reportedFile + ":" + active.source.line,
+          description: "Active Driver · " + active.source.instance,
+          detail: "Cursor " + active.cursorTick + " · recorded " + active.waveformTick + " · " + active.value,
+          site: active.source,
+        }, ...sites] : sites;
+        const picked = await vscode.window.showQuickPick<(typeof candidates)[number]>(candidates, {
+          title: "VHDL " + direction + " · " + fullname,
+          placeHolder: active?.issue ?? (mode === "context" && !active?.source ? "Static source locations" : undefined),
+        });
         if (picked?.site.file) {
           const position = new vscode.Position(picked.site.line - 1, 0);
           await vscode.window.showTextDocument(vscode.Uri.file(picked.site.file), {

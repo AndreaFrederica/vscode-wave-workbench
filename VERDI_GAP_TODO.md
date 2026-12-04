@@ -10962,6 +10962,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建和类型检查通过。Node 358 项通过、0 项失败、737 项按夹具配置跳过。新增的报告解析专项单独通过。
 - [ ] **时序归因。** 批处理查询提供静态驱动与负载位置。给定 tick 时，仍需核对实际生效的赋值、分支和同刻 delta 顺序。双运行结果继续标记时间相关追踪覆盖有限。
 
+### 长期对齐批次 1298
+
+- [x] **VHDL Active Driver。** 依据本机 `tcl.pdf` pp. 164–165，用附加的 KDB 和同侧 FSDB 查询指定游标。Workbench 核对 Verdi 回报的游标精度，返回活动驱动位置、录波最近变化 tick 和九态值。整对象比较逐侧批量请求，VS Code 可打开活动驱动源码，MCP 同时给出静态位置。
+- [x] **原版与真实波形核对。** VCS MX 波形的 `A[0:8]` 在 1.999、4、6、7 ns 查询时分别定位第 17、21、23、23 行。7 ns 的最近已录变化在 6 ns。真实同 tick 记录的 `REC.TAG` 有多次变化，查询 5 ns、5.001 ns 或显式变化序号均返回对应限制。双侧各 3 个已核验成员在 6 ns 获取活动驱动位置。证据见 `/tmp/ww-vhdl-active-1298.QN5ZFk` 的 `active.txt`、`active-mcp.json`、`divergence-active.json` 和 `desktop-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 359 项通过、0 项失败、737 项按夹具配置跳过。日志见同目录的 `regression.log`。
+- [ ] **剩余时序范围。** Verdi 的 `srcActiveTrace` 返回一个活动源位置，逐 delta 写入、一次多源的完整列表、VHDL 时序扇入图和分支证据仍需对齐。原版 Behavior Trace Tcl 在同 tick 夹具上返回成功，`tfgGetWindow` 返回 0，未取得可逐边核验的图结果。见 `/tmp/ww-vhdl-flow-1298.WKLlzc/flow.txt`。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

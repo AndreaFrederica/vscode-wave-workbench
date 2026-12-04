@@ -706,8 +706,7 @@ export function registerWaveComparison(
   ) => Promise<unknown>,
   log: (message: string) => void,
   report: ReportError,
-  traceVhdlSources?: (viewer: Viewer, signals: string[], operation: AbortSignal) =>
-    Promise<import("./wave-vhdl-trace").VhdlTraceReport[] | undefined>,
+  traceVhdlSources?: import("./wave-divergence").VhdlSourceTrace<Viewer>,
 ) {
   const panels = new Map<string, vscode.WebviewPanel>();
   const linked = new Map<string, (viewer: Viewer, tick: WaveTick) => void>();
@@ -1177,8 +1176,8 @@ export function registerWaveComparison(
                 ),
               controller.signal,
               { difference: index, ...choices },
-              traceVhdlSources && ((side, signals, operation) =>
-                traceVhdlSources(side === "reference" ? reference : candidate, signals, operation)),
+              traceVhdlSources && ((side, signals, operation, positions) =>
+                traceVhdlSources(side === "reference" ? reference : candidate, signals, operation, positions)),
             );
             const status = divergence.complete ? "" : " · 追踪覆盖有限";
             const reason = divergence.issues
@@ -1191,12 +1190,24 @@ export function registerWaveComparison(
             const unverified = "scope" in divergence ? divergence.scope?.unverifiedUpstreamSamples : undefined;
             const aggregateMembers = "aggregateMembers" in divergence ? divergence.aggregateMembers : undefined;
             const staticSites = "staticSourceTraces" in divergence
-              ? divergence.staticSourceTraces?.flatMap(trace => trace.sites.flatMap(site => site.file ? [{
-                label: site.reportedFile + ":" + site.line,
-                description: (trace.side === "reference" ? "基准" : "待测") + " · " + trace.signal,
-                detail: site.statement,
-                site,
-              }] : [])) ?? [] : [];
+              ? divergence.staticSourceTraces?.flatMap(trace => {
+                const active = trace.active?.source;
+                const side = trace.side === "reference" ? "基准" : "待测";
+                return [
+                  ...(active?.file ? [{
+                    label: active.reportedFile + ":" + active.line,
+                    description: side + " · Active Driver · " + trace.signal,
+                    detail: "tick " + trace.active?.cursorTick + " · " + trace.active?.value,
+                    site: active,
+                  }] : []),
+                  ...trace.sites.flatMap(site => site.file ? [{
+                    label: site.reportedFile + ":" + site.line,
+                    description: side + " · " + trace.signal,
+                    detail: site.statement,
+                    site,
+                  }] : []),
+                ];
+              }) ?? [] : [];
             await panel.webview.postMessage({
               message:
                 (divergence.upstream.length

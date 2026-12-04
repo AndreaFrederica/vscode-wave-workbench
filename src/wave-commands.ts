@@ -191,8 +191,7 @@ export function registerWaveCommands(
       args: Record<string, unknown>,
       operation: AbortSignal,
     ) => Promise<unknown>;
-    traceVhdlSources?: (viewer: Viewer, signals: string[], operation: AbortSignal) =>
-      Promise<import("./wave-vhdl-trace").VhdlTraceReport[] | undefined>;
+    traceVhdlSources?: import("./wave-divergence").VhdlSourceTrace<Viewer>;
     traceFsmRtl: (viewer: Viewer, signal: string, operation: AbortSignal, direction: Parameters<FsmRtlQuery>[1]) => ReturnType<FsmRtlQuery>;
     clockDomains: (
       viewer: Viewer,
