@@ -10990,6 +10990,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** Node 360 项通过、0 项失败、737 项按夹具配置跳过。构建、类型检查和空白检查通过。
 - [ ] **剩余时序范围。** 双侧活动扇入取值和原版标记已可核对，因果顺序、逐边求值时刻和最早上游分叉仍待核验。
 
+### 长期对齐批次 1302
+
+- [x] **活动输入的持续差异起点。** 对已绑定的 VHDL 活动输入，按物理时间对齐重新比较波形，沿持续到查询点的相邻差异区间回溯。MCP 保留原始取样和持续区间起点，若回溯窗口开始时已经存在差异，标记为窗口边界。VS Code 可选取原来的双侧游标或跳到持续差异起点。
+- [x] **真实 VCS MX、Verdi nCompare 和桌面对照。** `ALT` 在 1–2 ns 出现一段已恢复的差异，4 ns 再次分叉并持续到 `STAGE` 的 6 ns 查询点。nCompare 报告包含两段，MCP 选出 4 ns，桌面双侧均跳到 4 ns。将查询下界设为 5 ns 时，MCP 标明窗口开始时已有差异。证据见 `/tmp/ww-vhdl-input-history-1302.m5X5NW/recovery` 的 `pair.nce`、`divergence.json`、`clipped.json` 和 `desktop-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 360 项通过、0 项失败、737 项按夹具配置跳过。
+- [ ] **剩余时序范围。** 原版 `tfgNodeTrMisByComp -JmpToEarliest` 在测试设计上接受 `ALT`，实测 nWave 游标仍为 6 ns，未导出逐边求值时刻。Workbench 的持续区间来自双侧 FSDB 的稳定值比较。按拍回溯、同刻事件顺序和完整的因果归因仍待完成。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

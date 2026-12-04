@@ -1225,11 +1225,20 @@ export function registerWaveComparison(
             if (!divergence.upstream.length) {
               if (!aggregateMembers?.length && !staticSites.length && !inputDifferences.length) return;
               const choice = await code.window.showQuickPick([
+                ...inputDifferences.flatMap(input => input.history ? [{
+                  label: input.reference.signal,
+                  description: (input.history.startsAtWindowBoundary ? "窗口起点已有差异 · " : "持续差异起点 · ") +
+                    input.history.onset.startFs + " fs",
+                  detail: input.history.onset.referenceValue + " ↔ " + input.history.onset.candidateValue,
+                  input,
+                  onset: input.history.onset,
+                }] : []),
                 ...inputDifferences.map(input => ({
                   label: input.reference.signal,
                   description: "活动扇入 · " + input.reference.cursorValue + " ↔ " + input.candidate.cursorValue,
                   detail: input.candidate.signal,
                   input,
+                  onset: undefined,
                 })),
                 ...(aggregateMembers ?? []).map(item => ({
                   label: item.reference.signal,
@@ -1248,7 +1257,8 @@ export function registerWaveComparison(
               if ("input" in choice) {
                 const { reference, candidate } = choice.input;
                 names = { reference: reference.signal, candidate: candidate.signal };
-                focus = { ...traceSeed, referenceTick: reference.cursorTick, candidateTick: candidate.cursorTick };
+                focus = choice.onset ??
+                  { ...traceSeed, referenceTick: reference.cursorTick, candidateTick: candidate.cursorTick };
               } else {
                 const { reference, candidate } = choice.item;
                 names = { reference: reference.signal, candidate: candidate.signal };

@@ -151,6 +151,86 @@ function compareVhdlInputs(target: Pair, traces: Record<Side, VhdlActiveTrace>,
   });
 }
 
+type VhdlInputDifference = ReturnType<typeof compareVhdlInputs>[number] & {
+  history?: {
+    onset: ComparisonDifference;
+    throughFs: string;
+    startsAtWindowBoundary: boolean;
+  };
+};
+
+async function traceVhdlInputHistory(
+  inputs: VhdlInputDifference[],
+  sources: Record<Side, CompareSource>,
+  options: Omit<ComparisonGroup, "pairs">,
+  start: bigint,
+  offset: bigint,
+  operation: AbortSignal,
+) {
+  const referenceScale = femtosecondsPerTick(sources.reference.meta.scale);
+  const candidateScale = femtosecondsPerTick(sources.candidate.meta.scale);
+  const bySample = new Map<bigint, VhdlInputDifference[]>();
+  for (const input of inputs) {
+    const time = BigInt(input.reference.cursorTick) * referenceScale;
+    if (time <= start || time !== BigInt(input.candidate.cursorTick) * candidateScale + offset) continue;
+    const group = bySample.get(time) ?? [];
+    group.push(input);
+    bySample.set(time, group);
+  }
+  for (const [time, group] of bySample) {
+    operation.throwIfAborted();
+    const indices = new Map<string, number>();
+    const pairs: Pair[] = [];
+    const keys = group.map(({ reference, candidate }) => {
+      const pair = { reference: reference.signal, candidate: candidate.signal };
+      const key = JSON.stringify(pair);
+      if (!indices.has(key)) {
+        indices.set(key, pairs.length);
+        pairs.push(pair);
+      }
+      return key;
+    });
+    const { ignoreX, ignoreZ, stateMap } = options;
+    const comparison = await compareWaveforms(sources.reference, sources.candidate, {
+      pairs, ignoreX, ignoreZ, stateMap,
+      startFs: String(start), endFs: String(time), candidateOffsetFs: String(offset), digitalSampling: "stable",
+    }, operation, 10000);
+    if (!comparison.range || comparison.truncated || BigInt(comparison.range.endFs) !== time) continue;
+    const unavailable = new Set(comparison.issues.map(issue => issue.pair));
+    const byPair = new Map<number, ComparisonDifference[]>();
+    for (const difference of comparison.differences) {
+      const rows = byPair.get(difference.pair) ?? [];
+      rows.push(difference);
+      byPair.set(difference.pair, rows);
+    }
+    for (const [index, input] of group.entries()) {
+      const pair = indices.get(keys[index])!;
+      if (unavailable.has(pair)) continue;
+      const rows = byPair.get(pair);
+      let onset = rows?.at(-1);
+      if (!onset || BigInt(onset.endFsExclusive) < time) continue;
+      // Follow overlapping or adjacent mismatch spans back to the last agreement.
+      for (let prior = rows!.length - 2; prior >= 0; prior--) {
+        const difference = rows![prior];
+        if (BigInt(difference.endFsExclusive) < BigInt(onset.startFs)) break;
+        onset = difference;
+      }
+      const startFs = BigInt(onset.startFs);
+      const candidateFs = BigInt(onset.candidateStartFs ?? String(startFs - offset));
+      if (startFs >= time) continue;
+      input.history = {
+        onset: {
+          ...onset,
+          referenceTick: String(startFs / referenceScale),
+          candidateTick: String(candidateFs / candidateScale),
+        },
+        throughFs: String(time),
+        startsAtWindowBoundary: onset.startFs === comparison.range.startFs,
+      };
+    }
+  }
+}
+
 type Evidence = Observation & { side: Side; heldAtTick?: string };
 export type DivergenceSource = {
   side: Side;
@@ -713,7 +793,7 @@ export async function traceComparisonDivergence(
     reference: new Map(staticSourceTraces.filter(row => row.side === "reference").map(row => [row.signal, row])),
     candidate: new Map(staticSourceTraces.filter(row => row.side === "candidate").map(row => [row.signal, row])),
   };
-  const vhdlInputDifferences = [];
+  const vhdlInputDifferences: VhdlInputDifference[] = [];
   if (seedSampleSource !== "reportAnchor") {
     const targetPairs = aggregateMembers?.map(({ reference, candidate }) => ({
       reference: reference.signal, candidate: candidate.signal,
@@ -739,6 +819,17 @@ export async function traceComparisonDivergence(
       }));
     }
   }
+  if (vhdlInputDifferences.length && !cycles) {
+    try {
+      await traceVhdlInputHistory(vhdlInputDifferences, sources, pairOptions, historyStart, offset, operation);
+    } catch (error) {
+      operation.throwIfAborted();
+      issues.push({ reason: "VHDL input history could not be checked: " + String(error) });
+    }
+  }
+  const earliestVhdlInputDifference = vhdlInputDifferences
+    .filter(row => row.history !== undefined)
+    .sort((left, right) => compareTicks(BigInt(left.history!.onset.startFs), BigInt(right.history!.onset.startFs)))[0];
   const candidates = new Map<
     string,
     { pair: Pair; observations: Evidence[] }
@@ -1110,7 +1201,7 @@ export async function traceComparisonDivergence(
     seed: { pair: names, difference: seed },
     ...(aggregateMembers && { aggregateMembers }),
     ...(staticSourceTraces.length && { staticSourceTraces: staticSourceTraces.sort((a, b) => sides.indexOf(a.side) - sides.indexOf(b.side)) }),
-    ...(vhdlInputDifferences.length && { vhdlInputDifferences }),
+    ...(vhdlInputDifferences.length && { vhdlInputDifferences, earliestVhdlInputDifference }),
     ...(seedSampleSource && { seedSampleSource }),
     ...(result.nativeReport?.resolvedRule && { nativeRule: result.nativeReport.resolvedRule }),
     ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),
