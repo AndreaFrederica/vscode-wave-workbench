@@ -506,8 +506,13 @@ export function registerWaveCommands(
     });
     let rows = makeRows();
     const filters = new Map<string, Attribute>();
+    const factoryView = title.toLowerCase().includes("factory");
+    let factoryAction: "set" | "create" | undefined;
     const filter = { label: "Filter history by attribute" };
     const clear = { label: "Clear history filters" };
+    const allFactory = { label: "Show all factory records" };
+    const setupFactory = { label: "Show override setup records" };
+    const creationFactory = { label: "Show creation records" };
     const enableActive = { label: "Active objections at waveform cursor" };
     const enableVerdi = { label: "Verdi active objection rows at waveform cursor" };
     const disableActive = { label: "Show all objection records" };
@@ -539,6 +544,7 @@ export function registerWaveCommands(
               sequenceCursorFs >= end && sequenceCursorFs !== start)) return false;
         }
         return (!visible || visible.has(row.event)) &&
+          (!factoryAction || row.event.uvmFactory?.action === factoryAction) &&
           conditions.every(([key, value]) => row.attributes.get(key) === value);
       });
       const attributes = new Map<string, Set<Attribute>>();
@@ -557,6 +563,11 @@ export function registerWaveCommands(
         ...(sequenceView && viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep"
           ? [sequenceCursorFs === undefined ? enableSequences : disableSequences] : []),
         ...(sequenceView ? [sort] : []),
+        ...(factoryView ? [
+          ...(factoryAction ? [allFactory] : []),
+          ...(factoryAction !== "set" ? [setupFactory] : []),
+          ...(factoryAction !== "create" ? [creationFactory] : []),
+        ] : []),
         ...(sequenceView?.addToWaveform && matching.length ? [addToWaveform] : []),
         ...(attributes.size ? [filter] : []),
         ...(filters.size ? [clear] : []),
@@ -588,6 +599,10 @@ export function registerWaveCommands(
         order = compareUvmSequences(column, direction === "Descending", bodyThreads);
         sortedBy = column + " · " + direction.toLowerCase();
         rows = makeRows();
+        continue;
+      }
+      if (choice === allFactory || choice === setupFactory || choice === creationFactory) {
+        factoryAction = choice === allFactory ? undefined : choice === setupFactory ? "set" : "create";
         continue;
       }
       if (choice === enableActive || choice === enableVerdi || choice === enableSequences) {
