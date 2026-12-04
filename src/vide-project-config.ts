@@ -238,7 +238,31 @@ export async function discoverVcsRebuild(database: string) {
 
 function vcsSourceInventoryLines(text: string) {
   return text.replace(/^\uFEFF/, "").split(/\r?\n/).flatMap(raw => {
-    const line = raw.trim();
+    let activeQuote = "";
+    let escaped = false;
+    let end = raw.length;
+    for (let index = 0; index < raw.length; index++) {
+      const character = raw[index];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (activeQuote && character === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (character === '"' || character === "'") {
+        activeQuote = activeQuote === character ? "" : activeQuote || character;
+        continue;
+      }
+      const comment = character === "#" || character === ";" ||
+        (character === "/" && raw[index + 1] === "/");
+      if (!activeQuote && comment && (index === 0 || /\s/.test(raw[index - 1]))) {
+        end = index;
+        break;
+      }
+    }
+    const line = raw.slice(0, end).trim();
     if (!line || line.startsWith("#") || line.startsWith("//") || line.startsWith(";"))
       return [];
     const quote = line[0];
