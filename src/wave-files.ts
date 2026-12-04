@@ -10,8 +10,7 @@ import * as fs from "node:fs";
 
 import { isWaveform } from "./backend-selection";
 import { restoreView } from "./view-state";
-import type { ComparisonProject } from "./wave-compare-project";
-import { readComparisonInput } from "./wave-ncompare";
+import { readComparisonProject, type ComparisonProject } from "./wave-compare-project";
 import {
   designSnapshot,
   readWaveProject,
@@ -270,9 +269,9 @@ export function createWaveFiles(
       })
     )?.[0]?.fsPath;
     if (!filename) return;
-    const nativeReport = /\.nce$/i.test(filename);
-    const comparison = nativeReport ? undefined : await readComparisonInput(filename);
-    if (nativeReport || comparison) {
+    const nativeComparison = /\.nc[er]$/i.test(filename);
+    const comparison = nativeComparison ? undefined : await readComparisonProject(filename);
+    if (nativeComparison || comparison) {
       if (!showComparison) throw Error("Waveform comparison is unavailable.");
       showComparison(filename, comparison);
       await rememberFile(filename);

@@ -1041,7 +1041,7 @@ export function registerWaveComparison(
       rebound.delete(filename);
       windows.delete(filename);
     });
-    panel.webview.html = project ? "<p>正在比较波形…</p>" : "<p>正在读取 nCompare 报告…</p>";
+    panel.webview.html = project || /\.ncr$/i.test(filename) ? "<p>正在比较波形…</p>" : "<p>正在读取 nCompare 报告…</p>";
     const load = project ? runner.run(project, controller.signal).then(report => [report]) :
       /\.ncr$/i.test(filename) ? runner.runRuleFile(filename, controller.signal) : runner.runNativeReports(filename, controller.signal);
     void load
