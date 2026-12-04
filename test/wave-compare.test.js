@@ -4336,15 +4336,9 @@ test("nCompare retains the comparison cursors when clock gates reopen at differe
     () => ({ get: () => undefined }), () => {},
   );
   const rule = path.join(directory, "compare.ncr");
-  for (const [golden, secondary, end, side, anchor, expected] of [
-    ["gate", "early", "10.9", "reference", 90, { held: [[10, 30]], recovers: [[10, 11]], fresh: [] }],
-    ["gate", "early", "13", "reference", 130, { held: [[10, 71], [130, 111]], recovers: [[10, 11], [110, 91]], fresh: [[130, 111]] }],
-    ["gate", "gate", "13", "reference", 130, { held: [[10, 91], [130, 130]], recovers: [[10, 11], [110, 111]], fresh: [[130, 130]] }],
-    ["early", "gate", "12.9", "candidate", 110, { held: [[10, 71], [90, 111]], recovers: [[10, 71], [90, 111]], fresh: [] }],
-    ["early", "gate", "13", "candidate", 130, { held: [[10, 71], [90, 130]], recovers: [[10, 11], [80, 91], [110, 111]], fresh: [] }],
-  ]) {
+  const compare = async (golden, secondary, selection) => {
     await writeFile(rule, [
-      "cmpOpenFsdb reference.vcd candidate.vcd", `cmpSetCmpOption -time (0ns,${end}ns) -glitch F`,
+      "cmpOpenFsdb reference.vcd candidate.vcd", `cmpSetCmpOption -time ${selection} -glitch F`,
       `cmpSetCmpTrigger GOLDEN -clock G: tb.clk -setup 0ns -hold 100ps -when G: {"tb.${golden}"}`,
       `cmpSetCmpTrigger SECONDARY -clock S: tb.clk -setup 0ns -hold 100ps -when S: {"tb.${secondary}"}`,
       "cmpSetSignalPair tb.held", "cmpSetSignalPair tb.recovers", "cmpSetSignalPair tb.fresh", "cmpCompare", "",
@@ -4352,7 +4346,17 @@ test("nCompare retains the comparison cursors when clock gates reopen at differe
     const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
     assert.equal(result.complete, true);
     assert.deepEqual(result.issues, []);
-    const fs = tick => String(tick * 100000);
+    return result;
+  };
+  const fs = tick => String(tick * 100000);
+  for (const [golden, secondary, end, side, anchor, expected] of [
+    ["gate", "early", "10.9", "reference", 90, { held: [[10, 30]], recovers: [[10, 11]], fresh: [] }],
+    ["gate", "early", "13", "reference", 130, { held: [[10, 71], [130, 111]], recovers: [[10, 11], [110, 91]], fresh: [[130, 111]] }],
+    ["gate", "gate", "13", "reference", 130, { held: [[10, 91], [130, 130]], recovers: [[10, 11], [110, 111]], fresh: [[130, 130]] }],
+    ["early", "gate", "12.9", "candidate", 110, { held: [[10, 71], [90, 111]], recovers: [[10, 71], [90, 111]], fresh: [] }],
+    ["early", "gate", "13", "candidate", 130, { held: [[10, 71], [90, 130]], recovers: [[10, 11], [80, 91], [110, 111]], fresh: [] }],
+  ]) {
+    const result = await compare(golden, secondary, `(0ns,${end}ns)`);
     for (const [signal, spans] of Object.entries(expected)) {
       const pair = result.pairs.findIndex(row => row.reference === "tb." + signal);
       assert.deepEqual(result.differences.filter(row => row.pair === pair).map(row =>
@@ -4363,6 +4367,22 @@ test("nCompare retains the comparison cursors when clock gates reopen at differe
     assert.equal(result.conditionExhaustions.length, 3);
     assert.deepEqual(new Set(result.conditionExhaustions.map(row => row.side)), new Set([side]));
     assert.deepEqual(new Set(result.conditionExhaustions.map(row => row.startFs)), anchors);
+  }
+  for (const [golden, secondary, selection, heldWindows, exhaustion] of [
+    ["early", "gate", "(0ns,9ns) (9ns,13ns)", [[0, 10, 71]], [0, "candidate", 90, 90]],
+    ["gate", "early", "(0ns,9ns) (9ns,13ns)", [[0, 10, 30]], [0, "reference", 90, 90]],
+    ["gate", "early", "(0ns,6.5ns) (7.5ns,13ns)", [[0, 10, 11], [1, 110, 111]], [1, "reference", 130, 130]],
+    ["gate", "early", "(0ns,6.5ns) (9.5ns,13ns)", [[0, 10, 11], [1, 110, 130]], undefined],
+  ]) {
+    const result = await compare(golden, secondary, selection);
+    const held = result.pairs.findIndex(row => row.reference === "tb.held");
+    assert.deepEqual(result.differences.filter(row => row.pair === held).map(row =>
+      [row.window, row.startFs, row.endFsExclusive]),
+    heldWindows.map(([window, from, to]) => [window, fs(from), fs(to)]));
+    const [window, side, from, to] = exhaustion ?? [];
+    assert.deepEqual(result.conditionExhaustions.filter(row => row.pair === held).map(row =>
+      [row.window, row.side, row.startFs, row.endFs]),
+    exhaustion ? [[window, side, fs(from), fs(to)]] : []);
   }
 });
 

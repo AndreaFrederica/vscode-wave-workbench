@@ -7447,6 +7447,7 @@ async function* planWaveformGroup(
       let clockGapExhaustion: { side: 0 | 1; aperture: TimeWindow; close: bigint; reopen: bigint; referenceHoldEnd: bigint } | undefined;
       let retainedTerminalClock: { stop: bigint; sample?: bigint; earlierClose?: bigint } | undefined;
       let retainedClockOpeningOnly = false;
+      let skippedSecondaryEdge = false;
       let staggeredClockReopen: {
         prefix: TimeWindow;
         prefixClose: bigint;
@@ -7497,20 +7498,22 @@ async function* planWaveformGroup(
         const close = conditions[0][0].end;
         const closedSide = conditions[0].length === 1 && conditions[1].length === 2 ? 0 :
           conditions[1].length === 1 && conditions[0].length === 2 ? 1 : undefined;
-        // Reopening the golden gate does not advance its cursor until the
-        // next eligible clock edge.
-        const awaitsEdge = conditions.every(gates => gates.length === 2 && gates[1].end === end) &&
-          left.enabled.length === 1 && right.enabled.length > 1 && right.enabled.length <= 3 &&
-          right.enabled.at(-1)! < conditions[0][1].start;
-        const side = awaitsEdge ? 0 : closedSide;
+        // Until the next eligible clock edge, a reopened gate still has
+        // only the cursor from its first opening.
+        let side: 0 | 1 | undefined = closedSide;
+        if (conditions.every(gates => gates.length === 2 && gates[1].end === end)) {
+          if (left.enabled.length === 1 && right.enabled.length > 1 && right.enabled.at(-1)! < conditions[0][1].start)
+            side = 0;
+          else if (right.enabled.length === 1 && left.enabled.length > 1 && left.enabled.at(-1)! < conditions[1][1].start)
+            side = 1;
+        }
         if (side !== undefined && conditions[1][0].end === close) {
           const [closed, reopened] = side === 0 ? [left, right] : [right, left];
           // A clock edge at the selection end has no hold interval but can
           // still advance the cursor of the side that reopened.
-          const terminalReopen = reopened.enabled.length === 1 && reopened.points.at(-1) === end &&
+          const terminalReopen = reopened.points.at(-1) === end &&
             enable.traces[1 - side].at(-1)?.active && !enable.traces[side].at(-1)?.active;
-          const extra = reopened.enabled.length === 2 || awaitsEdge ? reopened.enabled.at(-1) :
-            terminalReopen ? end : undefined;
+          const extra = terminalReopen ? end : reopened.enabled.length > 1 ? reopened.enabled.at(-1) : undefined;
           const referenceHoldEnd = left.clockIntervals.get(aperture.start)?.end;
           if (closed.enabled.length === 1 && extra !== undefined &&
               closed.enabled[0] === aperture.start && reopened.enabled[0] === aperture.start &&
@@ -7543,7 +7546,7 @@ async function* planWaveformGroup(
               sample >= secondaryOpening && sample < conditions[0][0].start);
           }
         }
-        if (resumedSecondaryEdge !== undefined && previousSelection.end < resumedSecondaryEdge) {
+        if (resumedSecondaryEdge !== undefined && previousSelection.end < resumedSecondaryEdge && !terminalEdge) {
           // The resumed selection checks its last edge only for a fresh change.
           const last = sharedIntervals.at(-1)!;
           retainedCommonApertures = sharedIntervals.slice(0, -1);
@@ -7575,11 +7578,16 @@ async function* planWaveformGroup(
             conditions[1][0].start === start) {
           const [goldenOpening, secondaryOpening] = await Promise.all(conditions.map(([gate], side) =>
             gate.start === start ? enable.openingBeforeSelection[side]() : gate.start));
-          if (timing[1]?.sampleTimes?.some(sample => sample >= secondaryOpening && sample < goldenOpening && sample < start)) {
-            // A selection beginning after an unmatched secondary edge keeps
-            // the exhaustion of the golden cursor from that earlier opening.
-            retainedCommonApertures = [];
-            clippedClockExhaustion = strobeExhaustion(0, left.enabled.at(-1)!, end);
+          const unmatched = timing[1]?.sampleTimes?.find(sample =>
+            sample >= secondaryOpening && sample < goldenOpening && sample < start);
+          if (unmatched !== undefined) {
+            // Carry an unmatched secondary edge from the selected history.
+            // An edge between two selections did not advance either cursor.
+            skippedSecondaryEdge = previousSelection !== undefined && unmatched > previousSelection.end;
+            if (!skippedSecondaryEdge) {
+              retainedCommonApertures = [];
+              clippedClockExhaustion = strobeExhaustion(0, left.enabled.at(-1)!, end);
+            }
           }
         } else if (rules[0].holdFs === rules[1].holdFs && conditions[0][0].end !== conditions[1][0].end) {
           const side = conditions[0][0].end < conditions[1][0].end ? 0 : 1;
@@ -7595,7 +7603,7 @@ async function* planWaveformGroup(
           }
         }
       }
-      const overlappingClockEnable = options.nativeMaxErrorsPerSignal !== undefined &&
+      const overlappingClockEnable = options.nativeMaxErrorsPerSignal !== undefined && !skippedSecondaryEdge &&
         !enable.synchronized && filteredSide === undefined && matchingPoints && singleEnable && sameEnabledPoints &&
         sharedIntervals.length === 1 && left.intervals.length === 1 && right.intervals.length === 1 &&
         !left.leadingBoundary && !right.leadingBoundary && !fallingBoundary &&
@@ -10743,7 +10751,7 @@ async function* planWaveformGroup(
               const heldPrefix = apertureRow !== undefined && referenceNext === undefined && candidateNext === undefined;
               if (apertureRow && heldPrefix) {
                 apertureRow.endFsExclusive = apertureRow.candidateEndFsExclusive = String(prefixClose);
-                if (resumed.length === 1) continue;
+                if (resumed.length === 1) break;
               }
               const samplesAt = lateSide === 1 ? [opening, ...resumed.map(window => window.start)] :
                 resumed.map(window => window.start);
@@ -10828,7 +10836,7 @@ async function* planWaveformGroup(
             conditionExhaustions.push({ ...enable.exhausted, pair, ...windowIdentity });
             break;
           }
-          if (gapExhaustion) break;
+          if (gapExhaustion || staggeredReopen) break;
           continue;
         }
         let active: ComparisonDifference | undefined;
