@@ -168,7 +168,7 @@ async function traceVhdlInputHistory(
   start: bigint,
   offset: bigint,
   operation: AbortSignal,
-  cycleWindow?: { startFs: string; endFs: string; cycle: number },
+  cycleWindow?: { startFs: string; endFs: string; cycle?: number; nativeSeed?: { pair: Pair; row: ComparisonDifference } },
 ) {
   const referenceScale = femtosecondsPerTick(sources.reference.meta.scale);
   const candidateScale = femtosecondsPerTick(sources.candidate.meta.scale);
@@ -193,9 +193,13 @@ async function traceVhdlInputHistory(
       }
       return key;
     });
+    const nativeSeed = cycleWindow?.nativeSeed;
+    const seedPair = pairs.length;
+    if (nativeSeed) pairs.push(nativeSeed.pair);
     const { ignoreX, ignoreZ, stateMap } = options;
     const alignment = cycleWindow ? {
       alignment: options.alignment,
+      trigger: options.trigger,
       startFs: cycleWindow.startFs,
       endFs: cycleWindow.endFs,
     } : { startFs: String(start), endFs: String(time), candidateOffsetFs: String(offset) };
@@ -203,9 +207,23 @@ async function traceVhdlInputHistory(
       pairs, ignoreX, ignoreZ, stateMap, ...alignment, digitalSampling: "stable",
     }, operation, 10000);
     if (!comparison.range || comparison.truncated ||
-        (cycleWindow ? comparison.alignment.clockGap || comparison.alignment.clockHistoryTruncated :
+        (cycleWindow ? comparison.alignment.mode !== "cycle" || comparison.alignment.clockGap || comparison.alignment.clockHistoryTruncated :
           BigInt(comparison.range.endFs) !== time)) continue;
     const unavailable = new Set(comparison.issues.map(issue => issue.pair));
+    let cycle = cycleWindow?.cycle;
+    if (nativeSeed) {
+      if (unavailable.has(seedPair)) continue;
+      const seed = nativeSeed.row;
+      const referenceFs = seed.referenceSampleFs ?? seed.startFs;
+      const candidateFs = seed.candidateSampleFs ?? seed.candidateStartFs;
+      const matches = comparison.differences.filter(row => row.pair === seedPair &&
+        (row.referenceSampleFs ?? row.startFs) === referenceFs &&
+        row.candidateSampleFs === candidateFs &&
+        row.referenceTick === seed.referenceTick && row.candidateTick === seed.candidateTick &&
+        row.referenceValue === seed.referenceValue && row.candidateValue === seed.candidateValue);
+      if (matches.length !== 1 || matches[0].cycle === undefined) continue;
+      cycle = matches[0].cycle;
+    }
     const byPair = new Map<number, ComparisonDifference[]>();
     for (const difference of comparison.differences) {
       const rows = byPair.get(difference.pair) ?? [];
@@ -217,7 +235,7 @@ async function traceVhdlInputHistory(
       if (unavailable.has(pair)) continue;
       const rows = byPair.get(pair);
       if (!rows?.length) continue;
-      const terminal = cycleWindow ? rows.findIndex(row => row.cycle === cycleWindow.cycle &&
+      const terminal = cycleWindow ? rows.findIndex(row => row.cycle === cycle &&
         row.referenceTick === input.reference.cursorTick && row.candidateTick === input.candidate.cursorTick) : rows.length - 1;
       let onset = rows[terminal];
       if (!onset || (!cycleWindow && BigInt(onset.endFsExclusive) < time)) continue;
@@ -234,7 +252,7 @@ async function traceVhdlInputHistory(
           startsAtWindowBoundary: onset.startFs === comparison.range.startFs ||
             previous >= 0 && rows[previous].cycle === onset.cycle! - 1 && BigInt(rows[previous].startFs) < start,
           sampling: "cycle",
-          throughCycle: cycleWindow.cycle,
+          throughCycle: cycle,
         };
         continue;
       }
@@ -848,9 +866,17 @@ export async function traceComparisonDivergence(
       }));
     }
   }
-  // Preserve the original cycle origin when replaying plain paired clocks.
+  const nativeClockPoint = (trigger: NonNullable<ComparisonGroup["trigger"]>["reference"] | undefined) =>
+    trigger && "clock" in trigger && BigInt(trigger.setupFs ?? "-1") === 0n &&
+    BigInt(trigger.holdFs ?? "-1") === 0n && BigInt(trigger.sampleFs ?? "0") === 0n;
+  // Use the same paired clocks and verify the selected native report row before deriving its cycle.
+  const nativeCycle = cycles && result.nativeReport?.resolvedRule && !pairOptions.condition &&
+    pairOptions.digitalSampling !== "ordered" && !alignment.clockGap &&
+    (pairOptions.timeWindows?.length ?? 1) === 1 &&
+    nativeClockPoint(pairOptions.trigger?.reference) && nativeClockPoint(pairOptions.trigger?.candidate);
   const cycleWindow = cycles && pairOptions.alignment && !pairOptions.trigger && !pairOptions.condition && seed.cycle !== undefined
-    ? { ...referenceRange, cycle: seed.cycle } : undefined;
+    ? { ...referenceRange, cycle: seed.cycle }
+    : nativeCycle ? { ...referenceRange, nativeSeed: { pair: names, row: seed } } : undefined;
   if (vhdlInputDifferences.length && (!cycles || cycleWindow)) {
     try {
       await traceVhdlInputHistory(vhdlInputDifferences, sources, pairOptions, historyStart, offset, operation, cycleWindow);
