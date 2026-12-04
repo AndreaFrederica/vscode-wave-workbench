@@ -25,6 +25,7 @@ const { decoderStateLabels, findFsmSample, findFsmSequence, findStateTransition,
 const { firstUnknown } = require("../dist/wave-trace-unknown");
 const { linkVerificationTransactions, readVerificationEvents } = require("../dist/verification-events");
 const { assertionSummaryTool } = require("../dist/verification-assertion-summary");
+const { collectRecordedVerdiAssertion } = require("../dist/regression-rerun");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
 const { protocolTransactionKey } = require("../dist/shared/protocol-transaction-key");
 const { DecoderScheduler } = require("../dist/decoder-runtime/scheduler");
@@ -6034,6 +6035,28 @@ test("Verdi annotations must identify the exact FSDB and attempt requested", asy
     await writeFile(result.annotations, annotations + "// altered\n");
     await assert.rejects(browse(), /annotations differ/);
   }
+});
+
+test("direct Verdi analysis verifies all native attempts at the selected interval before launching", async () => {
+  const event = { kind: "assertion", path: "top.check", nativeStatus: "failure", record: 1,
+    nativeTime: { start: "3", end: "7", scaleFs: "1000000" } };
+  const attempts = [
+    { path: event.path, status: "failure", start: "3", end: "7" },
+    { path: event.path, status: "success", start: "3", end: "7" },
+  ];
+  const collect = (finalized = true) => collectRecordedVerdiAssertion("/unavailable.fsdb", "/missing-simv",
+    event, () => ({
+      request: async (name, args) => {
+        assert.equal(name, "fsdbAssertions");
+        assert.deepEqual(args.assertionQuery, { path: event.path, startFs: "3000000" });
+        return { scale: "1ns", attempts, finalized, queryApplied: true };
+      },
+      dispose() {},
+    }), operation());
+  await assert.rejects(collect(), /one uniquely identified FSDB attempt/);
+  attempts.shift();
+  await assert.rejects(collect(), /one uniquely identified FSDB attempt/);
+  await assert.rejects(collect(false), /could not verify/);
 });
 
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {

@@ -11,6 +11,7 @@ export async function collectVerdiAssertionAnalysis(
   run: (
     command: { program: string; args: string[] }, cwd: string, log: string,
   ) => Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: string }>,
+  verdiHome = process.env.VERDI_HOME || process.env.NOVAS_HOME,
 ) {
   const report = { path, waveform, ...timing };
   if (!timing.end || ![timing.start, timing.end].every(tick => /^\d+$/.test(tick)) ||
@@ -34,9 +35,8 @@ export async function collectVerdiAssertionAnalysis(
     'exit 0',
     '',
   ].join("\n"), { flag: "wx", mode: 0o600 });
-  const home = process.env.VERDI_HOME || process.env.NOVAS_HOME;
   const exit = await run({
-    program: home ? resolve(home, "bin", "verdi") : "verdi",
+    program: verdiHome ? resolve(verdiHome, "bin", "verdi") : "verdi",
     args: ["-batch", "-simflow", "-simBin", simulation, "-ssf", waveform, "-logdir", logDirectory, "-play", script],
   }, directory, log);
   if (exit.code !== 0)

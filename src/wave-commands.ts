@@ -33,7 +33,7 @@ import {
 } from "./verification-uvm-history";
 import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
-import { regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
+import { collectRecordedVerdiAssertion, regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
 import { showLogTrack } from "./wave-log-track";
 import { assertionStagesForAttempts, summarizeAssertionAttempts } from "./verification-assertion-summary";
 import { importDvsimRegression } from "./regression-dvsim";
@@ -4281,17 +4281,49 @@ export function registerWaveCommands(
             !truncated && !invalid && coverage?.complete === true, controller.signal);
         }
         const stages = stageEvidence?.evidence.get(event.record)?.stages;
-        if (stageEvidence && stages?.length) {
+        const canAnalyze = vscode.workspace.isTrusted && isFsdb(file.fsPath) && event.nativeTime?.end !== undefined;
+        if (canAnalyze || stages?.length) {
           const selectedStage = await vscode.window.showQuickPick([
-            { label: "Attempt end", description: "", stage: undefined },
-            ...stages.map(stage => ({
+            { label: "Attempt end", description: "", stage: undefined, analyze: false },
+            ...(canAnalyze ? [{ label: "Open Verdi Assertion Analyzer…", description: "", stage: undefined, analyze: true }] : []),
+            ...(stages ?? []).map(stage => ({
               label: stage.sequence + " · " + stage.stage,
               description: stage.tickFs + " fs · log line " + stage.record,
               stage,
+              analyze: false,
             })),
-          ], { title: "Assertion attempt stages", matchOnDescription: true });
+          ], { title: "Inspect assertion attempt", matchOnDescription: true });
           if (!selectedStage || viewer.disposed) return;
-          if (selectedStage.stage) {
+          if (selectedStage.analyze) {
+            const kdb = file.fsPath === viewer.uri.fsPath
+              ? viewer.kdb?.kind === "kdb" ? viewer.kdb.path : viewer.document.savedKdb
+              : undefined;
+            const simulation = kdb?.endsWith(".daidir") ? kdb.slice(0, -".daidir".length) :
+              (await vscode.window.showOpenDialog({ title: "Select the VCS executable for this FSDB", canSelectMany: false }))?.[0]?.fsPath;
+            if (!simulation || viewer.disposed) return;
+            const verdiHome = vscode.workspace.getConfiguration("waveWorkbench", file).get<string>("verdiHome");
+            const attempt = event;
+            const analysis = await vscode.window.withProgress({
+              location: vscode.ProgressLocation.Notification, title: "Collecting Verdi assertion analysis", cancellable: true,
+            }, async (_, token) => {
+              const cancel = token.onCancellationRequested(() => controller.abort());
+              try {
+                return await collectRecordedVerdiAssertion(file.fsPath, simulation, attempt,
+                  createVerificationBackend, controller.signal, verdiHome || undefined);
+              } finally {
+                cancel.dispose();
+              }
+            });
+            const document = await vscode.workspace.openTextDocument(analysis.report);
+            await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+            const native = analysis.verdiAssertionAnalysis;
+            if (native.status === "collected")
+              await vscode.commands.executeCommand("waveWorkbench.assertionOperations", document.uri);
+            else void vscode.window.showWarningMessage(("error" in native ? native.error : native.exit?.error) ??
+              "Verdi did not return assertion annotations. Open the run log from the report.");
+            return;
+          }
+          if (selectedStage.stage && stageEvidence) {
             const stage = selectedStage.stage;
             const physical = BigInt(stage.tickFs);
             const scale = femtosecondsPerTick(viewer.meta.scale);

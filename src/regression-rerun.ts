@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { copyFile, cp, mkdir, mkdtemp, open, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { isWaveform } from "./backend-selection";
 import { readWaveProject, saveWaveProject } from "./project";
@@ -88,6 +89,48 @@ async function runCommand(command: Command, cwd: string, logfile: string, operat
   } finally {
     await Promise.all([log.close(), stderr?.close()]);
   }
+}
+
+export async function collectRecordedVerdiAssertion(
+  waveform: string, simulation: string, event: VerificationEvent, backend: VerificationBackend,
+  operation: AbortSignal, verdiHome?: string,
+) {
+  const timing = event.nativeTime;
+  if (!/\.fsdb$/i.test(waveform) || event.kind !== "assertion" || timing?.end === undefined)
+    throw Error("Select a completed FSDB assertion attempt.");
+  const physical = (tick: string, scale: string) => BigInt(tick) * BigInt(scale);
+  const startFs = physical(timing.start, timing.scaleFs);
+  const endFs = physical(timing.end, timing.scaleFs);
+  const recording = await readVerificationEvents(waveform, { kind: "assertion", backend,
+    assertionQuery: { path: event.path, startFs: String(startFs) } }, operation);
+  const matches = recording.events.filter(candidate => {
+    const time = candidate.nativeTime;
+    return candidate.path === event.path && time?.end !== undefined &&
+      physical(time.start, time.scaleFs) === startFs && physical(time.end, time.scaleFs) === endFs;
+  });
+  if (recording.truncated || recording.invalid || recording.coverage?.complete !== true)
+    throw Error("The FSDB reader could not verify the selected attempt.");
+  if (matches.length !== 1 || matches[0].nativeStatus !== event.nativeStatus)
+    throw Error("Verdi Analyzer needs one uniquely identified FSDB attempt at the selected interval.");
+  const design = await findVcsKdb(simulation);
+  if (!design || !(await stat(simulation)).isFile())
+    throw Error("Select the VCS executable and its matching KDB.");
+  const view = await readRegressionWaveView(waveform, backend, operation);
+  if (!view) throw Error("Could not initialize a view for the assertion FSDB.");
+  operation.throwIfAborted();
+  const output = await mkdtemp(resolve(tmpdir(), "wave-workbench-assertion-"));
+  const report = resolve(output, "result.json");
+  const waveProject = resolve(output, "collected.waveproj");
+  const native = matches[0].nativeTime!;
+  const verdiAssertionAnalysis = await collectVerdiAssertionAnalysis(output, simulation, waveform, event.path, native,
+    (command, directory, log) => runCommand(command, directory, log,
+      AbortSignal.any([operation, AbortSignal.timeout(60000)])), verdiHome);
+  operation.throwIfAborted();
+  if (verdiAssertionAnalysis.status === "collected") await saveWaveProject(waveProject, waveform, view, design);
+  await writeFile(report, JSON.stringify({
+    waveform, waveProject, verdiAssertionAnalysis,
+  }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  return { report, verdiAssertionAnalysis };
 }
 
 export async function rerunVerificationRegression(

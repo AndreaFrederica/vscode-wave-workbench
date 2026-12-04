@@ -11156,6 +11156,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建、类型检查和空白检查通过。启用真实 VCS VPI 与 Verdi FSDB 断言夹具，Node 362 项通过、0 项失败、736 项按夹具配置跳过。
 - [ ] **原生 FSDB 边界。** 局部值与 sequence 注解来自单次 Verdi Analyzer 导出，FSDB/NPI attempt 读取接口可见字段仍为路径、状态和时间。
 
+### 长期对齐批次 1326
+
+- [x] **从 FSDB attempt 直接启动 Analyzer。** Assertion Attempts 添加 `Open Verdi Assertion Analyzer…`。复查所选 attempt 的实例、物理起止时间和原生状态，确认唯一后使用该录波对应的 VCS 可执行文件和 KDB 启动原生分析。生成的报告和波形工程复用原生注解浏览器。支持取消。
+- [x] **真实 VCS、Verdi 和桌面对照。** 打开已有 VCS 录波和 KDB 后，在 VS Code 选择 `top.stage_check` 的第二次失败。原生 Verdi 直接生成 3–7 ns 的新报告，选择 `s_transaction` 后游标到达 7 ns。定向测试覆盖区间重复、原生状态变化和录波未完成。证据见 `/tmp/ww-direct-assertion-1326.3bZY00` 的 `desktop-direct-evidence.json`、`direct-picked.png` 和 `regression.log`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。启用真实 VCS 和 Verdi 断言夹具后，Node 363 项通过、0 项失败、736 项按夹具配置跳过。
+- [ ] **运行边界。** 本机已验收 VCS FSDB、对应的 VCS 可执行文件和 KDB，以及 Verdi T-2022.06-SP2。其他仿真器录波仍待验证。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
