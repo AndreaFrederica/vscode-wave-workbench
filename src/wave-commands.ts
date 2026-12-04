@@ -89,7 +89,7 @@ import { basename, dirname, resolve } from "node:path";
 import { resolveBoundSource } from "./rtl-project-binding";
 import { readSimulationFilelist } from "./vide-project-config";
 import { readAdjacentTraceBuildManifest, readTraceBuildManifest } from "./rtl-build-verification";
-import { assertFsdbRecordingIdentity } from "./fsdb-recording";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording } from "./fsdb-recording";
 
 import type { GetViewer, ReportError } from "./wave-extension-types";
 import type { Viewer } from "./viewer";
@@ -554,7 +554,7 @@ export function registerWaveCommands(
     ));
     let details = recording;
     let current = selected;
-    const syncRecording = transactionRecording(recording.filename);
+    const syncRecording = transactionRecording(recording.filename, recordingIdentity);
     while (current.nativeTransaction && !viewer.disposed) {
       const { id, stream, label: title, attributes, callStacks } = current.nativeTransaction;
       selectTransaction(transactionSelections, syncRecording, id);
@@ -1111,15 +1111,17 @@ export function registerWaveCommands(
     const partial = recording.truncated || recording.invalid > 0 ||
       recording.coverage?.finalized === false || (recording.coverage?.unaligned ?? 0) > 0;
     const filename = recording.filename;
+    const identity = recording.coverage && "recordingIdentity" in recording.coverage
+      ? recording.coverage.recordingIdentity : undefined;
     const saved = !scope && trackLayout(viewer, filename);
     const existing = saved && [...(transactionTabs.get(viewer) ?? [])].find(tab =>
       tab.restoreTracks && resolve(tab.filename) === resolve(filename) &&
-      tab.recording === transactionRecording(filename));
+      tab.recording === transactionRecording(filename, identity));
     if (existing && id === undefined) {
       existing.reveal();
       return;
     }
-    const tab = transactionTimeline(viewer, filename, scope, partial)
+    const tab = transactionTimeline(viewer, filename, scope, partial, identity)
       .show(recording.events, column, id, undefined, markInitialSelection);
     if (saved && tab.restoreTracks) {
       void tab.restoreTracks(saved, new AbortController().signal).catch(error => {
@@ -1128,11 +1130,16 @@ export function registerWaveCommands(
     }
   }
 
-  function transactionTimeline(viewer: Viewer, filename: string, scope?: TransactionScope, partial = false) {
+  function transactionTimeline(viewer: Viewer, filename: string, scope?: TransactionScope, partial = false,
+    recordingIdentity?: string,
+  ) {
     const { scale, axis, start, end } = viewer.meta;
     const open = transactionTabs.get(viewer) ?? new Set<TransactionTimelineTab>();
     transactionTabs.set(viewer, open);
-    const version = transactionRecording(filename);
+    const statVersion = transactionRecording(filename);
+    const version = transactionRecording(filename, recordingIdentity);
+    const readTimelineEvents = (options: Parameters<typeof readVerificationEvents>[1], signal: AbortSignal) =>
+      readVerificationEvents(filename, { ...options, recordingIdentity }, signal);
     const scopeKey = (item?: TransactionScope) =>
       JSON.stringify([item?.stream, item?.start, item?.end, scale]);
     let clock: TransactionTimelineClock | undefined;
@@ -1155,7 +1162,8 @@ export function registerWaveCommands(
           listeners.add(change);
           return { dispose() { listeners.delete(change); } };
         },
-        apply(change) {
+        async apply(change) {
+          await assertFsdbRecordingIdentity(filename, recordingIdentity);
           if (viewer.disposed || viewer.meta.scale !== scale)
             return Promise.reject(Error("The synchronized waveform is unavailable."));
           const args = "cursor" in change ? { action: "cursor", tick: change.cursor }
@@ -1165,7 +1173,7 @@ export function registerWaveCommands(
         ...(partial || scope?.start !== undefined ? {
           async readWindow(range, signal) {
             const operation = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
-            const result = await readVerificationEvents(filename, {
+            const result = await readTimelineEvents({
               backend: createVerificationBackend,
               kind: "transaction",
               scale,
@@ -1173,7 +1181,7 @@ export function registerWaveCommands(
             }, operation);
             let overview;
             if (result.truncated) {
-              const density = await readVerificationEvents(filename, {
+              const density = await readTimelineEvents({
                 backend: createVerificationBackend,
                 kind: "transaction",
                 scale,
@@ -1193,7 +1201,7 @@ export function registerWaveCommands(
             };
           },
           async readPage(range, offset, limit, signal) {
-            const result = await readVerificationEvents(filename, {
+            const result = await readTimelineEvents({
               backend: createVerificationBackend,
               kind: "transaction",
               scale,
@@ -1224,7 +1232,7 @@ export function registerWaveCommands(
       };
     }
     async function keys(orderKey: string, signal: AbortSignal, query?: TransactionScope) {
-      const result = await readVerificationEvents(filename, {
+      const result = await readTimelineEvents({
         backend: createVerificationBackend, kind: "transaction", scale,
         transactionQuery: { ...query, orderKey },
       }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
@@ -1239,13 +1247,13 @@ export function registerWaveCommands(
     function assertCurrent() {
       if (viewer.disposed || viewer.meta.scale !== scale)
         throw Error("The synchronized waveform is unavailable.");
-      if (transactionRecording(filename) !== version)
+      if (transactionRecording(filename) !== statVersion)
         throw Error("The FSDB recording changed. Reopen the timeline.");
     }
     async function readTransactionCatalog(signal?: AbortSignal) {
       assertCurrent();
       const timeout = AbortSignal.timeout(30000);
-      const catalog = await readVerificationEvents(filename, {
+      const catalog = await readTimelineEvents({
         backend: createVerificationBackend, kind: "transaction",
         transactionQuery: { streamsOnly: true },
       }, signal ? AbortSignal.any([signal, timeout]) : timeout);
@@ -1277,7 +1285,7 @@ export function registerWaveCommands(
     const ordering: TransactionTimelineOrdering = {
       keys: (orderKey, signal) => keys(orderKey, signal, scope),
       async details(ids, signal) {
-        const result = await readVerificationEvents(filename, {
+        const result = await readTimelineEvents({
           backend: createVerificationBackend, kind: "transaction", scale,
           limit: ids.length, transactionQuery: { ids },
         }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
@@ -1404,9 +1412,9 @@ export function registerWaveCommands(
       markInitialSelection = false,
     ) {
       return showTransactionTimeline(vscode, filename, events, transactionSelections,
-        id => openTransactionRelations(viewer, filename, id),
+        id => openTransactionRelations(viewer, filename, id, recordingIdentity),
         async (id, signal) => {
-          const result = await readVerificationEvents(filename, {
+          const result = await readTimelineEvents({
             backend: createVerificationBackend, kind: "transaction", scale,
             transactionQuery: { id },
           }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
@@ -1416,6 +1424,7 @@ export function registerWaveCommands(
         newMark(), id, virtual?.partial ?? partial, virtual?.clock ?? clock,
         virtual ? { ...ordering, keys: (key, signal) => keys(key, signal) } : ordering, {
         open,
+        recordingIdentity,
         scope: virtual ? virtualStreamScope(virtual.stream.definition.name) : scopeKey(scope),
         stream: virtual ? undefined : scope?.stream,
         nativeScope: scope,
@@ -1486,7 +1495,7 @@ export function registerWaveCommands(
           const links: ReturnType<typeof transactionLinkIndex> = new Map();
           const attempted = new Set<string>();
           let incomplete = false;
-          const read = (ids: string[]) => readVerificationEvents(filename, {
+          const read = (ids: string[]) => readTimelineEvents({
             backend: createVerificationBackend, kind: "transaction", scale,
             limit: ids.length, transactionQuery: ids.length === 1 ? { id: ids[0] } : { ids },
           }, operation);
@@ -1604,7 +1613,7 @@ export function registerWaveCommands(
                   ref[0] === kind && ref[1] === name && ref[2] === undefined)) label = name;
               } else {
                 reader = kind === "virtual" ? (await prepare(definition, signal, false)).clock :
-                  transactionTimeline(viewer, filename, { stream: name }, true).clock;
+                  transactionTimeline(viewer, filename, { stream: name }, true, recordingIdentity).clock;
               }
               if (!reader?.readWindow) throw Error("Stream is unavailable in this recording.");
               sources.push({
@@ -1674,7 +1683,7 @@ export function registerWaveCommands(
               existing.reveal();
               continue;
             }
-            const result = await readVerificationEvents(filename, {
+            const result = await readTimelineEvents({
               backend: createVerificationBackend, kind: "transaction", scale, transactionQuery: next,
             }, AbortSignal.timeout(30000));
             assertCurrent();
@@ -1739,18 +1748,21 @@ export function registerWaveCommands(
       const filename = layout.recording ?? viewer.uri.fsPath;
       layoutFiles.add(resolve(filename));
       try {
-        const version = transactionRecording(filename);
+        const snapshot = await inspectFsdbRecording(filename);
+        const identity = snapshot?.segmented ? snapshot.identity : undefined;
+        const statVersion = transactionRecording(filename);
+        const version = transactionRecording(filename, identity);
         let tab = [...(transactionTabs.get(viewer) ?? [])].find(item => item.restoreTracks &&
           resolve(item.filename) === resolve(filename) && item.recording === version);
         if (!tab) {
           const result = await readVerificationEvents(filename, {
-            backend: createVerificationBackend, kind: "transaction", scale: viewer.meta.scale,
+            backend: createVerificationBackend, kind: "transaction", scale: viewer.meta.scale, recordingIdentity: identity,
           }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
           if (viewer.disposed || signal.aborted) return;
-          if (transactionRecording(filename) !== version) throw Error("The FSDB recording changed.");
+          if (transactionRecording(filename) !== statVersion) throw Error("The FSDB recording changed.");
           const partial = result.truncated || result.invalid > 0 || result.coverage?.finalized === false ||
             (result.coverage?.unaligned ?? 0) > 0;
-          tab = transactionTimeline(viewer, filename, undefined, partial)
+          tab = transactionTimeline(viewer, filename, undefined, partial, identity)
             .show(result.events, viewer.panel.viewColumn === vscode.ViewColumn.One ?
               vscode.ViewColumn.Two : undefined);
         }
@@ -1780,7 +1792,9 @@ export function registerWaveCommands(
   ) {
     const filename = definition.recording ?? viewer.uri.fsPath;
     if (!isFsdb(filename)) throw Error("Select an FSDB transaction recording.");
-    const version = transactionRecording(filename);
+    const snapshot = await inspectFsdbRecording(filename);
+    const identity = snapshot?.segmented ? snapshot.identity : undefined;
+    const version = transactionRecording(filename, identity);
     const existing = () => [...(transactionTabs.get(viewer) ?? [])].find(tab =>
       tab.recording === version && tab.virtual === definition.name);
     const open = existing();
@@ -1788,7 +1802,7 @@ export function registerWaveCommands(
       open.reveal();
       return;
     }
-    const timeline = transactionTimeline(viewer, filename);
+    const timeline = transactionTimeline(viewer, filename, undefined, false, identity);
     const result = await timeline.prepare(definition, signal);
     if (signal.aborted || viewer.disposed || !viewer.document.virtualStreams?.includes(definition)) return;
     const alreadyOpen = existing();
@@ -3754,8 +3768,8 @@ export function registerWaveCommands(
       let matchingRow: number | undefined;
       let uncomparedPage: number | undefined;
       const recordingKeys = (comparison: NonNullable<typeof result>) => ({
-        reference: transactionRecording(comparison.reference.path),
-        candidate: transactionRecording(comparison.candidate.path),
+        reference: transactionRecording(comparison.reference.path, comparison.recordingIdentities?.reference),
+        candidate: transactionRecording(comparison.candidate.path, comparison.recordingIdentities?.candidate),
       });
       let recordings = result && recordingKeys(result);
       const render = () => {

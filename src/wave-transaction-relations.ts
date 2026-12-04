@@ -219,10 +219,11 @@ export async function showTransactionRelations(
   expectedIdentity?: string,
 ) {
   const origin = Symbol();
-  const recording = transactionRecording(file);
-  const identity = (await inspectFsdbRecording(file))?.identity;
+  const snapshot = await inspectFsdbRecording(file);
+  const identity = snapshot?.identity;
   if (expectedIdentity !== undefined && identity !== expectedIdentity)
     throw Error("The FSDB changed. Reopen the relationship navigator to read the new recording.");
+  const recording = transactionRecording(file, snapshot?.segmented ? identity : undefined);
   const records = new Map<string, Transaction>();
   const edges = new Map<string, Link[]>();
   const unavailable = new Set<string>();
@@ -512,6 +513,7 @@ export async function showTransactionRelations(
     const { action, id, index } = message;
     busy = true;
     try {
+      await assertFsdbRecordingIdentity(file, identity);
       if (action === "synchronize") {
         options.synchronize = message.enabled === true;
         if (!options.synchronize) pendingSelection = undefined;

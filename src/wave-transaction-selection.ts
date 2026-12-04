@@ -135,7 +135,8 @@ export type TransactionSelection = {
 };
 export type TransactionSelectionChannel = EventEmitter<TransactionSelection>;
 
-export function transactionRecording(file: string) {
+export function transactionRecording(file: string, identity?: string) {
+  if (identity) return `virtual:${identity}`;
   const version = statSync(file, { bigint: true, throwIfNoEntry: false });
   return version && version.ino !== 0n
     ? [version.dev, version.ino, version.size, version.mtimeNs].join("/")

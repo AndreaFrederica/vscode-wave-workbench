@@ -9,6 +9,7 @@ import type { VerificationEvent } from "./verification-events";
 import { parseWaveTick } from "./shared/wave-tick";
 import { femtosecondsPerTick } from "./wave-time";
 import { validTransactionId } from "./verification-segmented-transactions";
+import { assertFsdbRecordingIdentity } from "./fsdb-recording";
 import type {
   TransactionHierarchyMode, TransactionRowMode, TransactionScope, TransactionTrackColor, TransactionTrackConditions, TransactionTrackLayout,
   TransactionTrackRef, TransactionTrackText,
@@ -190,6 +191,7 @@ export type TransactionTimelineTab = {
 };
 type TransactionTimelineTabs = {
   open: Set<TransactionTimelineTab>;
+  recordingIdentity?: string;
   scope: string;
   stream?: string;
   column?: vscode.ViewColumn;
@@ -794,12 +796,10 @@ export function showTransactionTimeline(
     }));
     if (!missing.length) return;
     try {
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       const details = await ordering.details(missing, operation.signal);
       if (operation.signal.aborted) return;
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       for (const event of details)
         if (event.nativeTransaction) sortedDetails.set(event.nativeTransaction.id, event);
       updateMarks();
@@ -828,12 +828,10 @@ export function showTransactionTimeline(
     orderStatus = "Sorting recording…";
     render();
     try {
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       const result = await ordering.keys(currentSort.column, operation.signal);
       if (operation.signal.aborted) return;
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       applyRecordingOrder(orderTransactionKeys(result.keys, currentSort.descending), result.partial);
       orderStatus = ids.length + (result.partial ? " records sorted · partial coverage" : " records sorted");
       await receiveSortedPage();
@@ -971,7 +969,15 @@ export function showTransactionTimeline(
     }
   }
   const origin = Symbol();
-  const recording = transactionRecording(file);
+  const statVersion = transactionRecording(file);
+  const recording = transactionRecording(file, tabs?.recordingIdentity);
+  const assertRecordingStat = () => {
+    if (transactionRecording(file) !== statVersion) throw Error("The FSDB recording changed. Reopen the timeline.");
+  };
+  const verifyRecording = async () => {
+    assertRecordingStat();
+    await assertFsdbRecordingIdentity(file, tabs?.recordingIdentity);
+  };
   const lifetime = new AbortController();
   const resource = code.Uri.file(file);
   let sessionFullStreamNames: boolean | undefined;
@@ -1090,8 +1096,7 @@ export function showTransactionTimeline(
     if (!readers.length) return;
     async function readTrack(track: TransactionTrack) {
       try {
-        if (transactionRecording(file) !== recording)
-          throw Error("The FSDB recording changed. Reopen the timeline.");
+        await verifyRecording();
         const read = track.filter?.clock.readWindow ?? track.readWindow;
         const result = read ? await read(range, operation.signal) : {
           events: events.filter(event => {
@@ -1122,8 +1127,7 @@ export function showTransactionTimeline(
           }
           colorStatus = " · " + claimed.size + " colored" + (incomplete ? " (partial coverage)" : "");
         }
-        if (transactionRecording(file) !== recording)
-          throw Error("The FSDB recording changed. Reopen the timeline.");
+        await verifyRecording();
         if (drawn.bins) {
           const total = drawn.bins.reduce((sum, bin) => sum + bin.count, 0);
           setTrack(track, {
@@ -1217,12 +1221,12 @@ export function showTransactionTimeline(
 
   function assertTrackRecording(signal: AbortSignal) {
     signal.throwIfAborted();
-    if (transactionRecording(file) !== recording)
-      throw Error("The FSDB recording changed. Reopen the timeline.");
+    assertRecordingStat();
   }
 
   async function resolveTrackCondition(track: TransactionTrack, expression: string, signal: AbortSignal) {
     assertTrackRecording(signal);
+    await verifyRecording();
     if (track.source) {
       if (!track.source.filter) throw Error("Stream timing is unavailable for " + track.source.label + ".");
       return track.source.filter([expression], signal);
@@ -2014,8 +2018,7 @@ export function showTransactionTimeline(
     if (!ordering || !partial || recordingOrder || (globalSort && sort)) return;
     const result = await ordering.keys("start", signal);
     signal.throwIfAborted();
-    if (transactionRecording(file) !== recording)
-      throw Error("The FSDB recording changed. Reopen the timeline.");
+    await verifyRecording();
     if (recordingOrder || (globalSort && sort)) return;
     defaultRecordingOrder = { ids: orderTransactionKeys(result.keys, false), partial: result.partial };
     applyRecordingOrder(defaultRecordingOrder.ids, defaultRecordingOrder.partial);
@@ -2028,8 +2031,7 @@ export function showTransactionTimeline(
     lookupStatus = "Locating transaction…";
     render();
     try {
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       if (target !== "marker") await ensureRecordingOrder(operation.signal);
       operation.signal.throwIfAborted();
       const last = target === "last";
@@ -2044,8 +2046,7 @@ export function showTransactionTimeline(
       const event = id === undefined ? undefined :
         recordFor(id) ?? (outside?.nativeTransaction?.id === id ? outside : await readSelected(id, operation.signal));
       if (operation.signal.aborted) return;
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       const incomplete = recordingOrder ? sortedPartial : partial;
       lookupStatus = (event?.nativeTransaction ? "Selected #" + event.nativeTransaction.id :
         "No transaction available.") + (target !== "marker" && incomplete ? " · partial coverage" : "");
@@ -2081,18 +2082,16 @@ export function showTransactionTimeline(
       let matches: string[];
       let incomplete = false;
       if (mode === "expression") {
-        const result = await matchExpressions([query], keys, operation, () => {
-          if (transactionRecording(file) !== recording)
-            throw Error("The FSDB recording changed. Reopen the timeline.");
-        });
+        await verifyRecording();
+        const result = await matchExpressions([query], keys, operation, assertRecordingStat);
+        await verifyRecording();
         matches = result.ids;
         incomplete = result.partial;
       } else {
         const column = mode === "contains" || mode === "equals" ? attributePrefix + name.trim() : mode;
         const result = await keys(column, operation);
         operation.throwIfAborted();
-        if (transactionRecording(file) !== recording)
-          throw Error("The FSDB recording changed. Reopen the timeline.");
+        await verifyRecording();
         incomplete = result.partial;
         const needle = query.toLowerCase();
         const number = mode === "equals" ? searchNumber(query) : undefined;
@@ -2147,8 +2146,7 @@ export function showTransactionTimeline(
         placeHolder: "Choose attributes to match",
       });
       if (!picked?.length || lifetime.signal.aborted) return;
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       const value = picked.map(item => item.clause).join(" && ");
       compileTransactionCondition(value);
       cancelSearch();
@@ -2210,8 +2208,7 @@ export function showTransactionTimeline(
       throw error;
     }
     if (operation.aborted || !event?.nativeTransaction) return false;
-    if (transactionRecording(file) !== recording)
-      throw Error("The FSDB recording changed. Reopen the timeline.");
+    await verifyRecording();
     lookup = query;
     lookupStatus = status;
     revealTrackRecord(event);
@@ -2264,7 +2261,7 @@ export function showTransactionTimeline(
         const page = ids.slice(offset, offset + pageSize);
         const details = await ordering.details(page, signal);
         signal.throwIfAborted();
-        if (transactionRecording(file) !== recording) throw Error("The FSDB recording changed. Reopen the timeline.");
+        await verifyRecording();
         const byId = new Map(details.map(event => [event.nativeTransaction?.id, event]));
         const choices: (vscode.QuickPickItem & { id?: string; offset?: number })[] = [];
         if (offset > 0) choices.push({ label: "Previous page", offset: offset - pageSize });
@@ -2305,7 +2302,7 @@ export function showTransactionTimeline(
         render();
         const sha256 = await waveformHash(file);
         signal.throwIfAborted();
-        if (transactionRecording(file) !== recording) throw Error("The FSDB recording changed. Reopen the timeline.");
+        await verifyRecording();
         await tabs.createVirtualStream({ name, expressions: [], selectedResults: { ids: [...selectedIds], sha256, partial } },
           panel.viewColumn, signal);
         lookupStatus = "Created " + name;
@@ -2335,8 +2332,7 @@ export function showTransactionTimeline(
     try {
       if (!query || ((mode === "contains" || mode === "equals") && !name.trim()))
         throw Error("Enter a search value and any required attribute name.");
-      if (transactionRecording(file) !== recording)
-        throw Error("The FSDB recording changed. Reopen the timeline.");
+      await verifyRecording();
       if (search.mode === "expression") search.value = bindSelectedExpression(value);
       let suffix = "";
       if (search.mode === "id" || search.mode === "start") {
@@ -2573,12 +2569,10 @@ export function showTransactionTimeline(
     let offset = 0;
     try {
       while (!operation.signal.aborted) {
-        if (transactionRecording(file) !== recording)
-          throw Error("The FSDB recording changed. Reopen the timeline.");
+        await verifyRecording();
         const result = await readPage({ start: bin.start, end: bin.end }, offset, pageSize, operation.signal);
         if (operation.signal.aborted) return;
-        if (transactionRecording(file) !== recording)
-          throw Error("The FSDB recording changed. Reopen the timeline.");
+        await verifyRecording();
         const choices: (vscode.QuickPickItem & { offset?: number; event?: VerificationEvent; go?: true })[] = [
           { label: "Go to record number…", go: true },
         ];
@@ -2984,6 +2978,12 @@ export function showTransactionTimeline(
     origin,
     async (id) => {
       if (!synchronize || id === selected) return;
+      try {
+        await verifyRecording();
+      } catch (error) {
+        report(error);
+        return;
+      }
       request?.abort();
       outside = undefined;
       outsideMessage = "";
@@ -3001,12 +3001,10 @@ export function showTransactionTimeline(
       outsideMessage = "Loading transaction #" + id + "…";
       render();
       try {
-        if (transactionRecording(file) !== recording)
-          throw Error("Recording has changed.");
+        await verifyRecording();
         const result = await readSelected(id, controller.signal);
         if (controller.signal.aborted) return;
-        if (transactionRecording(file) !== recording)
-          throw Error("Recording has changed.");
+        await verifyRecording();
         outside = result?.nativeTransaction?.id === id ? result : undefined;
         outsideMessage = outside
           ? "Selected outside timeline"
@@ -3258,6 +3256,12 @@ export function showTransactionTimeline(
         (action === "select" || action === "relations") &&
         (recordFor(id) || outside?.nativeTransaction?.id === id)
       ) {
+        try {
+          await verifyRecording();
+        } catch (error) {
+          report(error);
+          return;
+        }
         request?.abort();
         selected = id;
         if (recordFor(id)) {
