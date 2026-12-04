@@ -11752,6 +11752,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** TypeScript 类型检查和构建通过，集中 Node 回归保持通过。
 - [ ] **剩余范围。** `User Types Only` 仍依据可记录的类型和覆盖字段判定，Verdi 从模拟器注册来源区分用户类与库类的规则、类浏览器来源和原版窗格布局仍需真实桌面对照。
 
+### 长期对齐批次 1408
+
+- [x] **Factory 类声明入口。** FSDB Factory 事务详情新增 `Show Original Type declaration` 和 `Show Override Type declaration`，复用调用栈、绑定源码和编译指纹校验后打开对应类声明。
+- [x] **验证。** TypeScript 类型检查和构建通过，现有全量 Node 回归保持通过。
+- [ ] **剩余范围。** 日志快照缺少原生调用栈时只能显示类型和录波创建关系，Factory 类浏览器交互及跨仿真器源码来源仍需真实桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

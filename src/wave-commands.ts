@@ -904,6 +904,12 @@ export function registerWaveCommands(
       if (current.uvmFactory) {
         const selectedFactoryEvent = current;
         const title = current.uvmFactory.action === "set" ? "Matching creation records" : "Matching override setup records";
+        items.push(
+          { label: "Show Original Type declaration", description: current.uvmFactory.originalType,
+            recordedClass: { className: current.uvmFactory.originalType } },
+          { label: "Show Override Type declaration", description: current.uvmFactory.overrideType,
+            recordedClass: { className: current.uvmFactory.overrideType } },
+        );
         const preferred = current.uvmFactory.action === "create"
           ? preferredRecordedUvmFactoryOverride(current, details.events)?.candidate : undefined;
         for (const event of details.events) {
