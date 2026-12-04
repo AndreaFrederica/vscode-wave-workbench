@@ -4316,7 +4316,8 @@ test("nCompare retains the comparison cursors when clock gates reopen at differe
     const rows = ["$timescale 100ps $end", "$scope module tb $end",
       "$var wire 1 c clk $end", "$var wire 1 e early $end", "$var wire 1 g gate $end",
       "$var wire 1 p held $end", "$var wire 1 r recovers $end", "$var wire 1 f fresh $end",
-      "$upscope $end", "$enddefinitions $end", "#0", "0c", "1e", "1g", "0p", "0r", "0f"];
+      "$var wire 1 u reopened_pulse $end", "$var wire 1 v terminal_pulse $end",
+      "$upscope $end", "$enddefinitions $end", "#0", "0c", "1e", "1g", "0p", "0r", "0f", "0u", "0v"];
     for (let tick = 10; tick <= 140; tick += 10) {
       rows.push("#" + tick, tick % 20 === 10 ? "1c" : "0c");
       if (tick === 30) rows.push("0e", "0g");
@@ -4324,6 +4325,8 @@ test("nCompare retains the comparison cursors when clock gates reopen at differe
       if (tick === opens) rows.push("1g");
       if (changed && tick === 10) rows.push("1p", "1r");
       if (changed && tick === 130) rows.push("0r", "1f");
+      if (changed && tick === 110) rows.push("1u", "0u");
+      if (changed && tick === 130) rows.push("1v", "0v");
     }
     return rows.join("\n") + "\n";
   };
@@ -4336,12 +4339,14 @@ test("nCompare retains the comparison cursors when clock gates reopen at differe
     () => ({ get: () => undefined }), () => {},
   );
   const rule = path.join(directory, "compare.ncr");
-  const compare = async (golden, secondary, selection) => {
+  const compare = async (golden, secondary, selection, ordered = false) => {
     await writeFile(rule, [
-      "cmpOpenFsdb reference.vcd candidate.vcd", `cmpSetCmpOption -time ${selection} -glitch F`,
+      "cmpOpenFsdb reference.vcd candidate.vcd", `cmpSetCmpOption -time ${selection} -glitch ${ordered ? "T" : "F"}`,
       `cmpSetCmpTrigger GOLDEN -clock G: tb.clk -setup 0ns -hold 100ps -when G: {"tb.${golden}"}`,
       `cmpSetCmpTrigger SECONDARY -clock S: tb.clk -setup 0ns -hold 100ps -when S: {"tb.${secondary}"}`,
-      "cmpSetSignalPair tb.held", "cmpSetSignalPair tb.recovers", "cmpSetSignalPair tb.fresh", "cmpCompare", "",
+      "cmpSetSignalPair tb.held", "cmpSetSignalPair tb.recovers", "cmpSetSignalPair tb.fresh",
+      ...(ordered ? ["cmpSetSignalPair tb.reopened_pulse", "cmpSetSignalPair tb.terminal_pulse"] : []),
+      "cmpCompare", "",
     ].join("\n"));
     const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
     assert.equal(result.complete, true);
@@ -4383,6 +4388,19 @@ test("nCompare retains the comparison cursors when clock gates reopen at differe
     assert.deepEqual(result.conditionExhaustions.filter(row => row.pair === held).map(row =>
       [row.window, row.side, row.startFs, row.endFs]),
     exhaustion ? [[window, side, fs(from), fs(to)]] : []);
+  }
+  for (const [secondary, selection, reopeningClose, terminalClose, window] of [
+    ["early", "(0ns,13ns)", 91, 111, 0],
+    ["gate", "(0ns,8.9ns) (8.9ns,13ns)", 111, 130, 1],
+  ]) {
+    const result = await compare("gate", secondary, selection, true);
+    const pulses = result.differences.filter(row => result.pairs[row.pair].reference.endsWith("_pulse"));
+    assert.deepEqual(pulses.map(row => [
+      row.window, row.startFs, row.endFsExclusive, row.referenceValue, row.candidateValue, row.orderedChanges,
+    ]), [
+      [window, fs(110), fs(reopeningClose), "0", "1", { reference: [], candidate: ["1", "0"] }],
+      [window, fs(130), fs(terminalClose), "0", "1", { reference: [], candidate: ["1", "0"] }],
+    ]);
   }
 });
 

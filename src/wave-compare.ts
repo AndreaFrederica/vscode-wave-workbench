@@ -2283,14 +2283,22 @@ async function heldValue(events: AsyncGenerator<TimedValue>) {
   }
 }
 
-async function* strobeOpeningValues(events: AsyncGenerator<TimedValue>, windows: TimeWindow[]) {
+async function* strobeOpeningValues(events: AsyncGenerator<TimedValue>, windows: TimeWindow[],
+  changesAtOpening?: Map<bigint, string[]>) {
   try {
     let next = await events.next();
     let value: string | undefined;
     for (const { start } of windows) {
       let opening: TimedValue | undefined;
       while (!next.done && next.value.time <= start) {
-        if (next.value.time === start) opening ??= next.value;
+        if (next.value.time === start) {
+          opening ??= next.value;
+          if (changesAtOpening && value !== undefined && next.value.value !== undefined && next.value.value !== value) {
+            const changes = changesAtOpening.get(start);
+            if (changes) changes.push(next.value.value);
+            else changesAtOpening.set(start, [next.value.value]);
+          }
+        }
         value = next.value.value;
         next = await events.next();
       }
@@ -7437,7 +7445,7 @@ async function* planWaveformGroup(
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
       const sharedIntervals = intersectWindows(left.intervals, right.intervals);
       // Synchronous enabled edges share the shorter of the two hold windows.
-      const unequalClockHold = nativePairLimit !== undefined && !orderedStrobes && offset === 0n &&
+      const unequalClockHold = nativePairLimit !== undefined && offset === 0n &&
         referenceScale === candidateScale && filteredSide === undefined && matchingPoints && sameEnabledPoints &&
         sharedIntervals.length > 0 && !samePositiveWindows &&
         rules.every(rule => "clock" in rule && BigInt(rule.setupFs ?? "0") === 0n &&
@@ -7456,11 +7464,11 @@ async function* planWaveformGroup(
         resumed: TimeWindow[];
         commonCloses: bigint[];
       } | undefined;
-      const stableClockHolds = nativePairLimit !== undefined && !orderedStrobes && offset === 0n &&
+      const alignedClockHolds = nativePairLimit !== undefined && offset === 0n &&
         referenceScale === candidateScale && filteredSide === undefined && matchingPoints &&
         rules.every(rule => "clock" in rule && BigInt(rule.setupFs ?? "0") === 0n &&
           BigInt(rule.holdFs ?? "0") > 0n && BigInt(rule.sampleFs ?? "0") === 0n);
-      if (stableClockHolds && conditions.every(gates => gates.length === 2 && gates[1].end === end) &&
+      if (alignedClockHolds && conditions.every(gates => gates.length === 2 && gates[1].end === end) &&
           conditions[0][0].end === conditions[1][0].end && conditions[0][1].start !== conditions[1][1].start &&
           "clock" in rules[0] && "clock" in rules[1]) {
         const [prefix] = sharedIntervals;
@@ -7493,7 +7501,7 @@ async function* planWaveformGroup(
           clippedClockExhaustion = strobeExhaustion(lateSide, late.at(-1)!, end);
         }
       }
-      if (stableClockHolds && !staggeredClockReopen && conditions.every(gates => gates.length > 0) && sharedIntervals.length === 1) {
+      if (alignedClockHolds && !staggeredClockReopen && conditions.every(gates => gates.length > 0) && sharedIntervals.length === 1) {
         const [aperture] = sharedIntervals;
         const close = conditions[0][0].end;
         const closedSide = conditions[0].length === 1 && conditions[1].length === 2 ? 0 :
@@ -7523,7 +7531,7 @@ async function* planWaveformGroup(
           }
         }
       }
-      if (stableClockHolds && singleEnable && "clock" in rules[0] && "clock" in rules[1]) {
+      if (alignedClockHolds && singleEnable && "clock" in rules[0] && "clock" in rules[1]) {
         const shorterSide = left.enabled.length < right.enabled.length ? 0 : 1;
         const shorter = shorterSide === 0 ? left : right;
         const longer = shorterSide === 0 ? right : left;
@@ -10637,9 +10645,12 @@ async function* planWaveformGroup(
           orderedComparison,
         );
         let left = referenceEvents;
+        const openingChanges = strobe?.retainedClockOpeningOnly && orderedStrobes
+          ? { reference: new Map<bigint, string[]>(), candidate: new Map<bigint, string[]>() }
+          : undefined;
         if (strobe?.retainedClockOpeningOnly && clockComparisonWindows) {
-          left = strobeOpeningValues(left, clockComparisonWindows);
-          right = strobeOpeningValues(right, clockComparisonWindows);
+          left = strobeOpeningValues(left, clockComparisonWindows, openingChanges?.reference);
+          right = strobeOpeningValues(right, clockComparisonWindows, openingChanges?.candidate);
         }
         if (candidateSeed && start !== windowStart) {
           // An out-of-recording seek in an unshifted nCompare window
@@ -10708,7 +10719,15 @@ async function* planWaveformGroup(
               }
               const difference = { pair, ...windowIdentity, ...row, ...(stableSharedAperture &&
                 row.startFs === row.candidateStartFs && { referenceSampleFs: row.startFs, candidateSampleFs: row.startFs,
-                  ...(apertureCycles?.has(row.startFs) && { cycle: apertureCycles.get(row.startFs) }) }) };
+                  ...(apertureCycles?.has(row.startFs) && { cycle: apertureCycles.get(row.startFs) }) }) } as ComparisonDifference;
+              if (openingChanges) {
+                const reference = openingChanges.reference.get(BigInt(row.startFs)) ?? [];
+                const candidate = openingChanges.candidate.get(BigInt(row.candidateStartFs)) ?? [];
+                if (reference.length || candidate.length) {
+                  difference.orderedChanges = { reference, candidate };
+                  difference.changeOrders = { reference: Number(reference.length > 0), candidate: Number(candidate.length > 0) };
+                }
+              }
               differences.push(difference);
               if (gapExhaustion && BigInt(row.startFs) === gapExhaustion.aperture.start &&
                   BigInt(row.endFsExclusive) === gapExhaustion.aperture.end) apertureRow = difference;
@@ -10729,11 +10748,15 @@ async function* planWaveformGroup(
             if (gapExhaustion && !truncated) {
               const { side, aperture, close, reopen, referenceHoldEnd } = gapExhaustion;
               const [referenceNext, candidateNext] = await Promise.all([
-                nextRecordedChange(reference, leftSignal, aperture.end - referenceScale, referenceScale, operation),
-                nextRecordedChange(candidate, rightSignal, aperture.end - candidateScale, candidateScale, operation),
+                nextRecordedChange(reference, leftSignal, aperture.end - referenceScale, referenceScale, operation, undefined, orderedStrobes),
+                nextRecordedChange(candidate, rightSignal, aperture.end - candidateScale, candidateScale, operation, undefined, orderedStrobes),
               ]);
               const held = apertureRow && referenceNext === undefined && candidateNext === undefined;
-              const anchor = (side === 1 ? candidateNext : referenceNext) ?? (held ? reopen : aperture.start);
+              const pendingCandidatePulse = side === 1 && orderedStrobes && candidateNext === undefined && !held
+                ? await nextRecordedChange(candidate, rightSignal, aperture.start, candidateScale, operation,
+                  aperture.end / candidateScale, true)
+                : undefined;
+              const anchor = (side === 1 ? candidateNext ?? pendingCandidatePulse : referenceNext) ?? (held ? reopen : aperture.start);
               if (apertureRow && referenceNext === undefined) {
                 const stop = held || side === 1 && candidateNext !== undefined && candidateNext > end ? close :
                   side === 0 && candidateNext !== undefined && candidateNext > end ? referenceHoldEnd : aperture.end;
@@ -10745,8 +10768,8 @@ async function* planWaveformGroup(
               const { prefix, prefixClose, lateSide, opening, resumed, commonCloses } = staggeredReopen;
               const stopTick = end / referenceScale;
               const [referenceNext, candidateNext] = apertureRow ? await Promise.all([
-                nextRecordedChange(reference, leftSignal, prefix.start, referenceScale, operation, stopTick),
-                nextRecordedChange(candidate, rightSignal, prefix.start, candidateScale, operation, stopTick),
+                nextRecordedChange(reference, leftSignal, prefix.start, referenceScale, operation, stopTick, orderedStrobes),
+                nextRecordedChange(candidate, rightSignal, prefix.start, candidateScale, operation, stopTick, orderedStrobes),
               ]) : [undefined, undefined];
               const heldPrefix = apertureRow !== undefined && referenceNext === undefined && candidateNext === undefined;
               if (apertureRow && heldPrefix) {
@@ -10756,14 +10779,16 @@ async function* planWaveformGroup(
               const samplesAt = lateSide === 1 ? [opening, ...resumed.map(window => window.start)] :
                 resumed.map(window => window.start);
               const ticks = samplesAt.map(time => time / referenceScale);
-              const samples = [sampledValues(reference, leftSignal, ticks, 0, ticks.length - 1, operation),
-                sampledValues(candidate, rightSignal, ticks, 0, ticks.length - 1, operation)];
+              const samples = [
+                sampledValues(reference, leftSignal, ticks, 0, ticks.length - 1, operation, false, orderedStrobes),
+                sampledValues(candidate, rightSignal, ticks, 0, ticks.length - 1, operation, false, orderedStrobes),
+              ];
               let previousMismatch: [string, string] | undefined;
               try {
                 for (const [index, from] of samplesAt.entries()) {
                   const [a, b] = await Promise.all(samples.map(sample => sample.next()));
-                  const referenceValue = a.value?.value;
-                  const candidateValue = b.value?.value;
+                  const referenceValue = a.value?.changes?.[0] ?? a.value?.value;
+                  const candidateValue = b.value?.changes?.[0] ?? b.value?.value;
                   if (referenceValue === undefined || candidateValue === undefined) {
                     issues.push({ pair, reason: "missingSample" });
                     break;
@@ -10771,6 +10796,8 @@ async function* planWaveformGroup(
                   const priorMismatch = previousMismatch;
                   previousMismatch = undefined;
                   if (sameValue(referenceValue, candidateValue, options)) continue;
+                  const returnsAtOpening = a.value?.value !== undefined && b.value?.value !== undefined &&
+                    sameValue(a.value.value, b.value.value, options);
                   let to: bigint;
                   if (lateSide === 1) {
                     // The candidate reopening can consume its first common edge.
@@ -10780,10 +10807,10 @@ async function* planWaveformGroup(
                       if (index !== 1) continue;
                       to = commonCloses.at(-1)!;
                     } else if (index === 0) {
-                      to = resumed[0].end;
+                      to = returnsAtOpening && resumed.length > 1 ? resumed[0].start : resumed[0].end;
                     } else {
                       if (index === 1 && priorMismatch || index === resumed.length) continue;
-                      to = index === 1 ? commonCloses[0] : resumed[index - 1].end;
+                      to = index === 1 && !returnsAtOpening ? commonCloses[0] : resumed[index - 1].end;
                     }
                   } else {
                     // A repeated mismatch consumes the next opening before
@@ -10793,10 +10820,16 @@ async function* planWaveformGroup(
                     to = resumed[index].end;
                   }
                   previousMismatch = [referenceValue, candidateValue];
+                  const orderedChanges = orderedStrobes ? {
+                    reference: a.value?.changes ?? [], candidate: b.value?.changes ?? [],
+                  } : undefined;
+                  const hasChanges = orderedChanges && (orderedChanges.reference.length > 0 || orderedChanges.candidate.length > 0);
                   differences.push({ pair, ...windowIdentity, startFs: String(from), endFsExclusive: String(to),
                     candidateStartFs: String(from), candidateEndFsExclusive: String(to),
                     referenceTick: String(ticks[index]), candidateTick: String(ticks[index]),
-                    referenceValue, candidateValue, ...(to < from && { nativeCode: 510 as const }) });
+                    referenceValue, candidateValue, ...(hasChanges && { orderedChanges,
+                      changeOrders: { reference: Number(orderedChanges.reference.length > 0), candidate: Number(orderedChanges.candidate.length > 0) } }),
+                    ...(to < from && { nativeCode: 510 as const }) });
                   if (differences.length > maxDifferences) {
                     differences.sort(compareDifferences);
                     differences.length = maxDifferences;
@@ -10812,15 +10845,20 @@ async function* planWaveformGroup(
             if (retainedTerminal && !truncated) {
               const sampleFs = retainedTerminal.sample ?? end;
               const tick = sampleFs / referenceScale;
-              const samples = [sampledValues(reference, leftSignal, [tick], 0, 0, operation, true),
-                sampledValues(candidate, rightSignal, [tick], 0, 0, operation, true)];
+              const samples = [sampledValues(reference, leftSignal, [tick], 0, 0, operation, true, orderedStrobes),
+                sampledValues(candidate, rightSignal, [tick], 0, 0, operation, true, orderedStrobes)];
               try {
                 const [a, b] = (await Promise.all(samples.map(sample => sample.next()))).map(item => item.value);
-                if (a?.value !== undefined && b?.value !== undefined && (a.changed || b.changed) && !sameValue(a.value, b.value, options)) {
+                const referenceValue = a?.changes?.[0] ?? a?.value;
+                const candidateValue = b?.changes?.[0] ?? b?.value;
+                if (referenceValue !== undefined && candidateValue !== undefined &&
+                    (a?.changed || b?.changed) && !sameValue(referenceValue, candidateValue, options)) {
                   if (differences.length >= maxDifferences) truncated = true;
                   else differences.push({ pair, ...windowIdentity, startFs: String(sampleFs), endFsExclusive: String(retainedTerminal.stop),
                     candidateStartFs: String(sampleFs), candidateEndFsExclusive: String(retainedTerminal.stop),
-                    referenceTick: String(tick), candidateTick: String(tick), referenceValue: a.value, candidateValue: b.value });
+                    referenceTick: String(tick), candidateTick: String(tick), referenceValue, candidateValue,
+                    ...(orderedStrobes && { orderedChanges: { reference: a?.changes ?? [], candidate: b?.changes ?? [] },
+                      changeOrders: { reference: Number(Boolean(a?.changes?.length)), candidate: Number(Boolean(b?.changes?.length)) } }) });
                 }
               } finally {
                 await Promise.all(samples.map(sample => sample.return(undefined)));

@@ -11129,6 +11129,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **原版和桌面对照。** 原有 81 条双选区规则从 60 条匹配提高到 81 条。新增 81 条规则覆盖不连续选区、首个恢复沿及其后的边界，510 和 530–533 记录全部匹配。旧 60 条规则全部匹配，180 条单选区、18 条数据变化和两组各 24 条规则复验通过。VS Code 点击选区 2 中基准侧的 `data` 零宽 533 记录后，游标到达 13 ns。证据位于 `/tmp/ww-clock-handoff-1321.dQex64` 的各组 `comparison.jsonl` 和 `desktop-handoff-evidence.json`。
 - [x] **集中回归。** 构建、类型检查和空白检查通过。Node 361 项通过、0 项失败、737 项按夹具配置跳过。
 
+### 长期对齐批次 1322
+
+- [x] **有序模式的门控时钟交接。** 开启 `-glitch T` 时，同样保留不等保持宽度、跨选区的游标状态及 533 耗尽。配对的恢复沿读取该 tick 的第一条有序变化，报告保留实际变化序号。共同保持窗、门控重开点和末沿分别沿用原版的零宽、保持宽度与负宽度报告行为。
+- [x] **VCS、Verdi nCompare 和 VS Code 验收。** 用 `+fsdb+delta` 录制 11 个同 tick 脉冲，81 条规则的 510 和 530–533 记录在 SDK 与独立 FSDB 后端均逐条匹配。Stable 模式复验 162 条双选区规则及 180 条单选区规则。桌面显示待测侧 `terminal_pulse` 的第 1 次变化，点击 13 ns 至 11.6 ns 的负宽度记录后，两侧游标均跳到 13 ns。证据位于 `/tmp/ww-ordered-reopen-1322.kFcJWQ` 的 `pulses/comparison.jsonl`、`independent/comparison.jsonl` 和 `pulses/desktop-ordered-evidence.json`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。Node 361 项通过、0 项失败、737 项按夹具配置跳过。
+- [ ] **录波能力差异。** 108 条规则另用仅保留槽末值的 FSDB 对照。原版接受 `-glitch T` 并生成报告。Workbench 在两侧录波缺少有序事件历史时报告能力缺口。该样本无法验证同 tick 的波形事件顺序。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
