@@ -164,9 +164,9 @@ test("VCS source inventory combines language-specific debug lists and preserves 
   await fs.mkdir(debug, { recursive: true });
   await fs.writeFile(path.join(database, "vcs_rebuild"), "rebuild\n");
   await Promise.all([
-    fs.writeFile(path.join(debug, "src_files_verilog"), "  rtl/top.sv  \n\nrtl/shared.svh\n"),
-    fs.writeFile(path.join(debug, "src_files_vhdl"), "rtl/pkg.vhd\n  rtl/shared.svh\n\n"),
-    fs.writeFile(path.join(debug, "src_files_c"), "dpi/wave.c\n dpi/wave.h \n"),
+    fs.writeFile(path.join(debug, "src_files_verilog"), "\uFEFF# generated\n  rtl/top.sv  \n\"rtl/shared file.svh\"\n"),
+    fs.writeFile(path.join(debug, "src_files_vhdl"), "// generated\nrtl/pkg.vhd\n  rtl/shared file.svh\n\n"),
+    fs.writeFile(path.join(debug, "src_files_c"), "; generated\ndpi/wave.c\n dpi/wave.h \n"),
   ]);
   const inventory = await readVcsSourceInventory(path.join(database, "vcs_rebuild"), root);
   assert.equal(inventory.inputs.length, 3);
@@ -174,7 +174,7 @@ test("VCS source inventory combines language-specific debug lists and preserves 
     path.join(root, "dpi/wave.c"),
     path.join(root, "dpi/wave.h"),
     path.join(root, "rtl/pkg.vhd"),
-    path.join(root, "rtl/shared.svh"),
+    path.join(root, "rtl/shared file.svh"),
     path.join(root, "rtl/top.sv"),
   ].sort());
   assert.ok(inventory.inputs.every(({ fingerprint }) => typeof fingerprint === "string"));

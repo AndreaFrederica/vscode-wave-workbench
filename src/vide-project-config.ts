@@ -236,6 +236,22 @@ export async function discoverVcsRebuild(database: string) {
   return { filelist, workingDirectory: directory, rebuild };
 }
 
+function vcsSourceInventoryLines(text: string) {
+  return text.replace(/^\uFEFF/, "").split(/\r?\n/).flatMap(raw => {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//") || line.startsWith(";"))
+      return [];
+    const quote = line[0];
+    if ((quote === '"' || quote === "'") && line.at(-1) === quote) {
+      const value = line.slice(1, -1)
+        .replaceAll("\\" + quote, quote)
+        .replaceAll("\\\\", "\\");
+      return value ? [value] : [];
+    }
+    return [line];
+  });
+}
+
 export async function readVcsSourceInventory(
   rebuildFile: string,
   workingDirectory: string,
@@ -253,10 +269,7 @@ export async function readVcsSourceInventory(
     ...(await readVcsMetadata(path.join(directory, name))),
   })));
   const inputs = metadata.filter(entry => entry.text !== undefined && entry.fingerprint !== null);
-  const sourceLists = inputs.map(entry => entry.text!.split(/\r?\n/));
-  const sources = sourceLists.flatMap(lines =>
-    lines.map(source => source.trim()).filter(Boolean),
-  );
+  const sources = inputs.flatMap(entry => vcsSourceInventoryLines(entry.text!));
   return {
     input: inputs[0] && { path: inputs[0].path, fingerprint: inputs[0].fingerprint },
     inputs: inputs.map(({ path: filename, fingerprint }) => ({ path: filename, fingerprint })),
