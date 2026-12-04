@@ -11136,9 +11136,9 @@ test("native UVM factory history confines override matches to the recorded insta
   assert.deepEqual(matches(withSegment(other, 2), [withSegment(sets[0], 1), withSegment(sets[3], 2)]), ["uvm_test_top.oth?r"]);
   assert.deepEqual(matches(other, [{ ...sets[3], nativeTime: { ...sets[3].nativeTime, start: "4" } }]), []);
   assert.deepEqual(matches(other, [{ ...sets[3], uvmFactory: { ...sets[3].uvmFactory, instance: "uvm_test_top.OTH?r" } }]), []);
-  const posix = { ...sets[3], uvmFactory: { ...sets[3].uvmFactory, instance: "uvm_test_top.[ot]" } };
-  assert.equal(recordedUvmFactoryRelation(posix, other).scope, "unsupported");
-  assert.equal(relatedRecordedUvmFactory(posix, other), false);
+  const unsupported = { ...sets[3], uvmFactory: { ...sets[3].uvmFactory, instance: "uvm_test_top.{other,exact}" } };
+  assert.equal(recordedUvmFactoryRelation(unsupported, other).scope, "unsupported");
+  assert.equal(relatedRecordedUvmFactory(unsupported, other), false);
   const general = sets.find(row => row.uvmFactory.instance === "");
   const exact = sets.find(row => row.uvmFactory.instance === "uvm_test_top.general");
   assert.equal(recordedUvmFactoryRelation(general, events.find(row => row.uvmFactory?.action === "create" && row.uvmFactory.instance === "uvm_test_top.general")).scope, "global");
@@ -11147,6 +11147,21 @@ test("native UVM factory history confines override matches to the recorded insta
   const otherCreate = events.find(row => row.uvmFactory?.action === "create" && row.uvmFactory.instance === "uvm_test_top.other");
   assert.equal(preferredRecordedUvmFactoryOverride(generalCreate, sets).candidate.uvmFactory.instance, "uvm_test_top.general");
   assert.equal(preferredRecordedUvmFactoryOverride(otherCreate, sets).candidate.uvmFactory.instance, "uvm_test_top.oth?r");
+});
+
+test("UVM factory instance matching supports POSIX character classes and ranges", () => {
+  const { recordedUvmFactoryRelation, relatedRecordedUvmFactory } = require("../dist/verification-uvm-history");
+  const event = (action, instance) => ({ path: "factory", record: action === "set" ? 1 : 2,
+    attributes: {}, uvmFactory: { action, originalType: "payload", overrideType: "general_payload", instance },
+    nativeTime: { start: "1", scaleFs: "1" }, nativeTransaction: { id: String(action === "set" ? 1 : 2), segment: { index: 1, path: "factory.fsdb", nativeId: String(action === "set" ? 1 : 2) } } });
+  const creation = event("create", "uvm_test_top.other");
+  for (const pattern of ["uvm_test_top.[oO]*", "uvm_test_top.[[:lower:]]ther", "uvm_test_top.[a-z]ther"]) {
+    const relation = recordedUvmFactoryRelation(event("set", pattern), creation);
+    assert.equal(relation.scope, "glob");
+    assert.equal(relatedRecordedUvmFactory(event("set", pattern), creation), true);
+  }
+  const unsupported = recordedUvmFactoryRelation(event("set", "uvm_test_top.{other,exact}"), creation);
+  assert.equal(unsupported.scope, "unsupported");
 });
 
 test("a complete UVM factory report preserves printed names and both override routes", {

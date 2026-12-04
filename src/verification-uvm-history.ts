@@ -2,7 +2,6 @@
 
 import type { VerificationEvent } from "./verification-events";
 import { codeOnly } from "./rtl-selection";
-import { wildcardMatch } from "./wave-search";
 
 export interface UvmHistoryStream {
   kind: "phase" | "objection" | "factory" | "component";
@@ -889,6 +888,121 @@ export type RecordedUvmFactoryRelation = {
   order: "step" | "time";
 };
 
+type UvmInstanceToken =
+  | { kind: "literal"; value: string }
+  | { kind: "any" }
+  | { kind: "star" }
+  | { kind: "class"; negated: boolean; ranges: [number, number][]; names: string[] };
+
+const uvmPosixClasses: Record<string, (code: number) => boolean> = {
+  alnum: code => code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122,
+  alpha: code => code >= 65 && code <= 90 || code >= 97 && code <= 122,
+  blank: code => code === 9 || code === 32,
+  digit: code => code >= 48 && code <= 57,
+  lower: code => code >= 97 && code <= 122,
+  punct: code => "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".includes(String.fromCharCode(code)),
+  space: code => /\s/.test(String.fromCharCode(code)),
+  upper: code => code >= 65 && code <= 90,
+  xdigit: code => code >= 48 && code <= 57 || code >= 65 && code <= 70 || code >= 97 && code <= 102,
+};
+
+function parseUvmInstancePattern(pattern: string): UvmInstanceToken[] | undefined {
+  const tokens: UvmInstanceToken[] = [];
+  for (let index = 0; index < pattern.length; index++) {
+    const character = pattern[index];
+    if (character === "*") {
+      tokens.push({ kind: "star" });
+      continue;
+    }
+    if (character === "?") {
+      tokens.push({ kind: "any" });
+      continue;
+    }
+    if (character === "\\" && index + 1 < pattern.length) {
+      tokens.push({ kind: "literal", value: pattern[++index] });
+      continue;
+    }
+    if (character !== "[") {
+      if (!/[\w./$ -]/.test(character)) return;
+      tokens.push({ kind: "literal", value: character });
+      continue;
+    }
+    let close = -1;
+    for (let offset = index + 1; offset < pattern.length; offset++) {
+      if (pattern[offset] === "[" && pattern[offset + 1] === ":") {
+        const posixEnd = pattern.indexOf(":]", offset + 2);
+        if (posixEnd < 0) return;
+        offset = posixEnd + 1;
+      } else if (pattern[offset] === "]") {
+        close = offset;
+        break;
+      }
+    }
+    if (close < 0) return;
+    let body = pattern.slice(index + 1, close);
+    let negated = false;
+    if (body.startsWith("!") || body.startsWith("^")) {
+      negated = true;
+      body = body.slice(1);
+    }
+    if (!body) return;
+    const ranges: [number, number][] = [];
+    const names: string[] = [];
+    for (let offset = 0; offset < body.length;) {
+      const posix = /^\[:([a-z]+):\]/.exec(body.slice(offset));
+      if (posix) {
+        if (!uvmPosixClasses[posix[1]]) return;
+        names.push(posix[1]);
+        offset += posix[0].length;
+        continue;
+      }
+      const start = body.charCodeAt(offset++);
+      if (body[offset] === "-" && offset + 1 < body.length && body[offset + 1] !== "]") {
+        const end = body.charCodeAt(offset + 1);
+        if (start > end) return;
+        ranges.push([start, end]);
+        offset += 2;
+      } else {
+        ranges.push([start, start]);
+      }
+    }
+    tokens.push({ kind: "class", negated, ranges, names });
+    index = close;
+  }
+  return tokens;
+}
+
+function uvmInstancePatternMatch(value: string, pattern: string) {
+  const tokens = parseUvmInstancePattern(pattern);
+  if (!tokens) return undefined;
+  const characters = [...value].map(character => character.charCodeAt(0));
+  const memo = new Map<string, boolean>();
+  const matches = (text: number, token: number): boolean => {
+    const key = text + ":" + token;
+    const saved = memo.get(key);
+    if (saved !== undefined) return saved;
+    let result: boolean;
+    if (token === tokens.length) result = text === characters.length;
+    else {
+      const current = tokens[token];
+      if (current.kind === "star")
+        result = matches(text, token + 1) || text < characters.length && matches(text + 1, token);
+      else if (text === characters.length) result = false;
+      else if (current.kind === "any") result = matches(text + 1, token + 1);
+      else if (current.kind === "literal") result = characters[text] === current.value.charCodeAt(0) && matches(text + 1, token + 1);
+      else {
+        const code = characters[text];
+        const found = current.ranges.some(([start, end]) => code >= start && code <= end) ||
+          current.names.some(name => uvmPosixClasses[name](code));
+        result = (current.negated ? !found : found) && matches(text + 1, token + 1);
+      }
+    }
+    memo.set(key, result);
+    return result;
+  };
+  return matches(0, 0);
+}
+
 export function recordedUvmFactoryRelation(
   selected: VerificationEvent,
   candidate: VerificationEvent,
@@ -913,9 +1027,10 @@ export function recordedUvmFactoryRelation(
   // The VCS UVM glob syntax also accepts POSIX regex constructs. Keep these
   // records available in the stream without inferring a match in JavaScript.
   if (!set.instance) return { scope: "global", order: orderedByStep ? "step" : "time" };
-  if (!/^[\w./*? -]+$/.test(set.instance)) return { scope: "unsupported", order: orderedByStep ? "step" : "time" };
-  if (!wildcardMatch(creation.instance, set.instance, true)) return;
-  return { scope: /[*?]/.test(set.instance) ? "glob" : "instance", order: orderedByStep ? "step" : "time" };
+  const match = uvmInstancePatternMatch(creation.instance, set.instance);
+  if (match === undefined) return { scope: "unsupported", order: orderedByStep ? "step" : "time" };
+  if (!match) return;
+  return { scope: /[*?\[]/.test(set.instance) ? "glob" : "instance", order: orderedByStep ? "step" : "time" };
 }
 
 export function relatedRecordedUvmFactory(selected: VerificationEvent, candidate: VerificationEvent) {

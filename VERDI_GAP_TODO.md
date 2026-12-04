@@ -11665,6 +11665,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 独立后端 Release 构建、真实录波矩阵和已有完整 Node 回归通过。
 - [ ] **剩余范围。** 其他仿真器事务属性编码、区间占用密度和原版复杂层级优先级仍待继续核对。
 
+### 长期对齐批次 1394
+
+- [x] **UVM factory POSIX 实例表达式。** Factory 关系匹配现在支持字符类、字符范围、否定类以及 `[:alpha:]`、`[:lower:]`、`[:digit:]`、`[:space:]` 等常用 POSIX 类。匹配仍保留 UVM 的大小写敏感和 `*`、`?` 语义。
+- [x] **不支持表达式的边界。** 花括号等无法解析的表达式继续标记为 `unsupported`，不会被 JavaScript 猜测成有效覆盖。
+- [x] **验证。** 合成 UVM factory 事件核对 `[oO]*`、`[[:lower:]]ther` 和 `[a-z]ther`，均正确匹配 `uvm_test_top.other`。类型检查、构建和定向测试通过。
+- [ ] **剩余范围。** 更多 UVM 版本的实例表达式、转义实例名和 Verdi Factory View 的优先级显示仍待真实原版核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
