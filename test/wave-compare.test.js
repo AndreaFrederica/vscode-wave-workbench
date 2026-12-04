@@ -4309,6 +4309,63 @@ test("nCompare condition-gated clocks qualify stability events and retain the re
   ]);
 });
 
+test("nCompare retains the comparison cursors when clock gates reopen at different times", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-staggered-clock-reopen-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const waveform = (opens, changed) => {
+    const rows = ["$timescale 100ps $end", "$scope module tb $end",
+      "$var wire 1 c clk $end", "$var wire 1 e early $end", "$var wire 1 g gate $end",
+      "$var wire 1 p held $end", "$var wire 1 r recovers $end", "$var wire 1 f fresh $end",
+      "$upscope $end", "$enddefinitions $end", "#0", "0c", "1e", "1g", "0p", "0r", "0f"];
+    for (let tick = 10; tick <= 140; tick += 10) {
+      rows.push("#" + tick, tick % 20 === 10 ? "1c" : "0c");
+      if (tick === 30) rows.push("0e", "0g");
+      if (tick === 60) rows.push("1e");
+      if (tick === opens) rows.push("1g");
+      if (changed && tick === 10) rows.push("1p", "1r");
+      if (changed && tick === 130) rows.push("0r", "1f");
+    }
+    return rows.join("\n") + "\n";
+  };
+  await Promise.all([
+    writeFile(path.join(directory, "reference.vcd"), waveform(100, false)),
+    writeFile(path.join(directory, "candidate.vcd"), waveform(80, true)),
+  ]);
+  const runner = createComparisonRunner(
+    { asAbsolutePath: relative => path.resolve(__dirname, "..", relative) },
+    () => ({ get: () => undefined }), () => {},
+  );
+  const rule = path.join(directory, "compare.ncr");
+  for (const [golden, secondary, end, side, anchor, expected] of [
+    ["gate", "early", "10.9", "reference", 90, { held: [[10, 30]], recovers: [[10, 11]], fresh: [] }],
+    ["gate", "early", "13", "reference", 130, { held: [[10, 71], [130, 111]], recovers: [[10, 11], [110, 91]], fresh: [[130, 111]] }],
+    ["gate", "gate", "13", "reference", 130, { held: [[10, 91], [130, 130]], recovers: [[10, 11], [110, 111]], fresh: [[130, 130]] }],
+    ["early", "gate", "12.9", "candidate", 110, { held: [[10, 71], [90, 111]], recovers: [[10, 71], [90, 111]], fresh: [] }],
+    ["early", "gate", "13", "candidate", 130, { held: [[10, 71], [90, 130]], recovers: [[10, 11], [80, 91], [110, 111]], fresh: [] }],
+  ]) {
+    await writeFile(rule, [
+      "cmpOpenFsdb reference.vcd candidate.vcd", `cmpSetCmpOption -time (0ns,${end}ns) -glitch F`,
+      `cmpSetCmpTrigger GOLDEN -clock G: tb.clk -setup 0ns -hold 100ps -when G: {"tb.${golden}"}`,
+      `cmpSetCmpTrigger SECONDARY -clock S: tb.clk -setup 0ns -hold 100ps -when S: {"tb.${secondary}"}`,
+      "cmpSetSignalPair tb.held", "cmpSetSignalPair tb.recovers", "cmpSetSignalPair tb.fresh", "cmpCompare", "",
+    ].join("\n"));
+    const result = await runner.fromTool(directory, { project: rule, engine: "workbench" }, operation());
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.issues, []);
+    const fs = tick => String(tick * 100000);
+    for (const [signal, spans] of Object.entries(expected)) {
+      const pair = result.pairs.findIndex(row => row.reference === "tb." + signal);
+      assert.deepEqual(result.differences.filter(row => row.pair === pair).map(row =>
+        [row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive]),
+      spans.map(([from, to]) => [fs(from), fs(to), fs(from), fs(to)]));
+    }
+    const anchors = end === "10.9" ? new Set([fs(10), fs(anchor)]) : new Set([fs(anchor)]);
+    assert.equal(result.conditionExhaustions.length, 3);
+    assert.deepEqual(new Set(result.conditionExhaustions.map(row => row.side)), new Set([side]));
+    assert.deepEqual(new Set(result.conditionExhaustions.map(row => row.startFs)), anchors);
+  }
+});
+
 test("saved scope rules pair renamed and nested signals with directional state maps", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-compare-scopes-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
