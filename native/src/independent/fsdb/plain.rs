@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{Declaration, FileReader};
+use super::{Declaration, FileReader, HdlLanguage};
 use crate::independent::{
     bytes::{invalid, Cursor, Input},
     codec::{Compression, MAX_BLOCK},
@@ -248,6 +248,8 @@ impl Groups<'_> {
             text: false,
             object_reference: false,
             class_member: false,
+            language: Some(HdlLanguage::Verilog),
+            std_logic: false,
         });
         Ok(())
     }

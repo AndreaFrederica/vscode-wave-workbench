@@ -42,6 +42,7 @@ pub(super) struct Atom {
     pub(super) width: usize,
     pub(super) supported: bool,
     pub(super) real: bool,
+    pub(super) std_logic: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -298,7 +299,7 @@ impl Templates {
             if kind == ClassMemberKind::Numeric {
                 self.expand(&field.name, field.value, true, &mut Vec::new(), &mut atoms)?;
             } else {
-                atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: true });
+                atoms.push(Atom { name: field.name.clone(), width: 1, real: false, supported: true, std_logic: false });
             }
             if members.len() + atoms.len() > MAX_ENTRIES {
                 return Err(invalid("FSDB class member expansion exceeds budget"));
@@ -315,6 +316,7 @@ impl Templates {
                 width: 1,
                 supported: true,
                 real: false,
+                std_logic: false,
             });
         }
         if !matches!(self.get(key)?, Template::Packed(_)) {
@@ -357,6 +359,7 @@ impl Templates {
                     width,
                     supported: supported || dtype == 16,
                     real: dtype == 16,
+                    std_logic: dtype == 0x44,
                 });
                 return Ok(());
             }
@@ -377,7 +380,8 @@ impl Templates {
                     name,
                     width: range_width(ranges, 1)?,
                     supported: true,
-                real: false,
+                    real: false,
+                    std_logic: false,
                 });
             }
             Template::Enum(value) => self.expand(name, *value, class_member, active, atoms)?,
@@ -461,7 +465,8 @@ fn range_width(ranges: &Ranges, initial: usize) -> io::Result<usize> {
 
 fn primitive_width(dtype: u8) -> io::Result<usize> {
     match dtype {
-        0 | 1 | 4 | 5 | 20 => Ok(1),
+        // VCS MX records scalar VHDL std_logic as primitive 0x44.
+        0 | 1 | 4 | 5 | 20 | 0x44 => Ok(1),
         6 | 18 => Ok(64),
         8 | 9 | 10 => Ok(32),
         12 => Ok(16),

@@ -252,9 +252,9 @@ function resultPage(results: ComparisonResult[], nonce: string) {
           results.map((report, index) => '<option value="' + index + '">' + (index + 1) + " · " + pairSummary(report) + '</option>').join("") +
           '</select></label>' : ""}
         <label>查找侧<select name="side"><option value="both">任一侧</option><option value="reference">基准</option><option value="candidate">待测</option></select></label>
-        <label>HDL 语言<select name="language"><option value="">全部语言</option><option value="verilog">Verilog / SystemVerilog</option><option value="vhdl">VHDL</option></select></label>
-        <label>实例路径<input name="scope" placeholder="例如 top.dut"></label>
-        <label>相对层数<input name="depth" type="number" min="0" step="1" placeholder="0 为本层，留空为所有层"></label>
+        <label>声明语言<select name="language"><option value="">全部语言</option><option value="verilog">Verilog / SystemVerilog</option><option value="vhdl">VHDL</option></select></label>
+        <label>实例或信号路径<input name="scope" placeholder="例如 /top/dut"></label>
+        <label>最大层数<input name="depth" type="number" min="0" step="1" placeholder="1 为本层，0 或留空为所有层"></label>
         <label>基准起点<input name="from" placeholder="例如 20 ns，默认 ns"></label>
         <label>基准终点<input name="to" placeholder="例如 30 ns，默认 ns"></label>
         <label>搜索范围<select name="search"><option value="all">全部差异</option><option value="previous">上次筛选结果</option></select></label>
@@ -535,9 +535,8 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         };
       }
       function matchesScope(path, scope, depth) {
-        const owner = path.slice(0, -1);
-        return owner.length >= scope.length && scope.every((name, index) => name === owner[index]) &&
-          (depth === undefined || owner.length - scope.length === depth);
+        return path.length >= scope.length && scope.every((name, index) => name === path[index]) &&
+          (!depth || path.length - scope.length <= depth);
       }
       function overlaps(row, from, to) {
         if (from === undefined && to === undefined) return true;

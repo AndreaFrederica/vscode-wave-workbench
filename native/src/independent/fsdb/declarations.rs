@@ -18,6 +18,12 @@ use std::{
 const PAGE: usize = 65536;
 const SCOPE_PAGE: usize = 1 << 20;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdlLanguage {
+    Verilog,
+    Vhdl,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Declaration {
     pub native_id: u32,
@@ -33,12 +39,17 @@ pub struct Declaration {
     pub object_reference: bool,
     #[serde(skip)]
     pub class_member: bool,
+    #[serde(skip)]
+    pub language: Option<HdlLanguage>,
+    #[serde(skip)]
+    pub(super) std_logic: bool,
 }
 
 struct Scope {
     fullname: String,
     template: Option<u32>,
     variables: Option<u32>,
+    language: Option<HdlLanguage>,
 }
 
 enum Variable {
@@ -135,6 +146,8 @@ pub(super) fn declarations(
                     text: instance.is_some_and(|(_, kind)| kind != ClassMemberKind::Numeric),
                     object_reference: instance.is_some_and(|(_, kind)| kind == ClassMemberKind::Reference),
                     class_member: instance.is_some(),
+                    language: if instance.is_some() { Some(HdlLanguage::Verilog) } else { scope.language },
+                    std_logic: atom.std_logic,
                 };
                 if hidden {
                     hidden_declarations.push(declaration);
@@ -237,10 +250,16 @@ fn scope_snapshot(
                 if !matches!(
                     flags,
                     0 | 1 | 4 | 5 | 0xc | 0xd | 0x11 | 0x15 | 0x1d | 0x40 | 0x41 | 0x4c | 0x4d
-                        | 0x81 | 0x85 | 0x8d
+                        | 0x81 | 0x85 | 0x8d | 0x2d
                 ) {
                     return Err(invalid(format!("Unrecognized FSDB scope flags {flags:#x} for {name} at {start}")));
                 }
+                let language = match (code, flags) {
+                    // VCS MX writes VHDL architecture scopes as template references with this flag.
+                    (0xfa | 0xfb, 0x2d) => Some(HdlLanguage::Vhdl),
+                    (_, 0x40 | 0x41 | 0x4c | 0x4d) | (0x80, _) => parent.and_then(|scope| scope.language),
+                    _ => Some(HdlLanguage::Verilog),
+                };
                 let variables = if flags & 1 != 0 {
                     Some(cursor.uint(4)? as u32)
                 } else {
@@ -266,6 +285,7 @@ fn scope_snapshot(
                     fullname,
                     template,
                     variables,
+                    language,
                 });
             }
             0xfd => {
@@ -550,6 +570,7 @@ fn variable_groups(
                             width,
                             supported: !assertion && tag != 63,
                             real: tag == 3,
+                            std_logic: false,
                         };
                         (id, Variable::Literal { id, atom, hidden })
                     }

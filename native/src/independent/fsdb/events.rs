@@ -176,9 +176,12 @@ fn scalar_packet(
     count: usize,
     states: u8,
     format: EventFormat,
+    std_logic: bool,
 ) -> io::Result<(EventBlock, u64)> {
     let mut packet = Packet::new(count, format.sequence);
     let mut history = [(0, 0); 2];
+    let binary_low = if std_logic { 3 } else { 1 };
+    let binary_high = binary_low + 1;
     loop {
         let (opcode, sequence_width) = event_opcode(input.byte()?, format.sequence);
         let state = opcode & 15;
@@ -194,7 +197,8 @@ fn scalar_packet(
             };
             if repeat == 0
                 || packet.block.events.len() < 2
-                || !matches!((history[0].0, history[1].0), (1, 2) | (2, 1))
+                || ((history[0].0, history[1].0) != (binary_low, binary_high)
+                    && (history[0].0, history[1].0) != (binary_high, binary_low))
             {
                 return Err(invalid(
                     "FSDB clock run requires alternating binary history",
@@ -203,11 +207,11 @@ fn scalar_packet(
             let pattern = history;
             for i in 0..repeat as usize {
                 let (state, delay) = pattern[i & 1];
-                push_scalar(&mut packet, &mut history, state, delay)?;
+                push_scalar(&mut packet, &mut history, state, delay, std_logic)?;
             }
             continue;
         }
-        if !(1..=4).contains(&state) {
+        if !(1..=if std_logic { 9 } else { 4 }).contains(&state) {
             return Err(invalid(format!(
                 "Unrecognized FSDB scalar operation {opcode:#x}"
             )));
@@ -221,7 +225,7 @@ fn scalar_packet(
                 )))
             }
         };
-        push_scalar(&mut packet, &mut history, state, delay)?;
+        push_scalar(&mut packet, &mut history, state, delay, std_logic)?;
         read_sequence(input, &mut packet, sequence_width)?;
     }
 }
@@ -231,17 +235,17 @@ fn push_scalar(
     history: &mut [(u8, u64); 2],
     state: u8,
     delta: u64,
+    std_logic: bool,
 ) -> io::Result<()> {
-    let flags = match state {
-        3 => 8,
-        4 => 16,
+    // Project the VHDL states to the four-state waveform protocol.
+    let states = if std_logic { b"xx01zx01x".as_slice() } else { STATES };
+    let value = states[state as usize - 1];
+    let flags = match value {
+        b'x' => 8,
+        b'z' => 16,
         _ => 0,
     };
-    packet.push(
-        char::from(STATES[state as usize - 1]).to_string(),
-        delta,
-        flags,
-    )?;
+    packet.push(char::from(value).to_string(), delta, flags)?;
     *history = [history[1], (state, delta)];
     Ok(())
 }
@@ -348,6 +352,7 @@ fn vector_packet(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Encoding {
     Digital(usize),
+    VhdlStdLogic,
     Real,
     ClassNumeric { width: usize, real: bool },
     ClassText { reference: bool },
@@ -484,6 +489,10 @@ fn packet(
         input.expect(0x28)?;
     }
     let width = match encoding {
+        Encoding::Digital(1) | Encoding::VhdlStdLogic => {
+            input.expect(0)?;
+            return scalar_packet(input, deltas, count, states, format, encoding == Encoding::VhdlStdLogic);
+        }
         Encoding::Real | Encoding::ClassNumeric { real: true, .. } => {
             return real_packet(input, deltas, count, states, format);
         }
@@ -496,12 +505,7 @@ fn packet(
     if count.checked_mul(width).is_none_or(|size| size > MAX_BLOCK) {
         return Err(invalid("FSDB packet exceeds decoded bit budget"));
     }
-    if encoding == Encoding::Digital(1) {
-        input.expect(0)?;
-        scalar_packet(input, deltas, count, states, format)
-    } else {
-        vector_packet(input, deltas, count, states, width, format)
-    }
+    vector_packet(input, deltas, count, states, width, format)
 }
 
 #[derive(Clone, Copy)]
@@ -782,7 +786,7 @@ impl EventReader {
                 || if wide {
                     dictionary.mode != 8
                         || previous == 0
-                        || !matches!(encoding, Encoding::Digital(1) | Encoding::Real)
+                        || !matches!(encoding, Encoding::Digital(1) | Encoding::VhdlStdLogic | Encoding::Real)
                 } else {
                     dictionary.mode != 4
                 }
@@ -949,17 +953,28 @@ mod tests {
     fn scalar_packet_preserves_same_tick_and_wide_sequences() {
         let bytes = [0x31, 2, 2, 1, 2, 0x71, 0, 1, 0xc1];
         let (block, largest_delta) =
-            scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 3, 0, DELTA).unwrap();
+            scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 3, 0, DELTA, false).unwrap();
         assert_eq!(block.events, [(0, "0".into()), (5, "1".into()), (5, "0".into())]);
         assert_eq!(block.sequence, [2, 2, 256]);
         assert_eq!(largest_delta, 5);
     }
 
     #[test]
+    fn vhdl_std_logic_packet_projects_all_nine_states() {
+        let bytes = [0x31, 2, 1, 3, 1, 4, 1, 5, 1, 6, 1, 7, 1, 8, 1, 9, 1, 0xc1];
+        let (block, _) = scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 9, 24, STABLE, true).unwrap();
+        let expected: Vec<_> = "xx01zx01x".chars().enumerate()
+            .map(|(index, value)| (index as u64 * 5, value.to_string()))
+            .collect();
+        assert_eq!(block.events, expected);
+        assert!(scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 9, 0, STABLE, true).is_err());
+    }
+
+    #[test]
     fn scalar_clock_run_accepts_a_four_byte_repeat_count() {
         let bytes = [0x31, 2, 1, 0x60, 0, 0, 1, 0, 0xc1];
         let (block, max_delta) =
-            scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 65_538, 0, STABLE).unwrap();
+            scalar_packet(&mut Cursor::new(&bytes), &[0, 5], 65_538, 0, STABLE, false).unwrap();
         assert_eq!(block.events.len(), 65_538);
         assert_eq!(block.events[65_537], (163_845, "1".into()));
         assert_eq!(max_delta, 5);

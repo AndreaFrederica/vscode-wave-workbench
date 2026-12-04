@@ -28,6 +28,7 @@ use std::{
     sync::Arc,
 };
 use wavebench_reader::fst::Fst;
+use wavebench_reader::independent::fsdb::HdlLanguage;
 use wavebench_reader::vcd::{Events, Signal, Vcd};
 #[cfg(fsdb)]
 mod native {
@@ -1366,27 +1367,36 @@ fn run(
             if descriptors.len() > 10000 {
                 return Err("Too many HDL language descriptors".into());
             }
-            #[cfg(fsdb)]
-            if let Database::Fsdb(reader) = &store.database {
-                let languages: Vec<_> = descriptors.iter().map(|descriptor| {
-                    let mut matches = store.ids.get(&descriptor.id)?.iter().filter_map(|&index| {
-                        let signal = &reader.signals[index];
-                        if descriptor.scope.as_ref() != Some(&signal.scope) ||
-                            descriptor.name.as_ref() != Some(&signal.name) {
-                            return None;
-                        }
-                        reader.languages.get(index).copied()
-                    });
-                    let language = matches.next()?;
-                    if matches.any(|other| other != language) {
-                        return None;
-                    }
-                    match language { 1 => Some("verilog"), 2 => Some("vhdl"), _ => None }
-                }).collect();
-                return Ok(json!(languages));
-            }
-            let _ = store;
-            Ok(json!(vec![Option::<&str>::None; descriptors.len()]))
+            let mut language_at: Box<dyn FnMut(usize) -> Option<HdlLanguage> + '_> = match &store.database {
+                Database::IndependentFsdb(reader) => {
+                    let session = reader.session.borrow();
+                    Box::new(move |index| session.declarations.get(index)?.language)
+                }
+                #[cfg(fsdb)]
+                Database::Fsdb(reader) => Box::new(move |index| match reader.languages.get(index)? {
+                    1 => Some(HdlLanguage::Verilog),
+                    2 => Some(HdlLanguage::Vhdl),
+                    _ => None,
+                }),
+                _ => return Ok(json!(vec![Option::<&str>::None; descriptors.len()])),
+            };
+            let signals = store.database.signals();
+            let languages: Vec<_> = descriptors.iter().map(|descriptor| {
+                let mut matching = store.ids.get(&descriptor.id)?.iter().copied().filter(|&index| {
+                    let signal = &signals[index];
+                    descriptor.scope.as_ref() == Some(&signal.scope) &&
+                        descriptor.name.as_ref() == Some(&signal.name)
+                });
+                let language = language_at(matching.next()?)?;
+                if matching.any(|index| language_at(index) != Some(language)) {
+                    return None;
+                }
+                Some(match language {
+                    HdlLanguage::Verilog => "verilog",
+                    HdlLanguage::Vhdl => "vhdl",
+                })
+            }).collect();
+            Ok(json!(languages))
         }
         "scopeSignals" => Ok(db.as_mut().ok_or("No open database")?.scope_signals(
             r.query.unwrap_or_default(),

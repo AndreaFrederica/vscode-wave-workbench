@@ -11,7 +11,7 @@ use super::{
     codec::{Codec, Compression, MAX_BLOCK},
 };
 use crate::fsdb_container::Container;
-pub use declarations::Declaration;
+pub use declarations::{Declaration, HdlLanguage};
 pub use events::Events;
 use std::collections::HashMap;
 use std::{
@@ -96,6 +96,7 @@ impl Session {
                 (true, true, _) => events::Encoding::ClassText { reference: row.object_reference },
                 (true, false, real) => events::Encoding::ClassNumeric { width, real },
                 (false, _, true) => events::Encoding::Real,
+                (false, _, false) if row.std_logic => events::Encoding::VhdlStdLogic,
                 (false, _, false) => events::Encoding::Digital(width),
             };
             let entry = widths
@@ -181,6 +182,8 @@ impl Session {
             Ok(Arc::new(Vec::new()))
         } else if encoding == events::Encoding::Real {
             Err(invalid("FSDB real signal has no indexed samples"))
+        } else if encoding == events::Encoding::VhdlStdLogic {
+            Err(invalid("FSDB VHDL std_logic has no indexed samples"))
         } else {
             if self.connections.is_none() {
                 self.connections = Some(connections::Connections::open(&mut self.file)?);
@@ -212,6 +215,9 @@ impl Session {
         }
         let encoding = self.encoding(id)?;
         if !self.events.indexed(id) {
+            if encoding == events::Encoding::VhdlStdLogic {
+                return Err(invalid("FSDB VHDL std_logic has no indexed samples"));
+            }
             if encoding.is_class_member() {
                 return Ok((Vec::new(), false, self.file.container.has_event_sequence.then(Vec::new)));
             }
@@ -232,7 +238,7 @@ impl Session {
     fn encoding(&self, id: u32) -> io::Result<events::Encoding> {
         let &encoding = self.encodings.get(&id).ok_or_else(|| invalid("Unknown FSDB signal ID"))?;
         let supported = match encoding {
-            events::Encoding::Digital(_) => self.widths[&id].1,
+            events::Encoding::Digital(_) | events::Encoding::VhdlStdLogic => self.widths[&id].1,
             events::Encoding::ClassNumeric { width, real: false } => (1..=65536).contains(&width),
             _ => true,
         };

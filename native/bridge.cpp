@@ -16,12 +16,14 @@
 #include <limits>
 #include <locale>
 #include <sstream>
+#include <unordered_set>
 using SigCB = void (*)(void*, uint32_t, const char*, const char*, uint32_t, int, int);
 using EventCB = int (*)(void*, uint64_t, const char*, int64_t);
 struct Reader {
     ffrObject* obj = nullptr;
     SigCB cb; void* user;
     std::vector<std::pair<std::string, int>> scopes;
+    std::unordered_set<uint32_t> vhdl_logic;
     ~Reader() { if (obj) obj->ffrClose(); }
 };
 static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
@@ -32,7 +34,8 @@ static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
         if (scope->type >= FSDB_ST_VHDL_ARCHITECTURE && scope->type <= FSDB_ST_VHDL_GENERATE)
             language = 2;
         else if (scope->type <= FSDB_ST_VCD_GENERATE ||
-                 (scope->type >= FSDB_ST_SV_INTERFACE && scope->type <= FSDB_ST_SV_MODPORT_PORT))
+                 (scope->type >= FSDB_ST_SV_INTERFACE && scope->type <= FSDB_ST_SV_MODPORT_PORT) ||
+                 (scope->type >= FSDB_ST_SV_COMPUTATION_UNIT && scope->type <= FSDB_ST_SV_VERIFICATION_ROOT))
             language = 1;
         r->scopes.emplace_back(scope->name, language);
     }
@@ -55,6 +58,9 @@ static bool_T tree(fsdbTreeCBType type, void* user, void* data) {
         const bool object_reference = v->type == FSDB_VT_STRING && v->is_class_in_obj != 0;
         const int language = v->type >= FSDB_VT_VHDL_SIGNAL && v->type <= FSDB_VT_VHDL_MEMORY_RANGE
             ? 2 : r->scopes.empty() ? 0 : r->scopes.back().second;
+        if (digital && v->dtidcode >= FSDB_DT_VHDL_STD_ULOGIC &&
+            v->dtidcode <= FSDB_DT_VHDL_STD_LOGIC_VECTOR)
+            r->vhdl_logic.insert(v->u.idcode);
         r->cb(r->user, v->u.idcode, scope.c_str(), v->name, width,
               object_reference ? -1 : real ? 2 : digital ? 1 : 0, language);
     }
@@ -84,7 +90,9 @@ uint64_t wave_bound(void* ptr, int maximum) {
 // traversal always seeks to start and stops at end even when SDK loads extra blocks.
 int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, int ordered,
                int include_sequence, EventCB cb, void* user) {
-    auto* o = static_cast<Reader*>(ptr)->obj;
+    const auto* reader = static_cast<Reader*>(ptr);
+    auto* o = reader->obj;
+    const bool vhdl_logic = reader->vhdl_logic.count(id) != 0;
     int result = 0;
     try {
         o->ffrUnloadSignals(); o->ffrResetSignalList();
@@ -144,7 +152,12 @@ int wave_query(void* ptr, uint32_t id, uint64_t start, uint64_t end, int ordered
                 }
                 std::string value(h->ffrGetBitSize(), 'x');
                 for (size_t i = 0; i < value.size(); ++i) {
-                    switch(raw[i]) { case FSDB_BT_VCD_0: value[i]='0'; break; case FSDB_BT_VCD_1: value[i]='1'; break; case FSDB_BT_VCD_Z: value[i]='z'; break; default: break; }
+                    if (vhdl_logic) {
+                        constexpr char states[] = "xx01zx01x";
+                        if (raw[i] < sizeof(states) - 1) value[i] = states[raw[i]];
+                    } else {
+                        switch(raw[i]) { case FSDB_BT_VCD_0: value[i]='0'; break; case FSDB_BT_VCD_1: value[i]='1'; break; case FSDB_BT_VCD_Z: value[i]='z'; break; default: break; }
+                    }
                 }
                 if (!cb(user, time, value.c_str(), order)) { result = 1; break; }
             } while (h->ffrGotoNextVC() == FSDB_RC_SUCCESS);
