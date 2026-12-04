@@ -6287,6 +6287,47 @@ test("virtual FSDB transactions preserve segment-qualified IDs, relations and pa
   assert.deepEqual(lookup.missingTransactionIds, ["2:999"]);
 });
 
+test("wave projects preserve segment-qualified selections and reject changed member contents", async t => {
+  const { cp } = require("node:fs/promises");
+  const { readWaveProject, saveWaveProject } = require("../dist/project");
+  const { fsdbContentHash, waveformHash } = require("../dist/rtl-execution");
+  const { prepareVirtualStream } = require("../dist/wave-transaction-timeline");
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-segmented-project-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const capture = path.join(directory, "capture");
+  await mkdir(capture);
+  const manifest = path.join(capture, "joined.vf");
+  const member = path.join(capture, "back.fsdb");
+  await Promise.all([
+    writeFile(manifest, "@FSDB rc file Version 1.0\n[VRTL_FILE_HEADER]\nVersion = 1\n" +
+      "[VRTL_FILE_SOURCE]\nFileType = switch\nFile1 = front.fsdb\nFile2 = back.fsdb\n"),
+    writeFile(path.join(capture, "front.fsdb"), "first data"),
+    writeFile(member, "second data"),
+  ]);
+  assert.equal(await fsdbContentHash(member), await waveformHash(member));
+  const sha256 = await fsdbContentHash(manifest);
+  const stream = { name: "Selected", recording: manifest, expressions: [], selectedResults: { ids: ["2:0"], sha256 } };
+  const layout = { recording: manifest, tracks: [["virtual", "Selected"]] };
+  const track = { recording: manifest, sha256, stream: "tb.sequences",
+    executions: [{ id: "2:0", name: "sequence", startFs: "1000", endFs: "2000" }] };
+  await saveWaveProject(path.join(capture, "review.waveproj"), member, { chosen: [], uvmSequenceTracks: [track] },
+    undefined, undefined, undefined, undefined, undefined, undefined, [stream], [layout]);
+  const moved = path.join(directory, "moved");
+  await cp(capture, moved, { recursive: true });
+  const project = await readWaveProject(path.join(moved, "review.waveproj"));
+  const restored = project.virtualStreams[0];
+  const copiedManifest = path.join(moved, "joined.vf");
+  assert.deepEqual(restored, { ...stream, recording: copiedManifest });
+  assert.deepEqual(project.transactionTrackLayouts, [{ ...layout, recording: copiedManifest }]);
+  assert.deepEqual(project.view.uvmSequenceTracks, [{ ...track, recording: copiedManifest }]);
+  const ordering = { keys: async () => ({ keys: [["2:0", ["integer", "1"]]], partial: false, scaleFs: "1" }) };
+  const prepare = () => prepareVirtualStream(copiedManifest, restored, ordering, undefined, () => {}, operation(), false);
+  assert.deepEqual((await prepare()).stream.ids, ["2:0"]);
+  await writeFile(path.join(moved, "back.fsdb"), "edited data");
+  assert.equal(await waveformHash(copiedManifest), await waveformHash(manifest));
+  await assert.rejects(prepare(), /FSDB contents changed/);
+});
+
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {
   const operations = parseVerdiAssertionOperations([
     "check/*0*/: assert property(p/*0*//*5*/);",

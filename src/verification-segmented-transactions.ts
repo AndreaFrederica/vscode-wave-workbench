@@ -2,16 +2,12 @@
 
 import type { BackendProtocol } from "./shared/protocol";
 import { femtosecondsPerTick } from "./wave-time";
+import { validTransactionId } from "./shared/fsdb-reference";
 
 type Query = NonNullable<BackendProtocol["fsdbTransactions"]["args"]["transactionQuery"]>;
 type Result = BackendProtocol["fsdbTransactions"]["result"];
 export type TransactionSegment = { index: number; path: string; catalog: Result };
 const maxRows = 10000;
-
-export function validTransactionId(id: string) {
-  const match = /^(?:[1-9]\d{0,3}:)?(0|[1-9]\d{0,18})$/.exec(id);
-  return !!match && BigInt(match[1]) < (1n << 63n);
-}
 
 export async function readSegmentedTransactions(
   segments: TransactionSegment[], query: Query, requestedLimit: number | undefined,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { parseWaveTick } from "./shared/wave-tick";
+import { isFsdb, validTransactionId } from "./shared/fsdb-reference";
 
 export type TransactionScope = { stream?: string; start?: string; end?: string };
 
@@ -26,15 +27,14 @@ export function readVirtualStreams(input: unknown): VirtualStreamDefinition[] | 
     const selected = entry?.selectedResults;
     if (typeof entry?.name !== "string" || !entry.name.trim() || entry.name.trim() !== entry.name ||
         entry.name.length > 120 || names.has(entry.name) ||
-        (entry.recording !== undefined && (typeof entry.recording !== "string" || !/\.fsdb$/i.test(entry.recording))) ||
+        (entry.recording !== undefined && (typeof entry.recording !== "string" || !isFsdb(entry.recording))) ||
         !Array.isArray(entry.expressions) || (!entry.expressions.length && selected === undefined) ||
         entry.expressions.some((text: unknown) => typeof text !== "string" || !text.trim() || text.length > 4096) ||
         (selected !== undefined && (!selected || typeof selected.sha256 !== "string" ||
           !/^[0-9a-f]{64}$/.test(selected.sha256) ||
           (selected.partial !== undefined && typeof selected.partial !== "boolean") ||
           !Array.isArray(selected.ids) || !selected.ids.length ||
-          selected.ids.some((id: unknown) => typeof id !== "string" ||
-            !/^(?:0|[1-9]\d{0,18})$/.test(id) || BigInt(id) >= (1n << 63n)) ||
+          selected.ids.some((id: unknown) => !validTransactionId(id)) ||
           new Set(selected.ids).size !== selected.ids.length)) ||
         (scope !== undefined && (!scope || typeof scope !== "object" || Array.isArray(scope) ||
           (scope.stream !== undefined && (typeof scope.stream !== "string" || !scope.stream)) ||
@@ -107,7 +107,7 @@ export function readTrackLayouts(
   const recordings = new Set<string | undefined>();
   return input.map(layout => {
     if (!layout || (layout.recording !== undefined &&
-        (typeof layout.recording !== "string" || !/\.fsdb$/i.test(layout.recording))) ||
+        (typeof layout.recording !== "string" || !isFsdb(layout.recording))) ||
         !Array.isArray(layout.tracks) ||
         (layout.conditions !== undefined && !Array.isArray(layout.conditions)) ||
         (layout.collapsed !== undefined && !Array.isArray(layout.collapsed)) ||

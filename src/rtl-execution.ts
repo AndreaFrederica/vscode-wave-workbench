@@ -5,6 +5,7 @@ import { createReadStream, type BigIntStats } from "node:fs";
 import { open, readFile, realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording } from "./fsdb-recording";
 import type { VideTrace } from "./rtl-trace";
 import type { IndexedPartSelect } from "./shared/protocol";
 import {
@@ -2073,6 +2074,18 @@ export async function waveformHash(file: string) {
     if (fileHashes.get(filename)?.hash === hash) fileHashes.delete(filename);
     throw error;
   }
+}
+
+export async function fsdbContentHash(file: string) {
+  const recording = await inspectFsdbRecording(file);
+  if (!recording?.segmented) return waveformHash(file);
+  const digest = createHash("sha256").update("virtual-fsdb-v1\0");
+  for (const paths of [recording.manifests, recording.segments]) {
+    digest.update(`${paths.length}:`);
+    for (const member of paths) digest.update(await waveformHash(member));
+  }
+  await assertFsdbRecordingIdentity(file, recording.identity);
+  return digest.digest("hex");
 }
 
 async function executionSourceIdentity(

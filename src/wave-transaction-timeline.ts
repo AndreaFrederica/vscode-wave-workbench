@@ -4,11 +4,11 @@ import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import type * as vscode from "vscode";
-import { waveformHash } from "./rtl-execution";
+import { fsdbContentHash } from "./rtl-execution";
 import type { VerificationEvent } from "./verification-events";
 import { parseWaveTick } from "./shared/wave-tick";
 import { femtosecondsPerTick } from "./wave-time";
-import { validTransactionId } from "./verification-segmented-transactions";
+import { validTransactionId } from "./shared/fsdb-reference";
 import { assertFsdbRecordingIdentity } from "./fsdb-recording";
 import type {
   TransactionHierarchyMode, TransactionRowMode, TransactionScope, TransactionTrackColor, TransactionTrackConditions, TransactionTrackLayout,
@@ -411,7 +411,7 @@ export async function prepareVirtualStream(
   allowedIds?: ReadonlySet<string>,
 ) {
   const selection = definition.selectedResults;
-  if (selection && await waveformHash(filename) !== selection.sha256)
+  if (selection && await fsdbContentHash(filename) !== selection.sha256)
     throw Error("The FSDB contents changed. Create a new virtual stream from the search results.");
   signal.throwIfAborted();
   assertCurrent();
@@ -2300,7 +2300,7 @@ export function showTransactionTimeline(
         }
         lookupStatus = "Creating virtual stream…";
         render();
-        const sha256 = await waveformHash(file);
+        const sha256 = await fsdbContentHash(file);
         signal.throwIfAborted();
         await verifyRecording();
         await tabs.createVirtualStream({ name, expressions: [], selectedResults: { ids: [...selectedIds], sha256, partial } },

@@ -3,9 +3,9 @@
 import { open, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
+import { isVirtualFsdb } from "./shared/fsdb-reference";
 
-export const isVirtualFsdb = (filename: string) => /\.vf$/i.test(filename);
-export const isFsdb = (filename: string) => /\.(?:fsdb|vf)$/i.test(filename);
+export { isFsdb, isVirtualFsdb } from "./shared/fsdb-reference";
 
 const header = "@FSDB rc file Version 1.0";
 const manifestLimit = 1024 * 1024;
@@ -50,6 +50,7 @@ export async function inspectFsdbRecording(filename: string) {
   let remaining = memberLimit;
   const ancestors = new Set<string>();
   const segments: string[] = [];
+  const manifests: string[] = [];
   const visit = async (path: string, member: boolean): Promise<{ identity: string; segmented: boolean } | undefined> => {
     const file = await open(path, "r").catch(() => undefined);
     if (!file) {
@@ -81,6 +82,7 @@ export async function inspectFsdbRecording(filename: string) {
       await file.close();
     }
     ancestors.add(metadata);
+    manifests.push(path);
     const hash = createHash("sha256").update(metadata);
     const folder = dirname(await realpath(path));
     for (const name of members) {
@@ -93,7 +95,7 @@ export async function inspectFsdbRecording(filename: string) {
     return { identity: hash.digest("hex"), segmented: true };
   };
   const recording = await visit(filename, false);
-  return recording && { ...recording, segments };
+  return recording && { ...recording, segments, manifests };
 }
 
 export async function assertFsdbRecordingIdentity(filename: string, identity: string | undefined) {

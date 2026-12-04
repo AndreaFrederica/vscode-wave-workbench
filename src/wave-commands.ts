@@ -78,7 +78,7 @@ import type {
 import { isHierarchyRowMode, isVerdiHierarchyMode, separatesTransactionMessages } from "./wave-virtual-stream-project";
 import { transactionDisplayRows, transactionHierarchyRows } from "./wave-transaction-display-rows";
 import { readNativeVerdiTransactionRows, verifyVerdiTransactionRows } from "./wave-verdi-transaction-rows";
-import { waveformHash } from "./rtl-execution";
+import { fsdbContentHash, waveformHash } from "./rtl-execution";
 import { matchUvmSequenceThreads, readUvmSequenceThreads } from "./uvm-sequence-thread-recording";
 import { uvmSequenceTrackKey, type UvmSequenceTrack } from "./shared/uvm-sequence-track";
 import { validDecoderInstances, type DecoderInstance } from "./decoder-runtime/types";
@@ -831,9 +831,12 @@ export function registerWaveCommands(
     }
   }
 
-  async function addUvmSequenceTracks(viewer: Viewer, filename: string, version: string, events: VerificationEvent[]) {
-    const sha256 = await waveformHash(filename);
+  async function addUvmSequenceTracks(viewer: Viewer, filename: string, version: string,
+    events: VerificationEvent[], identity?: string,
+  ) {
+    const sha256 = await fsdbContentHash(filename);
     if (viewer.disposed) return;
+    await assertFsdbRecordingIdentity(filename, identity);
     if (transactionRecording(filename) !== version) throw Error("The FSDB recording changed. Reopen the sequence browser.");
     const tracks = new Map<string, UvmSequenceTrack>();
     for (const event of events) {
@@ -861,16 +864,20 @@ export function registerWaveCommands(
     if (typeof key !== "string" || typeof id !== "string") return;
     const track = viewer.document.view?.uvmSequenceTracks?.find(item => uvmSequenceTrackKey(item) === key);
     if (!track?.executions.some(event => event.id === id)) return;
+    const snapshot = await inspectFsdbRecording(track.recording);
+    const identity = snapshot?.segmented ? snapshot.identity : undefined;
     const version = transactionRecording(track.recording);
-    if (await waveformHash(track.recording) !== track.sha256 || transactionRecording(track.recording) !== version)
+    if (await fsdbContentHash(track.recording) !== track.sha256 || transactionRecording(track.recording) !== version)
       throw Error("The UVM track recording changed. Add the executions from the current FSDB.");
+    await assertFsdbRecordingIdentity(track.recording, identity);
     if (viewer.disposed) return;
     if (!open) {
-      selectTransaction(transactionSelections, version, id);
+      selectTransaction(transactionSelections, transactionRecording(track.recording, identity), id);
       return;
     }
     const recording = await readVerificationEvents(track.recording, {
       kind: "transaction", scale: viewer.meta.scale, backend: createVerificationBackend, transactionQuery: { id },
+      recordingIdentity: identity,
     }, AbortSignal.timeout(30000));
     if (!viewer.disposed && transactionRecording(track.recording) === version && recording.events[0]?.uvmSequence)
       await browseNativeTransaction(viewer, recording, recording.events[0]);
@@ -1349,7 +1356,7 @@ export function registerWaveCommands(
       if (nativeLayout) {
         const mode = ref[3];
         if (!isVerdiHierarchyMode(mode)) throw Error("Expected a Verdi row layout.");
-        const sha256 = await waveformHash(filename);
+        const sha256 = await fsdbContentHash(filename);
         signal.throwIfAborted();
         assertCurrent();
         const home = vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(filename)).get<string>("verdiHome") ||
@@ -4310,7 +4317,8 @@ export function registerWaveCommands(
         if (viewer.disposed) return;
         const addToWaveform = sequenceVersion !== undefined && coverage?.finalized &&
           viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep"
-          ? (selected: VerificationEvent[]) => addUvmSequenceTracks(viewer, recording.filename, sequenceVersion, selected)
+          ? (selected: VerificationEvent[]) => addUvmSequenceTracks(viewer, recording.filename, sequenceVersion, selected,
+            "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined)
           : undefined;
         const event = await pickUvmHistoryEvent(viewer, sequenceEvents, "Recorded UVM sequences",
           [coverageNotes, threadNote].filter(Boolean).join(" · "), false, recording.filename, undefined, {
