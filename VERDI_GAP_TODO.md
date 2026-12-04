@@ -11603,6 +11603,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **定向验收。** 模拟 `vcsmx_rebuild` 只保留 `vcs TB`、`src_files_vhdl` 提供 `pkg.vhd`、`dut.vhdl`、`tb.vhd`。恢复结果包含三份 VHDL 源、清单指纹、顶层 `TB`，类型检查和 VCS-MX 定向测试通过。
 - [ ] **真实能力限制。** 本批仍未从 `vcsmx_rebuild` 的 `gmake` 依赖中重建原始 `vhdlan` 分析命令。Workbench 使用 VCS 已生成的源清单恢复绑定，重新编译仍依赖用户工程中的完整 VCS-MX 命令。
 
+### 长期对齐批次 1385
+
+- [x] **独立事务概览的精确时间缩放。** `overviewBins` 的分箱现在使用已换算到 `scaleFs` 的窗口边界和事务起点。此前查询单位细于 FSDB 原始 tick 时，独立后端会把原始 tick 与目标单位直接比较，导致所有起点挤在首个分箱。
+- [x] **真实录波验收。** 对 `1ns` 关系录波以 `scaleFs=1` 查询 `1ns–321ns` 的四个概览分箱，独立后端返回 `[80,80,80,80]`。detail `limit=1` 仍不影响计数。
+- [x] **验证。** Native Rust 单元测试 14 项、主程序测试 6 项和独立关系排序定向 Node 测试通过。
+- [ ] **剩余范围。** 当前概览仍按事务起点计数，与 Verdi 可能使用的区间占用或重叠可视密度仍需原版专门夹具核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

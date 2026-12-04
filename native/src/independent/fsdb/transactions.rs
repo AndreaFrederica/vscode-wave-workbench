@@ -458,11 +458,10 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
                     }
                 }
                 if let Some(bins) = overview.as_mut() {
-                    let first = query.start.as_deref().and_then(|value| value.parse::<u64>().ok()).unwrap();
-                    let last = query.end.as_deref().and_then(|value| value.parse::<u64>().ok()).unwrap();
-                    let width = u128::from(last - first);
-                    let begin = start.max(first);
-                    let position = ((u128::from(begin - first) * bins.len() as u128) / width)
+                    let (first, last, scale) = window.expect("overview requires a transaction window");
+                    let begin = u128::from(start) * scale;
+                    let width = last - first;
+                    let position = ((begin.max(first) - first) * bins.len() as u128 / width)
                         .min(bins.len() as u128 - 1) as usize;
                     bins[position] += 1;
                     continue;
