@@ -10481,6 +10481,9 @@ async function* planWaveformGroup(
         if (options.edgeTolerance || condition) {
           const comparisonScales = { reference: referenceScale, candidate: candidateScale, offset: comparisonOffset };
           const replayAperture = clockReplayWindows && clockComparisonWindows && strobe?.synchronizedAperture;
+          const stableSharedAperture = !orderedComparison && !replayAperture && clockComparisonWindows &&
+            comparisonOffset === 0n && referenceScale === candidateScale && options.trigger &&
+            "clock" in options.trigger.reference && "clock" in options.trigger.candidate;
           const edges = replayAperture
             ? replayClockWindows(left, right, clockReplayWindows, apertureStart, comparisonScales,
               options, orderedComparison, operation, replayAperture,
@@ -10509,7 +10512,8 @@ async function* planWaveformGroup(
                 row.candidateEndFsExclusive = String(candidateEnd);
                 row.candidateTick = String(candidateTime / candidateScale);
               }
-              differences.push({ pair, ...windowIdentity, ...row });
+              differences.push({ pair, ...windowIdentity, ...row, ...(stableSharedAperture &&
+                row.startFs === row.candidateStartFs && { referenceSampleFs: row.startFs, candidateSampleFs: row.startFs }) });
               if (differences.length > maxDifferences) {
                 differences.sort(compareDifferences);
                 const latest = differences.pop()!;

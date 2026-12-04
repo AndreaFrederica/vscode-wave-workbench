@@ -660,7 +660,9 @@ export function createComparisonRunner(
       if (reportOccurrences.get(key) !== 1 || verifiedPair === undefined) return row;
       const sample = rows.get(key);
       if (!sample || sample.candidateSampleFs === undefined || sample.referenceSampleFs === undefined) return row;
-      if (strict || !replay.complete || declaredNCompareClockGate(comparisonSettingsFor(replay, sample.pair).options)) {
+      const { trigger } = comparisonSettingsFor(replay, sample.pair).options;
+      const pairedClocks = trigger && "clock" in trigger.reference && "clock" in trigger.candidate;
+      if (strict || !replay.complete || pairedClocks) {
         const pairKey = `${row.pair}/${verifiedPair}/${sample.pair}`;
         if (!checkedPairs.has(pairKey)) checkedPairs.set(pairKey, canVerifyReplayPair(replay, sample.pair) &&
           sameFanInRecords(result, pair => pair === row.pair, replay, sample.pair) &&

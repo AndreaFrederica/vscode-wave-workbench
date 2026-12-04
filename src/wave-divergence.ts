@@ -236,7 +236,7 @@ async function traceVhdlInputHistory(
         (row.candidateEndFsExclusive ?? row.candidateSampleFs) === (seed.candidateEndFsExclusive ?? candidateFs) &&
         row.referenceTick === seed.referenceTick && row.candidateTick === seed.candidateTick &&
         row.referenceValue === seed.referenceValue && row.candidateValue === seed.candidateValue);
-      if (matches.length !== 1 || matches[0].cycle === undefined) continue;
+      if (matches.length !== 1 || (!combinedReplay && matches[0].cycle === undefined)) continue;
       cycle = matches[0].cycle;
     }
     const byPair = new Map<number, ComparisonDifference[]>();
@@ -250,6 +250,18 @@ async function traceVhdlInputHistory(
       const pair = indices.get(keys[index])!;
       if (unavailable.has(pair)) continue;
       const rows = byPair.get(pair);
+      if (combinedReplay && cycle === undefined) {
+        const matches = rows?.filter(row => row.referenceSampleFs !== undefined &&
+          row.referenceSampleFs === row.candidateSampleFs && BigInt(row.referenceSampleFs) >= start &&
+          BigInt(row.referenceSampleFs) < time && BigInt(row.endFsExclusive) > time &&
+          row.candidateEndFsExclusive !== undefined && BigInt(row.candidateEndFsExclusive) > time &&
+          time === BigInt(input.candidate.cursorTick) * candidateScale &&
+          row.referenceValue === input.reference.cursorValue && row.candidateValue === input.candidate.cursorValue);
+        if (matches?.length === 1) input.history = {
+          onset: matches[0], throughFs: String(time), startsAtWindowBoundary: matches[0].referenceSampleFs === cycleWindow!.startFs,
+        };
+        continue;
+      }
       if (!rows?.length || combinedReplay && rows.some(row => row.cycle === undefined)) continue;
       if (combinedReplay) rows.sort((a, b) => a.cycle! - b.cycle!);
       const terminal = cycleWindow ? rows.findIndex(row => row.cycle === cycle &&
