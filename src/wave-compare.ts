@@ -7663,7 +7663,16 @@ async function* planWaveformGroup(
         left.points.at(-1) === end && right.points.at(-1) === end &&
         "periodFs" in rules[0] && "periodFs" in rules[1] && rules[0].periodFs === rules[1].periodFs &&
         rules[0].delayFs === rules[1].delayFs && rules[0].widthFs === rules[1].widthFs ? end : undefined;
-      return { intervals, condition, closingStrobe, cycleGateEnd, sharedRestart, repeatedRestarts, terminalPeriodicOpening,
+      // A shared clock edge on the selection end closes a mismatch that
+      // retains its values after the final positive-width aperture.
+      const terminalClockOpening = nativePairLimit !== undefined && !orderedStrobes && offset === 0n &&
+        referenceScale === candidateScale && filteredSide === undefined && matchingPoints && samePositiveWindows &&
+        left.points.at(-1) === end &&
+        enable.traces.every(trace => trace.at(-1)?.active) &&
+        rules.every(rule => "clock" in rule && BigInt(rule.setupFs ?? "0") === 0n && BigInt(rule.holdFs ?? "0") > 0n &&
+          BigInt(rule.sampleFs ?? "0") === 0n) ? end : undefined;
+      const terminalStrobeOpening = terminalPeriodicOpening ?? terminalClockOpening;
+      return { intervals, condition, closingStrobe, cycleGateEnd, sharedRestart, repeatedRestarts, terminalStrobeOpening,
         enableStarts: orderedClosing ? conditions.map(gates => gates[0].start) : undefined,
         closingTimes: orderedClosing ? [conditions[0][0].end, conditions[1][0].end] as const : undefined,
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
@@ -8435,7 +8444,7 @@ async function* planWaveformGroup(
             shiftedWindows, skippedWindows,
             extendedStarts, exhaustedClockLags, clockTail, sparseClock, matchingPoints, alternatingClock, retainedAlternatingClock, lateEnabledClock, earlyEnabledClock,
             separatedClock, narrowClock, overlappingClockTail, pairedEnabledWindows, laggingEnabledClock,
-            leadingEnabledClock, unequalPeriods, initialPeriods, terminalPeriodicOpening } = strobe;
+            leadingEnabledClock, unequalPeriods, initialPeriods, terminalStrobeOpening } = strobe;
           const unequalExhaustion = unequalPeriods?.exhaustion;
           const cursorKey = `${start}/${end}`;
           const cursor = unequalPeriods && periodicConditionCursor.get(cursorKey);
@@ -9865,7 +9874,7 @@ async function* planWaveformGroup(
           } : undefined;
           const samples = compareStrobeWindows(left, right, comparisonWindows, scales, offset, options, operation, setupOnly,
             condition, sharedEnables, closingStrobe, cycleGateEnd, end, onGlitch, closingTimes, retainedEnd?.start,
-            extendedStarts, overlapHeldThrough ?? sparseClock?.single?.heldThrough ?? terminalPeriodicOpening,
+            extendedStarts, overlapHeldThrough ?? sparseClock?.single?.heldThrough ?? terminalStrobeOpening,
             unequalPeriods !== undefined || narrowClock !== undefined ||
               pairedEnabledWindows !== undefined || laggingEnabledClock !== undefined,
             measureStrobe(pair, windowStart, end, requiredStrobeWindows > 0));
