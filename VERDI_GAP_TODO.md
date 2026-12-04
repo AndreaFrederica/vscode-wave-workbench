@@ -11728,6 +11728,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 混合语言源清单加入行内注释及引号路径中的 `#` 后仍恢复完整源集合。TypeScript 类型检查、构建和 VCS 清单定向测试通过。
 - [ ] **剩余范围。** 非 UTF-8 编码、厂商专用转义和其他源清单文件命名仍需继续核对。
 
+### 长期对齐批次 1404
+
+- [x] **桌面读取已收集 Analyzer 操作。** Assertion Attempts 现在可选择已保存的 Verdi `result.json`，校验录波路径、属性路径及物理起止区间后，列出全部原生操作。选择操作会把波形游标定位到注解 tick，并打开原生注解行，保留局部、声明、引用和位索引字段。
+- [x] **验证。** 复用已有 Analyzer 报告身份校验、FSDB 身份校验和操作解析实现。TypeScript 类型检查和构建通过，已有 Analyzer 解析与全量 Node 回归保持通过。
+- [ ] **剩余范围。** 成功 attempt 的原生局部值和分层操作仍受 Verdi 导出内容限制，原生 Factory View 的 priority tie-break 仍需真实桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

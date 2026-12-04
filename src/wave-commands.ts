@@ -42,6 +42,7 @@ import {
 import { showLogTrack } from "./wave-log-track";
 import { assertionStagesForAttempts, readRecordedExpressions, summarizeAssertionAttempts } from "./verification-assertion-summary";
 import { compareAssertionRecordings } from "./verification-assertion-compare";
+import { readVerdiAssertionReport } from "./verdi-assertion-operations";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
 import { digitalValue, femtosecondsPerTick, findComparisonSignal } from "./wave-compare";
@@ -4744,6 +4745,7 @@ export function registerWaveCommands(
           const selectedStage = await vscode.window.showQuickPick([
             { label: "Attempt end", description: "", stage: undefined, action: "end" },
             ...(canAnalyze ? [{ label: "Open Verdi Assertion Analyzer…", description: "", stage: undefined, action: "analyzer" }] : []),
+            ...(isFsdb(file.fsPath) ? [{ label: "Open collected Analyzer report…", description: "", stage: undefined, action: "report" }] : []),
             ...(expressionIdentity ? [{ label: "Browse recorded expressions…", description: "", stage: undefined, action: "expressions" }] : []),
             ...(stages ?? []).map(stage => ({
               label: stage.sequence + " · " + stage.stage,
@@ -4758,6 +4760,47 @@ export function registerWaveCommands(
             assertionSnapshot?.identity ?? (coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined));
           if (selectedStage.action === "analyzer")
             return openRecordedAssertionAnalyzer(file, event, viewer, assertionSnapshot?.identity);
+          if (selectedStage.action === "report") {
+            const [report] = await vscode.window.showOpenDialog({
+              title: "Select the collected Verdi Analyzer report",
+              defaultUri: vscode.Uri.file(dirname(recording.filename)),
+              filters: { "Analyzer report": ["json"] }, canSelectMany: false,
+            }) ?? [];
+            if (!report || viewer.disposed) return;
+            const native = await readVerdiAssertionReport(report.fsPath, controller.signal);
+            if (resolve(native.analysis.waveform) !== resolve(recording.filename) ||
+                native.analysis.path !== event.path || event.nativeTime?.end === undefined)
+              throw Error("The collected Analyzer report does not identify this assertion attempt.");
+            const physical = (tick: string) => BigInt(tick) * BigInt(native.analysis.scaleFs);
+            if (physical(native.analysis.start) !== BigInt(event.nativeTime.start) * BigInt(event.nativeTime.scaleFs) ||
+                physical(native.analysis.end) !== BigInt(event.nativeTime.end) * BigInt(event.nativeTime.scaleFs))
+              throw Error("The collected Analyzer report does not identify this assertion interval.");
+            const operation = await vscode.window.showQuickPick(native.operations.map(item => ({
+              label: item.expression + " = " + item.value,
+              description: [item.section, "line " + item.line,
+                item.tick === undefined ? undefined : physical(item.tick) + " fs"].filter(Boolean).join(" · "),
+              detail: [item.local && "local " + item.local, item.declaration && item.declaration,
+                item.reference && "reference " + item.reference,
+                item.bitIndex === undefined ? undefined : "bit " + item.bitIndex].filter(Boolean).join(" · "),
+              item,
+            })), { title: "Verdi Analyzer operations", matchOnDescription: true, matchOnDetail: true });
+            if (!operation || viewer.disposed) return;
+            const tickFs = operation.item.tick === undefined ?
+              BigInt(event.nativeTime.end) * BigInt(event.nativeTime.scaleFs) : physical(operation.item.tick);
+            const scale = femtosecondsPerTick(viewer.meta.scale);
+            const tick = tickFs / scale;
+            if (viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep" && tickFs % scale === 0n &&
+                tick >= BigInt(viewer.meta.start) && tick <= BigInt(viewer.meta.end)) {
+              viewer.panel.reveal(viewer.panel.viewColumn, true);
+              await editWaveView(viewer, { action: "cursor", tick: String(tick), reveal: true }, controller.signal);
+            }
+            const document = await vscode.workspace.openTextDocument(vscode.Uri.file(native.analysis.annotations));
+            const position = new vscode.Position(operation.item.line - 1, 0);
+            await vscode.window.showTextDocument(document, {
+              viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(position, position),
+            });
+            return;
+          }
           if (selectedStage.action === "expressions" && expressionIdentity)
             return browseAssertionExpressions(recording.filename, expressionIdentity, event, viewer);
           if (selectedStage.stage && stageEvidence) {
