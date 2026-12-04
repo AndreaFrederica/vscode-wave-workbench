@@ -10824,6 +10824,31 @@ test("recorded UVM history keeps phase IDs, objection counts and factory source 
   }
 });
 
+test("UVM factory reports can be read from a simulator log", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-uvm-factory-log-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, "sim.log"), [
+    "UVM_INFO reporter(1) @ 3 ns: reporter [UVM/FACTORY/PRINT]",
+    "#### Factory Configuration",
+    "Instance Overrides:",
+    "  payload  uvm_test_top.exact  exact_payload",
+    "Type Overrides:",
+    "  payload  general_payload",
+    "All types registered with the factory: 3 total",
+    "  payload",
+    "  general_payload",
+    "  exact_payload",
+    "####",
+  ].join("\n"));
+  const [recording] = callTraceMcp(directory, [["wave_events", { path: "sim.log", kind: "uvm" }]]);
+  const snapshot = recording.events.find(event => event.uvmFactorySnapshot)?.uvmFactorySnapshot;
+  assert.deepEqual(snapshot.overrides, [
+    { originalType: "payload", instance: "uvm_test_top.exact", overrideType: "exact_payload" },
+    { originalType: "payload", overrideType: "general_payload" },
+  ]);
+  assert.equal(snapshot.registeredTypeCount, 3);
+});
+
 const uvmObjectionFixture = process.env.WAVE_TEST_VCS_UVM_OBJECTIONS;
 test("recorded class lookup requires the enclosing SystemVerilog scope", () => {
   const { recordedUvmClassDeclarations } = require("../dist/verification-uvm-history");

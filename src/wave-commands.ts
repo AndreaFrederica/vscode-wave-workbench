@@ -4482,9 +4482,11 @@ export function registerWaveCommands(
       const nativeTable = mode === "native-table";
       const file = recordingUri ?? (
         await vscode.window.showOpenDialog({
-            title: uvm || factory || sequences ? "Open an FSDB UVM recording" :
+            title: factory ? "Open a UVM factory recording or log" :
+              uvm || sequences ? "Open an FSDB UVM recording" :
             windowed ? "Open an FSDB transaction recording" : "Open the verification timeline recording",
-          filters: windowed || uvm || sequences || nativeTable ? { "FSDB": ["fsdb", "vf"] } : { "Verification records": ["fsdb", "vf", "jsonl", "log", "txt"] },
+          filters: factory ? { "UVM factory records": ["fsdb", "vf", "log", "txt", "jsonl"] } :
+            windowed || uvm || sequences || nativeTable ? { "FSDB": ["fsdb", "vf"] } : { "Verification records": ["fsdb", "vf", "jsonl", "log", "txt"] },
         })
       )?.[0];
       if (!file) return;
@@ -4507,30 +4509,33 @@ export function registerWaveCommands(
         transactionQuery = selected.scope;
       }
       if (uvm || factory) {
-        if (!isFsdb(file.fsPath)) throw Error("Select an FSDB UVM recording.");
-        const catalog = await readVerificationEvents(file.fsPath, {
-          backend: createVerificationBackend, transactionQuery: { streamsOnly: true },
-        }, AbortSignal.timeout(30000));
-        if (viewer.disposed) return;
-        const streams = "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
-        uvmStreams = streams;
-        const items = streams.flatMap(stream => {
-          const history = uvmHistoryStream(stream);
-          return history && (!factory || history.kind === "factory") ? [{
-            label: history.kind + " · " + history.subject,
-            description: stream,
-            stream,
-          }] : [];
-        });
-        if (!items.length) {
-          void vscode.window.showInformationMessage("No recorded UVM history streams in this FSDB.");
-          return;
+        if (!isFsdb(file.fsPath)) {
+          if (!factory) throw Error("Select an FSDB UVM recording.");
+        } else {
+          const catalog = await readVerificationEvents(file.fsPath, {
+            backend: createVerificationBackend, transactionQuery: { streamsOnly: true },
+          }, AbortSignal.timeout(30000));
+          if (viewer.disposed) return;
+          const streams = "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
+          uvmStreams = streams;
+          const items = streams.flatMap(stream => {
+            const history = uvmHistoryStream(stream);
+            return history && (!factory || history.kind === "factory") ? [{
+              label: history.kind + " · " + history.subject,
+              description: stream,
+              stream,
+            }] : [];
+          });
+          if (!items.length) {
+            void vscode.window.showInformationMessage("No recorded UVM history streams in this FSDB.");
+            return;
+          }
+          const selected = await vscode.window.showQuickPick(items, {
+            title: factory ? "Recorded UVM factory streams" : "Recorded UVM history streams",
+          });
+          if (!selected || viewer.disposed) return;
+          transactionQuery = { stream: selected.stream };
         }
-        const selected = await vscode.window.showQuickPick(items, {
-          title: factory ? "Recorded UVM factory streams" : "Recorded UVM history streams",
-        });
-        if (!selected || viewer.disposed) return;
-        transactionQuery = { stream: selected.stream };
       }
       if (windowed) {
         if (!isFsdb(file.fsPath)) throw Error("Select an FSDB transaction recording.");
@@ -4600,6 +4605,13 @@ export function registerWaveCommands(
         truncated && "truncated", invalid && invalid + " invalid records",
         coverage && !coverage.complete && "partial recording coverage",
       ].filter(Boolean).join(" · ");
+      const factoryEvents = factory
+        ? events.filter(event => event.uvmFactory || event.uvmFactorySnapshot)
+        : events;
+      if (factory && !factoryEvents.length) {
+        void vscode.window.showInformationMessage("No UVM factory records in the selected log or FSDB.");
+        return;
+      }
       if (sequences) {
         const sequenceEvents = events.filter(event => event.uvmSequence && event.nativeTransaction && event.nativeTime);
         if (!sequenceEvents.length) {
@@ -4760,7 +4772,7 @@ export function registerWaveCommands(
             return;
           }
         }
-      } else event = uvm || factory ? await pickUvmHistoryEvent(viewer, events,
+      } else event = uvm || factory ? await pickUvmHistoryEvent(viewer, factory ? factoryEvents : events,
         factory ? "Recorded UVM factory history" : "Recorded UVM history", coverageNotes,
         !truncated && !invalid, recording.filename, uvmStreams)
         : (await vscode.window.showQuickPick(

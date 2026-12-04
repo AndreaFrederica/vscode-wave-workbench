@@ -11710,6 +11710,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **定向验证。** POSIX Factory 夹具核对首选覆盖和范围摘要。Analyzer 临时报告核对完整操作列表。TypeScript 类型检查、构建和两项定向 Node 测试通过。
 - [ ] **剩余范围。** Verdi 原生 Factory View 的注册表树布局、更多优先级 tie-break 及成功 Analyzer attempt 的原生局部值仍需真实夹具继续核对。
 
+### 长期对齐批次 1401
+
+- [x] **日志型 Factory View 输入。** `Browse Recorded UVM Factory…` 现在可直接打开仿真日志或 JSONL 日志中的 `[UVM/FACTORY/PRINT]` 报告，解析注册类型总数、具名类型、类型覆盖和实例覆盖。FSDB 的 `FAC_TRACE` 事务入口继续保留，日志中的注册表快照可直接在同一选择器中打开。
+- [x] **定向验证。** 合成仿真日志核对 `payload` 的类型覆盖、`uvm_test_top.exact` 的实例覆盖及注册总数。TypeScript 类型检查、构建和日志解析定向测试通过。
+- [ ] **剩余范围。** 原生 Factory View 的树形节点展开、注册类型来源文件和完整 priority tie-break 仍需真实桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
