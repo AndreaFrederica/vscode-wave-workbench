@@ -197,9 +197,15 @@ async function traceVhdlInputHistory(
     const seedPair = pairs.length;
     if (nativeSeed) pairs.push(nativeSeed.pair);
     const { ignoreX, ignoreZ, stateMap } = options;
-    const alignment = cycleWindow ? {
-      alignment: options.alignment,
+    const alignment = nativeSeed ? {
       trigger: options.trigger,
+      candidateOffsetFs: options.candidateOffsetFs,
+      startFs: options.startFs,
+      endFs: options.endFs,
+      timeWindows: options.timeWindows,
+      nativeMaxErrorsPerSignal: 10000,
+    } : cycleWindow ? {
+      alignment: options.alignment,
       startFs: cycleWindow.startFs,
       endFs: cycleWindow.endFs,
     } : { startFs: String(start), endFs: String(time), candidateOffsetFs: String(offset) };
@@ -219,6 +225,8 @@ async function traceVhdlInputHistory(
       const matches = comparison.differences.filter(row => row.pair === seedPair &&
         (row.referenceSampleFs ?? row.startFs) === referenceFs &&
         row.candidateSampleFs === candidateFs &&
+        row.endFsExclusive === seed.endFsExclusive &&
+        (row.candidateEndFsExclusive ?? row.candidateSampleFs) === (seed.candidateEndFsExclusive ?? candidateFs) &&
         row.referenceTick === seed.referenceTick && row.candidateTick === seed.candidateTick &&
         row.referenceValue === seed.referenceValue && row.candidateValue === seed.candidateValue);
       if (matches.length !== 1 || matches[0].cycle === undefined) continue;
@@ -866,14 +874,12 @@ export async function traceComparisonDivergence(
       }));
     }
   }
-  const nativeClockPoint = (trigger: NonNullable<ComparisonGroup["trigger"]>["reference"] | undefined) =>
-    trigger && "clock" in trigger && BigInt(trigger.setupFs ?? "-1") === 0n &&
-    BigInt(trigger.holdFs ?? "-1") === 0n && BigInt(trigger.sampleFs ?? "0") === 0n;
   // Use the same paired clocks and verify the selected native report row before deriving its cycle.
-  const nativeCycle = cycles && result.nativeReport?.resolvedRule && !pairOptions.condition &&
+  const nativeCycle = cycles && result.nativeReport?.resolvedRule && seed.nativeCode === 510 &&
+    pairOptions.trigger && !pairOptions.condition &&
     pairOptions.digitalSampling !== "ordered" && !alignment.clockGap &&
     (pairOptions.timeWindows?.length ?? 1) === 1 &&
-    nativeClockPoint(pairOptions.trigger?.reference) && nativeClockPoint(pairOptions.trigger?.candidate);
+    "clock" in pairOptions.trigger.reference && "clock" in pairOptions.trigger.candidate;
   const cycleWindow = cycles && pairOptions.alignment && !pairOptions.trigger && !pairOptions.condition && seed.cycle !== undefined
     ? { ...referenceRange, cycle: seed.cycle }
     : nativeCycle ? { ...referenceRange, nativeSeed: { pair: names, row: seed } } : undefined;
