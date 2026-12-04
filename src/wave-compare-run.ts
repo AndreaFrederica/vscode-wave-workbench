@@ -24,7 +24,7 @@ import {
   type ComparisonProject,
 } from "./wave-compare-project";
 import { compileNCompareRule, readComparisonInput } from "./wave-ncompare";
-import { ncompareMixedTimeUnitsWarning, readNCompareReport, type NCompareReportSummary } from "./wave-ncompare-report";
+import { ncompareMixedTimeUnitsWarning, readNCompareReport, readNCompareReports, type NCompareReportSummary } from "./wave-ncompare-report";
 import { withNativeNCompareReport, withNCompareRuleFile } from "./wave-ncompare-native";
 
 export function createComparisonRunner(
@@ -219,7 +219,22 @@ export function createComparisonRunner(
   }
 
   async function runNativeReport(filename: string, signal: AbortSignal, limit?: number): Promise<ComparisonResult> {
-    const result = await readNCompareReport(filename, signal, limit);
+    return enrichNativeReport(await readNCompareReport(filename, signal, limit), signal);
+  }
+
+  async function runNativeReports(filename: string, signal: AbortSignal, limit?: number, pair?: unknown) {
+    const reports = await readNCompareReports(filename, signal, limit);
+    if (pair !== undefined && (typeof pair !== "number" || !Number.isSafeInteger(pair) || !reports[pair]))
+      throw Error("Specify a valid zero-based nCompare waveform pair.");
+    const selected = pair === undefined ? reports : [reports[pair as number]];
+    for (const report of selected) {
+      signal.throwIfAborted();
+      await enrichNativeReport(report, signal);
+    }
+    return selected;
+  }
+
+  async function enrichNativeReport(result: ComparisonResult, signal: AbortSignal): Promise<ComparisonResult> {
     await inspectNativeOutOfWindowValues(result, signal);
     const rows = result.differences.filter(row => row.nativeCode === 510 &&
       result.groups?.[row.pair]?.digitalSampling === "ordered");
@@ -289,11 +304,13 @@ export function createComparisonRunner(
   return {
     run,
     runNativeReport,
+    runNativeReports,
     prepareNativeTrace,
     regressionInput,
     async traceInput(filename: string, args: Record<string, unknown>, operation: AbortSignal) {
       if (/\.nce$/i.test(filename)) {
-        const result = await runNativeReport(filename, operation);
+        const result = args.waveformPair === undefined ? await runNativeReport(filename, operation) :
+          (await runNativeReports(filename, operation, undefined, args.waveformPair))[0];
         return prepareNativeTrace(result, Number(args.difference ?? 0), operation, {
           rule: args.rule as string | undefined,
           reference: args.referenceProject as string | undefined,
@@ -321,12 +338,12 @@ export function createComparisonRunner(
       const engine = args.engine === "workbench" ? "workbench" : undefined;
       if (engine && /\.nce$/i.test(filename))
         throw Error("Use the original rule or comparison project to run a Workbench comparison.");
-      const result = /\.nce$/i.test(filename)
-        ? await runNativeReport(filename, signal, limit)
-        : await runInput(filename, signal, limit, engine);
-      return args.format === "text"
-        ? { project: filename, text: comparisonReport(result) }
-        : { project: filename, ...result };
+      if (!/\.nce$/i.test(filename) && args.waveformPair !== undefined)
+        throw Error("Waveform pair selection requires an nCompare report.");
+      const results = /\.nce$/i.test(filename)
+        ? await runNativeReports(filename, signal, limit, args.waveformPair)
+        : [await runInput(filename, signal, limit, engine)];
+      return comparisonReportOutput(filename, results, args.format === "text");
     },
   };
 
@@ -360,9 +377,14 @@ export function createComparisonRunner(
     let project: ComparisonProject;
     let result: ComparisonResult;
     if (reportInput) {
-      result = await runNativeReport(filename, signal);
-      if (!await matchesWaveforms({ reference: result.reference.path, candidate: result.candidate.path }, reference, candidate))
-        return;
+      const reports = await readNCompareReports(filename, signal);
+      const matches = [];
+      for (const item of reports) {
+        if (await matchesWaveforms({ reference: item.reference.path, candidate: item.candidate.path }, reference, candidate)
+          .catch(() => false)) matches.push(item);
+      }
+      if (matches.length !== 1) return;
+      result = await enrichNativeReport(matches[0], signal);
       project = { reference, candidate, pairs: result.pairs };
     } else {
       const input = await readComparisonInput(filename, signal);
@@ -1072,4 +1094,10 @@ export function comparisonReport(result: ComparisonResult) {
       lines.push("Additional mapping gaps " + result.omittedMappingIssues);
   }
   return lines.join("\n") + "\n";
+}
+
+export function comparisonReportOutput(filename: string, results: ComparisonResult[], text: boolean) {
+  if (text) return { project: filename, text: results.map(comparisonReport).join("\n\n") };
+  return results.length === 1 ? { project: filename, ...results[0] }
+    : { project: filename, waveformPairs: results };
 }

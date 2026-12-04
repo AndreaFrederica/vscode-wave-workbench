@@ -7,7 +7,7 @@ import type * as vscode from "vscode";
 import { editWaveView } from "./wave-view-tools";
 import {
   comparisonPlotRange,
-  comparisonReport,
+  comparisonReportOutput,
   createComparisonRunner,
   comparisonSettingsFor,
   referenceWindowFor,
@@ -88,9 +88,11 @@ function differenceProperties(result: ComparisonResult, item: ComparisonResult["
   };
 }
 
-function resultPage(result: ComparisonResult, nonce: string) {
-  const failed = result.ruleDiagnostics?.length || result.nativeReport?.messages.some(item => item.code === "101");
-  const rows = result.differences
+function resultPage(results: ComparisonResult[], nonce: string) {
+  const [result] = results;
+  const multiple = results.length > 1;
+  const failed = results.some(report => report.ruleDiagnostics?.length || report.nativeReport?.messages.some(item => item.code === "101"));
+  const rows = results.map((result, reportIndex) => result.differences
     .map((item, index) => {
       const pair = result.pairs[item.pair];
       const { candidateSample, candidateStart, candidateEnd } = differenceTimes(result, item);
@@ -113,7 +115,7 @@ function resultPage(result: ComparisonResult, nonce: string) {
             ' · <button data-action="recorded-' + side + '">定位选区外取值 ' + escape(later.recordedFs) + " fs</button></span>" : "");
       };
       return (
-        '<tr data-index="' + index + '" data-start="' + escape(item.startFs) +
+        '<tr data-index="' + index + '" data-report="' + reportIndex + '" data-start="' + escape(item.startFs) +
         '" data-end="' + escape(item.endFsExclusive) +
         '" data-reference="' + escape(pair.reference) + '" data-candidate="' + escape(pair.candidate) + '">' +
         '<td><button data-action="jump">' +
@@ -133,7 +135,7 @@ function resultPage(result: ComparisonResult, nonce: string) {
         '"><span class="signal">' +
         escape(pair.reference) +
         "</span>" +
-        value("reference") +
+        (multiple ? '<span class="candidate-time">波形对 ' + (reportIndex + 1) + '</span>' : "") + value("reference") +
         (item.referenceSampleFs !== undefined && item.referenceSampleFs !== item.startFs
           ? '<span class="candidate-time">取样 ' + escape(item.referenceSampleFs) + " fs</span>" : "") +
         "</td>" +
@@ -150,7 +152,8 @@ function resultPage(result: ComparisonResult, nonce: string) {
         "</td></tr>"
       );
     })
-    .join("");
+    .join("")).join("");
+  const pairSummary = (report: ComparisonResult) => escape(report.reference.project) + " ↔ " + escape(report.candidate.project);
   return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
     <style nonce="${nonce}">
@@ -188,16 +191,21 @@ function resultPage(result: ComparisonResult, nonce: string) {
       tr.filter-match { background:var(--vscode-diffEditor-insertedTextBackground); }
       tr.selected { background:var(--vscode-list-activeSelectionBackground); color:var(--vscode-list-activeSelectionForeground); }
     </style></head><body>
-    <header><h2>波形比较</h2><p>基准 ${escape(result.reference.project)}<br>待测 ${escape(result.candidate.project)}</p></header>
-    <p>${failed ? "比较失败 · 比较信号 " + (result.nativeReport?.comparedSignals ?? 0) :
+    <header><h2>波形比较</h2>${multiple
+      ? "<ol>" + results.map(report => "<li>" + pairSummary(report) + "</li>").join("") + "</ol>"
+      : "<p>基准 " + escape(result.reference.project) + "<br>待测 " + escape(result.candidate.project) + "</p>"}</header>
+    <p>${failed ? "比较失败 · 比较信号 " + results.reduce((total, report) => total + (report.nativeReport?.comparedSignals ?? 0), 0) :
       result.reason === "noOverlap" ? "两次运行没有重叠时间窗" :
-      result.differences.length + " 处差异" + (result.truncated ? "（结果已截断）" : "")}</p>
+      results.reduce((total, report) => total + report.differences.length, 0) + " 处差异" +
+      (results.some(report => report.truncated) ? "（结果已截断）" : "")}</p>
     ${result.windows && result.windows.length > 1 ? "<details><summary>" + result.windows.length +
       " 个已比较时间窗</summary><ul>" + result.windows.map(({ reference }) =>
         "<li>" + escape(reference.startFs + "–" + reference.endFs + " fs") + "</li>").join("") +
       "</ul></details>" : ""}
-    ${result.nativeReport ? "<p>Verdi nCompare 报告 · 比较信号 " + result.nativeReport.comparedSignals +
-      " · 差异记录 " + result.nativeReport.mismatches + "</p>" : result.groups ? "<p>使用各信号对的比较规则</p>" :
+    ${result.nativeReport ? "<p>Verdi nCompare 报告 · 比较信号 " +
+      results.reduce((total, report) => total + (report.nativeReport?.comparedSignals ?? 0), 0) +
+      " · 差异记录 " + results.reduce((total, report) => total + (report.nativeReport?.mismatches ?? 0), 0) + "</p>" :
+      result.groups ? "<p>使用各信号对的比较规则</p>" :
       result.alignment.mode === "time" ? "<p>数字信号比较 · " + (result.digitalSampling === "ordered" ? "含同刻有序变化" : "槽末稳定值") + "</p>" : ""}
     ${result.alignment.mode === "cycle" ? "<p>时钟边沿对齐 · 基准 " + result.alignment.referenceCycles + " 拍 · 待测 " + result.alignment.candidateCycles + " 拍" + (result.alignment.clockGap ? " · 比较覆盖不完整" : "") + "</p>" : ""}
     <div class="tools"><input id="filter" aria-label="按信号、实例、时间或值筛选" placeholder="按信号、实例、时间或值筛选">
@@ -216,6 +224,9 @@ function resultPage(result: ComparisonResult, nonce: string) {
     <dialog id="filter-dialog" aria-labelledby="filter-title">
       <h3 id="filter-title">差异筛选</h3>
       <form id="filter-form">
+        ${multiple ? '<label>波形对<select name="waveformPair"><option value="">全部波形对</option>' +
+          results.map((report, index) => '<option value="' + index + '">' + (index + 1) + " · " + pairSummary(report) + '</option>').join("") +
+          '</select></label>' : ""}
         <label>查找侧<select name="side"><option value="both">任一侧</option><option value="reference">基准</option><option value="candidate">待测</option></select></label>
         <label>实例路径<input name="scope" placeholder="例如 top.dut"></label>
         <label>相对层数<input name="depth" type="number" min="0" step="1" placeholder="0 为本层，留空为所有层"></label>
@@ -237,18 +248,20 @@ function resultPage(result: ComparisonResult, nonce: string) {
     </dialog>
     <table><thead><tr><th>基准开始 (fs)</th><th>基准结束，不含 (fs)</th><th>基准值</th><th>待测值和时间</th></tr></thead>
     <tbody>${rows}</tbody></table>
-    ${result.stabilityViolations?.length
-      ? "<h3>稳定性违例</h3><ul>" + result.stabilityViolations.map((item, index) =>
-        '<li><button data-action="stability-jump" data-check="' + index + '">' +
+    ${results.some(report => report.stabilityViolations?.length)
+      ? "<h3>稳定性违例</h3><ul>" + results.flatMap((result, reportIndex) => (result.stabilityViolations ?? []).map((item, index) =>
+        '<li data-report="' + reportIndex + '"><button data-action="stability-jump" data-check="' + index + '">' +
         escape((item.changeFs ?? item.startFs) + " fs") + "</button> " +
+        (multiple ? "波形对 " + (reportIndex + 1) + " · " : "") +
         escape((item.side === "reference" ? "基准" : "待测") + " · " + result.pairs[item.pair][item.side] +
-          " · " + item.kind + " · " + item.startFs + "–" + item.endFs + " fs") + "</li>").join("") + "</ul>" : ""}
-    ${result.conditionExhaustions.length
-      ? "<h3>条件触发耗尽（533）</h3><ul>" + result.conditionExhaustions.map((item, index) =>
-        '<li><button data-action="condition-jump" data-check="' + index + '">' +
+          " · " + item.kind + " · " + item.startFs + "–" + item.endFs + " fs") + "</li>")).join("") + "</ul>" : ""}
+    ${results.some(report => report.conditionExhaustions.length)
+      ? "<h3>条件触发耗尽（533）</h3><ul>" + results.flatMap((result, reportIndex) => result.conditionExhaustions.map((item, index) =>
+        '<li data-report="' + reportIndex + '"><button data-action="condition-jump" data-check="' + index + '">' +
         escape(item.startFs + " fs") + "</button> " +
+        (multiple ? "波形对 " + (reportIndex + 1) + " · " : "") +
         escape((item.side === "reference" ? "基准" : "待测") + " · " + result.pairs[item.pair][item.side] +
-          " · " + item.startFs + "–" + item.endFs + " fs") + "</li>").join("") + "</ul>" : ""}
+          " · " + item.startFs + "–" + item.endFs + " fs") + "</li>")).join("") + "</ul>" : ""}
     ${result.nativeReport?.messages.length ? "<h3>nCompare 消息</h3><ul>" + result.nativeReport.messages.map(item =>
       "<li>" + escape([item.code, item.line, item.text].filter(part => part !== undefined).join(" · ")) + "</li>").join("") +
       "</ul>" : ""}
@@ -336,7 +349,7 @@ function resultPage(result: ComparisonResult, nonce: string) {
         if (scroll) row.scrollIntoView({block:"nearest"});
         actions.classList.remove("no-selection");
         updateNavigation();
-        if (action) host.postMessage({action, index:Number(row.dataset.index)});
+        if (action) host.postMessage({action, index:Number(row.dataset.index), reportIndex:Number(row.dataset.report)});
       }
       function refreshFilter() {
         const filter = quickFilter.value.toLowerCase().trim();
@@ -360,6 +373,10 @@ function resultPage(result: ComparisonResult, nonce: string) {
           filterCount.hidden = !filtering;
           filterCount.textContent = matches + " / " + rows.length + " 处差异匹配";
           filterReset.disabled = !filtering;
+        }
+        for (const check of document.querySelectorAll("li[data-report]")) {
+          check.hidden = advanced?.display === "filtered" && advanced.waveformPair !== "" &&
+            check.dataset.report !== advanced.waveformPair;
         }
         updateNavigation();
       }
@@ -426,13 +443,14 @@ function resultPage(result: ComparisonResult, nonce: string) {
         const end = to === undefined ? undefined : BigInt(to);
         const scope = hierarchy(values.get("scope").trim());
         const side = values.get("side");
+        const waveformPair = values.get("waveformPair") ?? "";
         const source = values.get("search") === "previous" && advanced ? [...advanced.rows] : rows;
         const matched = source.filter(row =>
-          overlaps(row, start, end) && (
+          (!waveformPair || row.dataset.report === waveformPair) && overlaps(row, start, end) && (
             (side !== "candidate" && matchesScope(row.dataset.reference, scope, depth)) ||
             (side !== "reference" && matchesScope(row.dataset.candidate, scope, depth))
           ));
-        advanced = { rows: new Set(matched), display: values.get("display") };
+        advanced = { rows: new Set(matched), display: values.get("display"), waveformPair };
         appliedFilter = values;
         filterDialog.close();
         refreshFilter();
@@ -458,7 +476,10 @@ function resultPage(result: ComparisonResult, nonce: string) {
         event.preventDefault();
         move(position);
       });
-      if (sync) document.getElementById("all-errors").onclick = () => host.postMessage({action:"all-errors"});
+      if (sync) document.getElementById("all-errors").onclick = () => {
+        const pair = advanced?.waveformPair;
+        host.postMessage({action:"all-errors", reportIndex:pair ? Number(pair) : undefined});
+      };
       if (sync) sync.onchange = () => {
         if (!sync.checked) host.postMessage({action:"stop-navigation"});
       };
@@ -469,7 +490,8 @@ function resultPage(result: ComparisonResult, nonce: string) {
         const button = event.target.closest("button[data-action]");
         const row = event.target.closest("tbody tr");
         if (button?.dataset.check !== undefined)
-          host.postMessage({action: button.dataset.action, index: Number(button.dataset.check)});
+          host.postMessage({action: button.dataset.action, index: Number(button.dataset.check),
+            reportIndex: Number(button.closest("li[data-report]").dataset.report)});
         else if (button) select(row || selected || visible[0], button.dataset.action);
         else if (row) select(row, sync?.checked ? "navigate" : undefined);
       };
@@ -561,11 +583,12 @@ export function registerWaveComparison(
     );
     panels.set(filename, panel);
     const controller = new AbortController();
+    let results: ComparisonResult[] = [];
     let result: ComparisonResult | undefined;
     let activePair: number | undefined;
     const sideViews: [Viewer?, Viewer?] = [];
     let jumping = false;
-    let pendingNavigation: number | undefined;
+    let pendingNavigation: { index: number; reportIndex: number } | undefined;
     const programmatic = new WeakMap<Viewer, string>();
     const appliedWindow = new WeakMap<Viewer, string>();
     rebound.set(filename, (viewer) => {
@@ -662,18 +685,62 @@ export function registerWaveComparison(
         controller.signal,
       ).catch((error) => log(String(error)));
     });
+    async function openPairViewer(report: ComparisonResult, side: 0 | 1) {
+      const existing = report === result ? sideViews[side] : undefined;
+      if (existing && !existing.disposed) return existing;
+      const file = (side === 0 ? report.reference : report.candidate).project;
+      const viewer = await (/\.waveproj$/i.test(file)
+        ? files.openProject(file, columns[side])
+        : files.openWaveform(file, { column: columns[side] }));
+      if (!viewer || viewer.disposed) return;
+      if (report === result) sideViews[side] = viewer;
+      return viewer;
+    }
+    async function addDifferenceSignals(reports: ComparisonResult[]) {
+      let added = 0;
+      for (const report of reports) {
+        const { differences, pairs } = report;
+        if (!differences.length) continue;
+        if (report.reference.path === report.candidate.path)
+          throw Error("Opening both comparison sides requires two distinct waveform files.");
+        const left = await openPairViewer(report, 0);
+        const right = await openPairViewer(report, 1);
+        if (!left || !right) continue;
+        const mismatched = [...new Set(differences.map(item => item.pair))];
+        await Promise.all([left, right].map(async (view, side) => {
+          const key = side === 0 ? "reference" : "candidate";
+          const endpoints = [...new Set(mismatched.map(pair => pairs[pair][key]))];
+          const signals = new Set<string>();
+          for (let start = 0; start < endpoints.length; start += 32) {
+            controller.signal.throwIfAborted();
+            const batch = await Promise.all(endpoints.slice(start, start + 32)
+              .map(endpoint => comparisonWaveSignals(view.backend, endpoint)));
+            for (const names of batch) for (const name of names) signals.add(name);
+          }
+          view.panel.reveal(columns[side], true);
+          await editWaveView(view, { action: "add", signals: [...signals] }, controller.signal);
+        }));
+        added += mismatched.length;
+      }
+      panel.reveal(code.ViewColumn.Three, true);
+      await panel.webview.postMessage({
+        message: "已添加报告中的 " + added + " 对差异信号" + (reports.some(report => report.truncated) ? "（报告已截断）" : ""),
+      });
+    }
     const messages = panel.webview.onDidReceiveMessage(
-      async function handleMessage({ action, index, from, to }: {
-        action: string; index: number; from?: string; to?: string;
+      async function handleMessage({ action, index, from, to, reportIndex }: {
+        action: string; index: number; from?: string; to?: string; reportIndex?: number;
       }) {
         if (action === "stop-navigation") {
           pendingNavigation = undefined;
           return;
         }
+        const requestedIndex = reportIndex ?? 0;
+        const requested = Number.isSafeInteger(requestedIndex) ? results[requestedIndex] : undefined;
         if (action === "properties") {
-          const item = Number.isSafeInteger(index) ? result?.differences[index] : undefined;
-          if (result && item)
-            await panel.webview.postMessage({ properties: differenceProperties(result, item) });
+          const item = Number.isSafeInteger(index) ? requested?.differences[index] : undefined;
+          if (requested && item)
+            await panel.webview.postMessage({ properties: differenceProperties(requested, item) });
           return;
         }
         if (action === "filter-time") {
@@ -689,7 +756,7 @@ export function registerWaveComparison(
           await panel.webview.postMessage({ filterTime });
           return;
         }
-        if (result && (action === "export-json" || action === "export-text")) {
+        if (results.length && (action === "export-json" || action === "export-text")) {
           const json = action === "export-json";
           try {
             const destination = await code.window.showSaveDialog({
@@ -700,10 +767,8 @@ export function registerWaveComparison(
               ),
             });
             if (destination) {
-              const contents = json
-                ? JSON.stringify({ project: filename, ...result }, null, 2) +
-                  "\n"
-                : comparisonReport(result);
+              const output = comparisonReportOutput(filename, results, !json);
+              const contents = json ? JSON.stringify(output, null, 2) + "\n" : String(output.text);
               await code.workspace.fs.writeFile(
                 destination,
                 Buffer.from(contents),
@@ -715,12 +780,12 @@ export function registerWaveComparison(
           return;
         }
         if (jumping && action === "navigate" && Number.isSafeInteger(index)) {
-          pendingNavigation = index;
+          if (requested) pendingNavigation = { index, reportIndex: requestedIndex };
           return;
         }
         const addAll = action === "all-errors";
         if (
-          !result ||
+          !requested ||
           (!addAll && !Number.isSafeInteger(index)) ||
           jumping ||
           ![
@@ -739,26 +804,24 @@ export function registerWaveComparison(
           ].includes(action)
         )
           return;
-        const entry = result.differences[index];
-        const stability = action === "stability-jump" ? result.stabilityViolations?.[index] : undefined;
-        const condition = action === "condition-jump" ? result.conditionExhaustions[index] : undefined;
+        const entry = requested.differences[index];
+        const stability = action === "stability-jump" ? requested.stabilityViolations?.[index] : undefined;
+        const condition = action === "condition-jump" ? requested.conditionExhaustions[index] : undefined;
         const check = stability ?? condition;
         const isCheck = action === "stability-jump" || action === "condition-jump";
-        if (addAll ? !result.differences.length : isCheck ? !check : !entry) return;
+        if (!addAll && (isCheck ? !check : !entry)) return;
         jumping = true;
         try {
-          const waveProjects = [result.reference.project, result.candidate.project];
-          const open = async (side: 0 | 1) => {
-            const existing = sideViews[side];
-            if (existing && !existing.disposed) return existing;
-            const file = waveProjects[side];
-            const viewer = await (/\.waveproj$/i.test(file)
-              ? files.openProject(file, columns[side])
-              : files.openWaveform(file, { column: columns[side] }));
-            if (!viewer || viewer.disposed) return;
-            sideViews[side] = viewer;
-            return viewer;
-          };
+          if (addAll) {
+            await addDifferenceSignals(reportIndex === undefined ? results : [requested]);
+            return;
+          }
+          if (result !== requested) {
+            result = requested;
+            sideViews.length = 0;
+            activePair = undefined;
+          }
+          const open = (side: 0 | 1) => openPairViewer(requested, side);
           if (check || action.startsWith("recorded-") || action.startsWith("source-") ||
               action.startsWith("trace-") && action !== "trace-divergence") {
             const side = (check ? check.side === "candidate" : action.endsWith("candidate")) ? 1 : 0;
@@ -827,28 +890,6 @@ export function registerWaveComparison(
           const right = await open(1);
           if (!right) return;
           const views = [left, right] as const;
-          if (addAll) {
-            const { differences, pairs, truncated } = result;
-            const mismatched = [...new Set(differences.map(item => item.pair))];
-            await Promise.all(views.map(async (view, side) => {
-              const key = side === 0 ? "reference" : "candidate";
-              const endpoints = [...new Set(mismatched.map(pair => pairs[pair][key]))];
-              const signals = new Set<string>();
-              for (let start = 0; start < endpoints.length; start += 32) {
-                controller.signal.throwIfAborted();
-                const batch = await Promise.all(endpoints.slice(start, start + 32)
-                  .map(endpoint => comparisonWaveSignals(view.backend, endpoint)));
-                for (const names of batch) for (const name of names) signals.add(name);
-              }
-              view.panel.reveal(columns[side], true);
-              await editWaveView(view, { action: "add", signals: [...signals] }, controller.signal);
-            }));
-            panel.reveal(code.ViewColumn.Three, true);
-            await panel.webview.postMessage({
-              message: "已添加报告中的 " + mismatched.length + " 对差异信号" + (truncated ? "（报告已截断）" : ""),
-            });
-            return;
-          }
           let names = result.pairs[entry.pair];
           let focus = entry;
           if (action === "trace-divergence") {
@@ -987,8 +1028,8 @@ export function registerWaveComparison(
           jumping = false;
           const pending = pendingNavigation;
           pendingNavigation = undefined;
-          if (pending !== undefined && !controller.signal.aborted)
-            void handleMessage({ action: "navigate", index: pending });
+          if (pending && !controller.signal.aborted)
+            void handleMessage({ action: "navigate", ...pending });
         }
       },
     );
@@ -1001,10 +1042,11 @@ export function registerWaveComparison(
       windows.delete(filename);
     });
     panel.webview.html = project ? "<p>正在比较波形…</p>" : "<p>正在读取 nCompare 报告…</p>";
-    void (project ? runner.run(project, controller.signal) : runner.runNativeReport(filename, controller.signal))
+    void (project ? runner.run(project, controller.signal).then(report => [report]) : runner.runNativeReports(filename, controller.signal))
       .then((data) => {
         if (controller.signal.aborted) return;
-        result = data;
+        results = data;
+        [result] = data;
         panel.webview.html = resultPage(data, randomBytes(16).toString("hex"));
       })
       .catch((error) => {

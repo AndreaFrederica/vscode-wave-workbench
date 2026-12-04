@@ -53,6 +53,12 @@ const scaleUnit = (field: string) => /[mupnf]$/i.test(field) ? field + "s" : fie
 const range = (start: bigint, end: bigint): Range => ({ startFs: String(start), endFs: String(end) });
 
 export async function readNCompareReport(filename: string, operation: AbortSignal, limit = 1000): Promise<ComparisonResult> {
+  const reports = await readNCompareReports(filename, operation, limit);
+  if (reports.length !== 1) throw Error("Select a waveform pair from the nCompare report.");
+  return reports[0];
+}
+
+export async function readNCompareReports(filename: string, operation: AbortSignal, limit = 1000): Promise<ComparisonResult[]> {
   operation.throwIfAborted();
   const file = await open(filename, "r");
   let report: string;
@@ -63,6 +69,23 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
   } finally {
     await file.close();
   }
+  const header: string[] = [];
+  const sections: string[][] = [];
+  let section: string[] | undefined;
+  for (const line of report.split(/\r?\n/)) {
+    operation.throwIfAborted();
+    if (!/^\s*\d/.test(line)) continue;
+    if (/^\s*500\s/.test(line)) {
+      section = [];
+      sections.push(section);
+    }
+    (section ?? header).push(line);
+  }
+  if (!sections.length) return [readSection(filename, header, operation, limit)];
+  return sections.map(section => readSection(filename, [...header, ...section], operation, limit, sections.length > 1));
+}
+
+function readSection(filename: string, lines: string[], operation: AbortSignal, limit: number, multiple = false): ComparisonResult {
   const options = new Map<string, Options>();
   const triggerOptions = new Map<string, NCompareReportSummary["pairTriggers"][number][number]>();
   const rawOptions = new Map<string, string>();
@@ -106,7 +129,7 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
   }
 
   const oneSided: string[][] = [];
-  for (const line of report.split(/\r?\n/)) {
+  for (const line of lines) {
     operation.throwIfAborted();
     if (!/^\s*\d/.test(line)) continue;
     const [code, ...fields] = line.match(/"(?:\\.|[^"\\])*"|`[^`]*`|\S+/g) ?? [];
@@ -151,8 +174,6 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
           const base = dirname(filename);
           const leftPath = resolve(base, strip(left));
           const rightPath = resolve(base, strip(right));
-          if (reference && (leftPath !== reference.path || rightPath !== candidate?.path))
-            throw Error("This report contains more than one waveform pair.");
           reference = { path: leftPath, project: leftPath, scale: scaleUnit(leftScale) };
           candidate = { path: rightPath, project: rightPath, scale: scaleUnit(rightScale) };
           scales = [femtosecondsPerTick(reference.scale), femtosecondsPerTick(candidate.scale)];
@@ -238,7 +259,10 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
     else stabilityViolations.push({ pair, side, window, startFs, endFs, startTick,
       kind: code === "530" ? "setup" : code === "531" ? "hold" : "cycle" });
   }
-  const reportWindows = [...options.values()].flatMap(option => option.windows);
+  const applicableOptions = multiple
+    ? [...new Set(pairOptions)].flatMap(id => options.get(id) ?? [])
+    : [...options.values()];
+  const reportWindows = applicableOptions.flatMap(option => option.windows);
   summary.pairSettings = settings;
   const ranges = (windows: Options["windows"], side: "reference" | "candidate") => {
     const bounds = windows.flatMap(window => window[side] ? [window[side]] : []);
@@ -274,7 +298,7 @@ export async function readNCompareReport(filename: string, operation: AbortSigna
   return {
     reference, candidate, nativeReport: summary,
     range: referenceRange, candidateRange, pairs, groups, options: {}, windows: undefined, reason: undefined,
-    alignment: alignmentFor(options.size === 1 ? options.values().next().value?.offset : undefined),
+    alignment: alignmentFor(applicableOptions.length === 1 ? applicableOptions[0].offset : undefined),
     digitalSampling: "mixed",
     differences, firstDifference: differences[0] ?? null, stabilityViolations, conditionExhaustions,
     truncated, issues: [], mappingIssues: [], omittedMappingIssues: 0,

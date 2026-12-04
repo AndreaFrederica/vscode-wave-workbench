@@ -508,6 +508,7 @@ export const toolDefinitions = [
       project: { type: "string" },
       limit: { type: "integer", minimum: 1, maximum: 1000 },
       format: { type: "string", enum: ["json", "text"] },
+      waveformPair: { type: "integer", minimum: 0, description: "Select a zero-based waveform pair from a Verdi .nce report. Omit to return all pairs." },
       engine: { type: "string", enum: ["workbench"], description: "Compute supported comparison rules in Workbench." },
     },
     ["project"],
@@ -518,6 +519,7 @@ export const toolDefinitions = [
     {
       project: { type: "string" },
       difference: { type: "integer", minimum: 0, maximum: 999, description: "Zero-based difference row. Defaults to the first difference." },
+      waveformPair: { type: "integer", minimum: 0, description: "Zero-based waveform pair in a Verdi .nce report. Required for multi-pair reports." },
       rule: { type: "string", description: "Original .ncr path for a Verdi report, resolved relative to the report." },
       referenceProject: { type: "string", description: "Optional .waveproj for the report's reference waveform and its RTL bindings." },
       candidateProject: { type: "string", description: "Optional .waveproj for the report's candidate waveform and its RTL bindings." },

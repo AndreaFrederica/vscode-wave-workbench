@@ -16,7 +16,7 @@ const {
 const { compileNamePattern, parseNameCaptures } = require("../dist/wave-compare-name-pattern");
 const { readNCompareRule } = require("../dist/wave-ncompare");
 const { withNativeNCompareReport } = require("../dist/wave-ncompare-native");
-const { readNCompareReport } = require("../dist/wave-ncompare-report");
+const { readNCompareReport, readNCompareReports } = require("../dist/wave-ncompare-report");
 const { comparisonPlotRange, comparisonReport, comparisonSettingsFor, createComparisonRunner } = require("../dist/wave-compare-run");
 const { registerWaveComparison } = require("../dist/wave-compare-editor");
 const { rankUpstreamWaveforms, traceComparisonDivergence } = require("../dist/wave-divergence");
@@ -149,6 +149,40 @@ test("nCompare reports retain native intervals, clocks and partial signal pairs"
   assert.equal(nativeLimit.differences.length, 1);
   assert.equal(nativeLimit.truncated, true);
   assert.equal(nativeLimit.complete, false);
+});
+
+test("nCompare waveform pairs keep separate bounds, ticks and one-sided evidence", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-nce-waveform-pairs-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "multi.nce");
+  await writeFile(filename, [
+    '100 "multi.ncr" 0 0',
+    "010 3 F F 1000 100 F F 0ns 0ns 0ns 1 0ns 60ns 2 2",
+    "010 6 F F 1000 100 F F 0ns 0ns 5ns 1 70ns 90ns 5 5",
+    '500 "one/left.fsdb" "one/right.fsdb" 1p 1p 1 1 2',
+    '510 11ns 11ns 2ns 2ns "/tb/q" "/tb/q" 3 1 2 1 0',
+    '531 12ns 2ns F "/tb/q" 3 1 2',
+    '500 "two/left.fsdb" "two/right.fsdb" 1n 1p 1 1 2',
+    '510 80ns 75ns 2ns 2ns "/tb/q" "/tb/q" 6 4 5 0 1',
+    '533 76ns 2ns F "/tb/q" 6 4 5',
+  ].join("\n"));
+  const reports = await readNCompareReports(filename, operation());
+  assert.deepEqual(reports.map(item => item.pairs), [
+    [{ reference: "tb.q", candidate: "tb.q" }], [{ reference: "tb.q", candidate: "tb.q" }],
+  ]);
+  assert.deepEqual(reports.map(item => [
+    path.relative(directory, item.reference.path),
+    item.firstDifference.referenceTick, item.firstDifference.candidateTick,
+    item.range.startFs, item.range.endFs, item.alignment.candidateOffsetFs,
+  ]), [
+    [path.join("one", "left.fsdb"), "11000", "11000", "0", "60000000", "0"],
+    [path.join("two", "left.fsdb"), "80", "75000", "70000000", "90000000", "5000000"],
+  ]);
+  assert.equal(reports[0].stabilityViolations[0].pair, 0);
+  assert.deepEqual(reports[0].conditionExhaustions, []);
+  assert.equal(reports[1].conditionExhaustions[0].pair, 0);
+  assert.deepEqual(reports[1].stabilityViolations, []);
+  await assert.rejects(readNCompareReport(filename, operation()), /Select a waveform pair/);
 });
 
 test("nCompare mixed-precision one-sided reports restore the affected waveform ticks", async t => {
