@@ -1350,23 +1350,11 @@ fn run(
             r.assertion_records,
             r.keep_assertion_cursor.unwrap_or(false),
         ),
-        "fsdbTransactions" if independent => {
-            let query = r.transaction_query.as_ref().and_then(Value::as_object);
-            if !query.is_some_and(|query| query.get("streamsOnly").and_then(Value::as_bool) == Some(true) &&
-                query.keys().all(|key| matches!(key.as_str(), "streamsOnly" | "scaleFs"))) {
-                return Err("The independent FSDB transaction reader supports the stream catalogue only".into());
-            }
-            let catalog = wavebench_reader::independent::fsdb::transaction_catalog(
-                r.path.ok_or("Missing transaction FSDB path")?,
-            ).map_err(|error| error.to_string())?;
-            let mut result = serde_json::to_value(catalog).map_err(|error| error.to_string())?;
-            result["transactions"] = json!([]);
-            result["relations"] = json!([]);
-            result["visited"] = json!(0);
-            result["unreadable"] = json!(0);
-            result["truncated"] = json!(false);
-            Ok(result)
-        }
+        "fsdbTransactions" if independent => wavebench_reader::independent::fsdb::read_transactions(
+            r.path.ok_or("Missing transaction FSDB path")?,
+            r.limit.unwrap_or(10000),
+            r.transaction_query,
+        ).map_err(|error| error.to_string()),
         #[cfg(fsdb)]
         "fsdbTransactions" => fsdb_assertions::read_transactions(
             &r.path.ok_or("Missing transaction FSDB path")?,

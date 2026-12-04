@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{super::{bytes::{invalid, Cursor, Input}, codec::Compression}, FileReader};
-use serde::Serialize;
+use super::{super::{bytes::{invalid, Cursor, Input}, codec::{Compression, MAX_BLOCK}}, events::{timestamp, Symbols}, FileReader};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, io, path::Path};
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TransactionCatalog {
+struct TransactionCatalog {
     scale: String,
     streams: BTreeSet<String>,
     relation_names: BTreeSet<String>,
     finalized: bool,
+    stream_ids: BTreeMap<u16, String>,
 }
 
-pub fn transaction_catalog(path: impl AsRef<Path>) -> io::Result<TransactionCatalog> {
-    let mut file = FileReader::open(path)?;
+fn transaction_catalog(file: &mut FileReader) -> io::Result<TransactionCatalog> {
     let mut scopes = BTreeMap::new();
     let mut streams = BTreeSet::new();
+    let mut stream_ids = BTreeMap::new();
     let mut relation_names = BTreeSet::new();
     let [scope_blocks, definition_blocks, _] = std::mem::take(&mut file.container.transaction_blocks);
     for block in scope_blocks {
@@ -28,14 +28,18 @@ pub fn transaction_catalog(path: impl AsRef<Path>) -> io::Result<TransactionCata
         if data.len() > 1 << 16 {
             return Err(invalid("FSDB transaction declaration page exceeds bounds"));
         }
-        read_definitions(&data, page << 16, &mut scopes, &mut streams, &mut relation_names)?;
+        read_definitions(&data, page << 16, &mut scopes, &mut stream_ids, &mut relation_names)?;
+    }
+    streams.extend(stream_ids.values().cloned());
+    if streams.len() != stream_ids.len() {
+        return Err(invalid("Duplicate FSDB transaction stream declaration"));
     }
     if !scopes.is_empty() {
         return Err(invalid("Missing FSDB transaction stream declarations"));
     }
     let final_size = Cursor::new(&file.read(0x528, 8)?).uint(8)?;
-    Ok(TransactionCatalog { scale: file.container.timescale, streams, relation_names,
-        finalized: final_size == file.container.file_bytes })
+    Ok(TransactionCatalog { scale: file.container.timescale.clone(), streams, relation_names,
+        finalized: final_size == file.container.file_bytes, stream_ids })
 }
 
 fn record_scope(scopes: &mut BTreeMap<usize, String>, names: &[String], input: &mut Cursor<'_>) -> io::Result<()> {
@@ -87,7 +91,7 @@ fn read_scopes(data: &[u8], scopes: &mut BTreeMap<usize, String>) -> io::Result<
 }
 
 fn read_definitions(data: &[u8], base: usize, scopes: &mut BTreeMap<usize, String>,
-    streams: &mut BTreeSet<String>, relations: &mut BTreeSet<String>) -> io::Result<()> {
+    streams: &mut BTreeMap<u16, String>, relations: &mut BTreeSet<String>) -> io::Result<()> {
     let mut input = Cursor::new(data);
     input.expect(0xbf)?;
     while !input.remaining().is_empty() {
@@ -107,7 +111,7 @@ fn read_definitions(data: &[u8], base: usize, scopes: &mut BTreeMap<usize, Strin
                     if !matches!(flags, 0x10 | 0x18) {
                         return Err(invalid("Unrecognized FSDB transaction stream flags"));
                     }
-                    input.uint(2)?;
+                    let id = input.uint(2)? as u16;
                     if input.take(3)? != [3, 0x2e, 1] {
                         return Err(invalid("Unrecognized FSDB transaction stream type"));
                     }
@@ -120,8 +124,8 @@ fn read_definitions(data: &[u8], base: usize, scopes: &mut BTreeMap<usize, Strin
                         0x12 | 0x13 | 0x26 | 0x2c => input.expect(3)?,
                         _ => return Err(invalid("Unrecognized FSDB transaction stream declaration metadata")),
                     }
-                    if !streams.insert(format!("{scope}.{name}")) {
-                        return Err(invalid("Duplicate FSDB transaction stream declaration"));
+                    if streams.insert(id, format!("{scope}.{name}")).is_some() {
+                        return Err(invalid("Duplicate FSDB transaction stream ID"));
                     }
                 }
                 0xd0 => {
@@ -146,4 +150,158 @@ fn read_definitions(data: &[u8], base: usize, scopes: &mut BTreeMap<usize, Strin
         }
     }
     Ok(())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct Query {
+    streams_only: bool,
+    stream: Option<String>,
+    id: Option<String>,
+    ids: Option<Vec<String>>,
+    start: Option<String>,
+    end: Option<String>,
+    scale_fs: Option<String>,
+    offset: Option<usize>,
+    // Callers request index construction as a hint for windowed reads.
+    #[serde(rename = "buildIndex")]
+    _build_index: bool,
+}
+
+struct TransactionRow {
+    id: u64,
+    stream: u16,
+    start: u64,
+    end: Option<u64>,
+    label: u32,
+}
+
+fn read_rows(file: &mut FileReader, catalog: &TransactionCatalog) -> io::Result<Vec<TransactionRow>> {
+    let range = file.container.transaction_records.clone();
+    if catalog.streams.is_empty() {
+        return Ok(Vec::new());
+    }
+    if range.start >= range.end || range.end > file.container.dictionary_extensions.start ||
+        range.end - range.start > MAX_BLOCK as u64 {
+        return Err(invalid("Invalid FSDB transaction record section bounds"));
+    }
+    let packed = file.read(range.start, (range.end - range.start) as usize)?;
+    let mut section = Cursor::new(&packed);
+    let mut decoded = 0;
+    let mut rows = Vec::new();
+    let mut ids = BTreeSet::new();
+    while !section.remaining().is_empty() {
+        let size = section.uint(4)? as usize;
+        let data = file.codec.fsdb(Compression::Lzo1c, section.take(size)?, None)?;
+        decoded += data.len();
+        if decoded > MAX_BLOCK {
+            return Err(invalid("FSDB transaction records exceed the decoded byte budget"));
+        }
+        let mut row = Cursor::new(&data);
+        while !row.remaining().is_empty() {
+            let id = row.uint(8)?;
+            let flags = row.uint(2)?;
+            if flags & 0xff03 != 0x0403 {
+                return Err(invalid("Unsupported FSDB transaction record flags"));
+            }
+            let start = timestamp(&mut row, 1 << ((flags >> 4) & 3))?;
+            let stop = timestamp(&mut row, 1 << ((flags >> 6) & 3))?;
+            // The ordering field uses an eight-byte sentinel for an unfinished record.
+            let order = row.uint(1 << ((flags >> 2) & 3))?;
+            let end = (order != i64::MAX as u64).then_some(stop);
+            let label = u32::from(row.byte()?);
+            let stream = row.uint(2)? as u16;
+            row.expect(1)?;
+            match row.byte()? {
+                4 => { row.uint(4)?; row.expect(0)?; }
+                6 => { row.uint(4)?; if row.uint(4)? != 0 { return Err(invalid("Unsupported FSDB transaction payload")); } }
+                _ => return Err(invalid("Unsupported FSDB transaction record layout")),
+            }
+            if stop < start || !catalog.stream_ids.contains_key(&stream) || !ids.insert(id) || rows.len() >= 1_000_000 {
+                return Err(invalid("Invalid FSDB transaction interval, stream, or ID"));
+            }
+            rows.push(TransactionRow { id, stream, start, end, label });
+        }
+    }
+    Ok(rows)
+}
+
+fn physical_scale(value: &str) -> Option<u64> {
+    let end = value.find(|c: char| !c.is_ascii_digit())?;
+    let unit = match value[end..].trim() {
+        "s" => 1_000_000_000_000_000, "ms" => 1_000_000_000_000, "us" => 1_000_000_000,
+        "ns" => 1_000_000, "ps" => 1_000, "fs" => 1, _ => return None,
+    };
+    value[..end].parse::<u64>().ok()?.checked_mul(unit)
+}
+
+pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Value>) -> io::Result<Value> {
+    let query: Query = query.map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?.unwrap_or_default();
+    let mut file = FileReader::open(path)?;
+    let catalog = transaction_catalog(&mut file)?;
+    let streams: Vec<_> = catalog.streams.iter().filter(|stream| query.stream.as_ref().is_none_or(|pattern| pattern == *stream)).collect();
+    if streams.is_empty() && query.stream.is_some() {
+        return Err(invalid("FSDB transaction stream not found"));
+    }
+    let has_window = query.start.is_some() || query.end.is_some();
+    let ids: Option<BTreeSet<u64>> = if let Some(raw) = query.ids.as_deref().or(query.id.as_ref().map(std::slice::from_ref)) {
+        if raw.is_empty() || raw.len() > 512 || query.ids.is_some() && query.id.is_some() || query.stream.is_some() || has_window || query.streams_only {
+            return Err(invalid("Invalid FSDB transaction ID selection"));
+        }
+        let ids = raw.iter().map(|id| id.parse::<u64>().ok().filter(|n| n.to_string() == *id)
+            .ok_or_else(|| invalid("Invalid FSDB transaction ID"))).collect::<io::Result<BTreeSet<_>>>()?;
+        if ids.len() != raw.len() { return Err(invalid("FSDB transaction IDs must be distinct")); }
+        Some(ids)
+    } else { None };
+    if query.offset.is_some() && (!has_window || query.streams_only) || query.streams_only && has_window {
+        return Err(invalid("FSDB transaction offset requires a detail window"));
+    }
+    let mut transactions = Vec::new();
+    let mut visited = 0;
+    let mut truncated = false;
+    if !query.streams_only {
+        let window = if has_window {
+            let parse = |value: Option<String>| value.and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| invalid("Invalid FSDB transaction window"));
+            let start = parse(query.start)?;
+            let end = parse(query.end)?;
+            if start >= end { return Err(invalid("The transaction start tick must precede the end tick")); }
+            let (source, target) = if let Some(scale) = query.scale_fs {
+                let source = physical_scale(&catalog.scale).ok_or_else(|| invalid("Unsupported FSDB time precision"))?;
+                let target = scale.parse::<u64>().ok().filter(|scale| *scale > 0)
+                    .ok_or_else(|| invalid("Invalid FSDB transaction time scale"))?;
+                (source, target)
+            } else { (1, 1) };
+            Some((u128::from(start) * u128::from(target), u128::from(end) * u128::from(target), u128::from(source)))
+        } else { None };
+        let mut rows = read_rows(&mut file, &catalog)?;
+        rows.sort_unstable_by_key(|row| (&catalog.stream_ids[&row.stream], row.start, row.id));
+        if !rows.is_empty() {
+            let labels = Symbols::open(&mut file)?;
+            let mut skip = query.offset.unwrap_or(0);
+            for TransactionRow { id, stream, start, end, label } in rows {
+                let stream = &catalog.stream_ids[&stream];
+                if query.stream.as_ref().is_some_and(|wanted| wanted != stream) || ids.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    continue;
+                }
+                visited += 1;
+                if let Some((first, last, scale)) = window {
+                    let begin = u128::from(start) * scale;
+                    if begin >= last || end.is_some_and(|end| if end == start { begin < first } else { u128::from(end) * scale <= first }) {
+                        continue;
+                    }
+                }
+                if skip > 0 { skip -= 1; continue; }
+                if transactions.len() >= limit.clamp(1, 10_000) { truncated = true; break; }
+                transactions.push(json!({"id": id.to_string(), "stream": stream, "label": labels.value(label)?,
+                    "category": "transaction", "start": start.to_string(), "end": end.map(|end| end.to_string()), "attributes": []}));
+            }
+        }
+        if let Some(id) = query.id.filter(|_| transactions.is_empty()) {
+            return Err(invalid(format!("FSDB transaction ID not found or unreadable: {id}")));
+        }
+    }
+    Ok(json!({"scale": catalog.scale, "finalized": catalog.finalized, "streams": streams, "visited": visited,
+        "relationNames": query.streams_only.then_some(&catalog.relation_names), "transactionDetailsComplete": query.streams_only || catalog.streams.is_empty(),
+        "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": [], "truncated": truncated, "unreadable": 0}))
 }

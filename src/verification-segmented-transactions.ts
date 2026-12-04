@@ -116,6 +116,7 @@ export async function readSegmentedTransactions(
         continue;
       }
       result.truncated ||= page.truncated || page.transactions.length > skipped + remaining;
+      if (page.transactionDetailsComplete === false) result.transactionDetailsComplete = false;
       break;
     }
   }

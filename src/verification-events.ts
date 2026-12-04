@@ -24,6 +24,7 @@ type ReadOptions = {
   limit?: number;
   kind?: VerificationEvent["kind"];
   backend?: VerificationBackend;
+  independentTransactions?: boolean;
   assertionQuery?: BackendProtocol["fsdbAssertions"]["args"]["assertionQuery"];
   assertionWindow?: AssertionWindow;
   replayAssertion?: { path: string; startFs: string; endFs: string };
@@ -657,7 +658,8 @@ async function readFsdbVerification(
   let transactionSegments: TransactionSegment[] | undefined;
   let transactionSource: string | undefined;
   const readTransactions = async () => {
-    let input = transactionQuery?.streamsOnly && recording?.segments.length === 1 ? recording.segments[0] : filename;
+    let input = (transactionQuery?.streamsOnly || options.independentTransactions) && recording?.segments.length === 1
+      ? recording.segments[0] : filename;
     if (recording && recording.segments.length > 1) {
       // NPI can repeat one member's transactions and omit another's under the virtual handle.
       const sources: TransactionSegment[] = [];
@@ -972,6 +974,7 @@ async function readFsdbVerification(
       ...(recordingRange && { recordingRange }),
       ...(transactionRanges && { transactionRanges }),
       ...(transactions && { visitedTransactions: transactions.visited }),
+      ...(transactions?.transactionDetailsComplete === false && { transactionDetailsComplete: false }),
       ...(transactions?.indexUsed && { transactionIndexUsed: true }),
       ...(assertions?.queryApplied && { assertionQuery, visitedAssertions: assertions.visited }),
       ...(assertions?.windowApplied && { assertionWindow, visitedAssertions: assertions.visited }),
@@ -985,6 +988,7 @@ async function readFsdbVerification(
         !unaligned &&
         !unknown &&
         !missingEndpoints &&
+        transactions?.transactionDetailsComplete !== false &&
         (!requestedIds || (idBatchApplied && !missingTransactionIds?.length)),
     },
   };
@@ -1000,9 +1004,8 @@ export function verificationEventsTool(
   const { stream, start, end, streamsOnly, transactionId, transactionIds } = args;
   const filename = resolve(workspace, String(args.path));
   if (args.backend === "independent") {
-    if (!isFsdb(filename) || streamsOnly !== true || [stream, start, end, transactionId, transactionIds, args.assertionRecord]
-        .some(value => value !== undefined) || (args.kind !== undefined && args.kind !== "transaction"))
-      throw Error("The independent FSDB reader supports transaction stream catalogues with streamsOnly enabled.");
+    if (!isFsdb(filename) || args.assertionRecord !== undefined || (args.kind !== undefined && args.kind !== "transaction"))
+      throw Error("Select FSDB transactions for the independent verification backend.");
     backend = independentBackend;
   }
   const transactionQuery =
@@ -1027,10 +1030,11 @@ export function verificationEventsTool(
       scale: args.scale as string | undefined,
       limit: args.limit as number | undefined,
       kind: args.kind === undefined && args.assertionRecord !== undefined ? "assertion" :
-        args.kind as VerificationEvent["kind"] | undefined,
+        args.backend === "independent" ? "transaction" : args.kind as VerificationEvent["kind"] | undefined,
       assertionRecord: args.assertionRecord as number | undefined,
       recordingIdentity: args.recordingIdentity as string | undefined,
       backend,
+      independentTransactions: args.backend === "independent",
       transactionQuery,
     },
     operation,

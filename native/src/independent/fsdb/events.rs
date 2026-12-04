@@ -67,7 +67,7 @@ fn dictionaries(bytes: &[u8]) -> io::Result<Vec<Dictionary>> {
     Ok(dictionaries)
 }
 
-fn timestamp(input: &mut impl Input, size: usize) -> io::Result<u64> {
+pub(super) fn timestamp(input: &mut impl Input, size: usize) -> io::Result<u64> {
     let time = input.uint(size)?;
     // The file stores the high word first for full-width timestamps.
     Ok(if size == 8 {
@@ -385,13 +385,13 @@ impl Encoding {
     }
 }
 
-struct Symbols {
+pub(super) struct Symbols {
     bytes: Vec<u8>,
     starts: Vec<usize>,
 }
 
 impl Symbols {
-    fn open(file: &mut FileReader) -> io::Result<Self> {
+    pub(super) fn open(file: &mut FileReader) -> io::Result<Self> {
         let address = Cursor::new(&file.read(0x420, 8)?).uint(8)?;
         let range = file.container.window_extensions.clone();
         if !range.contains(&address) || range.end - address < 12 {
@@ -417,7 +417,7 @@ impl Symbols {
         Ok(Self { bytes, starts })
     }
 
-    fn value(&self, id: u32) -> io::Result<&str> {
+    pub(super) fn value(&self, id: u32) -> io::Result<&str> {
         let id = id as usize;
         if id >= self.starts.len() - 1 {
             return Err(invalid("FSDB class symbol ID is out of bounds"));

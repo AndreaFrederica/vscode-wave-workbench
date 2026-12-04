@@ -400,6 +400,7 @@ export interface BackendProtocol {
       index?: unknown;
       indexUsed?: boolean;
       idBatchApplied?: boolean;
+      transactionDetailsComplete?: boolean;
       overview?: number[] | null;
       offset?: number | null;
       orderKeys?: [id: string, value: [format: string, value: string] | null][] | null;

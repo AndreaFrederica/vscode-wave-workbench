@@ -14,7 +14,7 @@ use super::{
 use crate::fsdb_container::Container;
 pub use declarations::{Declaration, HdlLanguage};
 pub use events::Events;
-pub use transactions::transaction_catalog;
+pub use transactions::read_transactions;
 use std::collections::HashMap;
 use std::{
     fs::File,

@@ -10417,6 +10417,36 @@ test("independent FSDB transaction catalogue reads physical and virtual recordin
   }
 });
 
+const independentRowsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ROWS;
+test("independent FSDB rows preserve unfinished intervals and qualify repeated IDs by segment", {
+  skip: !independentRowsFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-fsdb-rows-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  for (const run of ["unfinished", "wide"])
+    fs.copyFileSync(path.join(independentRowsFixture, run, "manual.fsdb"), path.join(workspace, `${run}.fsdb`));
+  const manifest = "@FSDB rc file Version 1.0\n[VRTL_FILE_HEADER]\nVersion = 1\n[VRTL_FILE_SOURCE]\nFileType = switch\nFile1 = unfinished.fsdb\n";
+  fs.writeFileSync(path.join(workspace, "one.vf"), manifest);
+  fs.writeFileSync(path.join(workspace, "both.vf"), manifest + "File2 = wide.fsdb\n");
+  const query = (file, options = {}) => ["wave_events", { path: file, backend: "independent", ...options }];
+  const [open, window, batch] = callTraceMcp(workspace, [
+    query("one.vf", { transactionId: "2" }),
+    query("unfinished.fsdb", { start: "10000", end: "11000", scale: "1ps" }),
+    query("both.vf", { transactionIds: ["1:2", "2:2", "2:7"] }),
+  ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(workspace, "unused-verdi") });
+  assert.deepEqual(open.events.map(row => [row.nativeTransaction.id, row.nativeTime.start, row.nativeTime.end]), [["2", "5", undefined]]);
+  assert.deepEqual(window.events.map(row => [row.nativeTransaction.id, row.tick, row.endTick]),
+    [["2", "5000", undefined], ["0", "2000", "11000"]]);
+  assert.deepEqual(batch.events.map(row => [row.nativeTransaction.id, row.nativeTime.start, row.nativeTime.end]),
+    [["1:2", "5", undefined], ["2:2", "770", "1281"]]);
+  assert.deepEqual(batch.missingTransactionIds, ["2:7"]);
+  for (const result of [open, window, batch]) {
+    assert.equal(result.coverage.finalized, true);
+    assert.equal(result.coverage.transactionDetailsComplete, false);
+    assert.equal(result.coverage.complete, false);
+  }
+});
+
 test("FSDB transaction windows retain overlapping and unfinished rows with exact tick conversion", {
   skip: !transactionWindowFixture,
 }, () => {

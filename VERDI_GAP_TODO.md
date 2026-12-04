@@ -11302,7 +11302,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **独立事务目录。** `wave_events` 传入 `streamsOnly: true` 和 `backend: "independent"` 可读取完整事务流路径及声明的关系类型。单段与多段 `.vf` 逐个读取物理成员。原有事务详情继续使用 Verdi SDK。
 - [x] **真实 VCS 对照。** 五份物理录波覆盖手工事务、两条独立流和 UVM 自动录制。独立后端读出的流路径及关系类型与 Verdi SDK 逐项一致，其中 UVM 录波包含 `ce_link` 类型。MCP 将 SDK 路径设为无效路径后，单文件和两类虚拟清单仍能返回目录。证据见 `/tmp/ww-fsdb-independent-tx-1344.L6GSZa` 的 `oracle.jsonl` 和 `independent.jsonl`。
 - [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 构建检查和 TypeScript 类型检查通过。Node 385 项通过、0 项失败、727 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。见同目录 `regression.log` 和 `rust-tests.log`。
-- [ ] **剩余范围。** 事务 ID、时间区间、属性、关系端点和断言记录的独立解码仍待实现和验收。
+- [x] **事务区间。** 手工事务行的 ID、标签和起止时间读取见批次 1345。
+
+### 长期对齐批次 1345
+
+- [x] **独立事务行。** `wave_events` 选择 `backend: "independent"` 可读取已验证布局的事务 ID、流、标签和起止时间。支持按流、时间窗口、单 ID 或批量 ID 查询，分段录波保留段号限定的 ID。尚无属性、关系端点和调用栈证据时，详情覆盖返回 `transactionDetailsComplete: false`。
+- [x] **真实 VCS 与 Verdi 对照。** 六份手工事务录波的 18 条记录在 ID、流名、标签、类型、起止时间上逐项一致。覆盖相同起点、零长度、未结束事务和不同流。另有三条超过 32 位 tick 的事务，范围从 4,294,967,300 ns 到 4,295,033,109 ns，与 SDK 一致。MCP 在 SDK 路径无效时，从分段清单解出两个 `2` 号事务，报告缺失 ID，按 1 ps 查询保留未结束事务并正确排除结束于窗口起点的非零长度事务。证据见 `/tmp/ww-fsdb-independent-rows-1345.LwT0tr` 的 `variations.jsonl`、`independent.jsonl` 和 `huge-independent.jsonl`。
+- [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 构建检查、TypeScript 构建和类型检查通过。Node 386 项通过、0 项失败、727 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。见同目录的 `regression.log` 和 `rust-tests.log`。
+- [ ] **剩余范围。** UVM 等复杂事务记录布局、属性、关系端点、调用栈和断言记录仍待独立解码。
 
 ### 长期对齐批次 1233
 

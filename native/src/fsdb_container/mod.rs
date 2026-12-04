@@ -39,6 +39,8 @@ pub struct Container {
     pub(crate) has_transactions: bool,
     #[serde(skip)]
     pub(crate) transaction_blocks: [Vec<Block>; 3],
+    #[serde(skip)]
+    pub(crate) transaction_records: Range<u64>,
     pub snapshots: Vec<Snapshot>,
     pub windows: Vec<TimeWindow>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -87,6 +89,7 @@ impl Container {
             window_extensions: directory.window_extensions,
             has_transactions: directory.has_transactions,
             transaction_blocks: directory.transaction_blocks,
+            transaction_records: header.transaction_records..header.transaction_record_end,
             snapshots: directory.snapshots,
             windows: directory.windows,
             has_event_sequence: header.has_event_sequence,

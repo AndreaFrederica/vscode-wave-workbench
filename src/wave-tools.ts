@@ -477,7 +477,7 @@ export const toolDefinitions = [
       limit: { type: "integer", minimum: 1, maximum: 10000 },
       stream: { type: "string", description: "Exact native FSDB transaction stream, including its full hierarchy." },
       streamsOnly: { type: "boolean", description: "List native FSDB transaction streams without loading transaction records." },
-      backend: { type: "string", enum: ["verdi", "independent"], description: "Use the independent FSDB reader for stream catalogues with streamsOnly enabled. Defaults to Verdi." },
+      backend: { type: "string", enum: ["verdi", "independent"], description: "Select a reader for FSDB transactions. The independent reader supports stream catalogues and basic transaction rows. Defaults to Verdi." },
       transactionId: { type: "string", description: "Look up one FSDB transaction by its decimal ID or the segment-qualified ID returned by a virtual recording, such as 2:0." },
       transactionIds: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 512, description: "Look up FSDB transactions by returned IDs, with missing IDs reported separately." },
       assertionRecord: { type: "integer", minimum: 1, description: "Look up an assertion by its recording-local record number." },
