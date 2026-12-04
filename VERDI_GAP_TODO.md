@@ -11643,6 +11643,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实双后端验证。** `relations.fsdb` 和 `multiparent/navigator.fsdb` 的 `parents` 键逐项一致。Native Rust 单元测试 14 项、主程序测试 6 项及两项关系定向 Node 测试通过。
 - [ ] **剩余范围。** 多关系同名的其他排序键、递归父链和原版层级优先级仍需更多真实 Verdi 结果核对。
 
+### 长期对齐批次 1391
+
+- [x] **属性存在性排序对齐。** 独立 FSDB 不再为没有属性的事务无条件生成 `presence:attribute` 或 `presence:tag` 标签。结果现在按真实属性和 tag 格式与 Verdi SDK 一致。
+- [x] **ID 查询 stream 清单对齐。** 批量或单 ID 查询的 `streams` 现在只列出所选事务实际所属的流，普通全量、窗口和显式流查询继续保持完整清单。
+- [x] **真实 UVM 事务核对。** `ordered-uvm.fsdb` 的 `presence:*` 排序和 ID `0`、`0/1` 查询与 SDK 矩阵逐项一致。多父、关系方向和排序回归继续通过。
+- [x] **验证。** Native Rust 单元测试 14 项、主程序测试 6 项，完整事务矩阵无差异，独立关系定向 Node 测试通过。
+- [ ] **剩余范围。** 其他事务属性编码、更多 UVM 版本和不同仿真器生成的 stream 清单仍需继续核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

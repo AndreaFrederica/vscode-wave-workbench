@@ -372,7 +372,7 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
     let query: Query = query.map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?.unwrap_or_default();
     let mut file = FileReader::open(path)?;
     let catalog = transaction_catalog(&mut file)?;
-    let streams: Vec<_> = catalog.streams.iter().filter(|stream| query.stream.as_ref().is_none_or(|pattern| pattern == *stream)).collect();
+    let mut streams: Vec<_> = catalog.streams.iter().filter(|stream| query.stream.as_ref().is_none_or(|pattern| pattern == *stream)).collect();
     if streams.is_empty() && query.stream.is_some() {
         return Err(invalid("FSDB transaction stream not found"));
     }
@@ -439,6 +439,10 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
             if let Some(ids) = &ids {
                 rows.retain(|row| ids.contains_key(&row.id));
                 rows.sort_unstable_by_key(|row| ids[&row.id]);
+                let selected_streams: BTreeSet<_> = rows.iter()
+                    .map(|row| catalog.stream_ids[&row.stream].path.as_str())
+                    .collect();
+                streams.retain(|stream| selected_streams.contains(stream.as_str()));
             } else {
                 rows.sort_unstable_by_key(|row| (catalog.stream_ids[&row.stream].scope_order, row.stream, row.start, row.id));
             }
@@ -486,7 +490,10 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
                         }.to_string())),
                         "unfinished" if end.is_none() => Some(("tag", String::new())),
                         "parents" | "relation:any" => None,
-                        "presence:attribute" | "presence:tag" => Some(("tag", String::new())),
+                        "presence:attribute" => attributes.iter().next().map(|_| ("tag", String::new())),
+                        "presence:tag" => attributes.iter().find(|attribute| {
+                            attribute.get("format").and_then(Value::as_str) == Some("tag")
+                        }).map(|_| ("tag", String::new())),
                         _ if key.starts_with("attribute:") || key.starts_with("presence:attribute:") || key.starts_with("presence:tag:") => {
                             let name = key.strip_prefix("attribute:").or_else(|| key.strip_prefix("presence:attribute:")).or_else(|| key.strip_prefix("presence:tag:")).unwrap();
                             attributes.iter().find_map(|attribute| {
