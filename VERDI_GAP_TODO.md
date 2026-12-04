@@ -11636,6 +11636,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** Native Rust 单元测试 14 项、主程序测试 6 项，关系方向和多父定向 Node 测试 2 项通过，TypeScript 构建通过。
 - [ ] **剩余范围。** 多关系同名的原版排序 tie-break 和递归父链仍需更多真实 Verdi 结果核对。
 
+### 长期对齐批次 1390
+
+- [x] **多父键保留重复边。** 真实 SDK 对关系 FSDB 中重复的 `parent-child` 回调保留重复父 ID。独立后端现在同时保留去重关系用于普通详情和有序原始关系用于 `parents` 排序，事务 `10` 的父键从 `1` 修正为 `1,1`。
+- [x] **多父排序顺序对齐。** 直接父 ID 按原生数值顺序排序，真实多父夹具的 `2` 返回 `0,1`，与 SDK 一致。普通关系结果仍保持去重。
+- [x] **真实双后端验证。** `relations.fsdb` 和 `multiparent/navigator.fsdb` 的 `parents` 键逐项一致。Native Rust 单元测试 14 项、主程序测试 6 项及两项关系定向 Node 测试通过。
+- [ ] **剩余范围。** 多关系同名的其他排序键、递归父链和原版层级优先级仍需更多真实 Verdi 结果核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

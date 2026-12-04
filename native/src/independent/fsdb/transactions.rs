@@ -331,14 +331,15 @@ fn read_relations(
     channels: &BTreeMap<u16, String>,
     selected: &BTreeSet<u64>,
     truncated: &mut bool,
-) -> (Vec<Value>, usize) {
+) -> (Vec<Value>, usize, Vec<(String, u64, u64)>) {
     if selected.is_empty() || channels.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, Vec::new());
     }
     let Ok(mut reader) = EventReader::open(file, false) else {
-        return (Vec::new(), channels.len());
+        return (Vec::new(), channels.len(), Vec::new());
     };
     let mut edges = BTreeSet::new();
+    let mut ordered_edges = Vec::new();
     let mut unreadable = 0;
     for (&channel, name) in channels {
         let result = reader.read_relation_chain(file, channel, |source, target| {
@@ -348,6 +349,11 @@ fn read_relations(
             // The predecessor relation is stored successor-first. The SDK exposes predecessor-first.
             let (master, slave) = if name == "succ-predecessor" { (target, source) } else { (source, target) };
             let edge = (name, master, slave);
+            if ordered_edges.len() < 50_000 {
+                ordered_edges.push((name.to_owned(), master, slave));
+            } else {
+                *truncated = true;
+            }
             if edges.len() < 50_000 {
                 edges.insert(edge);
             } else if !edges.contains(&edge) {
@@ -359,7 +365,7 @@ fn read_relations(
     let relations = edges.into_iter().map(|(name, master, slave)| {
         json!({"name": name, "master": master.to_string(), "slave": slave.to_string()})
     }).collect();
-    (relations, unreadable)
+    (relations, unreadable, ordered_edges)
 }
 
 pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Value>) -> io::Result<Value> {
@@ -526,18 +532,19 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
         }
     }
     let relation_names = query.streams_only.then(|| catalog.relation_channels.values().collect::<BTreeSet<_>>());
-    let (relations, unreadable) = read_relations(&mut file, &catalog.relation_channels, &selected, &mut truncated);
+    let (relations, unreadable, ordered_relations) = read_relations(&mut file, &catalog.relation_channels, &selected, &mut truncated);
     if order_key.as_deref() == Some("parents") || order_key.as_deref() == Some("relation:any") ||
         order_key.as_deref().is_some_and(|key| key.starts_with("relation:from:") || key.starts_with("relation:to:") || key.starts_with("relation:both:")) {
-        let mut direct_parents = BTreeMap::<&str, Vec<String>>::new();
+        let mut direct_parents = BTreeMap::<String, Vec<String>>::new();
         if order_key.as_deref() == Some("parents") {
-            for relation in &relations {
-                if relation.get("name").and_then(Value::as_str) != Some("parent-child") {
+            for (name, master, slave) in &ordered_relations {
+                if name != "parent-child" {
                     continue;
                 }
-                let Some(master) = relation.get("master").and_then(Value::as_str) else { continue; };
-                let Some(slave) = relation.get("slave").and_then(Value::as_str) else { continue; };
-                direct_parents.entry(slave).or_default().push(master.to_owned());
+                direct_parents.entry(slave.to_string()).or_default().push(master.to_string());
+            }
+            for parents in direct_parents.values_mut() {
+                parents.sort_unstable_by_key(|parent| parent.parse::<u64>().unwrap_or(u64::MAX));
             }
         }
         for row in &mut order_keys {

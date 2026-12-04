@@ -10689,7 +10689,7 @@ test("independent FSDB relation sort keys follow endpoint direction", {
     });
     assert.ok(parents.orderKeys.every(([, value]) => value?.[0] === "text"));
     assert.deepEqual(parents.orderKeys.filter(([, value]) => value?.[1]).map(([id, value]) => [id, value[1]]), [
-      ["0", "2"], ["1", "280"], ["3", "1"], ["10", "1"],
+      ["0", "2"], ["1", "280"], ["3", "1"], ["10", "1,1"],
     ]);
     const scaledOverview = await backend.request("fsdbTransactions", {
       path: file, limit: 1,
