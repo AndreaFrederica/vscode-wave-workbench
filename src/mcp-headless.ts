@@ -22,6 +22,7 @@ import { createWaveAnalysis, isAnalysisTool } from "./wave-analysis";
 import { headlessTraceHost } from "./headless-vide";
 import { hasVcsKdb } from "./kdb";
 import { uvmFactoryHistoryTool } from "./uvm-factory-creation-recording";
+import { uvmSequenceThreadHistoryTool } from "./uvm-sequence-thread-recording";
 
 import {
   findVerilatorTree,
@@ -583,6 +584,7 @@ async function main(workspace: string) {
     if (name === "wave_log_track")
       return verificationLogTrackTool(workspace, args, signal);
     if (name === "wave_uvm_factory_history") return uvmFactoryHistoryTool(workspace, args, signal);
+    if (name === "wave_uvm_sequence_thread_history") return uvmSequenceThreadHistoryTool(workspace, args, signal);
     if (name === "wave_assertion_summary")
       return assertionSummaryTool(workspace, args, signal, createVerificationBackend, createIndependentBackend);
     if (name === "wave_compare_assertions")

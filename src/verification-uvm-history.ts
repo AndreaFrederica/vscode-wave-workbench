@@ -2,6 +2,7 @@
 
 import type { VerificationEvent } from "./verification-events";
 import { codeOnly } from "./rtl-selection";
+import { wildcardMatch } from "./wave-search";
 
 export interface UvmHistoryStream {
   kind: "phase" | "objection" | "factory" | "component";
@@ -868,10 +869,76 @@ export function verdiActiveUvmObjectionRows(
   return rows;
 }
 
-export function uvmFactoryTypePair(attributes: Record<string, unknown> | undefined) {
-  const { original_type: original, override_type: override } = attributes ?? {};
-  if (typeof original === "string" && original && typeof override === "string" && override)
-    return JSON.stringify([original, override]);
+export type RecordedUvmFactoryEvent = {
+  action: "set" | "create";
+  originalType: string;
+  overrideType: string;
+  instance: string;
+};
+
+export function recordedUvmFactory(label: string, attributes: Record<string, unknown>): RecordedUvmFactoryEvent | undefined {
+  const action = label.startsWith("SET ") ? "set" : label.startsWith("CREATE ") ? "create" : undefined;
+  const { original_type, override_type, instance } = attributes;
+  if (action && typeof original_type === "string" && original_type &&
+      typeof override_type === "string" && override_type && typeof instance === "string")
+    return { action, originalType: original_type, overrideType: override_type, instance };
+}
+
+export type RecordedUvmFactoryRelation = {
+  scope: "global" | "instance" | "glob" | "unsupported";
+  order: "step" | "time";
+};
+
+export function recordedUvmFactoryRelation(
+  selected: VerificationEvent,
+  candidate: VerificationEvent,
+): RecordedUvmFactoryRelation | undefined {
+  const left = selected.uvmFactory;
+  const right = candidate.uvmFactory;
+  const selectedSegment = selected.nativeTransaction?.segment;
+  const candidateSegment = candidate.nativeTransaction?.segment;
+  if (!left || !right || left.action === right.action || selected.path !== candidate.path ||
+      left.originalType !== right.originalType || left.overrideType !== right.overrideType ||
+      selectedSegment?.index !== candidateSegment?.index || selectedSegment?.path !== candidateSegment?.path ||
+      !selected.nativeTime || !candidate.nativeTime) return;
+  const set = left.action === "set" ? left : right;
+  const creation = left.action === "create" ? left : right;
+  const selectedFs = BigInt(selected.nativeTime.start) * BigInt(selected.nativeTime.scaleFs);
+  const candidateFs = BigInt(candidate.nativeTime.start) * BigInt(candidate.nativeTime.scaleFs);
+  if (left.action === "set" ? selectedFs > candidateFs : candidateFs > selectedFs) return;
+  const setStep = set === left ? selected.attributes["#_begin_step_count"] : candidate.attributes["#_begin_step_count"];
+  const createStep = creation === left ? selected.attributes["#_begin_step_count"] : candidate.attributes["#_begin_step_count"];
+  const orderedByStep = typeof setStep === "number" && typeof createStep === "number";
+  if (orderedByStep && setStep > createStep) return;
+  // The VCS UVM glob syntax also accepts POSIX regex constructs. Keep these
+  // records available in the stream without inferring a match in JavaScript.
+  if (!set.instance) return { scope: "global", order: orderedByStep ? "step" : "time" };
+  if (!/^[\w./*? -]+$/.test(set.instance)) return { scope: "unsupported", order: orderedByStep ? "step" : "time" };
+  if (!wildcardMatch(creation.instance, set.instance, true)) return;
+  return { scope: /[*?]/.test(set.instance) ? "glob" : "instance", order: orderedByStep ? "step" : "time" };
+}
+
+export function relatedRecordedUvmFactory(selected: VerificationEvent, candidate: VerificationEvent) {
+  const relation = recordedUvmFactoryRelation(selected, candidate);
+  return relation !== undefined && relation.scope !== "unsupported";
+}
+
+export function preferredRecordedUvmFactoryOverride(
+  creation: VerificationEvent,
+  candidates: readonly VerificationEvent[],
+) {
+  if (creation.uvmFactory?.action !== "create") return;
+  const matches = candidates.flatMap(candidate => {
+    const relation = recordedUvmFactoryRelation(creation, candidate);
+    return relation && relation.scope !== "unsupported" && candidate.uvmFactory?.action === "set"
+      ? [{ candidate, relation }] : [];
+  });
+  matches.sort((left, right) => {
+    const instanceWeight = (scope: RecordedUvmFactoryRelation["scope"]) => scope === "global" ? 0 : 1;
+    const scopeOrder = instanceWeight(right.relation.scope) - instanceWeight(left.relation.scope);
+    return scopeOrder || left.candidate.record - right.candidate.record;
+  });
+  return matches[0];
 }
 
 export interface UvmFactorySnapshot {
@@ -899,16 +966,21 @@ export interface UvmLiveFactorySnapshot extends UvmFactorySnapshot {
   };
 }
 
-export interface UvmFactoryCreationEvent {
+export type UvmFactorySourceLocation = { file: string; line: number };
+
+export type UvmFactoryCreationEvent = {
   tick: string;
   scale: string;
   method: keyof typeof uvmFactoryCreationMethods;
   instancePath: string;
-  type: string;
-  id: string;
-  source: { file: string; line: number };
+  source: UvmFactorySourceLocation;
+  callSite?: UvmFactorySourceLocation;
+  factory?: string;
   pass: number;
-}
+} & (
+  | { outcome?: "created"; type: string; id: string; requestedType?: never; resolvedType?: never }
+  | { outcome: "null"; requestedType?: string; resolvedType?: string; type?: never; id?: never }
+);
 
 export interface UvmLiveFactoryHistory {
   enabled: boolean;

@@ -190,6 +190,10 @@ struct Query {
     end: Option<String>,
     scale_fs: Option<String>,
     offset: Option<usize>,
+    #[serde(rename = "overviewBins")]
+    overview_bins: Option<usize>,
+    #[serde(rename = "orderKey")]
+    order_key: Option<String>,
     // Callers request index construction as a hint for windowed reads.
     #[serde(rename = "buildIndex")]
     _build_index: bool,
@@ -378,20 +382,42 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
         if ids.len() != raw.len() { return Err(invalid("FSDB transaction IDs must be distinct")); }
         Some(ids)
     } else { None };
-    if query.offset.is_some() && (!has_window || query.streams_only) || query.streams_only && has_window {
+    if query.offset.is_some() && (!has_window || query.streams_only || query.overview_bins.is_some()) || query.streams_only && has_window {
         return Err(invalid("FSDB transaction offset requires a detail window"));
+    }
+    let overview_bins = match query.overview_bins {
+        None => None,
+        Some(bins) if has_window && !query.streams_only && (1..=512).contains(&bins) && ids.is_none() => Some(bins),
+        Some(_) => return Err(invalid("A transaction overview requires a window, stream detail and no ID selection")),
+    };
+    let order_key = query.order_key.clone();
+    if let Some(key) = order_key.as_deref() {
+        let valid = matches!(key, "transaction" | "stream" | "start" | "end" | "type" | "unfinished" | "parents") ||
+            matches!(key, "presence:attribute" | "presence:tag") ||
+            matches!(key, "relation:any") ||
+            key.strip_prefix("attribute:").is_some_and(|name| !name.is_empty()) ||
+            key.strip_prefix("presence:attribute:").is_some_and(|name| !name.is_empty()) ||
+            key.strip_prefix("presence:tag:").is_some_and(|name| !name.is_empty()) ||
+            key.strip_prefix("relation:from:").is_some_and(|name| !name.is_empty()) ||
+            key.strip_prefix("relation:to:").is_some_and(|name| !name.is_empty()) ||
+            key.strip_prefix("relation:both:").is_some_and(|name| !name.is_empty());
+        if !valid || ids.is_some() || query.streams_only || query.offset.is_some() || overview_bins.is_some() {
+            return Err(invalid("Choose a valid independent transaction sort key"));
+        }
     }
     let mut transactions = Vec::new();
     let mut selected = BTreeSet::new();
     let mut visited = 0;
     let mut truncated = false;
     let mut unreadable_stacks = 0;
+    let mut overview = overview_bins.map(|bins| vec![0usize; bins]);
+    let mut order_keys = Vec::new();
     if !query.streams_only {
         let window = if has_window {
             let parse = |value: Option<String>| value.and_then(|v| v.parse::<u64>().ok())
                 .ok_or_else(|| invalid("Invalid FSDB transaction window"));
-            let start = parse(query.start)?;
-            let end = parse(query.end)?;
+            let start = parse(query.start.clone())?;
+            let end = parse(query.end.clone())?;
             if start >= end { return Err(invalid("The transaction start tick must precede the end tick")); }
             let (source, target) = if let Some(scale) = query.scale_fs {
                 let source = physical_scale(&catalog.scale).ok_or_else(|| invalid("Unsupported FSDB time precision"))?;
@@ -431,6 +457,46 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
                         continue;
                     }
                 }
+                if let Some(bins) = overview.as_mut() {
+                    let first = query.start.as_deref().and_then(|value| value.parse::<u64>().ok()).unwrap();
+                    let last = query.end.as_deref().and_then(|value| value.parse::<u64>().ok()).unwrap();
+                    let width = u128::from(last - first);
+                    let begin = start.max(first);
+                    let position = ((u128::from(begin - first) * bins.len() as u128) / width)
+                        .min(bins.len() as u128 - 1) as usize;
+                    bins[position] += 1;
+                    continue;
+                }
+                if let Some(key) = order_key.as_deref() {
+                    let value = match key {
+                        "transaction" => Some(("text", labels.value(label)?.to_string())),
+                        "stream" => Some(("text", stream.to_string())),
+                        "start" => Some(("integer", start.to_string())),
+                        "end" => end.map(|value| ("integer", value.to_string())),
+                        "type" => Some(("text", match category {
+                            "transaction" => "Transaction",
+                            "message" => "Message",
+                            "group" => "Group",
+                            _ => "Unknown",
+                        }.to_string())),
+                        "unfinished" if end.is_none() => Some(("tag", String::new())),
+                        "parents" | "relation:any" => None,
+                        "presence:attribute" | "presence:tag" => Some(("tag", String::new())),
+                        _ if key.starts_with("attribute:") || key.starts_with("presence:attribute:") || key.starts_with("presence:tag:") => {
+                            let name = key.strip_prefix("attribute:").or_else(|| key.strip_prefix("presence:attribute:")).or_else(|| key.strip_prefix("presence:tag:")).unwrap();
+                            attributes.iter().find_map(|attribute| {
+                                let object = attribute.as_object()?;
+                                if object.get("name")?.as_str()? != name { return None; }
+                                if !key.starts_with("attribute:") { return Some(("tag", String::new())); }
+                                Some((object.get("format")?.as_str()?, object.get("value")?.as_str()?.to_string()))
+                            })
+                        }
+                        _ => None,
+                    };
+                    selected.insert(id);
+                    order_keys.push(json!([id.to_string(), value.map(|(format, value)| json!([format, value]))]));
+                    continue;
+                }
                 if skip > 0 { skip -= 1; continue; }
                 if transactions.len() >= limit.clamp(1, 10_000) { truncated = true; break; }
                 selected.insert(id);
@@ -462,7 +528,39 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
     }
     let relation_names = query.streams_only.then(|| catalog.relation_channels.values().collect::<BTreeSet<_>>());
     let (relations, unreadable) = read_relations(&mut file, &catalog.relation_channels, &selected, &mut truncated);
+    if order_key.as_deref() == Some("parents") || order_key.as_deref() == Some("relation:any") ||
+        order_key.as_deref().is_some_and(|key| key.starts_with("relation:from:") || key.starts_with("relation:to:") || key.starts_with("relation:both:")) {
+        for row in &mut order_keys {
+            let id = row.get(0).and_then(Value::as_str).unwrap_or_default();
+            let key = order_key.as_deref().unwrap();
+            let has_relation = if key == "parents" {
+                relations.iter().any(|relation| relation.get("name").and_then(Value::as_str) == Some("parent-child") && relation.get("slave").and_then(Value::as_str) == Some(id))
+            } else if key == "relation:any" {
+                relations.iter().any(|relation| relation.get("master").and_then(Value::as_str) == Some(id) || relation.get("slave").and_then(Value::as_str) == Some(id))
+            } else {
+                let (direction, name) = if let Some(name) = key.strip_prefix("relation:from:") {
+                    ("from", name)
+                } else if let Some(name) = key.strip_prefix("relation:to:") {
+                    ("to", name)
+                } else if let Some(name) = key.strip_prefix("relation:both:") {
+                    ("both", name)
+                } else {
+                    ("", "")
+                };
+                relations.iter().any(|relation| {
+                    let named = relation.get("name").and_then(Value::as_str) == Some(name);
+                    let from = relation.get("master").and_then(Value::as_str) == Some(id);
+                    let to = relation.get("slave").and_then(Value::as_str) == Some(id);
+                    named && ((direction == "from" && from) || (direction == "to" && to) ||
+                        (direction == "both" && (from || to)))
+                })
+            };
+            row[1] = has_relation.then(|| json!(["tag", ""])).unwrap_or(Value::Null);
+        }
+    }
     Ok(json!({"scale": catalog.scale, "finalized": catalog.finalized, "streams": streams, "visited": visited,
         "relationNames": relation_names, "transactionDetailsComplete": query.streams_only || catalog.streams.is_empty(),
-        "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": relations, "truncated": truncated, "unreadable": unreadable + unreadable_stacks}))
+        "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": relations, "truncated": truncated,
+        "unreadable": unreadable + unreadable_stacks, "overview": overview,
+        "orderKeys": order_key.is_some().then_some(order_keys)}))
 }

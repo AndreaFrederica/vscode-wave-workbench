@@ -125,14 +125,35 @@
                 "properties": {
                   "directory": {
                     "type": "string",
-                    "description": "New directory for sequences.fsdb and its thread recording."
+                    "description": "New directory for sequences.uvm-sequence-history.json and the VCS recording."
                   },
                   "scope": {
                     "type": "string",
                     "description": "VCS design scope to dump into the sequence FSDB."
                   }
                 },
-                "description": "Save VCS sequence threads beside an FSDB recorded during the same run."
+                "description": "Save VCS sequence threads across execution passes. A single forward pass also saves an FSDB-bound sidecar."
+              },
+              "vcsUvmFactoryRecording": {
+                "type": "object",
+                "required": ["directory", "scope"],
+                "properties": {
+                  "directory": {
+                    "type": "string",
+                    "description": "New directory relative to cwd for factory.fsdb and creations.uvm-factory.json."
+                  },
+                  "scope": {
+                    "type": "string",
+                    "description": "VCS design scope to dump into the factory FSDB."
+                  }
+                },
+                "description": "Record UVM factory creations and the selected FSDB scope from launch. Waveforms are split when replaying after a reverse command. Close the simulation cleanly to save the history."
+              },
+              "vcsUvmFactoryClasses": {
+                "type": "array",
+                "maxItems": 8,
+                "items": { "type": "string" },
+                "description": "Additional concrete UVM factory classes to record as scope::class, for example tb_pkg::my_factory."
               },
               "vcsCheckpointDepth": {
                 "type": "integer",
@@ -273,6 +294,10 @@
               "sourceDirectory": {
                 "type": "string",
                 "description": "Simulator build directory for relative statement source paths."
+              },
+              "vcsBuildManifest": {
+                "type": "string",
+                "description": "VCS build source manifest created by scripts/record-vcs-build.mjs. Factory history uses the recorded compilation fingerprints."
               },
               "sourcePathMappings": {
                 "type": "object",
@@ -747,6 +772,10 @@
       {
         "command": "waveWorkbench.vcsUvmSequenceThreadHistory",
         "title": "Wave Workbench: Browse Live UVM Sequence Thread History…"
+      },
+      {
+        "command": "waveWorkbench.openUvmSequenceThreadHistory",
+        "title": "Wave Workbench: Open Saved UVM Sequence Thread History…"
       },
       {
         "command": "waveWorkbench.importDvsimRegression",

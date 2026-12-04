@@ -28,6 +28,7 @@ scripts/**
 !scripts/verilator-execution.mjs
 !scripts/verilator-scheduler.mjs
 !scripts/record-trace-run.mjs
+!scripts/record-vcs-build.mjs
 tsconfig*.json
 dist/**/*.map
 type-tests/**

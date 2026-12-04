@@ -11457,6 +11457,138 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **实际 VCS 和桌面验证。** 在关闭调试会话后重开真实工件，VS Code 将 `uvm_test_top.exact` 的源码跳转映射到另一目录的 `uvm_registry.svh:210`。MCP 对相同副本返回 `verified`，对修改过的文件返回 `changed`。构建、类型检查与两项 DAP 定向测试通过。见 `/tmp/ww-uvm-factory-relocate-1365.06CLRq` 的 `desktop.json`、`mcp.json` 和 `focused.log`。
 - [ ] **剩余范围。** 文件指纹采自导出时可访问的源码。关联 FSDB 的内容校验、编译时源码身份、失败创建和自定义 factory 仍待核查。
 
+### 长期对齐批次 1366
+
+- [x] **随 VCS 会话录制 factory 历史和 FSDB。** 在标准 `launch.json` 的 `vcs-ucli` 配置中加入 `"vcsUvmFactoryRecording": {"directory": "recording", "scope": "factory_history_tb"}`。目录相对于仿真 `cwd`，由启动时创建。正常结束或在暂停点正常关闭后，保存 `factory.fsdb` 和 `creations.uvm-factory.json`，历史以相对文件名和 SHA-256 绑定录波。按本机《Linking Novas Files with Simulators and Enabling FSDB Dumping》第 34–36 页的指定输出及关闭行为验收，同时启用了独立的 sequence 录波。
+- [x] **离线跳转及移机校验。** 关闭 VS Code 调试会话后，通过 `Open Saved UVM Factory Creation History…` 选中 `uvm_test_top.exact`，在 **Go to creation in FSDB** 跳到 2 ns。Verdi T-2022.06-SP2 的 `fsdbreport` 在同一文件读到 0–3 ns 的 RTL 逐 tick 变化。MCP 对原件及改名原件返回 `verified`，对被修改的替代文件返回 `changed`。证据见 `/tmp/ww-uvm-factory-fsdb-1366.sntgDA` 的 `desktop.json`、`factory-wave.png`、`verdi-marker.txt`、`mcp.json`。
+- [x] **集中回归。** TypeScript 类型检查和构建通过。Node 376 项通过、0 项失败、755 项按夹具配置跳过，覆盖正常结束、提前断开与倒退时的归档、两种后端的同 tick 毛刺、同 ID 插入重试、跨工作树、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。见同目录 `regression.log`。
+- [ ] **剩余范围。** 本机 VCS T-2022.06-SP2 倒退时实测移除了活动的 factory FSDB。此时保留创建历史，波形跳转仍需按执行轮次保存各自的可核对录波。Verdi 原生 Factory View 的离线创建数据、失败创建、自定义 factory 和编译时源码身份仍待核查。
+
+### 长期对齐批次 1367
+
+- [x] **按仿真执行轮次绑定 factory 录波。** 使用《Linking Novas Files with Simulators and Enabling FSDB Dumping》第 71–72 页的 `fsdbSwitchDumpfile`，在倒退前只封存 factory 录波并核对物理文件已经写完。下一次正向执行从恢复时刻开一份新 FSDB。历史按记录的 Pass 选择对应文件并校验 SHA-256，也能继续打开此前的单 FSDB 归档。MCP 支持按 `pass` 指定替代文件。
+- [x] **真实 VCS、Verdi 和桌面验收。** 在 3 ns 倒退到 1 ns，再运行到 3 ns。两次均在 2 ns 创建 `uvm_test_top.exact`，VCS 均报告对象 ID 370。VS Code 选中各轮历史后分别跳到 `factory.fsdb` 和 `factory-pass-2.fsdb` 的 2 ns，原生 `fsdbreport` 分别读到 0 ns 和 1 ns 开始的 RTL 变化。MCP 拒绝用第一轮录波替代第二轮。另在 1 ns 建立原生检查点并两次恢复，得到三份独立绑定，第一份录波的字节保持一致。证据见 `/tmp/ww-factory-replay-1367.EFqL00` 的 `desktop.json`、两张 `factory-pass-*.png`、`recording/*.verdi.txt`、`mcp.json` 和 `checkpoint.json`。
+- [x] **集中回归。** TypeScript 类型检查和构建通过。Node 377 项通过、0 项失败、755 项按夹具配置跳过。覆盖正常结束、断开、倒退、重跑、单录波旧归档、同 tick 毛刺、同 ID 插入重试、跨工作树、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。见同目录 `regression.log`。
+- [ ] **剩余范围。** 本批分段只管理配置生成的 factory FSDB。复现时 VCS 会移除倒退点之后仍活动的其他录波。sequence 线程历史跨倒退、Verdi 原生 Factory View 的离线创建数据、失败创建、自定义 factory 和编译时源码身份仍待核查。
+
+### 长期对齐批次 1368
+
+- [x] **关闭调试后浏览多轮 UVM sequence 线程。** 启用 `vcsUvmSequenceThreadRecording` 后，保留回调顺序和各执行轮次，保存 `sequences.uvm-sequence-history.json`。VS Code 的 **Open Saved UVM Sequence Thread History…** 可重新筛选浏览，MCP 可按轮次、对象、名字、线程和阶段查询。正常的单轮 FSDB 继续生成带 SHA-256 的线程附加文件。
+- [x] **修复单轮 UVM 原生事务的输出选择。** sequence 事务通过 VCS 默认 FSDB 通道写入，用 `fsdbDumpfile` 选择其输出。仅给 `fsdbDumpvars` 指定命名文件时，实测原生事务落入 `novas.fsdb`。同时开启 factory 录波时，原生事务仍写入 sequence 文件。真实 Verdi SDK 回归将同一对象在 9–13 ns 和 13–17 ns 的执行绑定到各自线程。
+- [x] **真实 VCS、桌面和 MCP 验收。** 使用标准 `launch.json` 启动 VCS UVM 1.2，从 18 ns 回到 8 ns 的检查点后重跑。结束调试后重新打开历史，VS Code 可选到对象 630 在第二轮 9 ns 的 `parent_sequence` body，线程为 21。MCP 筛选第二轮同一对象的 body 返回 9 ns 和 13 ns。证据见 `/tmp/ww-sequence-replay-1368.oJ1O3v` 的 `desktop.json`、`offline-sequence-threads.png`、`mcp.json` 和 `focused.log`。
+- [x] **集中回归。** TypeScript 类型检查和构建通过。Node 381 项通过、0 项失败、751 项按夹具配置跳过。包含 UVM factory 与 sequence 的真实 VCS 用例、同 tick 毛刺、同 ID 插入重试、跨工作树、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。见同目录 `regression.log`。
+- [ ] **剩余范围。** 本机 VCS T-2022.06-SP2 在该事务夹具运行中拒绝 `fsdbSwitchDumpfile`。`fsdbDumpflush` 后复制的活动文件无法由 Verdi SDK 完整读取。`fsdbDumpFinish` 能封存第一轮的 49 条事务，但会关闭会话内全部录波。恢复后按指定文件名新开的 FSDB 没有 UVM 事务，重新执行的事务写入默认文件。跨倒退的原生事务归属仍待核查。证据见同一目录的 `transactions.jsonl` 和各模式的 `probe.log`。
+
+### 长期对齐批次 1369
+
+- [x] **记录默认 factory 按名创建的空返回。** Workbench 在 `create_object_by_name` 和 `create_component_by_name` 的显式 `return null` 读取请求类型、实例路径、时刻和源码位置，与已有成功记录一起保存。离线历史可跳到该轮 FSDB 或返回语句。MCP 支持按 `outcome` 和 `requestedType` 筛选。
+- [x] **真实 VCS、Verdi 和 VS Code 验收。** 夹具 `test/fixtures/trace/vcs_uvm_factory_history_tb.sv` 的 `+WAVE_FACTORY_NULL` 在 4 ns 触发两个 `BDTYP`，UCLI 确认两次均返回空。关闭调试后，VS Code 从组件失败记录跳到 FSDB 的 4 ns，以及 `uvm_factory.svh:1275`。Verdi `fsdbreport` 读取同一时刻的 RTL 值，MCP 返回两条不同请求。证据见 `/tmp/ww-factory-null-1369.YK2n2b` 的 `probe/probe.log`、`desktop.json`、`factory-wave.png`、`verdi-marker.txt` 和 `mcp.json`。
+- [x] **集中回归。** TypeScript 类型检查与构建通过。Node 378 项通过、0 项失败、755 项按夹具配置跳过，包含真实 VCS factory 正常创建、失败创建、录波重跑，以及同 tick 毛刺、同 ID 插入重试、跨工作树、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。见同目录 `regression.log`。
+- [ ] **剩余范围。** 自定义 wrapper 返回空、默认 factory 之外的创建失败、调用方源码跳转及 Verdi 原生 Factory View 离线数据仍待核查。
+
+### 长期对齐批次 1370
+
+- [x] **跳到创建调用。** 对照《Verdi UVM Debug User Guide》第 57–58 页的 **Show Reference of Instance Creation**。保存 VCS 报告的相邻调用帧，遇到标准 `type_id::create` 注册器时定位到它的调用方。实时和离线历史均可选择 **Open creation call**。离线重开对调用方应用源码映射和 SHA-256 校验，保留返回语句位置和已有的 FSDB 入口。
+- [x] **真实 VCS、桌面与 MCP 验收。** 关闭调试后，VS Code 将成功创建的 `uvm_test_top.exact` 定位到迁移后测试台第 28 行，将组件空返回定位到第 38 行。MCP 对内容相同的测试台返回 `verified`，对修改过的副本返回 `changed`。证据见 `/tmp/ww-factory-reference-1370.6nofvu` 的 `stacks.log`、`desktop.json`、`creation-source.png` 和 `mcp.json`。
+- [x] **回归。** TypeScript 类型检查与构建通过。集中 Node 回归 378 项通过、0 项失败、755 项按夹具配置跳过。收紧相邻帧校验后，另重跑两项真实 VCS 聚焦用例及桌面流程。见同目录 `regression.log` 和 `focused.log`。
+- [ ] **剩余范围。** 调用位置以 VCS 提供的栈帧为准。自定义 wrapper、默认 factory 之外的调用、编译时源码指纹及 Verdi 原生 Factory View 离线数据仍待核查。
+
+### 长期对齐批次 1371
+
+- [x] **编译时源码校验。** 用 `scripts/record-vcs-build.mjs` 包装 VCS 编译，显式列出待校验的编译源码。脚本比较编译前后的源码身份和 SHA-256，将其与本次生成的 `simv` 及 `.daidir` 内的共享库指纹写进 `simv.wave-vcs-build.json`。在 `launch.json` 设置 `vcsBuildManifest` 后，启动时核对可执行文件和构建库。factory 历史对清单内的文件沿用编译指纹，MCP 标记 `fingerprint: "compile"`。如果 UVM 探针依赖的源码在清单内，安装探针前也核对其指纹。
+
+  ```sh
+  node /path/to/wave-workbench/scripts/record-vcs-build.mjs \
+    --executable simv --source factory_history.sv \
+    -- vcs -full64 -sverilog -ntb_opts uvm-1.2 -debug_access+all+reverse -kdb factory_history.sv
+  ```
+
+- [x] **真实 VCS、桌面和 MCP 验收。** 用 VCS T-2022.06-SP2 编译夹具，编译完成后在测试台顶部插入一行，再启动原 `simv` 录制。VS Code 跳转时拒绝改过的源码。映射到保留的编译副本后，`uvm_test_top.exact` 定位到第 29 行并打开真实调用语句。MCP 对两个文件分别报告 `changed` 和 `verified`，同一历史的 FSDB 校验通过。变更可执行文件摘要或构建库集合时，清单校验拒绝。证据见 `/tmp/ww-factory-compile-source-1371.mQ5S3C` 的 `desktop.json`、`compiled-source-*.png`、`mcp.json` 和 `vcs-build.log`。
+- [x] **集中回归。** TypeScript 类型检查和构建通过。Node 379 项通过、0 项失败、755 项按夹具配置跳过，覆盖编译后编辑、同轮 FSDB 跳转、VCS 同 tick 毛刺、同 ID 插入重试、跨工作树、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。见同目录 `regression.log`。
+- [ ] **剩余范围。** 编译清单覆盖显式传给脚本的源码和头文件。由 VCS 自动发现的完整依赖清单和自定义 factory 的源码定位仍待核查。
+
+### 长期对齐批次 1372
+
+- [x] **自动记录 VCS 的 Verilog/SystemVerilog 编译依赖。** 给 `record-vcs-build.mjs` 加上 `--discover-sources`。脚本先用临时输出和中间目录执行一次编译，读取 VCS 的 `debug_dump/src_files_verilog`，然后在最终编译前采集指纹。最终构建须更新清单，列出相同的文件集合，且采集过的文件须保持原内容和文件身份。可以用 `--source` 补充其他已知输入。
+- [x] **真实 VCS 和 VS Code 验收。** 用 VCS T-2022.06-SP2 编译带嵌套 `include` 和 `-y` 库搜索的 UVM 测试台。脚本记录了原生清单的 168 个文件，涵盖两层头文件、选中的库模块和 UVM factory 源码。编译后修改测试台，VS Code 拒绝跳转到修改版，映射到保留的编译副本后打开第 30 行。证据见 `/tmp/ww-factory-dependencies-1372.JVAHsc` 的 `inventory.json`、`vcs-build.log`、`desktop.json` 和 `compiled-source-*.png`。
+- [x] **集中回归。** Node 380 项通过、0 项失败、755 项按夹具配置跳过。覆盖源文件改动、依赖集合变化、缺失原生清单、原生 factory 跳转、OpenTitan/Nova TL-UL 和已有优先缺陷用例。见同目录 `regression.log`。
+- [ ] **剩余范围。** 自动模式仍需要一次发现编译和一次最终编译。对于 VCS 不生成 `src_files_*` 调试清单的输入，仍需依赖显式 `--source`，其他厂商的清单命名尚未核对。
+
+### 长期对齐批次 1373
+
+- [x] **录制自定义 UVM factory。** 在 `launch.json` 的 `vcsUvmFactoryClasses` 列出具体实现，例如 `["factory_history_tb::custom_factory"]`。Workbench 从 VCS 函数结束断点读出真实返回的对象 ID、动态类型或空值、调用位置及返回语句。若该方法直接委托默认 factory 的同名方法，历史保留外层返回。MCP 可以按具体 factory 筛选。
+- [x] **真实 VCS、Verdi、桌面和 MCP 验收。** 夹具的 `+WAVE_CUSTOM_FACTORY` 先后在 4 ns 委托创建 `general_payload`、在 5 ns 直接构造 `exact_payload`、在 6 ns 返回空。MCP 返回三条记录，委托路径只出现一条。VS Code 从直接创建记录跳到真实 FSDB 的 5 ns，从创建与失败记录分别打开测试台第 65、66 行。Verdi `fsdbreport` 读取同份录波。证据见 `/tmp/ww-custom-factory-1373.X67kzz` 的 `native/result.log`、`desktop.json`、`custom-factory-source.png`、`verdi-marker.txt` 和 `mcp.json`。
+- [x] **集中回归。** TypeScript 类型检查和构建通过。Node 381 项通过、0 项失败、755 项按夹具配置跳过，覆盖既有默认 factory、FSDB 重跑、OpenTitan/Nova TL-UL 和三项优先缺陷。见同目录 `regression.log`。
+- [ ] **剩余范围。** 该入口依赖显式配置的非参数化具体类及 VCS 可读的函数返回值。自动发现运行时安装的 factory、单独使用的自定义 wrapper、注册和覆盖历史及 Verdi 原生离线数据仍待核查。
+
+### 长期对齐批次 1374
+
+- [x] **录制默认 factory 经自定义 wrapper 返回的对象。** 默认与已配置的自定义 factory 共用 VCS 函数结束断点，读取函数实际返回的句柄与动态类型。按类型请求返回空时，记录函数退出时选中的 wrapper 类型。按名请求返回空时，保留请求名。录制位置来自 VCS 的函数栈，源码身份仍由归档指纹校验。
+- [x] **真实 VCS、Verdi、桌面和 MCP 验收。** 夹具的 `+WAVE_FACTORY_WRAPPER` 在 4 ns 直接构造 `exact_payload`，在 5 ns 按类型、6 ns 按名返回空。VS Code 跳到同份 FSDB 的 4 ns，以及直接创建和空返回的测试台调用。MCP 以 `resolvedType` 筛选到 5 ns 的空返回。Verdi `fsdbreport` 读出同份录波。证据见 `/tmp/ww-factory-wrapper-1374.KOQ9e1` 的 `default.log`、`desktop.json`、`verdi-marker.txt` 和 `mcp.json`。
+- [x] **集中回归。** TypeScript 类型检查和构建通过。Node 382 项通过、0 项失败、755 项按夹具配置跳过，包括默认 factory、自定义 factory、wrapper、FSDB 重跑、OpenTitan/Nova TL-UL 和三项优先缺陷。见同目录 `regression.log`。
+- [ ] **剩余范围。** wrapper 创建通过 factory 调用才会进入这条录制路径。运行时自动发现 factory、返回类型不可读的实现及 Verdi 原生离线覆盖历史仍待核查。
+
+### 长期对齐批次 1375
+
+- [x] **自动发现运行时安装的 factory。** 录制启动时绑定默认 factory 的创建方法和 `uvm_default_coreservice_t::set_factory`。调用 `set_factory` 时，Workbench 用临时对象断点读取参数 `f` 的运行时类，随后绑定该类的创建方法。重复安装同一类只保留一组断点。自定义方法直接委托默认 factory 的同名方法时，记录外层返回。
+- [x] **真实 VCS、反向运行和离线验收。** 夹具运行时调用 `set_factory(custom_factory)`，Workbench 未配置该类名仍发现它。先运行到 7 ns、倒退到 2 ns、再运行到 7 ns，历史保存两轮各三条创建记录和两份 FSDB。VS Code 从发现的 custom factory 记录跳到 5 ns，MCP 按 factory 返回三条记录，Verdi `fsdbreport` 读取对应波形。证据见 `/tmp/ww-factory-discover-1375.4jnLGk` 的 `desktop.json`、`mcp.json`、`verdi-marker.txt` 和 `regression.log`。
+- [x] **集中回归。** TypeScript 类型检查和构建通过。Node 383 项通过、0 项失败、755 项按夹具配置跳过。包含运行时 factory 发现、自定义 wrapper、默认 factory 空返回、编译指纹、FSDB 分轮和三项优先缺陷。见同目录 `regression.log`。
+- [ ] **剩余范围。** 自动发现覆盖录制期间进入默认 core service 的 `set_factory` 调用。对于启用录制前已安装的 factory、通过其他入口安装的 factory，以及 VCS 隐藏参数对象句柄的情况，可显式配置类名。Verdi 原生 Factory View 的离线覆盖历史继续核查。
+
+### 长期对齐批次 1376
+
+- [x] **按实例关联 Verdi 原生 factory 历史。** 从 FSDB 的 `FAC_TRACE` 流读取 `SET` 和 `CREATE`，保留原始类型、录制的替换属性和实例范围。相关记录按同一物理段、类型对、时间先后及实例范围筛选。VS Code 可以从只加载了一条事务的详情重新查询整个流。MCP 的 `wave_events` 返回结构化的 `uvmFactory` 字段。
+- [x] **真实 VCS 和桌面验收。** VCS T-2022.06-SP2 用 `+UVM_TR_RECORD +UVM_VERDI_TRACE=UVM_AWARE+FAC` 录制全局、精确实例和通配实例规则。三条规则具有相同类型对。在 VS Code 选择 `uvm_test_top.general`，只列出该实例的创建记录并跳到 1 ns。定向回归同时验证全局规则匹配两条创建，`oth?r` 只匹配 `other`，并排除不同物理段及晚于创建的设置。证据见 `/tmp/ww-native-factory-history-1376.olUkat` 的 `scope/original-records.json`、`scope/desktop.json`、`scope/matching-creations.png` 和 `focused.log`。
+- [x] **集中回归。** Node 385 项通过、0 项失败、754 项按夹具配置跳过，包括三项优先缺陷、OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组。收紧 POSIX 元字符的匹配范围后复验类型检查、构建与定向回归。见同目录 `regression.log`、`typecheck.log` 和 `build.log`。
+- [x] **设置顺序证据。** 当 VCS 开启 `+fsdb+event_begin_step_count=on` 时，FSDB 的 `#_begin_step_count` 保留设置和创建的原生步号。Workbench 要求设置步号不晚于创建步号，排除同一仿真时刻中创建之后才设置的规则。关闭步号记录时仍按物理时间给出候选并保留不确定性。
+- [ ] **剩余范围。** 匹配结果代表录制证据支持的候选设置。全局规则和实例规则仍可能同时符合条件，FSDB 报告没有为每次创建提供所选规则的唯一身份。当前实例范围匹配支持普通实例路径及 `*`、`?`，其他 POSIX 表达式保留在原生记录中待核查。
+
+### 长期对齐批次 1377
+
+- [x] **显示原生 factory 候选证据。** 原生 `FAC_TRACE` 的每条关联现在标注实例范围级别和排序依据。全局设置显示为 `global`，确切实例显示为 `instance`，`*` 或 `?` 显示为 `glob`。打开交易详情时，匹配项显示 `ordered by step` 或 `ordered by time`，不再把多个候选规则伪装成唯一的生效规则。包含未支持的 POSIX 表达式时保留原始记录，但不建立 JavaScript 推断关联。
+- [x] **按 UVM 源码规则给出优先候选。** 对照本机 UVM 1.2 `find_override_by_type` 和 `find_override_by_name` 的实例覆盖优先于类型覆盖、同队列首个匹配优先逻辑。Workbench 在候选中标注 `UVM priority inference`，同时保留全局和实例候选列表。该标注是根据 UVM 算法和录波顺序的推断，不把 `FAC_TRACE` 未提供的最终规则身份写成确定事实。
+- [x] **真实 Verdi FSDB 验收。** 对同一 `payload` 类型的原生记录核对四个创建结果。`uvm_test_top.general` 同时报告全局和精确实例两个候选，`uvm_test_top.other` 报告全局和 `oth?r` 通配候选，`uvm_test_top.exact` 只报告精确实例候选。所有候选都使用 VCS `#_begin_step_count` 排序。证据见 `/tmp/ww-native-factory-relation-1377.eGxdJ2/relation.json`、`original-records.json` 和 `focused.log`。
+- [x] **集中回归。** 类型检查、构建和原生 factory 定向测试通过。完整 Node 回归为 366 项通过、0 项失败、769 项按当前夹具配置跳过，最终日志见 `/tmp/ww-native-factory-relation-1377.eGxdJ2/regression-final.log`。此前启用更多真实 VCS 夹具时为 385 项通过、754 项跳过，日志见 `/tmp/ww-factory-step-1377.L6KJQh/regression.log`。本批只增加关系证据和桌面候选标签，未改变已有事件筛选结果。
+- [ ] **剩余范围。** `FAC_TRACE` 没有暴露每次创建最终采用的唯一规则。当前界面会完整呈现候选集和证据级别，仍需继续核对更复杂的 UVM 实例表达式以及原版 Factory View 对候选优先级的显示方式。
+
+### 长期对齐批次 1378
+
+- [x] **自动发现多语言编译清单。** `readVcsSourceInventory` 扫描 VCS `debug_dump` 下所有符合 `src_files_*` 的清单，而不再只读取 `src_files_verilog`。各清单保留独立文件指纹，来源路径去重并按稳定顺序合并。`record-trace-run` 会把所有清单加入仿真输入校验，`record-vcs-build` 会把整个清单集合绑定到构建身份。
+- [x] **定向验收。** 模拟 VCS debug 输出同时提供 `src_files_verilog`、`src_files_vhdl` 和 `src_files_c`，Workbench 收集三份指纹并合并五个唯一来源文件。命令行直接输入及两层 `-f/-F` filelist 中的 DPI 源也会纳入身份。已有自动发现回归继续覆盖清单变化、源码变化和缺失清单。证据见 `/tmp/ww-vcs-multilang-1378/inventory.json`、`focused.log`、`typecheck.log` 和 `build.log`。
+- [x] **集中回归。** 完整 Node 回归为 370 项通过、0 项失败、769 项按当前夹具配置跳过，最终日志见 `/tmp/ww-vcs-multilang-1378/regression-vcsmx.log`。
+- [x] **真实 DPI 验收。** 本机 VCS T-2022.06-SP2 对 `tb.sv + dpi.c` 的真实编译返回成功，`simv.daidir/debug_dump` 只生成 `src_files_verilog`，同时在 `cfs_ident_exec` 写 `src_files_c` 时报告 segmentation fault。Workbench 从重建命令中的 `.c` 输入补入源码身份，`record-vcs-build` 成功生成包含 `dpi.c` 和 `tb.sv` 的 `simv.wave-vcs-build.json`。证据见 `/tmp/ww-vcs-multilang-1378/real/vcs-dpi.log`、`observed.json` 和该目录下的 `/tmp/ww-dpi-real-1379.AHTJ3G/simv.wave-vcs-build.json`。
+- [x] **真实 VHDL 验收。** 按 VCS-MX unified use model 先运行 `vhdlan -full64 -kdb`，再用 `vcs -full64 -kdb -debug_access+all tb` 完成三文件 VHDL 仿真，`simv` 在 1 ns 正常结束。Workbench 从真实 `simv.daidir/debug_dump/src_files_vhdl` 读取 `pkg.vhd`、`dut.vhd` 和 `tb.vhd`，并保留清单指纹。证据见 `/tmp/ww-vcs-multilang-1378/real/vhdl-inventory.json`、`vhdl-analysis.log`、`vhdl-elaboration.log` 和 `vhdl-run.log`。
+- [x] **VCS-MX 工程恢复。** `discoverVcsRebuild` 和构建归档现在识别 VCS-MX 生成的 `vcsmx_rebuild`，解析最终 VCS 命令并读取真实 `src_files_vhdl` 清单。该工程的重建输入、`TB` 顶层和三个 VHDL 源文件均已返回。证据见 `/tmp/ww-vcs-multilang-1378/real/vcsmx-discovery.json`、`vcsmx-vhdlan.log`、`vcsmx-vcs.log` 和 `vcsmx-sim.log`。
+- [ ] **真实能力限制。** 直接把 VHDL 文件交给 plain VCS 会触发 discontinued non-unified use model 或实体绑定错误，必须使用 `vhdlan` 后再走 VCS-MX unified flow。当前清单扫描和指纹绑定已覆盖 VCS 实际写出的 `src_files_*`，缺少清单的语言输入依赖重建命令显式列出的扩展名。VCS-MX 的 `vhdlan` 分析命令本身仍需从 `vcsmx_rebuild` 的 `gmake` 依赖中进一步还原。
+
+### 长期对齐批次 1379
+
+- [x] **独立 FSDB 事务密度概览。** Rust 独立后端的 `fsdbTransactions` 支持 `overviewBins`，按窗口内事务起点统计密度，detail `limit` 不影响概览计数。支持流筛选，禁止与 ID、offset 或 streams-only 混用，保留窗口和未结束事务语义。
+- [x] **编译和真实录波验收。** 使用 `/usr/bin/g++`、`-lstdc++fs` 构建本机 Rust 后端，并更新正常入口 `bin/wave-backend-independent`。Rust 单元测试 14 项通过、1 项忽略，主程序测试 6 项通过。对真实手工事务 FSDB 的全窗口返回 `[1,2,0,0]`，按 `tb.alpha` 流筛选返回 `[1,1,0,0]`，detail 结果为空且不受 `limit=1` 影响。证据见 `/tmp/ww-independent-overview-1379/evidence.json`。
+- [ ] **剩余范围。** 当前独立后端概览已覆盖事务起点密度。Verdi 原生更复杂的排序键、父事务覆盖和区间占用密度仍需逐项对照。
+
+### 长期对齐批次 1380
+
+- [x] **独立 FSDB 事务排序键。** Rust 后端支持 `transaction`、`stream`、`start`、`end`、`type`、`unfinished`、属性值和属性存在性排序键，返回完整 `orderKeys`，不受 detail limit 影响。ID、offset、overview 和 streams-only 组合按原生查询规则拒绝。
+- [x] **编译、真实录波和定向验收。** 使用本机 Rust 1.100.1、`/usr/bin/g++` 和 `-lstdc++fs` 编译。Rust 单元测试 14 项和主程序测试 6 项通过。真实手工 FSDB 的 `start`、`type`、`unfinished`、`attribute:serial` 查询均返回 3 条完整排序键且 detail 行为空。证据见 `/tmp/ww-independent-overview-1379/evidence.json`、`order-keys.json` 和 `regression.log`。
+- [x] **集中回归。** 完整 Node 回归为 370 项通过、0 项失败、770 项按当前夹具配置跳过，日志见 `/tmp/ww-independent-overview-1379/regression-full.log`。
+- [ ] **剩余范围。** 父事务关系排序、跨关系端点的覆盖排序和 Verdi 原生更复杂的层级优先级仍待逐项核对。
+
+### 长期对齐批次 1381
+
+- [x] **独立 FSDB 父事务排序。** `orderKey: "parents"` 复用 `parent-child` 关系端点，为直接拥有父事务的行返回 tag 排序值。关系端点全部纳入扫描，即使 detail limit 为 1 也不丢失排序证据。
+- [x] **真实关系录波验收。** 在手工关系 FSDB 中核对 `parent-child` 的 `1→3`、`1→10`、`2→0`、`280→1`，对应 order keys 将 0、1、3、10 标为有父事务。Rust 测试 14 项和主程序测试 6 项继续通过。证据见 `/tmp/ww-independent-overview-1379/parent-keys.json`。
+- [x] **集中回归。** Node 完整回归 370 项通过、0 失败、770 跳过，复用 `/tmp/ww-independent-overview-1379/regression-full.log`。
+- [ ] **剩余范围。** 多层父事务优先级、非 `parent-child` 关系排序和原版层级排序的 tie-break 规则仍需继续对照。
+
+### 长期对齐批次 1382
+
+- [x] **独立 FSDB 关系方向排序。** 支持 `relation:any`、`relation:from:<name>`、`relation:to:<name>` 和 `relation:both:<name>`，按关系端点返回 tag 排序值，并保留完整关系扫描结果。
+- [x] **真实关系录波验收。** 在手工关系 FSDB 中分别验证 `parent-child` 的出边、入边、双向和任意关系。`relation:from:parent-child` 标记 1、2，`relation:to:parent-child` 标记 0、1、3、10，方向结果与原始端点一致。证据见 `/tmp/ww-independent-overview-1379/relation-keys.json`。
+- [x] **Rust 和集中回归。** Rust 单元测试 14 项、主程序测试 6 项通过。完整 Node 回归 370 项通过、0 失败、771 跳过，最终日志见 `/tmp/ww-independent-overview-1379/regression-1382-final.log`。
+- [x] **关系方向扩展验收。** 同一真实关系录波的 `relation:any`、`relation:from:parent-child`、`relation:to:parent-child` 和 `relation:both:parent-child` 均返回完整排序键。方向键分别依据 master、slave 或两端关系标记事务。证据见 `/tmp/ww-independent-overview-1379/relation-keys.json`。
+- [ ] **剩余范围。** 多关系同名 tie-break、层级递归父链和 Verdi 原生关系优先级仍待继续核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -125,7 +125,7 @@ async function readVcsBuild(database, reference) {
   const inputs = [
     ...profile.filelists,
     ...profile.sourceFingerprints,
-    ...(inventory.input ? [inventory.input] : []),
+    ...(inventory.inputs ?? (inventory.input ? [inventory.input] : [])),
     ...(await Promise.all(
       [...new Set([...inventory.files, ...files.map(({ path }) => path)])].map(
         simulationInputFingerprint,

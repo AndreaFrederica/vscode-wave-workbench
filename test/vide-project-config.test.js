@@ -8,7 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 const { promisify } = require("node:util");
-const { discoverVcsRebuild, fallbackVideManifest, readSimulationFilelist, previewVideManifest, simulationFilelistsCurrent, traceVideManifest } = require("../dist/vide-project-config");
+const { discoverVcsRebuild, fallbackVideManifest, readSimulationFilelist, readVcsSourceInventory, previewVideManifest, simulationFilelistsCurrent, traceVideManifest } = require("../dist/vide-project-config");
 
 test("VIDE manifest fallback removes only unsupported external call metadata", () => {
   const manifest = 'source_files = ["dut.sv"]\nexternal_system_calls = ["$fsdbDumpvars"]\ntop_modules = ["tb"]\n';
@@ -69,6 +69,23 @@ test("VCS rebuild metadata discovers the compile directory and keeps build input
   ), /simulation inputs changed while the filelist was being read/i);
 });
 
+test("VCS-MX rebuild metadata discovers vcsmx_rebuild", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcsmx-rebuild-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = path.join(root, "simv.daidir");
+  await fs.mkdir(database, { recursive: true });
+  await fs.writeFile(path.join(database, "vcsmx_rebuild"),
+    "#!/bin/sh -e\n" +
+    "vcs '-full64' '-kdb' '-debug_access+all' 'tb' '-o' 'simv'\n" +
+    "gmake -f Makefile.VCSMX_FOR_DVE_REBUILD\n");
+  await fs.writeFile(path.join(database, "simv.kdb"),
+    `rc file Version 1.0\n[Design]\nCOMPILE_PATH=${root}\nTOP=tb\n`);
+  const rebuild = await discoverVcsRebuild(database);
+  assert.equal(path.basename(rebuild.filelist), "vcsmx_rebuild");
+  assert.deepEqual(rebuild.rebuild.args, ["-full64", "-kdb", "-debug_access+all", "tb", "-o", "simv"]);
+  assert.equal(rebuild.workingDirectory, root);
+});
+
 test("VCS rebuild resolves relative inputs from the recorded compile directory", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-compile-path-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -109,6 +126,30 @@ test("VCS rebuild resolves relative inputs from the recorded compile directory",
     assert.ok(manifest.filelists.some(({ path: file }) => file === path.join(database, "simv.kdb")));
     assert.deepEqual(manifest.unsupported, []);
   }
+});
+
+test("VCS source inventory combines language-specific debug lists and preserves each list fingerprint", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-inventory-languages-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = path.join(root, "simv.daidir");
+  const debug = path.join(database, "debug_dump");
+  await fs.mkdir(debug, { recursive: true });
+  await fs.writeFile(path.join(database, "vcs_rebuild"), "rebuild\n");
+  await Promise.all([
+    fs.writeFile(path.join(debug, "src_files_verilog"), "rtl/top.sv\nrtl/shared.svh\n"),
+    fs.writeFile(path.join(debug, "src_files_vhdl"), "rtl/pkg.vhd\nrtl/shared.svh\n"),
+    fs.writeFile(path.join(debug, "src_files_c"), "dpi/wave.c\ndpi/wave.h\n"),
+  ]);
+  const inventory = await readVcsSourceInventory(path.join(database, "vcs_rebuild"), root);
+  assert.equal(inventory.inputs.length, 3);
+  assert.deepEqual(inventory.files, [
+    path.join(root, "dpi/wave.c"),
+    path.join(root, "dpi/wave.h"),
+    path.join(root, "rtl/pkg.vhd"),
+    path.join(root, "rtl/shared.svh"),
+    path.join(root, "rtl/top.sv"),
+  ].sort());
+  assert.ok(inventory.inputs.every(({ fingerprint }) => typeof fingerprint === "string"));
 });
 
 test("VCS run recording uses the compiled generated testbench and preserves known hashes", async (t) => {
@@ -213,6 +254,103 @@ test("VCS run recording uses the compiled generated testbench and preserves know
   const withoutInventory = JSON.parse(await fs.readFile(path.join(root, "no-inventory.vcd.wave-build.json"), "utf8"));
   assert.equal(withoutInventory.files_complete, false);
   assert.equal(withoutInventory.files.length, 2);
+});
+
+test("VCS build recording hashes the compiler inventory and rejects changes between builds", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-compile-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fixture = path.join(root, "compiler.cjs");
+  await fs.writeFile(fixture, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    const file = args[args.indexOf("-o") + 1];
+    const discovery = args.some(arg => arg.startsWith("-Mdir=") && arg.includes(".wave-vcs-discovery-"));
+    const mode = args[0];
+    if (mode === "changed-source" && !discovery) fs.appendFileSync("included defs.svh", "// change");
+    const sources = mode === "changed-inventory" && !discovery
+      ? ["top.sv", "replacement.svh"] : ["top.sv", "included defs.svh"];
+    if (mode !== "missing-inventory") {
+      const directory = path.join(file + ".daidir", "debug_dump");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, "src_files_verilog"), sources.join("\\n") + "\\n");
+    }
+    fs.writeFileSync(file, "generated executable");
+  `);
+  const files = [
+    ["top.sv", "module top; endmodule\n"],
+    ["included defs.svh", "`define DATA 1\n"],
+    ["user-input.txt", "covered explicitly\n"],
+  ];
+  for (const [name, content] of files) await fs.writeFile(path.join(root, name), content);
+  const record = mode => promisify(execFile)(process.execPath, [
+    path.resolve(__dirname, "../scripts/record-vcs-build.mjs"),
+    "--executable", mode, "--discover-sources", "--source", "user-input.txt",
+    "--", process.execPath, fixture, mode,
+  ], { cwd: root });
+  await record("success");
+  const manifest = JSON.parse(await fs.readFile(path.join(root, "success.wave-vcs-build.json"), "utf8"));
+  assert.deepEqual(Object.fromEntries(manifest.sources), Object.fromEntries(files.map(([name, content]) =>
+    [path.join(root, name), createHash("sha256").update(content).digest("hex")])));
+  await assert.rejects(record("changed-inventory"), /inventory changed between source discovery/);
+  await assert.rejects(record("changed-source"), /source changed during compilation/);
+  await assert.rejects(record("missing-inventory"), /did not emit a usable HDL source inventory/);
+  for (const name of ["changed-inventory", "changed-source", "missing-inventory"])
+    await assert.rejects(fs.access(path.join(root, name + ".wave-vcs-build.json")), { code: "ENOENT" });
+  assert.ok((await fs.readdir(root)).every(name => !name.startsWith(".wave-vcs-discovery-")));
+});
+
+test("VCS build recording includes direct DPI sources when VCS omits src_files_c", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-dpi-source-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fixture = path.join(root, "compiler.cjs");
+  await fs.writeFile(fixture, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    const file = args[args.indexOf("-o") + 1];
+    const directory = path.join(file + ".daidir", "debug_dump");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "src_files_verilog"), "tb.sv\\n");
+    fs.writeFileSync(file, "generated executable");
+  `);
+  await fs.writeFile(path.join(root, "tb.sv"), "module tb; endmodule\n");
+  await fs.writeFile(path.join(root, "dpi.c"), "int wave_add(int a, int b) { return a + b; }\n");
+  await promisify(execFile)(process.execPath, [
+    path.resolve(__dirname, "../scripts/record-vcs-build.mjs"),
+    "--executable", "simv", "--discover-sources", "--",
+    process.execPath, fixture, "tb.sv", "dpi.c",
+  ], { cwd: root });
+  const manifest = JSON.parse(await fs.readFile(path.join(root, "simv.wave-vcs-build.json"), "utf8"));
+  assert.deepEqual(manifest.sources.map(([file]) => file), [path.join(root, "dpi.c"), path.join(root, "tb.sv")]);
+});
+
+test("VCS build recording follows nested filelists for omitted DPI source lists", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-dpi-filelist-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fixture = path.join(root, "compiler.cjs");
+  await fs.writeFile(fixture, `
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const args = process.argv.slice(2);
+    const file = args[args.indexOf("-o") + 1];
+    const directory = path.join(file + ".daidir", "debug_dump");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "src_files_verilog"), "tb.sv\\n");
+    fs.writeFileSync(file, "generated executable");
+  `);
+  await fs.mkdir(path.join(root, "lists"));
+  await fs.writeFile(path.join(root, "tb.sv"), "module tb; endmodule\n");
+  await fs.writeFile(path.join(root, "dpi.c"), "int wave_add(int a, int b) { return a + b; }\n");
+  await fs.writeFile(path.join(root, "lists", "inner.f"), "../dpi.c\n");
+  await fs.writeFile(path.join(root, "lists", "outer.f"), "../tb.sv\n-f inner.f\n");
+  await promisify(execFile)(process.execPath, [
+    path.resolve(__dirname, "../scripts/record-vcs-build.mjs"),
+    "--executable", "simv", "--discover-sources", "--",
+    process.execPath, fixture, "-f", "lists/outer.f",
+  ], { cwd: root });
+  const manifest = JSON.parse(await fs.readFile(path.join(root, "simv.wave-vcs-build.json"), "utf8"));
+  assert.deepEqual(manifest.sources.map(([file]) => file), [path.join(root, "dpi.c"), path.join(root, "tb.sv")]);
 });
 
 test("simulation filelists preserve nested path semantics, quoting and build inputs", async (t) => {

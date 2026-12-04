@@ -31,7 +31,7 @@ import { codeOnly } from "./rtl-selection";
 import { femtosecondsPerTick } from "./wave-compare";
 import { editWaveView } from "./wave-view-tools";
 import { uvmFactoryCreationMethods, uvmPhaseBreakpoint, uvmSequenceMethods, vcsSequenceClass,
-  type RecordedUvmSequence, type UvmFactoryCreationEvent, type UvmLiveFactoryHistory, type UvmLiveFactorySnapshot, type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog,
+  type RecordedUvmSequence, type UvmFactoryCreationEvent, type UvmFactorySourceLocation, type UvmLiveFactoryHistory, type UvmLiveFactorySnapshot, type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog,
   type UvmSequenceThreadEvent } from "./verification-uvm-history";
 import type { Signal, WaveState } from "./shared/protocol";
 import { vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveWaveSelection } from "./shared/live-wave";
@@ -40,7 +40,9 @@ import {
   simulatorWaveSummary,
 } from "./live-evidence-summary";
 import { realpath, rm } from "node:fs/promises";
-import { readUvmFactoryCreations, resolveUvmFactorySource, uvmFactorySourceMappings } from "./uvm-factory-creation-recording";
+import { readUvmFactoryCreations, resolveUvmFactorySource, uvmFactorySourceMappings, verifyFactoryWaveform } from "./uvm-factory-creation-recording";
+import type { Viewer } from "./viewer";
+import { readUvmSequenceThreadHistory } from "./uvm-sequence-thread-recording";
 import type * as vscode from "vscode";
 import * as path from "node:path";
 
@@ -436,7 +438,12 @@ export function createLiveDebugSession(
             await session.customRequest("waveVcsExportUvmFactoryHistory", { path: target.fsPath });
           return;
         }
-        if (selected.entry) await openFactoryCreationSource(selected.entry);
+        if (!selected.entry) return;
+        const { source, callSite } = selected.entry;
+        const location = callSite ? (await vscode.window.showQuickPick(factorySourceActions(selected.entry), {
+          title: selected.label,
+        }))?.location : source;
+        if (location && vscode.debug.activeDebugSession === session) await openFactoryCreationSource(location);
       } catch (error) { report(error); }
     }),
     vscode.commands.registerCommand("waveWorkbench.openUvmFactoryHistory", async (uri?: vscode.Uri) => {
@@ -453,18 +460,51 @@ export function createLiveDebugSession(
             history.dropped && history.dropped + " omitted"].filter(Boolean).join(" · "),
           matchOnDescription: true, matchOnDetail: true,
         });
-        if (choice) {
-          const file = choice.entry.source.file;
-          const mappings = uvmFactorySourceMappings(
-            vscode.workspace.getConfiguration("waveWorkbench", target).get("sourcePathMappings"),
-            vscode.workspace.getWorkspaceFolder(target)?.uri.fsPath ?? workspace ?? path.dirname(target.fsPath),
-          );
-          const local = await resolveUvmFactorySource(file, history.sources.get(file), mappings, AbortSignal.timeout(30000));
-          if (local.status === "changed") throw Error("The local UVM source differs from the exported file: " + local.file);
-          if (local.status === "unavailable") throw Error("The mapped UVM source is unavailable: " + local.file);
-          if (local.status === "missingFingerprint") throw Error("Remapping this UVM source requires a saved file fingerprint.");
-          await openFactoryCreationSource(choice.entry, local.file);
+        if (!choice) return;
+        const binding = history.waveforms.get(choice.entry.pass) ?? history.waveform;
+        let location = choice.entry.source;
+        if (binding || choice.entry.callSite) {
+          const action = await vscode.window.showQuickPick([
+            ...(binding ? [{ label: "Go to creation in FSDB", location: undefined }] : []),
+            ...factorySourceActions(choice.entry),
+          ], { title: choice.label });
+          if (!action) return;
+          if (!action.location && binding) {
+            let checked = await verifyFactoryWaveform(binding, AbortSignal.timeout(30000));
+            if (checked.status !== "verified") {
+              const replacement = (await vscode.window.showOpenDialog({
+                title: checked.status === "changed" ? "Locate the original FSDB (contents differ)" : "Locate the original FSDB",
+                filters: { FSDB: ["fsdb"] },
+              }))?.[0];
+              if (!replacement) return;
+              checked = await verifyFactoryWaveform(binding, AbortSignal.timeout(30000), replacement.fsPath);
+            }
+            if (checked.status !== "verified") throw Error("The selected FSDB could not be verified against the factory history.");
+            const viewer = await vscode.commands.executeCommand<Viewer | undefined>("waveWorkbench.open", vscode.Uri.file(checked.path));
+            if (!viewer || viewer.disposed || path.resolve(viewer.uri.fsPath) !== path.resolve(checked.path))
+              throw Error("Could not open the verified factory FSDB.");
+            const unit = femtosecondsPerTick(viewer.meta.scale);
+            const stamp = BigInt(choice.entry.tick) * femtosecondsPerTick(choice.entry.scale);
+            if (viewer.meta.axis === "frequency" || viewer.meta.axis === "sweep" || stamp % unit !== 0n)
+              throw Error("The waveform time axis cannot represent this creation time.");
+            await editWaveView(viewer, { action: "cursor", tick: String(stamp / unit), reveal: true }, AbortSignal.timeout(30000));
+            return;
+          }
+          if (action.location) location = action.location;
         }
+        const file = location.file;
+        const mappings = uvmFactorySourceMappings(
+          vscode.workspace.getConfiguration("waveWorkbench", target).get("sourcePathMappings"),
+          vscode.workspace.getWorkspaceFolder(target)?.uri.fsPath ?? workspace ?? path.dirname(target.fsPath),
+        );
+        const local = await resolveUvmFactorySource(file, history.sources.get(file), mappings, AbortSignal.timeout(30000));
+        if (local.status === "changed") {
+          const reference = history.compiledSources.has(file) ? "compiled source" : "exported source";
+          throw Error("The local UVM source differs from the " + reference + ": " + local.file);
+        }
+        if (local.status === "unavailable") throw Error("The mapped UVM source is unavailable: " + local.file);
+        if (local.status === "missingFingerprint") throw Error("Remapping this UVM source requires a saved file fingerprint.");
+        await openFactoryCreationSource(location, local.file);
       } catch (error) { report(error); }
     }),
     vscode.commands.registerCommand("waveWorkbench.vcsUvmFactorySnapshot", async () => {
@@ -708,12 +748,7 @@ export function createLiveDebugSession(
             : "Enable vcsRecordUvmSequenceThreads in the VCS launch configuration.");
           return;
         }
-        const choice = await vscode.window.showQuickPick(history.events.map(row => ({
-          label: row.tick + " × " + row.scale + " · " + row.name + " · " + row.phase,
-          description: "Thread " + row.thread,
-          detail: "Object " + row.object + " · Pass " + row.pass,
-          row,
-        })), {
+        const choice = await vscode.window.showQuickPick(sequenceThreadItems(history.events), {
           title: "Live UVM sequence thread history", matchOnDescription: true, matchOnDetail: true,
           placeHolder: history.events.length + " events" + (history.dropped ? " · " + history.dropped + " earlier events discarded" : ""),
         });
@@ -725,6 +760,20 @@ export function createLiveDebugSession(
             stamp / unit < BigInt(viewer.meta.start) || stamp / unit > BigInt(viewer.meta.end))
           throw Error("This event is outside the current waveform time axis.");
         await editWaveView(viewer, { action: "cursor", tick: String(stamp / unit), reveal: true }, AbortSignal.timeout(30000));
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.openUvmSequenceThreadHistory", async (uri?: vscode.Uri) => {
+      try {
+        const target = uri ?? (await vscode.window.showOpenDialog({
+          title: "Open saved UVM sequence thread history", filters: { "Sequence thread history": ["json"] },
+        }))?.[0];
+        if (!target) return;
+        const history = await readUvmSequenceThreadHistory(target.fsPath, AbortSignal.timeout(30000));
+        const choice = await vscode.window.showQuickPick(sequenceThreadItems(history.events), {
+          title: path.basename(target.fsPath), matchOnDescription: true, matchOnDetail: true,
+          placeHolder: history.events.length + " events" + (history.dropped ? " · " + history.dropped + " earlier events discarded" : ""),
+        });
+        if (choice) void vscode.window.showInformationMessage([choice.label, choice.description, choice.detail].join(" · "));
       } catch (error) { report(error); }
     }),
     liveWave,
@@ -848,17 +897,36 @@ export function createLiveDebugSession(
     return session;
   }
 
+  function sequenceThreadItems(events: readonly UvmSequenceThreadEvent[]) {
+    return events.map(row => ({
+      label: row.tick + " × " + row.scale + " · " + row.name + " · " + row.phase,
+      description: "Thread " + row.thread,
+      detail: "Object " + row.object + " · Pass " + row.pass,
+      row,
+    }));
+  }
+
   function factoryHistoryItems(events: readonly UvmFactoryCreationEvent[]) {
     return events.slice().reverse().map(entry => ({
-      label: entry.instancePath || entry.type, description: entry.type + " #" + entry.id,
-      detail: entry.tick + " × " + entry.scale + " · " + uvmFactoryCreationMethods[entry.method] + " · Pass " + entry.pass,
+      label: entry.instancePath || entry.type || entry.requestedType || entry.resolvedType || "(unnamed)",
+      description: entry.outcome === "null" ? "Returned null · " + (entry.requestedType || entry.resolvedType || "(type unavailable)")
+        : entry.type + " #" + entry.id,
+      detail: [entry.tick + " × " + entry.scale, uvmFactoryCreationMethods[entry.method],
+        entry.factory, "Pass " + entry.pass].filter(Boolean).join(" · "),
       entry,
     }));
   }
 
-  async function openFactoryCreationSource(entry: UvmFactoryCreationEvent, file = entry.source.file) {
+  function factorySourceActions(entry: UvmFactoryCreationEvent) {
+    return [
+      ...(entry.callSite ? [{ label: "Open creation call", location: entry.callSite }] : []),
+      { label: "Open return statement", location: entry.source },
+    ];
+  }
+
+  async function openFactoryCreationSource(location: UvmFactorySourceLocation, file = location.file) {
     const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
-    const position = new vscode.Position(entry.source.line - 1, 0);
+    const position = new vscode.Position(location.line - 1, 0);
     await vscode.window.showTextDocument(document, { selection: new vscode.Range(position, position) });
   }
 

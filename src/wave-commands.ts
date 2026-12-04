@@ -27,7 +27,8 @@ import {
 } from "./verification-events";
 import {
   activeUvmObjections, hasOrderedUvmObjectionLifecycle, uvmComponentCreationStream, uvmComponentObjectIdStream,
-  compareUvmSequences, recordedUvmClassSourceLocations, recordedUvmSequenceRows, uvmFactoryTypePair, uvmHistoryStream,
+  compareUvmSequences, preferredRecordedUvmFactoryOverride, recordedUvmClassSourceLocations,
+  recordedUvmFactoryRelation, recordedUvmSequenceRows, relatedRecordedUvmFactory, uvmHistoryStream,
   uvmSequenceSortColumns, type RecordedUvmCompilationUnit,
   uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
 } from "./verification-uvm-history";
@@ -669,9 +670,6 @@ export function registerWaveCommands(
       const phaseIdentity = current.uvmHistory?.kind === "phase"
         ? uvmPhaseIdentity(current.attributes)
         : undefined;
-      const factoryTypes = current.uvmHistory?.kind === "factory"
-        ? uvmFactoryTypePair(current.attributes)
-        : undefined;
       const objectionStreams = phaseIdentity && uvmStreams
         ? uvmObjectionStreams(uvmStreams, current.attributes) : [];
       const phaseName = String(current.attributes?.phase ?? "");
@@ -782,20 +780,26 @@ export function registerWaveCommands(
           });
         }
       }
-      if (factoryTypes) {
+      if (current.uvmFactory) {
+        const selectedFactoryEvent = current;
+        const title = current.uvmFactory.action === "set" ? "Matching creation records" : "Matching override setup records";
+        const preferred = current.uvmFactory.action === "create"
+          ? preferredRecordedUvmFactoryOverride(current, details.events)?.candidate : undefined;
         for (const event of details.events) {
-          if (event === current || event.path !== stream || uvmFactoryTypePair(event.attributes) !== factoryTypes)
-            continue;
-          const label = event.message?.startsWith("CREATE ") ? "Creation with these types"
-            : event.message?.startsWith("SET ") ? "Override with these types" : undefined;
-          if (!label) continue;
-          const instance = event.attributes?.instance;
+          const relation = recordedUvmFactoryRelation(current, event);
+          if (!relation || relation.scope === "unsupported") continue;
+          const inferred = event === preferred;
           items.push({
-            label: label + " · " + (instance || event.message),
-            description: event.tick ?? "Untimed",
+            label: (inferred ? "Likely selected override" : event.uvmFactory?.action === "create" ? "Matching creation" : "Matching override setup") +
+              " · " + (event.uvmFactory?.instance || event.message),
+            description: [event.tick ?? "Untimed", relation.scope + " scope", "ordered by " + relation.order,
+              ...(inferred ? ["UVM priority inference"] : [])].join(" · "),
             related: event,
           });
         }
+        items.push({ label: "Browse " + title.toLowerCase(), uvmRelated: {
+          stream, matches: event => relatedRecordedUvmFactory(selectedFactoryEvent, event), title,
+        } });
       }
       for (const { stream: objectionStream, exact } of objectionStreams.sort((a, b) => Number(b.exact) - Number(a.exact)))
         items.push({

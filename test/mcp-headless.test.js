@@ -10650,6 +10650,44 @@ test("independent FSDB rows preserve unfinished intervals and qualify repeated I
   }
 });
 
+test("independent FSDB exposes native transaction sort keys", {
+  skip: !independentRowsFixture || !process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY,
+}, async () => {
+  const { Backend } = require("../dist/backend");
+  const backend = new Backend(process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY, { args: ["--independent"] });
+  try {
+    const file = path.join(independentRowsFixture, "base/manual.fsdb");
+    for (const orderKey of ["start", "type", "unfinished", "attribute:serial"] ) {
+      const result = await backend.request("fsdbTransactions", { path: file, limit: 1, transactionQuery: { orderKey } });
+      assert.equal(result.orderKeys.length, 3);
+      assert.equal(result.transactions.length, 0);
+      assert.equal(result.truncated, false);
+    }
+  } finally {
+    backend.dispose();
+  }
+});
+
+test("independent FSDB relation sort keys follow endpoint direction", {
+  skip: !independentRelationsFixture || !process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY,
+}, async () => {
+  const { Backend } = require("../dist/backend");
+  const backend = new Backend(process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY, { args: ["--independent"] });
+  try {
+    const file = path.join(independentRelationsFixture, "fixture/manual/relations.fsdb");
+    const tagged = async orderKey => {
+      const result = await backend.request("fsdbTransactions", { path: file, limit: 1, transactionQuery: { orderKey } });
+      return result.orderKeys.filter(([, value]) => value).map(([id]) => id);
+    };
+    assert.deepEqual(await tagged("relation:from:parent-child"), ["1", "2", "280"]);
+    assert.deepEqual(await tagged("relation:to:parent-child"), ["0", "1", "3", "10"]);
+    assert.deepEqual(await tagged("relation:both:parent-child"), ["0", "1", "2", "3", "10", "280"]);
+    assert.deepEqual(await tagged("relation:any"), ["0", "1", "2", "3", "4", "5", "10", "263", "264", "266", "267", "269", "270", "280"]);
+  } finally {
+    backend.dispose();
+  }
+});
+
 test("FSDB transaction windows retain overlapping and unfinished rows with exact tick conversion", {
   skip: !transactionWindowFixture,
 }, () => {
@@ -11026,6 +11064,47 @@ test("active UVM objections distinguish a phase jump from an explicit clear in t
 });
 
 const uvmFactoryFixture = process.env.WAVE_TEST_VCS_UVM_FACTORY;
+const uvmFactoryScopeFixture = process.env.WAVE_TEST_VCS_UVM_FACTORY_SCOPE;
+test("native UVM factory history confines override matches to the recorded instance, time and segment", {
+  skip: !uvmFactoryScopeFixture,
+}, () => {
+  const { preferredRecordedUvmFactoryOverride, recordedUvmFactoryRelation, relatedRecordedUvmFactory } = require("../dist/verification-uvm-history");
+  const [recording] = callTraceMcp(path.resolve(uvmFactoryScopeFixture), [
+    ["wave_events", { path: "native.fsdb", kind: "transaction", stream: "$trans_root.UVM.FAC_TRACE.Factory_[payload]" }],
+  ]);
+  const { events } = recording;
+  const sets = events.filter(row => row.uvmFactory?.action === "set");
+  assert.equal(sets.length, 4);
+  const matches = (row, candidates = events) =>
+    candidates.filter(candidate => relatedRecordedUvmFactory(row, candidate)).map(event => event.uvmFactory.instance);
+  assert.deepEqual(sets.map(row => [row.uvmFactory.instance, matches(row)]), [
+    ["", ["uvm_test_top.general", "uvm_test_top.other"]],
+    ["uvm_test_top.exact", ["uvm_test_top.exact"]],
+    ["uvm_test_top.general", ["uvm_test_top.general"]],
+    ["uvm_test_top.oth?r", ["uvm_test_top.other"]],
+  ]);
+  assert.equal(typeof sets[0].attributes["#_begin_step_count"], "number");
+  const other = events.find(row => row.uvmFactory?.instance === "uvm_test_top.other");
+  assert.deepEqual(matches(other), ["", "uvm_test_top.oth?r"]);
+  const withSegment = (event, index) => ({ ...event, nativeTransaction: {
+    ...event.nativeTransaction, segment: { index, path: "native.fsdb", nativeId: event.nativeTransaction.id },
+  } });
+  assert.deepEqual(matches(withSegment(other, 2), [withSegment(sets[0], 1), withSegment(sets[3], 2)]), ["uvm_test_top.oth?r"]);
+  assert.deepEqual(matches(other, [{ ...sets[3], nativeTime: { ...sets[3].nativeTime, start: "4" } }]), []);
+  assert.deepEqual(matches(other, [{ ...sets[3], uvmFactory: { ...sets[3].uvmFactory, instance: "uvm_test_top.OTH?r" } }]), []);
+  const posix = { ...sets[3], uvmFactory: { ...sets[3].uvmFactory, instance: "uvm_test_top.[ot]" } };
+  assert.equal(recordedUvmFactoryRelation(posix, other).scope, "unsupported");
+  assert.equal(relatedRecordedUvmFactory(posix, other), false);
+  const general = sets.find(row => row.uvmFactory.instance === "");
+  const exact = sets.find(row => row.uvmFactory.instance === "uvm_test_top.general");
+  assert.equal(recordedUvmFactoryRelation(general, events.find(row => row.uvmFactory?.action === "create" && row.uvmFactory.instance === "uvm_test_top.general")).scope, "global");
+  assert.equal(recordedUvmFactoryRelation(exact, events.find(row => row.uvmFactory?.action === "create" && row.uvmFactory.instance === "uvm_test_top.general")).scope, "instance");
+  const generalCreate = events.find(row => row.uvmFactory?.action === "create" && row.uvmFactory.instance === "uvm_test_top.general");
+  const otherCreate = events.find(row => row.uvmFactory?.action === "create" && row.uvmFactory.instance === "uvm_test_top.other");
+  assert.equal(preferredRecordedUvmFactoryOverride(generalCreate, sets).candidate.uvmFactory.instance, "uvm_test_top.general");
+  assert.equal(preferredRecordedUvmFactoryOverride(otherCreate, sets).candidate.uvmFactory.instance, "uvm_test_top.oth?r");
+});
+
 test("a complete UVM factory report preserves printed names and both override routes", {
   skip: !uvmFactoryFixture,
 }, () => {

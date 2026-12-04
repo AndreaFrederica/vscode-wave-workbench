@@ -15,8 +15,8 @@ import type { LogWindow } from "./verification-log-index";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
 import { inspectFsdbRecording, isFsdb } from "./fsdb-recording";
 import { readSegmentedTransactions, type TransactionSegment } from "./verification-segmented-transactions";
-import { parseUvmFactorySnapshot, recordedUvmSequence, uvmHistoryStream,
-  type RecordedUvmSequence, type UvmFactorySnapshot, type UvmHistoryStream } from "./verification-uvm-history";
+import { parseUvmFactorySnapshot, recordedUvmFactory, recordedUvmSequence, uvmHistoryStream,
+  type RecordedUvmFactoryEvent, type RecordedUvmSequence, type UvmFactorySnapshot, type UvmHistoryStream } from "./verification-uvm-history";
 
 export type VerificationBackend = (filename: string) => Backend;
 type ReadOptions = {
@@ -81,6 +81,7 @@ export interface VerificationEvent {
   >;
   uvmHistory?: UvmHistoryStream;
   uvmSequence?: RecordedUvmSequence;
+  uvmFactory?: RecordedUvmFactoryEvent;
   uvmFactorySnapshot?: UvmFactorySnapshot;
 }
 
@@ -917,6 +918,7 @@ async function readFsdbVerification(
       ),
     );
     const uvmSequence = recordedUvmSequence(entry.stream, attributes);
+    const uvmFactory = uvmHistory?.kind === "factory" ? recordedUvmFactory(entry.label, attributes) : undefined;
     events.push({
       kind: "transaction",
       path: entry.stream,
@@ -926,6 +928,7 @@ async function readFsdbVerification(
       nativeTransaction: entry,
       ...(uvmHistory && { uvmHistory }),
       ...(uvmSequence && { uvmSequence }),
+      ...(uvmFactory && { uvmFactory }),
       record: events.length + 1,
     });
   }

@@ -4,11 +4,12 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { parseLiveLaunch } from "./rtl-live-trace";
 import { vcsDesignScope } from "./shared/live-wave";
 import { timeFs as parseTimeToFs } from "./wave-time";
+import { uvmFactoryCreationMethods } from "./verification-uvm-history";
 import { addVcsRecordFields, readOriginalSolverObject, readSolverDistribution, readSolverPartitions, readSolverVariableLocation, readSolverVariables, readTemporarySolverConstraints, readVcsAggregate, readVcsPackedMemberType, solverPackedColumnType, splitVcsPackedStruct, type SolverPackedLayout, type SolverPackedMember } from "./vcs-solver-distribution";
 
 export type VcsSolverObjectComparison = {
@@ -57,6 +58,7 @@ const waveValueTcl = String.raw`apply {{path kind width} {
 }}`.replace(/\n\s*/g, " ");
 export const isVcsReadPath = (value: string) => readPath.test(value);
 const routinePath = /^(?=.*\w)[\w$.[\]:\\ -]+$/;
+export const vcsFactoryClass = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)::([A-Za-z_$][\w$]*)$/;
 const objectRoutinePath = new RegExp(routinePath.source + "|" + readPath.source);
 const qualifiedObjectId = /^[^\0\r\n{}]+ @\d+$/;
 const objectConstructorPath = /^(?=.*\w)[\w$.[\]:\\ #(),-]+$/;
@@ -398,8 +400,13 @@ export class VcsUcliSession {
           this.emitSequence(marker.slice(this.sequencePrefix.length));
           return;
         }
-        if (this.emitFactory && marker.startsWith(this.factoryPrefix)) {
-          this.emitFactory(marker.slice(this.factoryPrefix.length));
+        if (marker.startsWith(this.factoryPrefix)) {
+          const event = marker.slice(this.factoryPrefix.length);
+          const probe = /^probe (\d+)$/.exec(event);
+          if (probe) this.factoryProbeIds.add(probe[1]);
+          else if (event.startsWith("discovery-unavailable "))
+            this.emitLog?.("VCS could not bind the installed UVM factory " + event.slice("discovery-unavailable ".length) + ".");
+          else this.emitFactory?.(event);
           return;
         }
         if (this.emitField && marker.startsWith(this.fieldWavePrefix)) {
@@ -706,12 +713,12 @@ export class VcsUcliSession {
       case "recordUvmSequenceThreads":
         return { action, output: await this.installUvmSequenceThreadProbes(operation) };
       case "recordUvmFactoryCreations":
-        return { action, output: await this.installUvmFactoryCreationProbes(operation) };
+        if (args.classes !== undefined && (!Array.isArray(args.classes) || args.classes.length > 8 ||
+            !args.classes.every(name => typeof name === "string" && vcsFactoryClass.test(name))))
+          throw Error("Specify up to eight VCS factory classes as scope::class.");
+        return { action, output: await this.installUvmFactoryCreationProbes(operation, [...new Set<string>(args.classes as string[] | undefined)]) };
       case "stopUvmFactoryCreations":
-        for (const id of this.factoryProbeIds) {
-          await this.send("stop -delete " + id, operation);
-          this.factoryProbeIds.delete(id);
-        }
+        await this.removeFactoryCreationProbes(operation);
         return { action, output: "" };
       case "waveDesignScope": {
         const scope = quote(args.path === undefined ? "$root" : arg("path", vcsDesignScope));
@@ -943,12 +950,18 @@ export class VcsUcliSession {
           ? await this.send(collectionMonitor("unwatch", "remove", this.fieldWavePrefix + id.slice(5)), operation)
           : await this.removeWaveValueProbe(id, operation) };
       }
-      case "recordUvmSequenceFsdb": {
-        const file = quote(arg("path", sourcePath));
+      case "recordTransactionFsdb":
+      case "recordScopedFsdb": {
+        const path = arg("path", sourcePath);
         const scope = quote(arg("scope", signalPath));
-        command = "fsdbDumpfile " + file + "; fsdbDumpvars 0 " + scope;
+        command = action === "recordTransactionFsdb"
+          ? "fsdbDumpfile " + quote(path) + "; fsdbDumpvars 0 " + scope
+          : "fsdbDumpvars 0 " + scope + " " + quote("+fsdbfile+" + path);
         break;
       }
+      case "switchScopedFsdb":
+        command = "fsdbSwitchDumpfile " + quote(arg("next", sourcePath)) + " " + quote("+fsdbfile+" + arg("path", sourcePath));
+        break;
       case "runToTime":
       case "reverseToTime":
         command =
@@ -2407,78 +2420,126 @@ export class VcsUcliSession {
     return installed.join(" ");
   }
 
-  private async installUvmFactoryCreationProbes(operation: AbortSignal) {
-    const routine = "uvm_pkg.\\uvm_default_factory::create_object_by_type ";
-    const location = await this.send(`set p [lindex [show ${quote(routine)} -where] 1]; \
-      binary encode hex [encoding convertto utf-8 [lindex $p 0]]`, operation);
-    if (!/^(?:[0-9a-f]{2})+$/.test(location)) throw Error("VCS could not locate the UVM factory source.");
-    const file = resolve(dirname(Buffer.from(location, "hex").toString("utf8")), "uvm_registry.svh");
-    if (!sourcePath.test(file) || (await stat(file)).size > 1024 * 1024)
-      throw Error("VCS could not read the UVM registry source.");
-    const contents = await readFile(file, "utf8");
-    let kind: string | undefined;
-    const returns = new Map<string, number>();
-    for (const [index, line] of contents.split(/\r?\n/).entries()) {
-      const method = /^\s*virtual\s+function\s+uvm_(object|component)\s+create_(object|component)\s*\(/.exec(line);
-      if (method && method[1] === method[2]) kind = method[1];
-      if (/^\s*endfunction\b/.test(line)) kind = undefined;
-      if (kind && /^\s*return\s+obj\s*;/.test(line)) {
-        if (returns.has(kind)) throw Error("The UVM registry return statements are ambiguous.");
-        returns.set(kind, index + 1);
-      }
-    }
-    if (returns.size !== 2) throw Error("The standard UVM object and component return statements are unavailable.");
-    const installed: string[] = [];
-    try {
-      for (const [kind, line] of returns) {
-        const callback = String.raw`apply {{prefix kind source line} {
+  private async installUvmFactoryCreationProbes(operation: AbortSignal, classes: readonly string[]) {
+    const recorder = String.raw`namespace eval ::ww_factory_recording {
+      variable points {};
+      variable classes {};
+      proc returned {prefix factory routine method} {
+        variable points;
           set frames [split [string trim [stack]] "\n"];
-          set caller [lindex $frames end-1];
-          if {![regexp {uvm_pkg\.\\uvm_default_factory::(create_(object|component)_by_(?:name|type))\y} $caller -> method family] ||
-              $kind ne $family} {return};
+          set active [lindex $frames end];
+          if {[string trim [lindex $active end]] ne [string trim $routine]} {return};
+          set caller [string trim [lindex [lindex $frames end-1] end]];
+          if {$factory eq {} && $caller ne [string trim $routine] && [string match "*::$method" $caller] &&
+              [dict exists $points $caller]} {return};
           set state [senv];
-          if {![regexp -line {^time:[ \t]+([0-9]+)} $state -> tick] ||
+          if {![regexp { -line ([1-9][0-9]*) -file (.+?) -scope } $active -> line source] ||
+              ![regexp -line {^time:[ \t]+([0-9]+)} $state -> tick] ||
               ![regexp -line {^timePrecision:[ \t]+([0-9]+)[ \t]*([a-z]+)} $state -> multiplier unit] ||
-              [catch {get obj.m_inst_id -radix decimal} id] || ![string is digit -strict $id] ||
-              [catch {get obj.type_name -radix decimal} type] || [string length $type] == 0} {
+              [catch {get name -radix decimal} name] ||
+              [catch {get parent_inst_path -radix decimal} parent]} {
             puts [format {%smissed} $prefix]; return
           };
-          if {[string match create_component_* $method]} {
-            set missing [catch {get obj.m_name -radix decimal} path];
-          } else {
-            if {[catch {get name -radix decimal} name] || [catch {stack -up 1}]} {
-              puts [format {%smissed} $prefix]; return
-            };
-            set missing [catch {get parent_inst_path -radix decimal} parent];
-            if {[catch {stack -down 1}]} {set missing 1};
-            if {!$missing} {
-              set path [join [lsearch -all -inline -not -exact [list $parent $name] {}] "."]
-            };
+          set id null;
+          if {![catch {get $method.m_inst_id -radix decimal} found] && [string is digit -strict $found]} {
+            set id $found;
+            set missing [catch {get $method.type_name -radix decimal} type];
+            if {!$missing && $type eq {}} {set missing 1};
+          } elseif {![catch {get $method -radix decimal} result] && $result eq "null"} {
+            set requested [expr {[string match *_by_name $method] ? "requested_type_name" : "requested_type.type_name"}];
+            set type {};
+            catch {set type [get $requested -radix decimal]};
+            set missing 0;
+          } else {set missing 1};
+          set path [join [lsearch -all -inline -not -exact [list $parent $name] {}] "."];
+          if {$id ne "null" && [string match create_component_* $method] &&
+              ![catch {get $method.m_name -radix decimal} component] && $component ne {}} {
+            set path $component
           };
           if {$missing || [string length $path]+[string length $type] > 8192} {
             puts [format {%smissed} $prefix]; return
           };
-          set values [list $path $type];
-          set encoded [lmap value $values {binary encode hex [encoding convertto utf-8 $value]}];
-          puts "$prefix$tick $multiplier$unit $method $id $source $line [join $encoded { }]";
+          set callers [join [lrange $frames end-2 end] "\n"];
+          if {[string length $callers] > 2048} {set callers {}};
+          lassign [lmap value [list [string trim $source "{}"] $path $type $callers $factory] {
+            binary encode hex [encoding convertto utf-8 $value]
+          }] sourceHex pathHex typeHex callerHex factoryHex;
+          if {$callerHex eq {}} {set callerHex -};
+          puts [string trimright "$prefix$tick $multiplier$unit $method $id $sourceHex $line $pathHex $typeHex $callerHex $factoryHex"];
           flush stdout
-        }} ${quote(this.factoryPrefix)} ${kind} ${Buffer.from(file).toString("hex")} ${line}`.replace(/\n\s*/g, " ");
-        const id = await this.send("stop -line " + line + " -file " + quote(file), operation);
-        if (!/^\d+$/.test(id)) throw Error("VCS did not return a factory tracepoint ID.");
-        installed.push(id);
-        const binding = await this.send("stop -show " + id, operation);
-        if (!new RegExp(`(?:^|\\s)-line ${line}(?:\\s|$)`).test(binding))
-          throw Error("VCS did not bind the standard UVM registry return statement.");
-        await this.send("stop -command " + quote(callback) + " " + id, operation);
-        await this.send("stop -quiet " + id, operation);
-        await this.send("stop -continue " + id, operation);
+      };
+      proc bind {prefix factory} {
+        variable points;
+        variable classes;
+        if {[dict exists $classes $factory]} {return 1};
+        if {![regexp {^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)::([A-Za-z_$][\w$]*)$} $factory -> owner name]} {return 0};
+        set label [expr {$factory eq "uvm_pkg::uvm_default_factory" ? {} : $factory}];
+        set count 0;
+        foreach method {__METHODS__} {
+          set routine [format {%s.\%s::%s } $owner $name $method];
+          if {[dict exists $points [string trim $routine]]} {incr count; continue};
+          if {[catch {show $routine -where} located] ||
+              [string trim [lindex $located 0]] ne [string trim $routine]} {continue};
+          set id [stop -in $routine -end];
+          if {![string is digit -strict $id]} {error "VCS did not return a factory method tracepoint ID."};
+          try {
+            stop -command [list ::ww_factory_recording::returned $prefix $label $routine $method] $id;
+            stop -quiet $id;
+            stop -continue $id;
+          } on error {detail} {
+            stop -delete $id;
+            error $detail
+          };
+          dict set points [string trim $routine] $id;
+          puts [format "%sprobe %s" $prefix $id];
+          incr count
+        };
+        if {$count} {dict set classes $factory 1};
+        flush stdout;
+        return $count
+      };
+      proc installed {prefix} {
+        if {[catch {stop -in uvm_factory::new -object f} probe] || ![string is digit -strict $probe]} {return};
+        try {
+          set binding [stop -show $probe];
+        } finally {
+          stop -delete $probe
+        };
+        if {![regexp -- {-object_id[ \t]+\{\\?([^{} \t]+) @[0-9]+\}} $binding -> factory]} {return};
+        if {[catch {bind $prefix $factory} count] || !$count} {
+          puts [format "%sdiscovery-unavailable %s" $prefix $factory];
+          flush stdout
+        }
+      };
+    }`.replace("__METHODS__", Object.keys(uvmFactoryCreationMethods).join(" "));
+    await this.send(await this.stageTcl(recorder, operation), operation);
+    const prefix = quote(this.factoryPrefix);
+    try {
+      for (const factory of new Set(["uvm_pkg::uvm_default_factory", ...classes])) {
+        const count = await this.send("::ww_factory_recording::bind " + prefix + " " + quote(factory), operation);
+        if (!/^[1-9]\d*$/.test(count)) throw Error("VCS could not bind a creation method declared by " + factory + ".");
+      }
+      const service = quote("uvm_pkg.\\uvm_default_coreservice_t::set_factory ");
+      const install = await this.send("if {![catch {show " + service + " -where} found] && [llength $found] > 1} {stop -in " + service + "}", operation);
+      if (/^\d+$/.test(install)) {
+        this.factoryProbeIds.add(install);
+        await this.send("stop -command " + quote("::ww_factory_recording::installed " + prefix) + " " + install, operation);
+        await this.send("stop -quiet " + install, operation);
+        await this.send("stop -continue " + install, operation);
       }
     } catch (error) {
-      for (const id of installed) await this.send("stop -delete " + id, operation).catch(() => undefined);
+      await this.removeFactoryCreationProbes(operation).catch(() => undefined);
       throw error;
     }
-    for (const id of installed) this.factoryProbeIds.add(id);
-    return installed.join(" ");
+    return [...this.factoryProbeIds].join(" ");
+  }
+
+  private async removeFactoryCreationProbes(operation: AbortSignal) {
+    for (const id of this.factoryProbeIds) {
+      await this.send("stop -delete " + id, operation);
+      this.factoryProbeIds.delete(id);
+    }
+    await this.send("if {[namespace exists ::ww_factory_recording]} {namespace delete ::ww_factory_recording}", operation);
   }
 
   private async stageTcl(command: string, operation: AbortSignal) {

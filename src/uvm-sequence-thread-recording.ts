@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { randomUUID } from "node:crypto";
+import { open, rename, rm, writeFile } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { assertFsdbRecordingIdentity, inspectFsdbRecording } from "./fsdb-recording";
 import { waveformHash } from "./rtl-execution";
 import { femtosecondsPerTick } from "./wave-time";
@@ -9,13 +10,16 @@ import { readVerificationEvents, type VerificationEvent } from "./verification-e
 import type { UvmSequenceThreadEvent } from "./verification-uvm-history";
 
 const format = "wave-workbench-uvm-sequence-threads";
+const historyFormat = "wave-workbench-uvm-sequence-thread-history";
 const pathname = (fsdb: string) => fsdb + ".uvm-threads.json";
+const maxSize = 24 * 1024 * 1024;
+const runtimeId = /^\d{1,30}$/;
 
-export async function saveUvmSequenceThreads(fsdb: string, events: readonly UvmSequenceThreadEvent[], dropped: number) {
-  const sha256 = await waveformHash(fsdb);
-  const path = pathname(fsdb);
-  const temporary = path + ".tmp";
-  await writeFile(temporary, JSON.stringify({ format, version: 1, sha256, dropped, events }) + "\n", { flag: "wx" });
+async function writeThreadHistory(path: string, data: object) {
+  const content = JSON.stringify(data) + "\n";
+  if (Buffer.byteLength(content) > maxSize) throw Error("The UVM sequence thread history exceeds 24 MiB.");
+  const temporary = path + "." + randomUUID() + ".tmp";
+  await writeFile(temporary, content, { flag: "wx", mode: 0o600 });
   try {
     await rename(temporary, path);
   } finally {
@@ -24,30 +28,88 @@ export async function saveUvmSequenceThreads(fsdb: string, events: readonly UvmS
   return path;
 }
 
+export async function saveUvmSequenceThreads(fsdb: string, events: readonly UvmSequenceThreadEvent[], dropped: number) {
+  return writeThreadHistory(pathname(fsdb), { format, version: 1, sha256: await waveformHash(fsdb), dropped, events });
+}
+
+export function saveUvmSequenceThreadHistory(path: string, events: readonly UvmSequenceThreadEvent[], dropped: number) {
+  return writeThreadHistory(path, { format: historyFormat, version: 1, dropped, events });
+}
+
 function isThreadEvent(row: unknown): row is UvmSequenceThreadEvent {
   if (!row || typeof row !== "object") return false;
   const event = row as UvmSequenceThreadEvent;
   return ["start", "body", "end"].includes(event.phase) && typeof event.tick === "string" &&
-    /^\d{1,30}$/.test(event.tick) && typeof event.scale === "string" &&
+    runtimeId.test(event.tick) && typeof event.scale === "string" &&
     /^[1-9]\d{0,5}(?:fs|ps|ns|us|ms|s)$/.test(event.scale) && Number.isSafeInteger(event.thread) &&
-    event.thread > 0 && typeof event.object === "string" && /^\d{1,30}$/.test(event.object) &&
-    typeof event.name === "string" && event.name.length <= 4096 && event.pass === 1;
+    event.thread > 0 && typeof event.object === "string" && runtimeId.test(event.object) &&
+    typeof event.name === "string" && event.name.length <= 4096 && Number.isSafeInteger(event.pass) && event.pass > 0;
+}
+
+async function readThreadHistory(path: string, operation?: AbortSignal) {
+  operation?.throwIfAborted();
+  const handle = await open(path, "r");
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > maxSize) throw Error("Invalid UVM sequence thread file size.");
+    const content = Buffer.alloc(info.size + 1);
+    let length = 0;
+    while (length < content.length) {
+      operation?.throwIfAborted();
+      const { bytesRead } = await handle.read(content, length, content.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    const updated = await handle.stat();
+    if (length !== info.size || updated.mtimeMs !== info.mtimeMs) throw Error("The UVM sequence history changed while reading.");
+    operation?.throwIfAborted();
+    return JSON.parse(content.toString("utf8", 0, length));
+  } finally {
+    await handle.close();
+  }
+}
+
+function sequenceThreadHistory(data: unknown, expectedFormat: string) {
+  const history = data as { format?: unknown; version?: unknown; events?: unknown; dropped?: number } | null;
+  if (history?.format !== expectedFormat || history.version !== 1 ||
+      !Array.isArray(history.events) || history.events.length > 4096 || !history.events.every(isThreadEvent) ||
+      history.dropped === undefined || !Number.isSafeInteger(history.dropped) || history.dropped < 0)
+    throw Error("Invalid UVM sequence thread file.");
+  return { events: history.events as UvmSequenceThreadEvent[], dropped: history.dropped };
 }
 
 export async function readUvmSequenceThreads(fsdb: string) {
-  const path = pathname(fsdb);
-  const info = await stat(path).catch((error: NodeJS.ErrnoException) => {
+  const data = await readThreadHistory(pathname(fsdb)).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
+    return undefined;
   });
-  if (!info) return;
-  if (!info.isFile() || info.size > 24 * 1024 * 1024) throw Error("Invalid UVM sequence thread file size.");
-  const data = JSON.parse(await readFile(path, "utf8"));
-  if (data?.format !== format || data.version !== 1 || !/^[a-f0-9]{64}$/.test(data.sha256) ||
-      !Array.isArray(data.events) || data.events.length > 4096 || !data.events.every(isThreadEvent) ||
-      !Number.isSafeInteger(data.dropped) || data.dropped < 0)
-    throw Error("Invalid UVM sequence thread file.");
+  if (data === undefined) return;
+  const history = sequenceThreadHistory(data, format);
+  if (typeof data.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(data.sha256) || history.events.some(event => event.pass !== 1))
+    throw Error("Invalid UVM sequence thread binding.");
   if (data.sha256 !== await waveformHash(fsdb)) throw Error("The UVM sequence thread file has a different FSDB fingerprint.");
-  return { events: data.events as UvmSequenceThreadEvent[], dropped: data.dropped as number };
+  return history;
+}
+
+export async function readUvmSequenceThreadHistory(path: string, operation: AbortSignal) {
+  return sequenceThreadHistory(await readThreadHistory(path, operation), historyFormat);
+}
+
+export async function uvmSequenceThreadHistoryTool(workspace: string, args: Record<string, unknown>, operation: AbortSignal) {
+  const { path, pass, object, name, thread, phase } = args;
+  if (typeof path !== "string" || !path.trim() || /[\0\r\n]/.test(path) ||
+      (pass !== undefined && (typeof pass !== "number" || !Number.isSafeInteger(pass) || pass < 1)) ||
+      (object !== undefined && (typeof object !== "string" || !runtimeId.test(object))) ||
+      (name !== undefined && typeof name !== "string") ||
+      (thread !== undefined && (typeof thread !== "number" || !Number.isSafeInteger(thread) || thread < 1)) ||
+      (phase !== undefined && phase !== "start" && phase !== "body" && phase !== "end"))
+    throw Error("Specify a UVM sequence thread history and valid filters.");
+  const filename = resolve(workspace, path);
+  const history = await readUvmSequenceThreadHistory(filename, operation);
+  const events = history.events.filter(event => (pass === undefined || pass === event.pass) &&
+    (object === undefined || object === event.object) && (name === undefined || name === event.name) &&
+    (thread === undefined || thread === event.thread) && (phase === undefined || phase === event.phase));
+  return { filename, total: history.events.length, dropped: history.dropped, events };
 }
 
 const executionKey = (object: string, name: string, start: bigint, end: bigint) =>

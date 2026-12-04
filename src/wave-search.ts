@@ -8,9 +8,9 @@ function signalPath(signal: Signal): string {
 }
 
 /** Match a signal path with * for any sequence and ? for one character. */
-export function wildcardMatch(value: string, pattern: string): boolean {
-  const text = Array.from(value.toLowerCase());
-  const mask = Array.from(pattern.toLowerCase());
+export function wildcardMatch(value: string, pattern: string, caseSensitive = false): boolean {
+  const text = Array.from(caseSensitive ? value : value.toLowerCase());
+  const mask = Array.from(caseSensitive ? pattern : pattern.toLowerCase());
   let textIndex = 0;
   let maskIndex = 0;
   let starIndex = -1;
