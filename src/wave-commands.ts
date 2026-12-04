@@ -146,6 +146,7 @@ export function registerWaveCommands(
     traceContentionRange,
     showContentionSchematic,
     traceContext,
+    traceVhdlSources,
     traceFsmRtl,
     clockDomains,
     decodeWindow,
@@ -190,6 +191,8 @@ export function registerWaveCommands(
       args: Record<string, unknown>,
       operation: AbortSignal,
     ) => Promise<unknown>;
+    traceVhdlSources?: (viewer: Viewer, signals: string[], operation: AbortSignal) =>
+      Promise<import("./wave-vhdl-trace").VhdlTraceReport[] | undefined>;
     traceFsmRtl: (viewer: Viewer, signal: string, operation: AbortSignal, direction: Parameters<FsmRtlQuery>[1]) => ReturnType<FsmRtlQuery>;
     clockDomains: (
       viewer: Viewer,
@@ -303,6 +306,7 @@ export function registerWaveCommands(
     (file) => /\.waveproj$/i.test(file) ? openProject(file) : openWaveform(file),
     traceContext,
     scanDutPorts,
+    traceVhdlSources,
   );
 
   function verificationSource(viewer: Viewer, recording: string, source: string) {

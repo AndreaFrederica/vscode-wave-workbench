@@ -10955,6 +10955,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实 VCS MX 验收。** 用原有记录数组和新增的负下标、升降序混合二维数组实测。VS Code 从 Verdi `.nce` 的基准源码按钮选择 `RECS[3].DATA[0:8]`，打开 `leaf.vhd` 的字段声明。SDK 构建、成员定位用例和集中回归通过。集中回归 357 项通过、0 项失败、737 项跳过，成员定位用例单独通过。证据见 `/tmp/ww-vhdl-kdb-1296.G3miHd` 的 `locations.json`、`desktop-evidence.json`、`members-test.log` 和 `regression.log`。
 - [ ] **VHDL 逐叶驱动源。** 同一 KDB 的 NPI netlist 查询仍将 `RECS[3].TAG` 和 `RECS[2].TAG` 返回为同一个聚合节点。语言模型能枚举整对象赋值，但逐字段的顺序赋值目标在实测夹具中返回 `npiNIY`。现有上游追踪仍缺少逐叶驱动证据。详见同目录的 `drivers.log`、`selected.log` 和 `current-trace.json`。
 
+### 长期对齐批次 1297
+
+- [x] **VHDL 叶成员驱动与负载。** 对照本机 Verdi T-2022.06-SP2 `tcl.pdf` pp. 1364–1368。使用 Verdi 批处理和已附加的 VCS KDB 查询完整成员路径。验证报告中的信号身份和位置计数，保留直接位置和跨层传递位置。MCP 可返回驱动与负载位置，VS Code 可以打开对应赋值行。从整对象差异发起双运行追踪时，两边各批量查询已核验的差异成员。
+- [x] **真实对照。** 真实 VCS MX 夹具中 `MATRIX[0][-2].FLAG` 的驱动在 17 行，`MATRIX[0][-2].PAYLOAD[2:0]` 在 16 行，未驱动的 `ROWS[-2].FLAG` 返回空集合。MCP 查询 `ROWS[-1].PAYLOAD[2:0]` 得到 15 行驱动和 16 行负载。针对 Verdi 整对象报告，MCP 的双侧各三个差异成员均定位到 28 行。VS Code 从同一报告选择驱动条目后打开 28 行。证据在 `/tmp/ww-vhdl-trace-1297.Chf26T` 的 `oracle.txt`、`batch-evidence.json`、`direct.json`、`divergence.json` 和 `desktop-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 358 项通过、0 项失败、737 项按夹具配置跳过。新增的报告解析专项单独通过。
+- [ ] **时序归因。** 批处理查询提供静态驱动与负载位置。给定 tick 时，仍需核对实际生效的赋值、分支和同刻 delta 顺序。双运行结果继续标记时间相关追踪覆盖有限。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

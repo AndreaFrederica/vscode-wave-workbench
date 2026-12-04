@@ -67,6 +67,7 @@ export function createWaveAnalysis<V extends AnalysisView>(
     queryWaveSchematic: design.queryWaveSchematic,
     moduleSchematicReader: design.moduleSchematicReader,
     sourceLocation: design.sourceLocation,
+    vhdlSourceTrace: design.vhdlSourceTrace,
     dumpScope: projects.dumpScope,
     dropTraceProject: projects.dropTraceProject,
     tools: (

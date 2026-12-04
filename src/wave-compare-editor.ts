@@ -706,6 +706,8 @@ export function registerWaveComparison(
   ) => Promise<unknown>,
   log: (message: string) => void,
   report: ReportError,
+  traceVhdlSources?: (viewer: Viewer, signals: string[], operation: AbortSignal) =>
+    Promise<import("./wave-vhdl-trace").VhdlTraceReport[] | undefined>,
 ) {
   const panels = new Map<string, vscode.WebviewPanel>();
   const linked = new Map<string, (viewer: Viewer, tick: WaveTick) => void>();
@@ -1093,12 +1095,12 @@ export function registerWaveComparison(
                 recordedOrder: member[sideName].orderAtTick,
               })), { title: "选择要追踪的差异成员" });
               if (!selected) return;
-              if (selected.recordedOrder && selected.order === undefined)
-                throw Error("该成员的录波变化在四态 RTL 追踪中没有对应的跳变。");
               if (!view.kdb && !(await view.attachKdb())) return;
               const tick = selected.order === 0 && BigInt(selected.tick) > BigInt(view.meta.start)
                 ? String(BigInt(selected.tick) - 1n) : selected.tick;
-              await trace.showSignalTrace(view, selected.label, "context", tick, undefined, selected.order || undefined);
+              await trace.showSignalTrace(view, selected.label,
+                selected.recordedOrder && selected.order === undefined ? "drivers" : "context",
+                tick, undefined, selected.order || undefined);
               return;
             }
             let changeOrder = entry.changeOrders?.[sideName];
@@ -1175,6 +1177,8 @@ export function registerWaveComparison(
                 ),
               controller.signal,
               { difference: index, ...choices },
+              traceVhdlSources && ((side, signals, operation) =>
+                traceVhdlSources(side === "reference" ? reference : candidate, signals, operation)),
             );
             const status = divergence.complete ? "" : " · 追踪覆盖有限";
             const reason = divergence.issues
@@ -1186,6 +1190,13 @@ export function registerWaveComparison(
               : "seedSampleSource" in divergence && divergence.seedSampleSource === "reportAnchor" ? " · 采样时刻待核验" : "";
             const unverified = "scope" in divergence ? divergence.scope?.unverifiedUpstreamSamples : undefined;
             const aggregateMembers = "aggregateMembers" in divergence ? divergence.aggregateMembers : undefined;
+            const staticSites = "staticSourceTraces" in divergence
+              ? divergence.staticSourceTraces?.flatMap(trace => trace.sites.flatMap(site => site.file ? [{
+                label: site.reportedFile + ":" + site.line,
+                description: (trace.side === "reference" ? "基准" : "待测") + " · " + trace.signal,
+                detail: site.statement,
+                site,
+              }] : [])) ?? [] : [];
             await panel.webview.postMessage({
               message:
                 (divergence.upstream.length
@@ -1193,19 +1204,28 @@ export function registerWaveComparison(
                   : "未找到有采样证据的上游差异") +
                 status +
                 (aggregateMembers ? " · 已核验 " + aggregateMembers.length + " 个差异成员" : "") +
+                (staticSites.length ? " · 驱动源码 " + staticSites.length + " 处" : "") +
                 sample +
                 (unverified ? " · " + unverified + " 条上游取样待核验" : "") +
                 (reason ? " · " + reason : ""),
             });
             if (!divergence.upstream.length) {
-              if (!aggregateMembers?.length) return;
-              const choice = await code.window.showQuickPick(aggregateMembers.map(item => ({
-                label: item.reference.signal,
-                description: item.reference.recorded + " ↔ " + item.candidate.recorded,
-                detail: item.candidate.signal,
-                item,
-              })), { title: "定位已核验的差异成员" });
+              if (!aggregateMembers?.length && !staticSites.length) return;
+              const choice = await code.window.showQuickPick([
+                ...(aggregateMembers ?? []).map(item => ({
+                  label: item.reference.signal,
+                  description: item.reference.recorded + " ↔ " + item.candidate.recorded,
+                  detail: item.candidate.signal,
+                  item,
+                })),
+                ...staticSites,
+              ], { title: staticSites.length ? "定位差异成员或驱动源码" : "定位已核验的差异成员" });
               if (!choice || controller.signal.aborted) return;
+              if ("site" in choice) {
+                const position = new code.Position(choice.site.line - 1, 0);
+                await code.window.showTextDocument(code.Uri.file(choice.site.file!), { selection: new code.Range(position, position) });
+                return;
+              }
               const { reference, candidate } = choice.item;
               names = { reference: reference.signal, candidate: candidate.signal };
               focus = { ...traceSeed, referenceTick: reference.tick, candidateTick: candidate.tick };

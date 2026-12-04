@@ -8,7 +8,8 @@ import * as path from "node:path";
 import { traceSchematic } from "./rtl-schematic";
 import { kdbModuleSchematic, kdbSchematicRoots } from "./kdb-schematic";
 import { type TraceProjectSelection } from "./project";
-import { readSignalsAt } from "./signal-lookup";
+import { findSignal, readSignalsAt } from "./signal-lookup";
+import { queryVhdlTrace } from "./wave-vhdl-trace";
 import { VerilatorDesign } from "./verilator";
 import { KdbSession, mapPrefix } from "./kdb";
 import {
@@ -278,6 +279,66 @@ export function createAnalysisDesign<V extends AnalysisView>(
         `HDL line ${line} is outside ${file}; verify source snapshot/path mappings.`,
       );
     return { file, line, record };
+  }
+
+  async function vhdlSourceTrace(
+    viewer: V,
+    signals: string[],
+    direction: TraceDirection,
+    operation: AbortSignal,
+  ) {
+    await viewer.ready;
+    const design = viewer.kdb;
+    if (!(design instanceof KdbSession) || !/fsdb/i.test(viewer.meta.backend)) return;
+    const declarations = await Promise.all(signals.map(signal =>
+      findSignal(viewer.backend, signal, ".").catch(error => {
+        if (!String(error).includes("Dumped signal not found:")) throw error;
+        return undefined;
+      })));
+    if (declarations.some(signal => !signal?.vhdlStdLogic)) return;
+    const cfg = host.workspace.getConfiguration("waveWorkbench", viewer.uri);
+    const binding = viewer.document?.rtlBinding;
+    const mappings = boundHierarchyMappings(binding, cfg.get("hierarchyMappings"));
+    const targets = signals.map(signal => mapPrefix(signal, mappings));
+    const reports = await queryVhdlTrace(design.path, targets, direction,
+      cfg.get<string>("verdiHome") || process.env.VERDI_HOME || process.env.NOVAS_HOME, operation);
+    const declarationsByScope = new Map<string, Promise<Location | undefined>>();
+    const lookup = (scope: string) => {
+      let entry = declarationsByScope.get(scope);
+      if (!entry) {
+        entry = design.resolve(scope).catch(() => undefined);
+        declarationsByScope.set(scope, entry);
+      }
+      return entry;
+    };
+    const checked = new Map<string, Promise<number | undefined>>();
+    return Promise.all(reports.map(async (report, index) => {
+      const source = await lookup(targets[index]);
+      const sites = await Promise.all(report.sites.map(async site => {
+        operation.throwIfAborted();
+        const owner = await lookup(site.instance);
+        const anchors = [owner?.definitionFile, owner?.file,
+          ...(site.instance === source?.instance ? [source.definitionFile, source.file] : [])];
+        const matches = path.isAbsolute(site.reportedFile) ? [site.reportedFile] :
+          anchors.filter((file): file is string => !!file &&
+            (file === site.reportedFile || file.endsWith(path.sep + site.reportedFile)));
+        const paths = [...new Set(matches.map(file => resolveBoundSource(file, path.dirname(design.path),
+          binding, cfg.get("sourcePathMappings"))))];
+        if (paths.length !== 1) return site;
+        const [file] = paths;
+        let length = checked.get(file);
+        if (!length) {
+          length = Promise.resolve(host.workspace.openTextDocument(host.file(file))).then(doc => doc.lineCount, () => undefined);
+          checked.set(file, length);
+        }
+        const lineCount = await length;
+        return lineCount !== undefined && site.line <= lineCount ? { ...site, file } : site;
+      }));
+      operation.throwIfAborted();
+      if (viewer.disposed || viewer.kdb !== design || viewer.document?.rtlBinding !== binding)
+        throw Error("The waveform design changed during source tracing.");
+      return { ...report, signal: signals[index], sites };
+    }));
   }
 
   async function readExecutionTrace(
@@ -566,6 +627,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
     queryWaveSchematic,
     moduleSchematicReader,
     sourceLocation,
+    vhdlSourceTrace,
     readExecutionTrace,
     queryDesign,
   };

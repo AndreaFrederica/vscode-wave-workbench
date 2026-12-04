@@ -102,6 +102,7 @@ export function createWaveTraceView(
     traceRtlPosition,
     openSimulationTrace,
     traceWaveSignal,
+    vhdlSourceTrace,
     createContinuationGuard,
     createStaticWalk,
     bindTraceObservations,
@@ -813,6 +814,49 @@ export function createWaveTraceView(
       return;
     }
     const direction = mode === "loads" ? "loads" : "drivers";
+    if (viewer.kdb?.kind === "kdb" && /fsdb/i.test(viewer.meta.backend) &&
+        (mode === "drivers" || mode === "loads" || mode === "context")) {
+      const traces = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: "Tracing " + fullname, cancellable: true },
+        async (_progress, token) => {
+          const operation = new AbortController();
+          const cancel = token.onCancellationRequested(() => operation.abort());
+          try {
+            if (token.isCancellationRequested) return;
+            return await vhdlSourceTrace(viewer, [fullname], direction, operation.signal) ?? [];
+          } catch (error) {
+            if (!operation.signal.aborted) throw error;
+          } finally {
+            cancel.dispose();
+          }
+        },
+      );
+      if (!traces || viewer.disposed) return;
+      const [staticTrace] = traces;
+      if (staticTrace) {
+        if (!staticTrace.sites.length) {
+          void vscode.window.showInformationMessage("Verdi found no VHDL " + direction + " for " + fullname + ".");
+          return;
+        }
+        const sites = staticTrace.sites.map(site => ({
+          label: site.reportedFile + ":" + site.line,
+          description: site.instance + (site.passThrough ? " · pass-through" : ""),
+          detail: site.statement,
+          site,
+        }));
+        const picked = await vscode.window.showQuickPick<(typeof sites)[number]>(sites, { title: "VHDL " + direction + " · " + fullname,
+          placeHolder: mode === "context" ? "Static source locations" : undefined });
+        if (picked?.site.file) {
+          const position = new vscode.Position(picked.site.line - 1, 0);
+          await vscode.window.showTextDocument(vscode.Uri.file(picked.site.file), {
+            selection: new vscode.Range(position, position),
+          });
+        } else if (picked) {
+          void vscode.window.showInformationMessage("No local source path for " + picked.site.reportedFile + ".");
+        }
+        return;
+      }
+    }
     const live = mode === "live" ? getLive() : undefined;
     if (mode === "live" && !live)
       throw Error("Start a live simulation harness first.");

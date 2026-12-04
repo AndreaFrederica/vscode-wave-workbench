@@ -887,13 +887,13 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_drivers",
-    "Trace upstream RTL assignments from a dumped signal using VIDE and supported elaborated port connections.",
+    "Trace upstream RTL assignments from a dumped signal. VHDL FSDB members with an attached VCS KDB return Verdi static source locations.",
     pagedTraceProperties,
     ["signal"],
   ),
   tool(
     "wave_trace_loads",
-    "Trace downstream RTL assignments from a dumped signal using VIDE and supported elaborated port connections.",
+    "Trace downstream RTL assignments from a dumped signal. VHDL FSDB members with an attached VCS KDB return Verdi static source locations.",
     pagedTraceProperties,
     ["signal"],
   ),

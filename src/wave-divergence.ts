@@ -3,6 +3,7 @@
 import type { ObservedContext } from "./wave-analysis-observations";
 import { comparisonSettingsFor, nativeReportNeedsSample, referenceWindowFor, type ComparisonResult } from "./wave-compare-run";
 import { comparisonSelection, zeroPeriodCondition, type ComparisonGroup, type ComparisonProject } from "./wave-compare-project";
+import type { VhdlTraceReport } from "./wave-vhdl-trace";
 import type { VideTrace } from "./rtl-trace";
 import type { BackendProtocol } from "./shared/protocol";
 import { compareDutBoundary } from "./wave-dut-boundary";
@@ -28,6 +29,7 @@ type TraceReply = {
   context?: TraceContext;
   assignments?: VideTrace["assignments"];
   signals?: VideTrace["signals"];
+  staticTrace?: VhdlTraceReport;
 };
 type Trace = (
   side: Side,
@@ -35,6 +37,7 @@ type Trace = (
   operation: AbortSignal,
   attachedDesignOnly?: boolean,
 ) => Promise<unknown>;
+type StaticTrace<Owner> = (owner: Owner, signals: string[], operation: AbortSignal) => Promise<VhdlTraceReport[] | undefined>;
 type TraceOptions = {
   difference?: number;
   referenceChangeOrder?: number;
@@ -60,6 +63,7 @@ export function createComparisonTracer<Source extends CompareSource>(
     scope: string,
     operation: AbortSignal,
   ) => Promise<BackendProtocol["kdbPortLinks"]["result"]>,
+  staticTrace?: StaticTrace<Source>,
 ) {
   return async (
     project: ComparisonProject,
@@ -79,7 +83,7 @@ export function createComparisonTracer<Source extends CompareSource>(
     const sources = { reference, candidate };
     const divergence = await traceComparisonDivergence(
       result, sources, (side, args, signal) => trace(sources[side], args, signal),
-      operation, options,
+      operation, options, staticTrace && ((side, signals, signal) => staticTrace(sources[side], signals, signal)),
     );
     if (!options.dutScope || !scanPorts || !("scope" in divergence))
       return divergence;
@@ -394,6 +398,7 @@ export async function traceComparisonDivergence(
   trace: Trace | undefined,
   operation: AbortSignal,
   options: TraceOptions = {},
+  staticTrace?: StaticTrace<Side>,
 ) {
   const reported = result.differences[options.difference ?? 0];
   const chosenOrders = { ...reported?.changeOrders };
@@ -480,6 +485,7 @@ export async function traceComparisonDivergence(
   const seedSampleSource = needsNativeSample
     ? seed.candidateSampleFs !== undefined ? "verifiedSample" : "reportAnchor"
     : undefined;
+  const staticSourceTraces: ({ side: Side } & VhdlTraceReport)[] = [];
   const projectedTransitions: { side: Side; signal: string; orderAtTick: number }[] = [];
   const contexts = (await Promise.all(
     sides.map(async (side) => {
@@ -505,6 +511,20 @@ export async function traceComparisonDivergence(
       ) ?? [names[side]];
       if (signals.length > 32) issues.push({ side, reason: aggregateMembers ? "aggregateSeedMemberLimit" : "mappedSeedBitLimit" });
       const retained = signals.slice(0, 32);
+      if (aggregateMembers && staticTrace) {
+        try {
+          const reports = await staticTrace(side, retained, operation);
+          if (reports) {
+            for (const report of reports) staticSourceTraces.push({ ...report, side });
+            issues.push({ side, reason: "VHDL time-dependent driver attribution is unavailable." });
+            return retained.map(signal => ({ side, signal, context: undefined, sourceEvidence: [] }));
+          }
+        } catch (error) {
+          operation.throwIfAborted();
+          issues.push({ side, reason: error instanceof Error ? error.message : String(error) });
+          return [];
+        }
+      }
       const tick =
         side === "reference" ? seed.referenceTick : seed.candidateTick;
       const floor = BigInt(sources[side].meta.start);
@@ -575,6 +595,7 @@ export async function traceComparisonDivergence(
             operation,
             aggregateMembers !== undefined,
           )) as TraceReply;
+          if (reply.staticTrace) staticSourceTraces.push({ side, ...reply.staticTrace });
           if (!reply.context?.temporalTrace)
             issues.push({ side, signal: selection.bits || aggregateMembers ? signal : undefined, reason: "noTemporalTrace" });
           traces.push({
@@ -1017,6 +1038,7 @@ export async function traceComparisonDivergence(
   return {
     seed: { pair: names, difference: seed },
     ...(aggregateMembers && { aggregateMembers }),
+    ...(staticSourceTraces.length && { staticSourceTraces: staticSourceTraces.sort((a, b) => sides.indexOf(a.side) - sides.indexOf(b.side)) }),
     ...(seedSampleSource && { seedSampleSource }),
     ...(result.nativeReport?.resolvedRule && { nativeRule: result.nativeReport.resolvedRule }),
     ...(conditionExhaustions && conditionExhaustions.length && { conditionExhaustions }),

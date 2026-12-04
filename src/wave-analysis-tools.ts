@@ -580,6 +580,14 @@ export function createAnalysisTools<V extends AnalysisView>(
       name === "wave_execution_map"
     )
       return design.queryDesign(workspace, viewer, name, args, operation);
+    if (name === "wave_trace_drivers" || name === "wave_trace_loads" || name === "wave_trace_context") {
+      const direction = name === "wave_trace_loads" ? "loads" : "drivers";
+      const staticTrace = (await design.vhdlSourceTrace(viewer, [String(args.signal)], direction, operation))?.[0];
+      if (staticTrace) return { staticTrace, ...(name === "wave_trace_context" && {
+        complete: false,
+        reason: "VHDL time-dependent driver attribution is unavailable.",
+      }) };
+    }
     if (
       name === "wave_trace_drivers" ||
       name === "wave_trace_loads" ||
