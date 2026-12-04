@@ -1337,6 +1337,11 @@ fn run(
                 .lookup(method, &query)
                 .map_err(|err| err.to_string())
         }
+        "fsdbAssertionExpressions" if independent => wavebench_reader::independent::fsdb::read_assertion_expressions(
+            r.path.ok_or("Missing assertion FSDB path")?,
+            &r.query.ok_or("Missing FSDB assertion path")?,
+            r.limit.unwrap_or(10000),
+        ).map_err(|error| error.to_string()),
         "fsdbAssertions" if independent => {
             use wavebench_reader::independent::fsdb::{read_assertions, AssertionSelection};
             read_assertions(r.path.ok_or("Missing assertion FSDB path")?, r.limit.unwrap_or(10000), AssertionSelection {

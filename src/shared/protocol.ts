@@ -406,6 +406,15 @@ export interface BackendProtocol {
       orderKeys?: [id: string, value: [format: string, value: string] | null][] | null;
     };
   };
+  fsdbAssertionExpressions: {
+    args: { path: string; query: string; limit?: number };
+    result: {
+      scale: string; path: string; dependencies: string[];
+      expressions: { path: string; dependencies: string[];
+        attempts: BackendProtocol["fsdbAssertions"]["result"]["attempts"] }[];
+      finalized: boolean; truncated: boolean; unreadable: number;
+    };
+  };
   fsdbAssertions: {
     args: {
       path: string; limit?: number; offset?: number; keepAssertionCursor?: boolean;

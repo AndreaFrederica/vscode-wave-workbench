@@ -6,7 +6,7 @@ import { selectAssertionStages, type AssertionStage } from "./verification-asser
 import { resolve } from "node:path";
 import { realpath } from "node:fs/promises";
 import { readVerdiAssertionReport } from "./verdi-assertion-operations";
-import { isFsdb } from "./fsdb-recording";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording, isFsdb, isVirtualFsdb } from "./fsdb-recording";
 
 export type AssertionAttemptSummary = {
   path: string;
@@ -136,6 +136,10 @@ export async function assertionSummaryTool(
   if (property !== undefined &&
       (typeof property !== "string" || !property || property.length > 4096 || /[\0\r\n]/.test(property)))
     throw Error("Choose a valid assertion property path.");
+  const expressions = args.recordedExpressions === true;
+  if (expressions && (!independentBackend || typeof property !== "string" ||
+      !isFsdb(args.path) || isVirtualFsdb(args.path)))
+    throw Error("Recorded expressions require a property path and a physical FSDB.");
   const result = args.result;
   if (result !== undefined &&
       (typeof result !== "string" ||
@@ -153,12 +157,15 @@ export async function assertionSummaryTool(
   if (analyzerReport !== undefined && (typeof analyzerReport !== "string" || !analyzerReport || /[\0\r\n]/.test(analyzerReport) ||
       !isFsdb(args.path)))
     throw Error("Choose an FSDB attempt recording and its collected Verdi Analyzer report.");
-  const recording = await readVerificationEvents(resolve(workspace, args.path), {
+  const filename = resolve(workspace, args.path);
+  const recordingIdentity = expressions ? (await inspectFsdbRecording(filename))?.identity : undefined;
+  const recording = await readVerificationEvents(filename, {
     scale: typeof args.scale === "string" ? args.scale : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
     kind: "assertion",
     backend: independent ? independentBackend : backend,
     independentAssertions: independent,
+    recordingIdentity,
     ...(typeof property === "string" && isFsdb(args.path) && { assertionWindow: { paths: [property] } }),
   }, operation);
   const events = property === undefined
@@ -170,6 +177,10 @@ export async function assertionSummaryTool(
   const complete = !recording.truncated && !recording.invalid && recording.coverage?.complete === true;
   const stageEvidence = typeof stageLog === "string" ? await assertionStagesForAttempts(resolve(workspace, stageLog),
     events, complete, operation) : undefined;
+  const recordedExpressions = expressions && typeof property === "string" && independentBackend
+    ? await readRecordedExpressions(independentBackend, filename, property, args.limit, operation)
+    : undefined;
+  await assertFsdbRecordingIdentity(filename, recordingIdentity);
   let nativeAnalysis: { report: string; status: string; record?: number } | undefined;
   let nativeOperations: Awaited<ReturnType<typeof readVerdiAssertionReport>>["operations"] | undefined;
   if (typeof analyzerReport === "string") {
@@ -218,10 +229,28 @@ export async function assertionSummaryTool(
       };
     }),
     ...(nativeAnalysis && { analyzerReport: nativeAnalysis }),
+    ...(recordedExpressions && { recordedExpressions }),
     ...(stageEvidence && { stageLog: { filename: stageEvidence.filename, invalid: stageEvidence.invalid,
       truncated: stageEvidence.truncated } }),
     coverage: recording.coverage,
     truncated: recording.truncated,
     invalid: recording.invalid,
   };
+}
+
+async function readRecordedExpressions(
+  backend: VerificationBackend, filename: string, property: string, limit: unknown, operation: AbortSignal,
+) {
+  operation.throwIfAborted();
+  const reader = backend(filename);
+  const dispose = () => reader.dispose();
+  operation.addEventListener("abort", dispose, { once: true });
+  try {
+    return await reader.request("fsdbAssertionExpressions", {
+      path: filename, query: property, limit: typeof limit === "number" ? limit : undefined,
+    });
+  } finally {
+    operation.removeEventListener("abort", dispose);
+    dispose();
+  }
 }

@@ -11368,7 +11368,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **断言 attempt 绑定。** 新 Analyzer 报告记录录波身份，并在生成和读取时复查。当摘要达到数量上限时，按属性和物理起点单独核对报告对应的 attempt。独立后端在 SDK 路径不可用时也能关联已经导出的报告。原路径替换为内容相同的录波后，旧报告被拒绝。
 - [x] **VCS、Verdi 和 VS Code 验收。** 对 3–7 ns 的失败生成真实 Analyzer 报告。VS Code 打开 `inner` 定义时把波形游标移到 7 ns。从 `cache` 的原生注解打开局部声明，选择 `ack[3]` 时显示该位。真实注解的 `cache` 在 5 ns 记录为 `'h8`。证据见 `/tmp/ww-analyzer-1352.8NVUQx` 的 `real-evidence.jsonl`、`desktop-analyzer-evidence.json` 和 `analyzer-picked.png`。
 - [x] **集中回归。** TypeScript 构建和类型检查通过。Node 397 项通过、0 项失败、723 项按夹具配置跳过，见同目录的 `regression.log`。
-- [ ] **剩余范围。** 当前子序列和局部值仍依赖 Analyzer 导出。原生成功尝试的受控夹具只导出顶层状态，失败夹具可导出完整分层注解。继续对照更多原生布局及可独立读取的数据。
+- [ ] **剩余范围。** 原生成功尝试的受控 Analyzer 夹具只导出顶层状态，失败夹具可导出完整分层注解。批次 1353 核查了可直接读取的 FSDB 子表达式记录。
+
+### 长期对齐批次 1353
+
+- [x] **独立读取 FSDB 子表达式。** `wave_assertion_summary` 对物理 FSDB 支持按属性查询 `recordedExpressions`。返回原生依赖名及子表达式路径、状态和起止 tick。查询前后复查录波身份。
+- [x] **真实 Verdi 重求值对照。** 同一 VCS 录波经 Verdi T-2022.06-SP2 `assertEval -store all` 写入三层子表达式，外层和内层分别有 5–7 ns 和 7–7 ns 的记录。`assert_only` 保留顶层依赖名。普通 VCS 录波在该夹具中只提供顶层失败。三个 Verdi 重求值文件的顶层记录分别为 6、6 和 12 条，独立后端与 Verdi SDK 的记录内容和顺序一致。证据见 `/tmp/ww-sva-types-1353.vq8j0b` 的 `parse.jsonl` 和 `expressions.jsonl`。
+- [x] **提交前检查。** TypeScript 构建及类型检查通过。Rust 20 项通过、1 项忽略，Verdi SDK 编译检查通过。
+- [ ] **剩余范围。** 局部变量在重求值录波中可作为依赖名出现，局部值仍从 Analyzer 导出获取。子表达式条目使用原生通用类型，桌面展示与顶层 attempt 的关联仍待接入。集中回归待执行。
 
 ### 长期对齐批次 1233
 

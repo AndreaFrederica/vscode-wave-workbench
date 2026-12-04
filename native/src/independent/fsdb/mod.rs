@@ -15,7 +15,7 @@ use super::{
     codec::{Codec, Compression, MAX_BLOCK},
 };
 use crate::fsdb_container::Container;
-pub use assertions::{read_assertions, AssertionSelection};
+pub use assertions::{read_assertion_expressions, read_assertions, AssertionSelection};
 pub use declarations::{Declaration, HdlLanguage};
 pub use events::Events;
 pub use transactions::read_transactions;

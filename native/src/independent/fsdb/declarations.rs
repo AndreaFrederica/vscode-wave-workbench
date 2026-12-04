@@ -42,6 +42,10 @@ pub struct Declaration {
     #[serde(skip)]
     pub(super) assertion: bool,
     #[serde(skip)]
+    pub(super) assertion_dependencies: Option<Vec<String>>,
+    #[serde(skip)]
+    pub(super) assertion_expression: bool,
+    #[serde(skip)]
     pub language: Option<HdlLanguage>,
     #[serde(skip)]
     pub(super) std_logic: bool,
@@ -58,7 +62,8 @@ struct Scope {
 
 enum Variable {
     Typed { id: u32, index: usize },
-    Literal { id: u32, atom: Atom, hidden: bool, assertion: bool },
+    Literal { id: u32, atom: Atom, hidden: bool, assertion: bool,
+        assertion_dependencies: Option<Vec<String>>, assertion_expression: bool },
     ClassMember { id: u32, atom: Atom, instance: Arc<str>, kind: ClassMemberKind },
 }
 
@@ -118,7 +123,7 @@ pub(super) fn declarations(
             });
             for variable in group {
                 let (id, atom, hidden, assertion, instance) = match variable {
-                    Variable::Literal { id, atom, hidden, assertion } => (*id, atom, *hidden, *assertion, None),
+                    Variable::Literal { id, atom, hidden, assertion, .. } => (*id, atom, *hidden, *assertion, None),
                     Variable::ClassMember { id, atom, instance, kind } => {
                         (*id, atom, false, false, Some((instance.as_ref(), *kind)))
                     }
@@ -161,6 +166,11 @@ pub(super) fn declarations(
                     object_reference: instance.is_some_and(|(_, kind)| kind == ClassMemberKind::Reference),
                     class_member: instance.is_some(),
                     assertion,
+                    assertion_dependencies: match variable {
+                        Variable::Literal { assertion_dependencies, .. } => assertion_dependencies.clone(),
+                        _ => None,
+                    },
+                    assertion_expression: matches!(variable, Variable::Literal { assertion_expression: true, .. }),
                     language: if instance.is_some() { Some(HdlLanguage::Verilog) } else { scope.language },
                     std_logic: atom.std_logic,
                     aggregates: (complete_templates && !atom.aggregates.is_empty()).then(|| {
@@ -540,6 +550,8 @@ fn variable_groups(
                                 atom,
                                 hidden: false,
                                 assertion: false,
+                                assertion_dependencies: None,
+                                assertion_expression: false,
                             },
                         )
                     }
@@ -563,12 +575,22 @@ fn variable_groups(
                         let name = input.string()?;
                         let shape = input.byte()?;
                         let assertion = matches!(shape, 0x54 | 0x64)
-                            && matches!(tag, 0x24 | 0x30..=0x34 | 0x36 | 0x38 | 0x3e);
+                            && matches!(tag, 0x24 | 0x30..=0x34 | 0x36 | 0x38 | 0x3b | 0x3e);
+                        let mut assertion_dependencies = None;
                         let (id, width, hidden) = if assertion {
                             input.expect(1)?;
                             let id = input.uint(if shape == 0x54 { 2 } else { 4 })? as u32;
-                            if input.take(7)? != [3, 0, 0, 0, 0, 0, 0] {
+                            if input.take(3)? != [3, 0, 0] {
                                 return Err(invalid("Unrecognized FSDB assertion declaration"));
+                            }
+                            let count = input.uint(4)? as usize;
+                            if count > 4096 { return Err(invalid("Too many FSDB assertion dependencies")); }
+                            if count != 0 {
+                                let mut dependencies = Vec::with_capacity(count);
+                                for _ in 0..count {
+                                    dependencies.push(input.string()?);
+                                }
+                                assertion_dependencies = Some(dependencies);
                             }
                             (id, 2, false)
                         } else if tag == 0x3f && shape == 0x50 {
@@ -602,7 +624,8 @@ fn variable_groups(
                             std_logic: false,
                             aggregates: Vec::new(),
                         };
-                        (id, Variable::Literal { id, atom, hidden, assertion })
+                        (id, Variable::Literal { id, atom, hidden, assertion, assertion_dependencies,
+                            assertion_expression: assertion && tag == 0x3b })
                     }
                     _ => {
                         return Err(invalid(format!(

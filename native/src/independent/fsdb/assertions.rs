@@ -93,11 +93,17 @@ fn property_sources(
     let mut properties = Vec::<(String, Vec<(usize, u32)>)>::new();
     for file in files {
         let (index, mut file) = file?;
-        let (declarations, _) = declarations(&mut file)?;
+        let (mut declarations, _) = declarations(&mut file)?;
+        if declarations
+            .iter()
+            .any(|row| row.assertion_dependencies.is_some())
+        {
+            declarations.reverse();
+        }
         let mut seen = HashSet::new();
         for row in declarations
             .into_iter()
-            .filter(|row| row.assertion && seen.insert(row.native_id))
+            .filter(|row| row.assertion && !row.assertion_expression && seen.insert(row.native_id))
         {
             let path = format!("{}.{}", row.scope, row.name);
             let position = *positions.entry(path.clone()).or_insert_with(|| {
@@ -171,6 +177,81 @@ fn open_source<'a>(
 
 fn assertion_row(path: &str, status: &str, start: u64, end: u64) -> Value {
     json!({"path": path, "status": status, "start": start.to_string(), "end": end.to_string()})
+}
+
+pub fn read_assertion_expressions(
+    path: impl AsRef<Path>,
+    root: &str,
+    limit: usize,
+) -> io::Result<Value> {
+    let mut file = FileReader::open(path)?;
+    let scale = file.container.timescale.clone();
+    let finalized = Cursor::new(&file.read(0x528, 8)?).uint(8)? == file.container.file_bytes;
+    let (declarations, _) = declarations(&mut file)?;
+    let mut entries = HashMap::new();
+    for declaration in declarations.into_iter().filter(|row| row.assertion) {
+        let path = format!("{}.{}", declaration.scope, declaration.name);
+        if let Some(previous) = entries.insert(path, declaration) {
+            return Err(invalid(format!(
+                "Duplicate FSDB assertion declaration {}",
+                previous.name
+            )));
+        }
+    }
+    let root_entry = entries
+        .get(root)
+        .filter(|row| !row.assertion_expression)
+        .ok_or_else(|| invalid("Recorded FSDB assertion path not found"))?;
+    let dependencies = root_entry
+        .assertion_dependencies
+        .as_deref()
+        .unwrap_or_default();
+    let mut pending: VecDeque<_> = dependencies.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut reader = EventReader::open(&mut file, false)?;
+    let mut symbols = None;
+    let mut expressions = Vec::new();
+    let mut unreadable = 0;
+    let mut truncated = false;
+    let mut remaining = limit.clamp(1, 10_000);
+    while let Some(path) = pending.pop_front() {
+        let Some(entry) = entries.get(path).filter(|entry| entry.assertion_expression) else {
+            continue;
+        };
+        if !seen.insert(path) {
+            continue;
+        }
+        let references = entry.assertion_dependencies.as_deref().unwrap_or_default();
+        pending.extend(references.iter().map(String::as_str));
+        let mut attempts = Vec::new();
+        if reader.indexed(entry.native_id) {
+            match reader.read_assertion_chain(&mut file, entry.native_id) {
+                Ok(groups) => {
+                    if symbols.is_none() {
+                        symbols = Some(Symbols::open(&mut file)?);
+                    }
+                    for row in groups.into_iter().flat_map(|group| group.attempts) {
+                        if remaining == 0 {
+                            truncated = true;
+                            break;
+                        }
+                        let Ok(status) = symbols.as_ref().unwrap().value(row.status) else {
+                            unreadable += 1;
+                            continue;
+                        };
+                        attempts.push(assertion_row(path, status, row.start, row.end));
+                        remaining -= 1;
+                    }
+                }
+                Err(_) => unreadable += 1,
+            }
+        }
+        expressions.push(json!({"path": path, "dependencies": references, "attempts": attempts}));
+    }
+    Ok(
+        json!({"scale": scale, "path": root, "dependencies": dependencies,
+        "expressions": expressions, "finalized": finalized, "truncated": truncated, "unreadable": unreadable}),
+    )
 }
 
 fn indexed_window(

@@ -96,14 +96,19 @@ fn timescale(field: &[u8]) -> io::Result<String> {
         .iter()
         .take_while(|byte| byte.is_ascii_digit())
         .count();
+    let unit = value[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace());
     if digits == 0
         || value.starts_with('0')
         || !matches!(
-            value[digits..].trim_start_matches(|c: char| c.is_ascii_whitespace()),
-            "s" | "ms" | "us" | "ns" | "ps" | "fs" | "as" | "zs"
+            unit,
+            "s" | "ms" | "us" | "ns" | "ps" | "fs" | "as" | "zs" |
+            "m" | "u" | "n" | "p" | "f" | "a" | "z"
         )
     {
         return Err(invalid("unverified FSDB timescale"));
+    }
+    if unit.len() == 1 && unit != "s" {
+        return Ok(format!("{value}s"));
     }
     Ok(value.to_owned())
 }
