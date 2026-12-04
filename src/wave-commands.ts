@@ -447,8 +447,28 @@ export function registerWaveCommands(
     }
     let order: ReturnType<typeof compareUvmSequences> | undefined;
     let sortedBy = "";
-    const makeRows = () => (sequenceView ? recordedUvmSequenceRows(events, sequenceView.relations, order) :
-      events.map(event => ({ event, depth: 0, parentUnavailable: false }))).map(({ event, depth, parentUnavailable }) => {
+    const factoryView = title.toLowerCase().includes("factory");
+    const displayEvents = factoryView ? events.flatMap(event => {
+      const snapshot = event.uvmFactorySnapshot;
+      if (!snapshot) return [event];
+      const { uvmFactorySnapshot: _, ...base } = event;
+      const synthetic = (message: string, index: number, attributes: Record<string, string>): VerificationEvent => ({
+        ...base,
+        message,
+        record: event.record * 100000 + index,
+        attributes: { ...(event.attributes ?? {}), ...attributes } as NonNullable<VerificationEvent["attributes"]>,
+      });
+      const registered = snapshot.namedTypes.map((type, index) => synthetic(type, index + 1, {
+        Action: "REGISTERED", "Original Type": type, "Override Type": "", Instance: "",
+      }));
+      const overrides = snapshot.overrides.map((override, index) => synthetic(override.overrideType, index + 1 + registered.length, {
+        Action: "REGISTERED OVERRIDE", "Original Type": override.originalType,
+        "Override Type": override.overrideType, Instance: override.instance || "<global>",
+      }));
+      return [event, ...registered, ...overrides];
+    }) : events;
+    const makeRows = () => (sequenceView ? recordedUvmSequenceRows(displayEvents, sequenceView.relations, order) :
+      displayEvents.map(event => ({ event, depth: 0, parentUnavailable: false }))).map(({ event, depth, parentUnavailable }) => {
       const attributes = new Map(Object.entries(event.attributes ?? {}));
       const sequence = event.uvmSequence;
       if (event.uvmFactory) {
@@ -526,7 +546,12 @@ export function registerWaveCommands(
         const factory = event.uvmFactory;
         if (column === "Time")
           return event.nativeTime ? BigInt(event.nativeTime.start) * BigInt(event.nativeTime.scaleFs) : undefined;
-        if (!factory) return;
+        if (!factory) {
+          const key = column === "Action" ? "Action" : column === "Original Type" ? "Original Type" :
+            column === "Override Type" ? "Override Type" : column === "Instance" ? "Instance" : undefined;
+          const attribute = key ? event.attributes?.[key] : undefined;
+          return column === "Related Records" ? 0n : typeof attribute === "string" ? attribute : undefined;
+        }
         if (column === "Action") return factory.action;
         if (column === "Original Type") return factory.originalType;
         if (column === "Override Type") return factory.overrideType;
@@ -547,7 +572,6 @@ export function registerWaveCommands(
       sortedBy = column + " · " + (descending ? "descending" : "ascending");
     };
     const filters = new Map<string, Attribute>();
-    const factoryView = title.toLowerCase().includes("factory");
     let factoryAction: "set" | "create" | undefined;
     const filter = { label: "Filter history by attribute" };
     const clear = { label: "Clear history filters" };

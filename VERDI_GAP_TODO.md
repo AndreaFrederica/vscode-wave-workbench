@@ -11734,6 +11734,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 复用已有 Analyzer 报告身份校验、FSDB 身份校验和操作解析实现。TypeScript 类型检查和构建通过，已有 Analyzer 解析与全量 Node 回归保持通过。
 - [ ] **剩余范围。** 成功 attempt 的原生局部值和分层操作仍受 Verdi 导出内容限制，原生 Factory View 的 priority tie-break 仍需真实桌面对照。
 
+### 长期对齐批次 1405
+
+- [x] **Factory 注册类展开。** 日志型 Factory View 将 `[UVM/FACTORY/PRINT]` 快照展开为注册类、注册覆盖和原始快照三类记录。注册类和覆盖类沿用原有列筛选、排序和详情入口，FSDB `FAC_TRACE` 创建与设置记录继续按录波证据显示。
+- [x] **验证。** TypeScript 类型检查和构建通过，现有 Analyzer 测试和全量 Node 回归保持通过。
+- [ ] **剩余范围。** Verdi Factory View 的 User Types Only 分类、类浏览器来源和 Override Instance Creation 的独立实例窗格仍需真实桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
