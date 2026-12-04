@@ -575,9 +575,10 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
             }
         }
     }
+    let relation_output = order_key.is_none().then_some(relations).unwrap_or_default();
     Ok(json!({"scale": catalog.scale, "finalized": catalog.finalized, "streams": streams, "visited": visited,
         "relationNames": relation_names, "transactionDetailsComplete": query.streams_only || catalog.streams.is_empty(),
-        "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": relations, "truncated": truncated,
+        "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": relation_output, "truncated": truncated,
         "unreadable": unreadable + unreadable_stacks, "overview": overview,
         "orderKeys": order_key.is_some().then_some(order_keys)}))
 }

@@ -11622,6 +11622,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **定向验收。** 混合语言清单加入 BOM、三种整行注释和 `rtl/shared file.svh` 引号路径后，仍返回完整的五个唯一源文件并保留三份清单指纹。类型检查、构建和定向测试通过。
 - [ ] **剩余范围。** 清单中的行内注释、非 UTF-8 编码及其他厂商专用转义仍待核对。
 
+### 长期对齐批次 1388
+
+- [x] **排序查询关系输出对齐。** 独立 FSDB 在任何 `orderKey` 查询中仍需读取关系端点来计算排序值，但现在像 Verdi SDK 一样不把内部关系边返回到结果的 `relations` 数组。普通详情查询继续返回关系边。
+- [x] **真实多父验收。** 使用真实 `multiparent/navigator.fsdb` 核对 `1=0`、`2=0,1`、`5=0`，并确认 detail `limit=1` 下 `transactions=[]`、`relations=[]`。方向排序夹具复验通过。
+- [x] **验证。** Native Rust 单元测试 14 项、主程序测试 6 项，真实多父与关系方向定向测试 2 项通过。
+- [ ] **剩余范围。** 多关系同名的原版排序 tie-break 和递归父链仍需更多真实 Verdi 结果核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

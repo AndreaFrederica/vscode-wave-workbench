@@ -10420,6 +10420,7 @@ test("independent FSDB transaction catalogue reads physical and virtual recordin
 const independentRowsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ROWS;
 const independentAttributesFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ATTRIBUTES;
 const independentRelationsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_RELATIONS;
+const independentParentFixture = process.env.WAVE_TEST_INDEPENDENT_TRANSACTION_PARENT_KEYS;
 
 const denseAssertionFixture = process.env.WAVE_TEST_VCS_DENSE_ASSERTIONS;
 const segmentedAssertionFixture = process.env.WAVE_TEST_VCS_SEGMENTED_ASSERTIONS;
@@ -10695,6 +10696,26 @@ test("independent FSDB relation sort keys follow endpoint direction", {
       transactionQuery: { start: "1000000", end: "321000000", scaleFs: "1", overviewBins: 4 },
     });
     assert.deepEqual(scaledOverview.overview, [80, 80, 80, 80]);
+  } finally {
+    backend.dispose();
+  }
+});
+
+test("independent FSDB parent keys preserve multiple direct parents", {
+  skip: !independentParentFixture || !process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY,
+}, async () => {
+  const { Backend } = require("../dist/backend");
+  const backend = new Backend(process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY, { args: ["--independent"] });
+  try {
+    const file = path.join(independentParentFixture, "navigator.fsdb");
+    const result = await backend.request("fsdbTransactions", {
+      path: file, limit: 1, transactionQuery: { orderKey: "parents" },
+    });
+    assert.deepEqual(result.orderKeys.filter(([, value]) => value?.[1]).map(([id, value]) => [id, value[1]]), [
+      ["1", "0"], ["2", "0,1"], ["5", "0"],
+    ]);
+    assert.equal(result.transactions.length, 0);
+    assert.deepEqual(result.relations, []);
   } finally {
     backend.dispose();
   }
