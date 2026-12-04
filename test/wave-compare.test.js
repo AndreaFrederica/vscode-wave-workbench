@@ -185,6 +185,29 @@ test("nCompare waveform pairs keep separate bounds, ticks and one-sided evidence
   await assert.rejects(readNCompareReport(filename, operation()), /Select a waveform pair/);
 });
 
+test("nCompare rules and reports keep punctuation inside escaped HDL names", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-ncompare-escaped-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rule = path.join(directory, "compare.ncr");
+  const report = path.join(directory, "compare.nce");
+  const spelling = "/tb/\\dut.dot/slash /\\leaf.dot/slash ";
+  const endpoint = "tb.\\dut.dot/slash .\\leaf.dot/slash ";
+  await writeFile(rule, [
+    "cmpSetDelimiter /",
+    "cmpOpenFsdb ref.fsdb changed.fsdb",
+    "cmpSetSignalPair {" + spelling + "} {" + spelling + "}",
+    "cmpCompare",
+  ].join("\n"));
+  await writeFile(report, [
+    '500 "ref.fsdb" "changed.fsdb" 1p 1p 1 1 1',
+    '510 10ns 10ns 1ns 1ns "' + spelling + '" "' + spelling + '" 3 1 2 1 0',
+  ].join("\n"));
+  const pair = { reference: endpoint, candidate: endpoint };
+  const compiled = await readNCompareRule(rule, operation());
+  assert.deepEqual(compiled.pairs.map(({ reference, candidate }) => ({ reference, candidate })), [pair]);
+  assert.deepEqual((await readNCompareReport(report, operation())).pairs, [pair]);
+});
+
 test("nCompare reopens waveforms with fresh pairs and time bounds while keeping comparison preferences", async t => {
   const directory = await mkdtemp(path.join(tmpdir(), "wave-ncr-sections-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

@@ -2,6 +2,7 @@
 
 import { open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { splitHdlPath } from "./hdl-path";
 import type { ComparisonResult } from "./wave-compare-run";
 import { femtosecondsPerTick, timeFs } from "./wave-time";
 
@@ -49,7 +50,7 @@ function oneSidedTime(field: string, referenceScale: bigint, sideScale: bigint) 
   return time(field);
 }
 const strip = (field: string) => /^[`"]/.test(field) ? field.slice(1, -1) : field;
-const signalName = (field: string) => strip(field).replace(/^\//, "").replaceAll("/", ".");
+const signalName = (field: string) => splitHdlPath(strip(field), "/").join(".");
 const scaleUnit = (field: string) => /[mupnf]$/i.test(field) ? field + "s" : field;
 const range = (start: bigint, end: bigint): Range => ({ startFs: String(start), endFs: String(end) });
 

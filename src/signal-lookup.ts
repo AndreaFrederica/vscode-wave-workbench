@@ -4,8 +4,11 @@ import type { WaveTick } from "./shared/wave-tick";
 import type { Backend } from "./backend";
 import type { Signal } from "./shared/protocol";
 import { project } from "./shared/signals";
+import { splitHdlPath } from "./hdl-path";
 
 function normalName(name: string, delimiter = "/") {
+  if (name.includes("\\"))
+    return splitHdlPath(name, delimiter).join(".").replace(/\s*\[\s*-?\d+\s*:\s*-?\d+\s*\]$/, "");
   return name
     .replace(
       new RegExp(
@@ -37,14 +40,13 @@ export function fsdbGenerateScope(scope: string) {
 }
 
 async function exactSignal(backend: Backend, fullname: string, noCase = false) {
-  const boundary = fullname.lastIndexOf(".");
-  const alias =
-    boundary < 0
-      ? fullname
-      : fsdbGenerateScope(fullname.slice(0, boundary)) +
-        fullname.slice(boundary);
+  const path = splitHdlPath(fullname, ".");
+  const alias = path.length < 2 ? fullname :
+    fsdbGenerateScope(path.slice(0, -1).join(".")) + "." + path.at(-1);
+  // FSDB readers can omit the whitespace terminating escaped identifiers.
+  const unterminated = path.map(part => /^\\\S+\s+$/.test(part) ? part.trimEnd() : part).join(".");
   const folded = new Map<string, Signal>();
-  for (const spelling of new Set([fullname, alias])) {
+  for (const spelling of new Set([fullname, alias, unterminated])) {
     const query = spelling.toLowerCase();
     let offset = 0;
     for (;;) {

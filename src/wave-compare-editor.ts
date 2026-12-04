@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import type * as vscode from "vscode";
 import { editWaveView } from "./wave-view-tools";
+import { splitHdlPath } from "./hdl-path";
 import {
   comparisonPlotRange,
   comparisonReportOutput,
@@ -92,6 +93,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
   const [result] = results;
   const multiple = results.length > 1;
   const failed = results.some(report => report.ruleDiagnostics?.length || report.nativeReport?.messages.some(item => item.code === "101"));
+  const pathAttribute = (name: string) => escape(JSON.stringify(splitHdlPath(name, ".").map(part => part.trimEnd())));
   const rows = results.map((result, reportIndex) => result.differences
     .map((item, index) => {
       const pair = result.pairs[item.pair];
@@ -117,7 +119,8 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       return (
         '<tr data-index="' + index + '" data-report="' + reportIndex + '" data-start="' + escape(item.startFs) +
         '" data-end="' + escape(item.endFsExclusive) +
-        '" data-reference="' + escape(pair.reference) + '" data-candidate="' + escape(pair.candidate) + '">' +
+        '" data-reference="' + escape(pair.reference) + '" data-candidate="' + escape(pair.candidate) +
+        '" data-reference-path="' + pathAttribute(pair.reference) + '" data-candidate-path="' + pathAttribute(pair.candidate) + '">' +
         '<td><button data-action="jump">' +
         (item.cycle === undefined
           ? item.startFs
@@ -411,13 +414,10 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         updateNavigation();
       }
       quickFilter.oninput = refreshFilter;
-      function hierarchy(path) {
-        return path.replaceAll("/", ".").split(".").filter(Boolean);
-      }
       const compare = (left, right) => left < right ? -1 : left > right ? 1 : 0;
       const sortKeys = new Map(rows.map(row => [row, {
         report: Number(row.dataset.report), tick: BigInt(row.dataset.start),
-        reference: hierarchy(row.dataset.reference), candidate: hierarchy(row.dataset.candidate),
+        reference: JSON.parse(row.dataset.referencePath), candidate: JSON.parse(row.dataset.candidatePath),
       }]));
       function comparePath(left, right) {
         for (let index = 0; index < Math.min(left.length, right.length); index++) {
@@ -487,7 +487,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         };
       }
       function matchesScope(path, scope, depth) {
-        const owner = hierarchy(path).slice(0, -1);
+        const owner = path.slice(0, -1);
         return owner.length >= scope.length && scope.every((name, index) => name === owner[index]) &&
           (depth === undefined || owner.length - scope.length === depth);
       }
@@ -531,9 +531,10 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         }
         const index = ++filterRequest;
         pendingFilter = { index, values, depth };
-        host.postMessage({ action: "filter-time", index, from: values.get("from").trim(), to: values.get("to").trim() });
+        host.postMessage({ action: "filter-time", index, from: values.get("from").trim(), to: values.get("to").trim(),
+          scope: values.get("scope").trim() });
       };
-      function applyFilter({ index, from, to, error }) {
+      function applyFilter({ index, from, to, scope, error }) {
         if (!filterDialog.open || pendingFilter?.index !== index) return;
         const { values, depth } = pendingFilter;
         pendingFilter = undefined;
@@ -543,15 +544,16 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         }
         const start = from === undefined ? undefined : BigInt(from);
         const end = to === undefined ? undefined : BigInt(to);
-        const scope = hierarchy(values.get("scope").trim());
         const side = values.get("side");
         const waveformPair = values.get("waveformPair") ?? "";
         const source = values.get("search") === "previous" && advanced ? [...advanced.rows] : rows;
-        const matched = source.filter(row =>
-          (!waveformPair || row.dataset.report === waveformPair) && overlaps(row, start, end) && (
-            (side !== "candidate" && matchesScope(row.dataset.reference, scope, depth)) ||
-            (side !== "reference" && matchesScope(row.dataset.candidate, scope, depth))
-          ));
+        const matched = source.filter(row => {
+          const path = sortKeys.get(row);
+          return (!waveformPair || row.dataset.report === waveformPair) && overlaps(row, start, end) && (
+            (side !== "candidate" && matchesScope(path.reference, scope, depth)) ||
+            (side !== "reference" && matchesScope(path.candidate, scope, depth))
+          );
+        });
         advanced = { rows: new Set(matched), display: values.get("display"), waveformPair };
         appliedFilter = values;
         filterDialog.close();
@@ -830,8 +832,8 @@ export function registerWaveComparison(
       });
     }
     const messages = panel.webview.onDidReceiveMessage(
-      async function handleMessage({ action, index, from, to, reportIndex }: {
-        action: string; index: number; from?: string; to?: string; reportIndex?: number;
+      async function handleMessage({ action, index, from, to, scope, reportIndex }: {
+        action: string; index: number; from?: string; to?: string; scope?: string; reportIndex?: number;
       }) {
         if (action === "stop-navigation") {
           pendingNavigation = undefined;
@@ -846,12 +848,13 @@ export function registerWaveComparison(
           return;
         }
         if (action === "filter-time") {
-          let filterTime: { index: number; from?: string; to?: string; error?: string };
+          let filterTime: { index: number; from?: string; to?: string; scope?: string[]; error?: string };
           try {
             const start = from ? timeFs(from, 1000000n) : undefined;
             const end = to ? timeFs(to, 1000000n) : undefined;
             filterTime = start !== undefined && end !== undefined && BigInt(start) > BigInt(end)
-              ? { index, error: "起点须早于或等于终点" } : { index, from: start, to: end };
+              ? { index, error: "起点须早于或等于终点" }
+              : { index, from: start, to: end, scope: splitHdlPath(scope ?? "", "./").map(part => part.trimEnd()) };
           } catch {
             filterTime = { index, error: "请输入可换算为整数飞秒的时间，例如 20 ns" };
           }

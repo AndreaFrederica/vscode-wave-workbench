@@ -3,6 +3,7 @@
 import { open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { TclRunner } from "./tcl";
+import { splitHdlPath } from "./hdl-path";
 import { femtosecondsPerTick, timeFs } from "./wave-time";
 import { compileNamePattern, parseNameCaptures, type NameCapture } from "./wave-compare-name-pattern";
 import { compileComparisonCondition, ncompareConditionExpression, type ComparisonCondition } from "./wave-compare-condition";
@@ -82,7 +83,7 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
   const pairCommands: { index: number; group: number; reference: string; candidate: string; scope: boolean; recursive: boolean;
     pattern?: boolean; shift?: string; delimiter: string }[] = [];
 
-  const name = (value: string) => (delimiter === "/" ? value.replace(/^\/+/, "").replaceAll("/", ".") : value);
+  const name = (value: string) => (delimiter === "/" ? splitHdlPath(value, "/").join(".") : value);
   const qualify = (value: string, side: number) =>
     value.startsWith("@") || (delimiter === "/" && value.startsWith("/"))
       ? name(value.replace(/^@/, "")) : [scopes[side], name(value)].filter(Boolean).join(".");
@@ -423,7 +424,8 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
         const candidate = right ? qualify(right, 1) : qualify(left, 1);
         const pattern = endpoints.some(endpoint => endpoint.includes("%"));
         if (pattern && recursive !== undefined) throw Error("An nCompare signal pattern cannot set module depth.");
-        const scope = !pattern && (recursive !== undefined || (!reference.includes(".") && !candidate.includes(".")));
+        const scope = !pattern && (recursive !== undefined ||
+          (splitHdlPath(reference, ".").length === 1 && splitHdlPath(candidate, ".").length === 1));
         const [golden, secondary] = ([0, 1] as const).map(side => {
           const clock = clockTriggers[side];
           const cycle = cycleTriggers[side];

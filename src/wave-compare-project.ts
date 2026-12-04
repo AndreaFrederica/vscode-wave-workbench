@@ -9,6 +9,7 @@ import { isWaveform } from "./backend-selection";
 import { compileNamePattern, parseNameCaptures, type NameCapture } from "./wave-compare-name-pattern";
 import { compileComparisonCondition, type ComparisonCondition } from "./wave-compare-condition";
 import { timeFs } from "./wave-time";
+import { splitHdlPath } from "./hdl-path";
 
 export const comparisonFormat = "wave-workbench-comparison";
 
@@ -316,6 +317,10 @@ const signalName = (value: unknown): value is string =>
   value.length <= 4096 &&
   !/[\0\r\n]/.test(value);
 
+const hdlName = (value: unknown): value is string =>
+  signalName(value) || (typeof value === "string" && value.length <= 4096 &&
+    signalName(value.trimEnd()) && /^\\\S+[ \t]+$/.test(splitHdlPath(value, ".").at(-1) ?? ""));
+
 function parseAlignmentSide(value: unknown): AlignmentSide {
   if (!value || typeof value !== "object")
     throw Error("Specify the reference and candidate alignment rules.");
@@ -451,7 +456,7 @@ export function parseComparisonOptions(
     pairs.length > 512 ||
     pairs.some(
       (pair) =>
-        !pair || !signalName(pair.reference) || !signalName(pair.candidate),
+        !pair || !hdlName(pair.reference) || !hdlName(pair.candidate),
     )
   )
     throw Error(
@@ -499,8 +504,8 @@ export function parseComparisonOptions(
     result.pairRules = data.pairRules.map((value: ComparisonScopeRule) => {
       if (
         !value ||
-        !(signalName(value.referenceScope) || value.signalPattern && value.referenceScope === "") ||
-        !(signalName(value.candidateScope) || value.signalPattern && value.candidateScope === "") ||
+        !(hdlName(value.referenceScope) || value.signalPattern && value.referenceScope === "") ||
+        !(hdlName(value.candidateScope) || value.signalPattern && value.candidateScope === "") ||
         (value.recursive !== undefined && typeof value.recursive !== "boolean") ||
         (value.noCase !== undefined && typeof value.noCase !== "boolean") ||
         (value.absoluteNameMaps !== undefined && typeof value.absoluteNameMaps !== "boolean")
