@@ -7436,6 +7436,26 @@ async function* planWaveformGroup(
         left.intervals.length === right.intervals.length &&
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
       const sharedIntervals = intersectWindows(left.intervals, right.intervals);
+      let retainedCommonApertures: TimeWindow[] | undefined;
+      if (nativePairLimit !== undefined && !orderedStrobes && offset === 0n && referenceScale === candidateScale &&
+          filteredSide === undefined && matchingPoints && singleEnable && conditions.every(gates => gates[0].end === end) &&
+          !sameEnabledPoints && "clock" in rules[0] && "clock" in rules[1] &&
+          BigInt(rules[0].setupFs ?? "0") === 0n && BigInt(rules[1].setupFs ?? "0") === 0n &&
+          BigInt(rules[0].holdFs ?? "0") > 0n && rules[0].holdFs === rules[1].holdFs &&
+          sampleDelays.every(delay => delay === 0n)) {
+        const shorterSide = left.enabled.length < right.enabled.length ? 0 : 1;
+        const shorter = shorterSide === 0 ? left : right;
+        const longer = shorterSide === 0 ? right : left;
+        const leading = longer.enabled.length - shorter.enabled.length;
+        if (leading > 0 && shorter.enabled.length > 0 && sharedIntervals.length === shorter.enabled.length &&
+            (shorterSide === 1 || leading >= sharedIntervals.length) &&
+            shorter.enabled.every((point, index) => point === longer.enabled[index + leading])) {
+          // The earlier gate consumes the pending samples before the common
+          // apertures open. Those samples reduce the later cursor's remaining comparisons.
+          retainedCommonApertures = sharedIntervals.slice(0, Math.max(0, sharedIntervals.length - leading));
+          clippedClockExhaustion = strobeExhaustion(shorterSide, shorter.enabled.at(-1)!, end);
+        }
+      }
       const overlappingClockEnable = options.nativeMaxErrorsPerSignal !== undefined &&
         !enable.synchronized && filteredSide === undefined && matchingPoints && singleEnable && sameEnabledPoints &&
         sharedIntervals.length === 1 && left.intervals.length === 1 && right.intervals.length === 1 &&
@@ -7467,7 +7487,8 @@ async function* planWaveformGroup(
         rules.every(rule => "periodFs" in rule && BigInt(rule.widthFs ?? "0") > 0n) &&
         conditions[0][0].start === conditions[1][0].start && conditions[0][0].end === conditions[1][0].end &&
         conditions[0][0].end < end ? conditions[0][0].end : undefined;
-      if (independentlyGatedPoints || independentlyGatedApertures || initialPeriods || shiftedWindows || disjoint || disjointExhaustion) {
+      if (retainedCommonApertures || independentlyGatedPoints || independentlyGatedApertures ||
+          initialPeriods || shiftedWindows || disjoint || disjointExhaustion) {
         // The retained clock windows are compared separately below.
       } else if (empty !== undefined && isolatedEnables[empty] !== undefined) {
         const at = isolatedEnables[empty]!;
@@ -7517,8 +7538,8 @@ async function* planWaveformGroup(
         left.enabled.length === right.enabled.length &&
         left.intervals.length === right.intervals.length &&
         left.intervals.every((span, at) => span.start === right.intervals[at].start && span.end === right.intervals[at].end);
-      let clockComparisonWindows = overlappingClockEnable ? sharedIntervals :
-        (orderedStrobes || synchronizedAperture) && synchronizedClockWindows ? intervals : undefined;
+      let clockComparisonWindows = retainedCommonApertures ?? (overlappingClockEnable ? sharedIntervals :
+        (orderedStrobes || synchronizedAperture) && synchronizedClockWindows ? intervals : undefined);
       let clockReplayWindows: ClockReplayWindow[] | undefined;
       let earlierShiftedOpening: bigint | undefined;
       if (synchronizedClockWindows && synchronizedAperture &&
@@ -7625,6 +7646,7 @@ async function* planWaveformGroup(
         firstEnableEnd: min(conditions[0][0]?.end ?? end, conditions[1][0]?.end ?? end),
         multipleEnables: conditions.some(windows => windows.length > 1),
         sharedEnables, clockComparisonWindows, synchronizedAperture, clockReplayWindows, independentlyGatedApertures,
+        retainedCommonApertures,
         delayedPointReports, apertureFallback, clippedClockExhaustion, apertureOffset,
         earlierShiftedOpening, shiftedBoundary, apertureStart,
         exhausted, heldSpan, filterExhaustion, unpairedEnabledClock, reopenedClockPulses, unequalPeriods, initialPeriods,
@@ -10484,6 +10506,8 @@ async function* planWaveformGroup(
           const stableSharedAperture = !orderedComparison && !replayAperture && clockComparisonWindows &&
             comparisonOffset === 0n && referenceScale === candidateScale && options.trigger &&
             "clock" in options.trigger.reference && "clock" in options.trigger.candidate;
+          const apertureCycles = strobe?.retainedCommonApertures &&
+            new Map(strobe.retainedCommonApertures.map(({ start }, cycle) => [String(start), cycle]));
           const edges = replayAperture
             ? replayClockWindows(left, right, clockReplayWindows, apertureStart, comparisonScales,
               options, orderedComparison, operation, replayAperture,
@@ -10513,7 +10537,8 @@ async function* planWaveformGroup(
                 row.candidateTick = String(candidateTime / candidateScale);
               }
               differences.push({ pair, ...windowIdentity, ...row, ...(stableSharedAperture &&
-                row.startFs === row.candidateStartFs && { referenceSampleFs: row.startFs, candidateSampleFs: row.startFs }) });
+                row.startFs === row.candidateStartFs && { referenceSampleFs: row.startFs, candidateSampleFs: row.startFs,
+                  ...(apertureCycles?.has(row.startFs) && { cycle: apertureCycles.get(row.startFs) }) }) });
               if (differences.length > maxDifferences) {
                 differences.sort(compareDifferences);
                 const latest = differences.pop()!;

@@ -869,7 +869,7 @@ export function createComparisonRunner(
             const sample = counts.get(key) === 1 ? samples.get(key) : undefined;
             if (sample?.candidateSampleFs !== undefined && sample.referenceSampleFs !== undefined) {
               const verified = withNativeSample(row, sample);
-              if (replay && "pairedClockSamples" in replay && replay.pairedClockSamples) verified.cycle = sample.cycle;
+              if (sample.cycle !== undefined) verified.cycle = sample.cycle;
               differences.push({ ...verified, pair });
             } else differences.push({ ...row, pair });
           }
