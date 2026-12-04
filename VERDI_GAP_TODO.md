@@ -10841,7 +10841,7 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **差异筛选和属性。** 对照 Verdi T-2022.06-SP2 `verdi.pdf` pp. 799–803。支持选择基准或待测侧、实例路径、相对层数和基准时间范围。时间默认按 ns 解释，可指定单位并精确比较整数飞秒。可在上次高级筛选结果中继续筛选，可仅显示匹配或保留全部并高亮匹配。属性面板列出双侧波形文件、信号、差异区间、原始 tick、已知采样位置和该信号对适用的规则。加载 `.nce` 时也列出报告保存的原始规则条目。
 - [x] **真实录波和原版 GUI。** 实际 VS Code 通过 VCS FSDB、Verilator VCD 及原生 `.nce` 验证属性、时间单位、叠加筛选、高亮、重置及重置后双击跳转。原版 Verdi GUI 载入同一 `.nce`，筛选 20–30 ns 后仅保留从 30 ns 开始的 `nav_tb.beta` 差异。证据见 `/tmp/ww-ncompare-properties-1279.33p7wM` 的 `desktop-evidence.json` 和 `verdi-filtered-detail.png`。
 - [x] **高位时间及集中回归。** 实际 VS Code 对 VCS FSDB 分别筛选精确的 `9007199254740993ps` 和下一 tick `9007199254740994ps`，前者保留差异，后者排除已结束差异。类型检查及构建通过。Node 353 项通过、0 项失败、737 项按夹具配置跳过，包含三项优先缺陷和 OpenTitan/Nova 定向用例。日志见同目录的 `regression-final.log`。
-- [ ] **剩余范围。** HDL 语言筛选的桌面对照与集中回归见批次 1288。原版属性对话框中的字段与多选差异行为仍待逐项实测。多波形对筛选见批次 1280。
+- [ ] **后续核查。** HDL 语言筛选的桌面对照见批次 1288，属性和多选见批次 1289。原版语言选项的完整路径匹配语义仍待核查。多波形对筛选见批次 1280。
 
 ### 长期对齐批次 1280
 
@@ -10898,7 +10898,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **实现 HDL 语言筛选。** 对照 Verdi `verdi.pdf` p. 802。从 Verdi FSDB SDK 的声明元数据查询语言，支持 Verilog / SystemVerilog 和 VHDL。筛选可与波形对、比较侧、实例和时间条件组合，缺少语言元数据时显示未知计数。
 - [x] **混合语言 FSDB 后端核验。** VCS MX 生成的两侧 FSDB 在 10 ns 有 5 条原生 nCompare 差异。两侧均识别出 2 个 Verilog / SystemVerilog 声明、3 个 VHDL 声明，无法解析的声明返回未知。证据见 `/tmp/ww-ncompare-language-1288.Jso16D` 的 `mixed.nce` 和 `backend-evidence.json`。扩展类型检查、构建及 SDK 后端构建通过。
-- [ ] **待验收。** 使用重建的 SDK 后端验证 VS Code 桌面筛选，与原版 Verdi GUI 对照并完成集中回归。
+- [x] **VS Code 桌面验收。** 混合语言报告按声明语言得到 2 条 Verilog / SystemVerilog 和 3 条 VHDL 差异。VHDL 与待测侧实例组合返回 3 条，Verilog 与同一实例组合返回 0 条。重置恢复全部 5 条。Verilator VCD 的 3 条差异显示语言未知。证据见同目录的 `desktop-evidence.json`。
+- [ ] **原版语言选项仍有差异。** 对同一混合语言报告，原版 Verdi GUI 使用 `/mixed_tb` 并分别选择 Verilog 和 VHDL 时都保留 5 条差异。选择 VHDL 并输入 `/MIXED_TB/DUT` 时找不到差异。Workbench 当前按 FSDB 声明语言筛选。原版语言选项的完整路径匹配语义及独立 FSDB 后端的声明语言支持仍待核查。证据见同目录的 `oracle-language`、`oracle-language-single` 和 `oracle-language-case`。
+
+### 长期对齐批次 1289
+
+- [x] **差异多选与属性。** 原版 Verdi 对两条差异多选时仍启用 Selected Error，单条选择时启用 Properties。Workbench 支持 Ctrl 或 Cmd 切换选中状态、Shift 按可见顺序选范围。显式定位一次加入所有已选信号，并使用当前选中行的双侧时间。单条属性补齐差异上限、毛刺、驱动强度、X/Z、容差、偏移及规则语言。其他规则语言代码保留原值待对照。
+- [x] **桌面对照与集中回归。** 原版单条属性和多选菜单截图位于 `/tmp/ww-ncompare-language-1288.Jso16D` 的 `oracle-properties/properties-single.png` 和 `verdi-context.png`。真实 VS Code 对同一份 VCS MX 报告验证范围选、离散选择、属性字段，并将两条选中差异的信号加入双侧，各定位到 10 ns。构建和类型检查通过。Node 356 项通过、0 项失败、737 项按夹具配置跳过，含原有三个优先缺陷、OpenTitan/Nova TL-UL 和跨工作树 OpenTitan 回归归类。日志见同目录的 `desktop-evidence.json`、`regression-final.log`。
 
 ### 长期对齐批次 1233
 

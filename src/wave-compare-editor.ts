@@ -80,6 +80,23 @@ function differenceProperties(result: ComparisonResult, item: ComparisonResult["
   const candidateRange = window ? window.candidate : settings.candidateRange;
   if (referenceRange) entries.push(["基准比较窗", interval(referenceRange.startFs, referenceRange.endFs)]);
   if (candidateRange) entries.push(["待测比较窗", interval(candidateRange.startFs, candidateRange.endFs)]);
+  const yesNo = (value: boolean) => value ? "是" : "否";
+  const { options } = settings;
+  const native = result.nativeReport?.pairProperties?.[item.pair];
+  const shift = settings.alignment.candidateOffsetFs;
+  if (shift !== undefined) entries.push(["待测时间偏移", shift + " fs"]);
+  if (options.edgeTolerance) entries.push(["边沿容差", options.edgeTolerance.earlyFs + " fs / " + options.edgeTolerance.lateFs + " fs"]);
+  if (options.ignoreX !== undefined) entries.push(["忽略 X", yesNo(options.ignoreX)]);
+  if (options.ignoreZ !== undefined) entries.push(["忽略 Z", yesNo(options.ignoreZ)]);
+  if (native) {
+    entries.push(["忽略毛刺", yesNo(settings.digitalSampling === "stable")]);
+    if (native.compareStrength !== undefined) entries.push(["忽略驱动强度", yesNo(!native.compareStrength)]);
+    if (native.maxErrors !== undefined) entries.push(["差异总数上限", native.maxErrors]);
+    if (native.maxErrorsPerSignal !== undefined) entries.push(["单信号差异上限", native.maxErrorsPerSignal]);
+    const language = (code: string) => code === "2" ? "Verilog" : "nCompare " + code;
+    if (native.referenceLanguage !== undefined) entries.push(["基准规则语言", language(native.referenceLanguage)]);
+    if (native.candidateLanguage !== undefined) entries.push(["待测规则语言", language(native.candidateLanguage)]);
+  }
   const nativeSettings = result.nativeReport?.pairSettings?.[item.pair]?.filter(Boolean);
   return {
     entries,
@@ -338,7 +355,10 @@ function resultPage(results: ComparisonResult[], nonce: string) {
       const filterReset = document.getElementById("filter-reset");
       const filterCount = document.getElementById("filter-count");
       const propertiesDialog = document.getElementById("properties-dialog");
+      const propertiesButton = actions.querySelector('[data-action="properties"]');
+      const selection = new Set();
       let selected;
+      let selectionAnchor;
       let visible = rows;
       let orderedRows = rows;
       const collapsed = new Set();
@@ -353,19 +373,45 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         navigation[0].disabled = navigation[1].disabled = !visible.length || current === 0;
         navigation[2].disabled = navigation[3].disabled = !visible.length || current === visible.length - 1;
       }
+      function markSelected(row, marked) {
+        if (marked) selection.add(row);
+        else selection.delete(row);
+        row.classList.toggle("selected", marked);
+        if (marked) row.setAttribute("aria-selected", "true");
+        else row.removeAttribute("aria-selected");
+      }
+      function updateSelection() {
+        actions.classList.toggle("no-selection", !selection.size);
+        propertiesButton.disabled = selection.size !== 1;
+        updateNavigation();
+      }
+      function rowAddress(row) {
+        return { index:Number(row.dataset.index), reportIndex:Number(row.dataset.report) };
+      }
       function select(row, action, scroll = false) {
         if (!row) return;
-        if (selected) {
-          selected.classList.remove("selected");
-          selected.removeAttribute("aria-selected");
-        }
-        selected = row;
-        row.classList.add("selected");
-        row.setAttribute("aria-selected", "true");
+        for (const previous of selection) markSelected(previous, false);
+        selected = selectionAnchor = row;
+        markSelected(row, true);
         if (scroll) row.scrollIntoView({block:"nearest"});
-        actions.classList.remove("no-selection");
-        updateNavigation();
-        if (action) host.postMessage({action, index:Number(row.dataset.index), reportIndex:Number(row.dataset.report)});
+        updateSelection();
+        if (action) host.postMessage({action, ...rowAddress(row)});
+      }
+      function extendSelection(row, event) {
+        if (event.shiftKey && selectionAnchor && !selectionAnchor.hidden) {
+          const start = visible.indexOf(selectionAnchor);
+          const end = visible.indexOf(row);
+          for (const previous of selection) markSelected(previous, false);
+          for (const entry of visible.slice(Math.min(start, end), Math.max(start, end) + 1))
+            markSelected(entry, true);
+          selected = row;
+        } else {
+          const alreadySelected = selection.has(row);
+          markSelected(row, !alreadySelected);
+          selected = alreadySelected ? [...selection].at(-1) : row;
+          selectionAnchor = selected;
+        }
+        updateSelection();
       }
       function refreshFilter() {
         const filter = quickFilter.value.toLowerCase().trim();
@@ -397,12 +443,9 @@ function resultPage(results: ComparisonResult[], nonce: string) {
           row.hidden = !displayed.has(row) || (byHierarchy && rowBranches.get(row).some(branch => collapsed.has(branch)));
           return !row.hidden;
         });
-        if (selected?.hidden) {
-          selected.classList.remove("selected");
-          selected.removeAttribute("aria-selected");
-          selected = undefined;
-          actions.classList.add("no-selection");
-        }
+        for (const entry of selection) if (entry.hidden) markSelected(entry, false);
+        if (selected?.hidden) selected = [...selection].at(-1);
+        if (selectionAnchor?.hidden) selectionAnchor = selected;
         if (filterCount) {
           filterCount.hidden = !filtering;
           filterCount.textContent = matches + " / " + rows.length + " 处差异匹配" +
@@ -413,7 +456,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
           check.hidden = advanced?.display === "filtered" && advanced.waveformPair !== "" &&
             check.dataset.report !== advanced.waveformPair;
         }
-        updateNavigation();
+        updateSelection();
       }
       quickFilter.oninput = refreshFilter;
       const compare = (left, right) => left < right ? -1 : left > right ? 1 : 0;
@@ -608,8 +651,14 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         if (button?.dataset.check !== undefined)
           host.postMessage({action: button.dataset.action, index: Number(button.dataset.check),
             reportIndex: Number(button.closest("li[data-report]").dataset.report)});
-        else if (button) select(row || selected || visible[0], button.dataset.action);
-        else if (row) select(row, sync?.checked ? "navigate" : undefined);
+        else if (button) {
+          if (!row && button.dataset.action === "jump" && selection.size > 1) {
+            host.postMessage({action:"jump", ...rowAddress(selected), selection:[...selection].map(rowAddress)});
+          } else select(row || selected || visible[0], button.dataset.action);
+        } else if (row) {
+          if (event.ctrlKey || event.metaKey || event.shiftKey) extendSelection(row, event);
+          else select(row, sync?.checked ? "navigate" : undefined);
+        }
       };
       document.ondblclick = (event) => {
         if (!sync?.checked && !event.target.closest("button"))
@@ -812,20 +861,18 @@ export function registerWaveComparison(
       if (report === result) sideViews[side] = viewer;
       return viewer;
     }
-    async function addDifferenceSignals(reports: ComparisonResult[]) {
+    async function addDifferenceSignals(targets: Iterable<readonly [ComparisonResult, ReadonlySet<number>]>) {
       let added = 0;
-      for (const report of reports) {
-        const { differences, pairs } = report;
-        if (!differences.length) continue;
+      for (const [report, mismatched] of targets) {
+        if (!mismatched.size) continue;
         if (report.reference.path === report.candidate.path)
           throw Error("Opening both comparison sides requires two distinct waveform files.");
         const left = await openPairViewer(report, 0);
         const right = await openPairViewer(report, 1);
         if (!left || !right) continue;
-        const mismatched = [...new Set(differences.map(item => item.pair))];
         await Promise.all([left, right].map(async (view, side) => {
           const key = side === 0 ? "reference" : "candidate";
-          const endpoints = [...new Set(mismatched.map(pair => pairs[pair][key]))];
+          const endpoints = [...new Set([...mismatched].map(pair => report.pairs[pair][key]))];
           const signals = new Set<string>();
           for (let start = 0; start < endpoints.length; start += 32) {
             controller.signal.throwIfAborted();
@@ -836,19 +883,17 @@ export function registerWaveComparison(
           view.panel.reveal(columns[side], true);
           await editWaveView(view, { action: "add", signals: [...signals] }, controller.signal);
         }));
-        added += mismatched.length;
+        added += mismatched.size;
       }
-      panel.reveal(code.ViewColumn.Three, true);
-      await panel.webview.postMessage({
-        message: "已添加报告中的 " + added + " 对差异信号" + (reports.some(report => report.truncated) ? "（报告已截断）" : ""),
-      });
+      return added;
     }
     const languageCache = new Map<ComparisonResult, Map<"reference" | "candidate",
       ReturnType<typeof runner.signalLanguages>>>();
     const messages = panel.webview.onDidReceiveMessage(
-      async function handleMessage({ action, index, from, to, scope, reportIndex, filterSide, language }: {
+      async function handleMessage({ action, index, from, to, scope, reportIndex, filterSide, language, selection }: {
         action: string; index: number; from?: string; to?: string; scope?: string; reportIndex?: number;
         filterSide?: "both" | "reference" | "candidate"; language?: string;
+        selection?: { index: number; reportIndex: number }[];
       }) {
         if (action === "stop-navigation") {
           pendingNavigation = undefined;
@@ -963,13 +1008,33 @@ export function registerWaveComparison(
         jumping = true;
         try {
           if (addAll) {
-            await addDifferenceSignals(reportIndex === undefined ? results : [requested]);
+            const reports = reportIndex === undefined ? results : [requested];
+            const added = await addDifferenceSignals(reports.map(report =>
+              [report, new Set(report.differences.map(item => item.pair))] as const));
+            panel.reveal(code.ViewColumn.Three, true);
+            await panel.webview.postMessage({
+              message: "已添加报告中的 " + added + " 对差异信号" +
+                (reports.some(report => report.truncated) ? "（报告已截断）" : ""),
+            });
             return;
           }
           if (result !== requested) {
             result = requested;
             sideViews.length = 0;
             activePair = undefined;
+          }
+          if (action === "jump" && Array.isArray(selection)) {
+            const targets = new Map<ComparisonResult, Set<number>>();
+            for (const address of selection) {
+              if (!Number.isSafeInteger(address?.reportIndex) || !Number.isSafeInteger(address.index)) continue;
+              const report = results[address.reportIndex];
+              const item = report?.differences[address.index];
+              if (!item) continue;
+              let pairs = targets.get(report);
+              if (!pairs) targets.set(report, pairs = new Set());
+              if (report !== requested || item.pair !== entry.pair) pairs.add(item.pair);
+            }
+            await addDifferenceSignals(targets);
           }
           const open = (side: 0 | 1) => openPairViewer(requested, side);
           if (check || action.startsWith("recorded-") || action.startsWith("source-") ||

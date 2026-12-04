@@ -20,6 +20,8 @@ export interface NCompareReportSummary {
   messages: { code: string; line?: number; text: string }[];
   pairTriggers: { clock: boolean; cycle: boolean; condition: boolean }[][];
   pairSettings?: string[][];
+  pairProperties?: (Pick<Options, "compareStrength" | "maxErrors" | "maxErrorsPerSignal" |
+    "referenceLanguage" | "candidateLanguage"> | undefined)[];
 }
 
 type Range = NonNullable<ComparisonResult["range"]>;
@@ -29,6 +31,11 @@ type Options = {
   ordered: boolean;
   compareX: boolean;
   compareZ: boolean;
+  compareStrength?: boolean;
+  maxErrors?: string;
+  maxErrorsPerSignal?: string;
+  referenceLanguage?: string;
+  candidateLanguage?: string;
   earlyFs: string;
   lateFs: string;
 };
@@ -165,6 +172,11 @@ function readSection(filename: string, lines: string[], operation: AbortSignal, 
           }
           options.set(fields[0], {
             offset, windows, ordered: fields[1] === "T", compareX: fields[5] === "T", compareZ: fields[6] === "T",
+            compareStrength: fields[2] === "T" ? true : fields[2] === "F" ? false : undefined,
+            maxErrors: /^\d+$/.test(fields[3] ?? "") ? fields[3] : undefined,
+            maxErrorsPerSignal: /^\d+$/.test(fields[4] ?? "") ? fields[4] : undefined,
+            referenceLanguage: fields[11 + count * 2],
+            candidateLanguage: fields[12 + count * 2],
             earlyFs: String(time(fields[8])), lateFs: String(time(fields[7])),
           });
           break;
@@ -268,6 +280,12 @@ function readSection(filename: string, lines: string[], operation: AbortSignal, 
     : [...options.values()];
   const reportWindows = applicableOptions.flatMap(option => option.windows);
   summary.pairSettings = settings;
+  summary.pairProperties = pairOptions.map(id => {
+    const option = options.get(id);
+    if (!option) return;
+    const { compareStrength, maxErrors, maxErrorsPerSignal, referenceLanguage, candidateLanguage } = option;
+    return { compareStrength, maxErrors, maxErrorsPerSignal, referenceLanguage, candidateLanguage };
+  });
   const ranges = (windows: Options["windows"], side: "reference" | "candidate") => {
     const bounds = windows.flatMap(window => window[side] ? [window[side]] : []);
     if (!bounds.length) return null;
