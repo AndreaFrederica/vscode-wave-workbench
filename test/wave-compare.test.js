@@ -203,6 +203,9 @@ test("nCompare reopens waveforms with fresh pairs and time bounds while keeping 
   ].join("\n"));
   const { sections, commands } = await compileNCompareRules(filename, operation());
   assert.deepEqual(sections.map(section => section.comparisonCount), [2, 1]);
+  assert.deepEqual(sections[0].rounds.map(({ project, comparisonCommand }) => [
+    project.pairs[0].reference, project.timeWindows[0].endFs, commands[comparisonCommand].line,
+  ]), [["tb.q", "10000000", 5], ["tb.r", "10000000", 7]]);
   assert.deepEqual(sections[0].project.groups.map(group => group.pairs[0].reference), ["tb.q", "tb.r"]);
   assert.deepEqual(sections[0].project.groups[0].timeWindows, [{ startFs: "1000000", endFs: "10000000" }]);
   assert.equal(sections[1].project.pairs[0].reference, "tb.q");

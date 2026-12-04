@@ -58,6 +58,8 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
   let compared = false;
   let comparisonCount = 0;
   let commandStart = 0;
+  let roundGroupStart = 0;
+  const rounds: { project: ComparisonProject; firstGroup: number; groupCount: number; comparisonCommand: number }[] = [];
   const sections: ReturnType<typeof finishSection>[] = [];
   let compareLine: number | undefined;
   let unpairedTriggers = false;
@@ -245,6 +247,8 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
           groups.length = pairCommands.length = ruleChecks.length = 0;
           compareLine = undefined;
           comparisonCount = 0;
+          rounds.length = 0;
+          roundGroupStart = 0;
           compared = unpairedTriggers = execution.nativeOnly = execution.mixedTriggers = false;
           applied = undefined;
           appliedSettings = undefined;
@@ -505,6 +509,11 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
         compareLine = line;
         compared = true;
         comparisonCount++;
+        const roundGroups = groups.slice(roundGroupStart);
+        if (roundGroups.length || ruleChecks.length)
+          rounds.push({ project: buildProject(roundGroups), firstGroup: roundGroupStart,
+            groupCount: roundGroups.length, comparisonCommand: commands.length });
+        roundGroupStart = groups.length;
         applied = undefined;
         appliedSettings = undefined;
         break;
@@ -512,25 +521,26 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
     return "TRUE";
   }
 
-  function finishSection() {
-    if (!compared || !waves.length) throw Error("Expected cmpOpenFsdb and cmpCompare.");
+  function buildProject(sourceGroups: ComparisonGroup[]) {
+    const checks = [...ruleChecks];
+    const selectedGroups = sourceGroups.map(group => ({ ...group }));
     const addBounds = (clock: NonNullable<typeof clockTriggers[number]>, side: 0 | 1) => {
       const { setupFs, holdFs, sampleFs } = clock;
-      ruleChecks.push({ durations: { setupFs, holdFs, sampleFs },
+      checks.push({ durations: { setupFs, holdFs, sampleFs },
         side: side === 0 ? "reference" : "candidate", line: compareLine });
     };
     const addCycleBounds = (cycle: ComparisonTrigger | undefined, side: number) => {
       if (!cycle || !("periodFs" in cycle)) return false;
       const period = BigInt(cycle.periodFs);
       if (period < 0n || BigInt(cycle.delayFs ?? "0") + BigInt(cycle.widthFs ?? "0") > period) {
-        ruleChecks.push({ error: "<-width or -delay> out of range.", line: compareLine });
+        checks.push({ error: "<-width or -delay> out of range.", line: compareLine });
         return true;
       }
       if (period > 0n)
-        ruleChecks.push({ periodFs: cycle.periodFs, side: side === 0 ? "reference" : "candidate", line: compareLine });
+        checks.push({ periodFs: cycle.periodFs, side: side === 0 ? "reference" : "candidate", line: compareLine });
       return false;
     };
-    for (const group of groups) {
+    for (const group of selectedGroups) {
       if (!group.trigger) continue;
       const { reference, candidate } = group.trigger;
       let invalidCycle = false;
@@ -549,19 +559,24 @@ export async function compileNCompareRules(filename: string, signal?: AbortSigna
     }
     const triggered = [0, 1].map(side => Boolean(clockTriggers[side] || cycleTriggers[side] || conditions[side]));
     if (unpairedTriggers || triggered[0] !== triggered[1])
-      ruleChecks.push({ error: "GOLDEN(SECONDARY) trigger must be setted if SECONDARY(GOLDEN) trigger has been setted.",
+      checks.push({ error: "GOLDEN(SECONDARY) trigger must be setted if SECONDARY(GOLDEN) trigger has been setted.",
         line: compareLine });
     const options = parseComparisonOptions({
-      ...(groups.length === 1 ? groups[0] : groups.length ? { groups } : { pairs: [] }),
+      ...(selectedGroups.length === 1 ? selectedGroups[0] : selectedGroups.length ? { groups: selectedGroups } : { pairs: [] }),
       nativeMaxErrors: appliedMaxErrors,
-      ncompareRuleChecks: [...ruleChecks],
+      ncompareRuleChecks: checks,
     });
-    const project: ComparisonProject = { ...options, reference: waves[0], candidate: waves[1],
-      ...(execution.nativeOnly && { ncompareRule: filename }) };
+    return { ...options, reference: waves[0], candidate: waves[1],
+      ...(execution.nativeOnly && { ncompareRule: filename }) } satisfies ComparisonProject;
+  }
+
+  function finishSection() {
+    if (!compared || !waves.length) throw Error("Expected cmpOpenFsdb and cmpCompare.");
+    const project = rounds.length === 1 ? rounds[0].project : buildProject(groups);
     return {
       project, commandStart, commands: commands.slice(commandStart),
       pairCommands: pairCommands.map(pair => ({ ...pair, index: pair.index - commandStart })),
-      mixedTriggers: execution.mixedTriggers, comparisonCount,
+      mixedTriggers: execution.mixedTriggers, comparisonCount, rounds: [...rounds],
     };
   }
 

@@ -507,98 +507,136 @@ export function createComparisonRunner(
     sectionIndex?: number): Promise<ComparisonResult> {
     try {
       const section = sectionIndex === undefined ? undefined : compilation?.sections[sectionIndex];
-      if (section && section.comparisonCount > 1) return result;
+      if (section && section.comparisonCount > 1 && compilation && bound.ncompareRule && sectionIndex !== undefined) {
+        const archived = reportInput ? (await runCompiledRule(bound.ncompareRule, compilation,
+          signal, undefined, undefined, sectionIndex))[0] : result;
+        if (!archived.complete) return result;
+        const verified = new Map<number, ComparisonResult["differences"][number] | undefined>();
+        let previous = new Map<string, number>();
+        for (const [position, { project, comparisonCommand }] of section.rounds.entries()) {
+          const replayed = position === section.rounds.length - 1 ? archived :
+            (await runNativeRuleCommands(compilation.commands.slice(0, comparisonCommand + 1),
+              bound.reference, signal, 10000, sectionIndex))[0];
+          if (!replayed.complete) return result;
+          const current = nativeSampleCounts(replayed);
+          const groups = project.groups ?? [project];
+          const supported = groups.some(group => group.condition && group.trigger) &&
+            groups.every(group => !group.condition || !group.trigger ||
+              zeroPeriodCondition(group) || declaredNCompareClockGate(group));
+          if (!supported) {
+            previous = current;
+            continue;
+          }
+          const added = new Set([...current].filter(([key, count]) => count === 1 && !previous.has(key)).map(([key]) => key));
+          previous = current;
+          const { ncompareRule: _native, ...options } = project;
+          const replay = await run({ ...options, reference: bound.reference, candidate: bound.candidate },
+            signal, undefined, "workbench");
+          const checked = await applyVerifiedSamples(result, replay, archived, signal, selected, true);
+          for (const [index, row] of checked.differences.entries()) {
+            if (row === result.differences[index] || !added.has(nativeSampleKey(result, result.differences[index]))) continue;
+            verified.set(index, verified.has(index) ? undefined : row);
+          }
+        }
+        const differences = result.differences.map((row, index) => verified.get(index) ?? row);
+        return { ...result, differences, firstDifference: differences[0] ?? null };
+      }
       const scoped = Boolean(compilation && compilation.sections.length > 1);
       const { ncompareRule, ...portable } = bound;
       if (scoped && (section?.mixedTriggers ||
           !(bound.groups ?? [bound]).every(group => zeroPeriodCondition(group) || declaredNCompareClockGate(group)))) return result;
       const replay = await run(scoped ? portable : bound, signal, undefined, "workbench");
-      if (replay.truncated || replay.ruleDiagnostics?.length || !replay.differences.length) return result;
-      const readers = createReaders(signal);
-      const aliases = await Promise.all((["reference", "candidate"] as const).map(async side => {
-        const names = new Set([...result.pairs, ...replay.pairs].map(pair => pair[side]));
-        const fullRanges = [...names].filter(name => {
-          const selection = comparisonSelection(name);
-          return selection.range && names.has(selection.name);
-        });
-        const aliases = new Map<string, string>();
-        if (!fullRanges.length) return aliases;
-        const { backend } = await readers.open(result[side].path);
-        for (const name of fullRanges) {
-          signal.throwIfAborted();
-          try {
-            const { width, slice } = await findComparisonSignal(backend, name);
-            if (slice && "offset" in slice && slice.offset === 0 && slice.width === width)
-              aliases.set(name, comparisonSelection(name).name);
-          } catch (error) {
-            signal.throwIfAborted();
-            log("Unable to resolve comparison endpoint " + name + ": " + String(error));
-          }
-        }
-        return aliases;
-      })).finally(() => readers.dispose());
-      const canonicalPair = (comparison: ComparisonResult, pair: number) => {
-        const { reference, candidate } = comparison.pairs[pair];
-        return [aliases[0].get(reference) ?? reference, aliases[1].get(candidate) ?? candidate];
-      };
-      const identity = (comparison: ComparisonResult, row: ComparisonResult["differences"][number]) => JSON.stringify([
-        ...canonicalPair(comparison, row.pair),
-        row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
-        row.referenceValue, row.candidateValue,
-      ]);
-      const nativeIdentity = (comparison: ComparisonResult, row: ComparisonResult["differences"][number]) => JSON.stringify([
-        comparison.pairs[row.pair], identity(comparison, row), row.nativeCode, comparison.nativeReport?.pairSettings?.[row.pair],
-      ]);
       const replayedReport = !reportInput ? result : scoped && compilation && ncompareRule
         ? (await runCompiledRule(ncompareRule, compilation, signal, undefined, undefined, sectionIndex))[0]
         : await run(bound, signal);
-      if (!replayedReport.nativeReport || !replayedReport.complete) return result;
-      const verified = new Map<string, number | undefined>();
-      for (const row of replayedReport.differences) {
-        const key = nativeIdentity(replayedReport, row);
-        verified.set(key, verified.has(key) ? undefined : row.pair);
-      }
-      const reportOccurrences = new Map<string, number>();
-      for (const row of result.differences) {
-        if (row.nativeCode !== 510 || !nativeReportNeedsSample(result, row.pair)) continue;
-        const key = identity(result, row);
-        reportOccurrences.set(key, (reportOccurrences.get(key) ?? 0) + 1);
-      }
-      const rows = new Map<string, ComparisonResult["differences"][number] | undefined>();
-      for (const row of replay.differences) {
-        const { condition, trigger } = comparisonSettingsFor(replay, row.pair).options;
-        if (!condition || !trigger) continue;
-        const key = identity(replay, row);
-        rows.set(key, rows.has(key) ? undefined : row);
-      }
-      const checkedPairs = new Map<string, boolean>();
-      const differences = result.differences.map((row, index) => {
-        if ((selected !== undefined && index !== selected) || !needsNativeSample(result, row)) return row;
-        const key = identity(result, row);
-        const verifiedPair = verified.get(nativeIdentity(result, row));
-        if (reportOccurrences.get(key) !== 1 || verifiedPair === undefined) return row;
-        const sample = rows.get(key);
-        if (!sample || sample.candidateSampleFs === undefined || sample.referenceSampleFs === undefined) return row;
-        if (!replay.complete || declaredNCompareClockGate(comparisonSettingsFor(replay, sample.pair).options)) {
-          const pairKey = `${row.pair}/${verifiedPair}/${sample.pair}`;
-          if (!checkedPairs.has(pairKey)) checkedPairs.set(pairKey, canVerifyReplayPair(replay, sample.pair) &&
-            sameFanInRecords(result, pair => pair === row.pair, replay, sample.pair) &&
-            (!reportInput || sameFanInRecords(replayedReport, pair => pair === verifiedPair, replay, sample.pair)));
-          if (!checkedPairs.get(pairKey)) return row;
-        }
-        return withNativeSample(row, sample);
-      });
-      const nativeSampleReplay = !replay.complete ? {
-        issues: replay.issues.map(({ pair, ...issue }) => ({ ...issue, pair: replay.pairs[pair] })),
-        mappingIssues: replay.mappingIssues, omittedMappingIssues: replay.omittedMappingIssues,
-        clockGap: replay.alignment.clockGap,
-      } : undefined;
-      return { ...result, differences, firstDifference: differences[0] ?? null, nativeSampleReplay };
+      return await applyVerifiedSamples(result, replay, replayedReport, signal, selected);
     } catch (error) {
       signal.throwIfAborted();
       log("Unable to verify samples with the original comparison rule: " + String(error));
       return result;
     }
+  }
+
+  async function applyVerifiedSamples(result: ComparisonResult, replay: ComparisonResult, replayedReport: ComparisonResult,
+    signal: AbortSignal, selected?: number, strict = false): Promise<ComparisonResult> {
+    if (replay.truncated || replay.ruleDiagnostics?.length || !replay.differences.length) return result;
+    const readers = createReaders(signal);
+    const aliases = await Promise.all((["reference", "candidate"] as const).map(async side => {
+      const names = new Set([...result.pairs, ...replay.pairs].map(pair => pair[side]));
+      const fullRanges = [...names].filter(name => {
+        const selection = comparisonSelection(name);
+        return selection.range && names.has(selection.name);
+      });
+      const aliases = new Map<string, string>();
+      if (!fullRanges.length) return aliases;
+      const { backend } = await readers.open(result[side].path);
+      for (const name of fullRanges) {
+        signal.throwIfAborted();
+        try {
+          const { width, slice } = await findComparisonSignal(backend, name);
+          if (slice && "offset" in slice && slice.offset === 0 && slice.width === width)
+            aliases.set(name, comparisonSelection(name).name);
+        } catch (error) {
+          signal.throwIfAborted();
+          log("Unable to resolve comparison endpoint " + name + ": " + String(error));
+        }
+      }
+      return aliases;
+    })).finally(() => readers.dispose());
+    const canonicalPair = (comparison: ComparisonResult, pair: number) => {
+      const { reference, candidate } = comparison.pairs[pair];
+      return [aliases[0].get(reference) ?? reference, aliases[1].get(candidate) ?? candidate];
+    };
+    const identity = (comparison: ComparisonResult, row: ComparisonResult["differences"][number]) => JSON.stringify([
+      ...canonicalPair(comparison, row.pair),
+      row.startFs, row.endFsExclusive, row.candidateStartFs, row.candidateEndFsExclusive,
+      row.referenceValue, row.candidateValue,
+    ]);
+    const nativeIdentity = (comparison: ComparisonResult, row: ComparisonResult["differences"][number]) => JSON.stringify([
+      comparison.pairs[row.pair], identity(comparison, row), row.nativeCode, comparison.nativeReport?.pairSettings?.[row.pair],
+    ]);
+    if (!replayedReport.nativeReport || !replayedReport.complete) return result;
+    const verified = new Map<string, number | undefined>();
+    for (const row of replayedReport.differences) {
+      const key = nativeIdentity(replayedReport, row);
+      verified.set(key, verified.has(key) ? undefined : row.pair);
+    }
+    const reportOccurrences = new Map<string, number>();
+    for (const row of result.differences) {
+      if (row.nativeCode !== 510 || !nativeReportNeedsSample(result, row.pair)) continue;
+      const key = identity(result, row);
+      reportOccurrences.set(key, (reportOccurrences.get(key) ?? 0) + 1);
+    }
+    const rows = new Map<string, ComparisonResult["differences"][number] | undefined>();
+    for (const row of replay.differences) {
+      const { condition, trigger } = comparisonSettingsFor(replay, row.pair).options;
+      if (!condition || !trigger) continue;
+      const key = identity(replay, row);
+      rows.set(key, rows.has(key) ? undefined : row);
+    }
+    const checkedPairs = new Map<string, boolean>();
+    const differences = result.differences.map((row, index) => {
+      if ((selected !== undefined && index !== selected) || !needsNativeSample(result, row)) return row;
+      const key = identity(result, row);
+      const verifiedPair = verified.get(nativeIdentity(result, row));
+      if (reportOccurrences.get(key) !== 1 || verifiedPair === undefined) return row;
+      const sample = rows.get(key);
+      if (!sample || sample.candidateSampleFs === undefined || sample.referenceSampleFs === undefined) return row;
+      if (strict || !replay.complete || declaredNCompareClockGate(comparisonSettingsFor(replay, sample.pair).options)) {
+        const pairKey = `${row.pair}/${verifiedPair}/${sample.pair}`;
+        if (!checkedPairs.has(pairKey)) checkedPairs.set(pairKey, canVerifyReplayPair(replay, sample.pair) &&
+          sameFanInRecords(result, pair => pair === row.pair, replay, sample.pair) &&
+          (replayedReport === result || sameFanInRecords(replayedReport, pair => pair === verifiedPair, replay, sample.pair)));
+        if (!checkedPairs.get(pairKey)) return row;
+      }
+      return withNativeSample(row, sample);
+    });
+    const nativeSampleReplay = !replay.complete ? {
+      issues: replay.issues.map(({ pair, ...issue }) => ({ ...issue, pair: replay.pairs[pair] })),
+      mappingIssues: replay.mappingIssues, omittedMappingIssues: replay.omittedMappingIssues,
+      clockGap: replay.alignment.clockGap,
+    } : undefined;
+    return { ...result, differences, firstDifference: differences[0] ?? null, nativeSampleReplay };
   }
 
   async function inspectNativeOutOfWindowValues(result: ComparisonResult, signal: AbortSignal) {
@@ -697,6 +735,8 @@ export function createComparisonRunner(
     };
     await Promise.all([verify(project.reference, "reference"), verify(project.candidate, "candidate")]);
     if (original.ncompareRule) {
+      if (compiled.comparisonCount > 1 && (nativeSampleCounts(report).get(nativeSampleKey(report, seed)) ?? 0) > 1)
+        throw Error("Identical native rows do not identify a unique comparison round.");
       const earlierSections = commands.slice(0, compiled.commandStart);
       const runProbe = async (probe: typeof commands, signal: AbortSignal) =>
         (await runNativeRuleCommands(probe, report.reference.path, signal, 10000, sectionIndex))[0];
@@ -726,12 +766,19 @@ export function createComparisonRunner(
           row.referenceValue === seed.referenceValue && row.candidateValue === seed.candidateValue &&
           sameSettings(replay, row.pair);
       });
+      const inheritedSeed = new Map<number, boolean>();
       // Try the declaration alone, then keep its preceding pairs if the
       // native trigger cursor requires the original comparison order.
       for (const keepPreviousPairs of [false, true]) {
         for (const selection of declarations) {
           const preceding = compiled.commands.slice(0, selection.index);
           const block = preceding.findLastIndex(row => row.command === "cmpCompare") + 1;
+          if (block && !inheritedSeed.has(block)) {
+            const earlier = await runProbe([...earlierSections, ...preceding.slice(0, block)], operation);
+            if (!earlier.complete) throw Error("The earlier comparison rounds did not replay completely.");
+            inheritedSeed.set(block, reproduces(earlier));
+          }
+          if (inheritedSeed.get(block)) continue;
           const current = preceding.slice(block);
           if (keepPreviousPairs && !current.some(row => row.command === "cmpSetSignalPair")) continue;
           const prefix = [...earlierSections, ...preceding.slice(0, block),
@@ -858,20 +905,23 @@ export function createComparisonRunner(
             const replay = probe.commands
               ? await withNCompareRuleFile(probe.commands, signal, filename => compileNCompareRule(filename, signal, sectionIndex))
               : compiled;
-            if (replay.comparisonCount > 1) return { reason: "nativeSamplingPlanUnavailable" } as const;
-            const { project, mixedTriggers } = replay;
             // Replay the entire rule for its trigger context, then measure only
             // the settings group containing the selected or appended declaration.
             const targetGroup = probe.commands ? replay.pairCommands.at(-1)?.group : selected.group;
+            const round = targetGroup === undefined ? undefined : replay.rounds.find(({ firstGroup, groupCount }) =>
+              targetGroup >= firstGroup && targetGroup < firstGroup + groupCount);
+            if (!round || targetGroup === undefined) return { reason: "nativeSamplingPlanUnavailable" } as const;
+            const { project } = round;
+            const groupIndex = targetGroup - round.firstGroup;
             const settings = project.groups ?? [project];
-            const target = targetGroup === undefined ? undefined : settings[targetGroup];
-            if (mixedTriggers || targetGroup === undefined || !target?.trigger || !target.condition) {
+            const target = settings[groupIndex];
+            if (replay.mixedTriggers || !target?.trigger || !target.condition) {
               return { reason: "nativeSamplingPlanUnavailable" } as const;
             }
             const measurements: ComparisonMeasurements | undefined = bounds && { samples: new Map(), ...bounds };
             const portable = await compareWaveforms(sources.reference, sources.candidate, project, signal, 10000, measurements);
             const names = pairs[pair];
-            const group = portable.groups?.[targetGroup];
+            const group = portable.groups?.[groupIndex];
             const firstPair = group?.firstPair ?? 0;
             const pairCount = group?.pairCount ?? (project.groups ? 0 : portable.pairs.length);
             const targets = portable.pairs.slice(firstPair, firstPair + pairCount).flatMap((row, index) =>
@@ -1028,6 +1078,19 @@ function nativeDifferenceKey(row: ComparisonResult["differences"][number], refer
   candidateEnd = row.candidateEndFsExclusive) {
   return JSON.stringify([row.nativeCode ?? 510, row.startFs, referenceEnd, row.candidateStartFs, candidateEnd,
     row.referenceValue, row.candidateValue]);
+}
+
+function nativeSampleKey(result: ComparisonResult, row: ComparisonResult["differences"][number]) {
+  return JSON.stringify([result.pairs[row.pair], nativeDifferenceKey(row), result.nativeReport?.pairSettings?.[row.pair]]);
+}
+
+function nativeSampleCounts(result: ComparisonResult) {
+  const counts = new Map<string, number>();
+  for (const row of result.differences) {
+    const key = nativeSampleKey(result, row);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
 }
 
 function withNativeSample(row: ComparisonResult["differences"][number], sample: ComparisonResult["differences"][number]) {
