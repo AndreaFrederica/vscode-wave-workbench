@@ -384,6 +384,7 @@ export interface BackendProtocol {
       finalized: boolean;
       transactions: {
         id: string;
+        segment?: { index: number; path: string; nativeId: string };
         stream: string;
         label: string;
         category: string;

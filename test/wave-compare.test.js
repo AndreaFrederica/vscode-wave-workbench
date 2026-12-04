@@ -6249,6 +6249,44 @@ test("virtual FSDB assertion indexes follow member replacement and reject missin
   assert.equal(calls, 2);
 });
 
+test("virtual FSDB transactions preserve segment-qualified IDs, relations and page boundaries", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-segmented-txn-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "capture.vf");
+  await writeFile(filename, "@FSDB rc file Version 1.0\n[VRTL_FILE_HEADER]\nVersion = 1\n" +
+    "[VRTL_FILE_SOURCE]\nFileType = switch\nFile1 = first.fsdb\nFile2 = second.fsdb\n");
+  await Promise.all(["first.fsdb", "second.fsdb"].map(name => writeFile(path.join(directory, name), "segment")));
+  const stream = "dut.requests";
+  const backend = () => ({
+    request: async (_method, { path: source, transactionQuery: query, limit }) => {
+      const first = source.endsWith("first.fsdb");
+      const reply = { scale: first ? "1ns" : "1ps", visited: 0, unreadable: 0, truncated: false,
+        finalized: true, streams: [stream], transactions: [], relations: [] };
+      if (query.streamsOnly) return reply;
+      const start = first ? 10 : 100_000;
+      const rows = ["0", "2"].map((id, index) => ({ id, stream, label: "request", category: "transaction",
+        start: String(start + index), end: String(start + index + 1), attributes: [] }));
+      const matched = query.ids ? rows.filter(row => query.ids.includes(row.id)) : rows.slice(query.offset ?? 0);
+      return { ...reply, transactions: matched.slice(0, limit), truncated: matched.length > limit,
+        idBatchApplied: query.ids !== undefined, offset: query.offset,
+        relations: [{ name: "parent-child", master: "0", slave: "2" }] };
+    },
+    dispose() {},
+  });
+  const read = (transactionQuery, limit) => readVerificationEvents(filename, {
+    kind: "transaction", backend, transactionQuery, limit,
+  }, operation());
+  const listing = await read({});
+  assert.deepEqual(listing.events.map(row => row.nativeTransaction.id), ["1:0", "1:2", "2:0", "2:2"]);
+  assert.deepEqual(listing.relations.map(({ master, slave }) => [master, slave]), [["1:0", "1:2"], ["2:0", "2:2"]]);
+  const page = await read({ start: "0", end: "200000", offset: 1 }, 2);
+  assert.deepEqual(page.events.map(row => row.nativeTransaction.id), ["1:2", "2:0"]);
+  assert.equal(page.truncated, true);
+  const lookup = await read({ ids: ["1:0", "2:0", "2:999"] });
+  assert.deepEqual(lookup.events.map(row => [row.nativeTransaction.id, row.nativeTime.start]), [["1:0", "10000"], ["2:0", "100000"]]);
+  assert.deepEqual(lookup.missingTransactionIds, ["2:999"]);
+});
+
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {
   const operations = parseVerdiAssertionOperations([
     "check/*0*/: assert property(p/*0*//*5*/);",

@@ -14,6 +14,7 @@ import { readAssertionWindow, type AssertionWindow } from "./verification-assert
 import type { LogWindow } from "./verification-log-index";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
 import { inspectFsdbRecording, isFsdb } from "./fsdb-recording";
+import { readSegmentedTransactions, type TransactionSegment } from "./verification-segmented-transactions";
 import { parseUvmFactorySnapshot, recordedUvmSequence, uvmHistoryStream,
   type RecordedUvmSequence, type UvmFactorySnapshot, type UvmHistoryStream } from "./verification-uvm-history";
 
@@ -622,6 +623,7 @@ async function readFsdbVerification(
     records?: readonly number[], indexOptions?: { buildIndex?: boolean; index?: unknown; streamsOnly?: boolean },
     window: BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"] = assertionWindow,
     input = filename,
+    transactionOverride?: BackendProtocol["fsdbTransactions"]["args"]["transactionQuery"],
   ) => {
     operation.throwIfAborted();
     const backend = retainedBackend ?? createBackend(input);
@@ -637,14 +639,14 @@ async function readFsdbVerification(
         ...(method === "fsdbAssertions" && assertionQuery && { assertionQuery }),
         ...(method === "fsdbAssertions" && window && { assertionWindow: window }),
         ...(method === "fsdbTransactions" &&
-          (transactionQuery || indexOptions) && {
-            transactionQuery: indexOptions?.streamsOnly ? { streamsOnly: true } : {
+          (transactionOverride || transactionQuery || indexOptions) && {
+            transactionQuery: transactionOverride ?? (indexOptions?.streamsOnly ? { streamsOnly: true } : {
               ...transactionQuery,
               ...indexOptions,
               ...(options.scale && {
                 scaleFs: String(femtosecondsPerTick(options.scale)),
               }),
-            },
+            }),
           }),
       });
     } finally {
@@ -652,13 +654,14 @@ async function readFsdbVerification(
       if (!retainedBackend) dispose();
     }
   };
+  let transactionSegments: TransactionSegment[] | undefined;
   const readTransactions = async () => {
     let input = filename;
     if (recording && recording.segments.length > 1) {
       // NPI can repeat one member's transactions and omit another's under the virtual handle.
-      let source: string | undefined;
+      const sources: TransactionSegment[] = [];
       let empty: BackendProtocol["fsdbTransactions"]["result"] | undefined;
-      for (const segment of recording.segments) {
+      for (const [index, segment] of recording.segments.entries()) {
         const catalog = await query("fsdbTransactions", undefined, undefined, 1, undefined,
           { streamsOnly: true }, undefined, segment);
         if (catalog.unreadable || catalog.truncated)
@@ -667,14 +670,21 @@ async function readFsdbVerification(
           if (!empty || catalog.finalized === false) empty = catalog;
           continue;
         }
-        if (source) throw Error("The virtual FSDB has transactions in multiple segments. Open a physical FSDB segment for transaction analysis.");
-        source = segment;
+        sources.push({ index: index + 1, path: segment, catalog });
       }
-      if (!source) {
+      if (!sources.length) {
         if (transactionQuery?.stream) throw Error("FSDB transaction stream not found: " + transactionQuery.stream);
         return empty!;
       }
-      input = source;
+      if (sources.length > 1) {
+        transactionSegments = sources;
+        return readSegmentedTransactions(sources, {
+          ...transactionQuery,
+          ...(options.scale && { scaleFs: String(femtosecondsPerTick(options.scale)) }),
+        }, options.limit, (path, localQuery, limit) =>
+          query("fsdbTransactions", undefined, undefined, limit, undefined, undefined, undefined, path, localQuery));
+      }
+      input = sources[0].path;
     }
     const read = (indexOptions?: { buildIndex: boolean; index?: unknown }) =>
       query("fsdbTransactions", undefined, undefined, options.limit, undefined, indexOptions, undefined, input);
@@ -830,18 +840,27 @@ async function readFsdbVerification(
       : undefined,
   ]);
   let recordingRange: { startFs: string; endFs: string } | undefined;
+  let transactionRanges: NonNullable<typeof recordingRange>[] | undefined;
   if (options.captureFsdbRange === true || (recording?.segmented && options.captureFsdbRange === "segmented")) {
-    const backend = createBackend(filename);
-    const dispose = () => backend.dispose();
-    operation.addEventListener("abort", dispose, { once: true });
-    try {
+    const readRange = async (path: string) => {
       operation.throwIfAborted();
-      const metadata = await backend.request("open", { path: filename });
-      const tickFs = scaleFor(metadata.scale);
-      recordingRange = { startFs: String(BigInt(metadata.start) * tickFs), endFs: String(BigInt(metadata.end) * tickFs) };
-    } finally {
-      operation.removeEventListener("abort", dispose);
-      dispose();
+      const backend = createBackend(path);
+      const dispose = () => backend.dispose();
+      operation.addEventListener("abort", dispose, { once: true });
+      try {
+        const metadata = await backend.request("open", { path });
+        const tickFs = scaleFor(metadata.scale);
+        return { startFs: String(BigInt(metadata.start) * tickFs), endFs: String(BigInt(metadata.end) * tickFs) };
+      } finally {
+        operation.removeEventListener("abort", dispose);
+        dispose();
+      }
+    };
+    if (transactionSegments) {
+      transactionRanges = [];
+      for (const segment of transactionSegments) transactionRanges.push(await readRange(segment.path));
+    } else {
+      recordingRange = await readRange(filename);
     }
   }
   operation.throwIfAborted();
@@ -853,6 +872,7 @@ async function readFsdbVerification(
         transactions.transactions[0]?.id !== transactionQuery.id))
     throw Error("The FSDB reader did not return the requested transaction ID.");
   const sourceScale = scaleFor(assertions?.scale ?? transactions?.scale ?? options.scale ?? "1fs");
+  const transactionScale = transactions ? scaleFor(transactions.scale) : sourceScale;
   const events = assertions?.events ?? [];
   for (const { start, end, ...entry } of transactions?.transactions ?? []) {
     const uvmHistory = uvmHistoryStream(entry.stream);
@@ -885,7 +905,7 @@ async function readFsdbVerification(
       path: entry.stream,
       message: entry.label,
       attributes,
-      ...timing(start, end ?? undefined, sourceScale),
+      ...timing(start, end ?? undefined, transactionScale),
       nativeTransaction: entry,
       ...(uvmHistory && { uvmHistory }),
       ...(uvmSequence && { uvmSequence }),
@@ -947,6 +967,7 @@ async function readFsdbVerification(
       missingEndpoints,
       ...(recording?.segmented && { recordingIdentity: identity }),
       ...(recordingRange && { recordingRange }),
+      ...(transactionRanges && { transactionRanges }),
       ...(transactions && { visitedTransactions: transactions.visited }),
       ...(transactions?.indexUsed && { transactionIndexUsed: true }),
       ...(assertions?.queryApplied && { assertionQuery, visitedAssertions: assertions.visited }),

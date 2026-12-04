@@ -326,6 +326,9 @@ async function readStream(
       failedLookup.size + " related transaction IDs could not be read.",
     );
   const range = recording.coverage && "recordingRange" in recording.coverage ? recording.coverage.recordingRange : undefined;
+  const transactionRanges = recording.coverage && "transactionRanges" in recording.coverage
+    ? recording.coverage.transactionRanges : undefined;
+  const ranges = transactionRanges ?? (range ? [range] : undefined);
   let recordingEndFs = range && compareRecordedEnd && recording.coverage?.finalized ? BigInt(range.endFs) : undefined;
   if (recordingEndFs === undefined && identity && compareRecordedEnd && recording.coverage?.finalized &&
       transactions.some(record => record.end === null)) {
@@ -353,7 +356,7 @@ async function readStream(
     truncated: warnings.length > 0,
     scale: recording.coverage!.scaleFs + "fs",
     recordingEndFs,
-    range,
+    ranges,
     recordingIdentity: snapshot?.segmented ? identity : undefined,
   };
 }
@@ -456,16 +459,16 @@ export async function compareFsdbTransactions(
     ),
   ]);
   const offset = BigInt(String(args.candidateOffsetFs ?? "0"));
+  const covers = (side: typeof left, start: bigint, end: bigint) =>
+    !side.ranges || side.ranges.some(range => start >= BigInt(range.startFs) && end <= BigInt(range.endFs));
   const retained = (side: typeof left, peer: typeof left, shift: bigint) => {
-    if (!peer.range) return { side, outside: [] };
-    const first = BigInt(peer.range.startFs) + shift;
-    const last = BigInt(peer.range.endFs) + shift;
+    if (!peer.ranges) return { side, outside: [] };
     const tickFs = femtosecondsPerTick(side.scale);
     const transactions: typeof side.transactions = [], outside: typeof side.transactions = [];
     for (const record of side.transactions) {
       const start = BigInt(record.start) * tickFs;
-      const end = record.end === null ? null : BigInt(record.end) * tickFs;
-      (start < first || start > last || (end !== null && end > last) ? outside : transactions).push(record);
+      const end = record.end === null ? start : BigInt(record.end) * tickFs;
+      (covers(peer, start - shift, end - shift) ? transactions : outside).push(record);
     }
     return { side: { ...side, transactions }, outside };
   };
@@ -548,10 +551,9 @@ export async function compareFsdbTransactions(
   }
   const outside = referenceRetained.outside.length > 0 || candidateRetained.outside.length > 0;
   const explicitOutside = (selected: Selection, side: typeof left) => {
-    if (!side.range || selected.start === undefined || selected.end === undefined) return false;
+    if (!side.ranges || selected.start === undefined || selected.end === undefined) return false;
     const tickFs = femtosecondsPerTick(selected.scale ?? side.scale);
-    return BigInt(selected.start) * tickFs < BigInt(side.range.startFs) ||
-      (BigInt(selected.end) - 1n) * tickFs > BigInt(side.range.endFs);
+    return !covers(side, BigInt(selected.start) * tickFs, (BigInt(selected.end) - 1n) * tickFs);
   };
   const referenceOutside = explicitOutside(reference, left) || referenceRetained.outside.length > 0;
   const candidateOutside = explicitOutside(candidate, right) || candidateRetained.outside.length > 0;

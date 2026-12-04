@@ -795,7 +795,7 @@ export function registerWaveCommands(
             if (row.nativeTransaction) byId.set(row.nativeTransaction.id, row);
         }
       } else if (choice.navigator) {
-        await openTransactionRelations(viewer, recording.filename, id);
+        await openTransactionRelations(viewer, recording.filename, id, recordingIdentity);
         return;
       } else if (choice.addSequence && addToWaveform) {
         await addToWaveform([current]);
@@ -1083,7 +1083,7 @@ export function registerWaveCommands(
     }
   }
 
-  async function openTransactionRelations(viewer: Viewer, file: string, id: string) {
+  async function openTransactionRelations(viewer: Viewer, file: string, id: string, identity?: string) {
     await showTransactionRelations(vscode, file, id, viewer.meta.scale, createVerificationBackend,
       async (event, boundary) => {
         const tick = boundary === "start" ? event.tick : event.endTick;
@@ -1093,7 +1093,7 @@ export function registerWaveCommands(
         viewer.panel.reveal(viewer.panel.viewColumn, true);
         await editWaveView(viewer, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(30000));
       }, error => report(error instanceof Error ? error : Error(String(error))), transactionSelections,
-      (event, className) => openRecordedClass(viewer, file, event, { className }));
+      (event, className) => openRecordedClass(viewer, file, event, { className }), identity);
   }
 
   const transactionMarkOwners = new WeakMap<Viewer, symbol>();
@@ -3881,11 +3881,11 @@ export function registerWaveCommands(
             render();
           }
           if (action === "select") return;
-          const viewer = await openWaveform(result[side].path);
+          const viewer = await openWaveform(transaction.native.segment?.path ?? result[side].path);
           if (!viewer) return;
           await assertFsdbRecordingIdentity(result[side].path, identity);
           if (action === "relations") {
-            await openTransactionRelations(viewer, result[side].path, transaction.native.id);
+            await openTransactionRelations(viewer, result[side].path, transaction.native.id, identity);
             return;
           }
           const scale = femtosecondsPerTick(viewer.meta.scale);

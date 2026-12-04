@@ -8,6 +8,7 @@ import { waveformHash } from "./rtl-execution";
 import type { VerificationEvent } from "./verification-events";
 import { parseWaveTick } from "./shared/wave-tick";
 import { femtosecondsPerTick } from "./wave-time";
+import { validTransactionId } from "./verification-segmented-transactions";
 import type {
   TransactionHierarchyMode, TransactionRowMode, TransactionScope, TransactionTrackColor, TransactionTrackConditions, TransactionTrackLayout,
   TransactionTrackRef, TransactionTrackText,
@@ -2341,9 +2342,9 @@ export function showTransactionTimeline(
       if (search.mode === "id" || search.mode === "start") {
         let id: string | undefined;
         if (search.mode === "id") {
-          if (!/^\d{1,19}$/.test(query) || BigInt(query) >= (1n << 63n))
-            throw Error("Enter a nonnegative decimal recording ID within the signed 64-bit range.");
-          id = String(BigInt(query));
+          const candidate = /^\d{1,19}$/.test(query) ? String(BigInt(query)) : query;
+          if (!validTransactionId(candidate)) throw Error("Enter a decimal or segment-qualified transaction ID.");
+          id = candidate;
         } else {
           const tick = parseWaveTick(query);
           if (!clock || tick === undefined) throw Error("Enter a whole waveform tick.");

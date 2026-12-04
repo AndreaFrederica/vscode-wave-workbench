@@ -2,7 +2,7 @@
 
 import { randomBytes } from "node:crypto";
 import type * as vscode from "vscode";
-import { stat } from "node:fs/promises";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording } from "./fsdb-recording";
 import { dirname, extname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
@@ -216,10 +216,13 @@ export async function showTransactionRelations(
   report: (error: unknown) => void,
   selections: TransactionSelectionChannel,
   openClass?: (event: VerificationEvent, className: string) => Promise<void>,
+  expectedIdentity?: string,
 ) {
   const origin = Symbol();
   const recording = transactionRecording(file);
-  const snapshot = await stat(file, { bigint: true });
+  const identity = (await inspectFsdbRecording(file))?.identity;
+  if (expectedIdentity !== undefined && identity !== expectedIdentity)
+    throw Error("The FSDB changed. Reopen the relationship navigator to read the new recording.");
   const records = new Map<string, Transaction>();
   const edges = new Map<string, Link[]>();
   const unavailable = new Set<string>();
@@ -232,6 +235,7 @@ export async function showTransactionRelations(
         backend,
         scale,
         kind: "transaction",
+        recordingIdentity: identity,
         limit: ids.length,
         transactionQuery: ids.length === 1 ? { id: ids[0] } : { ids },
       },
@@ -259,18 +263,8 @@ export async function showTransactionRelations(
         for (const id of batch) await load([id], operation);
         continue;
       }
-      const latest = await stat(file, { bigint: true });
+      await assertFsdbRecordingIdentity(file, identity);
       operation.throwIfAborted();
-      if (
-        latest.ino !== snapshot.ino ||
-        latest.dev !== snapshot.dev ||
-        latest.size !== snapshot.size ||
-        latest.mtimeNs !== snapshot.mtimeNs ||
-        latest.ctimeNs !== snapshot.ctimeNs
-      )
-        throw Error(
-          "The FSDB changed. Reopen the relationship navigator to read the new recording.",
-        );
       const links = transactionLinkIndex("relations" in result ? result.relations ?? [] : []);
       for (const event of result.events) {
         if (!event.nativeTransaction) continue;
