@@ -164,9 +164,9 @@ test("VCS source inventory combines language-specific debug lists and preserves 
   await fs.mkdir(debug, { recursive: true });
   await fs.writeFile(path.join(database, "vcs_rebuild"), "rebuild\n");
   await Promise.all([
-    fs.writeFile(path.join(debug, "src_files_verilog"), "rtl/top.sv\nrtl/shared.svh\n"),
-    fs.writeFile(path.join(debug, "src_files_vhdl"), "rtl/pkg.vhd\nrtl/shared.svh\n"),
-    fs.writeFile(path.join(debug, "src_files_c"), "dpi/wave.c\ndpi/wave.h\n"),
+    fs.writeFile(path.join(debug, "src_files_verilog"), "  rtl/top.sv  \n\nrtl/shared.svh\n"),
+    fs.writeFile(path.join(debug, "src_files_vhdl"), "rtl/pkg.vhd\n  rtl/shared.svh\n\n"),
+    fs.writeFile(path.join(debug, "src_files_c"), "dpi/wave.c\n dpi/wave.h \n"),
   ]);
   const inventory = await readVcsSourceInventory(path.join(database, "vcs_rebuild"), root);
   assert.equal(inventory.inputs.length, 3);

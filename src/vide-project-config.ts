@@ -253,8 +253,10 @@ export async function readVcsSourceInventory(
     ...(await readVcsMetadata(path.join(directory, name))),
   })));
   const inputs = metadata.filter(entry => entry.text !== undefined && entry.fingerprint !== null);
-  const sourceLists = inputs.map(entry => entry.text!.trimEnd().split(/\r?\n/));
-  const sources = sourceLists.flat();
+  const sourceLists = inputs.map(entry => entry.text!.split(/\r?\n/));
+  const sources = sourceLists.flatMap(lines =>
+    lines.map(source => source.trim()).filter(Boolean),
+  );
   return {
     input: inputs[0] && { path: inputs[0].path, fingerprint: inputs[0].fingerprint },
     inputs: inputs.map(({ path: filename, fingerprint }) => ({ path: filename, fingerprint })),
