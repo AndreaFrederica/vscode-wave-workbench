@@ -7459,9 +7459,13 @@ async function* planWaveformGroup(
         if ((leftStayedClosed || rightStayedClosed) && conditions[1][0].end === close) {
           const side = leftStayedClosed ? 0 : 1;
           const [closed, reopened] = leftStayedClosed ? [left, right] : [right, left];
-          const extra = reopened.enabled[1];
+          // A clock edge at the selection end has no hold interval but can
+          // still advance the cursor of the side that reopened.
+          const terminalReopen = reopened.enabled.length === 1 && reopened.points.at(-1) === end &&
+            enable.traces[1 - side].at(-1)?.active && !enable.traces[side].at(-1)?.active;
+          const extra = reopened.enabled.length === 2 ? reopened.enabled[1] : terminalReopen ? end : undefined;
           const referenceHoldEnd = left.clockIntervals.get(aperture.start)?.end;
-          if (closed.enabled.length === 1 && reopened.enabled.length === 2 &&
+          if (closed.enabled.length === 1 && extra !== undefined &&
               closed.enabled[0] === aperture.start && reopened.enabled[0] === aperture.start &&
               aperture.end < close && extra >= conditions[1 - side][1].start && referenceHoldEnd !== undefined) {
             retainedCommonApertures = sharedIntervals;
@@ -10650,8 +10654,7 @@ async function* planWaveformGroup(
                 nextRecordedChange(candidate, rightSignal, aperture.end - candidateScale, candidateScale, operation),
               ]);
               const held = apertureRow && referenceNext === undefined && candidateNext === undefined;
-              const anchor = side === 1 ? candidateNext ?? (held ? reopen : aperture.start) :
-                referenceNext !== undefined && referenceNext <= end ? referenceNext : held ? reopen : aperture.start;
+              const anchor = (side === 1 ? candidateNext : referenceNext) ?? (held ? reopen : aperture.start);
               if (apertureRow && referenceNext === undefined) {
                 const stop = held || side === 1 && candidateNext !== undefined && candidateNext > end ? close :
                   side === 0 && candidateNext !== undefined && candidateNext > end ? referenceHoldEnd : aperture.end;
