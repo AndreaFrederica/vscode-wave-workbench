@@ -4890,6 +4890,43 @@ export function registerWaveCommands(
       if (!event || viewer.disposed) return;
       await assertFsdbRecordingIdentity(recording.filename,
         assertionSnapshot?.identity ?? (coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined));
+      const registryAction = event.attributes?.Action;
+      if (factory && (registryAction === "REGISTERED" || registryAction === "REGISTERED OVERRIDE")) {
+        const originalType = event.attributes?.["Original Type"];
+        const overrideType = event.attributes?.["Override Type"];
+        const candidates = events.filter(candidate => {
+          const factoryEvent = candidate.uvmFactory;
+          if (!factoryEvent || factoryEvent.action !== "create") return false;
+          if (registryAction === "REGISTERED") return factoryEvent.overrideType === originalType;
+          if (factoryEvent.originalType !== originalType || factoryEvent.overrideType !== overrideType) return false;
+          const set = {
+            ...candidate,
+            path: candidate.path,
+            record: event.record,
+            uvmFactory: {
+              action: "set" as const, originalType: String(originalType),
+              overrideType: String(overrideType), instance: String(event.attributes?.Instance ?? ""),
+            },
+          };
+          return recordedUvmFactoryRelation(set, candidate)?.scope !== "unsupported";
+        });
+        if (!candidates.length) {
+          void vscode.window.showInformationMessage("No recorded factory creations match this registry entry.");
+          return;
+        }
+        const selectedCreation = await vscode.window.showQuickPick(candidates.map(candidate => ({
+          label: (candidate.tick ?? "Untimed") + " · " + candidate.uvmFactory!.overrideType,
+          description: candidate.uvmFactory!.instance || "<global>",
+          detail: ["Original " + candidate.uvmFactory!.originalType,
+            candidate.nativeTime && candidate.nativeTime.start + " → " + (candidate.nativeTime.end ?? "Open"),
+            "Record " + candidate.record].filter(Boolean).join(" · "),
+          candidate,
+        })), { title: "Override Instance Creation", matchOnDescription: true, matchOnDetail: true });
+        if (!selectedCreation || viewer.disposed) return;
+        if (selectedCreation.candidate.nativeTransaction)
+          await browseNativeTransaction(viewer, recording, selectedCreation.candidate, uvmStreams, transactionQuery);
+        return;
+      }
       if (event.nativeTransaction) {
         await browseNativeTransaction(viewer, recording, event, uvmStreams, transactionQuery);
         return;
