@@ -11672,6 +11672,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 合成 UVM factory 事件核对 `[oO]*`、`[[:lower:]]ther` 和 `[a-z]ther`，均正确匹配 `uvm_test_top.other`。类型检查、构建和定向测试通过。
 - [ ] **剩余范围。** 更多 UVM 版本的实例表达式、转义实例名和 Verdi Factory View 的优先级显示仍待真实原版核对。
 
+### 长期对齐批次 1395
+
+- [x] **补齐 POSIX 标准类。** Factory 实例表达式解析器新增 `ascii`、`cntrl`、`graph`、`print` 和 `word`，与已有 `alnum`、`alpha`、`blank`、`digit`、`lower`、`punct`、`space`、`upper`、`xdigit` 一起覆盖常用 POSIX 类。
+- [x] **验证。** 类型检查、构建和 POSIX factory 定向测试通过。
+- [ ] **剩余范围。** 更多 UVM 版本的实例表达式、转义实例名和 Verdi Factory View 的优先级显示仍待真实原版核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

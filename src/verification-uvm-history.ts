@@ -897,12 +897,17 @@ type UvmInstanceToken =
 const uvmPosixClasses: Record<string, (code: number) => boolean> = {
   alnum: code => code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122,
   alpha: code => code >= 65 && code <= 90 || code >= 97 && code <= 122,
+  ascii: code => code <= 127,
   blank: code => code === 9 || code === 32,
+  cntrl: code => code < 32 || code === 127,
   digit: code => code >= 48 && code <= 57,
+  graph: code => code >= 33 && code <= 126,
   lower: code => code >= 97 && code <= 122,
+  print: code => code >= 32 && code <= 126,
   punct: code => "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".includes(String.fromCharCode(code)),
   space: code => /\s/.test(String.fromCharCode(code)),
   upper: code => code >= 65 && code <= 90,
+  word: code => code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95,
   xdigit: code => code >= 48 && code <= 57 || code >= 65 && code <= 70 || code >= 97 && code <= 102,
 };
 
