@@ -10418,6 +10418,29 @@ test("independent FSDB transaction catalogue reads physical and virtual recordin
 });
 
 const independentRowsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ROWS;
+const independentAttributesFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ATTRIBUTES;
+test("independent FSDB preserves four-state attributes and UVM sequence identity", {
+  skip: !independentAttributesFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, () => {
+  const [fields, sequence, message, group] = callTraceMcp(independentAttributesFixture, [
+    ["wave_events", { path: "fourstate/attribute.fsdb", backend: "independent", transactionId: "0" }],
+    ["wave_events", { path: "uvm.fsdb", backend: "independent", transactionId: "43" }],
+    ["wave_events", { path: "uvm.fsdb", backend: "independent", transactionId: "0" }],
+    ["wave_events", { path: "uvm.fsdb", backend: "independent", transactionId: "18" }],
+  ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(independentAttributesFixture, "unused-verdi") });
+  assert.deepEqual(fields.events[0].nativeTransaction.attributes, [
+    { name: "four_state", format: "binary", value: "1xz01zx0" },
+    { name: "signed_value", format: "binary", value: "11111111111111111111111111111001" },
+    { name: "text_value", format: "text", value: "line A" },
+  ]);
+  assert.equal(sequence.events[0].uvmSequence.runtimeId, "630");
+  assert.equal(sequence.events[0].uvmSequence.kind, "sequence");
+  assert.equal(message.events[0].nativeTransaction.category, "message");
+  assert.equal(message.events[0].attributes.full_name, "driver");
+  assert.equal(group.events[0].nativeTransaction.category, "group");
+  assert.equal(group.coverage.transactionDetailsComplete, false);
+});
+
 test("independent FSDB rows preserve unfinished intervals and qualify repeated IDs by segment", {
   skip: !independentRowsFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
 }, t => {

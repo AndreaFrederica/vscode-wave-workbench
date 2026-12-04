@@ -11309,7 +11309,14 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **独立事务行。** `wave_events` 选择 `backend: "independent"` 可读取已验证布局的事务 ID、流、标签和起止时间。支持按流、时间窗口、单 ID 或批量 ID 查询，分段录波保留段号限定的 ID。尚无属性、关系端点和调用栈证据时，详情覆盖返回 `transactionDetailsComplete: false`。
 - [x] **真实 VCS 与 Verdi 对照。** 六份手工事务录波的 18 条记录在 ID、流名、标签、类型、起止时间上逐项一致。覆盖相同起点、零长度、未结束事务和不同流。另有三条超过 32 位 tick 的事务，范围从 4,294,967,300 ns 到 4,295,033,109 ns，与 SDK 一致。MCP 在 SDK 路径无效时，从分段清单解出两个 `2` 号事务，报告缺失 ID，按 1 ps 查询保留未结束事务并正确排除结束于窗口起点的非零长度事务。证据见 `/tmp/ww-fsdb-independent-rows-1345.LwT0tr` 的 `variations.jsonl`、`independent.jsonl` 和 `huge-independent.jsonl`。
 - [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 构建检查、TypeScript 构建和类型检查通过。Node 386 项通过、0 项失败、727 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。见同目录的 `regression.log` 和 `rust-tests.log`。
-- [ ] **剩余范围。** UVM 等复杂事务记录布局、属性、关系端点、调用栈和断言记录仍待独立解码。
+- [x] **UVM 事务与属性。** 序列执行、消息、分组和已验证类型的属性读取见批次 1346。
+
+### 长期对齐批次 1346
+
+- [x] **独立 FSDB 读取事务属性。** `wave_events` 使用 `backend: "independent"` 可读取 UVM 序列事务、消息、分组和手工事务的原生属性。保留字符串、32 位和 64 位二进制字段、四态向量、属性顺序及 UVM 对象身份。
+- [x] **真实 VCS 与 Verdi 对照。** 两份 UVM 录波、两份事务比较夹具及一份四态录波合计 107 条记录、564 个属性。按记录 ID 核对流、类别、标签、起止时间和属性，结果逐项一致。四态夹具保留 `1xz01zx0`、32 位有符号值 `-7` 的位串和字符串 `line A`。MCP 在 SDK 路径无效时识别 UVM 对象 `630`、消息和分组。证据见 `/tmp/ww-fsdb-tx-attributes-1346.GBMGjp` 的 `oracle-final.jsonl` 和 `independent-final.jsonl`。
+- [x] **集中回归。** 独立后端 Release 构建及 Verdi SDK 构建检查通过。Node 387 项通过、0 项失败、727 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。见同目录的 `regression.log` 和 `rust-tests.log`。
+- [ ] **剩余范围。** 关系端点、调用栈、断言及其他属性编码仍待独立解码。事务覆盖继续标为不完整。
 
 ### 长期对齐批次 1233
 

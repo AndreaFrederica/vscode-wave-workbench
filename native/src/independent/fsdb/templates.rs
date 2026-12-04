@@ -55,13 +55,23 @@ pub(super) enum ClassMemberKind {
     Reference,
 }
 
-pub(super) struct Templates(HashMap<u32, Template>);
+pub(super) enum TransactionAttributeType {
+    Primitive(u8),
+    Vector(usize),
+}
+
+#[derive(Default)]
+pub(super) struct Templates {
+    values: HashMap<u32, Template>,
+    transaction_attributes: HashMap<u16, (String, TransactionAttributeType)>,
+    transaction_vectors: HashMap<u16, usize>,
+}
 
 impl Templates {
     pub(super) fn open(file: &mut FileReader) -> io::Result<Self> {
         let range = file.container.dictionary_extensions.clone();
         if range.is_empty() {
-            return Ok(Self(HashMap::new()));
+            return Ok(Self::default());
         }
         let ext = file.read(range.start, (range.end - range.start) as usize)?;
         let mut input = Cursor::new(&ext);
@@ -87,7 +97,7 @@ impl Templates {
             return Err(invalid("Unexpected bytes after FSDB template section"));
         }
 
-        let mut templates = Self(HashMap::new());
+        let mut templates = Self::default();
         let mut input = Cursor::new(&bytes);
         loop {
             let offset = input.pos;
@@ -98,16 +108,67 @@ impl Templates {
                 }
                 continue;
             }
-            if file.container.has_transactions && skip_transaction_template(tag, &mut input)? {
+            if file.container.has_transactions && templates.read_transaction_template(tag, &mut input)? {
                 continue;
             }
             let (key, template) = templates
                 .record(tag, &mut input)
                 .map_err(|error| invalid(format!("FSDB template byte {offset}: {error}")))?;
-            if templates.0.len() >= MAX_ENTRIES || templates.0.insert(key, template).is_some() {
+            if templates.values.len() >= MAX_ENTRIES || templates.values.insert(key, template).is_some() {
                 return Err(invalid("Duplicate or excessive FSDB template keys"));
             }
         }
+    }
+
+    pub(super) fn transaction_attribute(&self, key: u16) -> io::Result<&(String, TransactionAttributeType)> {
+        self.transaction_attributes.get(&key)
+            .ok_or_else(|| invalid(format!("Unknown FSDB transaction attribute template {key}")))
+    }
+
+    fn read_transaction_template(&mut self, tag: u8, input: &mut Cursor<'_>) -> io::Result<bool> {
+        let (key, kind, name) = match tag {
+            0 if matches!(input.remaining().first(), Some(0 | 8)) => {
+                input.byte()?;
+                let key = input.uint(2)? as u16;
+                (key, TransactionAttributeType::Primitive(input.byte()?), input.string()?)
+            }
+            2 if input.remaining().first() == Some(&0) => {
+                input.expect(0)?;
+                let key = input.uint(2)? as u16;
+                if !matches!(input.byte()?, 0 | 1) || input.take(2)? != [1, 0x40] {
+                    return Err(invalid("Unrecognized FSDB transaction attribute vector"));
+                }
+                let left = input.byte()?;
+                let right = input.byte()?;
+                let width = usize::from(left.abs_diff(right)) + 1;
+                if self.transaction_vectors.insert(key, width).is_some() {
+                    return Err(invalid("Duplicate FSDB transaction vector template"));
+                }
+                return Ok(true);
+            }
+            0x10 if input.remaining().get(2..4).is_some_and(|bytes|
+                self.transaction_vectors.contains_key(&u16::from_le_bytes([bytes[0], bytes[1]]))) => {
+                let key = input.uint(2)? as u16;
+                let vector = input.uint(2)? as u16;
+                let width = self.transaction_vectors.get(&vector).copied()
+                    .ok_or_else(|| invalid("Unknown FSDB transaction vector template"))?;
+                (key, TransactionAttributeType::Vector(width), input.string()?)
+            }
+            0x12 if input.remaining().get(4..).is_some_and(|data| data.starts_with(b"transaction_id\0")) => {
+                let key = input.uint(2)? as u16;
+                let vector = input.uint(2)? as u16;
+                if self.transaction_vectors.get(&vector) != Some(&32) {
+                    return Err(invalid("Unrecognized FSDB transaction ID vector"));
+                }
+                (key, TransactionAttributeType::Vector(32), input.string()?)
+            }
+            _ => return Ok(false),
+        };
+        if self.transaction_attributes.len() >= MAX_ENTRIES ||
+            self.transaction_attributes.insert(key, (name, kind)).is_some() {
+            return Err(invalid("Duplicate or excessive FSDB transaction attribute templates"));
+        }
+        Ok(true)
     }
 
     fn record(&self, tag: u8, input: &mut Cursor<'_>) -> io::Result<(u32, Template)> {
@@ -274,7 +335,7 @@ impl Templates {
     }
 
     fn get(&self, key: u32) -> io::Result<&Template> {
-        self.0
+        self.values
             .get(&key)
             .ok_or_else(|| invalid(format!("Unknown FSDB template {key}")))
     }
@@ -474,29 +535,6 @@ impl Templates {
     }
 }
 
-fn skip_transaction_template(tag: u8, input: &mut Cursor<'_>) -> io::Result<bool> {
-    // Transaction attribute types share the template table but have a separate
-    // declaration catalogue. They do not describe any waveform value channels.
-    match tag {
-        0 if matches!(input.remaining().first(), Some(0 | 8)) => {
-            input.take(4)?; // Flags, template key and attribute data type.
-            input.string()?;
-        }
-        2 if input.remaining().first() == Some(&0) => {
-            input.take(3)?; // Flags and template key.
-            if input.take(5)? != [0, 1, 0x40, 31, 0] {
-                return Err(invalid("Unrecognized FSDB transaction ID vector"));
-            }
-        }
-        0x12 if input.remaining().get(4..).is_some_and(|data| data.starts_with(b"transaction_id\0")) => {
-            input.take(4)?; // Template key and transaction ID value type.
-            input.string()?;
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
 fn value_type(input: &mut Cursor<'_>, flags: u8) -> io::Result<ValueType> {
     match flags {
         0 => Ok(ValueType::Primitive(input.byte()?)),
@@ -542,7 +580,7 @@ fn range_width(ranges: &Ranges, initial: usize) -> io::Result<usize> {
     })
 }
 
-fn primitive_width(dtype: u8) -> io::Result<usize> {
+pub(super) fn primitive_width(dtype: u8) -> io::Result<usize> {
     match dtype {
         // VCS MX records scalar VHDL std_logic as primitive 0x44.
         0 | 1 | 4 | 5 | 20 | 0x44 => Ok(1),
