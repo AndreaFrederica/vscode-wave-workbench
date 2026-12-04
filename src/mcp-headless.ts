@@ -21,6 +21,7 @@ import { parse } from "jsonc-parser";
 import { createWaveAnalysis, isAnalysisTool } from "./wave-analysis";
 import { headlessTraceHost } from "./headless-vide";
 import { hasVcsKdb } from "./kdb";
+import { uvmFactoryHistoryTool } from "./uvm-factory-creation-recording";
 
 import {
   findVerilatorTree,
@@ -581,6 +582,7 @@ async function main(workspace: string) {
       return regressionRerunTool(workspace, args, signal, createVerificationBackend);
     if (name === "wave_log_track")
       return verificationLogTrackTool(workspace, args, signal);
+    if (name === "wave_uvm_factory_history") return uvmFactoryHistoryTool(workspace, args, signal);
     if (name === "wave_assertion_summary")
       return assertionSummaryTool(workspace, args, signal, createVerificationBackend, createIndependentBackend);
     if (name === "wave_compare_assertions")

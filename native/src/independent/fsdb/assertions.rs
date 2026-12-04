@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
 };
@@ -183,9 +183,25 @@ pub fn read_assertion_expressions(
     path: impl AsRef<Path>,
     root: &str,
     limit: usize,
+    start_fs: Option<&str>,
+    end_fs: Option<&str>,
 ) -> io::Result<Value> {
     let mut file = FileReader::open(path)?;
     let scale = file.container.timescale.clone();
+    let window = match (start_fs, end_fs) {
+        (None, None) => None,
+        (Some(start), Some(end)) => {
+            let start = start.parse::<u128>().map_err(|_| invalid("Invalid expression start time"))?;
+            let end = end.parse::<u128>().map_err(|_| invalid("Invalid expression end time"))?;
+            if start > end {
+                return Err(invalid("Expression window start follows its end"));
+            }
+            let tick = physical_scale(&scale)
+                .ok_or_else(|| invalid("Unsupported FSDB assertion time scale"))?;
+            Some((start, end, u128::from(tick)))
+        }
+        _ => return Err(invalid("An expression window requires both endpoints")),
+    };
     let finalized = Cursor::new(&file.read(0x528, 8)?).uint(8)? == file.container.file_bytes;
     let (declarations, _) = declarations(&mut file)?;
     let mut entries = HashMap::new();
@@ -214,6 +230,7 @@ pub fn read_assertion_expressions(
     let mut unreadable = 0;
     let mut truncated = false;
     let mut remaining = limit.clamp(1, 10_000);
+    let mut expression_times = Vec::new();
     while let Some(path) = pending.pop_front() {
         let Some(entry) = entries.get(path).filter(|entry| entry.assertion_expression) else {
             continue;
@@ -231,6 +248,11 @@ pub fn read_assertion_expressions(
                         symbols = Some(Symbols::open(&mut file)?);
                     }
                     for row in groups.into_iter().flat_map(|group| group.attempts) {
+                        if window.is_some_and(|(start, end, tick)| {
+                            u128::from(row.start) * tick < start || u128::from(row.end) * tick > end
+                        }) {
+                            continue;
+                        }
                         if remaining == 0 {
                             truncated = true;
                             break;
@@ -239,6 +261,7 @@ pub fn read_assertion_expressions(
                             unreadable += 1;
                             continue;
                         };
+                        expression_times.push((row.start, row.end, expressions.len(), attempts.len()));
                         attempts.push(assertion_row(path, status, row.start, row.end));
                         remaining -= 1;
                     }
@@ -248,9 +271,40 @@ pub fn read_assertion_expressions(
         }
         expressions.push(json!({"path": path, "dependencies": references, "attempts": attempts}));
     }
+    let mut root_timing_complete = false;
+    if !expression_times.is_empty() && reader.indexed(root_entry.native_id) {
+        if let Ok(groups) = reader.read_assertion_chain(&mut file, root_entry.native_id) {
+            root_timing_complete = finalized;
+            let mut root_times: Vec<_> = groups.into_iter().flat_map(|group| group.attempts)
+                .map(|row| (row.start, row.end, row.status)).collect();
+            root_times.sort_unstable();
+            expression_times.sort_unstable();
+            let mut roots = root_times.iter().enumerate().peekable();
+            let mut by_end = BTreeSet::new();
+            for (start, end, expression, attempt) in expression_times {
+                while let Some((index, &(_, root_end, _))) =
+                    roots.next_if(|&(_, &(root_start, _, _))| root_start <= start)
+                {
+                    by_end.insert((root_end, index));
+                }
+                // Containment can give multiple candidates even when there is only one expression record.
+                let mut candidates = by_end.range((end, 0)..);
+                let examples: Vec<_> = candidates.by_ref().take(2).map(|&(_, index)| {
+                    let (start, end, status) = root_times[index];
+                    let status = symbols.as_ref().and_then(|symbols| symbols.value(status).ok());
+                    json!({"start": start.to_string(), "end": end.to_string(), "status": status})
+                }).collect();
+                expressions[expression]["attempts"][attempt]["rootTimeCandidates"] = json!({
+                    "examples": examples, "more": candidates.next().is_some(),
+                });
+            }
+        }
+    }
     Ok(
         json!({"scale": scale, "path": root, "dependencies": dependencies,
-        "expressions": expressions, "finalized": finalized, "truncated": truncated, "unreadable": unreadable}),
+        "expressions": expressions, "finalized": finalized, "truncated": truncated, "unreadable": unreadable,
+        "rootTimingComplete": root_timing_complete,
+        "window": start_fs.zip(end_fs).map(|(start, end)| json!({"startFs": start, "endFs": end}))}),
     )
 }
 

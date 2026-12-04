@@ -8,7 +8,7 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 | **nWave / nState** 有值、转换和通配查询、同刻变化显示、多窗联动、状态转移图和状态序列搜索。显示能力依赖 dump 中保存的数据。 | 已支持全窗口条件和转换查找、同 tick 有序变化、稳定值提示、状态转移图、状态序列搜索、decoder 自动标签和重复转移定位。剩余边界是复杂 nState 自动布局、通配状态规则和大状态图性能。见 **波形**。来源 `verdi.pdf` pp. 504–505、553–555、669–671，`tcl.pdf` pp. 485–486、633–638。 |
 | **OneTrace / Temporal Flow View** 有静态 Driver/Load、按当前值回溯、按拍和按变化时刻展开、活动输入和触发 X 的路径。交互模式下还可用 TB 调用帧。 | 已有跨实例、跨 DUT/TB 的静态和时间追踪，支持按拍、按变化、分支、求值、提交和回调记录，并保留 X 来源和证据缺口。剩余边界是更复杂的 Behavior Trace 原版逐路径对照、跨窗口统一定位及带帧的动态 TB 证据。见 **追踪**。来源 `verdi.pdf` pp. 142–153、749–753、775–781，`Verdi_SVTB_Interactive_Debug.pdf` pp. 170–184。 |
 | **交互仿真** 有按实例和语句列定位的条件断点、调用栈和线程、局部变量、运行中加采、检查点、状态恢复和反向单步。部分能力依赖仿真器和编译选项。 | 已验证标准 launch.json 启动 VCS、源码和条件断点、按拍单步、动态加采、线程与调用栈、检查点恢复、反向执行及 RTL/TB 目标切换。能力随 VCS、Verilator harness、编译选项和许可证变化，VCS 语句列、外部 I/O 和部分槽内回退仍保留边界。见 **调试**。来源 `Verdi_SVTB_Interactive_Debug.pdf` pp. 10–20、41–49、76–93、97–111、138–167。 |
-| **断言、日志和事务** 有 SVA attempt 及时间轴、日志定位、UVM phase/factory/sequence、事务属性、关系、事务表和事务比较。 | 已有结构化、VPI、Verdi FSDB assertion 入口、property 汇总和筛选、VCS UVM phase/objection/factory/sequence 录制、调用帧和源码跳转，以及 AXI/TileLink 事务关联与比较。剩余范围是原生 FSDB 未暴露的 property 表达式、子序列和局部变量，以及未插桩会话的在线 factory 全量枚举和对象生命周期。见 **验证事件**。来源 `verdi.pdf` pp. 1118–1141，`UVMDebugUserGuide.pdf` pp. 55–73，`Verdi_Transaction_and_Protocol_Debug.pdf` pp. 70–100、115–158，`RDA_UserGuide.pdf` pp. 18–23。 |
+| **断言、日志和事务** 有 SVA attempt 及时间轴、日志定位、UVM phase/factory/sequence、事务属性、关系、事务表和事务比较。 | 已有结构化、VPI、Verdi FSDB assertion 入口、property 汇总和筛选、重求值 FSDB 子表达式浏览和波形跳转、VCS UVM phase/objection/factory/sequence 录制、调用帧和源码跳转，以及 AXI/TileLink 事务关联与比较。剩余范围包括 FSDB 子表达式与重叠顶层 attempt 的归属、局部值，以及未插桩会话的在线 factory 全量枚举和对象生命周期。见 **验证事件**。来源 `verdi.pdf` pp. 1118–1141，`UVMDebugUserGuide.pdf` pp. 55–73，`Verdi_Transaction_and_Protocol_Debug.pdf` pp. 70–100、115–158，`RDA_UserGuide.pdf` pp. 18–23。 |
 
 ## P0 · 两次仿真的首个差异
 
@@ -11375,7 +11375,87 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **独立读取 FSDB 子表达式。** `wave_assertion_summary` 对物理 FSDB 支持按属性查询 `recordedExpressions`。返回原生依赖名及子表达式路径、状态和起止 tick。查询前后复查录波身份。
 - [x] **真实 Verdi 重求值对照。** 同一 VCS 录波经 Verdi T-2022.06-SP2 `assertEval -store all` 写入三层子表达式，外层和内层分别有 5–7 ns 和 7–7 ns 的记录。`assert_only` 保留顶层依赖名。普通 VCS 录波在该夹具中只提供顶层失败。三个 Verdi 重求值文件的顶层记录分别为 6、6 和 12 条，独立后端与 Verdi SDK 的记录内容和顺序一致。证据见 `/tmp/ww-sva-types-1353.vq8j0b` 的 `parse.jsonl` 和 `expressions.jsonl`。
 - [x] **提交前检查。** TypeScript 构建及类型检查通过。Rust 20 项通过、1 项忽略，Verdi SDK 编译检查通过。
-- [ ] **剩余范围。** 局部变量在重求值录波中可作为依赖名出现，局部值仍从 Analyzer 导出获取。子表达式条目使用原生通用类型，桌面展示与顶层 attempt 的关联仍待接入。集中回归待执行。
+- [ ] **剩余范围。** 局部变量在重求值录波中可作为依赖名出现，局部值仍从 Analyzer 导出获取。子表达式条目使用原生通用类型，桌面和集中回归见批次 1354。
+
+### 长期对齐批次 1354
+
+- [x] **从 Assertion Attempts 浏览录波子表达式。** 选择一次顶层 attempt 后打开 `Browse recorded expressions…`，查看原生依赖及子表达式运行的状态和起止 tick，可切换到整个录波。选择一条运行将对应录波的游标移到结束 tick。读取和跳转会复查 FSDB 身份。
+- [x] **原生时间窗。** MCP 的 `expressionWindow` 接受物理飞秒闭区间。独立后端在应用返回条数上限前筛选起止时刻均在窗内的运行，保留依赖路径和原生状态。用实际 Verdi 输出验收 7 ns 单 tick 查询、`no-match` 和 `vacuous-match`，以及 `assert_only` 中的依赖名。
+- [x] **桌面对照。** 在 VS Code 中打开 Verdi T-2022.06-SP2 `assertEval -store all` 生成的真实 FSDB，从 `top.a` 的 3–7 ns 失败记录进入，切换整个录波后返回时间窗，再选中 `top.a.check.outer.inner` 的 `no-match`。波形游标到达 7 ns。见 `/tmp/ww-sva-browser-1354.XQntXl` 的 `desktop.json`、`expression-dependencies.png` 和 `focused.log`。
+- [x] **集中回归。** Node 398 项通过、0 项失败、723 项按夹具配置跳过，启用了 VCS 同 tick 毛刺、OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组。TypeScript 构建和类型检查通过，Rust 20 项通过、1 项忽略，Verdi SDK 编译检查通过。Node 日志见同目录的 `regression.log`。
+- [ ] **剩余范围。** 桌面按选中顶层 attempt 的时间窗显示录波中的所有符合记录。重叠顶层 attempt 的子表达式归属需要原生身份或其他可核对的证据。局部值仍从 Analyzer 导出获取。
+
+### 长期对齐批次 1355
+
+- [x] **重叠 attempt 的时序候选。** 独立后端把每条子表达式的完整起止区间与录波中该属性的顶层 attempt 比对。桌面和 MCP 显示最多两条包含它的 attempt 示例、原生状态和是否还有更多候选。查询时间窗只过滤子表达式，窗外开始的顶层 attempt 仍可出现在候选中。未完成录波或顶层记录读取失败时会标出时序覆盖不完整。
+- [x] **真实 VCS 和 Verdi 对照。** 两次 `top.b` 失败分别发生于 3–9 ns 和 5–9 ns。Verdi 重求值 FSDB 对 `top.b.converge.inner` 写入一条 9–9 ns 的 `no-match`，对应 packet 只有结束时间增量、时长和状态。独立后端与 Verdi SDK 的 14 条顶层记录逐条一致。用原 VCS 录波分别打开两个 attempt 的 Analyzer，得到各自的 `captured` 和 `expected` 值 `'h1` 与 `'h2`。证据见 `/tmp/ww-overlap-sva-1355.SIpfDe` 的 `packets.txt`、`direct.jsonl` 和 `analyzer-attempts.json`。
+- [x] **桌面和 MCP 验收。** VS Code 显示 3–9 ns 和 5–9 ns 两条失败候选及更多候选标记，点击子表达式后游标落在 9 ns。MCP 在 5–9 ns 窗内仍返回窗外开始的 3–9 ns 候选。证据见同目录的 `desktop.json`、`expression-candidates.png` 和 `focused.log`。
+- [x] **集中回归。** Node 399 项通过、0 项失败、723 项按夹具配置跳过。OpenTitan/Nova 原生 TL-UL 和 OpenTitan 多种子归组通过。TypeScript 构建和类型检查通过，Rust 20 项通过、1 项忽略，Verdi SDK 编译检查通过。见同目录的 `regression.log` 和 `rust-tests.log`。
+- [ ] **剩余范围。** 时间包含关系只能提供候选。该夹具的精确局部值需要按顶层起止时刻分析原 VCS 录波，重求值文件中的单条内层记录无法恢复两次执行的局部值。
+
+### 长期对齐批次 1356
+
+- [x] **桌面启动 Verdi 重求值。** 命令面板中的 `Reevaluate FSDB Assertions with Verdi…` 接收原始 VCS FSDB 和 SystemVerilog 源文件或 Verdi 文件列表，运行 `assertEval -store all` 并打开 Assertion Attempts。录波、统计和原生日志保存在同一个运行目录。实测 Verdi T-2022.06-SP2 对包含相对路径的 SV 文件列表需要启用 `-sv`。当前夹具直接传 VCS KDB 目录时导入失败。
+- [x] **使用原始录波分析指定 attempt。** 子表达式浏览中的 Analyzer 入口加载重求值记录旁的关联文件，核对两份 FSDB 身份后，用原始录波重新核验属性路径、物理起止时间和原生状态。原始波形已附加 KDB 时复用其 VCS 可执行文件。用同内容文件替换原始 FSDB 后，旧关联被拒绝。
+- [x] **真实流程验收。** 两个结束于 9 ns 的 `top.b` attempt 在原始 VCS 录波中分别返回 `'h1` 和 `'h2`。VS Code 从新重求值录波选中第二次失败，使用原始工程已附加的 KDB 打开 Analyzer，并显示 `captured = 'h2`。四项定向测试通过，构建和类型检查通过。证据见 `/tmp/ww-sva-evaluate-1356.GYiGp6` 的 `desktop.json`、`analyzer-linked.png`、`link.jsonl` 和 `combined.log`。
+- [ ] **剩余范围。** 只有与原始录波中唯一同状态记录相符的 attempt 能走该关联。原仿真没写入的成功 attempt 及在独立 Verdi 会话生成且缺少原始关联的录波仍待核查。
+
+### 长期对齐批次 1357
+
+- [x] **采集原仿真的成功 attempt。** 《Linking Novas Files with Simulators and Enabling FSDB Dumping》第 15–16 页列出 VCS 运行参数 `+fsdb+sva_success` 和环境变量 `FSDB_SVA_SUCCESS`。Workbench 的 VCS SVA 重跑录波启用该运行参数。真实夹具从两条失败扩展为两条成功和两条失败。
+- [x] **独立 FSDB 读取。** 同 tick 结束的成功和失败共享索引位置标志，独立后端保留它们原有的记录顺序。读取 `+fsdb+sva_status` 生成的状态字段顺序，稀疏索引同时保存该布局。两种布局均能解释同一记录且结果冲突时报告不可读。真实 VCS 的普通录波、成功录波、状态和索引开关组合、环境变量配置，以及状态 ID 与时长都超过 255 的录波均与 Verdi SDK 逐条一致。证据见 `/tmp/ww-sva-success-1357.lOuXgS` 的 `verified.jsonl`、`packets.txt` 和 `focused.log`。
+- [x] **成功 attempt 的 Analyzer 行为。** 真实 T-2022.06-SP2 对两个 5–9 ns 成功 attempt 分别打开 Analyzer，原生注解只提供顶层属性结果。两条记录通过已关联的原始录波核验。证据见同目录 `success-reports.jsonl`。
+- [x] **集中回归。** Node 401 项通过、0 项失败、723 项按夹具配置跳过，包含 OpenTitan/Nova 原生 TL-UL、OpenTitan 多种子归组、同 ID 重试和跨工作树用例。TypeScript 构建和类型检查通过，Rust 20 项通过、1 项忽略，Verdi SDK 编译检查通过。见同目录 `regression.log` 和 `rust-tests.log`。
+- [ ] **剩余范围。** 成功 attempt 的局部变量和分层注解仍需其他原生证据。独立 Verdi 会话生成的重求值录波仍需可验证的原始录波关联。
+
+### 长期对齐批次 1358
+
+- [x] **导入独立生成的 Verdi assertion 录波关联。** 命令面板的 `Link an External Verdi Assertion Evaluation…` 接受录波和 `assertEval` 日志目录。根据原生 VCS 输入日志、评估命令和原生输出日志核对两份录波。缺少输出读取日志时使用记录同一日志目录和输出路径的 Verdi 控制台完成记录。导入时比较修改时间，保存两份录波的当前文件身份供以后复查。
+- [x] **真实录波和桌面验证。** Verdi T-2022.06-SP2 的默认输出、自定义输出、输入和输出读取日志俱全的三种模式均导入成功。混用两次运行日志或选取另一个输出路径时会拒绝。VS Code 导入自定义输出后通过原始 VCS FSDB 打开 `top.b` 的 5–9 ns attempt，Analyzer 显示 `captured = 'h2`。见 `/tmp/ww-sva-import-1358.jMau9g` 的 `desktop.json`、`import.jsonl` 和 `native-reader-link.json`。
+- [ ] **剩余范围。** 导入关联使用日志原有的文件路径和时间信息，日志未提供评估时刻的内容指纹。缺少原生日志时仍需其他可核对的证据。批次 1357 的成功 attempt 局部值边界仍存在。
+
+### 长期对齐批次 1359
+
+- [x] **查看仿真记录的 SVA 局部值。** `WW_SVA_STAGE` 可以包含 `localVariables`，保留仿真器输出的四态字符串及采样时刻。MCP 和 Assertion Attempts 复用原有的按属性、attempt 开始时刻及采样时刻核对规则。同起点有多个 attempt 时保留歧义。桌面可按变量名或值搜索并跳转到记录原行。
+- [x] **真实 VCS 验收。** 在 sequence match item 中记录局部值。两个 `top.b` attempt 均结束于 9 ns，5 ns 启动的成功 attempt 保留 `0010`，3 ns 启动的失败 attempt 保留 `10xz`。两个 FSDB 后端均正确关联。VS Code 选择成功记录后显示 `captured=0010` 并打开日志第 21 行。证据见 `/tmp/ww-sva-locals-1359.bzz1qI` 的 `stage-run/capture.sv`、`local-evidence.json` 和 `desktop.json`。
+- [x] **原版成功注解边界。** 对照本机 Verdi 手册第 1131–1133 页的 Analyzer 展开操作。在真实成功记录上试验 VCS assertion 诊断、FSDB 的 sequence 和局部变量相关选项，以及 Analyzer 的 Expand All，结果仍只导出顶层属性。证据见同目录的 `diag`、`dump-sequence`、`boundary`、`combined`、`expand` 下的原生日志。
+- [ ] **剩余范围。** 未插桩成功 attempt 的局部值和分层注解需要继续核实原生接口。该批可读取仿真显式记录的局部值。
+
+### 长期对齐批次 1360
+
+- [x] **在真实 VCS 暂停点读取 UVM factory。** 对照本机《Verdi UVM Debug User Guide》第 55–58 页。VS Code 的 `Show Live UVM Factory…` 在活跃 `uvm_default_factory` 方法帧调用标准 UVM `print(2)`，显示具名注册、类型覆盖、实例覆盖及仿真器报告的注册总数。读取前恢复当前暂停线程，以处理 VS Code 读取其他线程栈后的 UCLI 上下文。
+- [x] **真实桌面和 DAP 验收。** VCS T-2022.06-SP2 的反向调试构建使用标准 `launch.json`。测试源移除了原先主动打印 factory 的代码。在 factory 创建方法暂停时，两次请求返回 63 个注册项、54 个具名项、`payload → general_payload` 类型覆盖及 `uvm_test_top.exact → exact_payload` 实例覆盖。普通 test 回调停点返回所需方法帧提示。构建、类型检查和 DAP 定向测试通过。见 `/tmp/ww-uvm-factory-1360.E9OoEm` 的 `desktop.json`、`factory.png`、`late.log` 和 `focused.log`。
+- [ ] **剩余范围。** 当前在线读取依赖默认 factory 的活动方法帧。本机 UCLI 在普通停点未能通过 package 单例路径调用相同方法。自定义 factory、任意暂停点读取和在线对象创建历史还需要核查。
+
+### 长期对齐批次 1361
+
+- [x] **从普通停点进入 factory 创建请求。** `Show Live UVM Factory…` 在普通暂停点提供一次性断点。可选择按名或按类型创建对象或组件，并可填写确切的实例名。在 factory 停点同时显示当前请求的完整实例路径、请求类型和注册表。两个调试请求也可通过 MCP 调用。
+- [x] **真实桌面和 DAP 验收。** VCS T-2022.06-SP2 中从 test 的 `run_phase` 暂停点选择按类型创建对象，输入 `exact` 后继续。断点命中 2 ns 的 `uvm_test_top.exact`，显示请求类型 `payload` 及注册的实例覆盖 `exact_payload`。构建、类型检查和定向测试通过。证据见 `/tmp/ww-uvm-factory-nav-1361.0iPcdR` 的 `desktop.json`、`factory.png`、`request.log` 和 `focused.log`。
+- [ ] **剩余范围。** UCLI 能将 package 单例设为 scope，但本机试验仍无法在此 scope 调用其 factory 方法。已显示的覆盖是注册规则。验证实际创建结果、记录历史并覆盖自定义 factory 仍待实施。单例试验见同目录的 `scope.log`。
+
+### 长期对齐批次 1362
+
+- [x] **检查实际 factory 创建结果。** 在默认 factory 的创建方法入口读取请求类型，到包装器调用处读取实际解析出的类型。进入标准 UVM 注册器并停在 `return obj;` 时，使用 VCS 读取返回句柄的类型和 UVM 实例 ID。桌面可从返回对象跳到源语句。
+- [x] **真实 VCS、DAP 和桌面验收。** `uvm_test_top.exact` 在 2 ns 请求 `payload`，解析并返回 `exact_payload`。真实桌面读取对象 ID 376 并跳到 UVM 1.2 注册器第 210 行。定向测试覆盖重复查询和调用帧恢复。构建与类型检查通过。见 `/tmp/ww-uvm-factory-result-1362.ixBRlJ` 的 `desktop.json`、`return-source.png`、`focused.log`、`stepping/run.log` 和 `identity/frame.log`。
+- [ ] **剩余范围。** 当前依赖 VCS 暴露的标准 UVM 创建和返回帧。读取返回对象时只读取暂停调用者已有的局部值，因为在悬挂调用者内执行 `print(2)` 实测会改变 VCS 的活动进程。任意暂停点查询、自定义 factory 和连续创建历史仍待核查。
+
+### 长期对齐批次 1363
+
+- [x] **连续采集默认 UVM factory 的实际返回对象。** VS Code 的 `Show Live UVM Factory Creation History…` 与 MCP 支持启停采集。VCS 在标准注册器的返回语句采集返回类型、对象 ID、实例路径和原始时标并继续运行。历史可筛选并跳到注册器源码。会话最多保留最近 4096 条，界面显示不可读和被淘汰的记录数。
+- [x] **真实 VCS 和 VS Code 验收。** 通过标准 `launch.json` 启动仿真。0 ns 记录到 `uvm_test_top` 返回 `factory_test`，在 1、2、3 ns 分别记录 `general_payload`、`exact_payload`、`general_payload` 三次创建。用户断点仍在最终 phase 命中，采集未触发可见暂停。从 2 ns 的历史记录跳到第 210 行。构建、类型检查和两项 DAP 定向测试通过。见 `/tmp/ww-uvm-factory-history-1363.jo3bHy` 的 `desktop.json`、`early.jsonl`、`factory-history.png` 和 `focused.log`。
+- [ ] **剩余范围。** 此夹具报告一次启动期间的内部返回无法读取。该入口记录当前会话从启用开始的标准 UVM 注册器返回。自定义 factory、失败的创建调用、任意暂停点的全量注册信息和跨会话历史仍待核查。
+
+### 长期对齐批次 1364
+
+- [x] **保存和重开 factory 创建历史。** 实时列表可导出 JSON。保存创建时刻、类型、对象 ID、实例路径、源码、执行轮次和采集缺口。VS Code 可在关闭仿真后重开文件并跳到返回语句。MCP 的 `wave_uvm_factory_history` 可按实例、类型、执行轮次和物理时间闭区间查询。
+- [x] **真实 VCS 和桌面对照。** 导出实际仿真的 30 条记录，保留 1 条无法读取记录的计数。关闭调试会话后，VS Code 打开 `uvm_test_top.exact` 的记录并定位到 UVM 注册器第 210 行。MCP 在 2 ns 的闭区间返回唯一的 `exact_payload #370`。构建、类型检查和两项 DAP 定向测试通过。见 `/tmp/ww-uvm-factory-export-1364.3qYbp8` 的 `creation.uvm-factory.json`、`desktop.json`、`query.jsonl` 和 `focused.log`。
+- [ ] **剩余范围。** 源码跳转使用采集时的绝对路径。工件已可跨调试会话读取，跨机器源码路径重映射和与 FSDB 的内容绑定仍待核查。失败创建和自定义 factory 仍待对齐。
+
+### 长期对齐批次 1365
+
+- [x] **迁移 factory 历史及源码。** 新导出保存源码文件的 SHA-256。VS Code 读取 `waveWorkbench.sourcePathMappings`，跳转前核对映射文件的指纹。MCP 接受相同映射并报告本地文件是否匹配。读取器继续支持旧版历史，旧文件可沿原路径打开源码。
+- [x] **实际 VCS 和桌面验证。** 在关闭调试会话后重开真实工件，VS Code 将 `uvm_test_top.exact` 的源码跳转映射到另一目录的 `uvm_registry.svh:210`。MCP 对相同副本返回 `verified`，对修改过的文件返回 `changed`。构建、类型检查与两项 DAP 定向测试通过。见 `/tmp/ww-uvm-factory-relocate-1365.06CLRq` 的 `desktop.json`、`mcp.json` 和 `focused.log`。
+- [ ] **剩余范围。** 文件指纹采自导出时可访问的源码。关联 FSDB 的内容校验、编译时源码身份、失败创建和自定义 factory 仍待核查。
 
 ### 长期对齐批次 1233
 

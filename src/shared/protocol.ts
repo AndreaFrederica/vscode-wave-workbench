@@ -407,12 +407,16 @@ export interface BackendProtocol {
     };
   };
   fsdbAssertionExpressions: {
-    args: { path: string; query: string; limit?: number };
+    args: { path: string; query: string; limit?: number; start?: string; end?: string };
     result: {
       scale: string; path: string; dependencies: string[];
       expressions: { path: string; dependencies: string[];
-        attempts: BackendProtocol["fsdbAssertions"]["result"]["attempts"] }[];
+        attempts: (BackendProtocol["fsdbAssertions"]["result"]["attempts"][number] & {
+          rootTimeCandidates?: { examples: { start: string; end: string; status: string | null }[]; more: boolean };
+        })[] }[];
       finalized: boolean; truncated: boolean; unreadable: number;
+      rootTimingComplete?: boolean;
+      window: { startFs: string; endFs: string } | null;
     };
   };
   fsdbAssertions: {
@@ -420,7 +424,7 @@ export interface BackendProtocol {
       path: string; limit?: number; offset?: number; keepAssertionCursor?: boolean;
       assertionQuery?: { path: string; startFs: string };
       assertionWindow?: { paths?: string[]; firstStartFs?: string; lastStartFs?: string; indexLimit?: number;
-        buildSparseIndex?: boolean; sparseIndex?: { scale: string; blocks: unknown[]; kind?: "independent-v1" } };
+        buildSparseIndex?: boolean; sparseIndex?: { scale: string; blocks: unknown[]; kind?: "independent-v2" } };
       assertionRecords?: readonly number[];
       assertionSegments?: { mode: "stitch" | "switch"; paths: string[] };
     };

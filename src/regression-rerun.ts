@@ -4,8 +4,9 @@ import { spawn } from "node:child_process";
 import { copyFile, cp, mkdir, mkdtemp, open, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, resolve } from "node:path";
+import { basename, delimiter, dirname, extname, isAbsolute, resolve } from "node:path";
 import { isFsdb, isWaveform } from "./backend-selection";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording, isVirtualFsdb } from "./fsdb-recording";
 import { readWaveProject, saveWaveProject } from "./project";
 import { sourceWithin } from "./regression-source-changes";
 import {
@@ -91,9 +92,173 @@ async function runCommand(command: Command, cwd: string, logfile: string, operat
   }
 }
 
+type AssertionEvaluation = {
+  version: 1;
+  original: string;
+  evaluated: string;
+  originalIdentity: string;
+  evaluatedIdentity: string;
+  importedFrom?: { evaluatorLog: string; inputLog: string; outputLog: string };
+};
+
+const assertionEvaluationManifest = (waveform: string) => waveform + ".assert-evaluation.json";
+
+export async function readAssertionEvaluation(waveform: string): Promise<AssertionEvaluation | undefined> {
+  const file = await open(assertionEvaluationManifest(waveform), "r").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!file) return;
+  let data: Partial<AssertionEvaluation>;
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > 64 * 1024)
+      throw Error("Invalid assertion evaluation manifest.");
+    data = JSON.parse(await file.readFile("utf8"));
+  } finally {
+    await file.close();
+  }
+  if (data?.version !== 1 || data.evaluated !== waveform ||
+      typeof data.original !== "string" || !isAbsolute(data.original) || !isFsdb(data.original) ||
+      data.original === waveform || !data.evaluatedIdentity || typeof data.evaluatedIdentity !== "string" ||
+      !data.originalIdentity || typeof data.originalIdentity !== "string")
+    throw Error("Invalid assertion evaluation manifest.");
+  await Promise.all([
+    assertFsdbRecordingIdentity(waveform, data.evaluatedIdentity),
+    assertFsdbRecordingIdentity(data.original, data.originalIdentity),
+  ]);
+  return data as AssertionEvaluation;
+}
+
+export async function importAssertionEvaluation(
+  waveform: string, logDirectory: string, operation: AbortSignal, consoleLog?: string,
+) {
+  operation.throwIfAborted();
+  waveform = await realpath(waveform);
+  if (!isFsdb(waveform) || isVirtualFsdb(waveform))
+    throw Error("Select a physical Verdi evaluation FSDB.");
+  const existing = await readAssertionEvaluation(waveform);
+  if (existing) return existing;
+  const evaluatorLog = resolve(logDirectory, "turbo.log");
+  const inputLog = resolve(logDirectory, "fsdb.00000.log");
+  const outputLog = consoleLog ? resolve(consoleLog) : resolve(logDirectory, "fsdb.00001.log");
+  const evidence = async (filename: string, tail = false) => {
+    const handle = await open(filename, "r");
+    try {
+      const info = await handle.stat({ bigint: true });
+      if (!info.isFile()) throw Error("Select a Verdi log file.");
+      const { size, mtimeNs } = info;
+      const length = Number(size > 65536n ? 65536n : size);
+      const buffer = Buffer.alloc(length);
+      const start = tail ? size - BigInt(length) : 0n;
+      if (start > BigInt(Number.MAX_SAFE_INTEGER)) throw Error("Verdi log exceeds the supported size.");
+      const { bytesRead } = await handle.read(buffer, 0, length, Number(start));
+      let text = buffer.toString("utf8", 0, bytesRead);
+      if (start > 0n) {
+        const head = Buffer.alloc(16384);
+        const first = await handle.read(head, 0, head.length, 0);
+        text = head.toString("utf8", 0, first.bytesRead) + "\n" + text;
+      }
+      return { text, mtimeNs };
+    } finally {
+      await handle.close();
+    }
+  };
+  const [evaluator, input, output] = await Promise.all([
+    evidence(evaluatorLog), evidence(inputLog), evidence(outputLog, Boolean(consoleLog)),
+  ]);
+  const recordedPath = (text: string) => /^# The corresponding FSDB file is (.+)\r?$/m.exec(text)?.[1].trim();
+  const originalPath = recordedPath(input.text);
+  const evaluatedPath = consoleLog
+    ? /^INFO: Evaluator Finished and Saved the result to `([^\r\n]+)`\r?$/m.exec(output.text)?.[1]
+    : recordedPath(output.text);
+  const command = /^Command Line: .*\bassertEval(?:\.exe)?[ \t]+([^\r\n]+)/m.exec(evaluator.text)?.[1];
+  const inputArgument = /(?:^|[ \t])-ssf[ \t]+(.+?)(?=[ \t]+[-+]\S|$)/.exec(command ?? "")?.[1];
+  const consoleDirectory = /^logDir = ([^\r\n]+)\r?$/m.exec(output.text)?.[1];
+  if (!inputArgument ||
+      !/^\[BASIC\]dumper version : FSDB Dumper for VCS,/m.test(input.text) ||
+      !originalPath || !evaluatedPath || !isAbsolute(originalPath) || !isAbsolute(evaluatedPath) ||
+      !isFsdb(originalPath) || isVirtualFsdb(originalPath) || await realpath(evaluatedPath) !== waveform ||
+      (consoleLog && (!consoleDirectory || await realpath(consoleDirectory) !== await realpath(logDirectory))))
+    throw Error("The Verdi logs do not identify a VCS input and the selected evaluation FSDB.");
+  const original = await realpath(originalPath);
+  const argumentPath = isAbsolute(inputArgument) ? inputArgument :
+    basename(logDirectory) === "assertEvalLog" && !/(?:^|[ \t])-logdir[ \t]/.test(command ?? "")
+      ? resolve(dirname(logDirectory), inputArgument) : undefined;
+  if (argumentPath && await realpath(argumentPath) !== original)
+    throw Error("The Verdi command and reader log name different input recordings.");
+  if (original === waveform) throw Error("The original and evaluated recordings must be distinct.");
+  const [originalSnapshot, evaluatedSnapshot, originalInfo, evaluatedInfo] = await Promise.all([
+    inspectFsdbRecording(original), inspectFsdbRecording(waveform),
+    stat(original, { bigint: true }), stat(waveform, { bigint: true }),
+  ]);
+  if (!originalSnapshot || !evaluatedSnapshot || originalSnapshot.segmented || evaluatedSnapshot.segmented ||
+      originalInfo.mtimeNs > input.mtimeNs || evaluatedInfo.mtimeNs > output.mtimeNs)
+    throw Error("An FSDB was modified after the Verdi logs recorded it.");
+  const pair: AssertionEvaluation = {
+    version: 1, original, evaluated: waveform, originalIdentity: originalSnapshot.identity,
+    evaluatedIdentity: evaluatedSnapshot.identity, importedFrom: { evaluatorLog, inputLog, outputLog },
+  };
+  await Promise.all([
+    assertFsdbRecordingIdentity(original, pair.originalIdentity),
+    assertFsdbRecordingIdentity(waveform, pair.evaluatedIdentity),
+  ]);
+  operation.throwIfAborted();
+  await writeFile(assertionEvaluationManifest(waveform), JSON.stringify(pair, null, 2) + "\n",
+    { flag: "wx", mode: 0o600 });
+  return pair;
+}
+
+export async function evaluateRecordedVerdiAssertions(
+  original: string, source: string, operation: AbortSignal,
+  configuredVerdiHome?: string,
+) {
+  operation.throwIfAborted();
+  if (!isFsdb(original) || isVirtualFsdb(original))
+    throw Error("Select a physical VCS FSDB to evaluate.");
+  original = await realpath(original);
+  source = resolve(source);
+  const extension = extname(source).toLowerCase();
+  if (![".f", ".sv", ".v"].includes(extension) || !(await stat(source)).isFile())
+    throw Error("Select a Verdi file list or Verilog source file.");
+  const recording = await inspectFsdbRecording(original);
+  if (!recording || recording.segmented) throw Error("Select a physical VCS FSDB to evaluate.");
+  const output = await mkdtemp(resolve(tmpdir(), "wave-workbench-assertion-evaluation-"));
+  const evaluated = resolve(output, "evaluated.fsdb");
+  const log = resolve(output, "assertEval.log");
+  const statistics = resolve(output, "statistics.log");
+  const verdiHome = configuredVerdiHome || process.env.VERDI_HOME || process.env.NOVAS_HOME;
+  const exit = await runCommand({
+    program: verdiHome ? resolve(verdiHome, "bin", "assertEval") : "assertEval",
+    args: ["-sv", ...(extension === ".f" ? ["-f"] : []), source, "-ssf", original, "-store", "all",
+      "-logdir", resolve(output, "assertEvalLog"), "-out_fsdb", evaluated, "-statistic_report", statistics,
+      "-filter_cover_no_match", "off", "-filter_reset_success", "off", "-filter_vacuous_success", "off"],
+  }, dirname(source), log, operation);
+  operation.throwIfAborted();
+  const logFile = await open(log, "r");
+  let completed = false;
+  try {
+    const { size } = await logFile.stat();
+    const tail = Buffer.alloc(Math.min(size, 32 * 1024));
+    const { bytesRead } = await logFile.read(tail, 0, tail.length, size - tail.length);
+    completed = tail.toString("utf8", 0, bytesRead).includes("INFO: Evaluator Finished and Saved the result to");
+  } finally {
+    await logFile.close();
+  }
+  const result = await inspectFsdbRecording(evaluated);
+  if (exit.code !== 0 || !completed || !result || result.segmented)
+    throw Error("Verdi assertEval did not complete. See " + log + (exit.error ? " · " + exit.error : ""));
+  await assertFsdbRecordingIdentity(original, recording.identity);
+  const manifest: AssertionEvaluation = {
+    version: 1, original, evaluated, originalIdentity: recording.identity, evaluatedIdentity: result.identity,
+  };
+  await writeFile(assertionEvaluationManifest(evaluated), JSON.stringify(manifest, null, 2) + "\n",
+    { flag: "wx", mode: 0o600 });
+  return { evaluated, log, statistics };
+}
+
 export async function collectRecordedVerdiAssertion(
   waveform: string, simulation: string, event: VerificationEvent, backend: VerificationBackend,
-  operation: AbortSignal, verdiHome?: string,
+  operation: AbortSignal, verdiHome?: string, recordingIdentity?: string,
 ) {
   const timing = event.nativeTime;
   if (!isFsdb(waveform) || event.kind !== "assertion" || timing?.end === undefined)
@@ -102,6 +267,7 @@ export async function collectRecordedVerdiAssertion(
   const startFs = physical(timing.start, timing.scaleFs);
   const endFs = physical(timing.end, timing.scaleFs);
   const recording = await readVerificationEvents(waveform, { kind: "assertion", backend,
+    recordingIdentity,
     assertionQuery: { path: event.path, startFs: String(startFs) } }, operation);
   const matches = recording.events.filter(candidate => {
     const time = candidate.nativeTime;
@@ -122,10 +288,12 @@ export async function collectRecordedVerdiAssertion(
   const report = resolve(output, "result.json");
   const waveProject = resolve(output, "collected.waveproj");
   const native = matches[0].nativeTime!;
+  await assertFsdbRecordingIdentity(waveform, recordingIdentity);
   const verdiAssertionAnalysis = await collectVerdiAssertionAnalysis(output, simulation, waveform, event.path, native,
     (command, directory, log) => runCommand(command, directory, log,
       AbortSignal.any([operation, AbortSignal.timeout(60000)])), verdiHome);
   operation.throwIfAborted();
+  await assertFsdbRecordingIdentity(waveform, recordingIdentity);
   if (verdiAssertionAnalysis.status === "collected") await saveWaveProject(waveProject, waveform, view, design);
   await writeFile(report, JSON.stringify({
     waveform, waveProject, verdiAssertionAnalysis,
@@ -368,7 +536,7 @@ async function rerunRegressionRun(
   const positionPath = resolve(output, "checkpoint-position.txt");
   if (target) run.args.push("-ucli", "-do", checkpointScript);
   const assertionScript = "assertions.tcl";
-  if (dumpWave) run.args.push("-ucli", "-do", assertionScript);
+  if (dumpWave) run.args.push("+fsdb+sva_success", "-ucli", "-do", assertionScript);
   const statusFile = resolve(output, "result.json");
   const commandMetadata = ({ program, args, env }: Command) => ({ program, args, environmentKeys: env && Object.keys(env) });
   let rdaBuildStatus: string | undefined;

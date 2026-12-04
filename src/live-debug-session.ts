@@ -30,8 +30,8 @@ import { resolveBoundSource } from "./rtl-project-binding";
 import { codeOnly } from "./rtl-selection";
 import { femtosecondsPerTick } from "./wave-compare";
 import { editWaveView } from "./wave-view-tools";
-import { uvmPhaseBreakpoint, uvmSequenceMethods, vcsSequenceClass,
-  type RecordedUvmSequence, type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog,
+import { uvmFactoryCreationMethods, uvmPhaseBreakpoint, uvmSequenceMethods, vcsSequenceClass,
+  type RecordedUvmSequence, type UvmFactoryCreationEvent, type UvmLiveFactoryHistory, type UvmLiveFactorySnapshot, type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog,
   type UvmSequenceThreadEvent } from "./verification-uvm-history";
 import type { Signal, WaveState } from "./shared/protocol";
 import { vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveWaveSelection } from "./shared/live-wave";
@@ -40,6 +40,7 @@ import {
   simulatorWaveSummary,
 } from "./live-evidence-summary";
 import { realpath, rm } from "node:fs/promises";
+import { readUvmFactoryCreations, resolveUvmFactorySource, uvmFactorySourceMappings } from "./uvm-factory-creation-recording";
 import type * as vscode from "vscode";
 import * as path from "node:path";
 
@@ -406,6 +407,115 @@ export function createLiveDebugSession(
         }
       } catch (error) { report(error); }
     }),
+    vscode.commands.registerCommand("waveWorkbench.vcsUvmFactoryHistory", async () => {
+      try {
+        const session = reverseSession();
+        const history = await session.customRequest("waveVcsUvmFactoryHistory") as UvmLiveFactoryHistory;
+        if (vscode.debug.activeDebugSession !== session) return;
+        const toggle = { label: history.enabled ? "Stop recording" : "Record factory creations", entry: undefined };
+        const save = { label: "Save creation history…", entry: undefined };
+        const selected = await vscode.window.showQuickPick([toggle,
+          ...(history.events.length || history.missed || history.dropped ? [save] : []), ...factoryHistoryItems(history.events)], {
+          title: "Live UVM factory creation history",
+          placeHolder: [history.enabled ? "Recording" : "Recording stopped", history.missed && history.missed + " unreadable",
+            history.dropped && history.dropped + " omitted"].filter(Boolean).join(" · "),
+          matchOnDescription: true, matchOnDetail: true,
+        });
+        if (!selected || vscode.debug.activeDebugSession !== session) return;
+        if (selected === toggle) {
+          await session.customRequest("waveVcsRecordUvmFactoryCreations", { enabled: !history.enabled });
+          return;
+        }
+        if (selected === save) {
+          const target = await vscode.window.showSaveDialog({
+            title: "Save UVM factory creation history",
+            defaultUri: vscode.Uri.file(path.join(workspace ?? process.cwd(), "creation.uvm-factory.json")),
+            filters: { "UVM factory history": ["json"] },
+          });
+          if (target && vscode.debug.activeDebugSession === session)
+            await session.customRequest("waveVcsExportUvmFactoryHistory", { path: target.fsPath });
+          return;
+        }
+        if (selected.entry) await openFactoryCreationSource(selected.entry);
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.openUvmFactoryHistory", async (uri?: vscode.Uri) => {
+      try {
+        const target = uri ?? (await vscode.window.showOpenDialog({
+          title: "Open saved UVM factory creation history", filters: { "UVM factory history": ["json"] },
+        }))?.[0];
+        if (!target) return;
+        const operation = AbortSignal.timeout(30000);
+        const history = await readUvmFactoryCreations(target.fsPath, operation);
+        const choice = await vscode.window.showQuickPick(factoryHistoryItems(history.events), {
+          title: path.basename(target.fsPath),
+          placeHolder: [history.events.length + " records", history.missed && history.missed + " unreadable",
+            history.dropped && history.dropped + " omitted"].filter(Boolean).join(" · "),
+          matchOnDescription: true, matchOnDetail: true,
+        });
+        if (choice) {
+          const file = choice.entry.source.file;
+          const mappings = uvmFactorySourceMappings(
+            vscode.workspace.getConfiguration("waveWorkbench", target).get("sourcePathMappings"),
+            vscode.workspace.getWorkspaceFolder(target)?.uri.fsPath ?? workspace ?? path.dirname(target.fsPath),
+          );
+          const local = await resolveUvmFactorySource(file, history.sources.get(file), mappings, AbortSignal.timeout(30000));
+          if (local.status === "changed") throw Error("The local UVM source differs from the exported file: " + local.file);
+          if (local.status === "unavailable") throw Error("The mapped UVM source is unavailable: " + local.file);
+          if (local.status === "missingFingerprint") throw Error("Remapping this UVM source requires a saved file fingerprint.");
+          await openFactoryCreationSource(choice.entry, local.file);
+        }
+      } catch (error) { report(error); }
+    }),
+    vscode.commands.registerCommand("waveWorkbench.vcsUvmFactorySnapshot", async () => {
+      try {
+        const session = reverseSession();
+        const result = await Promise.resolve(session.customRequest("waveVcsUvmFactorySnapshot") as Thenable<UvmLiveFactorySnapshot>)
+          .catch(error => {
+            if (/Stop in a uvm_default_factory method/.test(String(error))) return undefined;
+            throw error;
+          });
+        if (vscode.debug.activeDebugSession !== session) return;
+        if (!result) {
+          await chooseUvmFactoryCreationBreakpoint(session);
+          return;
+        }
+        const next = { label: "Set one-shot factory creation breakpoint…" };
+        const returned = result.creation?.result;
+        const returnedItem = returned && {
+          label: returned.type, description: "Returned object #" + returned.id,
+          detail: path.basename(returned.source.file) + ":" + returned.source.line,
+        };
+        const chosen = await vscode.window.showQuickPick([
+          next,
+          ...(result.creation ? [{
+            label: result.creation.instancePath ?? uvmFactoryCreationMethods[result.creation.method],
+            description: result.creation.resolvedType ? "Resolved wrapper · " + result.creation.resolvedType :
+              result.creation.requestedType,
+            detail: "Active request · " + uvmFactoryCreationMethods[result.creation.method],
+          }] : []),
+          ...(returnedItem ? [returnedItem] : []),
+          ...(result.registeredTypeCount === undefined ? [] : [
+            { label: "Overrides", kind: vscode.QuickPickItemKind.Separator },
+            ...result.overrides.map(row => ({ label: row.originalType, description: row.overrideType, detail: row.instance })),
+            { label: "Named registrations", kind: vscode.QuickPickItemKind.Separator },
+            ...result.namedTypes.map(label => ({ label })),
+          ]),
+        ], {
+          title: "UVM factory at " + result.tick + " × " + result.scale,
+          placeHolder: result.registeredTypeCount === undefined ? undefined :
+            result.namedTypes.length + " named registrations · " + result.registeredTypeCount + " total",
+          matchOnDescription: true, matchOnDetail: true,
+        });
+        if (chosen === next && vscode.debug.activeDebugSession === session)
+          await chooseUvmFactoryCreationBreakpoint(session);
+        if (chosen && chosen === returnedItem && returned) {
+          const document = await vscode.workspace.openTextDocument(returned.source.file);
+          const position = new vscode.Position(returned.source.line - 1, 0);
+          await vscode.window.showTextDocument(document, { selection: new vscode.Range(position, position) });
+        }
+      } catch (error) { report(error); }
+    }),
     vscode.commands.registerCommand("waveWorkbench.vcsUvmPhaseStates", async () => {
       try {
         const session = reverseSession();
@@ -736,6 +846,37 @@ export function createLiveDebugSession(
     if (session?.type !== liveDebugType || session.configuration.backend !== "vcs-ucli")
       throw Error("Launch a Wave Workbench session with the vcs-ucli backend first.");
     return session;
+  }
+
+  function factoryHistoryItems(events: readonly UvmFactoryCreationEvent[]) {
+    return events.slice().reverse().map(entry => ({
+      label: entry.instancePath || entry.type, description: entry.type + " #" + entry.id,
+      detail: entry.tick + " × " + entry.scale + " · " + uvmFactoryCreationMethods[entry.method] + " · Pass " + entry.pass,
+      entry,
+    }));
+  }
+
+  async function openFactoryCreationSource(entry: UvmFactoryCreationEvent, file = entry.source.file) {
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+    const position = new vscode.Position(entry.source.line - 1, 0);
+    await vscode.window.showTextDocument(document, { selection: new vscode.Range(position, position) });
+  }
+
+  async function chooseUvmFactoryCreationBreakpoint(session: vscode.DebugSession) {
+    const target = await vscode.window.showQuickPick(Object.entries(uvmFactoryCreationMethods).map(([method, label]) => ({
+      label, method,
+    })), { title: "Set one-shot UVM factory breakpoint" });
+    if (!target || vscode.debug.activeDebugSession !== session) return;
+    const name = await vscode.window.showInputBox({
+      title: target.label, placeHolder: "Leave empty to stop on the next matching creation",
+      prompt: "Exact factory instance name",
+      validateInput: value => !value || /^[\w$.\[\]-]{1,256}$/.test(value) ? undefined : "Enter an exact instance name.",
+    });
+    if (name === undefined || vscode.debug.activeDebugSession !== session) return;
+    const { id } = await session.customRequest("waveSetVcsUvmFactoryCreationBreakpoint", {
+      method: target.method, ...(name && { name }),
+    });
+    void vscode.window.showInformationMessage("Factory breakpoint #" + id + " set. Continue the simulation to hit it.");
   }
 
   async function captureVcsObjectTracks(

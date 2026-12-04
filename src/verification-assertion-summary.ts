@@ -8,6 +8,8 @@ import { realpath } from "node:fs/promises";
 import { readVerdiAssertionReport } from "./verdi-assertion-operations";
 import { assertFsdbRecordingIdentity, inspectFsdbRecording, isFsdb, isVirtualFsdb } from "./fsdb-recording";
 
+type ExpressionWindow = { startFs: string; endFs: string };
+
 export type AssertionAttemptSummary = {
   path: string;
   attempts: number;
@@ -140,6 +142,15 @@ export async function assertionSummaryTool(
   if (expressions && (!independentBackend || typeof property !== "string" ||
       !isFsdb(args.path) || isVirtualFsdb(args.path)))
     throw Error("Recorded expressions require a property path and a physical FSDB.");
+  let expressionWindow: ExpressionWindow | undefined;
+  if (args.expressionWindow !== undefined) {
+    const window = args.expressionWindow as Partial<ExpressionWindow> | null;
+    if (!expressions || typeof window?.startFs !== "string" || typeof window.endFs !== "string" ||
+        !/^\d{1,39}$/.test(window.startFs) || !/^\d{1,39}$/.test(window.endFs) ||
+        BigInt(window.startFs) > BigInt(window.endFs))
+      throw Error("Choose an ordered expression window in integer femtoseconds.");
+    expressionWindow = { startFs: window.startFs, endFs: window.endFs };
+  }
   const result = args.result;
   if (result !== undefined &&
       (typeof result !== "string" ||
@@ -178,7 +189,8 @@ export async function assertionSummaryTool(
   const stageEvidence = typeof stageLog === "string" ? await assertionStagesForAttempts(resolve(workspace, stageLog),
     events, complete, operation) : undefined;
   const recordedExpressions = expressions && typeof property === "string" && independentBackend
-    ? await readRecordedExpressions(independentBackend, filename, property, args.limit, operation)
+    ? await readRecordedExpressions(independentBackend, filename, property, operation,
+      { window: expressionWindow, limit: typeof args.limit === "number" ? args.limit : undefined, recordingIdentity })
     : undefined;
   await assertFsdbRecordingIdentity(filename, recordingIdentity);
   let nativeAnalysis: { report: string; status: string; record?: number } | undefined;
@@ -238,17 +250,26 @@ export async function assertionSummaryTool(
   };
 }
 
-async function readRecordedExpressions(
-  backend: VerificationBackend, filename: string, property: string, limit: unknown, operation: AbortSignal,
+export async function readRecordedExpressions(
+  backend: VerificationBackend, filename: string, property: string, operation: AbortSignal,
+  options: { window?: ExpressionWindow; limit?: number; recordingIdentity?: string } = {},
 ) {
+  operation.throwIfAborted();
+  const recording = await inspectFsdbRecording(filename);
+  if (!recording || recording.segmented) throw Error("Choose a physical FSDB for recorded expressions.");
+  if (options.recordingIdentity !== undefined && recording.identity !== options.recordingIdentity)
+    throw Error("The FSDB recording changed. Reload assertion attempts from the current recording.");
   operation.throwIfAborted();
   const reader = backend(filename);
   const dispose = () => reader.dispose();
   operation.addEventListener("abort", dispose, { once: true });
   try {
-    return await reader.request("fsdbAssertionExpressions", {
-      path: filename, query: property, limit: typeof limit === "number" ? limit : undefined,
+    const result = await reader.request("fsdbAssertionExpressions", {
+      path: filename, query: property, limit: options.limit,
+      start: options.window?.startFs, end: options.window?.endFs,
     });
+    await assertFsdbRecordingIdentity(filename, recording.identity);
+    return result;
   } finally {
     operation.removeEventListener("abort", dispose);
     dispose();

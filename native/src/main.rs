@@ -1341,6 +1341,8 @@ fn run(
             r.path.ok_or("Missing assertion FSDB path")?,
             &r.query.ok_or("Missing FSDB assertion path")?,
             r.limit.unwrap_or(10000),
+            r.start.as_deref(),
+            r.end.as_deref(),
         ).map_err(|error| error.to_string()),
         "fsdbAssertions" if independent => {
             use wavebench_reader::independent::fsdb::{read_assertions, AssertionSelection};

@@ -709,12 +709,32 @@
         "title": "Wave Workbench: Browse Assertion Attempts…"
       },
       {
+        "command": "waveWorkbench.evaluateAssertions",
+        "title": "Wave Workbench: Reevaluate FSDB Assertions with Verdi…"
+      },
+      {
+        "command": "waveWorkbench.importAssertionEvaluation",
+        "title": "Wave Workbench: Link an External Verdi Assertion Evaluation…"
+      },
+      {
         "command": "waveWorkbench.compareAssertions",
         "title": "Wave Workbench: Compare FSDB Assertion Attempts…"
       },
       {
         "command": "waveWorkbench.openAssertionComparison",
         "title": "Wave Workbench: Open Assertion Comparison Project…"
+      },
+      {
+        "command": "waveWorkbench.vcsUvmFactorySnapshot",
+        "title": "Wave Workbench: Show Live UVM Factory…"
+      },
+      {
+        "command": "waveWorkbench.vcsUvmFactoryHistory",
+        "title": "Wave Workbench: Show Live UVM Factory Creation History…"
+      },
+      {
+        "command": "waveWorkbench.openUvmFactoryHistory",
+        "title": "Wave Workbench: Open Saved UVM Factory Creation History…"
       },
       {
         "command": "waveWorkbench.vcsUvmPhaseStates",

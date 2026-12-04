@@ -9,6 +9,7 @@ export interface AssertionStage {
   startFs: string;
   tickFs: string;
   record: number;
+  localVariables?: Record<string, string>;
 }
 
 const label = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 4096;
@@ -20,11 +21,17 @@ export function readAssertionStage(line: string, record: number): AssertionStage
       !tick(entry.start) || !tick(entry.tick) || !tick(entry.scaleFs) ||
       BigInt(entry.scaleFs) === 0n || BigInt(entry.tick) < BigInt(entry.start))
     throw Error("Invalid simulator assertion stage.");
+  const locals: unknown = entry.localVariables;
+  if (locals !== undefined &&
+      (!locals || typeof locals !== "object" || Array.isArray(locals) || Object.keys(locals).length > 64 ||
+        Object.entries(locals).some(([name, value]) => !label(name) || !label(value) || /[\r\n\0]/.test(name + value))))
+    throw Error("Invalid recorded assertion local values.");
   const scale = BigInt(entry.scaleFs);
   return {
     path: entry.path, sequence: entry.sequence, stage: entry.stage, record,
     startFs: String(BigInt(entry.start) * scale),
     tickFs: String(BigInt(entry.tick) * scale),
+    ...(locals !== undefined && { localVariables: locals as Record<string, string> }),
   };
 }
 

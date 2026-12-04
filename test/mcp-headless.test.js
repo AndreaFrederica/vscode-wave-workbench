@@ -10423,6 +10423,54 @@ const independentRelationsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSA
 
 const denseAssertionFixture = process.env.WAVE_TEST_VCS_DENSE_ASSERTIONS;
 const segmentedAssertionFixture = process.env.WAVE_TEST_VCS_SEGMENTED_ASSERTIONS;
+const evaluatedAssertionFixture = process.env.WAVE_TEST_VERDI_EVALUATED_EXPRESSIONS;
+test("real Verdi expression recording preserves dependencies and filters native runs before the limit", {
+  skip: !evaluatedAssertionFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, () => {
+  const summary = (mode, options = {}) => ["wave_assertion_summary", {
+    path: mode + "/assertEvalLog/evaluate_result.fsdb", property: "top.a",
+    backend: "independent", recordedExpressions: true, ...options,
+  }];
+  const expressionWindow = { startFs: "7000000", endFs: "7000000" };
+  const [all, endpoint, directives] = callTraceMcp(evaluatedAssertionFixture, [
+    summary("all"), summary("all", { expressionWindow, limit: 2 }), summary("assert-only"),
+  ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(evaluatedAssertionFixture, "unused-verdi") });
+  const times = expression => expression.attempts.map(({ start, end, status }) => [start, end, status]);
+  assert.deepEqual(all.attempts.filter(row => row.nativeStatus === "failure").map(row => [row.tick, row.endTick]),
+    [["3", "7"]]);
+  const [check, outer, inner] = all.recordedExpressions.expressions;
+  assert.deepEqual([check.path, outer.path, inner.path], ["top.a.check", "top.a.check.outer", "top.a.check.outer.inner"]);
+  assert.deepEqual(times(outer), [["5", "7", "no-match"]]);
+  assert.deepEqual(times(inner), [["7", "7", "no-match"]]);
+  assert.ok(inner.dependencies.includes("outer.cache"));
+  assert.deepEqual(endpoint.recordedExpressions.window, expressionWindow);
+  assert.deepEqual(endpoint.recordedExpressions.expressions.map(times),
+    [[["7", "7", "vacuous-match"]], [], [["7", "7", "no-match"]]]);
+  assert.equal(endpoint.recordedExpressions.truncated, false);
+  assert.equal(endpoint.recordedExpressions.unreadable, 0);
+  assert.deepEqual(directives.recordedExpressions.dependencies, all.recordedExpressions.dependencies);
+  assert.deepEqual(directives.recordedExpressions.expressions, []);
+});
+
+const overlappingAssertionFixture = process.env.WAVE_TEST_VERDI_OVERLAPPING_EXPRESSIONS;
+test("real Verdi expression recording exposes both containing attempts when one child record is shared", {
+  skip: !overlappingAssertionFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, () => {
+  const [result] = callTraceMcp(overlappingAssertionFixture, [
+    ["wave_assertion_summary", { path: "evaluated/assertEvalLog/evaluate_result.fsdb", property: "top.b",
+      backend: "independent", recordedExpressions: true, expressionWindow: { startFs: "5000000", endFs: "9000000" } }],
+  ], 20000);
+  assert.equal(result.recordedExpressions.rootTimingComplete, true);
+  const inner = result.recordedExpressions.expressions.find(row => row.path === "top.b.converge.inner");
+  assert.deepEqual(inner.attempts.map(({ start, end, status, rootTimeCandidates }) => ({
+    start, end, status, rootTimeCandidates,
+  })), [{
+    start: "9", end: "9", status: "no-match", rootTimeCandidates: {
+      examples: [{ start: "3", end: "9", status: "failure" }, { start: "5", end: "9", status: "failure" }], more: true,
+    },
+  }]);
+});
+
 test("independent FSDB preserves global assertion ordinals across real switch-dump members", {
   skip: !segmentedAssertionFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
 }, () => {

@@ -4,7 +4,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { parseLiveLaunch } from "./rtl-live-trace";
 import { vcsDesignScope } from "./shared/live-wave";
@@ -289,6 +289,8 @@ export class VcsUcliSession {
   private readonly logPrefix = "WW_UCLI_LOG_" + randomUUID() + " ";
   private readonly sequencePrefix = "WW_UCLI_SEQUENCE_" + randomUUID() + " ";
   private readonly sequenceProbeIds = new Set<string>();
+  private readonly factoryPrefix = "WW_UCLI_FACTORY_" + randomUUID() + " ";
+  private readonly factoryProbeIds = new Set<string>();
   private child?: ChildProcessWithoutNullStreams;
   private processClosed?: Promise<void>;
   private readonly fieldWavePrefix = "WW_VCS_FIELD_" + randomUUID() + " ";
@@ -313,6 +315,7 @@ export class VcsUcliSession {
     private readonly emitLog?: (message: string) => void,
     private readonly emitSequence?: (message: string) => void,
     private readonly emitField?: (message: string) => void,
+    private readonly emitFactory?: (message: string) => void,
   ) {}
 
   async invoke(args: Record<string, unknown>, operation: AbortSignal) {
@@ -395,6 +398,10 @@ export class VcsUcliSession {
           this.emitSequence(marker.slice(this.sequencePrefix.length));
           return;
         }
+        if (this.emitFactory && marker.startsWith(this.factoryPrefix)) {
+          this.emitFactory(marker.slice(this.factoryPrefix.length));
+          return;
+        }
         if (this.emitField && marker.startsWith(this.fieldWavePrefix)) {
           this.emitField(marker.slice(this.fieldWavePrefix.length));
           return;
@@ -403,9 +410,9 @@ export class VcsUcliSession {
           const probe = /^\s*Stop point #(\d+) @ [^;]+;/.exec(marker)?.[1];
           if (probe && this.fieldProbeIds.has(probe)) return;
         }
-        if (this.sequenceProbeIds.size) {
+        if (this.sequenceProbeIds.size || this.factoryProbeIds.size) {
           const probe = /^\s*Stop point #(\d+) @ [^;]+;\s*$/i.exec(marker)?.[1];
-          if (probe && this.sequenceProbeIds.has(probe)) return;
+          if (probe && (this.sequenceProbeIds.has(probe) || this.factoryProbeIds.has(probe))) return;
         }
         const logpoint = marker.startsWith(this.logPrefix);
         if (logpoint && this.emitLog) {
@@ -698,6 +705,14 @@ export class VcsUcliSession {
       }
       case "recordUvmSequenceThreads":
         return { action, output: await this.installUvmSequenceThreadProbes(operation) };
+      case "recordUvmFactoryCreations":
+        return { action, output: await this.installUvmFactoryCreationProbes(operation) };
+      case "stopUvmFactoryCreations":
+        for (const id of this.factoryProbeIds) {
+          await this.send("stop -delete " + id, operation);
+          this.factoryProbeIds.delete(id);
+        }
+        return { action, output: "" };
       case "waveDesignScope": {
         const scope = quote(args.path === undefined ? "$root" : arg("path", vcsDesignScope));
         const kinds = args.portsOnly === true ? "ports"
@@ -1039,6 +1054,9 @@ export class VcsUcliSession {
         break;
       case "valueType":
         command = "show " + quote(arg("path", readPath)) + " -type -limit 1";
+        break;
+      case "uvmFactoryPrint":
+        command = "call {this.print(2)}";
         break;
       case "uvmPhaseCatalog":
         command = `apply {{} {
@@ -1524,6 +1542,9 @@ export class VcsUcliSession {
         break;
       case "stackUp":
         command = "stack -up " + arg("count", /^[1-9]\d*$/);
+        break;
+      case "stackDown":
+        command = "stack -down " + arg("count", /^[1-9]\d*$/);
         break;
       case "atSource":
         command =
@@ -2386,6 +2407,80 @@ export class VcsUcliSession {
     return installed.join(" ");
   }
 
+  private async installUvmFactoryCreationProbes(operation: AbortSignal) {
+    const routine = "uvm_pkg.\\uvm_default_factory::create_object_by_type ";
+    const location = await this.send(`set p [lindex [show ${quote(routine)} -where] 1]; \
+      binary encode hex [encoding convertto utf-8 [lindex $p 0]]`, operation);
+    if (!/^(?:[0-9a-f]{2})+$/.test(location)) throw Error("VCS could not locate the UVM factory source.");
+    const file = resolve(dirname(Buffer.from(location, "hex").toString("utf8")), "uvm_registry.svh");
+    if (!sourcePath.test(file) || (await stat(file)).size > 1024 * 1024)
+      throw Error("VCS could not read the UVM registry source.");
+    const contents = await readFile(file, "utf8");
+    let kind: string | undefined;
+    const returns = new Map<string, number>();
+    for (const [index, line] of contents.split(/\r?\n/).entries()) {
+      const method = /^\s*virtual\s+function\s+uvm_(object|component)\s+create_(object|component)\s*\(/.exec(line);
+      if (method && method[1] === method[2]) kind = method[1];
+      if (/^\s*endfunction\b/.test(line)) kind = undefined;
+      if (kind && /^\s*return\s+obj\s*;/.test(line)) {
+        if (returns.has(kind)) throw Error("The UVM registry return statements are ambiguous.");
+        returns.set(kind, index + 1);
+      }
+    }
+    if (returns.size !== 2) throw Error("The standard UVM object and component return statements are unavailable.");
+    const installed: string[] = [];
+    try {
+      for (const [kind, line] of returns) {
+        const callback = String.raw`apply {{prefix kind source line} {
+          set frames [split [string trim [stack]] "\n"];
+          set caller [lindex $frames end-1];
+          if {![regexp {uvm_pkg\.\\uvm_default_factory::(create_(object|component)_by_(?:name|type))\y} $caller -> method family] ||
+              $kind ne $family} {return};
+          set state [senv];
+          if {![regexp -line {^time:[ \t]+([0-9]+)} $state -> tick] ||
+              ![regexp -line {^timePrecision:[ \t]+([0-9]+)[ \t]*([a-z]+)} $state -> multiplier unit] ||
+              [catch {get obj.m_inst_id -radix decimal} id] || ![string is digit -strict $id] ||
+              [catch {get obj.type_name -radix decimal} type] || [string length $type] == 0} {
+            puts [format {%smissed} $prefix]; return
+          };
+          if {[string match create_component_* $method]} {
+            set missing [catch {get obj.m_name -radix decimal} path];
+          } else {
+            if {[catch {get name -radix decimal} name] || [catch {stack -up 1}]} {
+              puts [format {%smissed} $prefix]; return
+            };
+            set missing [catch {get parent_inst_path -radix decimal} parent];
+            if {[catch {stack -down 1}]} {set missing 1};
+            if {!$missing} {
+              set path [join [lsearch -all -inline -not -exact [list $parent $name] {}] "."]
+            };
+          };
+          if {$missing || [string length $path]+[string length $type] > 8192} {
+            puts [format {%smissed} $prefix]; return
+          };
+          set values [list $path $type];
+          set encoded [lmap value $values {binary encode hex [encoding convertto utf-8 $value]}];
+          puts "$prefix$tick $multiplier$unit $method $id $source $line [join $encoded { }]";
+          flush stdout
+        }} ${quote(this.factoryPrefix)} ${kind} ${Buffer.from(file).toString("hex")} ${line}`.replace(/\n\s*/g, " ");
+        const id = await this.send("stop -line " + line + " -file " + quote(file), operation);
+        if (!/^\d+$/.test(id)) throw Error("VCS did not return a factory tracepoint ID.");
+        installed.push(id);
+        const binding = await this.send("stop -show " + id, operation);
+        if (!new RegExp(`(?:^|\\s)-line ${line}(?:\\s|$)`).test(binding))
+          throw Error("VCS did not bind the standard UVM registry return statement.");
+        await this.send("stop -command " + quote(callback) + " " + id, operation);
+        await this.send("stop -quiet " + id, operation);
+        await this.send("stop -continue " + id, operation);
+      }
+    } catch (error) {
+      for (const id of installed) await this.send("stop -delete " + id, operation).catch(() => undefined);
+      throw error;
+    }
+    for (const id of installed) this.factoryProbeIds.add(id);
+    return installed.join(" ");
+  }
+
   private async stageTcl(command: string, operation: AbortSignal) {
     // Interactive UCLI can split a long input line inside a Tcl word.
     const encoded = Buffer.from(command).toString("base64");
@@ -2448,6 +2543,7 @@ export class VcsUcliSession {
     this.solverActive = false;
     this.objectBrowseQueryReady = false;
     this.sequenceProbeIds.clear();
+    this.factoryProbeIds.clear();
     this.fieldProbeIds.clear();
     this.commands.clear();
     this.countedBreakpoints.clear();

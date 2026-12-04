@@ -18,7 +18,7 @@ const indexes = new WeakMap<object, Map<string, AssertionIndex | SparseIndex | f
 
 function sparseIndex(value: unknown, independent: boolean): value is SparseIndex {
   const index = value as SparseIndex | undefined;
-  return !!index && (independent ? index.kind === "independent-v1" : index.kind === undefined) &&
+  return !!index && (independent ? index.kind === "independent-v2" : index.kind === undefined) &&
     typeof index.scale === "string" && Array.isArray(index.blocks) && index.blocks.length <= 8192;
 }
 

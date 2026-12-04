@@ -427,6 +427,12 @@ impl Symbols {
         std::str::from_utf8(&self.bytes[start..end - 1])
             .map_err(|_| invalid("Invalid UTF-8 in FSDB class symbol"))
     }
+
+    fn assertion_status(&self, id: u32) -> bool {
+        matches!(self.value(id), Ok("success" | "nonvacuous-success" | "failure" | "match" |
+            "no-match" | "incomplete" | "vacuous-success" | "vacuous-match" | "disabled" |
+            "accepted" | "on" | "off" | "kill"))
+    }
 }
 
 fn text_packet(
@@ -569,16 +575,13 @@ fn locations(file: &mut FileReader) -> io::Result<Vec<Location>> {
     }
     let mut cursor = Cursor::new(&bytes);
     let mut records = Vec::with_capacity(bytes.len() / 9);
-    // VCS also sets the upper location bit in transaction recordings with stable values only.
-    let known_flags = if file.container.has_glitches || file.container.has_event_sequence || file.container.has_transactions {
-        7
-    } else {
-        3
-    };
+    // VCS can set bit 2 for coincident assertion results and transactions,
+    // independently of the digital glitch and event sequence header flags.
+    const KNOWN_FLAGS: u8 = 7;
     while !cursor.remaining().is_empty() {
         let address = cursor.uint(8)?;
         let flags = cursor.byte()?;
-        if flags & !known_flags != 0 || records.is_empty() && address != 0 {
+        if flags & !KNOWN_FLAGS != 0 || records.is_empty() && address != 0 {
             return Err(invalid(
                 "Invalid FSDB index-location flags or initial address",
             ));
@@ -837,6 +840,7 @@ fn relation_packet(
     Ok(pairs)
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct AssertionAttempt {
     pub(super) start: u64,
     pub(super) end: u64,
@@ -852,6 +856,8 @@ pub(super) struct AssertionCheckpoint {
     address: usize,
     #[serde(with = "super::assertion_index::decimal")]
     previous_end: u64,
+    #[serde(default)]
+    status_first: bool,
 }
 
 pub(super) struct AssertionGroup {
@@ -864,6 +870,7 @@ fn assertion_sample(
     deltas: &[u64],
     sequence: bool,
     previous_end: u64,
+    status_first: bool,
 ) -> io::Result<AssertionAttempt> {
     let (opcode, sequence_width) = event_opcode(input.byte()?, sequence);
     if opcode >= 0x40 {
@@ -882,9 +889,16 @@ fn assertion_sample(
     if let Some(width) = sequence_width {
         input.uint(width)?;
     }
-    let duration = timestamp(input, 1 << ((opcode >> 2) & 3))?;
+    let first_width = 1 << ((opcode >> 2) & 3);
+    let second_width = 1 << (opcode & 3);
+    let (duration, status) = if status_first {
+        let status = input.uint(first_width)?;
+        (timestamp(input, second_width)?, status)
+    } else {
+        (timestamp(input, first_width)?, input.uint(second_width)?)
+    };
     let start = end.checked_sub(duration).ok_or_else(|| invalid("FSDB assertion starts before tick zero"))?;
-    let status = u32::try_from(input.uint(1 << (opcode & 3))?)
+    let status = u32::try_from(status)
         .map_err(|_| invalid("FSDB assertion status exceeds u32"))?;
     Ok(AssertionAttempt { start, end, status })
 }
@@ -894,6 +908,7 @@ fn assertion_packet(
     deltas: &[u64],
     record: &ExternalRecord,
     sequence: bool,
+    status_first: bool,
 ) -> io::Result<Vec<AssertionGroup>> {
     if input.take(6)? != [0x1b, 3, 16, 0, 0, 0] || record.states != 0 {
         return Err(invalid("Unrecognized FSDB assertion packet header"));
@@ -902,11 +917,11 @@ fn assertion_packet(
     let (mut first, mut end, mut max_delta) = (None, 0u64, 0);
     for offset in (0..record.count).step_by(ASSERTION_GROUP_ROWS) {
         let checkpoint = AssertionCheckpoint {
-            window: input.window, address: input.page_index * PAGE + input.position, previous_end: end,
+            window: input.window, address: input.page_index * PAGE + input.position, previous_end: end, status_first,
         };
         let mut attempts = Vec::with_capacity((record.count - offset).min(ASSERTION_GROUP_ROWS));
         for _ in offset..(offset + ASSERTION_GROUP_ROWS).min(record.count) {
-            let attempt = assertion_sample(input, deltas, sequence, end)?;
+            let attempt = assertion_sample(input, deltas, sequence, end, status_first)?;
             if first.is_some() {
                 max_delta = max_delta.max(attempt.end - end);
             } else {
@@ -1049,6 +1064,14 @@ impl EventReader {
 
     pub(super) fn read_assertion_chain(&mut self, file: &mut FileReader, signal: u32) -> io::Result<Vec<AssertionGroup>> {
         let sequence = file.container.has_event_sequence;
+        let extended_status = file.read(0x8f7, 1)?[0] & 0xf0 == 0x10;
+        if self.symbols.is_none() {
+            self.symbols = Some(Symbols::open(file)?);
+        }
+        let symbols = self.symbols.as_ref().unwrap();
+        // The option may appear without the extended status header marker.
+        let status_option = (0..symbols.starts.len() - 1)
+            .any(|id| matches!(symbols.value(id as u32), Ok("+fsdb+sva_status")));
         let mut address = self.table.get(signal as usize)
             .ok_or_else(|| invalid("Unknown FSDB assertion signal"))?.address;
         let mut segments = Vec::new();
@@ -1064,8 +1087,33 @@ impl EventReader {
             if count > 1_000_000 {
                 return Err(invalid("FSDB assertion exceeds decoded attempt budget"));
             }
-            let mut values = record.values(input, window)?;
-            segments.push(assertion_packet(&mut values, &self.dictionaries[window].deltas, &record, sequence)?);
+            let deltas = &self.dictionaries[window].deltas;
+            let segment = if extended_status || status_option {
+                let mut decode = |status_first| {
+                    let mut values = PagedInput::new(input.file, input.cache, PageKind::Value,
+                        window, record.value_page, record.value_position)?;
+                    let groups = assertion_packet(&mut values, deltas, &record, sequence, status_first)?;
+                    if !groups.iter().flat_map(|group| &group.attempts).all(|row| symbols.assertion_status(row.status)) {
+                        return Err(invalid("Unrecognized FSDB assertion status"));
+                    }
+                    Ok(groups)
+                };
+                if status_option {
+                    decode(true)?
+                } else {
+                    match (decode(false), decode(true)) {
+                        (Ok(groups), Err(_)) | (Err(_), Ok(groups)) => groups,
+                        (Ok(groups), Ok(other)) if groups.iter().flat_map(|group| &group.attempts)
+                            .eq(other.iter().flat_map(|group| &group.attempts)) => groups,
+                        (Ok(_), Ok(_)) => return Err(invalid("Ambiguous FSDB assertion status layout")),
+                        (Err(error), Err(_)) => return Err(error),
+                    }
+                }
+            } else {
+                let mut values = record.values(input, window)?;
+                assertion_packet(&mut values, deltas, &record, sequence, false)?
+            };
+            segments.push(segment);
             address = previous;
         }
         Ok(segments.into_iter().rev().flatten().collect())
@@ -1087,7 +1135,7 @@ impl EventReader {
             checkpoint.address / PAGE, checkpoint.address % PAGE)?;
         let mut end = checkpoint.previous_end;
         (0..count).map(|_| {
-            let row = assertion_sample(&mut values, deltas, sequence, end)?;
+            let row = assertion_sample(&mut values, deltas, sequence, end, checkpoint.status_first)?;
             end = row.end;
             Ok(row)
         }).collect()

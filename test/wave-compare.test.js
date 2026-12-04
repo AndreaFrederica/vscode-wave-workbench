@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const assert = require("node:assert/strict");
-const { mkdir, mkdtemp, readFile, rm, symlink, writeFile } = require("node:fs/promises");
+const { copyFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
@@ -25,7 +25,10 @@ const { decoderStateLabels, findFsmSample, findFsmSequence, findStateTransition,
 const { firstUnknown } = require("../dist/wave-trace-unknown");
 const { linkVerificationTransactions, readVerificationEvents } = require("../dist/verification-events");
 const { assertionSummaryTool } = require("../dist/verification-assertion-summary");
-const { collectRecordedVerdiAssertion } = require("../dist/regression-rerun");
+const {
+  collectRecordedVerdiAssertion, evaluateRecordedVerdiAssertions, importAssertionEvaluation, readAssertionEvaluation,
+} = require("../dist/regression-rerun");
+const { readVerdiAssertionReport } = require("../dist/verdi-assertion-operations");
 const { compareAssertionRecordings } = require("../dist/verification-assertion-compare");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
 const { protocolTransactionKey } = require("../dist/shared/protocol-transaction-key");
@@ -5980,7 +5983,8 @@ test("sequence stages stay with the unique FSDB attempt start", async t => {
     start: String(start), tick: String(tick), scaleFs: "1000000", ...extra,
   });
   const lines = [
-    step(1, 1, "request"), step(3, 3, "request"), step(1, 3, "wait"),
+    step(1, 1, "request", { localVariables: { captured: "10xz" } }),
+    step(3, 3, "request", { localVariables: { captured: "0001" } }), step(1, 3, "wait"),
     step(1, 3, "check enable"), step(1, 4, "other instance", { path: "tb.other" }),
     '"tb.sv", 10: tb.check: started at 1ns failed at 5ns',
     "  Offending 'ack'",
@@ -6010,6 +6014,8 @@ test("sequence stages stay with the unique FSDB attempt start", async t => {
   const summary = await browse();
   assert.equal(summary.stageLog.filename, log);
   assert.deepEqual(summary.attempts.map(attempt => attempt.stageEvidence.stages.map(stage => stage.record)), [[1, 3, 4], [2]]);
+  assert.deepEqual(summary.attempts.map(attempt => attempt.stageEvidence.stages[0].localVariables),
+    [{ captured: "10xz" }, { captured: "0001" }]);
   attempts.push({ path: original.path, status: "success", start: "1", end: "6" });
   const ambiguous = await getEvidence();
   assert.equal(ambiguous.stageEvidence.status, "ambiguous");
@@ -6026,6 +6032,8 @@ test("sequence stages stay with the unique FSDB attempt start", async t => {
   const invalidSummary = await browse();
   assert.equal(invalidSummary.stageLog.invalid, 1);
   assert.equal(invalidSummary.attempts[0].stageEvidence.status, "incomplete");
+  await writeFile(log, [...lines, step(1, 2, "invalid local", { localVariables: { captured: "10xz\n" } })].join("\n"));
+  assert.equal((await browse()).stageLog.invalid, 1);
 });
 
 test("Verdi annotations must identify the exact FSDB and attempt requested", async t => {
@@ -6104,6 +6112,34 @@ test("direct Verdi analysis verifies all native attempts at the selected interva
   attempts.shift();
   await assert.rejects(collect(), /one uniquely identified FSDB attempt/);
   await assert.rejects(collect(false), /could not verify/);
+});
+
+test("external assertion evaluation imports matching reader logs and rejects conflicting input or output paths", async t => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "wave-external-assertions-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const log = path.join(workspace, "assertEvalLog");
+  const source = path.join(workspace, "original.fsdb");
+  const other = path.join(workspace, "another.fsdb");
+  const evaluated = path.join(log, "evaluate_result.fsdb");
+  await mkdir(log);
+  await Promise.all([source, other, evaluated].map(file => writeFile(file, "fixture")));
+  const input = path.join(log, "fsdb.00000.log");
+  const output = path.join(log, "fsdb.00001.log");
+  const command = "Command Line: /bin/assertEval -ssf ./original.fsdb -store all\n";
+  const pathLine = file => "# The corresponding FSDB file is " + file + "\n";
+  const inputRecord = file => pathLine(file) + "[BASIC]dumper version : FSDB Dumper for VCS, Release Verdi\n";
+  await Promise.all([
+    writeFile(path.join(log, "turbo.log"), command),
+    writeFile(input, inputRecord(other)),
+    writeFile(output, pathLine(evaluated)),
+  ]);
+  await assert.rejects(importAssertionEvaluation(evaluated, log, operation()), /different input recordings/);
+  await Promise.all([writeFile(input, inputRecord(source)), writeFile(output, pathLine(other))]);
+  await assert.rejects(importAssertionEvaluation(evaluated, log, operation()), /selected evaluation FSDB/);
+  await writeFile(output, pathLine(evaluated));
+  const pair = await importAssertionEvaluation(evaluated, log, operation());
+  assert.equal(pair.original, source);
+  assert.deepEqual(await readAssertionEvaluation(evaluated), pair);
 });
 
 test("assertion comparison preserves original ticks and ambiguous same-start observations", async () => {
@@ -6490,6 +6526,80 @@ test("Verdi operation annotations keep native timing and exclude local names fro
 });
 
 const assertionFixture = process.env.WAVE_TEST_NATIVE_ASSERTIONS;
+const successfulAssertionFixture = process.env.WAVE_TEST_VCS_SUCCESSFUL_ASSERTIONS;
+test("independent FSDB preserves coincident successful and failed attempts in VCS status layouts", {
+  skip: !successfulAssertionFixture || !process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY ||
+    !process.env.WAVE_WORKBENCH_VERDI_BACKEND,
+}, async () => {
+  const sdk = new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND);
+  const independent = new Backend(process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY,
+    { args: ["--independent"], useVerdiLibraries: false });
+  try {
+    for (const mode of ["success", "index-only", "status-only", "indexed", "env-status", "wide"]) {
+      const filename = path.join(successfulAssertionFixture, mode, "waves.fsdb");
+      const [vendor, native] = await Promise.all([
+        sdk.request("fsdbAssertions", { path: filename }), independent.request("fsdbAssertions", { path: filename }),
+      ]);
+      assert.equal(native.unreadable, 0, mode);
+      assert.deepEqual(native.attempts, vendor.attempts, mode);
+      assert.deepEqual(native.attempts.filter(row => row.path === "top.b").map(row => row.status), ["success", "failure"]);
+      if (mode !== "wide") {
+        const window = { paths: ["top.b"], firstStartFs: "5000000", lastStartFs: "5000000" };
+        const indexed = await independent.request("fsdbAssertions", {
+          path: filename, assertionWindow: { ...window, buildSparseIndex: true },
+        });
+        const cached = await independent.request("fsdbAssertions", {
+          path: filename, assertionWindow: { ...window, sparseIndex: indexed.assertionSparseIndex },
+        });
+        assert.equal(cached.assertionSparseIndexUsed, true, mode);
+        assert.deepEqual(cached.attempts, [{ path: "top.b", start: "5", end: "9", status: "success" }], mode);
+      }
+    }
+  } finally {
+    sdk.dispose();
+    independent.dispose();
+  }
+});
+
+const overlappingAssertionFixture = process.env.WAVE_TEST_VERDI_OVERLAPPING_EXPRESSIONS;
+test("Verdi evaluation links same-end failures to distinct original Analyzer annotations", {
+  skip: !overlappingAssertionFixture || !process.env.VERDI_HOME || !process.env.WAVE_WORKBENCH_VERDI_BACKEND,
+}, async t => {
+  const workspace = await mkdtemp(path.join(tmpdir(), "wave-assertion-evaluation-test-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const original = path.join(workspace, "overlap.fsdb");
+  const source = path.join(workspace, "overlap.sv");
+  const filelist = path.join(workspace, "sources.f");
+  const simulation = path.join(overlappingAssertionFixture, "simv");
+  await Promise.all([
+    copyFile(path.join(overlappingAssertionFixture, "overlap.fsdb"), original),
+    copyFile(path.join(overlappingAssertionFixture, "overlap.sv"), source),
+    writeFile(filelist, "./overlap.sv\n"),
+  ]);
+  const backend = () => new Backend(process.env.WAVE_WORKBENCH_VERDI_BACKEND);
+  const signal = AbortSignal.timeout(60000);
+  const evaluation = await evaluateRecordedVerdiAssertions(original, filelist, signal);
+  t.after(() => rm(path.dirname(evaluation.evaluated), { recursive: true, force: true }));
+  const link = await readAssertionEvaluation(evaluation.evaluated);
+  assert.equal(link.original, original);
+  const output = await readVerificationEvents(evaluation.evaluated, { kind: "assertion", backend }, signal);
+  const failures = output.events.filter(event => event.path === "top.b" && event.nativeStatus === "failure");
+  assert.deepEqual(failures.map(event => [event.tick, event.endTick]), [["3", "9"], ["5", "9"]]);
+  const locals = [];
+  for (const failure of failures) {
+    const collected = await collectRecordedVerdiAssertion(link.original, simulation, failure, backend, signal,
+      undefined, link.originalIdentity);
+    t.after(() => rm(path.dirname(collected.report), { recursive: true, force: true }));
+    assert.equal(collected.verdiAssertionAnalysis.status, "collected");
+    const report = await readVerdiAssertionReport(collected.report, signal);
+    locals.push(report.operations.find(row => row.expression === "captured" && row.local === "variable").value);
+  }
+  assert.deepEqual(locals, ["'h1", "'h2"]);
+  await copyFile(original, original + ".replacement");
+  await rename(original + ".replacement", original);
+  await assert.rejects(readAssertionEvaluation(evaluation.evaluated), /recording changed/);
+});
+
 test("VCS VPI and Verdi FSDB align native assertion attempts and expose coverage", {
   skip: !assertionFixture,
 }, async () => {

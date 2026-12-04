@@ -34,9 +34,12 @@ import {
 import { recordedUvmObjectMembers } from "./verification-uvm-wave";
 import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
-import { collectRecordedVerdiAssertion, regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression } from "./regression-rerun";
+import {
+  collectRecordedVerdiAssertion, evaluateRecordedVerdiAssertions, importAssertionEvaluation, readAssertionEvaluation,
+  regressionRerunTool, rerunRegressionGroups, rerunVerificationRegression,
+} from "./regression-rerun";
 import { showLogTrack } from "./wave-log-track";
-import { assertionStagesForAttempts, summarizeAssertionAttempts } from "./verification-assertion-summary";
+import { assertionStagesForAttempts, readRecordedExpressions, summarizeAssertionAttempts } from "./verification-assertion-summary";
 import { compareAssertionRecordings } from "./verification-assertion-compare";
 import { importDvsimRegression } from "./regression-dvsim";
 import { createComparisonRunner } from "./wave-compare-run";
@@ -92,7 +95,7 @@ import { basename, dirname, resolve } from "node:path";
 import { resolveBoundSource } from "./rtl-project-binding";
 import { readSimulationFilelist } from "./vide-project-config";
 import { readAdjacentTraceBuildManifest, readTraceBuildManifest } from "./rtl-build-verification";
-import { assertFsdbRecordingIdentity, inspectFsdbRecording } from "./fsdb-recording";
+import { assertFsdbRecordingIdentity, inspectFsdbRecording, isVirtualFsdb } from "./fsdb-recording";
 
 import type { GetViewer, ReportError } from "./wave-extension-types";
 import type { Viewer } from "./viewer";
@@ -133,6 +136,7 @@ export function registerWaveCommands(
   {
     context,
     getCurrent,
+    getRecordingViewer,
     report,
     projectChanges,
     showCache,
@@ -160,6 +164,7 @@ export function registerWaveCommands(
   }: {
     context: vscode.ExtensionContext;
     getCurrent: GetViewer;
+    getRecordingViewer: (filename: string) => Viewer | undefined;
     report: ReportError;
     projectChanges: vscode.EventEmitter<vscode.CustomDocumentContentChangeEvent<Viewer["document"]>>;
     showCache: () => void;
@@ -214,6 +219,101 @@ export function registerWaveCommands(
     context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
     file, (message) => console.debug(message), "verdi",
   ).createWave();
+  const createIndependentVerificationBackend = (file: string) => backendPlan(
+    context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
+    file, (message) => console.debug(message), "independent",
+  ).createWave();
+
+  async function browseAssertionExpressions(
+    filename: string, identity: string, event: VerificationEvent, viewer: Viewer,
+  ) {
+    const attempt = event.nativeTime;
+    const window = attempt?.end === undefined ? undefined : {
+      startFs: String(BigInt(attempt.start) * BigInt(attempt.scaleFs)),
+      endFs: String(BigInt(attempt.end) * BigInt(attempt.scaleFs)),
+    };
+    let currentWindow = window;
+    for (;;) {
+      const result = await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title: "Reading recorded assertion expressions", cancellable: true,
+      }, async (_, token) => {
+        const controller = new AbortController();
+        const cancel = token.onCancellationRequested(() => controller.abort());
+        try {
+          return await readRecordedExpressions(createIndependentVerificationBackend, filename, event.path,
+            controller.signal, { window: currentWindow, recordingIdentity: identity });
+        } finally {
+          cancel.dispose();
+        }
+      });
+      if (viewer.disposed) return;
+      const notes = [
+        currentWindow && currentWindow.startFs + "–" + currentWindow.endFs + " fs",
+        !result.finalized && "Recording is still being written",
+        result.truncated && "Record limit reached",
+        result.unreadable && result.unreadable + " unreadable records",
+      ].filter(Boolean).join(" · ");
+      const option = await vscode.window.showQuickPick([
+        ...(window ? [{ label: currentWindow ? "Show entire recording" : "Show attempt time window",
+          action: "window", expression: undefined }] : []),
+        ...(vscode.workspace.isTrusted && window ? [{ label: "Open Verdi Analyzer for selected attempt…",
+          action: "analyzer", expression: undefined }] : []),
+        ...result.expressions.map(expression => ({
+          label: expression.path, description: expression.attempts.length + " recorded runs",
+          detail: expression.dependencies.join(" · "), action: "expression", expression,
+        })),
+        { label: "Property dependencies", description: result.dependencies.join(" · "), action: "dependencies",
+          expression: undefined },
+      ], { title: "Recorded assertion expressions · " + event.path, matchOnDescription: true, matchOnDetail: true,
+        placeHolder: [!result.expressions.length && "No recorded subexpressions", notes].filter(Boolean).join(" · ") });
+      if (!option || viewer.disposed) return;
+      if (option.action === "window") {
+        currentWindow = currentWindow ? undefined : window;
+        continue;
+      }
+      if (option.action === "analyzer")
+        return openRecordedAssertionAnalyzer(vscode.Uri.file(filename), event, viewer, identity);
+      const expression = option.expression;
+      if (!expression) {
+        await vscode.window.showQuickPick(result.dependencies.map(label => ({ label })), {
+          title: "Recorded dependencies · " + event.path, placeHolder: result.dependencies.length
+            ? undefined : "No recorded property dependencies",
+        });
+        continue;
+      }
+      const rows = expression.attempts.map(row => {
+        const candidates = row.rootTimeCandidates;
+        const timingEvidence = candidates?.examples.length ?
+          (candidates.examples.length === 1 ? "One containing attempt" : "Multiple containing attempts") +
+            " · " + candidates.examples.map(attempt => attempt.start + "–" + attempt.end +
+              (attempt.status ? " " + attempt.status : "")).join(", ") +
+            (candidates.more ? ", …" : "") :
+          result.rootTimingComplete ? "No containing attempt in the recording" : undefined;
+        return {
+          label: row.status + " · " + row.start + "–" + row.end + " ticks",
+          description: timingEvidence,
+          detail: [result.scale + " per tick", !result.rootTimingComplete && "Containing attempts may be incomplete"]
+            .filter(Boolean).join(" · "),
+          row,
+        };
+      });
+      const selected = await vscode.window.showQuickPick<(typeof rows)[number]>(rows, {
+        title: expression.path, matchOnDescription: true,
+        placeHolder: ["Waveform cursor moves to the end tick", notes].filter(Boolean).join(" · "),
+      });
+      if (!selected || viewer.disposed) return;
+      await assertFsdbRecordingIdentity(filename, identity);
+      const target = resolve(viewer.uri.fsPath) === resolve(filename) ? viewer : await openWaveform(filename);
+      await assertFsdbRecordingIdentity(filename, identity);
+      if (!target || target.disposed) return;
+      const physical = BigInt(selected.row.end) * femtosecondsPerTick(result.scale);
+      const tick = waveformTickAtTime(target, physical);
+      if (tick === undefined) throw Error("The recorded expression end cannot be located in the waveform.");
+      target.panel.reveal(target.panel.viewColumn, true);
+      await editWaveView(target, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(30000));
+      return;
+    }
+  }
   type ProtocolBinding = { signature: string; dispose(): void };
   const protocolBindings = new WeakMap<Viewer, Map<string, ProtocolBinding>>();
   function syncProtocolBindings(viewer: Viewer, view: WaveState) {
@@ -1971,12 +2071,22 @@ export function registerWaveCommands(
       ].join(" · "));
   }
 
-  async function openRecordedAssertionAnalyzer(file: vscode.Uri, attempt: VerificationEvent, viewer?: Viewer) {
-    const kdb = file.fsPath === viewer?.uri.fsPath
-      ? viewer.kdb?.kind === "kdb" ? viewer.kdb.path : viewer.document.savedKdb
-      : undefined;
+  async function openRecordedAssertionAnalyzer(
+    file: vscode.Uri, attempt: VerificationEvent, viewer?: Viewer, identity?: string,
+  ) {
+    await assertFsdbRecordingIdentity(file.fsPath, identity);
+    const evaluation = await readAssertionEvaluation(file.fsPath);
+    if (evaluation) {
+      file = vscode.Uri.file(evaluation.original);
+      identity = evaluation.originalIdentity;
+    }
+    const sourceView = file.fsPath === viewer?.uri.fsPath ? viewer : getRecordingViewer(file.fsPath);
+    const kdb = sourceView?.kdb?.kind === "kdb" ? sourceView.kdb.path : sourceView?.document.savedKdb;
     const simulation = kdb?.endsWith(".daidir") ? kdb.slice(0, -".daidir".length) :
-      (await vscode.window.showOpenDialog({ title: "Select the VCS executable for this FSDB", canSelectMany: false }))?.[0]?.fsPath;
+      (await vscode.window.showOpenDialog({
+        title: "Select the VCS executable for this FSDB", canSelectMany: false,
+        defaultUri: vscode.Uri.file(dirname(file.fsPath)),
+      }))?.[0]?.fsPath;
     if (!simulation) return;
     const verdiHome = vscode.workspace.getConfiguration("waveWorkbench", file).get<string>("verdiHome");
     const analysis = await vscode.window.withProgress({
@@ -1986,11 +2096,12 @@ export function registerWaveCommands(
       const cancel = token.onCancellationRequested(() => controller.abort());
       try {
         return await collectRecordedVerdiAssertion(file.fsPath, simulation, attempt,
-          createVerificationBackend, controller.signal, verdiHome || undefined);
+          createVerificationBackend, controller.signal, verdiHome || undefined, identity);
       } finally {
         cancel.dispose();
       }
     });
+    if (evaluation) await assertFsdbRecordingIdentity(evaluation.evaluated, evaluation.evaluatedIdentity);
     const document = await vscode.workspace.openTextDocument(analysis.report);
     await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
     const native = analysis.verdiAssertionAnalysis;
@@ -4151,6 +4262,57 @@ export function registerWaveCommands(
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-sequences"),
     browseAssertions: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "assertions"),
+    importAssertionEvaluation: async (recordingUri?: vscode.Uri, logUri?: vscode.Uri, consoleUri?: vscode.Uri) => {
+      const current = getCurrent()?.uri;
+      const recording = recordingUri ?? (current && isFsdb(current.fsPath) && !isVirtualFsdb(current.fsPath) ? current :
+        (await vscode.window.showOpenDialog({ title: "Select the Verdi evaluation FSDB", filters: { FSDB: ["fsdb"] } }))?.[0]);
+      if (!recording) return;
+      const log = logUri ?? (await vscode.window.showOpenDialog({
+        title: "Select the assertEval log directory",
+        canSelectFolders: true, canSelectFiles: false,
+        defaultUri: vscode.Uri.file(dirname(recording.fsPath)),
+      }))?.[0];
+      if (!log) return;
+      let consoleFile = consoleUri?.fsPath;
+      const outputReaderLog = vscode.Uri.file(resolve(log.fsPath, "fsdb.00001.log"));
+      if (!consoleFile && !await Promise.resolve(vscode.workspace.fs.stat(outputReaderLog)).catch(() => undefined)) {
+        consoleFile = (await vscode.window.showOpenDialog({
+          title: "Select the console log containing the completed assertEval output",
+          filters: { "Verdi console log": ["log", "txt"] }, defaultUri: vscode.Uri.file(dirname(log.fsPath)),
+        }))?.[0]?.fsPath;
+        if (!consoleFile) return;
+      }
+      const pair = await importAssertionEvaluation(recording.fsPath, log.fsPath, AbortSignal.timeout(30000), consoleFile);
+      void vscode.window.showInformationMessage("Linked the Verdi evaluation to " + pair.original);
+      return pair;
+    },
+    evaluateAssertions: async (recordingUri?: vscode.Uri, sourceUri?: vscode.Uri) => {
+      if (!vscode.workspace.isTrusted) throw Error("Verdi assertion evaluation requires a trusted workspace.");
+      const current = getCurrent()?.uri;
+      const recording = recordingUri ?? (current && isFsdb(current.fsPath) && !isVirtualFsdb(current.fsPath) ? current :
+        (await vscode.window.showOpenDialog({ title: "Select the original VCS FSDB", filters: { FSDB: ["fsdb"] } }))?.[0]);
+      if (!recording) return;
+      const source = sourceUri ?? (await vscode.window.showOpenDialog({
+        title: "Select the Verdi file list or SystemVerilog source",
+        filters: { "Verdi design input": ["f", "sv", "v"] },
+      }))?.[0];
+      if (!source) return;
+      const verdiHome = vscode.workspace.getConfiguration("waveWorkbench", recording).get<string>("verdiHome");
+      const result = await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title: "Evaluating recorded assertions in Verdi", cancellable: true,
+      }, async (_, token) => {
+        const controller = new AbortController();
+        const cancel = token.onCancellationRequested(() => controller.abort());
+        try {
+          return await evaluateRecordedVerdiAssertions(recording.fsPath, source.fsPath, controller.signal, verdiHome);
+        } finally {
+          cancel.dispose();
+        }
+      });
+      const target = await openWaveform(result.evaluated);
+      if (target && !target.disposed)
+        await vscode.commands.executeCommand("waveWorkbench.browseAssertions", vscode.Uri.file(result.evaluated));
+    },
     openAssertionComparison: async (uri?: vscode.Uri) => {
       const project = uri ?? (await vscode.window.showOpenDialog({
         title: "Open an assertion comparison project", filters: { "Assertion comparison project": ["json"] },
@@ -4178,10 +4340,7 @@ export function registerWaveCommands(
         try {
           return await compareAssertionRecordings(
             dirname(args.project ?? args.reference), args, controller.signal, createVerificationBackend,
-            file => backendPlan(
-              context, vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(file)),
-              file, (message) => console.debug(message), "independent",
-            ).createWave(),
+            createIndependentVerificationBackend,
           );
         } finally {
           cancel.dispose();
@@ -4252,6 +4411,7 @@ export function registerWaveCommands(
         })
       )?.[0];
       if (!file) return;
+      const assertionSnapshot = assertions && isFsdb(file.fsPath) ? await inspectFsdbRecording(file.fsPath) : undefined;
       const sequenceVersion = sequences ? transactionRecording(file.fsPath) : undefined;
       if (nativeTable && !isFsdb(file.fsPath)) throw Error("Select an FSDB transaction recording.");
       let transactionQuery: TransactionScope | undefined;
@@ -4335,7 +4495,7 @@ export function registerWaveCommands(
               file.fsPath,
               { scale: viewer.meta.scale, backend: createVerificationBackend, transactionQuery,
                 ...(nativeTable && { kind: "transaction" as const }),
-                ...(assertions && { kind: "assertion" as const }) },
+                ...(assertions && { kind: "assertion" as const, recordingIdentity: assertionSnapshot?.identity }) },
               controller.signal,
             );
           } finally {
@@ -4472,6 +4632,7 @@ export function registerWaveCommands(
           }
           const [stageLog] = await vscode.window.showOpenDialog({
             title: "Select the simulator log for this FSDB",
+            defaultUri: vscode.Uri.file(dirname(file.fsPath)),
             filters: { "Simulator logs": ["log", "txt", "jsonl"] },
           }) ?? [];
           if (stageLog) stageEvidence = await assertionStagesForAttempts(stageLog.fsPath,
@@ -4480,21 +4641,28 @@ export function registerWaveCommands(
         }
         const stages = stageEvidence?.evidence.get(event.record)?.stages;
         const canAnalyze = vscode.workspace.isTrusted && isFsdb(file.fsPath) && event.nativeTime?.end !== undefined;
-        if (canAnalyze || stages?.length) {
+        const expressionIdentity = assertionSnapshot && !assertionSnapshot.segmented && !isVirtualFsdb(file.fsPath) &&
+          viewer.meta.axis !== "frequency" && viewer.meta.axis !== "sweep" ? assertionSnapshot.identity : undefined;
+        if (canAnalyze || expressionIdentity || stages?.length) {
           const selectedStage = await vscode.window.showQuickPick([
-            { label: "Attempt end", description: "", stage: undefined, analyze: false },
-            ...(canAnalyze ? [{ label: "Open Verdi Assertion Analyzer…", description: "", stage: undefined, analyze: true }] : []),
+            { label: "Attempt end", description: "", stage: undefined, action: "end" },
+            ...(canAnalyze ? [{ label: "Open Verdi Assertion Analyzer…", description: "", stage: undefined, action: "analyzer" }] : []),
+            ...(expressionIdentity ? [{ label: "Browse recorded expressions…", description: "", stage: undefined, action: "expressions" }] : []),
             ...(stages ?? []).map(stage => ({
               label: stage.sequence + " · " + stage.stage,
               description: stage.tickFs + " fs · log line " + stage.record,
+              detail: Object.entries(stage.localVariables ?? {}).map(([name, value]) => name + "=" + value).join(" · "),
               stage,
-              analyze: false,
+              action: "stage",
             })),
-          ], { title: "Inspect assertion attempt", matchOnDescription: true });
+          ], { title: "Inspect assertion attempt", matchOnDescription: true, matchOnDetail: true });
           if (!selectedStage || viewer.disposed) return;
           await assertFsdbRecordingIdentity(recording.filename,
-            coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined);
-          if (selectedStage.analyze) return openRecordedAssertionAnalyzer(file, event, viewer);
+            assertionSnapshot?.identity ?? (coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined));
+          if (selectedStage.action === "analyzer")
+            return openRecordedAssertionAnalyzer(file, event, viewer, assertionSnapshot?.identity);
+          if (selectedStage.action === "expressions" && expressionIdentity)
+            return browseAssertionExpressions(recording.filename, expressionIdentity, event, viewer);
           if (selectedStage.stage && stageEvidence) {
             const stage = selectedStage.stage;
             const physical = BigInt(stage.tickFs);
@@ -4556,7 +4724,7 @@ export function registerWaveCommands(
       ))?.event;
       if (!event || viewer.disposed) return;
       await assertFsdbRecordingIdentity(recording.filename,
-        coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined);
+        assertionSnapshot?.identity ?? (coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined));
       if (event.nativeTransaction) {
         await browseNativeTransaction(viewer, recording, event, uvmStreams, transactionQuery);
         return;

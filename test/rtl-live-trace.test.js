@@ -6406,6 +6406,132 @@ test("VCS DAP binds sequence method breakpoints to a live object across nested c
   await assert.rejects(request("waveSetVcsUvmSequenceBreakpoint", { ...parent, method: "body" }), /selection expired/);
 });
 
+const nativeUvmFactoryDirectory = process.env.WAVE_TEST_VCS_LIVE_FACTORY;
+test("VCS DAP reads live UVM factory registrations and overrides from the active receiver", {
+  skip: !nativeUvmFactoryDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-factory-dap-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) =>
+    debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(nativeUvmFactoryDirectory, "simv"),
+    plusargs: ["+UVM_NO_RELNOTES"] });
+  await request("configurationDone");
+  await request("waveSetVcsRoutineBreakpoint", { path: "factory_history_tb.\\factory_test::run_phase " });
+  await request("continue");
+  await assert.rejects(request("waveVcsUvmFactorySnapshot"), /Stop in a uvm_default_factory method/);
+  const { body: breakpoint } = await request("waveSetVcsUvmFactoryCreationBreakpoint",
+    { method: "create_object_by_type", name: "exact" });
+  const hit = await request("continue");
+  assert.ok(hit.events.some(entry => entry.event === "stopped" && entry.body.hitBreakpointIds.includes(breakpoint.id)));
+  const { body: snapshot } = await request("waveVcsUvmFactorySnapshot");
+  assert.equal(snapshot.registeredTypeCount, 63);
+  assert.equal(snapshot.namedTypes.length, 54);
+  assert.ok(snapshot.namedTypes.includes("factory_test"));
+  assert.deepEqual(snapshot.overrides, [
+    { originalType: "payload", instance: "uvm_test_top.exact", overrideType: "exact_payload" },
+    { originalType: "payload", overrideType: "general_payload" },
+  ]);
+  assert.deepEqual(snapshot.creation, {
+    method: "create_object_by_type", instancePath: "uvm_test_top.exact", requestedType: "payload",
+  });
+  assert.deepEqual((await request("waveVcsUvmFactorySnapshot")).body, snapshot);
+  const readCreation = () => request("waveVcsUvmFactorySnapshot").then(reply => reply.body.creation, error => {
+    if (/Stop in a uvm_default_factory method/.test(String(error))) return undefined;
+    throw error;
+  });
+  let dispatch;
+  for (let step = 0; step < 10; step++) {
+    await request("next");
+    dispatch = await readCreation();
+    if (dispatch?.resolvedType) break;
+  }
+  assert.equal(dispatch.resolvedType, "exact_payload");
+  assert.equal(dispatch.requestedType, undefined);
+  assert.equal(dispatch.result, undefined);
+  await request("stepIn");
+  let creation;
+  for (let step = 0; step < 6; step++) {
+    creation = await readCreation();
+    if (creation?.result) break;
+    await request("next");
+  }
+  assert.equal(creation.instancePath, "uvm_test_top.exact");
+  assert.equal(creation.result.type, "exact_payload");
+  assert.match(creation.result.id, /^\d+$/);
+  assert.match(creation.result.source.file, /uvm_registry\.svh$/);
+  assert.deepEqual((await request("waveVcsUvmFactorySnapshot")).body.creation, creation);
+});
+
+test("VCS DAP records UVM factory returns while running through creation calls", {
+  skip: !nativeUvmFactoryDirectory,
+  timeout: 30000,
+}, async t => {
+  const { AutomationDebugger } = require("../dist/wave-debug-tools");
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "wave-uvm-factory-history-"));
+  const debug = new AutomationDebugger({
+    root, active: () => undefined, start: () => { throw Error("Expected a native VCS session."); }, stop: () => {},
+  });
+  t.after(async () => {
+    debug.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const request = (command, args = {}) => debug.request({ command, arguments: args }, AbortSignal.timeout(12000));
+  await request("initialize");
+  await request("launch", { backend: "vcs-ucli", program: path.join(nativeUvmFactoryDirectory, "simv"),
+    plusargs: ["+UVM_NO_RELNOTES"] });
+  await request("configurationDone");
+  await request("waveVcsRecordUvmFactoryCreations", { enabled: true });
+  const { body: breakpoint } = await request("waveSetVcsRoutineBreakpoint",
+    { path: "uvm_pkg.\\uvm_final_phase::exec_func " });
+  const hit = await request("continue");
+  assert.deepEqual(hit.events.filter(event => event.event === "stopped").map(event => event.body.hitBreakpointIds),
+    [[breakpoint.id]]);
+  const { body: history } = await request("waveVcsUvmFactoryHistory");
+  const objects = history.events.filter(row => row.instancePath.startsWith("uvm_test_top."));
+  assert.deepEqual(objects.map(row => [row.tick, row.instancePath, row.type]), [
+    ["1", "uvm_test_top.general", "general_payload"],
+    ["2", "uvm_test_top.exact", "exact_payload"],
+    ["3", "uvm_test_top.other", "general_payload"],
+  ]);
+  assert.equal(new Set(objects.map(row => row.id)).size, 3);
+  assert.ok(history.events.some(row => row.method === "create_component_by_name" &&
+    row.instancePath === "uvm_test_top" && row.type === "factory_test"));
+  assert.equal(history.missed, 1);
+  await request("waveVcsRecordUvmFactoryCreations", { enabled: false });
+  assert.deepEqual((await request("waveVcsUvmFactoryHistory")).body, { ...history, enabled: false });
+  const { body: exported } = await request("waveVcsExportUvmFactoryHistory", { path: path.join(root, "creation.uvm-factory.json") });
+  const { uvmFactoryHistoryTool } = require("../dist/uvm-factory-creation-recording");
+  const closedWindow = { startFs: "2000000", endFs: "2000000", instancePath: "uvm_test_top.exact", pass: 1 };
+  const archived = await uvmFactoryHistoryTool(root, { path: exported.path, ...closedWindow }, AbortSignal.timeout(5000));
+  assert.equal(archived.total, history.events.length);
+  assert.equal(archived.missed, history.missed);
+  assert.equal(archived.recordingAtExport, false);
+  assert.deepEqual(archived.events, [objects[1]]);
+  const originalSource = objects[1].source.file;
+  const relocatedSource = path.join(root, "local", "uvm_registry.svh");
+  await fs.mkdir(path.dirname(relocatedSource), { recursive: true });
+  await fs.copyFile(originalSource, relocatedSource);
+  const mappedQuery = { path: exported.path, ...closedWindow,
+    sourcePathMappings: { [path.dirname(originalSource)]: "local" } };
+  const relocated = await uvmFactoryHistoryTool(root, mappedQuery, AbortSignal.timeout(5000));
+  assert.deepEqual(relocated.sourceLocations,
+    [{ recordedFile: originalSource, file: relocatedSource, status: "verified" }]);
+  await fs.appendFile(relocatedSource, "\n// Different source snapshot\n");
+  const changed = await uvmFactoryHistoryTool(root, mappedQuery, AbortSignal.timeout(5000));
+  assert.equal(changed.sourceLocations[0].status, "changed");
+  assert.deepEqual(changed.events, [objects[1]]);
+});
+
 test("VCS DAP stops once at the selected UVM common phase entry", {
   skip: !nativeUvmDebugDirectory,
   timeout: 30000,

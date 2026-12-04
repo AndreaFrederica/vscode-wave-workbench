@@ -17,10 +17,12 @@ import { mapRegressionSource } from "./regression-source-changes";
 import { readSolverDistribution, readSolverRelations, solverExpressionReferences, type readTemporarySolverConstraints, type SolverPackedMember } from "./vcs-solver-distribution";
 import { solverPackedFieldReferences } from "./vcs-solver-source";
 import { saveUvmSequenceThreads } from "./uvm-sequence-thread-recording";
+import { saveUvmFactoryCreations } from "./uvm-factory-creation-recording";
 import { VcsSequenceFieldWave, type WavePackedRange } from "./vcs-sequence-field-wave";
 import { mergeVcsWaveSignalLayout, readVcsWaveSignalList, vcsWaveSignalPath, vcsWaveWildcard } from "./vcs-wave-signal-list";
-import { uvmCommonPhases, uvmPhaseStates, uvmSequenceMethods, uvmSequenceStates, vcsSequenceClass,
-  type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog, type UvmSequenceThreadEvent } from "./verification-uvm-history";
+import { parseUvmFactorySnapshot, uvmCommonPhases, uvmFactoryCreationMethods, uvmPhaseStates, uvmSequenceMethods, uvmSequenceStates,
+  vcsSequenceClass, type UvmFactoryCreationEvent, type UvmLiveFactoryHistory, type UvmLiveFactorySnapshot, type UvmLivePhase,
+  type UvmLiveSequence, type UvmLiveSequenceCatalog, type UvmSequenceThreadEvent } from "./verification-uvm-history";
 
 type Body = Record<string, unknown>;
 type Frame = {
@@ -33,6 +35,8 @@ type Frame = {
   stackTop?: number;
   assertionScope?: string;
 };
+const uvmFactoryRoutine = /^\{?uvm_pkg\.\\uvm_default_factory::([\w$]+)(?:\s|\}|$)/;
+const uvmRegistryCreation = /^\{?uvm_pkg\.\\uvm_(object|component)_registry#\(.*\)::create_\1(?:\s|\}|$)/;
 type SourceLocation = { file: string; line: number };
 type InvocationBreakpoint = SourceLocation & { routine: string; entry?: SourceLocation };
 const invocationBreakpointKey = ({ routine, file, line, entry }: InvocationBreakpoint) =>
@@ -742,6 +746,9 @@ export class VcsDebugSession {
   private sequencePass = 1;
   private sequenceThreadEvents: UvmSequenceThreadEvent[] = [];
   private droppedSequenceThreadEvents = 0;
+  private factoryHistory: UvmLiveFactoryHistory = { enabled: false, missed: 0, dropped: 0, events: [] };
+  private recordForwardFactory = false;
+  private factoryPass = 0;
   private sequenceFsdb?: string;
   private finishSequenceFsdb?: Promise<void>;
   sequenceFieldWave?: VcsSequenceFieldWave;
@@ -766,7 +773,8 @@ export class VcsDebugSession {
     this.ucli = new VcsUcliSession(root, message =>
       this.event("output", { category: "console", output: message + "\n" }),
     message => this.recordSequenceThread(message),
-    message => this.recordSequenceField(message));
+    message => this.recordSequenceField(message),
+    message => this.recordFactoryCreation(message));
     this.programDirectory = root;
   }
 
@@ -1730,6 +1738,8 @@ export class VcsDebugSession {
       : undefined;
     this.running = true;
     this.recordingForwardSequences = this.sequenceRecording && forward;
+    this.recordForwardFactory = this.factoryHistory.enabled && forward;
+    if (this.factoryHistory.enabled && !forward) this.factoryPass++;
     this.recordForwardFields = forward;
     const rebindCapture = !forward && this.waveTargets.size > 0;
     this.sequenceFieldWave?.position(this.tick, this.scale, "running");
@@ -1903,6 +1913,7 @@ export class VcsDebugSession {
       throw error;
     } finally {
       this.recordingForwardSequences = false;
+      this.recordForwardFactory = false;
       this.recordForwardFields = false;
       this.running = false;
     }
@@ -2490,6 +2501,24 @@ export class VcsDebugSession {
     if (this.sequenceThreadEvents.length > 4096) {
       this.sequenceThreadEvents.shift();
       this.droppedSequenceThreadEvents++;
+    }
+  }
+
+  private recordFactoryCreation(message: string) {
+    if (!this.recordForwardFactory) return;
+    const row = /^(\d{1,30}) (\d{1,6}(?:fs|ps|ns|us|ms|s)) (\w+) (\d+) ((?:[0-9a-f]{2})+) ([1-9]\d{0,7}) ((?:[0-9a-f]{2})*) ((?:[0-9a-f]{2})+)$/.exec(message);
+    if (!row || !Object.hasOwn(uvmFactoryCreationMethods, row[3])) {
+      this.factoryHistory.missed++;
+      return;
+    }
+    const [, tick, scale, method, id, file, line, instance, type] = row;
+    const decode = (value: string) => Buffer.from(value, "hex").toString("utf8");
+    const { events } = this.factoryHistory;
+    events.push({ tick, scale, method: method as UvmFactoryCreationEvent["method"], id, type: decode(type),
+      instancePath: decode(instance), source: { file: this.file(decode(file)), line: Number(line) }, pass: this.factoryPass });
+    if (events.length > 4096) {
+      events.shift();
+      this.factoryHistory.dropped++;
     }
   }
 
@@ -3930,6 +3959,108 @@ export class VcsDebugSession {
         }
         this.threadBreakpoints.delete(id);
         return { id: Number(id) };
+      }
+      case "waveVcsUvmFactoryHistory":
+        return { ...this.factoryHistory, events: [...this.factoryHistory.events] };
+      case "waveVcsExportUvmFactoryHistory": {
+        if (typeof args.path !== "string" || !args.path.trim() || /[\r\n\0]/.test(args.path))
+          throw Error("Provide a UVM factory history output path.");
+        const path = await saveUvmFactoryCreations(resolve(this.root, args.path), this.factoryHistory);
+        return { path, count: this.factoryHistory.events.length };
+      }
+      case "waveVcsRecordUvmFactoryCreations": {
+        if (this.running) throw Error("Pause VCS to change factory creation recording.");
+        if (typeof args.enabled !== "boolean") throw Error("Specify whether factory creation recording is enabled.");
+        if (args.enabled !== this.factoryHistory.enabled) {
+          await this.call(args.enabled ? "recordUvmFactoryCreations" : "stopUvmFactoryCreations");
+          this.factoryHistory.enabled = args.enabled;
+          if (args.enabled) this.factoryPass++;
+        }
+        return { enabled: this.factoryHistory.enabled };
+      }
+      case "waveSetVcsUvmFactoryCreationBreakpoint": {
+        if (this.running) throw Error("Pause VCS before setting a factory creation breakpoint.");
+        const method = args.method;
+        if (typeof method !== "string" || !Object.hasOwn(uvmFactoryCreationMethods, method))
+          throw Error("Choose a UVM factory creation method.");
+        const name = args.name;
+        if (name !== undefined && (typeof name !== "string" || !/^[\w$.\[\]-]{1,256}$/.test(name)))
+          throw Error("Specify an exact factory instance name.");
+        const id = await this.call("atTask", {
+          path: "uvm_pkg.\\uvm_default_factory::" + method + " ", hitCondition: "1",
+          ...(name !== undefined && { condition: "name == " + JSON.stringify(name) }),
+        });
+        if (!nativeId.test(id)) throw Error("VCS did not return a factory breakpoint ID.");
+        return { id: Number(id), method, name };
+      }
+      case "waveVcsUvmFactorySnapshot": {
+        if (this.running) throw Error("Pause VCS before reading the UVM factory.");
+        await this.selectActiveFrame();
+        const [active, caller] = this.parseStack(await this.call("stack"));
+        const readString = async (path: string) =>
+          (await this.call("get", { path, radix: "decimal" }).catch(() => "")).trim();
+        const readSource = async (frame: Frame) => {
+          const info = await stat(frame.file).catch(() => undefined);
+          if (!info?.isFile() || info.size > 1024 * 1024) return [];
+          const source = await readFile(frame.file, "utf8").catch(() => "");
+          return source.replace(/\/\*[\s\S]*?\*\//g, comment => comment.replace(/[^\r\n]/g, " ")).split(/\r?\n/);
+        };
+        const registry = uvmRegistryCreation.test(active?.name ?? "") && caller &&
+          active.native === caller.native + 1 && uvmFactoryRoutine.test(caller.name);
+        const frame = registry ? caller : active;
+        const routine = uvmFactoryRoutine.exec(frame?.name ?? "")?.[1];
+        if (!routine)
+          throw Error("Stop in a uvm_default_factory method to read the live VCS factory.");
+        let result: NonNullable<UvmLiveFactorySnapshot["creation"]>["result"];
+        if (registry && /^\s*return\s+obj\s*;/.test((await readSource(active))[active.line - 1] ?? "")) {
+          const id = await readString("obj.m_inst_id");
+          const type = await readString("obj.type_name");
+          if (nativeId.test(id) && type)
+            result = { id, type, source: { file: active.file, line: active.line } };
+        }
+        let selectedCaller = false;
+        try {
+          if (registry) {
+            const selected = await this.call("stackUp", { count: "1" });
+            selectedCaller = true;
+            if (!new RegExp("(?:^|\\n)" + frame.native + "$").test(selected))
+              throw Error("VCS did not select the factory caller frame.");
+          }
+          let creation: UvmLiveFactorySnapshot["creation"];
+          if (Object.hasOwn(uvmFactoryCreationMethods, routine)) {
+            const parent = await readString("parent_inst_path");
+            const name = await readString("name");
+            const byName = routine.endsWith("_by_name");
+            const source = await readSource(frame);
+            const dispatch = /^\s*return\s+(wrapper|requested_type)\.create_(?:object|component)\s*\(/.exec(source[frame.line - 1] ?? "");
+            const nextBoundary = source.slice(frame.line - 1)
+              .find(line => /^\s*(?:endfunction\b|requested_type\s*=\s*find_override_by_type\s*\()/.test(line));
+            const beforeOverride = nextBoundary !== undefined && !/^\s*endfunction\b/.test(nextBoundary);
+            const requestedType = byName ? await readString("requested_type_name") :
+              beforeOverride ? await readString("requested_type.type_name") : "";
+            const resolvedType = dispatch ? await readString(dispatch[1] + ".type_name") : "";
+            creation = {
+              method: routine as keyof typeof uvmFactoryCreationMethods,
+              instancePath: [parent, name].filter(Boolean).join(".") || undefined,
+              ...(requestedType && { requestedType }),
+              ...(resolvedType && { resolvedType }),
+              ...(result && { result }),
+            };
+          }
+          // Calling a SystemVerilog method from the suspended caller can change
+          // the active simulator process. Read only the caller's existing values.
+          if (registry)
+            return { tick: this.tick, scale: this.scale, namedTypes: [], overrides: [], creation } satisfies UvmLiveFactorySnapshot;
+          const lines = (await this.call("uvmFactoryPrint")).split(/\r?\n/);
+          const start = lines.findIndex(line => /^#### Factory Configuration(?: \(\*\))?$/.test(line.trim()));
+          const end = lines.findIndex((line, index) => index > start && line.trim() === "####");
+          const snapshot = start >= 0 && end > start ? parseUvmFactorySnapshot(lines.slice(start, end)) : undefined;
+          if (!snapshot || snapshot.registeredTypeCount === undefined)
+            throw Error("VCS returned no complete UVM factory print report at this stop.");
+          return { tick: this.tick, scale: this.scale, ...snapshot, ...(creation && { creation }) } satisfies UvmLiveFactorySnapshot;
+        } finally {
+          if (selectedCaller) await this.call("stackDown", { count: "1" });
+        }
       }
       case "waveVcsUvmPhaseStates": {
         const phases: UvmLivePhase[] = [];

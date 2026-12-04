@@ -34,6 +34,7 @@ import { importDvsimRegressionTool } from "./regression-dvsim";
 import { regressionRerunTool } from "./regression-rerun";
 import { verificationLogTrackTool } from "./verification-log-track";
 import { assertionSummaryTool } from "./verification-assertion-summary";
+import { uvmFactoryHistoryTool } from "./uvm-factory-creation-recording";
 import { compareAssertionRecordings } from "./verification-assertion-compare";
 import {
   runWaveMath,
@@ -259,6 +260,7 @@ export function registerWaveForegroundTools(
             }
             if (name === "wave_log_track")
               return verificationLogTrackTool(workspace, args, operation);
+            if (name === "wave_uvm_factory_history") return uvmFactoryHistoryTool(workspace, args, operation);
             if (name === "wave_assertion_summary")
               return assertionSummaryTool(workspace, args, operation, createVerificationBackend, createIndependentBackend);
             if (name === "wave_compare_assertions")

@@ -69,7 +69,7 @@ impl Block {
     }
 }
 
-const KIND: &str = "independent-v1";
+const KIND: &str = "independent-v2";
 
 impl Index {
     fn checksum(&self) -> String {

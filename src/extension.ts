@@ -291,6 +291,7 @@ export function activate(context: vscode.ExtensionContext) {
     context,
     projectChanges,
     getCurrent,
+    getRecordingViewer: filename => [...viewers].find(viewer => !viewer.disposed && viewer.uri.fsPath === filename),
     report,
     showCache: createWaveCachePanel(vscode, context, getCurrent, viewers),
     openWaveform: files.openWaveform,

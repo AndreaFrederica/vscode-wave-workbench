@@ -880,6 +880,43 @@ export interface UvmFactorySnapshot {
   overrides: { originalType: string; overrideType: string; instance?: string }[];
 }
 
+export const uvmFactoryCreationMethods = {
+  create_object_by_type: "Object creation by type",
+  create_object_by_name: "Object creation by name",
+  create_component_by_type: "Component creation by type",
+  create_component_by_name: "Component creation by name",
+} as const;
+
+export interface UvmLiveFactorySnapshot extends UvmFactorySnapshot {
+  tick: string;
+  scale: string;
+  creation?: {
+    method: keyof typeof uvmFactoryCreationMethods;
+    instancePath?: string;
+    requestedType?: string;
+    resolvedType?: string;
+    result?: { type: string; id: string; source: { file: string; line: number } };
+  };
+}
+
+export interface UvmFactoryCreationEvent {
+  tick: string;
+  scale: string;
+  method: keyof typeof uvmFactoryCreationMethods;
+  instancePath: string;
+  type: string;
+  id: string;
+  source: { file: string; line: number };
+  pass: number;
+}
+
+export interface UvmLiveFactoryHistory {
+  enabled: boolean;
+  missed: number;
+  dropped: number;
+  events: UvmFactoryCreationEvent[];
+}
+
 export function parseUvmFactorySnapshot(lines: readonly string[]): UvmFactorySnapshot | undefined {
   if (!lines.some(line => /^#### Factory Configuration(?: \(\*\))?$/.test(line.trim()))) return;
   const snapshot: UvmFactorySnapshot = { namedTypes: [], overrides: [] };
