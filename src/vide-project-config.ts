@@ -387,6 +387,17 @@ export async function readSimulationFilelist(
     parameterOverrides: [],
     unsupported: [],
   };
+  const vcsInventory = rebuild
+    ? await readVcsSourceInventory(
+        rebuild.inputs.find(({ path: input }) =>
+          /(?:^|\/)(?:vcs_rebuild|vcsmx_rebuild)$/.test(input),
+        )?.path ?? filename,
+        workingDirectory,
+      )
+    : undefined;
+  const inventoryHdlFiles = vcsInventory?.files.filter((source) =>
+    /\.(?:sv|v|vhd|vhdl)$/i.test(source),
+  ) ?? [];
   const active = new Set<string>();
   const sourceHashes = new Map<string, string | undefined>();
   const diagnostics = new Set<string>();
@@ -508,6 +519,7 @@ export async function readSimulationFilelist(
       if (buildCommand) {
         args = buildCommand.args;
         manifest.filelists.push(...buildCommand.inputs);
+        if (vcsInventory) manifest.filelists.push(...vcsInventory.inputs);
       } else {
         const attributes = await stat(identity, { bigint: true });
         if (!attributes.isFile() || attributes.size > 2n * 1024n * 1024n)
@@ -644,6 +656,10 @@ export async function readSimulationFilelist(
           diagnostics.add(arg + " in " + filename);
         } else if (arg === "-top" || arg === "--top-module") {
           manifest.topModules.push(option(arg));
+        } else if (buildCommand && /^[A-Za-z_][\w$]*$/.test(arg)) {
+          // VCS-MX accepts elaborated top names as positional arguments in
+          // the final vcs command. They are not source files or diagnostics.
+          manifest.topModules.push(arg);
         } else if (arg === "-G" || arg.startsWith("-G")) {
           parameterOptions.push({
             flag: "-G",
@@ -709,6 +725,10 @@ export async function readSimulationFilelist(
   }
 
   await readList(manifest.filelist, manifest.workingDirectory, undefined, "");
+  for (const source of inventoryHdlFiles) {
+    if (!manifest.sources.some(({ path: current }) => current === source))
+      await addSource(source, manifest.sources);
+  }
   if (manifest.vcsTraceLibrary) diagnostics.delete("+vpi");
   if (rebuild?.topModules && !manifest.topModules.length)
     manifest.topModules.push(...rebuild.topModules);

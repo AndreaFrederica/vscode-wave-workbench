@@ -86,6 +86,34 @@ test("VCS-MX rebuild metadata discovers vcsmx_rebuild", async (t) => {
   assert.equal(rebuild.workingDirectory, root);
 });
 
+test("VCS-MX trace recovery adds HDL sources from debug inventory", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcsmx-inventory-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = path.join(root, "simv.daidir");
+  const debug = path.join(database, "debug_dump");
+  await fs.mkdir(debug, { recursive: true });
+  await fs.writeFile(path.join(database, "vcsmx_rebuild"),
+    "#!/bin/sh -e\n" + "vcs '-full64' '-kdb' 'TB' '-o' 'simv'\n" +
+    "gmake -f Makefile.VCSMX_FOR_DVE_REBUILD\n");
+  await fs.writeFile(path.join(database, "simv.kdb"),
+    `rc file Version 1.0\n[Design]\nCOMPILE_PATH=${root}\nTOP=TB\n`);
+  await fs.writeFile(path.join(debug, "src_files_vhdl"), "pkg.vhd\ndut.vhdl\ntb.vhd\n");
+  await Promise.all([
+    fs.writeFile(path.join(root, "pkg.vhd"), "package pkg is end package;\n"),
+    fs.writeFile(path.join(root, "dut.vhdl"), "entity dut is end entity;\n"),
+    fs.writeFile(path.join(root, "tb.vhd"), "entity TB is end entity;\n"),
+  ]);
+  const selection = await discoverVcsRebuild(database);
+  const manifest = await readSimulationFilelist(
+    selection.filelist, selection.workingDirectory, undefined, selection.rebuild,
+  );
+  assert.deepEqual(manifest.sources.map(({ path: file }) => file), [
+    path.join(root, "dut.vhdl"), path.join(root, "pkg.vhd"), path.join(root, "tb.vhd"),
+  ]);
+  assert.ok(manifest.filelists.some(({ path: file }) => file === path.join(debug, "src_files_vhdl")));
+  assert.deepEqual(manifest.unsupported, []);
+});
+
 test("VCS rebuild resolves relative inputs from the recorded compile directory", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-compile-path-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

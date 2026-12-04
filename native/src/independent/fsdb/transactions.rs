@@ -530,11 +530,27 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
     let (relations, unreadable) = read_relations(&mut file, &catalog.relation_channels, &selected, &mut truncated);
     if order_key.as_deref() == Some("parents") || order_key.as_deref() == Some("relation:any") ||
         order_key.as_deref().is_some_and(|key| key.starts_with("relation:from:") || key.starts_with("relation:to:") || key.starts_with("relation:both:")) {
+        let mut direct_parents = BTreeMap::<&str, Vec<String>>::new();
+        if order_key.as_deref() == Some("parents") {
+            for relation in &relations {
+                if relation.get("name").and_then(Value::as_str) != Some("parent-child") {
+                    continue;
+                }
+                let Some(master) = relation.get("master").and_then(Value::as_str) else { continue; };
+                let Some(slave) = relation.get("slave").and_then(Value::as_str) else { continue; };
+                direct_parents.entry(slave).or_default().push(master.to_owned());
+            }
+        }
         for row in &mut order_keys {
             let id = row.get(0).and_then(Value::as_str).unwrap_or_default();
             let key = order_key.as_deref().unwrap();
             let has_relation = if key == "parents" {
-                relations.iter().any(|relation| relation.get("name").and_then(Value::as_str) == Some("parent-child") && relation.get("slave").and_then(Value::as_str) == Some(id))
+                if let Some(parents) = direct_parents.get(id) {
+                    row[1] = json!(["text", parents.join(",")]);
+                } else {
+                    row[1] = json!(["text", ""]);
+                }
+                false
             } else if key == "relation:any" {
                 relations.iter().any(|relation| relation.get("master").and_then(Value::as_str) == Some(id) || relation.get("slave").and_then(Value::as_str) == Some(id))
             } else {
@@ -555,7 +571,9 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
                         (direction == "both" && (from || to)))
                 })
             };
-            row[1] = has_relation.then(|| json!(["tag", ""])).unwrap_or(Value::Null);
+            if key != "parents" {
+                row[1] = has_relation.then(|| json!(["tag", ""])).unwrap_or(Value::Null);
+            }
         }
     }
     Ok(json!({"scale": catalog.scale, "finalized": catalog.finalized, "streams": streams, "visited": visited,

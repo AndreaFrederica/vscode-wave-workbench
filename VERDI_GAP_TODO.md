@@ -11589,6 +11589,20 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **关系方向扩展验收。** 同一真实关系录波的 `relation:any`、`relation:from:parent-child`、`relation:to:parent-child` 和 `relation:both:parent-child` 均返回完整排序键。方向键分别依据 master、slave 或两端关系标记事务。证据见 `/tmp/ww-independent-overview-1379/relation-keys.json`。
 - [ ] **剩余范围。** 多关系同名 tie-break、层级递归父链和 Verdi 原生关系优先级仍待继续核对。
 
+### 长期对齐批次 1383
+
+- [x] **独立 FSDB 父事务值对齐。** `orderKey: "parents"` 现在与 Verdi SDK 后端保持相同的 `["text", "parentId,..."]` 形式。每个事务都返回文本键，没有直接父事务时返回空字符串，多父关系按原生关系顺序保留。
+- [x] **多层关系验收。** 在真实关系 FSDB 中核对 `2→0`、`280→1`、`1→3` 和 `1→10` 的直接父事务值，并确认 detail `limit=1` 不会截断父事务排序键。独立后端直接查询返回 `0=2`、`1=280`、`3=1`、`10=1`。
+- [x] **验证。** Rust 单元测试 14 项、主程序测试 6 项和 TypeScript 类型检查通过。独立关系排序定向 Node 测试 1 项通过。`cargo fmt --check` 仍报告仓库既有全局格式差异，未执行全仓格式化。
+- [ ] **剩余范围。** 多关系同名 tie-break、递归父链展示和 Verdi 原生关系优先级仍待真实原版排序结果核对。
+
+### 长期对齐批次 1384
+
+- [x] **VCS-MX HDL 源恢复。** `readSimulationFilelist` 在 `vcsmx_rebuild` 的最终 `vcs` 命令缺少 `vhdlan` 输入时，读取对应 `debug_dump/src_files_*`，将 Verilog/SystemVerilog 和 VHDL 源加入 trace 工程，并把每份清单指纹加入输入校验。C/DPI 文件继续由构建身份脚本单独绑定。
+- [x] **VCS-MX 顶层恢复。** 识别最终 `vcs` 命令中的位置顶层名，避免将 `TB` 这类合法 unified-flow 顶层误报为 unsupported 输入。
+- [x] **定向验收。** 模拟 `vcsmx_rebuild` 只保留 `vcs TB`、`src_files_vhdl` 提供 `pkg.vhd`、`dut.vhdl`、`tb.vhd`。恢复结果包含三份 VHDL 源、清单指纹、顶层 `TB`，类型检查和 VCS-MX 定向测试通过。
+- [ ] **真实能力限制。** 本批仍未从 `vcsmx_rebuild` 的 `gmake` 依赖中重建原始 `vhdlan` 分析命令。Workbench 使用 VCS 已生成的源清单恢复绑定，重新编译仍依赖用户工程中的完整 VCS-MX 命令。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
