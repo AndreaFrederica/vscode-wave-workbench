@@ -4058,23 +4058,32 @@ export function registerWaveCommands(
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "uvm-sequences"),
     browseAssertions: (recordingUri?: vscode.Uri) =>
       vscode.commands.executeCommand("waveWorkbench.verificationTimeline", recordingUri, "assertions"),
-    compareAssertions: async (referenceUri?: vscode.Uri, candidateUri?: vscode.Uri) => {
+    openAssertionComparison: async (uri?: vscode.Uri) => {
+      const project = uri ?? (await vscode.window.showOpenDialog({
+        title: "Open an assertion comparison project", filters: { "Assertion comparison project": ["json"] },
+      }))?.[0];
+      if (project) return vscode.commands.executeCommand("waveWorkbench.compareAssertions", undefined, undefined, project);
+    },
+    compareAssertions: async (referenceUri?: vscode.Uri, candidateUri?: vscode.Uri, project?: vscode.Uri) => {
       const selectFsdb = async (title: string) => (await vscode.window.showOpenDialog({
         title, canSelectMany: false, filters: { FSDB: ["fsdb"] },
       }))?.[0];
-      const reference = referenceUri ?? await selectFsdb("Select the reference assertion FSDB");
-      if (!reference) return;
-      const candidate = candidateUri ?? await selectFsdb("Select the candidate assertion FSDB");
-      if (!candidate) return;
+      let args: Record<string, string>;
+      if (project) args = { project: project.fsPath };
+      else {
+        const reference = referenceUri ?? await selectFsdb("Select the reference assertion FSDB");
+        if (!reference) return;
+        const candidate = candidateUri ?? await selectFsdb("Select the candidate assertion FSDB");
+        if (!candidate) return;
+        args = { reference: reference.fsPath, candidate: candidate.fsPath };
+      }
       const controller = new AbortController();
       const result = await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification, title: "Comparing FSDB assertion attempts", cancellable: true,
       }, async (_, token) => {
         const cancel = token.onCancellationRequested(() => controller.abort());
         try {
-          return await compareAssertionRecordings(dirname(reference.fsPath), {
-            reference: reference.fsPath, candidate: candidate.fsPath,
-          }, controller.signal, createVerificationBackend);
+          return await compareAssertionRecordings(dirname(args.project ?? args.reference), args, controller.signal, createVerificationBackend);
         } finally {
           cancel.dispose();
         }
@@ -4091,7 +4100,8 @@ export function registerWaveCommands(
       };
       const choice = await vscode.window.showQuickPick(result.differences.map(difference => ({
         label: categories[difference.kind] + " · " + difference.path,
-        description: difference.startFs + " fs",
+        description: difference.startFs + " fs" +
+          (difference.startDeltaFs === undefined ? "" : " · start delta " + difference.startDeltaFs + " fs"),
         detail: (["reference", "candidate"] as const).map(side => side + " " +
           (difference[side].map(attempt => attempt.nativeStatus ?? attempt.result ?? "unknown").join(", ") || "—")).join(" · "),
         difference,
@@ -4100,6 +4110,7 @@ export function registerWaveCommands(
       const attempts = (["reference", "candidate"] as const).flatMap(side => choice.difference[side].map(attempt => ({
         label: (side === "reference" ? "Reference" : "Candidate") + " · " + (attempt.nativeStatus ?? attempt.result ?? "unknown"),
         description: (attempt.endFs ?? attempt.startFs) + " fs · record " + attempt.record,
+        detail: attempt.path,
         filename: result[side].filename,
         attempt,
         analyze: false,
@@ -4107,7 +4118,7 @@ export function registerWaveCommands(
       const analyze = vscode.workspace.isTrusted ? attempts.filter(item => item.attempt.nativeTime?.end !== undefined)
         .map(item => ({ ...item, label: "Analyze " + item.label, analyze: true })) : [];
       const selected = await vscode.window.showQuickPick([...attempts, ...analyze], {
-        title: choice.difference.path, matchOnDescription: true,
+        title: choice.difference.path, matchOnDescription: true, matchOnDetail: true,
       });
       if (!selected) return;
       if (selected.analyze) return openRecordedAssertionAnalyzer(vscode.Uri.file(selected.filename),

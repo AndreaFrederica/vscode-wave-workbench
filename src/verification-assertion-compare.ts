@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { resolve } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import { splitHdlPath } from "./hdl-path";
 import { assertionAttemptDetails, summarizeAssertionAttempts, type AssertionAttemptDetail } from "./verification-assertion-summary";
 import { readVerificationEvents, type VerificationBackend } from "./verification-events";
 
@@ -8,23 +10,80 @@ const sides = ["reference", "candidate"] as const;
 type Side = typeof sides[number];
 type Attempt = AssertionAttemptDetail & { startFs: string; endFs?: string };
 type AttemptPair = Record<Side, Attempt[]>;
-type Difference = AttemptPair & { path: string; startFs: string; kind: "changed" | "referenceOnly" | "candidateOnly" | "ambiguous" | "unverified" };
+type Difference = AttemptPair & {
+  path: string;
+  startFs: string;
+  startDeltaFs?: string;
+  kind: "changed" | "referenceOnly" | "candidateOnly" | "ambiguous" | "unverified";
+};
+type ScopePair = Record<Side, string>;
+
+const validPath = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 4096 && !/[\0\r\n]/.test(value);
+const within = (path: string, scope: string) => path === scope ||
+  path.startsWith(scope + ".") && (!scope.includes("\\") ||
+    splitHdlPath(path, ".").slice(0, splitHdlPath(scope, ".").length).join(".") === scope);
+
+function assertionScopePairs(value: unknown): ScopePair[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 32) throw Error("Specify up to 32 assertion scope pairs.");
+  const pairs: ScopePair[] = [];
+  for (const pair of value) {
+    if (!validPath(pair?.reference) || !validPath(pair?.candidate))
+      throw Error("Each assertion scope pair needs a reference and candidate path.");
+    const scope = { reference: pair.reference, candidate: pair.candidate };
+    if (pairs.some(existing => sides.some(side => within(scope[side], existing[side]) || within(existing[side], scope[side]))))
+      throw Error("Assertion scope pairs must not overlap on either side.");
+    pairs.push(scope);
+  }
+  return pairs;
+}
+
+// Search the two sorted lists in time order. A usable pair must be the only
+// candidate in both directions, including other launches at the same tick.
+function nearbyLaunches(source: Difference[], target: Difference[], tolerance: bigint) {
+  let first = 0;
+  let after = 0;
+  return new Map(source.map(row => {
+    const anchor = BigInt(row.startFs);
+    while (first < target.length && BigInt(target[first].startFs) < anchor - tolerance) first++;
+    after = Math.max(after, first);
+    while (after < target.length && BigInt(target[after].startFs) <= anchor + tolerance) after++;
+    return [row, { count: after - first, only: after - first === 1 ? target[first] : undefined }];
+  }));
+}
 
 export async function compareAssertionRecordings(
   workspace: string, args: Record<string, unknown>, operation: AbortSignal, backend: VerificationBackend,
 ) {
+  let project: string | undefined;
+  if (args.project !== undefined) {
+    if (!validPath(args.project)) throw Error("Select an assertion comparison project.");
+    project = resolve(workspace, args.project);
+    const info = await stat(project);
+    if (!info.isFile() || info.size > 1024 * 1024) throw Error("Invalid assertion comparison project file.");
+    const saved = JSON.parse(await readFile(project, { encoding: "utf8", signal: operation }));
+    if (saved?.format !== "wave-workbench-assertion-comparison" || saved.version !== 1)
+      throw Error("Invalid assertion comparison project format.");
+    args = saved;
+    workspace = dirname(project);
+  }
   const inputPath = (side: Side) => {
     const value = args[side];
     if (typeof value !== "string" || !/\.fsdb$/i.test(value) || /[\0\r\n]/.test(value))
       throw Error("Select both FSDB assertion recordings.");
     return resolve(workspace, value);
   };
-  const { property, candidateOffsetFs = "0", limit = 10000 } = args;
-  if (property !== undefined && (typeof property !== "string" || !property || property.length > 4096 || /[\0\r\n]/.test(property)))
+  const { property, candidateOffsetFs = "0", startToleranceFs = "0", limit = 10000 } = args;
+  if (property !== undefined && !validPath(property))
     throw Error("Choose a valid assertion property path.");
   if (typeof candidateOffsetFs !== "string" || !/^-?\d{1,30}$/.test(candidateOffsetFs))
     throw Error("Specify the signed candidate offset in femtoseconds.");
   const candidateShift = BigInt(candidateOffsetFs);
+  if (typeof startToleranceFs !== "string" || !/^\d{1,30}$/.test(startToleranceFs))
+    throw Error("Specify the nonnegative assertion start tolerance in femtoseconds.");
+  const tolerance = BigInt(startToleranceFs);
+  const scopePairs = assertionScopePairs(args.scopePairs);
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10000)
     throw Error("Choose an assertion recording limit between 1 and 10000.");
   const [reference, candidate] = await Promise.all(sides.map(side =>
@@ -33,7 +92,20 @@ export async function compareAssertionRecordings(
   const groups = new Map<string, AttemptPair & Pick<Difference, "path" | "startFs">>();
   function index(side: Side) {
     const recording = runs[side];
-    const events = recording.events.filter(event => property === undefined || event.path === property);
+    const paths = new Map<string, string>();
+    const originals = new Map<string, string>();
+    const events = recording.events.filter(event => {
+      if (!paths.has(event.path)) {
+        const mapping = side === "candidate" && scopePairs.find(pair => within(event.path, pair.candidate));
+        const mapped = mapping ? mapping.reference + event.path.slice(mapping.candidate.length) : event.path;
+        const existing = originals.get(mapped);
+        if (existing !== undefined && existing !== event.path)
+          throw Error("Several candidate assertions map to " + mapped + ".");
+        paths.set(event.path, mapped);
+        originals.set(mapped, event.path);
+      }
+      return property === undefined || paths.get(event.path) === property;
+    });
     let untimed = 0;
     const shift = side === "candidate" ? candidateShift : 0n;
     for (const event of assertionAttemptDetails(events)) {
@@ -46,8 +118,9 @@ export async function compareAssertionRecordings(
       const startFs = String(BigInt(time.start) * BigInt(time.scaleFs));
       const endFs = time.end === undefined ? undefined : String(BigInt(time.end) * BigInt(time.scaleFs));
       const alignedStart = String(BigInt(startFs) + shift);
-      const key = JSON.stringify([event.path, alignedStart]);
-      const group = groups.get(key) ?? { path: event.path, startFs: alignedStart, reference: [], candidate: [] };
+      const path = paths.get(event.path)!;
+      const key = JSON.stringify([path, alignedStart]);
+      const group = groups.get(key) ?? { path, startFs: alignedStart, reference: [], candidate: [] };
       group[side].push({ ...event, startFs, endFs });
       groups.set(key, group);
       if (endFs === undefined) untimed++;
@@ -60,6 +133,7 @@ export async function compareAssertionRecordings(
   const candidateInfo = index("candidate");
   const complete = referenceInfo.complete && candidateInfo.complete;
   const differences: Difference[] = [];
+  const displaced = new Map<string, Record<Side, Difference[]>>();
   let matched = 0;
   function signature(attempt: Attempt, side: Side) {
     return JSON.stringify([attempt.result, attempt.nativeStatus, attempt.endFs === undefined ? undefined :
@@ -88,13 +162,39 @@ export async function compareAssertionRecordings(
       group.candidate.length > 1 && group.reference.length > 0;
     const kind = !complete || missingEnd ? "unverified" : ambiguous ? "ambiguous" :
       referenceOnly.length && candidateOnly.length ? "changed" : referenceOnly.length ? "referenceOnly" : "candidateOnly";
-    differences.push({ path: group.path, startFs: group.startFs, kind,
-      reference: ambiguous ? group.reference : referenceOnly, candidate: ambiguous ? group.candidate : candidateOnly });
+    const row: Difference = { path: group.path, startFs: group.startFs, kind,
+      reference: ambiguous ? group.reference : referenceOnly, candidate: ambiguous ? group.candidate : candidateOnly };
+    if (tolerance > 0n && (kind === "referenceOnly" || kind === "candidateOnly")) {
+      const pending = displaced.get(group.path) ?? { reference: [], candidate: [] };
+      pending[kind === "referenceOnly" ? "reference" : "candidate"].push(row);
+      displaced.set(group.path, pending);
+    } else differences.push(row);
   }
-  differences.sort((a, b) => {
+  const byStart = (a: Difference, b: Difference) => {
     const delta = BigInt(a.startFs) - BigInt(b.startFs);
     return delta < 0n ? -1 : delta > 0n ? 1 : a.path.localeCompare(b.path);
-  });
-  return { reference: referenceInfo, candidate: candidateInfo, candidateOffsetFs,
+  };
+  for (const pending of displaced.values()) {
+    operation.throwIfAborted();
+    pending.reference.sort(byStart);
+    pending.candidate.sort(byStart);
+    const referenceNearby = nearbyLaunches(pending.reference, pending.candidate, tolerance);
+    const candidateNearby = nearbyLaunches(pending.candidate, pending.reference, tolerance);
+    const paired = new Set<Difference>();
+    for (const row of pending.reference) {
+      const peer = referenceNearby.get(row)!.only;
+      if (!peer || candidateNearby.get(peer)?.only !== row || row.reference.length !== 1 || peer.candidate.length !== 1) {
+        differences.push(referenceNearby.get(row)!.count ? { ...row, kind: "ambiguous" } : row);
+        continue;
+      }
+      paired.add(peer);
+      differences.push({ ...row, kind: "changed", candidate: peer.candidate,
+        startDeltaFs: String(BigInt(peer.startFs) - BigInt(row.startFs)) });
+    }
+    for (const row of pending.candidate)
+      if (!paired.has(row)) differences.push(candidateNearby.get(row)!.count ? { ...row, kind: "ambiguous" } : row);
+  }
+  differences.sort(byStart);
+  return { reference: referenceInfo, candidate: candidateInfo, project, candidateOffsetFs, startToleranceFs, scopePairs,
     complete, matched, firstDifference: differences[0] ?? null, differences };
 }

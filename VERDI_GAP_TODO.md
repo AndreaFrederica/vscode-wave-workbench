@@ -11168,7 +11168,29 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **双录波断言 attempts 对照。** 基于 Verdi 手册的多录波断言统计和 attempt 导航工作流，新增 VS Code 的 `Compare FSDB Assertion Attempts…` 和 MCP `wave_compare_assertions`。以实例路径和物理起点配对，保留各侧原始 tick、结束时间和状态。重复起点有冲突时显示歧义，输入不完整时标明待验证。桌面可从差异跳到任一侧的原始波形或打开 Verdi Analyzer。
 - [x] **真实 VCS、Verdi 和桌面对照。** 同一 VCS 夹具的两次运行经 `assertEval` 生成包括成功状态的 FSDB。`top.status_check` 在 1–3 ns 由成功变为失败，另有单侧记录。桌面点击变化后跳到待测侧 3 ns，并从原 VCS FSDB 的新增失败生成原生 1–3 ns Analyzer 报告。修复原版紧凑时标 `1n` 的游标换算。证据见 `/tmp/ww-compare-assertions-1327.JYJojs` 的 `evaluated.jsonl`、`mcp.jsonl`、两侧 `statistics.txt` 和 `desktop-compare-evidence.json`。
 - [x] **集中回归。** 构建、类型检查和空白检查通过。Node 364 项通过、0 项失败、736 项按夹具配置跳过。
-- [ ] **数据边界。** 原 VCS `fsdbDumpSVA` 样本只含失败，`assertEval` 样本另含成功。双侧比较以各录波实际返回的记录为准。工程内保存断言实例重映射及跨不同启动时间的 attempt 关联仍待验收。
+- [x] **数据边界。** 原 VCS `fsdbDumpSVA` 样本只含失败，`assertEval` 样本另含成功。双侧比较以各录波实际返回的记录为准。断言实例重映射和启动偏移见批次 1328。
+
+### 长期对齐批次 1328
+
+- [x] **断言比较工程和时间对齐。** VS Code 的 `Open Assertion Comparison Project…` 与 MCP 的 `wave_compare_assertions` 均可复用同一份 JSON 工程。先按 `scopePairs` 映射待测侧路径，再应用 `candidateOffsetFs`。剩余 attempt 的起点在 `startToleranceFs` 内互为唯一匹配时，报告起点差并保留原始时间。多个候选时保留歧义。
+- [x] **真实 VCS、Verdi 和桌面对照。** 两个独立 VCS 构建使用不同顶层和时钟启动时间，再用原版 `assertEval` 生成成功与失败记录。待测侧减去 1 ns 后，两个 `unique_check` attempt 的起点仍相差 1 ns。桌面打开工程后选中待测侧 `candidate_tb.unique_check`，游标跳到原始 5 ns。另一组重命名后的 `response_check` 有多个邻近启动，保持歧义。证据见 `/tmp/ww-assertion-align-1328.BM7BJf` 的 `assertions.compare.json`、`ambiguous.compare.json`、`mcp.jsonl` 和 `desktop-align-evidence.json`。
+- [x] **集中回归。** 构建、类型检查和空白检查通过。Node 365 项通过、0 项失败、736 项按夹具配置跳过。
+
+工程文件中的 FSDB 路径相对于 JSON 文件解析。路径更名可以指定整个实例，也可以指定单条断言。
+
+```json
+{
+  "format": "wave-workbench-assertion-comparison",
+  "version": 1,
+  "reference": "reference/assertions.fsdb",
+  "candidate": "candidate/assertions.fsdb",
+  "scopePairs": [
+    {"reference": "reference_tb", "candidate": "candidate_tb"}
+  ],
+  "candidateOffsetFs": "-1000000",
+  "startToleranceFs": "1000000"
+}
+```
 
 ### 长期对齐批次 1233
 

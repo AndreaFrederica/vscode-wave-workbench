@@ -507,13 +507,19 @@ export const toolDefinitions = [
     "wave_compare_assertions",
     "Compare recorded FSDB assertion attempts by hierarchical path and physical start time. Returns changed outcomes or ends, unmatched attempts, and ambiguous or unverified records with their original ticks.",
     {
+      project: { type: "string", description: "Load a saved assertion comparison JSON project in place of inline settings." },
       reference: { type: "string" },
       candidate: { type: "string" },
-      property: { type: "string", description: "Optional exact assertion property path." },
+      property: { type: "string", description: "Optional exact assertion property path in the reference hierarchy." },
       candidateOffsetFs: { type: "string", description: "Signed femtoseconds added to candidate times for alignment." },
+      startToleranceFs: { type: "string", description: "Maximum difference in aligned start times for a unique pair." },
+      scopePairs: { type: "array", maxItems: 32, items: {
+        type: "object", properties: { reference: { type: "string" }, candidate: { type: "string" } },
+        required: ["reference", "candidate"],
+      }, description: "Map candidate assertion hierarchy prefixes to reference prefixes." },
       limit: { type: "integer", minimum: 1, maximum: 10000, description: "Maximum attempts read from each recording." },
     },
-    ["reference", "candidate"],
+    [],
   ),
   tool(
     "wave_compare",

@@ -6083,6 +6083,34 @@ test("assertion comparison preserves original ticks and ambiguous same-start obs
   assert.equal((await compare(false)).differences[0].kind, "unverified");
 });
 
+test("a saved assertion comparison maps hierarchy before pairing unique displaced attempts", async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), "wave-assertion-compare-project-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(path.join(directory, "compare.json"), JSON.stringify({
+    format: "wave-workbench-assertion-comparison", version: 1,
+    reference: "reference.fsdb", candidate: "candidate.fsdb",
+    scopePairs: [{ reference: "top", candidate: "dut" }], property: "top.check",
+    candidateOffsetFs: "-1000000", startToleranceFs: "1000000",
+  }));
+  const attempt = (path, start, end) => ({ path, start, end, status: "failure" });
+  const reference = [attempt("top.check", "1", "3")];
+  const candidate = [attempt("dut.check", "3", "5"), attempt("dut_other.check", "3", "5")];
+  const run = () => compareAssertionRecordings(directory, { project: "compare.json" }, operation(), filename => ({
+    request: async () => ({ scale: "1ns", finalized: true, attempts:
+      filename === path.join(directory, "reference.fsdb") ? reference : candidate }),
+    dispose() {},
+  }));
+  const first = await run();
+  assert.equal(first.differences.length, 1);
+  assert.equal(first.firstDifference.startDeltaFs, "1000000");
+  assert.equal(first.firstDifference.candidate[0].path, "dut.check");
+  assert.equal(first.firstDifference.candidate[0].nativeTime.start, "3");
+  reference.push(attempt("top.check", "3", "5"));
+  assert.deepEqual((await run()).differences.map(row => row.kind), ["ambiguous", "ambiguous", "ambiguous"]);
+  candidate.push(attempt("top.check", "4", "6"));
+  await assert.rejects(run(), /Several candidate assertions map/);
+});
+
 test("Verdi operation annotations keep native timing and exclude local names from RTL navigation", () => {
   const operations = parseVerdiAssertionOperations([
     "check/*0*/: assert property(p/*0*//*5*/);",
