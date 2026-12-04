@@ -4745,6 +4745,7 @@ async function* sampledStability(
   clockGlitches = false,
   cycleEnds?: readonly bigint[],
   conditionStarts?: readonly bigint[],
+  clipHoldToSelection = false,
 ): AsyncGenerator<Omit<StabilityViolation, "pair" | "side" | "window">[], undefined> {
   const before = BigInt(rule && "clock" in rule ? rule.setupFs ?? "0" : "0");
   const after = zeroPeriod(rule) ? max(0n, selected.end - clockSampleTime(clock, first, scale)) :
@@ -4784,7 +4785,9 @@ async function* sampledStability(
       }
       const begin = max(waveStart, sample - before);
       const holdEnd = cycleEnds?.[index] ?? sample + after;
-      const end = min(rule && "periodFs" in rule ? min(waveEnd, selected.end) : waveEnd, holdEnd);
+      const reportLimit = clipHoldToSelection || rule && "periodFs" in rule
+        ? min(waveEnd, selected.end) : waveEnd;
+      const end = min(reportLimit, holdEnd);
       const violations: Omit<StabilityViolation, "pair" | "side" | "window">[] = [];
       const violation = (kind: StabilityViolation["kind"], start: bigint, endTime: bigint, change: bigint) => ({
         kind, sampleFs: String(sample), startFs: String(start), endFs: String(endTime),
@@ -10101,11 +10104,11 @@ async function* planWaveformGroup(
             sampledStability(reference, leftSignal, clocks[0], firstCycle, count,
               referenceScale, primaryRule(referenceRule), { start, end }, operation,
               Boolean((nativeClockPair || clockPlan) && options.digitalSampling === "ordered"),
-              referenceHoldEnds || undefined, clockPlan ? clockPlan.gateStarts[0] : undefined),
+              referenceHoldEnds || undefined, clockPlan ? clockPlan.gateStarts[0] : undefined, Boolean(nativeClockPair)),
             sampledStability(candidate, rightSignal, clocks[1], candidateFirst, count,
               candidateScale, primaryRule(candidateRule), { start: candidateStart, end: candidateStop }, operation,
               Boolean((nativeClockPair || clockPlan) && options.digitalSampling === "ordered"),
-              candidateHoldEnds || undefined, clockPlan ? clockPlan.gateStarts[1] : undefined),
+              candidateHoldEnds || undefined, clockPlan ? clockPlan.gateStarts[1] : undefined, Boolean(nativeClockPair)),
           ];
           const cycleChecks = [
             referenceCycles && sampledStability(reference, leftSignal, referenceCycles.periodSamples, firstCycle, count,

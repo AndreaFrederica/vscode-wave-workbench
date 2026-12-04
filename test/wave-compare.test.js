@@ -1962,6 +1962,19 @@ test("nCompare retains clock progress across empty and overlapping windows", asy
   assert.deepEqual(positions(await readNCompareReport(report, operation())), positions(touching));
 
   await writeFile(filename, [
+    "cmpOpenFsdb touching-reference.vcd touching-candidate.vcd",
+    "cmpSetCmpOption -time (0ns,55ns)",
+    "cmpSetCmpTrigger GOLDEN -clock tb.clk -setup 1ns -hold 5ns -sample 2ns",
+    "cmpSetCmpTrigger SECONDARY -clock tb.clk -setup 1ns -hold 5ns -sample 3ns",
+    "cmpSetSignalPair tb.data", "cmpCompare",
+  ].join("\n"));
+  const clipped = await compareWaveforms(touchingReference, touchingCandidate, await readNCompareRule(filename), operation());
+  assert.deepEqual(clipped.stabilityViolations, [{
+    kind: "hold", side: "candidate", pair: 0, window: 0, sampleFs: "53000000",
+    startFs: "53000000", endFs: "55000000", changeFs: "55000000", changeTick: "55",
+  }]);
+
+  await writeFile(filename, [
     "cmpOpenFsdb dense.vcd short.vcd",
     "cmpSetCmpOption -time (2ns,4ns) (8ns,10ns)",
     "cmpSetCmpTrigger GOLDEN -cycle 4ns -delay 1ns -width 2ns",

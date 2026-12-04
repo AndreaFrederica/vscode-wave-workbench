@@ -283,7 +283,7 @@ function resultPage(results: ComparisonResult[], nonce: string) {
         escape((item.side === "reference" ? "基准" : "待测") + " · " + result.pairs[item.pair][item.side] +
           " · " + item.kind + " · " + item.startFs + "–" + item.endFs + " fs") + "</li>")).join("") + "</ul>" : ""}
     ${results.some(report => report.conditionExhaustions.length)
-      ? "<h3>条件触发耗尽（533）</h3><ul>" + results.flatMap((result, reportIndex) => result.conditionExhaustions.map((item, index) =>
+      ? "<h3>采样耗尽（533）</h3><ul>" + results.flatMap((result, reportIndex) => result.conditionExhaustions.map((item, index) =>
         '<li data-report="' + reportIndex + '"><button data-action="condition-jump" data-check="' + index + '">' +
         escape(item.startFs + " fs") + "</button> " +
         (multiple ? "波形对 " + (reportIndex + 1) + " · " : "") +
