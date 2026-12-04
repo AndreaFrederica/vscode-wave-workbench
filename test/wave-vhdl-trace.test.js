@@ -25,3 +25,25 @@ test("Verdi source trace preserves member path, scopes, and pass-through multipl
   assert.throws(() => parseVhdlTraceReport(text, signal + ".FLAG", "loads"), /different signal/);
   assert.deepEqual(parseVhdlTraceReport(signal + "\n  Cannot find any driver results.\n", signal, "drivers").sites, []);
 });
+
+test("Verdi Behavior Trace markers bind to saved signal positions and retain file ticks", () => {
+  const { parseBehaviorTrace } = require("../dist/wave-vhdl-trace");
+  const hex = path => Buffer.from(path).toString("hex");
+  const endpoint = "/top/dut/ALT";
+  const report = ["10ps", "-1", "1 1", hex(endpoint), "0 1", hex(endpoint), "-1"].join("\n");
+  const session = [
+    "Magic 271485",
+    "windowTimeUnit 1fs",
+    "addGroup \"Earlier request\"",
+    "addSignal -h 15 -tri 1 { 70 } /top/dut/ALT",
+    "addGroup \"Current request\"",
+    "addSignal -h 15 -tri 2 { 400 512 } -holdScope ALT",
+  ].join("\n");
+  const result = parseBehaviorTrace(report, session);
+  assert.equal(result.markerScale, "10ps");
+  assert.deepEqual(result.groups.control, [{ reportedPath: endpoint, markers: [{ tick: "400" }, { tick: "512" }] }]);
+  assert.deepEqual(result.groups.data[0].markers, [{ tick: "70" }]);
+  const mismatched = parseBehaviorTrace(report, session.replace("-holdScope ALT", "-holdScope SRC"));
+  assert.match(mismatched.markerIssue, /differ from the displayed signal list/);
+  assert.deepEqual(mismatched.groups.control, [{ reportedPath: endpoint }]);
+});

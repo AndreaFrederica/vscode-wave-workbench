@@ -10976,6 +10976,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建和类型检查通过。Node 359 项通过、0 项失败、737 项按夹具配置跳过。日志见同目录的 `regression.log`。
 - [ ] **逐边时序。** 原生导出的信号组能核验活动扇入和分支，逐边求值时刻、同 tick 写入顺序及完整扇入图仍待对齐。
 
+### 长期对齐批次 1300
+
+- [x] **Behavior Trace 录波标记。** 读取 Verdi 导出的 nWave 会话，逐项核对信号行和录波单位，再回读对应 FSDB tick。MCP 返回原版标记、核验状态及已核验取值。VS Code 允许直接跳到核验通过的标记，普通信号项仍使用查询游标。
+- [x] **真实 VCS MX、Verdi 和桌面对照。** 查询时刻为 6 ns 时，Verdi 在 `ALT` 及其 testbench 连接上标出 4 ns 的变化。录波精度为 10 ps，nWave 窗口设置为 1 fs，导出的标记依然是录波 tick 400。MCP 回读到该 tick 的值 1，VS Code 选择标记后将游标移至 400。证据见 `/tmp/ww-vhdl-marker-1300.1yom7F` 的 `nonps/marks.sav`、`mcp-markers.json` 和 `desktop-evidence.json`。
+- [x] **集中回归。** 构建和类型检查通过。Node 360 项通过、0 项失败、737 项按夹具配置跳过。日志见同目录的 `regression.log`。
+- [ ] **逐边时序。** 原版仅对部分信号导出变化标记。完整的逐边求值时刻、同 tick 写入顺序和时序图仍待对齐。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

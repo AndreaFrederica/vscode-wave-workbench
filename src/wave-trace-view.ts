@@ -838,14 +838,26 @@ export function createWaveTraceView(
       if (staticTrace) {
         const active = staticTrace.active;
         const behavior = active?.behavior;
-        const inputs = behavior ? Object.entries(behavior.groups).flatMap(([group, entries]) => entries.flatMap(row =>
-          row.signal && row.signal !== staticTrace.signal ? [{
-            label: row.signal,
-            description: { fanin: "Active fan-in", control: "Control", data: "Data path", activeValue: "Active value" }[group],
+        const inputs = behavior && active ? Object.entries(behavior.groups).flatMap(([group, entries]) => entries.flatMap(row => {
+          const { signal } = row;
+          if (!signal) return [];
+          const description = { fanin: "Active fan-in", control: "Control", data: "Data path", activeValue: "Active value" }[group];
+          const markers = row.markers?.flatMap(marker => marker.status === "verified" ? [{
+            label: signal,
+            description: description + " · Verdi marker",
+            detail: "Tick " + marker.tick + " · value " + marker.value,
+            signal,
+            tick: marker.tick,
+          }] : []) ?? [];
+          if (signal === staticTrace.signal) return markers;
+          return [...markers, {
+            label: signal,
+            description,
             detail: row.cursorValue === undefined ? undefined : "Cursor value " + row.cursorValue,
-            signal: row.signal,
-          }] : [],
-        )) : [];
+            signal,
+            tick: active.cursorTick,
+          }];
+        })) : [];
         if (!staticTrace.sites.length && !active?.source && !inputs.length) {
           void vscode.window.showInformationMessage(active?.issue ?? "Verdi found no VHDL " + direction + " for " + fullname + ".");
           return;
@@ -869,7 +881,7 @@ export function createWaveTraceView(
         if (picked && "signal" in picked && active) {
           const operation = new AbortController().signal;
           await editWaveView(viewer, { action: "add", signals: [picked.signal] }, operation);
-          await editWaveView(viewer, { action: "cursor", tick: active.cursorTick }, operation);
+          await editWaveView(viewer, { action: "cursor", tick: picked.tick, reveal: true }, operation);
           viewer.panel.reveal();
         } else if (picked && "site" in picked && picked.site.file) {
           const position = new vscode.Position(picked.site.line - 1, 0);

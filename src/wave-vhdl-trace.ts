@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { timeFs } from "./wave-time";
+import { readVcsWaveSignalList } from "./vcs-wave-signal-list";
+import { splitHdlPath } from "./hdl-path";
 import type { TraceDirection } from "./rtl-trace";
 
 type Site = {
@@ -38,10 +40,24 @@ export type VhdlActiveTrace = {
 };
 
 const behaviorGroups = ["fanin", "control", "data", "activeValue"] as const;
-type BehaviorSignal = { reportedPath: string; signal?: string; recordedTick?: string; cursorValue?: string };
+type BehaviorMarker = {
+  tick: string;
+  status?: "verified" | "multipleChanges" | "notRecorded" | "outsideRecording" | "timeUnitMismatch";
+  value?: string;
+};
+
+type BehaviorSignal = {
+  reportedPath: string;
+  signal?: string;
+  recordedTick?: string;
+  cursorValue?: string;
+  markers?: BehaviorMarker[];
+};
 export type VhdlBehaviorTrace = {
   groups: Record<(typeof behaviorGroups)[number], BehaviorSignal[]>;
   unavailable: (typeof behaviorGroups)[number][];
+  markerScale?: string;
+  markerIssue?: string;
 };
 
 type ActiveRequest = VhdlActiveTrace & { timeFs?: string };
@@ -63,25 +79,49 @@ function parseActiveTrace(text: string, request: ActiveRequest): VhdlActiveTrace
   return { ...evidence, source: { instance, reportedFile, line } };
 }
 
-function parseBehaviorTrace(text: string): VhdlBehaviorTrace {
+export function parseBehaviorTrace(text: string, session?: string): VhdlBehaviorTrace {
   const lines = text.trimEnd().split("\n");
+  const markerScale = lines.shift();
   const groups = {} as VhdlBehaviorTrace["groups"];
   const unavailable: VhdlBehaviorTrace["unavailable"] = [];
+  const rows: { path?: string; options?: string }[] = [];
+  if (session) readVcsWaveSignalList(session, row => rows.push(row));
+  const evidence: VhdlBehaviorTrace = { groups, unavailable, markerScale };
+  if (!session) evidence.markerIssue = "Verdi did not export the Behavior Trace signal session.";
   for (const group of behaviorGroups) {
-    const count = lines.shift();
+    const header = lines.shift();
     groups[group] = [];
-    if (count === "-1") {
+    if (header === "-1") {
       unavailable.push(group);
       continue;
     }
-    if (!count || !/^\d+$/.test(count) || Number(count) > 512 || lines.length < Number(count))
+    const match = /^(\d+) (\d+)$/.exec(header ?? "");
+    if (!match) throw Error("Invalid Verdi Behavior Trace signal group.");
+    const offset = Number(match[1]);
+    const count = Number(match[2]);
+    if (!Number.isSafeInteger(offset) || count > 512 || lines.length < count)
       throw Error("Invalid Verdi Behavior Trace signal group.");
-    groups[group] = lines.splice(0, Number(count)).map(value => ({
-      reportedPath: Buffer.from(value, "hex").toString("utf8"),
-    }));
+    groups[group] = lines.splice(0, count).map((value, index) => {
+      const reportedPath = Buffer.from(value, "hex").toString("utf8");
+      const row = rows[offset + index];
+      if (!session) return { reportedPath };
+      // Match every displayed row before carrying its saved transition marker forward.
+      if (row?.path !== splitHdlPath(reportedPath, "/").join(".")) {
+        evidence.markerIssue = "Saved Behavior Trace rows differ from the displayed signal list.";
+        return { reportedPath };
+      }
+      const option = /(?:^|\s)-tri\s+(\d+)\s+\{([^}]*)\}/.exec(row.options ?? "");
+      if (!option) return { reportedPath };
+      const ticks = option[2].trim().split(/\s+/);
+      if (ticks.length !== Number(option[1]) || !ticks.every(tick => /^\d{1,20}$/.test(tick))) {
+        evidence.markerIssue = "Verdi returned an unsupported transition marker.";
+        return { reportedPath };
+      }
+      return { reportedPath, markers: [...new Set(ticks)].map(tick => ({ tick })) };
+    });
   }
   if (lines.length) throw Error("Unexpected entries in the Verdi Behavior Trace report.");
-  return { groups, unavailable };
+  return evidence;
 }
 
 export function parseVhdlTraceReport(text: string, signal: string, direction: TraceDirection): VhdlTraceReport {
@@ -159,7 +199,7 @@ export async function queryVhdlTrace(
       "  if {$first > [llength $after] || [lrange $after 0 [expr {$first - 1}]] ne $before} { puts $out -1; return }",
       "  set added [lrange $after $first end]",
       "  if {[llength $added] > 512} { puts $out -1; return }",
-      "  puts $out [llength $added]",
+      "  puts $out [list $first [llength $added]]",
       "  foreach row $added { binary scan [encoding convertto utf-8 $row] H* hex; puts $out $hex }",
       "}",
     ] : [];
@@ -192,11 +232,13 @@ export async function queryVhdlTrace(
         "close $out",
         "set ref " + endpoint + "#" + time,
         "set out [open behavior-" + index + ".txt w]",
+        "puts $out [wvGetFileTimeUnit]",
         "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayFaninSignal $ref -active",
         "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayCtrl $ref",
         "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayDP $ref",
         "writeBehaviorGroup $out $behaviorReady tfgNWNodeDisplayTraceActive $ref -mode signal -stopLevel 8",
         "close $out",
+        "if {$behaviorReady} { wvSaveSignal behavior-" + index + ".sav }",
       );
     }
     await writeFile(script, commands.concat("exit").join("\n") + "\n", { mode: 0o600 });
@@ -229,7 +271,13 @@ export async function queryVhdlTrace(
           const filename = join(directory, "behavior-" + index + ".txt");
           const { size } = await stat(filename);
           if (size > 4 * 1024 * 1024) throw Error("Invalid Verdi Behavior Trace report size.");
-          report.active.behavior = parseBehaviorTrace(await readFile(filename, { encoding: "utf8", signal: operation }));
+          const sessionFile = join(directory, "behavior-" + index + ".sav");
+          const session = await stat(sessionFile).catch(() => undefined);
+          report.active.behavior = parseBehaviorTrace(
+            await readFile(filename, { encoding: "utf8", signal: operation }),
+            session?.isFile() && session.size <= 4 * 1024 * 1024
+              ? await readFile(sessionFile, { encoding: "utf8", signal: operation }) : undefined,
+          );
         }
       } else if (request) {
         report.active = request;

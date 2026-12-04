@@ -382,6 +382,20 @@ export function createAnalysisDesign<V extends AnalysisView>(
       if (active?.behavior) {
         const rows = Object.values(active.behavior.groups).flat();
         const values = new Map<string, { signal: string; recordedTick?: string; cursorValue?: string }>();
+        const markerScale = active.behavior.markerScale;
+        let markerTimeUnitMatches = false;
+        if (markerScale) {
+          try {
+            markerTimeUnitMatches = femtosecondsPerTick(markerScale) === femtosecondsPerTick(viewer.meta.scale);
+          } catch { /* A separately reported marker unit may be unavailable. */ }
+        }
+        const markersByPath = new Map<string, NonNullable<(typeof rows)[number]["markers"]>>();
+        for (const row of rows) {
+          if (!row.markers) continue;
+          const markers = markersByPath.get(row.reportedPath) ?? [];
+          markers.push(...row.markers);
+          markersByPath.set(row.reportedPath, markers);
+        }
         const paths = [...new Set(rows.map(row => row.reportedPath))];
         for (let offset = 0; offset < paths.length; offset += 32) {
           operation.throwIfAborted();
@@ -408,6 +422,39 @@ export function createAnalysisDesign<V extends AnalysisView>(
               }
             }
             values.set(reportedPath, { signal, recordedTick, cursorValue });
+            const markers = markersByPath.get(reportedPath);
+            if (!markers) return;
+            const byTick = new Map<string, typeof markers>();
+            for (const marker of markers) {
+              const existing = byTick.get(marker.tick) ?? [];
+              existing.push(marker);
+              byTick.set(marker.tick, existing);
+            }
+            for (const [markerTick, entries] of byTick) {
+              operation.throwIfAborted();
+              const tick = BigInt(markerTick);
+              const evidence: (typeof entries)[number] = { tick: markerTick };
+              if (!markerTimeUnitMatches) {
+                evidence.status = "timeUnitMismatch";
+              } else if (tick < BigInt(viewer.meta.start) || tick > BigInt(viewer.meta.end)) {
+                evidence.status = "outsideRecording";
+              } else {
+                let previous: string | undefined;
+                let changes = 0;
+                for await (const [at, raw] of readSignalEventRecords(viewer, descriptor,
+                  tick, tick, operation, viewer.meta.supportsOrderedHistory === true)) {
+                  const value = digitalValue(raw, descriptor);
+                  if (at === tick && value !== undefined && value !== previous) {
+                    changes++;
+                    evidence.value = value;
+                  }
+                  previous = value;
+                }
+                evidence.status = changes === 1 ? "verified" : changes > 1 ? "multipleChanges" : "notRecorded";
+                if (changes !== 1) delete evidence.value;
+              }
+              for (const entry of entries) Object.assign(entry, evidence);
+            }
           }));
         }
         for (const row of rows) Object.assign(row, values.get(row.reportedPath));

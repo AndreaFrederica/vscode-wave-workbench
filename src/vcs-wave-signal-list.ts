@@ -77,7 +77,10 @@ function expandedBitPaths(path: string) {
   return Array.from({ length: width }, (_, index) => spec.target + "[" + (left + index * step) + "]");
 }
 
-export function readVcsWaveSignalList(source: string) {
+export function readVcsWaveSignalList(
+  source: string,
+  onSignal?: (row: { path?: string; options?: string }) => void,
+) {
   const lines = source.trimStart().split(/\r?\n/);
   if (lines[0]?.trim() !== magic)
     throw Error("Choose a signal .rc file saved by nWave or Wave Workbench.");
@@ -119,6 +122,7 @@ export function readVcsWaveSignalList(source: string) {
     } else if (scope && raw && options && /(?:^|\s)-holdScope(?:\s|$)/.test(options)) {
       path = scope + "." + raw;
     }
+    onSignal?.({ path, options });
     const wildcard = /(?:^|\s)-wildcard(?:\s|$)/.test(options ?? "");
     if (path && !/(?:^|\s)-(?:i|hideAttr)(?:\s|$)/.test(options ?? "") &&
         (wildcard ? vcsWaveWildcard(path) : vcsWaveSignalPath(path))) {
