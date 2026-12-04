@@ -5,6 +5,7 @@ mod declarations;
 mod events;
 mod plain;
 mod templates;
+mod transaction_stacks;
 mod transactions;
 
 use super::{

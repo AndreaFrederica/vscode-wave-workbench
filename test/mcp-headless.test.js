@@ -10464,11 +10464,12 @@ test("independent FSDB reads directed relation endpoints, including ordered and 
 test("independent FSDB preserves four-state attributes and UVM sequence identity", {
   skip: !independentAttributesFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
 }, () => {
-  const [fields, sequence, message, group] = callTraceMcp(independentAttributesFixture, [
+  const [fields, sequence, message, group, tracedMessage] = callTraceMcp(independentAttributesFixture, [
     ["wave_events", { path: "fourstate/attribute.fsdb", backend: "independent", transactionId: "0" }],
     ["wave_events", { path: "uvm.fsdb", backend: "independent", transactionId: "43" }],
     ["wave_events", { path: "uvm.fsdb", backend: "independent", transactionId: "0" }],
     ["wave_events", { path: "uvm.fsdb", backend: "independent", transactionId: "18" }],
+    ["wave_events", { path: "uvm.fsdb", backend: "independent", transactionId: "1" }],
   ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(independentAttributesFixture, "unused-verdi") });
   assert.deepEqual(fields.events[0].nativeTransaction.attributes, [
     { name: "four_state", format: "binary", value: "1xz01zx0" },
@@ -10480,7 +10481,52 @@ test("independent FSDB preserves four-state attributes and UVM sequence identity
   assert.equal(message.events[0].nativeTransaction.category, "message");
   assert.equal(message.events[0].attributes.full_name, "driver");
   assert.equal(group.events[0].nativeTransaction.category, "group");
+  const groupStack = group.events[0].nativeTransaction.callStacks;
+  assert.deepEqual(groupStack.begin.map(frame => [frame.index, frame.line]), [[0, 149], [1, 117]]);
+  assert.deepEqual(groupStack.end, groupStack.begin);
+  const messageStack = tracedMessage.events[0].nativeTransaction.callStacks;
+  assert.equal(messageStack.begin.length, 16);
+  assert.deepEqual(messageStack.end, messageStack.begin);
+  const sequenceStack = sequence.events[0].nativeTransaction.callStacks;
+  assert.equal(path.basename(sequenceStack.begin[0].file), "uvm_verdi_pli.svh");
+  assert.equal(sequenceStack.end, undefined);
+  assert.equal(tracedMessage.invalid, 0);
   assert.equal(group.coverage.transactionDetailsComplete, false);
+});
+
+test("independent FSDB keeps Verdi scope order across transaction pages and honors batch ID order", {
+  skip: !independentAttributesFixture || !process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY,
+}, async () => {
+  const { Backend } = require("../dist/backend");
+  const backend = new Backend(process.env.WAVE_TEST_INDEPENDENT_FSDB_BINARY, { args: ["--independent"] });
+  try {
+    const file = path.join(independentAttributesFixture, "uvm.fsdb");
+    const query = (transactionQuery, limit) => backend.request("fsdbTransactions", { path: file, transactionQuery, limit });
+    const first = await query({ start: "0", end: "25", offset: 0 }, 8);
+    const second = await query({ start: "0", end: "25", offset: 8 }, 8);
+    const batch = await query({ ids: ["5", "1", "3", "0"] }, 2);
+    const ids = page => page.transactions.map(row => row.id);
+    assert.deepEqual(ids(first), ["20", "21", "43", "46", "52", "53", "56", "57"]);
+    assert.deepEqual(ids(second), ["45", "47", "54", "55", "58", "59", "0", "3"]);
+    assert.deepEqual(ids(batch), ["5", "1"]);
+    assert.equal(batch.truncated, true);
+    assert.equal(first.unreadable + second.unreadable + batch.unreadable, 0);
+  } finally {
+    backend.dispose();
+  }
+});
+
+test("independent FSDB retains the end stack of a group with native ID zero", {
+  skip: !transactionStackFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, () => {
+  const [group] = callTraceMcp(transactionStackFixture, [
+    ["wave_events", { path: "novas.fsdb", backend: "independent", transactionId: "0" }],
+  ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(transactionStackFixture, "unused-verdi") });
+  const record = group.events[0].nativeTransaction;
+  assert.equal(record.category, "group");
+  assert.deepEqual(record.callStacks.end.map(({ index, line }) => [index, line]), [[0, 118], [1, 93]]);
+  assert.equal(record.callStacks.begin, undefined);
+  assert.equal(group.invalid, 0);
 });
 
 test("independent FSDB rows preserve unfinished intervals and qualify repeated IDs by segment", {
