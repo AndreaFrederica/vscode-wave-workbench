@@ -81,7 +81,7 @@ impl Container {
             timescale: header.timescale,
             header_max_id: header.max_id,
             graph_offset: header.graph,
-            dictionary_offset: header.dictionary + 8,
+            dictionary_offset: if header.dictionary == 0 { 0 } else { header.dictionary + 8 },
             dictionary_decoded_bytes: directory.dictionary_decoded_bytes,
             dictionary_stored_bytes: directory.dictionary_stored_bytes,
             dictionary_blocks: directory.dictionary_blocks,

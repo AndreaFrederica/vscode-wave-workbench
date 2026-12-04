@@ -413,6 +413,7 @@ export interface BackendProtocol {
       assertionWindow?: { paths?: string[]; firstStartFs?: string; lastStartFs?: string; indexLimit?: number;
         buildSparseIndex?: boolean; sparseIndex?: { scale: string; blocks: unknown[] } };
       assertionRecords?: readonly number[];
+      assertionSegments?: { mode: "stitch" | "switch"; paths: string[] };
     };
     result: {
       scale: string;
@@ -431,6 +432,7 @@ export interface BackendProtocol {
       assertionIndexOverflow?: true;
       assertionSparseIndex?: NonNullable<BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"]>["sparseIndex"];
       assertionSparseIndexUsed?: true;
+      assertionRanges?: { startFs: string; endFs: string }[];
     };
   };
   decoderInit: {

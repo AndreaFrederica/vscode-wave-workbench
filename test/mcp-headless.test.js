@@ -10422,6 +10422,28 @@ const independentAttributesFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANS
 const independentRelationsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_RELATIONS;
 
 const denseAssertionFixture = process.env.WAVE_TEST_VCS_DENSE_ASSERTIONS;
+const segmentedAssertionFixture = process.env.WAVE_TEST_VCS_SEGMENTED_ASSERTIONS;
+test("independent FSDB preserves global assertion ordinals across real switch-dump members", {
+  skip: !segmentedAssertionFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, () => {
+  const recording = "manual/nested.vf";
+  const selection = { backend: "independent", path: recording };
+  const [before, after, summary, comparison] = callTraceMcp(segmentedAssertionFixture, [
+    ["wave_events", { ...selection, assertionRecord: 5000 }],
+    ["wave_events", { ...selection, assertionRecord: 5001 }],
+    ["wave_assertion_summary", { ...selection, property: "top.late_check", limit: 1 }],
+    ["wave_compare_assertions", { backend: "independent", reference: "reference/reference.vf", candidate: recording,
+      property: "top.late_check", startFs: "22001000000", endFs: "22001000000", limit: 1 }],
+  ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(segmentedAssertionFixture, "unused-verdi") });
+  assert.deepEqual([before, after].map(result => result.events.map(row => [row.record, row.tick])),
+    [[[5000, "9999"]], [[5001, "10001"]]]);
+  assert.equal(summary.attempts[0].record, 11004);
+  assert.deepEqual(summary.coverage.assertionRanges, [{ startFs: "0", endFs: "22006000000" }]);
+  assert.equal(comparison.complete, true);
+  assert.deepEqual(comparison.differences.map(row => [row.kind, row.candidate[0].record]),
+    [["candidateOnly", 11004]]);
+});
+
 test("independent FSDB reads a late assertion by record and shares the result with summary and comparison", {
   skip: !denseAssertionFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
 }, () => {

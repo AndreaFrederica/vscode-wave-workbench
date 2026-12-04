@@ -80,8 +80,9 @@ impl Directory {
             Default::default()
         };
 
+        let window_end = if dictionary == 0 { header.templates } else { dictionary };
         let mut window_reader = TableReader::new(
-            &bytes[(windows - base) as usize..(dictionary - base) as usize],
+            &bytes[(windows - base) as usize..(window_end - base) as usize],
             windows,
             base,
         );
@@ -102,6 +103,22 @@ impl Directory {
                 return Err(invalid("FSDB time window has no index blocks"));
             }
             windows_data.push(window);
+        }
+        if dictionary == 0 {
+            if transactions {
+                return Err(invalid("Unsupported FSDB transaction directory without a time dictionary"));
+            }
+            return Ok(Self {
+                dictionary_decoded_bytes: 0,
+                dictionary_stored_bytes: 0,
+                dictionary_blocks: Vec::new(),
+                dictionary_extensions: header.templates..header.graph,
+                window_extensions: window_reader.position()..window_end,
+                has_transactions: false,
+                transaction_blocks,
+                snapshots,
+                windows: windows_data,
+            });
         }
         let mut dictionary_reader =
             TableReader::new(&bytes[(dictionary - base) as usize..], dictionary, base);

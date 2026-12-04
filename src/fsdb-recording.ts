@@ -11,7 +11,7 @@ const header = "@FSDB rc file Version 1.0";
 const manifestLimit = 1024 * 1024;
 const memberLimit = 1024;
 
-function virtualMembers(content: string) {
+function virtualMembers(content: string): { mode: "stitch" | "switch"; paths: string[] } | undefined {
   const lines = content.split(/\r?\n/);
   if (lines.shift()?.trim() !== header) return;
   let section = "";
@@ -42,7 +42,7 @@ function virtualMembers(content: string) {
   }
   if (version !== "1" || (type !== "stitch" && type !== "switch") || !members.size || members.size > memberLimit) return;
   const paths = Array.from({ length: members.size }, (_, index) => members.get(index + 1));
-  if (paths.every((path): path is string => path !== undefined)) return paths;
+  if (paths.every((path): path is string => path !== undefined)) return { mode: type, paths };
 }
 
 // The native reader can skip a missing segment and still report a finalized recording.
@@ -51,6 +51,7 @@ export async function inspectFsdbRecording(filename: string) {
   const ancestors = new Set<string>();
   const segments: string[] = [];
   const manifests: string[] = [];
+  const modes = new Set<"stitch" | "switch">();
   const visit = async (path: string, member: boolean): Promise<{ identity: string; segmented: boolean } | undefined> => {
     const file = await open(path, "r").catch(() => undefined);
     if (!file) {
@@ -58,7 +59,7 @@ export async function inspectFsdbRecording(filename: string) {
       return;
     }
     let metadata: string;
-    let members: string[] | undefined;
+    let members: ReturnType<typeof virtualMembers>;
     try {
       const info = await file.stat({ bigint: true });
       if (!info.isFile()) throw Error(`Not an FSDB file ${path}`);
@@ -85,7 +86,8 @@ export async function inspectFsdbRecording(filename: string) {
     manifests.push(path);
     const hash = createHash("sha256").update(metadata);
     const folder = dirname(await realpath(path));
-    for (const name of members) {
+    if (members.paths.length > 1) modes.add(members.mode);
+    for (const name of members.paths) {
       if (--remaining < 0) throw Error(`Too many virtual FSDB segments in ${filename}`);
       const segment = resolve(folder, name);
       const snapshot = await visit(segment, true);
@@ -95,7 +97,7 @@ export async function inspectFsdbRecording(filename: string) {
     return { identity: hash.digest("hex"), segmented: true };
   };
   const recording = await visit(filename, false);
-  return recording && { ...recording, segments, manifests };
+  return recording && { ...recording, segments, manifests, modes: [...modes] };
 }
 
 export async function assertFsdbRecordingIdentity(filename: string, identity: string | undefined) {

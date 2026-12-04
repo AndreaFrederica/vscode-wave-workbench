@@ -859,7 +859,14 @@ fn assertion_packet(
             return Err(invalid("Unrecognized FSDB assertion packet operation"));
         }
         let time_width = opcode >> 4;
-        let delay = if time_width == 3 { 0 } else { delta(input, deltas, 1 << time_width)? };
+        let delay = if time_width == 3 {
+            0
+        } else if deltas.is_empty() {
+            // Switch-dump continuation files store the ending tick and later deltas directly.
+            timestamp(input, 1 << time_width)?
+        } else {
+            delta(input, deltas, 1 << time_width)?
+        };
         if index != 0 {
             max_delta = max_delta.max(delay);
         }
@@ -893,7 +900,13 @@ impl EventReader {
             dictionary.extend(file.codec.fsdb(Compression::Lzo1c, &bytes, Some(expected))?);
             remaining -= expected;
         }
-        let dictionaries = dictionaries(&dictionary)?;
+        let dictionaries = if file.container.dictionary_offset == 0 {
+            (0..file.container.windows.len())
+                .map(|_| Dictionary { mode: 0, deltas: Vec::new() })
+                .collect()
+        } else {
+            dictionaries(&dictionary)?
+        };
         if dictionaries.len() != file.container.windows.len() {
             return Err(invalid("FSDB time dictionary/window count mismatch"));
         }

@@ -43,13 +43,15 @@ impl Header {
         let dictionary = read_u64(&header, 0x478);
         let graph = read_u64(&header, 0x508);
         let window_count = read_u32(&header, 0x898);
+        let templates = read_u64(&header, 0x4a0);
+        let directory_end = if dictionary == 0 { templates } else { dictionary };
         if window_count == 0 || window_count > 100_000 {
             return Err(invalid("FSDB window count exceeds budget"));
         }
         if !(HEADER_SIZE as u64 <= directory
             && directory < windows
-            && windows < dictionary
-            && dictionary < graph
+            && windows < directory_end
+            && directory_end < graph
             && graph < size
             && graph - directory <= MAX_DIRECTORY)
         {
@@ -66,7 +68,7 @@ impl Header {
             transaction_declarations: read_u64(&header, 0x498),
             transaction_records: read_u64(&header, 0x4a8),
             transaction_record_end: read_u64(&header, 0x4b0),
-            templates: read_u64(&header, 0x4a0),
+            templates,
             transaction_sources: read_u64(&header, 0x4c8),
             graph,
             window_count,

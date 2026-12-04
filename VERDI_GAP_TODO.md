@@ -11342,7 +11342,16 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **断言摘要和对比。** `wave_events`、`wave_assertion_summary` 和 `wave_compare_assertions` 可显式选择 `backend: "independent"`。实际 MCP 在 Verdi SDK 路径无效时按记录号找到第 11,004 条断言，摘要和对比确认 `top.late_check` 在 22,001 ns 启动、22,003 ns 失败。
 - [x] **真实 VCS 与 Verdi 对照。** 六份录波共 38,929 条原生尝试，逐条核对路径、起止时间、结果与顺序。覆盖 OpenTitan 的 5,913 条断言、同一结束时刻的不同属性、带事件序号的 VCS 录波、无断言记录的录波和超过 10,000 条的分页。另核对八组精确查找、时间窗口、记录号、普通索引与分页参数。证据见 `/tmp/ww-fsdb-assertions-1349.yfsuZC` 的 `matches.log`、`ordered.matches.log`、`query-matches.jsonl` 和 `mcp-focused.log`。
 - [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 检查、TypeScript 构建和类型检查通过。Node 395 项通过、0 项失败、723 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。证据见同目录的 `regression-final.log` 和 `rust-tests.log`。
-- [ ] **剩余范围。** 多段虚拟 FSDB 的断言读取、独立稀疏索引、更多断言记录布局与 SVA Analyzer 的子序列和局部变量仍待独立对照。
+- [x] **多段虚拟 FSDB 的断言读取。** 分段记录、全局记录号和时段覆盖见批次 1350。
+- [ ] **剩余范围。** 独立稀疏索引、更多断言记录布局与 SVA Analyzer 的子序列和局部变量仍待独立对照。
+
+### 长期对齐批次 1350
+
+- [x] **独立读取虚拟 FSDB 断言。** 支持已验证的 `stitch`、`switch` 和单成员嵌套包装。按 Verdi 的属性顺序合并，同一属性保留时间顺序、全局记录号，以及分页和窗口位置。VCS 的续段直接存储时间差，独立读取器按续段格式解码。
+- [x] **时间覆盖和对比。** 返回录波覆盖的各个连续区间。比较窗口落入两个区间之间时，结果标记为覆盖不完整。真实夹具中 0–8 ns 和 16–25 ns 之间的 12 ns 验证了这一点。
+- [x] **VCS 与 Verdi 对照。** 18 种有效清单的 96 次查询逐项一致，另有 9 种清单的 45 次查询均被两端拒绝。覆盖清单顺序反转、重叠、混合时间精度、真实切换边界和嵌套清单。MCP 在 SDK 路径无效时，从嵌套 `.vf` 找到第 5,000、5,001 和 11,004 条记录。证据见 `/tmp/ww-segmented-independent-1350.N0x4ZS` 的 `compare.jsonl`、`gap-comparison.json` 和 `focused.log`。
+- [x] **集中回归。** 独立后端 Release 构建、Verdi SDK 检查、TypeScript 构建和类型检查通过。Node 396 项通过、0 项失败、723 项按夹具配置跳过。Rust 20 项通过、0 项失败、1 项忽略。证据见同目录的 `regression-final.log` 和 `rust-tests.log`。
+- [ ] **剩余范围。** 混合合并模式的多成员嵌套、更多同 tick 重叠布局、续段普通信号读取和独立稀疏索引仍待对照。
 
 ### 长期对齐批次 1233
 

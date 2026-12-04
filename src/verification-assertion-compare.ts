@@ -165,9 +165,12 @@ export async function compareAssertionRecordings(
   const readingsComplete = referenceInfo.complete && candidateInfo.complete;
   const contains = (side: Side, start: bigint, end: bigint) => {
     const coverage = runs[side].coverage;
+    const shift = side === "candidate" ? candidateShift : 0n;
+    if (coverage && "assertionRanges" in coverage && coverage.assertionRanges)
+      return coverage.assertionRanges.some(range =>
+        start >= BigInt(range.startFs) + shift && end <= BigInt(range.endFs) + shift);
     if (!coverage || !("recordingRange" in coverage) || !coverage.recordingRange) return true;
     const range = coverage.recordingRange;
-    const shift = side === "candidate" ? candidateShift : 0n;
     return start >= BigInt(range.startFs) + shift && end <= BigInt(range.endFs) + shift;
   };
   let complete = readingsComplete && sides.every(side =>

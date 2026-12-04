@@ -618,6 +618,8 @@ async function readFsdbVerification(
     throw Error("Specify 1 to 1000 distinct FSDB assertion records in ascending order.");
   const recording = await inspectFsdbRecording(filename);
   const identity = recording?.identity;
+  const assertionSegments = options.independentAssertions && recording?.segmented
+    ? { mode: recording.modes[0] ?? "stitch", paths: recording.segments } as const : undefined;
   if (options.recordingIdentity !== undefined && options.recordingIdentity !== identity)
     throw Error("The FSDB recording changed. Read the current recording before reusing record numbers or transaction IDs.");
   const query = async <M extends "fsdbAssertions" | "fsdbTransactions">(
@@ -640,6 +642,7 @@ async function readFsdbVerification(
         ...(records !== undefined && { assertionRecords: records }),
         ...(method === "fsdbAssertions" && assertionQuery && { assertionQuery }),
         ...(method === "fsdbAssertions" && window && { assertionWindow: window }),
+        ...(method === "fsdbAssertions" && assertionSegments && { assertionSegments }),
         ...(method === "fsdbTransactions" &&
           (transactionOverride || transactionQuery || indexOptions) && {
             transactionQuery: transactionOverride ?? (indexOptions?.streamsOnly ? { streamsOnly: true } : {
@@ -749,10 +752,9 @@ async function readFsdbVerification(
     ["no-match", "no-match"],
   ]);
   const readAssertions = async () => {
-    if (options.independentAssertions && recording && recording.segments.length > 1)
-      throw Error("Independent assertion reads currently require a single physical FSDB segment.");
-    const input = options.independentAssertions && recording?.segments.length === 1
-      ? recording.segments[0] : filename;
+    if (assertionSegments && recording!.modes.length > 1)
+      throw Error("Independent assertion reads require one merge mode across multi-member manifests.");
+    const input = assertionSegments?.paths[0] ?? filename;
     const selected = options.assertionRecord;
     const paged = (options.failuresOnly || selected !== undefined || assertionRecords !== undefined) &&
       !assertionQuery && !assertionWindow;
@@ -770,10 +772,13 @@ async function readFsdbVerification(
         throw Error("The FSDB reader returned unexpected assertion record numbers.");
       const direct = returned ? requestedPage : (single && single.recordOffset === offset ? single : undefined);
       backend = paged && !direct ? createBackend(input) : undefined;
-      const windowRead = assertionWindow && await readAssertionWindow(
-        createBackend, filename, identity, assertionWindow, options.limit, scaleFor, operation,
-        window => query("fsdbAssertions", undefined, undefined, options.limit, undefined, undefined, window, input),
-      );
+      const readWindow = (window: BackendProtocol["fsdbAssertions"]["args"]["assertionWindow"]) =>
+        query("fsdbAssertions", undefined, undefined, options.limit, undefined, undefined, window, input);
+      const windowRead = assertionWindow && (assertionSegments
+        ? { page: await readWindow(assertionWindow), indexUsed: undefined }
+        : await readAssertionWindow(
+          createBackend, filename, identity, assertionWindow, options.limit, scaleFor, operation, readWindow,
+        ));
       let page = direct ?? windowRead?.page ??
         await query("fsdbAssertions", undefined, backend, undefined, undefined, undefined, undefined, input);
       const scale = page.scale;
@@ -838,7 +843,7 @@ async function readFsdbVerification(
       }
       const { truncated, queryApplied, windowApplied, visited } = page;
       return { events, scale, truncated, queryApplied, windowApplied, visited, finalized, unreadable,
-        indexUsed: windowRead?.indexUsed, sparseIndexUsed: page.assertionSparseIndexUsed };
+        indexUsed: windowRead?.indexUsed, sparseIndexUsed: page.assertionSparseIndexUsed, ranges: page.assertionRanges };
     } finally {
       backend?.dispose();
     }
@@ -853,7 +858,8 @@ async function readFsdbVerification(
   ]);
   let recordingRange: { startFs: string; endFs: string } | undefined;
   let transactionRanges: NonNullable<typeof recordingRange>[] | undefined;
-  if (options.captureFsdbRange === true || (recording?.segmented && options.captureFsdbRange === "segmented")) {
+  if (!assertions?.ranges &&
+      (options.captureFsdbRange === true || (recording?.segmented && options.captureFsdbRange === "segmented"))) {
     const readRange = async (path: string) => {
       operation.throwIfAborted();
       const backend = createBackend(path);
@@ -980,6 +986,7 @@ async function readFsdbVerification(
       missingEndpoints,
       ...(recording?.segmented && { recordingIdentity: identity }),
       ...(recordingRange && { recordingRange }),
+      ...(assertions?.ranges && { assertionRanges: assertions.ranges }),
       ...(transactionRanges && { transactionRanges }),
       ...(transactions && { visitedTransactions: transactions.visited }),
       ...(transactions?.transactionDetailsComplete === false && { transactionDetailsComplete: false }),

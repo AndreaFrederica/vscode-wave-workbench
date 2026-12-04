@@ -1294,6 +1294,8 @@ struct Request {
     assertion_window: Option<Value>,
     #[serde(rename = "assertionRecords")]
     assertion_records: Option<Vec<u64>>,
+    #[serde(rename = "assertionSegments")]
+    assertion_segments: Option<Value>,
     #[serde(rename = "keepAssertionCursor")]
     keep_assertion_cursor: Option<bool>,
 }
@@ -1343,6 +1345,7 @@ fn run(
                 window: r.assertion_window,
                 records: r.assertion_records,
                 keep_cursor: r.keep_assertion_cursor.unwrap_or_default(),
+                segments: r.assertion_segments,
             }).map_err(|error| error.to_string())
         }
         #[cfg(fsdb)]
