@@ -98,6 +98,9 @@ impl Templates {
                 }
                 continue;
             }
+            if file.container.has_transactions && skip_transaction_template(tag, &mut input)? {
+                continue;
+            }
             let (key, template) = templates
                 .record(tag, &mut input)
                 .map_err(|error| invalid(format!("FSDB template byte {offset}: {error}")))?;
@@ -468,6 +471,29 @@ impl Templates {
         active.pop();
         Ok(())
     }
+}
+
+fn skip_transaction_template(tag: u8, input: &mut Cursor<'_>) -> io::Result<bool> {
+    // Transaction attribute types share the template table but have a separate
+    // declaration catalogue. They do not describe any waveform value channels.
+    match tag {
+        0 if matches!(input.remaining().first(), Some(0 | 8)) => {
+            input.take(4)?; // Flags, template key and attribute data type.
+            input.string()?;
+        }
+        2 if input.remaining().first() == Some(&0) => {
+            input.take(3)?; // Flags and template key.
+            if input.take(5)? != [0, 1, 0x40, 31, 0] {
+                return Err(invalid("Unrecognized FSDB transaction ID vector"));
+            }
+        }
+        0x12 if input.remaining().get(4..).is_some_and(|data| data.starts_with(b"transaction_id\0")) => {
+            input.take(4)?; // Template key and transaction ID value type.
+            input.string()?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn value_type(input: &mut Cursor<'_>, flags: u8) -> io::Result<ValueType> {

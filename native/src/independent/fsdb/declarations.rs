@@ -91,7 +91,7 @@ pub(super) fn declarations(
             raw.extend(page);
         }
         let (scopes, footer) = scope_snapshot(&raw, &templates, virtual_base, previous)?;
-        previous = Some(footer);
+        previous = footer.or(previous);
         virtual_base += (blocks.len() * SCOPE_PAGE) as u64;
         for scope in scopes {
             let Some(offset) = scope.variables else {
@@ -192,16 +192,20 @@ fn scope_snapshot(
     templates: &Templates,
     virtual_base: u64,
     predecessor: Option<u64>,
-) -> io::Result<(Vec<Scope>, u64)> {
+) -> io::Result<(Vec<Scope>, Option<u64>)> {
     // VCS +fsdb+delta can write an empty snapshot before the first dump.
     // The next snapshot links to the terminator at offset three.
     if virtual_base == 0 && predecessor.is_none() && raw == [0xfe, 4, 0x80, 0xff, 0x40, 0] {
-        return Ok((Vec::new(), 3));
+        return Ok((Vec::new(), Some(3)));
     }
     let mut cursor = Cursor::new(raw);
     cursor.expect(0xfe)?;
-    cursor.expect(4)?;
-    if let Some(previous) = predecessor {
+    let detached = match cursor.byte()? {
+        0 => true,
+        4 => false,
+        _ => return Err(invalid("Unrecognized FSDB scope snapshot header")),
+    };
+    if let Some(previous) = predecessor.filter(|_| !detached) {
         let descriptor = cursor.byte()?;
         if descriptor > 3 || cursor.uint(1 << descriptor)? != previous {
             return Err(invalid("FSDB scope snapshot predecessor mismatch"));
@@ -323,6 +327,13 @@ fn scope_snapshot(
                 }
             }
             0xff if stack.is_empty() => {
+                if detached {
+                    cursor.expect(0xff)?;
+                    if !cursor.remaining().is_empty() {
+                        return Err(invalid("Unrecognized detached FSDB scope footer"));
+                    }
+                    return Ok((rows, None));
+                }
                 let descriptor = cursor.uint(2)?;
                 if !matches!(descriptor, 0 | 4 | 8 | 0x0a | 0x42) {
                     return Err(invalid("Unrecognized FSDB scope footer descriptor"));
@@ -335,7 +346,7 @@ fn scope_snapshot(
                     {
                         return Err(invalid("Invalid empty FSDB scope snapshot footer"));
                     }
-                    return Ok((rows, virtual_base + start));
+                    return Ok((rows, Some(virtual_base + start)));
                 }
                 let footer = cursor.uint(1 << ((descriptor >> 2) & 3))?;
                 if base != virtual_base
@@ -344,7 +355,7 @@ fn scope_snapshot(
                 {
                     return Err(invalid("FSDB scope footer exceeds snapshot"));
                 }
-                return Ok((rows, virtual_base + start));
+                return Ok((rows, Some(virtual_base + start)));
             }
             _ => {
                 return Err(invalid(format!(

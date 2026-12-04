@@ -5573,6 +5573,13 @@ test("recorded UVM transactions resolve only their own native FSDB class members
   const wave = backend();
   t.after(() => wave.dispose());
   const meta = await wave.request("open", { path: file });
+  const independentBinary = process.env.WAVE_TEST_INDEPENDENT_UVM_CLASS_TRANSACTION_BACKEND;
+  const independent = independentBinary && new Backend(independentBinary, { args: ["--independent"], useVerdiLibraries: false });
+  const independentMeta = independent && await independent.request("open", { path: file });
+  if (independent) {
+    t.after(() => independent.dispose());
+    assert.equal(independentMeta.backend, "rust-independent-fsdb");
+  }
   const recording = await readVerificationEvents(file, { backend, kind: "transaction" }, operation());
   const parents = recording.events.filter(row => row.message === "parent_sequence" && row.uvmSequence &&
     row.nativeTime.start !== "9").sort((a, b) => Number(a.uvmSequence.objectId) - Number(b.uvmSequence.objectId));
@@ -5586,6 +5593,14 @@ test("recorded UVM transactions resolve only their own native FSDB class members
     const state = result.signals.find(signal => signal.displayName === "super.super.m_sequence_state");
     assert.ok(state);
     identities.push(state.id);
+    if (independent) {
+      const actual = await recordedUvmObjectMembers(independent, independentMeta, parent, operation());
+      assert.deepEqual(actual.signals.map(field => field.id).sort(), result.signals.map(field => field.id).sort());
+      const strings = result.signals.filter(field => field.name === "wave_label" || field.name === "wave_peer");
+      const request = { signals: [state.id, ...strings.map(field => field.id)], start: "11", end: "17",
+        preserveSameTick: true, includeEventSequence: true };
+      assert.deepEqual(await independent.request("query", request), await wave.request("query", request));
+    }
   }
   assert.notEqual(identities[0], identities[1]);
   const [first, second] = parents;

@@ -43,6 +43,7 @@ pub(super) struct Directory {
     pub(super) dictionary_blocks: Vec<Block>,
     pub(super) dictionary_extensions: Range<u64>,
     pub(super) window_extensions: Range<u64>,
+    pub(super) has_transactions: bool,
     pub(super) snapshots: Vec<Snapshot>,
     pub(super) windows: Vec<TimeWindow>,
 }
@@ -53,10 +54,11 @@ impl Directory {
         let mut snapshot_reader = TableReader::new(&bytes[..(windows - base) as usize], base, base);
         let mut snapshots = Vec::new();
         let mut id_offset = 0;
-        while !snapshot_reader.finished() {
-            if snapshots.len() >= 100_000 || snapshot_reader.bytes(1)? != [0xf0] {
-                return Err(invalid("unrecognized FSDB declaration snapshot"));
+        while snapshot_reader.remaining.first() == Some(&0xf0) {
+            if snapshots.len() >= 100_000 {
+                return Err(invalid("FSDB declaration snapshot count exceeds bounds"));
             }
+            snapshot_reader.bytes(1)?;
             let signal_word = snapshot_reader.u64()?;
             if signal_word > (1 << 32) - id_offset {
                 return Err(invalid("FSDB declaration snapshot ID range exceeds bounds"));
@@ -69,6 +71,10 @@ impl Directory {
                 auxiliary: snapshot_reader.table(4)?,
             });
             id_offset += signal_word;
+        }
+        let transactions = !snapshot_reader.finished();
+        if transactions {
+            snapshot_reader.transaction_tables()?;
         }
 
         let mut window_reader = TableReader::new(
@@ -124,12 +130,24 @@ impl Directory {
             dictionary_reader.bytes(size as usize)?;
             dictionary_blocks.push(Block { offset, stored_bytes: size, table_offset });
         }
+        let extensions = dictionary_reader.position();
+        let dictionary_extensions = if transactions {
+            if !(extensions == header.transaction_declarations && extensions < header.templates &&
+                header.templates < header.transaction_sources && header.transaction_sources <= header.graph)
+            {
+                return Err(invalid("FSDB transaction and template boundaries do not match"));
+            }
+            header.templates..header.transaction_sources
+        } else {
+            extensions..header.graph
+        };
         Ok(Self {
             dictionary_decoded_bytes: decoded_bytes,
             dictionary_stored_bytes: stored_bytes,
             dictionary_blocks,
-            dictionary_extensions: dictionary_reader.position()..header.graph,
+            dictionary_extensions,
             window_extensions: window_reader.position()..dictionary,
+            has_transactions: transactions,
             snapshots,
             windows: windows_data,
         })
@@ -204,5 +222,43 @@ impl<'a> TableReader<'a> {
             });
         }
         Ok(blocks)
+    }
+
+    fn transaction_tables(&mut self) -> io::Result<()> {
+        if self.bytes(1)? != [0xff] {
+            return Err(invalid("unrecognized FSDB declaration snapshot"));
+        }
+        self.u64()?;
+        // The transaction trailer uses offsets relative to its own data.
+        // Its descriptors do not contribute waveform declarations or signal IDs.
+        let mut ranges = Vec::new();
+        for _ in 0..3 {
+            let count = self.u32()? as usize;
+            if count > 1_000_000 || count > self.remaining.len() / 12 {
+                return Err(invalid("FSDB transaction table count exceeds bounds"));
+            }
+            for _ in 0..count {
+                let offset = self.u64()?;
+                let size = self.u32()?;
+                if !(2..=MAX_BLOCK as u32).contains(&size) {
+                    return Err(invalid("invalid FSDB transaction block size"));
+                }
+                let end = offset.checked_add(u64::from(size))
+                    .ok_or_else(|| invalid("FSDB transaction block range overflows"))?;
+                ranges.push(offset..end);
+            }
+        }
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut end = 8;
+        for range in ranges {
+            if range.start != end || range.end > self.data_limit {
+                return Err(invalid("FSDB transaction block range exceeds bounds"));
+            }
+            end = range.end;
+        }
+        if !self.finished() {
+            return Err(invalid("unrecognized FSDB declaration trailer"));
+        }
+        Ok(())
     }
 }

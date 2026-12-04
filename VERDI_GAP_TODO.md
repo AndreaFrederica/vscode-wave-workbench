@@ -11283,6 +11283,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 构建、类型检查和空白检查通过。Node 377 项通过、0 项失败、732 项按夹具配置跳过，见同目录的 `regression-final.log`。新增用例验证两个实例的字段、运行时 ID 不匹配和实例缺录。
 - [ ] **兼容性。** 当前合并录波通过 Verdi SDK 读取。现有独立后端对此样本报 `unrecognized FSDB declaration snapshot`。参数化类命名、其他仿真器和未录制对象的在线按需转储仍待核查。实时字段采集见批次 704–707。
 
+### 长期对齐批次 1342
+
+- [x] **独立后端读取合并录波的波形。** VCS T-2022.06-SP2 合并录波的声明表包含事务索引尾部、独立的波形类型模板段，以及带自身结束标记的类作用域快照。按记录边界处理三处结构后，独立后端可读取批次 1341 的物理 FSDB。两个对象各 47 条字段的路径与 Verdi SDK 一致。抽查的对象状态、字符串、引用、对象 ID 和 RTL 时钟值均一致，状态和文本的同刻变化序号也一致。
+- [x] **VS Code 使用独立波形后端。** 从两个事务添加 94 条成员波形，保存并重开工程后恢复两组对象；在引用两个受支持物理文件的 `.vf` 中选择 `2:47`，在后段的 13 ns 添加 47 条成员。验证事件的事务目录仍由 Verdi SDK 提供。证据见 `/tmp/ww-fsdb-class-catalog-1342.foMDJZ` 的 `combined-ordered.jsonl`、`desktop-window-evidence.json` 和 `desktop-segment.png`。
+- [x] **集中回归。** 独立后端 Release 构建和空白检查通过。Rust 20 项通过、0 项失败、1 项忽略。Node 382 项通过、0 项失败、727 项按夹具配置跳过。OpenTitan 失败归类也通过，见同目录的 `rust-tests.log` 和 `regression-final.log`。
+- [ ] **其余录波布局。** 对带 `UVM_AWARE+COMPWAVE` 的三份旧 UVM 样本继续读到模板类型 7 后报错。另一份手工事务和 RTL 合并录波报索引地址错误。对应文件和错误见同目录的 `layout-probe.jsonl`。独立事务目录、断言读出以及其他录波布局仍需独立验收。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
