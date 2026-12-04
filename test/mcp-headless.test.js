@@ -10419,6 +10419,48 @@ test("independent FSDB transaction catalogue reads physical and virtual recordin
 
 const independentRowsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ROWS;
 const independentAttributesFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_ATTRIBUTES;
+const independentRelationsFixture = process.env.WAVE_TEST_VCS_INDEPENDENT_TRANSACTION_RELATIONS;
+
+test("independent FSDB reads directed relation endpoints, including ordered and segmented recordings", {
+  skip: !independentRelationsFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
+}, t => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-fsdb-relations-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const fixtureFiles = [["manual/relations.fsdb", "manual.fsdb"],
+    ["transactions-only/relations.fsdb", "transactions.fsdb"], ["ordered-uvm.fsdb", "ordered-uvm.fsdb"]];
+  for (const [source, filename] of fixtureFiles)
+    fs.copyFileSync(path.join(independentRelationsFixture, source), path.join(workspace, filename));
+  fs.writeFileSync(path.join(workspace, "both.vf"), [
+    "@FSDB rc file Version 1.0", "[VRTL_FILE_HEADER]", "Version = 1", "[VRTL_FILE_SOURCE]",
+    "FileType = switch", "File1 = manual.fsdb", "File2 = transactions.fsdb", "",
+  ].join("\n"));
+  const query = (file, options) => ["wave_events", { path: file, backend: "independent", ...options }];
+  const [manual, wide, uvm, segmented] = callTraceMcp(workspace, [
+    query("manual.fsdb", { transactionId: "0" }),
+    query("transactions.fsdb", { transactionIds: ["269", "270"] }),
+    query("ordered-uvm.fsdb", { transactionId: "47" }),
+    query("both.vf", { transactionIds: ["1:0", "2:270"] }),
+  ], 20000, { ...process.env, WAVE_WORKBENCH_VERDI_BACKEND: path.join(workspace, "unused-verdi") });
+  const links = result => result.relations.map(({ name, master, slave }) => [name, master, slave]);
+  assert.deepEqual(manual.events.map(row => [row.nativeTransaction.id, row.tick, row.endTick]), [["0", "1", "323"]]);
+  assert.deepEqual(links(manual), [
+    ["ce_link", "0", "4"], ["parent-child", "2", "0"], ["succ-predecessor", "0", "3"],
+  ]);
+  assert.deepEqual(links(wide), [["ce_link", "269", "1"], ["wide_first", "270", "269"]]);
+  assert.deepEqual(wide.events.map(row => row.endTick), [undefined, undefined]);
+  assert.deepEqual(links(uvm), [
+    ["ce_link", "47", "46"], ["parent-child", "47", "50"], ["parent-child", "47", "51"],
+  ]);
+  assert.deepEqual(links(segmented), [
+    ["ce_link", "1:0", "1:4"], ["parent-child", "1:2", "1:0"],
+    ["succ-predecessor", "1:0", "1:3"], ["wide_first", "2:270", "2:269"],
+  ]);
+  for (const result of [manual, wide, uvm, segmented]) {
+    assert.equal(result.invalid, 0);
+    assert.equal(result.coverage.transactionDetailsComplete, false);
+  }
+});
+
 test("independent FSDB preserves four-state attributes and UVM sequence identity", {
   skip: !independentAttributesFixture || !process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND,
 }, () => {

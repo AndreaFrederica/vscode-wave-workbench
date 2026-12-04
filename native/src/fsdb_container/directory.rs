@@ -135,12 +135,18 @@ impl Directory {
         }
         let extensions = dictionary_reader.position();
         let dictionary_extensions = if transactions {
-            if !(extensions == header.transaction_declarations && extensions < header.templates &&
-                header.templates < header.transaction_sources && header.transaction_sources <= header.graph)
+            if extensions != header.transaction_declarations ||
+                !(extensions < header.transaction_sources && header.transaction_sources <= header.graph)
             {
                 return Err(invalid("FSDB transaction and template boundaries do not match"));
             }
-            header.templates..header.transaction_sources
+            if header.templates == 0 {
+                header.transaction_sources..header.transaction_sources
+            } else if (extensions + 1..header.transaction_sources).contains(&header.templates) {
+                header.templates..header.transaction_sources
+            } else {
+                return Err(invalid("FSDB transaction and template boundaries do not match"));
+            }
         } else {
             extensions..header.graph
         };

@@ -727,6 +727,115 @@ pub(super) struct EventReader {
     symbols: Option<Symbols>,
 }
 
+fn index_record<'a>(
+    file: &'a mut FileReader,
+    cache: &'a mut PageCache,
+    index_bases: &[usize],
+    address: u64,
+) -> io::Result<(PagedInput<'a>, usize, u64, u64)> {
+    let page = (address >> 16) as usize;
+    let window = index_window(index_bases, page)?;
+    let mut input = PagedInput::new(
+        file,
+        cache,
+        PageKind::Index,
+        window,
+        page - index_bases[window],
+        (address & 0xffff) as usize,
+    )?;
+    let flags = input.uint(2)?;
+    let backwards = input.uint(1 << (flags & 3))?;
+    let previous = if backwards == 0 {
+        0
+    } else {
+        address.checked_sub(backwards).ok_or_else(|| invalid("FSDB backward record link underflows"))?
+    };
+    if previous != 0 && index_window(index_bases, (previous >> 16) as usize)? >= window {
+        return Err(invalid("FSDB backlink does not refer to an earlier window"));
+    }
+    Ok((input, window, flags, previous))
+}
+
+struct ExternalRecord {
+    value_page: usize,
+    value_position: usize,
+    count: usize,
+    max_delta: u64,
+    first: u64,
+    last: u64,
+    states: u8,
+}
+
+impl ExternalRecord {
+    fn read(input: &mut PagedInput<'_>, window: usize, flags: u64, repeated_ticks: bool) -> io::Result<Self> {
+        let known_flags = if repeated_ticks { 0x7fff } else { 0x3fff };
+        if flags & !known_flags != 0 {
+            return Err(invalid("Unrecognized FSDB external event record flags"));
+        }
+        let address = input.uint(1 << ((flags >> 2) & 3))?;
+        let max_delta = timestamp(input, 1 << ((flags >> 4) & 3))?;
+        let count = input.uint(1 << ((flags >> 6) & 3))?;
+        let first = timestamp(input, 1 << ((flags >> 8) & 3))?;
+        let last = timestamp(input, 1 << ((flags >> 10) & 3))?;
+        if !(1..=1_000_000).contains(&count) || first > last {
+            return Err(invalid("Invalid FSDB external event count or bounds"));
+        }
+        let pages = &input.file.container.windows[window];
+        let value_page = (address >> 16).checked_sub(u64::from(pages.value_page_base))
+            .ok_or_else(|| invalid("FSDB value page precedes the window"))? as usize;
+        if value_page >= pages.values.len() {
+            return Err(invalid("FSDB value page lies outside the window"));
+        }
+        Ok(Self { value_page, value_position: (address & 0xffff) as usize, count: count as usize,
+            max_delta, first, last, states: ((flags >> 9) & 0x18) as u8 })
+    }
+
+    fn values<'a>(&self, input: PagedInput<'a>, window: usize) -> io::Result<PagedInput<'a>> {
+        PagedInput::new(input.file, input.cache, PageKind::Value, window, self.value_page, self.value_position)
+    }
+
+    fn check_times(&self, max_delta: u64, first: u64, last: u64) -> io::Result<()> {
+        if (max_delta, first, last) != (self.max_delta, self.first, self.last) {
+            return Err(invalid("FSDB event timestamps disagree with record metadata"));
+        }
+        Ok(())
+    }
+}
+
+fn relation_packet(
+    input: &mut impl Input,
+    deltas: &[u64],
+    record: &ExternalRecord,
+    sequence: bool,
+) -> io::Result<Vec<(u64, u64)>> {
+    input.expect(0x25)?;
+    let mut pairs = Vec::with_capacity(record.count);
+    let (mut first, mut last, mut max_delta) = (0, 0u64, 0);
+    for index in 0..record.count {
+        let (opcode, sequence_width) = event_opcode(input.byte()?, sequence);
+        if opcode >= 0x40 {
+            return Err(invalid("Unrecognized FSDB transaction relation opcode"));
+        }
+        let time_width = opcode >> 4;
+        let delay = if time_width == 3 { 0 } else { delta(input, deltas, 1 << time_width)? };
+        if index == 0 {
+            first = delay;
+        } else {
+            max_delta = max_delta.max(delay);
+        }
+        last = last.checked_add(delay).ok_or_else(|| invalid("FSDB relation timestamp overflow"))?;
+        if let Some(width) = sequence_width {
+            input.uint(width)?;
+        }
+        let source = input.uint(1 << ((opcode >> 2) & 3))?;
+        let target = input.uint(1 << (opcode & 3))?;
+        pairs.push((source, target));
+    }
+    input.expect(0xc1)?;
+    record.check_times(max_delta, first, last)?;
+    Ok(pairs)
+}
+
 impl EventReader {
     pub(super) fn open(file: &mut FileReader, has_class_text: bool) -> io::Result<Self> {
         let mut remaining = file.container.dictionary_decoded_bytes as usize;
@@ -769,37 +878,14 @@ impl EventReader {
         encoding: Encoding,
         latest: u64,
     ) -> io::Result<(EventBlock, u64, u8)> {
-        let page = (address >> 16) as usize;
-        let window = index_window(&self.index_bases, page)?;
-        let local = page - self.index_bases[window];
-        let position = (address & 0xffff) as usize;
-        let mut input = PagedInput::new(
-            file,
-            &mut self.cache,
-            PageKind::Index,
-            window,
-            local,
-            position,
-        )?;
+        let (mut input, window, flags, previous) =
+            index_record(file, &mut self.cache, &self.index_bases, address)?;
         let dictionary = &self.dictionaries[window];
         let format = EventFormat {
             sequence: input.file.container.has_event_sequence,
             glitches: input.file.container.has_glitches,
             class_member: encoding.is_class_member(),
         };
-        let flags = input.uint(2)?;
-        let backwards = input.uint(1 << (flags & 3))?;
-        let previous = if backwards == 0 {
-            0
-        } else {
-            address
-                .checked_sub(backwards)
-                .ok_or_else(|| invalid("FSDB backward record link underflows"))?
-        };
-        if previous != 0 && index_window(&self.index_bases, (previous >> 16) as usize)? >= window {
-            return Err(invalid("FSDB backlink does not refer to an earlier window"));
-        }
-
         if flags & 0xc0 == 0xc0 {
             let count = (flags >> 8) as usize;
             let states = (flags & 0x18) as u8;
@@ -820,55 +906,47 @@ impl EventReader {
                 self.symbols.as_ref())?;
             return Ok((events, previous, states));
         }
-        let known_flags = if format.glitches { 0x7fff } else { 0x3fff };
-        if flags & !known_flags != 0 {
-            return Err(invalid("Unrecognized FSDB external event record flags"));
+        let record = ExternalRecord::read(&mut input, window, flags, format.glitches)?;
+        if record.first > latest {
+            return Ok((EventBlock::default(), previous, record.states));
         }
-        let value_address = input.uint(1 << ((flags >> 2) & 3))?;
-        let max_delta = timestamp(&mut input, 1 << ((flags >> 4) & 3))?;
-        let count = input.uint(1 << ((flags >> 6) & 3))?;
-        let first_time = timestamp(&mut input, 1 << ((flags >> 8) & 3))?;
-        let last_time = timestamp(&mut input, 1 << ((flags >> 10) & 3))?;
-        if !(1..=1_000_000).contains(&count) || first_time > last_time {
-            return Err(invalid("Invalid FSDB external event count or bounds"));
-        }
-        let states = ((flags >> 9) & 0x18) as u8;
-        let value_page = (value_address >> 16)
-            .checked_sub(u64::from(file.container.windows[window].value_page_base))
-            .ok_or_else(|| invalid("FSDB value page precedes the window"))?
-            as usize;
-        if value_page >= file.container.windows[window].values.len() {
-            return Err(invalid("FSDB value page lies outside the window"));
-        }
-        if first_time > latest {
-            return Ok((EventBlock::default(), previous, states));
-        }
-        let mut values = PagedInput::new(
-            file,
-            &mut self.cache,
-            PageKind::Value,
-            window,
-            value_page,
-            (value_address & 0xffff) as usize,
-        )?;
+        let mut values = record.values(input, window)?;
         let (events, actual_delta) = packet(
             &mut values,
             &dictionary.deltas,
-            count as usize,
-            states,
+            record.count,
+            record.states,
             encoding,
             format,
             self.symbols.as_ref(),
         )?;
-        if actual_delta != max_delta
-            || events.events[0].0 != first_time
-            || events.events.last().unwrap().0 != last_time
-        {
-            return Err(invalid(
-                "FSDB event timestamps disagree with record metadata",
-            ));
+        record.check_times(actual_delta, events.events[0].0, events.events.last().unwrap().0)?;
+        Ok((events, previous, record.states))
+    }
+
+    pub(super) fn read_relation_chain(
+        &mut self,
+        file: &mut FileReader,
+        channel: u16,
+        mut emit: impl FnMut(u64, u64),
+    ) -> io::Result<()> {
+        let sequence = file.container.has_event_sequence;
+        let mut address = self.table.get(usize::from(channel))
+            .ok_or_else(|| invalid("Unknown FSDB transaction relation channel"))?.address;
+        while address != 0 {
+            let (mut input, window, flags, previous) =
+                index_record(file, &mut self.cache, &self.index_bases, address)?;
+            if flags & 0xc0 == 0xc0 {
+                return Err(invalid("Unsupported FSDB inline transaction relation record"));
+            }
+            let record = ExternalRecord::read(&mut input, window, flags, true)?;
+            let mut values = record.values(input, window)?;
+            for (source, target) in relation_packet(&mut values, &self.dictionaries[window].deltas, &record, sequence)? {
+                emit(source, target);
+            }
+            address = previous;
         }
-        Ok((events, previous, states))
+        Ok(())
     }
 
     pub(super) fn indexed(&self, signal: u32) -> bool {

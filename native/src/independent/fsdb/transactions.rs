@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{super::{bytes::{invalid, Cursor, Input}, codec::{Compression, MAX_BLOCK}}, events::{timestamp, Symbols}, FileReader};
+use super::{super::{bytes::{invalid, Cursor, Input}, codec::{Compression, MAX_BLOCK}}, events::{timestamp, EventReader, Symbols}, FileReader};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, io, path::Path};
@@ -14,7 +14,7 @@ struct Stream {
 struct TransactionCatalog {
     scale: String,
     streams: BTreeSet<String>,
-    relation_names: BTreeSet<String>,
+    relation_channels: BTreeMap<u16, String>,
     finalized: bool,
     stream_ids: BTreeMap<u16, Stream>,
 }
@@ -23,7 +23,7 @@ fn transaction_catalog(file: &mut FileReader) -> io::Result<TransactionCatalog> 
     let mut scopes = BTreeMap::new();
     let mut streams = BTreeSet::new();
     let mut stream_ids = BTreeMap::new();
-    let mut relation_names = BTreeSet::new();
+    let mut relation_channels = BTreeMap::new();
     let [scope_blocks, definition_blocks, _] = std::mem::take(&mut file.container.transaction_blocks);
     for block in scope_blocks {
         let data = file.block_at(block.offset, block.stored_bytes, Compression::Lzo1x)?;
@@ -34,7 +34,7 @@ fn transaction_catalog(file: &mut FileReader) -> io::Result<TransactionCatalog> 
         if data.len() > 1 << 16 {
             return Err(invalid("FSDB transaction declaration page exceeds bounds"));
         }
-        read_definitions(&data, page << 16, &mut scopes, &mut stream_ids, &mut relation_names)?;
+        read_definitions(&data, page << 16, &mut scopes, &mut stream_ids, &mut relation_channels)?;
     }
     streams.extend(stream_ids.values().map(|stream| stream.path.clone()));
     if streams.len() != stream_ids.len() {
@@ -44,7 +44,7 @@ fn transaction_catalog(file: &mut FileReader) -> io::Result<TransactionCatalog> 
         return Err(invalid("Missing FSDB transaction stream declarations"));
     }
     let final_size = Cursor::new(&file.read(0x528, 8)?).uint(8)?;
-    Ok(TransactionCatalog { scale: file.container.timescale.clone(), streams, relation_names,
+    Ok(TransactionCatalog { scale: file.container.timescale.clone(), streams, relation_channels,
         finalized: final_size == file.container.file_bytes, stream_ids })
 }
 
@@ -97,7 +97,7 @@ fn read_scopes(data: &[u8], scopes: &mut BTreeMap<usize, String>) -> io::Result<
 }
 
 fn read_definitions(data: &[u8], base: usize, scopes: &mut BTreeMap<usize, String>,
-    streams: &mut BTreeMap<u16, Stream>, relations: &mut BTreeSet<String>) -> io::Result<()> {
+    streams: &mut BTreeMap<u16, Stream>, relations: &mut BTreeMap<u16, String>) -> io::Result<()> {
     let mut input = Cursor::new(data);
     input.expect(0xbf)?;
     while !input.remaining().is_empty() {
@@ -138,7 +138,7 @@ fn read_definitions(data: &[u8], base: usize, scopes: &mut BTreeMap<usize, Strin
                     }
                 }
                 0xd0 => {
-                    input.uint(2)?;
+                    let channel = input.uint(2)? as u16;
                     input.expect(3)?;
                     let kind = input.byte()?;
                     input.expect(1)?;
@@ -148,7 +148,9 @@ fn read_definitions(data: &[u8], base: usize, scopes: &mut BTreeMap<usize, Strin
                             if input.string()? != name {
                                 return Err(invalid("FSDB transaction relation names do not match"));
                             }
-                            relations.insert(name);
+                            if relations.insert(channel, name).is_some() {
+                                return Err(invalid("Duplicate FSDB transaction relation channel"));
+                            }
                         }
                         0x30 => { input.uint(2)?; }
                         _ => return Err(invalid("Unrecognized FSDB transaction declaration type")),
@@ -232,14 +234,18 @@ fn read_rows(file: &mut FileReader, catalog: &TransactionCatalog, symbols: &Symb
                 return Err(invalid("Unsupported FSDB transaction record flags"));
             }
             let kind = flags & 3;
-            let start = timestamp(&mut row, 1 << ((flags >> 4) & 3))?;
+            let start = timestamp(&mut row, 1 << ((flags >> 6) & 3))?;
             let end = if kind == 3 {
-                let stop = timestamp(&mut row, 1 << ((flags >> 6) & 3))?;
-                if stop < start {
-                    return Err(invalid("Invalid FSDB transaction interval"));
-                }
+                let stop = timestamp(&mut row, 1 << ((flags >> 4) & 3))?;
                 // This ordering field uses an eight-byte sentinel for an unfinished record.
-                (row.uint(1 << ((flags >> 2) & 3))? != i64::MAX as u64).then_some(stop)
+                if row.uint(1 << ((flags >> 2) & 3))? == i64::MAX as u64 {
+                    None
+                } else {
+                    if stop < start {
+                        return Err(invalid("Invalid FSDB transaction interval"));
+                    }
+                    Some(stop)
+                }
             } else {
                 Some(start)
             };
@@ -303,6 +309,42 @@ fn physical_scale(value: &str) -> Option<u64> {
     value[..end].parse::<u64>().ok()?.checked_mul(unit)
 }
 
+fn read_relations(
+    file: &mut FileReader,
+    channels: &BTreeMap<u16, String>,
+    selected: &BTreeSet<u64>,
+    truncated: &mut bool,
+) -> (Vec<Value>, usize) {
+    if selected.is_empty() || channels.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let Ok(mut reader) = EventReader::open(file, false) else {
+        return (Vec::new(), channels.len());
+    };
+    let mut edges = BTreeSet::new();
+    let mut unreadable = 0;
+    for (&channel, name) in channels {
+        let result = reader.read_relation_chain(file, channel, |source, target| {
+            if !selected.contains(&source) && !selected.contains(&target) {
+                return;
+            }
+            // The predecessor relation is stored successor-first. The SDK exposes predecessor-first.
+            let (master, slave) = if name == "succ-predecessor" { (target, source) } else { (source, target) };
+            let edge = (name, master, slave);
+            if edges.len() < 50_000 {
+                edges.insert(edge);
+            } else if !edges.contains(&edge) {
+                *truncated = true;
+            }
+        });
+        unreadable += usize::from(result.is_err());
+    }
+    let relations = edges.into_iter().map(|(name, master, slave)| {
+        json!({"name": name, "master": master.to_string(), "slave": slave.to_string()})
+    }).collect();
+    (relations, unreadable)
+}
+
 pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Value>) -> io::Result<Value> {
     let query: Query = query.map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?.unwrap_or_default();
     let mut file = FileReader::open(path)?;
@@ -325,6 +367,7 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
         return Err(invalid("FSDB transaction offset requires a detail window"));
     }
     let mut transactions = Vec::new();
+    let mut selected = BTreeSet::new();
     let mut visited = 0;
     let mut truncated = false;
     if !query.streams_only {
@@ -361,6 +404,7 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
                 }
                 if skip > 0 { skip -= 1; continue; }
                 if transactions.len() >= limit.clamp(1, 10_000) { truncated = true; break; }
+                selected.insert(id);
                 transactions.push(json!({"id": id.to_string(), "stream": stream, "label": labels.value(label)?,
                     "category": category, "start": start.to_string(), "end": end.map(|end| end.to_string()), "attributes": attributes}));
             }
@@ -369,7 +413,9 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
             return Err(invalid(format!("FSDB transaction ID not found or unreadable: {id}")));
         }
     }
+    let relation_names = query.streams_only.then(|| catalog.relation_channels.values().collect::<BTreeSet<_>>());
+    let (relations, unreadable) = read_relations(&mut file, &catalog.relation_channels, &selected, &mut truncated);
     Ok(json!({"scale": catalog.scale, "finalized": catalog.finalized, "streams": streams, "visited": visited,
-        "relationNames": query.streams_only.then_some(&catalog.relation_names), "transactionDetailsComplete": query.streams_only || catalog.streams.is_empty(),
-        "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": [], "truncated": truncated, "unreadable": 0}))
+        "relationNames": relation_names, "transactionDetailsComplete": query.streams_only || catalog.streams.is_empty(),
+        "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": relations, "truncated": truncated, "unreadable": unreadable}))
 }
