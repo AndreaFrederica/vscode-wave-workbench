@@ -12042,5 +12042,6 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **物理网络约束导入。** SDC 现在保留 `set_propagated_clock` 和 `set_ideal_network`。前者要求时钟集合，后者展开端口、网表、引脚或单元集合。解析后的对象路径进入 `constraints.networkRules`，可与结构时钟域报告同时查看。
 - [x] **层次和对象绑定。** `set_ideal_network` 复用已验证的普通、递归、过滤和正则集合展开，未绑定对象继续生成命令级诊断。网络属性不会被误当作 RTL 时钟源或虚构时序数值。
+- [x] **桌面入口。** Clock Domains 选择器新增 `SDC network constraints` 项，可查看每条 propagated clock 或 ideal network 的对象范围。
 - [x] **验证。** 新增 propagated clock 和 ideal network 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
 - [ ] **真实能力限制。** 当前批次验证了 SDC 约束的导入和结构绑定，尚未取得 Verdi T-2022.06-SP2 对相同物理网络属性的逐项 GUI 或 Tcl 导出结果。Liberty 延迟、实际传播波形和 slack 仍需真实 STA 对照。

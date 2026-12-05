@@ -2957,12 +2957,22 @@ export function registerWaveCommands(
           group,
         }));
       const importIssues = result.constraints?.issues ?? [];
+      const networkRules = result.constraints?.networkRules ?? [];
       const option = await vscode.window.showQuickPick(
-        [...groups, ...(importIssues.length ? [{
-          label: "SDC import issues",
-          description: String(importIssues.length),
-          detail: result.constraints?.filename,
-        }] : [])],
+        [
+          ...groups,
+          ...(networkRules.length ? [{
+            label: "SDC network constraints",
+            description: String(networkRules.length),
+            detail: networkRules.map(({ kind }) => kind === "propagatedClock" ? "propagated clock" : "ideal network").join(" · "),
+            networkRules,
+          }] : []),
+          ...(importIssues.length ? [{
+            label: "SDC import issues",
+            description: String(importIssues.length),
+            detail: result.constraints?.filename,
+          }] : []),
+        ],
         {
           title: result.complete ? "Clock domains" : "Clock domains · partial coverage",
           placeHolder: result.domains.length ? "Choose a clock domain" :
@@ -2971,6 +2981,13 @@ export function registerWaveCommands(
         },
       );
       if (!option) return;
+      if ("networkRules" in option) {
+        await vscode.window.showQuickPick(option.networkRules.map(({ kind, selector }) => ({
+          label: kind === "propagatedClock" ? "Propagated clock" : "Ideal network",
+          detail: selector.values.join(" · "),
+        })), { title: "SDC network constraints", matchOnDetail: true });
+        return;
+      }
       if (!("group" in option)) {
         await vscode.window.showQuickPick(importIssues.map(({ command, reason }) => ({
           label: command,
