@@ -465,11 +465,13 @@ export function registerWaveCommands(
       const snapshot = event.uvmFactorySnapshot;
       if (!snapshot) return [event];
       const { uvmFactorySnapshot: _, ...base } = event;
-      const synthetic = (message: string, index: number, attributes: Record<string, string>): VerificationEvent => ({
+      const synthetic = (message: string, index: number, attributes: Record<string, string>,
+        factory?: NonNullable<VerificationEvent["uvmFactory"]>): VerificationEvent => ({
         ...base,
         message,
         record: event.record * 100000 + index,
         attributes: { ...(event.attributes ?? {}), ...attributes } as NonNullable<VerificationEvent["attributes"]>,
+        ...(factory ? { uvmFactory: factory } : {}),
       });
       const registered = snapshot.namedTypes.map((type, index) => synthetic(type, index + 1, {
         Action: "REGISTERED", "Original Type": type, "Override Type": "", Instance: "",
@@ -477,21 +479,29 @@ export function registerWaveCommands(
       }));
       const overrides = snapshot.overrides.map((override, index) => synthetic(override.overrideType, index + 1 + registered.length, {
         Action: "REGISTERED OVERRIDE", "Original Type": override.originalType,
-        "Override Type": override.overrideType, Instance: override.instance || "<global>", "Type Origin": "user",
-      }));
+        "Override Type": override.overrideType, Instance: override.instance || "<global>",
+        "Override Instance": override.instance || "<global>", "Type Origin": "user",
+      }, { action: "set", originalType: override.originalType, overrideType: override.overrideType,
+        instance: override.instance ?? "" }));
       return [event, ...registered, ...overrides];
     }) : events;
     const makeRows = () => (sequenceView ? recordedUvmSequenceRows(displayEvents, sequenceView.relations, order) :
       displayEvents.map(event => ({ event, depth: 0, parentUnavailable: false }))).map(({ event, depth, parentUnavailable }) => {
       const attributes = new Map(Object.entries(event.attributes ?? {}));
       const sequence = event.uvmSequence;
+      const nativeTime = event.nativeTime;
       if (event.uvmFactory) {
         const resolution = recordedUvmFactoryResolution(event, events);
         attributes.set("Action", event.uvmFactory.action === "set" ? "SET" : "CREATE");
         attributes.set("Original Type", event.uvmFactory.originalType);
         attributes.set("Override Type", event.uvmFactory.overrideType);
         attributes.set("Instance", event.uvmFactory.instance || "<global>");
+        attributes.set("Override Instance", event.uvmFactory.instance || "<global>");
         attributes.set("Type Origin", "user");
+        if (nativeTime) {
+          const physicalTime = (tick: string) => String(BigInt(tick) * BigInt(nativeTime.scaleFs)) + " fs";
+          attributes.set(event.uvmFactory.action === "create" ? "Time" : "Setup Time", physicalTime(nativeTime.start));
+        }
         if (resolution) {
           attributes.set("Related Records", resolution.related);
           attributes.set("Override Scope", resolution.scopes.join(", ") || "none");
@@ -525,7 +535,6 @@ export function registerWaveCommands(
       }
       const subject = event.uvmHistory?.subject;
       const source = event.attributes?.source;
-      const nativeTime = event.nativeTime;
       if (nativeTime) {
         const physicalTime = (tick: string) => String(BigInt(tick) * BigInt(nativeTime.scaleFs)) + " fs";
         attributes.set(event.uvmHistory?.kind === "phase" ? "Time" : "Begin Time", physicalTime(nativeTime.start));
@@ -557,14 +566,14 @@ export function registerWaveCommands(
       };
     });
     let rows = makeRows();
-    const sortFactoryRows = (column: "Action" | "Original Type" | "Override Type" | "Instance" | "Priority" | "Related Records" | "Time", descending: boolean) => {
+    const sortFactoryRows = (column: "Action" | "Original Type" | "Override Type" | "Override Instance" | "Priority" | "Related Records" | "Time", descending: boolean) => {
       const value = (event: VerificationEvent): string | bigint | undefined => {
         const factory = event.uvmFactory;
         if (column === "Time")
           return event.nativeTime ? BigInt(event.nativeTime.start) * BigInt(event.nativeTime.scaleFs) : undefined;
         if (!factory) {
           const key = column === "Action" ? "Action" : column === "Original Type" ? "Original Type" :
-            column === "Override Type" ? "Override Type" : column === "Instance" ? "Instance" : undefined;
+            column === "Override Type" ? "Override Type" : column === "Override Instance" ? "Override Instance" : undefined;
           const attribute = key ? event.attributes?.[key] : undefined;
           return column === "Related Records" ? 0n : typeof attribute === "string" ? attribute : undefined;
         }
@@ -594,7 +603,7 @@ export function registerWaveCommands(
     const clear = { label: "Clear history filters" };
     const allFactory = { label: "Show all factory records" };
     const setupFactory = { label: "Show override setup records" };
-    const creationFactory = { label: "Show creation records" };
+    const creationFactory = { label: "Show override instance creations" };
     const allFactoryTypes = { label: "All Types" };
     const userFactoryTypes = { label: "User Types Only" };
     const overrideFactoryTypes = { label: "Override Types Only" };
@@ -710,14 +719,14 @@ export function registerWaveCommands(
       }
       if (choice === sortFactory) {
         const selectedColumn = await vscode.window.showQuickPick([
-          "Action", "Original Type", "Override Type", "Instance", "Priority", "Related Records", "Time",
+          "Action", "Original Type", "Override Type", "Override Instance", "Priority", "Related Records", "Time",
         ], { title: "Sort factory records" });
         if (!selectedColumn || viewer.disposed) continue;
         const direction = await vscode.window.showQuickPick(["Ascending", "Descending"], {
           title: "Sort by " + selectedColumn,
         });
         if (direction === undefined || viewer.disposed) continue;
-        sortFactoryRows(selectedColumn as "Action" | "Original Type" | "Override Type" | "Instance" | "Priority" | "Related Records" | "Time",
+        sortFactoryRows(selectedColumn as "Action" | "Original Type" | "Override Type" | "Override Instance" | "Priority" | "Related Records" | "Time",
           direction === "Descending");
         continue;
       }
@@ -919,7 +928,7 @@ export function registerWaveCommands(
       }
       if (current.uvmFactory) {
         const selectedFactoryEvent = current;
-        const title = current.uvmFactory.action === "set" ? "Matching creation records" : "Matching override setup records";
+        const title = current.uvmFactory.action === "set" ? "Override instance creations" : "Matching override setup records";
         items.push(
           { label: "Show Original Type declaration", description: current.uvmFactory.originalType,
             recordedClass: { className: current.uvmFactory.originalType } },

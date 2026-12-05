@@ -11933,3 +11933,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **不同值多 writer。** 延时 VPI fixture 在同一目标、同一 due tick 连续提交 `a5` 和 `5a` 两次 transport 写入。Workbench 按值和 due tick匹配 pending，并清理没有得到 callback 的过期项。
 - [x] **仿真器边界验收。** VCS T-2022.06-SP2 将同一 scalar、同一 due tick 的两次 transport 写入合并为槽末 `5a` callback，execution log 保留该实际可见提交。`a5` 没有独立 callback，未伪造缺失事件。
 - [ ] **剩余范围。** 专用 library handle、更复杂调度、动态对象身份和跨作用域数组仍需继续对照。
+
+### 长期对齐批次 1435
+
+- [x] **原版 Factory View 桌面对照。** 使用 Verdi T-2022.06-SP2 在 Xvfb 中加载真实 VCS UVM 运行和 Factory FSDB。原生窗口由 `Tools → UVM/OVM/VMM Debug → Factory View` 打开，包含属性筛选、注册类型表和独立的 `Override Instance Creation` 表。默认 `View By` 为 `User Types Only`。
+- [x] **Workbench 入口对齐。** Factory View 的创建筛选器改名为 `Show override instance creations`，Factory 事务详情将 `Override Instance` 和物理 `Time` 显式加入属性，关联浏览标题改为 `Override instance creations`。原有类型、实例、优先级推断和波形定位继续沿用录波证据。
+- [x] **验证。** TypeScript 类型检查通过。真实原版桌面截图和启动日志保存在 `/tmp/ww-verdi-factory-live3`，离线 Workbench 逻辑沿用已有 Factory FSDB 和 UVM 归档夹具。
+- [ ] **剩余范围。** Workbench 仍使用可筛选的记录列表承载两个原版表格，注册类型树的原生展开箭头、类浏览器来源文件和多条同优先级覆盖的原版 tie-break 仍需继续对照。
