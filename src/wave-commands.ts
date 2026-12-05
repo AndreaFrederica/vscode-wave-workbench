@@ -4616,7 +4616,7 @@ export function registerWaveCommands(
       await editWaveView(viewer, { action: "cursor", tick: String(tick), reveal: true }, controller.signal);
     },
     verificationTimeline: async (recordingUri?: vscode.Uri, mode?: true | "assertions" | "uvm-history" | "uvm-factory" | "uvm-sequences" | "native-table") => {
-      const viewer = getCurrent();
+      let viewer = getCurrent();
       if (!viewer) throw Error("Open the matching waveform first.");
       const windowed = mode === true;
       const assertions = mode === "assertions";
@@ -4624,7 +4624,7 @@ export function registerWaveCommands(
       const factory = mode === "uvm-factory";
       const sequences = mode === "uvm-sequences";
       const nativeTable = mode === "native-table";
-      const file = recordingUri ?? (
+      let file = recordingUri ?? (
         await vscode.window.showOpenDialog({
             title: factory ? "Open a UVM factory recording or log" :
               uvm || sequences ? "Open an FSDB UVM recording" :
@@ -4634,6 +4634,32 @@ export function registerWaveCommands(
         })
       )?.[0];
       if (!file) return;
+      if (factory && isFsdb(file.fsPath)) {
+        const archive = await readUvmFactoryCreations(
+          resolve(dirname(file.fsPath), "creations.uvm-factory.json"), AbortSignal.timeout(30000),
+        ).catch(() => undefined);
+        const bindings: [number, { path: string; sha256: string }][] = [];
+        if (archive?.waveform) bindings.push([1, archive.waveform]);
+        for (const binding of archive?.waveforms ?? []) bindings.push(binding);
+        const verified = (await Promise.all(bindings.map(async ([pass, binding]) => {
+          const hash = await waveformHash(binding.path).catch(() => undefined);
+          return hash === binding.sha256 ? { pass, path: binding.path } : undefined;
+        }))).filter((item): item is { pass: number; path: string } => item !== undefined);
+        if (verified.length > 1) {
+          const selectedPass = await vscode.window.showQuickPick(verified.map(item => ({
+            label: "Pass " + item.pass + " · " + basename(item.path),
+            description: item.path,
+            item,
+          })), { title: "Select UVM factory execution pass", matchOnDescription: true });
+          if (!selectedPass) return;
+          file = vscode.Uri.file(selectedPass.item.path);
+          if (resolve(file.fsPath) !== resolve(viewer.uri.fsPath)) {
+            const next = await openWaveform(file.fsPath);
+            if (!next) return;
+            viewer = next;
+          }
+        }
+      }
       const assertionSnapshot = assertions && isFsdb(file.fsPath) ? await inspectFsdbRecording(file.fsPath) : undefined;
       const sequenceVersion = sequences ? transactionRecording(file.fsPath) : undefined;
       if (nativeTable && !isFsdb(file.fsPath)) throw Error("Select an FSDB transaction recording.");

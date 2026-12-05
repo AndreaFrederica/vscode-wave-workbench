@@ -11961,3 +11961,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实多轮核对。** `/tmp/ww-factory-replay-1367.EFqL00/recording` 中 `factory.fsdb` 映射 pass 1 并包含 23 条事件，`factory-pass-2.fsdb` 映射 pass 2 并包含 2 条事件。两份录波的同实例同时间结果不会互相混入。
 - [x] **验证。** TypeScript 检查、构建通过，归档哈希和 pass 选择脚本核对通过。完整回归待本批修改后执行。
 - [ ] **剩余范围。** 当前 Factory View 仍需用户分别打开各轮 FSDB。跨轮次统一时间轴、原生 Verdi 离线 Factory View 的多文件选择和完整优先级显示仍需继续对照。
+
+### 长期对齐批次 1439
+
+- [x] **Factory 多轮选择入口。** `Browse Recorded UVM Factory…` 打开多轮归档时，会校验每个绑定 FSDB 的 SHA-256，并列出 `Pass N · 文件名`。选择后 Workbench 自动切换到对应波形，再读取该轮的 Factory stream 和创建归档。
+- [x] **会话一致性。** 选择其他轮次时同步替换当前 Viewer，后续时间轴游标、事务详情和源码动作都使用所选 FSDB 的时间轴。归档缺失、哈希不匹配或只有一轮时保持原有入口。
+- [x] **验证。** 真实 `/tmp/ww-factory-replay-1367.EFqL00` 的多轮归档可校验 pass 1 和 pass 2。TypeScript 检查通过，完整回归待本批修改后执行。
+- [ ] **剩余范围。** 当前入口按轮次选择后单轮查看，尚未在一个 Factory 表格内合并多轮事件，也未对齐 Verdi 原生多文件离线 Factory View 的完整列和排序。
