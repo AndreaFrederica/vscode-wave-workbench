@@ -11878,6 +11878,7 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **VHDL 同 tick Active Driver 选择。** `wave_trace_context` 现在接受已有的 `changeOrder`，从有序 FSDB 记录中选择指定的同 tick 值，再调用 Verdi `srcActiveTrace` 定位该 tick 的活动源。此前遇到同 tick 多次变化会直接返回不支持。
 - [x] **定向验收。** 新增同 tick 值选择回归，覆盖首个、中间和末个变化以及越界选择。TypeScript 类型检查、构建和 VHDL trace 定向测试 3 项通过。
+- [x] **真实 VCS-MX/Verdi 验收。** 使用 `/tmp/ww-ncompare-vhdl-1295.xLeNsi/changed/logic.fsdb`、对应 VCS KDB 和 Verdi T-2022.06-SP2，`changeOrder` 1–4 分别返回 `X`、`-`、`X`、`-`。四次原版 `srcActiveTrace` 都返回 `leaf.vhd:20`，Behavior Trace 都标记 `multipleChanges`。证据见 `/tmp/ww-vhdl-active-1428/summary.json`、`changeorder.json` 和 `verdi.log`。
 - [ ] **原版能力限制。** Verdi T-2022.06-SP2 的 `srcActiveTrace` 只接受物理 tick，不能按 delta ordinal 选择源。Workbench 返回的值已按 `changeOrder` 选择，源位置仍是该物理 tick 的原版活动源，逐 delta 源归因和完整因果图仍待原版接口证据。
 
 ### 长期对齐批次 1233
