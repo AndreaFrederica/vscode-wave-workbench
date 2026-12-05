@@ -181,6 +181,25 @@ test("VCS source inventory combines language-specific debug lists and preserves 
   assert.ok(inventory.inputs.every(({ fingerprint }) => typeof fingerprint === "string"));
 });
 
+test("VCS source inventory reports invalid UTF-8 without using replacement paths", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-inventory-encoding-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = path.join(root, "simv.daidir");
+  const debug = path.join(database, "debug_dump");
+  await fs.mkdir(debug, { recursive: true });
+  await fs.writeFile(path.join(database, "vcs_rebuild"), "rebuild\n");
+  await fs.writeFile(path.join(debug, "src_files_verilog"), Buffer.concat([
+    Buffer.from("rtl/good.sv\nrtl/"), Buffer.from([0xff]), Buffer.from("bad.sv\n"),
+  ]));
+  await fs.writeFile(path.join(root, "rtl-good.sv"), "module good; endmodule\n");
+  const inventory = await readVcsSourceInventory(path.join(database, "vcs_rebuild"), root);
+  assert.equal(inventory.invalidEncoding.length, 1);
+  assert.deepEqual(inventory.files, [path.join(root, "rtl/good.sv")]);
+  const manifest = await readSimulationFilelist(path.join(database, "vcs_rebuild"), root, undefined,
+    { args: [], inputs: [] });
+  assert.ok(manifest.unsupported.some(message => message.startsWith("Invalid UTF-8 VCS source inventory")));
+});
+
 test("VCS run recording uses the compiled generated testbench and preserves known hashes", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-record-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

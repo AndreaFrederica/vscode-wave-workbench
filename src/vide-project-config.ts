@@ -289,15 +289,42 @@ export async function readVcsSourceInventory(
     .filter(entry => entry.isFile() && /^src_files_[A-Za-z0-9_]+$/.test(entry.name))
     .map(entry => entry.name)
     .sort();
-  const metadata = await Promise.all(names.map(async name => ({
-    path: path.join(directory, name),
-    ...(await readVcsMetadata(path.join(directory, name))),
-  })));
-  const inputs = metadata.filter(entry => entry.text !== undefined && entry.fingerprint !== null);
-  const sources = inputs.flatMap(entry => vcsSourceInventoryLines(entry.text!));
+  const metadata = await Promise.all(names.map(async name => {
+    const filename = path.join(directory, name);
+    const info = await readVcsMetadata(filename);
+    if (info.text === undefined) return { path: filename, ...info };
+    try {
+      const raw = await readFile(filename);
+      return { path: filename, ...info, text: new TextDecoder("utf-8", { fatal: true }).decode(raw) };
+    } catch (error) {
+      if (error instanceof TypeError) {
+        const raw = await readFile(filename);
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        const lines: string[] = [];
+        let start = 0;
+        for (let index = 0; index <= raw.length; index++) {
+          if (index !== raw.length && raw[index] !== 10) continue;
+          try {
+            lines.push(decoder.decode(raw.subarray(start, index)));
+          } catch {
+            lines.push("");
+          }
+          start = index + 1;
+        }
+        return { path: filename, ...info, text: lines.join("\n"), invalidEncoding: true };
+      }
+      throw error;
+    }
+  }));
+  const inputs = metadata.filter(entry => entry.fingerprint !== null);
+  const invalidEncoding = inputs.filter(entry => ("invalidEncoding" in entry && entry.invalidEncoding) || entry.text?.includes("\uFFFD"))
+    .map(entry => entry.path);
+  const sources = inputs.filter(entry => entry.text !== undefined)
+    .flatMap(entry => vcsSourceInventoryLines(entry.text!));
   return {
     input: inputs[0] && { path: inputs[0].path, fingerprint: inputs[0].fingerprint },
     inputs: inputs.map(({ path: filename, fingerprint }) => ({ path: filename, fingerprint })),
+    invalidEncoding,
     files:
       sources.length &&
       sources.length <= 16384 &&
@@ -441,6 +468,8 @@ export async function readSimulationFilelist(
   const active = new Set<string>();
   const sourceHashes = new Map<string, string | undefined>();
   const diagnostics = new Set<string>();
+  for (const filename of vcsInventory?.invalidEncoding ?? [])
+    diagnostics.add("Invalid UTF-8 VCS source inventory " + filename);
   const parameterOptions: { flag: "-G" | "-pvalue+"; value: string }[] = [];
   const listedUnits: {
     files: SimulationManifest["sources"];
