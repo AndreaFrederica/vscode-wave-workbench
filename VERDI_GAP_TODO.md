@@ -12001,3 +12001,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Factory View 能力边界。** 同一会话只加载已完成 FSDB 时，`Tools → UVM/OVM/VMM Debug → Factory View` 处于禁用状态。手册第 55 页所述 Factory View 依赖仿真停止时的 simulator UVM 数据，不能从多份离线 FSDB 直接证明原生跨文件 Factory 表格。
 - [x] **Workbench 对照结论。** Workbench 的哈希校验、pass 选择、离线多轮合并和轮次 tie-break 是独立的离线增强路径。原版多文件加载可作为波形输入证据，不能作为原版 Factory 全局排序或关系优先级证据。
 - [ ] **剩余范围。** 需要带 UVM runtime debug 的多文件 Verdi 会话才能继续核对原版跨轮次 Factory 数据更新、排序和关系优先级。当前本机已有离线 FSDB 不足以完成该项核验。
+
+### 长期对齐批次 1445
+
+- [x] **runtime Factory View 边界。** 使用真实 VCS `simv` 通过 Verdi `-simBin -simType VCS -uvmDebug -i` 启动。仿真尚未执行时打开 Factory View，Verdi 弹出 `No recorder was dumped into Fsdb in interactive mode yet. Please run "0" at SimCmd`。证据见 `/tmp/ww-verdi-runtime-factory-1445/select.png`。
+- [x] **初始化行为。** 在 Verdi Console 执行 `run 0` 后，Console 显示创建并 flush `inter.fsdb`，Factory View 可继续保持打开。当前夹具未能在该自动化会话中推进到包含 UVM 创建记录的运行时停点，未把空窗格当作完整数据结果。证据见 `/tmp/ww-verdi-runtime-factory-1445c/run.png` 和 `/tmp/ww-verdi-runtime-factory-1445e/run5.png`。
+- [x] **Workbench 影响。** Workbench 离线 Factory 合并依赖已封存 FSDB 和 UVM 归档，运行态 Verdi 的 recorder 初始化要求已记录为明确能力边界。
+- [ ] **剩余范围。** 需要可控的 VCS UCLI/SimCmd 运行脚本在 Verdi runtime session 中推进到 UVM 创建后停点，才能核对原版 Factory View 的实时创建行、Time 列和跨轮次更新。
