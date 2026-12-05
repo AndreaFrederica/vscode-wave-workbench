@@ -200,6 +200,21 @@ test("VCS source inventory reports invalid UTF-8 without using replacement paths
   assert.ok(manifest.unsupported.some(message => message.startsWith("Invalid UTF-8 VCS source inventory")));
 });
 
+test("VCS source inventory decodes UTF-16 source lists", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-inventory-utf16-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = path.join(root, "simv.daidir");
+  const debug = path.join(database, "debug_dump");
+  await fs.mkdir(debug, { recursive: true });
+  await fs.writeFile(path.join(database, "vcs_rebuild"), "rebuild\n");
+  await fs.writeFile(path.join(debug, "src_files_verilog"), Buffer.concat([
+    Buffer.from([0xff, 0xfe]), Buffer.from("rtl/good.sv\n", "utf16le"),
+  ]));
+  const inventory = await readVcsSourceInventory(path.join(database, "vcs_rebuild"), root);
+  assert.deepEqual(inventory.invalidEncoding, []);
+  assert.deepEqual(inventory.files, [path.join(root, "rtl/good.sv")]);
+});
+
 test("VCS run recording uses the compiled generated testbench and preserves known hashes", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-record-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

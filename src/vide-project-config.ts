@@ -277,6 +277,14 @@ function vcsSourceInventoryLines(text: string) {
   });
 }
 
+function decodeVcsSourceInventory(raw: Buffer) {
+  if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe)
+    return new TextDecoder("utf-16le", { fatal: true }).decode(raw.subarray(2));
+  if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff)
+    return new TextDecoder("utf-16be", { fatal: true }).decode(raw.subarray(2));
+  return new TextDecoder("utf-8", { fatal: true }).decode(raw);
+}
+
 export async function readVcsSourceInventory(
   rebuildFile: string,
   workingDirectory: string,
@@ -295,7 +303,7 @@ export async function readVcsSourceInventory(
     if (info.text === undefined) return { path: filename, ...info };
     try {
       const raw = await readFile(filename);
-      return { path: filename, ...info, text: new TextDecoder("utf-8", { fatal: true }).decode(raw) };
+      return { path: filename, ...info, text: decodeVcsSourceInventory(raw) };
     } catch (error) {
       if (error instanceof TypeError) {
         const raw = await readFile(filename);
