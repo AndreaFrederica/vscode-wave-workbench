@@ -11850,6 +11850,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** `.rc` 写入、读取和非法模式校验通过，类型检查、构建及 Verdi transaction session 定向测试通过。本机 Verdi T-2022.06-SP2 以 `-rcFile` 直接加载带扩展字段的 session 并正常退出，未报告未知字段错误。
 - [ ] **真实能力限制。** 该字段属于 Workbench 扩展元数据，尚未证明 Verdi T-2022.06-SP2 重存 `.rc` 时会保留它。原版 Verdi 默认概览布局仍需桌面对照。
 
+### 长期对齐批次 1424
+
+- [x] **重存边界核查。** 使用本机 Verdi `-play` 尝试调用 `pabSaveSession` 重存带扩展字段的事务 session。无 GUI 初始化路径在脚本开始时尚未建立 `_pabWnd3`，因此没有生成重存文件，未把扩展字段的保留结果当作已验证。
+- [x] **证据记录。** Verdi T-2022.06-SP2 的 `-rcFile` 直接加载成功，批处理重存尝试报告 `TclPlay: can't read "_pabWnd3": no such variable`。这确认了当前自动化入口缺少已初始化的 Protocol Analyzer 窗口。
+- [ ] **剩余范围。** 需要真实 VNC/桌面会话在 Protocol Analyzer 创建后执行 `pabSaveSession`，再比较重存 `.rc` 是否保留 `waveWorkbenchOverviewMode`。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
