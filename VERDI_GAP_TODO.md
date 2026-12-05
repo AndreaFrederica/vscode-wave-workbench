@@ -11900,6 +11900,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 新增纯查询键回归，类型检查、构建和完整 Node 回归通过。Node 共 1154 项，382 项通过，0 项失败，772 项按夹具条件跳过。
 - [ ] **剩余范围。** Verdi 交互仿真的未结束事务会随继续运行自动刷新，Workbench 离线时间轴仍需手动重新加载当前窗口。
 
+### 长期对齐批次 1432
+
+- [x] **事务时间轴刷新。** 时间轴新增 `Refresh transactions`，重新读取当前 FSDB 或虚拟流，重建事务 ID、排序、分页和轨道窗口，并更新录波文件版本标识。正在增长的录波可在同一时间轴中重新查询，不需要关闭面板。
+- [x] **真实桌面验收。** VNC/Xvfb VS Code 会话加载真实 Verdi SDK FSDB，按钮刷新后状态显示 `Transactions refreshed.`，随后概览切换、`.waveproj` 保存和工程重开仍正常。证据见 `/tmp/ww-overview-desktop-1429/desktop.json` 和 `desktop.log`。
+- [x] **集中回归。** 类型检查、构建和完整 Node 回归通过。Node 共 1154 项，382 项通过，0 项失败，772 项按夹具条件跳过。
+- [ ] **剩余范围。** 本批桌面 fixture 是已完成录波的重复读取，尚未在 VCS 交互仿真仍写入 FSDB 的过程中核对增量记录和未结束事务的自动刷新时序。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

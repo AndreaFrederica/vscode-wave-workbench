@@ -192,6 +192,7 @@ export type TransactionTimelineTab = {
   dispose(): void;
   reveal(): void;
   cancelSearch(): void;
+  refresh?(): Promise<void>;
   match(query: MatchQuery, signal: AbortSignal): Promise<TabMatches>;
   selectMatch(id: string, query: LookupQuery, status: string, signal: AbortSignal): Promise<boolean>;
 };
@@ -732,6 +733,7 @@ export function showTransactionTimeline(
   sourceOrdering?: TransactionTimelineOrdering,
   tabs?: TransactionTimelineTabs,
   virtual?: VirtualTransactionStream,
+  reload?: (signal: AbortSignal) => Promise<{ events: VerificationEvent[]; partial: boolean }>,
 ) {
   const members = virtual && new Set(virtual.ids);
   const ordering: TransactionTimelineOrdering | undefined = sourceOrdering && members ? {
@@ -748,7 +750,7 @@ export function showTransactionTimeline(
         : [],
     ),
   );
-  const originalIds = virtual?.ids ?? orderRecords(
+  let originalIds = virtual?.ids ?? orderRecords(
     [...records.values()].sort((left, right) => left.record - right.record),
     event => parseWaveTick(event.nativeTime?.start ?? event.tick),
     false,
@@ -768,9 +770,10 @@ export function showTransactionTimeline(
   let orderRequest: AbortController | undefined;
   let detailRequest: AbortController | undefined;
   let recordingOrder = Boolean(virtual);
-  let sortedPartial = partial;
+  let currentPartial = partial;
+  let sortedPartial = currentPartial;
   let sortedDetails = new Map<string, VerificationEvent>();
-  let defaultRecordingOrder = virtual ? { ids: originalIds, partial } : undefined;
+  let defaultRecordingOrder = virtual ? { ids: originalIds, partial: currentPartial } : undefined;
   let orderStatus = "";
   let lookup: LookupQuery = { mode: "transaction", name: "", value: "", allTabs: false };
   let lookupStatus = "";
@@ -834,7 +837,7 @@ export function showTransactionTimeline(
       lookupStatus = "";
     clearRecordingOrder();
     resetOrder();
-    if (!ordering || (!partial && !virtual) || !globalSort || !sort) {
+    if (!ordering || (!currentPartial && !virtual) || !globalSort || !sort) {
       await receiveSortedPage();
       return;
     }
@@ -874,7 +877,7 @@ export function showTransactionTimeline(
 
   function resetOrder() {
     if (virtual) {
-      applyRecordingOrder(originalIds, partial);
+      applyRecordingOrder(originalIds, currentPartial);
       return;
     }
     if (defaultRecordingOrder && !(globalSort && sort)) {
@@ -985,8 +988,8 @@ export function showTransactionTimeline(
     }
   }
   const origin = Symbol();
-  const statVersion = transactionRecording(file);
-  const recording = transactionRecording(file, tabs?.recordingIdentity);
+  let statVersion = transactionRecording(file);
+  let recording = transactionRecording(file, tabs?.recordingIdentity);
   const assertRecordingStat = () => {
     if (transactionRecording(file) !== statVersion) throw Error("The FSDB recording changed. Reopen the timeline.");
   };
@@ -2038,7 +2041,7 @@ export function showTransactionTimeline(
     render(true);
   }
   async function ensureRecordingOrder(signal: AbortSignal) {
-    if (!ordering || !partial || recordingOrder || (globalSort && sort)) return;
+    if (!ordering || !currentPartial || recordingOrder || (globalSort && sort)) return;
     const result = await ordering.keys("start", signal);
     signal.throwIfAborted();
     await verifyRecording();
@@ -2070,7 +2073,7 @@ export function showTransactionTimeline(
         recordFor(id) ?? (outside?.nativeTransaction?.id === id ? outside : await readSelected(id, operation.signal));
       if (operation.signal.aborted) return;
       await verifyRecording();
-      const incomplete = recordingOrder ? sortedPartial : partial;
+      const incomplete = recordingOrder ? sortedPartial : currentPartial;
       lookupStatus = (event?.nativeTransaction ? "Selected #" + event.nativeTransaction.id :
         "No transaction available.") + (target !== "marker" && incomplete ? " · partial coverage" : "");
       if (event?.nativeTransaction) {
@@ -2245,13 +2248,57 @@ export function showTransactionTimeline(
     return true;
   }
 
+  async function refresh() {
+    if (!reload || lifetime.signal.aborted) return;
+    const operation = new AbortController();
+    lookupRequest?.abort();
+    lookupRequest = operation;
+    lookupStatus = "Refreshing transactions…";
+    render();
+    try {
+      const result = await reload(AbortSignal.any([operation.signal, lifetime.signal]));
+      if (operation.signal.aborted || lifetime.signal.aborted) return;
+      statVersion = transactionRecording(file);
+      recording = transactionRecording(file, tabs?.recordingIdentity);
+      tab.recording = recording;
+      records.clear();
+      for (const event of result.events) {
+        if (event.nativeTransaction) records.set(event.nativeTransaction.id, event);
+      }
+      originalIds = virtual?.ids ?? orderRecords(
+        [...records.values()].sort((left, right) => left.record - right.record),
+        event => parseWaveTick(event.nativeTime?.start ?? event.tick), false,
+      ).map(event => event.nativeTransaction!.id);
+      currentPartial = result.partial;
+      sortedPartial = currentPartial;
+      sortedDetails = new Map();
+      defaultRecordingOrder = virtual ? { ids: originalIds, partial: currentPartial } : undefined;
+      recordingOrder = Boolean(virtual);
+      ids = originalIds;
+      indices = new Map(ids.map((id, index) => [id, index]));
+      page = 0;
+      outside = undefined;
+      outsideMessage = "";
+      if (selected !== undefined && !records.has(selected)) selected = undefined;
+      lookupStatus = "Transactions refreshed.";
+      if (sort && globalSort) await sortRecording();
+      else resetOrder();
+      render();
+      if (time) loadTrack(time);
+    } catch (error) {
+      if (operation.signal.aborted || lifetime.signal.aborted) return;
+      lookupStatus = error instanceof Error ? error.message : String(error);
+      render();
+    }
+  }
+
   const tab: TransactionTimelineTab = {
     filename: file, recording, scope: tabs?.scope ?? "", virtual: virtual?.definition.name,
     restoreTracks: !virtual && !tabs?.nativeScope && clock ?
       (layout, signal) => applyTracks(layout.tracks, signal, layout.conditions ?? [], layout.collapsed ?? [], layout.text ?? null, layout.overviewMode) : undefined,
     dispose() { panel.dispose(); },
     reveal() { if (!lifetime.signal.aborted) panel.reveal(); },
-    cancelSearch, match: matchTransactions, selectMatch,
+    cancelSearch, refresh, match: matchTransactions, selectMatch,
   };
 
   async function createFromSearchResults(mode: unknown, name: unknown, value: unknown, allTabs: boolean) {
@@ -2740,7 +2787,7 @@ export function showTransactionTimeline(
       <h2>FSDB transaction timeline</h2>
       ${virtual ? `<p aria-label="Virtual stream">${escape(virtual.definition.name)} · ${escape(expression || "Selected search results")}</p>` : ""}
       ${tabs?.stream ? `<p aria-label="Transaction stream">${escape(tabs.stream)}</p>` : ""}
-      ${(recordingOrder ? sortedPartial : partial) ? "<p>Partial recording coverage</p>" : ""}
+      ${(recordingOrder ? sortedPartial : currentPartial) ? "<p>Partial recording coverage</p>" : ""}
       <label><input type="checkbox" name="synchronize" ${synchronize ? "checked" : ""}> Synchronize selection</label>
       <label><input type="checkbox" name="mark" ${markBoundaries ? "checked" : ""}> Mark transaction on waveform</label>
       ${clock && time ? `<div class="time-controls">
@@ -2890,8 +2937,9 @@ export function showTransactionTimeline(
         <span id="track-filter-status" role="status">${escape(trackFilterStatus)}</span></div>` : ""}
       ${outside ? `<table aria-label="Selected outside timeline">${headings}<tbody>${row(outside)}</tbody></table>` : ""}
       <nav aria-label="Transaction navigation">
-        <button type="button" data-action="first-transaction" ${orderStatus === "Sorting recording…" || !ids.length && !partial ? "disabled" : ""}>First transaction</button>
-        <button type="button" data-action="last-transaction" ${orderStatus === "Sorting recording…" || !ids.length && !partial ? "disabled" : ""}>Last transaction</button>
+        ${reload ? '<button type="button" data-action="refresh">Refresh transactions</button>' : ""}
+        <button type="button" data-action="first-transaction" ${orderStatus === "Sorting recording…" || !ids.length && !currentPartial ? "disabled" : ""}>First transaction</button>
+        <button type="button" data-action="last-transaction" ${orderStatus === "Sorting recording…" || !ids.length && !currentPartial ? "disabled" : ""}>Last transaction</button>
         <button type="button" data-action="set-row-marker" ${selected === undefined ||
           !recordFor(selected) && outside?.nativeTransaction?.id !== selected ? "disabled" : ""}>${selected !== undefined && markedId === selected ? "Clear marker" : "Mark selected"}</button>
         <button type="button" data-action="marker-transaction" ${markedId === undefined ? "disabled" : ""}>Go to marker</button>
@@ -3133,6 +3181,10 @@ export function showTransactionTimeline(
       if (action === "first-transaction" || action === "last-transaction" || action === "marker-transaction") {
         await navigateTransaction(action === "first-transaction" ? "first" :
           action === "last-transaction" ? "last" : "marker");
+        return;
+      }
+      if (action === "refresh") {
+        await refresh();
         return;
       }
       if (action === "set-row-marker") {

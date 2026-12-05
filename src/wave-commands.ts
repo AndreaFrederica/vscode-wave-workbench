@@ -2009,7 +2009,20 @@ export function registerWaveCommands(
             else openNativeTimeline(viewer, result, undefined, next, column);
           }
         },
-      }, virtual?.stream);
+      }, virtual?.stream, async signal => {
+        if (virtual) {
+          const result = await prepare(virtual.stream.definition, signal);
+          return { events: result.events, partial: result.partial };
+        }
+        const result = await readTimelineEvents({
+          backend: createVerificationBackend, kind: "transaction", scale, recordingIdentity,
+        }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+        return {
+          events: result.events,
+          partial: result.truncated || result.invalid > 0 ||
+            result.coverage?.finalized === false || (result.coverage?.unaligned ?? 0) > 0,
+        };
+      });
     }
     return { clock, prepare, show };
   }
