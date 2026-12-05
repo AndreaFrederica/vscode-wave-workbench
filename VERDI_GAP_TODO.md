@@ -11800,6 +11800,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 合成 VCS-MX 工程在没有 VHDL debug 清单时恢复三份 VHDL 源和日志指纹。类型检查、构建及 VCS 配置定向测试通过。
 - [ ] **剩余范围。** 原始 `vhdlan` 选项、库映射和完整 gmake 依赖仍需从 VCS-MX 工件继续核对。
 
+### 长期对齐批次 1416
+
+- [x] **VCS-MX VHDL 日志优先级。** 缺少 VHDL debug 清单时优先读取 `vhdlan.log`，再回退到 `sim.log`，并把实际命中的日志加入输入指纹。避免使用过期的普通仿真日志覆盖 VHDL 分析输入。
+- [x] **验证。** 合成工程同时提供新旧日志时只恢复 `vhdlan.log` 的 VHDL 源。配置测试、类型检查和构建通过。
+- [ ] **剩余范围。** 原始 `vhdlan` 选项、库映射和完整 gmake 依赖仍需从 VCS-MX 工件继续核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

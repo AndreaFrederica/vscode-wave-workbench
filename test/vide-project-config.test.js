@@ -133,6 +133,22 @@ test("VCS-MX trace recovery restores VHDL sources from sim.log when the debug li
   assert.ok(manifest.filelists.some(({ path: file }) => file === path.join(root, "sim.log")));
 });
 
+test("VCS-MX trace recovery prefers vhdlan.log before sim.log", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcsmx-vhdlanlog-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = path.join(root, "simv.daidir");
+  await fs.mkdir(database, { recursive: true });
+  await fs.writeFile(path.join(database, "vcsmx_rebuild"), "#!/bin/sh -e\nvcs 'TB' '-o' 'simv'\n");
+  await fs.writeFile(path.join(database, "simv.kdb"),
+    `rc file Version 1.0\n[Design]\nCOMPILE_PATH=${root}\nTOP=TB\n`);
+  await fs.writeFile(path.join(root, "vhdlan.log"), "Parsing design file 'pkg.vhd'\n");
+  await fs.writeFile(path.join(root, "sim.log"), "Parsing design file 'stale.vhd'\n");
+  const selection = await discoverVcsRebuild(database);
+  const manifest = await readSimulationFilelist(selection.filelist, selection.workingDirectory, undefined, selection.rebuild);
+  assert.deepEqual(manifest.sources.map(({ path: file }) => file), [path.join(root, "pkg.vhd")]);
+  assert.ok(manifest.filelists.some(({ path: file }) => file === path.join(root, "vhdlan.log")));
+});
+
 test("VCS rebuild resolves relative inputs from the recorded compile directory", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-compile-path-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

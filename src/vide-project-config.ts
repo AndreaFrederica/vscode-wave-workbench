@@ -327,12 +327,16 @@ export async function readVcsSourceInventory(
   }));
   const inputs = metadata.filter(entry => entry.fingerprint !== null);
   if (path.basename(rebuildFile) === "vcsmx_rebuild" && !names.includes("src_files_vhdl")) {
-    const log = path.join(workingDirectory, "sim.log");
-    const logMetadata = await readVcsMetadata(log);
-    if (logMetadata.text !== undefined && logMetadata.fingerprint !== null) {
-      const parsed = [...logMetadata.text.matchAll(/^Parsing design file ['"]([^'"]+)['"]\s*$/gm)]
-        .map(match => match[1]).filter(source => /\.(?:vhd|vhdl)$/i.test(source));
-      if (parsed.length) inputs.push({ path: log, ...logMetadata, parsedVhdl: parsed });
+    for (const logName of ["vhdlan.log", "sim.log"]) {
+      const log = path.join(workingDirectory, logName);
+      const logMetadata = await readVcsMetadata(log);
+      const parsed = logMetadata.text === undefined ? [] :
+        [...logMetadata.text.matchAll(/^Parsing design file ['"]([^'"]+)['"]\s*$/gm)]
+          .map(match => match[1]).filter(source => /\.(?:vhd|vhdl)$/i.test(source));
+      if (parsed.length && logMetadata.fingerprint !== null) {
+        inputs.push({ path: log, ...logMetadata, parsedVhdl: parsed });
+        break;
+      }
     }
   }
   const invalidEncoding = inputs.filter(entry => ("invalidEncoding" in entry && entry.invalidEncoding) || entry.text?.includes("\uFFFD"))
