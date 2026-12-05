@@ -11824,6 +11824,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 定向夹具将 gmake 文件放在编译工作目录，manifest 仍收录正确指纹。类型检查、构建及 VCS-MX 配置测试通过。
 - [ ] **剩余范围。** 生成 gmake 文件缺失时仍只能保存依赖文件名，无法恢复被删除的 `vhdlan` 分析规则和库映射内容。
 
+### 长期对齐批次 1420
+
+- [x] **事务区间占用概览。** `fsdbTransactions` 新增 `overviewMode`。默认 `transaction-start` 保持起点密度，`interval-occupancy` 按每条事务与概览 bin 的区间相交计数，未结束事务延伸到查询窗口末端。
+- [x] **协议和入口。** 独立 Rust 后端、Verdi NPI 后端、分段录波合并和 `wave_events` MCP 参数统一返回 `overviewSemantics`，可明确区分两种统计语义。
+- [x] **真实验收。** 本机 Verdi T-2022.06-SP2 和独立读者对同一 `relations.fsdb` 的四个 bin 分别返回起点 `[80,80,80,80]`、区间占用 `[80,160,240,320]`。Rust 单测 14 项通过、主程序测试 6 项通过，类型检查和构建通过。
+- [ ] **剩余范围。** 原版 Verdi UI 是否把事务覆盖显示为持续占用仍需桌面专门对照，当前 Workbench 时间轴默认继续使用起点密度，显式查询可使用区间占用语义。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -373,6 +373,7 @@ export interface BackendProtocol {
         buildIndex?: boolean;
         index?: unknown;
         overviewBins?: number;
+        overviewMode?: "transaction-start" | "interval-occupancy";
         offset?: number;
         orderKey?: string;
       };
@@ -402,7 +403,7 @@ export interface BackendProtocol {
       idBatchApplied?: boolean;
       transactionDetailsComplete?: boolean;
       overview?: number[] | null;
-      overviewSemantics?: "transaction-start";
+      overviewSemantics?: "transaction-start" | "interval-occupancy";
       offset?: number | null;
       orderKeys?: [id: string, value: [format: string, value: string] | null][] | null;
     };

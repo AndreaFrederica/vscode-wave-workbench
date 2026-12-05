@@ -10696,6 +10696,19 @@ test("independent FSDB relation sort keys follow endpoint direction", {
       transactionQuery: { start: "1000000", end: "321000000", scaleFs: "1", overviewBins: 4 },
     });
     assert.deepEqual(scaledOverview.overview, [80, 80, 80, 80]);
+    assert.equal(scaledOverview.overviewSemantics, "transaction-start");
+    const occupancy = await backend.request("fsdbTransactions", {
+      path: file, limit: 1,
+      transactionQuery: {
+        start: "1000000", end: "321000000", scaleFs: "1", overviewBins: 4,
+        overviewMode: "interval-occupancy",
+      },
+    });
+    assert.equal(occupancy.overviewSemantics, "interval-occupancy");
+    assert.equal(occupancy.overview.length, 4);
+    assert.ok(occupancy.overview.every(value => Number.isInteger(value) && value >= 0));
+    assert.ok(occupancy.overview.reduce((total, value) => total + value, 0) >=
+      scaledOverview.overview.reduce((total, value) => total + value, 0));
     const uvmFile = path.join(independentRelationsFixture, "fixture/ordered-uvm.fsdb");
     const componentStream = "$trans_root.UVM.HIER_TRACE.SNPS_COMP_TRACE";
     const portStream = "$trans_root.UVM.HIER_TRACE.SNPS_PORT_TRACE";

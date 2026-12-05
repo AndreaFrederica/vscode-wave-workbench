@@ -1019,7 +1019,7 @@ export function verificationEventsTool(
   backend?: VerificationBackend,
   independentBackend?: VerificationBackend,
 ) {
-  const { stream, start, end, streamsOnly, transactionId, transactionIds } = args;
+  const { stream, start, end, streamsOnly, transactionId, transactionIds, overviewBins, overviewMode } = args;
   const filename = resolve(workspace, String(args.path));
   const independent = args.backend === "independent";
   const kind = (args.kind ?? (args.assertionRecord !== undefined ? "assertion" :
@@ -1035,6 +1035,8 @@ export function verificationEventsTool(
     stream !== undefined ||
     start !== undefined ||
     end !== undefined ||
+    overviewBins !== undefined ||
+    overviewMode !== undefined ||
     streamsOnly === true
       ? {
           id: transactionId as string | undefined,
@@ -1043,6 +1045,8 @@ export function verificationEventsTool(
           start: start as string | undefined,
           end: end as string | undefined,
           streamsOnly: streamsOnly === true,
+          overviewBins: overviewBins as number | undefined,
+          overviewMode: overviewMode as "transaction-start" | "interval-occupancy" | undefined,
         }
       : undefined;
   return readVerificationEvents(

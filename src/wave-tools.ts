@@ -489,6 +489,8 @@ export const toolDefinitions = [
       recordingIdentity: { type: "string", description: "Require the virtual FSDB snapshot returned in coverage before following a record number or transaction ID." },
       start: { type: "string", description: "FSDB transaction window start tick, inclusive. Uses scale when supplied." },
       end: { type: "string", description: "FSDB transaction window end tick, exclusive. Uses scale when supplied." },
+      overviewBins: { type: "integer", minimum: 1, maximum: 512, description: "Return transaction density bins for the selected time window." },
+      overviewMode: { type: "string", enum: ["transaction-start", "interval-occupancy"], description: "Count transaction starts or transactions overlapping each overview bin." },
       kind: {
         type: "string",
         enum: ["assertion", "log", "uvm", "transaction"],

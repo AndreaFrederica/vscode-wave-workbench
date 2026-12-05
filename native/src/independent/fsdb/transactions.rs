@@ -192,6 +192,8 @@ struct Query {
     offset: Option<usize>,
     #[serde(rename = "overviewBins")]
     overview_bins: Option<usize>,
+    #[serde(rename = "overviewMode")]
+    overview_mode: Option<String>,
     #[serde(rename = "orderKey")]
     order_key: Option<String>,
     // Callers request index construction as a hint for windowed reads.
@@ -396,6 +398,11 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
         Some(bins) if has_window && !query.streams_only && (1..=512).contains(&bins) && ids.is_none() => Some(bins),
         Some(_) => return Err(invalid("A transaction overview requires a window, stream detail and no ID selection")),
     };
+    let overview_mode = query.overview_mode.clone().unwrap_or_else(|| "transaction-start".into());
+    if !matches!(overview_mode.as_str(), "transaction-start" | "interval-occupancy") ||
+        query.overview_bins.is_none() && query.overview_mode.is_some() {
+        return Err(invalid("Choose transaction-start or interval-occupancy with overview bins"));
+    }
     let order_key = query.order_key.clone();
     if let Some(key) = order_key.as_deref() {
         let valid = matches!(key, "transaction" | "stream" | "start" | "end" | "type" | "unfinished" | "parents") ||
@@ -471,9 +478,24 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
                     let (first, last, scale) = window.expect("overview requires a transaction window");
                     let begin = u128::from(start) * scale;
                     let width = last - first;
-                    let position = ((begin.max(first) - first) * bins.len() as u128 / width)
-                        .min(bins.len() as u128 - 1) as usize;
-                    bins[position] += 1;
+                    if overview_mode == "transaction-start" {
+                        let position = ((begin.max(first) - first) * bins.len() as u128 / width)
+                            .min(bins.len() as u128 - 1) as usize;
+                        bins[position] += 1;
+                    } else {
+                        let finish = end.map_or(last, |value| (u128::from(value) * scale).min(last));
+                        let overlap_start = begin.max(first);
+                        let overlap_end = finish.max(overlap_start).min(last);
+                        let first_bin = ((overlap_start - first) * bins.len() as u128 / width)
+                            .min(bins.len() as u128 - 1) as usize;
+                        let last_bin = if overlap_end <= overlap_start {
+                            first_bin
+                        } else {
+                            (((overlap_end - 1) - first) * bins.len() as u128 / width)
+                                .min(bins.len() as u128 - 1) as usize
+                        };
+                        for bin in first_bin..=last_bin { bins[bin] += 1; }
+                    }
                     continue;
                 }
                 if let Some(key) = order_key.as_deref() {
@@ -590,7 +612,7 @@ pub fn read_transactions(path: impl AsRef<Path>, limit: usize, query: Option<Val
         }
     }
     let relation_output = order_key.is_none().then_some(relations).unwrap_or_default();
-    let overview_semantics = overview.as_ref().map(|_| "transaction-start");
+    let overview_semantics = overview.as_ref().map(|_| overview_mode.as_str());
     Ok(json!({"scale": catalog.scale, "finalized": catalog.finalized, "streams": streams, "visited": visited,
         "relationNames": relation_names, "transactionDetailsComplete": query.streams_only || catalog.streams.is_empty(),
         "idBatchApplied": query.ids.is_some(), "offset": query.offset, "transactions": transactions, "relations": relation_output, "truncated": truncated,

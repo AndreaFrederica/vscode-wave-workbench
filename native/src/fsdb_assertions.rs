@@ -438,6 +438,8 @@ pub struct TransactionQuery {
     build_index: bool,
     index: Option<TransactionIndex>,
     overview_bins: Option<usize>,
+    #[serde(rename = "overviewMode")]
+    overview_mode: Option<String>,
     offset: Option<usize>,
     order_key: Option<String>,
 }
@@ -633,8 +635,23 @@ extern "C" fn transaction_filter(user: *mut c_void, start: u64, end: u64, open: 
         || if start == end { first >= lower } else { u128::from(end) * unit > lower };
     if overlaps {
         if let Some(bins) = recording.overview.as_mut() {
-            let bin = bins.partition_point(|(start, _)| *start <= first.max(lower)) - 1;
-            bins[bin].1 += 1;
+            let begin = first.max(lower);
+            let first_bin = bins.partition_point(|(start, _)| *start <= begin) - 1;
+            if recording.query.overview_mode.as_deref() != Some("interval-occupancy") {
+                bins[first_bin].1 += 1;
+            } else {
+                let finish = if open != 0 {
+                    upper
+                } else {
+                    (u128::from(end) * unit).min(upper)
+                };
+                let last_bin = if finish <= begin {
+                    first_bin
+                } else {
+                    (bins.partition_point(|(start, _)| *start < finish) - 1).min(bins.len() - 1)
+                };
+                for (_, count) in &mut bins[first_bin..=last_bin] { *count += 1; }
+            }
             return 0;
         }
         if recording.skipped < recording.query.offset.unwrap_or(0) {
@@ -842,6 +859,11 @@ pub fn read_transactions(
         }
         _ => return Err("Specify both transaction window ticks".into()),
     };
+    let overview_mode = query.overview_mode.clone().unwrap_or_else(|| "transaction-start".into());
+    if !matches!(overview_mode.as_str(), "transaction-start" | "interval-occupancy") ||
+        query.overview_bins.is_none() && query.overview_mode.is_some() {
+        return Err("Choose transaction-start or interval-occupancy with overview bins".into());
+    }
     let overview = match query.overview_bins {
         None => None,
         Some(bins) => {
@@ -1006,7 +1028,8 @@ pub fn read_transactions(
         "relationNames": recording.query.streams_only.then_some(recording.relation_names),
         "index": index, "indexUsed": ranges.is_some(),
         "idBatchApplied": batch_lookup,
-        "overview": recording.overview.map(|bins| bins.into_iter().map(|(_, count)| count).collect::<Vec<_>>()),
+        "overview": recording.overview.as_ref().map(|bins| bins.iter().map(|(_, count)| *count).collect::<Vec<_>>()),
+        "overviewSemantics": recording.overview.as_ref().map(|_| overview_mode.as_str()),
         "offset": recording.query.offset,
         "orderKeys": recording.query.order_key.is_some().then_some(recording.order_keys),
     }))
