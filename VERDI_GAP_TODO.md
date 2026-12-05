@@ -11966,7 +11966,7 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **Factory 多轮选择入口。** `Browse Recorded UVM Factory…` 打开多轮归档时，会校验每个绑定 FSDB 的 SHA-256，并列出 `Pass N · 文件名`。选择后 Workbench 自动切换到对应波形，再读取该轮的 Factory stream 和创建归档。
 - [x] **会话一致性。** 选择其他轮次时同步替换当前 Viewer，后续时间轴游标、事务详情和源码动作都使用所选 FSDB 的时间轴。归档缺失、哈希不匹配或只有一轮时保持原有入口。
-- [x] **验证。** 真实 `/tmp/ww-factory-replay-1367.EFqL00` 的多轮归档可校验 pass 1 和 pass 2。TypeScript 检查通过，完整回归待本批修改后执行。
+- [x] **验证。** 真实 `/tmp/ww-factory-replay-1367.EFqL00` 的多轮归档可校验 pass 1 和 pass 2。TypeScript 检查、构建和完整回归通过。
 - [ ] **剩余范围。** 当前入口按轮次选择后单轮查看，尚未在一个 Factory 表格内合并多轮事件，也未对齐 Verdi 原生多文件离线 Factory View 的完整列和排序。
 
 ### 长期对齐批次 1440
@@ -11980,7 +11980,7 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **多轮 Factory stream 汇总。** 合并模式现在扫描所有已验证轮次的 transaction catalog，Factory stream 选择器显示每个 stream 覆盖的执行轮次。某一轮缺少该 stream 时，该轮返回空事件并保留轮次标记。
 - [x] **选择和定位。** 选择器使用 stream 名称作为查询键，合并列表继续按轮次标记记录，创建详情通过记录映射回实际 FSDB。
-- [x] **验证。** TypeScript 检查通过，真实多轮 Factory FSDB 和归档作为输入，完整回归待本批修改后执行。
+- [x] **验证。** TypeScript 检查、构建和完整回归通过，真实多轮 Factory FSDB 和归档作为输入。
 - [ ] **剩余范围。** 不同轮次使用不同语义的 stream 名称时仍需人工选择对应 stream，原生 Verdi 多文件表格的统一列、全局排序和跨轮次关系优先级仍待对照。
 
 ### 长期对齐批次 1442
@@ -11994,3 +11994,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **跨轮次排序 tie-break。** Factory 排序在主键相同的情况下使用 `Execution Pass`，再使用原始记录号。时间相同的多轮创建记录获得稳定且可解释的顺序，升序和降序方向保持一致。
 - [x] **验证。** TypeScript 检查、构建和完整 Node 回归通过。Node 共 1154 项，382 项通过，0 项失败，772 项跳过。
 - [ ] **剩余范围。** 原生 Verdi 的跨文件关系优先级和全局排序规则仍需可复现的桌面证据。
+
+### 长期对齐批次 1444
+
+- [x] **原版多文件加载核查。** 使用 Verdi T-2022.06-SP2 的 `-ssf` 加载 `.flst` 文件，列表包含 `factory.fsdb` 和 `factory-pass-2.fsdb`，原生 nWave 状态显示 `2 Files Opened`。证据见 `/tmp/ww-verdi-multi-factory-1444/factory.flst` 和 `multi.png`。
+- [x] **Factory View 能力边界。** 同一会话只加载已完成 FSDB 时，`Tools → UVM/OVM/VMM Debug → Factory View` 处于禁用状态。手册第 55 页所述 Factory View 依赖仿真停止时的 simulator UVM 数据，不能从多份离线 FSDB 直接证明原生跨文件 Factory 表格。
+- [x] **Workbench 对照结论。** Workbench 的哈希校验、pass 选择、离线多轮合并和轮次 tie-break 是独立的离线增强路径。原版多文件加载可作为波形输入证据，不能作为原版 Factory 全局排序或关系优先级证据。
+- [ ] **剩余范围。** 需要带 UVM runtime debug 的多文件 Verdi 会话才能继续核对原版跨轮次 Factory 数据更新、排序和关系优先级。当前本机已有离线 FSDB 不足以完成该项核验。
