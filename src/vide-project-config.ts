@@ -28,6 +28,10 @@ export interface SimulationManifest {
   vcsPli?: { table: string; library?: string; calls?: string[] }[];
   vcsTraceLibrary?: string;
   vcsMxVhdlOptions?: string;
+  vcsMxVhdlWorkLibrary?: string;
+  vcsMxVhdlEntity?: string;
+  vcsMxVhdlElaborationOptions?: string;
+  vcsMxGmakeMakefile?: string;
   externalSystemCalls?: string[];
   unverifiedVcsParameterPaths?: string[];
   unsupported: string[];
@@ -278,6 +282,20 @@ function vcsSourceInventoryLines(text: string) {
   });
 }
 
+function generatedCString(text: string | undefined, field: string) {
+  if (!text) return undefined;
+  const escapedField = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = text.match(new RegExp(
+    `strcpy\\s*\\(\\s*s->${escapedField}\\s*,\\s*\"((?:\\\\.|[^\"\\\\])*)\"\\s*\\)`,
+  ));
+  return match?.[1].replaceAll("\\\\", "\\").replaceAll('\\"', '"');
+}
+
+function generatedGmakeMakefile(text: string | undefined) {
+  if (!text) return undefined;
+  return text.match(/(?:^|\n)\s*gmake\s+-f\s+(?:'([^']+)'|"([^"]+)"|(\S+))/)?.slice(1).find(Boolean);
+}
+
 function decodeVcsSourceInventory(raw: Buffer) {
   if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe)
     return new TextDecoder("utf-16le", { fatal: true }).decode(raw.subarray(2));
@@ -327,6 +345,15 @@ export async function readVcsSourceInventory(
     }
   }));
   const inputs = metadata.filter(entry => entry.fingerprint !== null);
+  const inputPaths = new Set(inputs.map(entry => entry.path));
+  const addGeneratedInput = async (filename: string) => {
+    if (inputPaths.has(filename)) return undefined;
+    const entry = await readVcsMetadata(filename);
+    if (entry.fingerprint === null) return undefined;
+    inputPaths.add(filename);
+    inputs.push({ path: filename, ...entry });
+    return entry.text;
+  };
   if (path.basename(rebuildFile) === "vcsmx_rebuild" && !names.includes("src_files_vhdl")) {
     for (const logName of ["vhdlan.log", "sim.log"]) {
       const log = path.join(workingDirectory, logName);
@@ -341,14 +368,27 @@ export async function readVcsSourceInventory(
     }
   }
   let vhdlOptions: string | undefined;
+  let vhdlWorkLibrary: string | undefined;
+  let vhdlEntity: string | undefined;
+  let vhdlElaborationOptions: string | undefined;
+  let gmakeMakefile: string | undefined;
   if (path.basename(rebuildFile) === "vcsmx_rebuild") {
     const source = path.join(workingDirectory, "csrc", "vh", "scscomm.c");
     const metadataEntry = await readVcsMetadata(source);
-    const match = metadataEntry.text?.match(/VhdlOptions\s*,\s*"((?:\\.|[^"\\])*)"/);
-    if (match && metadataEntry.fingerprint !== null) {
-      vhdlOptions = match[1].replaceAll("\\\\", "\\").replaceAll('\\"', '"');
+    if (metadataEntry.fingerprint !== null) {
+      vhdlOptions = generatedCString(metadataEntry.text, "VhdlOptions");
+      vhdlWorkLibrary = generatedCString(metadataEntry.text, "worklibPath");
+      vhdlEntity = generatedCString(metadataEntry.text, "entityName");
+      vhdlElaborationOptions = generatedCString(metadataEntry.text, "ElaborationOptions");
       inputs.push({ path: source, ...metadataEntry });
+      inputPaths.add(source);
     }
+    const command = await addGeneratedInput(path.join(path.dirname(rebuildFile), ".elabcomCmd"));
+    gmakeMakefile = generatedGmakeMakefile(command);
+    if (gmakeMakefile) await addGeneratedInput(path.join(path.dirname(rebuildFile), gmakeMakefile));
+    await addGeneratedInput(path.join(workingDirectory, "csrc", "vh", "sc_filelist"));
+    await addGeneratedInput(path.join(workingDirectory, "csrc", "Makefile"));
+    await addGeneratedInput(path.join(path.dirname(rebuildFile), "scsim.db.dir", "snps_setup.map"));
   }
   const invalidEncoding = inputs.filter(entry => ("invalidEncoding" in entry && entry.invalidEncoding) || entry.text?.includes("\uFFFD"))
     .map(entry => entry.path);
@@ -359,6 +399,10 @@ export async function readVcsSourceInventory(
     inputs: inputs.map(({ path: filename, fingerprint }) => ({ path: filename, fingerprint })),
     invalidEncoding,
     vhdlOptions,
+    vhdlWorkLibrary,
+    vhdlEntity,
+    vhdlElaborationOptions,
+    gmakeMakefile,
     files:
       sources.length &&
       sources.length <= 16384 &&
@@ -503,6 +547,10 @@ export async function readSimulationFilelist(
   const sourceHashes = new Map<string, string | undefined>();
   const diagnostics = new Set<string>();
   if (vcsInventory?.vhdlOptions) manifest.vcsMxVhdlOptions = vcsInventory.vhdlOptions;
+  if (vcsInventory?.vhdlWorkLibrary) manifest.vcsMxVhdlWorkLibrary = vcsInventory.vhdlWorkLibrary;
+  if (vcsInventory?.vhdlEntity) manifest.vcsMxVhdlEntity = vcsInventory.vhdlEntity;
+  if (vcsInventory?.vhdlElaborationOptions) manifest.vcsMxVhdlElaborationOptions = vcsInventory.vhdlElaborationOptions;
+  if (vcsInventory?.gmakeMakefile) manifest.vcsMxGmakeMakefile = vcsInventory.gmakeMakefile;
   for (const filename of vcsInventory?.invalidEncoding ?? [])
     diagnostics.add("Invalid UTF-8 VCS source inventory " + filename);
   const parameterOptions: { flag: "-G" | "-pvalue+"; value: string }[] = [];
@@ -1078,6 +1126,10 @@ export function previewVideManifest(manifest: SimulationManifest) {
         "# VCS PLI " + comment([table, library].filter(Boolean).join(" · ")),
     ),
     ...(manifest.vcsMxVhdlOptions ? ["# VCS-MX generated VHDL options " + comment(manifest.vcsMxVhdlOptions)] : []),
+    ...(manifest.vcsMxVhdlWorkLibrary ? ["# VCS-MX VHDL work library " + comment(manifest.vcsMxVhdlWorkLibrary)] : []),
+    ...(manifest.vcsMxVhdlEntity ? ["# VCS-MX VHDL entity " + comment(manifest.vcsMxVhdlEntity)] : []),
+    ...(manifest.vcsMxVhdlElaborationOptions ? ["# VCS-MX elaboration options " + comment(manifest.vcsMxVhdlElaborationOptions)] : []),
+    ...(manifest.vcsMxGmakeMakefile ? ["# VCS-MX generated gmake dependency " + comment(manifest.vcsMxGmakeMakefile)] : []),
   ];
   return notes.join("\n") + "\n\n" + traceVideManifest(manifest);
 }

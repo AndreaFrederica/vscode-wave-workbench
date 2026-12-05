@@ -140,15 +140,32 @@ test("VCS-MX trace recovery keeps generated VHDL options as build evidence", asy
   const generated = path.join(root, "csrc", "vh");
   await fs.mkdir(database, { recursive: true });
   await fs.mkdir(generated, { recursive: true });
+  await fs.mkdir(path.join(database, "scsim.db.dir"), { recursive: true });
   await fs.writeFile(path.join(database, "vcsmx_rebuild"), "#!/bin/sh -e\nvcs 'TB' '-o' 'simv'\n");
+  await fs.writeFile(path.join(database, ".elabcomCmd"), "#!/bin/sh -f\ngmake -f Makefile.VCSMX_FOR_DVE_REBUILD\n");
+  await fs.writeFile(path.join(database, "Makefile.VCSMX_FOR_DVE_REBUILD"), "all:\n\t@true\n");
+  await fs.writeFile(path.join(database, "scsim.db.dir", "snps_setup.map"), "work /tmp/work\n");
+  await fs.writeFile(path.join(root, "csrc", "Makefile"), "include vh/sc_filelist\n");
+  await fs.writeFile(path.join(generated, "sc_filelist"), "vh/scscomm.o\n");
   await fs.writeFile(path.join(database, "simv.kdb"),
     `rc file Version 1.0\n[Design]\nCOMPILE_PATH=${root}\nTOP=TB\n`);
   await fs.writeFile(path.join(generated, "scscomm.c"),
+    'strcpy(s->worklibPath, "WORK");\n' +
+    'strcpy(s->entityName, "DUMMY_MHDL_CFG_TB");\n' +
+    'strcpy(s->ElaborationOptions, "-full64 -kdb -debug_access+all tb -o simv");\n' +
     'strcpy(s->VhdlOptions, "-mxunielab -kdb -vhtop WORK.dummy_mhdl_cfg_TB");\n');
   const selection = await discoverVcsRebuild(database);
   const manifest = await readSimulationFilelist(selection.filelist, selection.workingDirectory, undefined, selection.rebuild);
   assert.equal(manifest.vcsMxVhdlOptions, "-mxunielab -kdb -vhtop WORK.dummy_mhdl_cfg_TB");
+  assert.equal(manifest.vcsMxVhdlWorkLibrary, "WORK");
+  assert.equal(manifest.vcsMxVhdlEntity, "DUMMY_MHDL_CFG_TB");
+  assert.equal(manifest.vcsMxVhdlElaborationOptions, "-full64 -kdb -debug_access+all tb -o simv");
+  assert.equal(manifest.vcsMxGmakeMakefile, "Makefile.VCSMX_FOR_DVE_REBUILD");
+  assert.ok(manifest.filelists.some(({ path: file }) => file.endsWith("/.elabcomCmd")));
+  assert.ok(manifest.filelists.some(({ path: file }) => file.endsWith("/Makefile.VCSMX_FOR_DVE_REBUILD")));
+  assert.ok(manifest.filelists.some(({ path: file }) => file.endsWith("/scsim.db.dir/snps_setup.map")));
   assert.match(previewVideManifest(manifest), /VCS-MX generated VHDL options/);
+  assert.match(previewVideManifest(manifest), /VCS-MX generated gmake dependency/);
 });
 
 test("VCS-MX trace recovery prefers vhdlan.log before sim.log", async t => {

@@ -11812,6 +11812,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 合成 `scscomm.c` 核对选项内容、输入指纹和 manifest 输出。TypeScript 类型检查、构建及 VCS-MX 定向测试通过。
 - [ ] **剩余范围。** 该字段属于生成后的 VHDL 仿真设置，仍不能替代缺失的原始 `vhdlan` 命令和库映射。
 
+### 长期对齐批次 1418
+
+- [x] **VCS-MX 重建工件索引。** 从 `scscomm.c` 保存 `worklibPath`、`entityName`、`ElaborationOptions` 和 `VhdlOptions`，从 `.elabcomCmd` 保存生成的 gmake 依赖，并把 `sc_filelist`、VCS Makefile、gmake 文件和 `snps_setup.map` 加入 manifest 输入指纹。
+- [x] **验证。** 合成 VCS-MX 工件核对 VHDL 工作库、统一 entity、elaboration 选项、gmake 文件名、所有工件指纹和 Vide 预览注释。类型检查、构建及 VCS-MX 定向测试通过。
+- [ ] **真实能力限制。** 这些文件仍是生成后的重建证据，无法从缺失工件恢复原始 `vhdlan` 命令参数、VHDL library 映射规则或已删除的 gmake 依赖内容。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
