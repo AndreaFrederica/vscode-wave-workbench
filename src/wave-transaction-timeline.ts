@@ -158,6 +158,10 @@ function orderTransactionKeys(keys: TransactionOrderKeys, descending: boolean) {
   descending).map(([id]) => id);
 }
 
+export function unfinishedTransactionIds(keys: TransactionOrderKeys) {
+  return keys.filter(([, value]) => value?.[0] === "integer" && value[1] === "1").map(([id]) => id);
+}
+
 export type TransactionTimelineOrdering = {
   keys(column: string, signal: AbortSignal): Promise<TransactionKeys>;
   details(ids: string[], signal: AbortSignal): Promise<VerificationEvent[]>;
@@ -165,6 +169,7 @@ export type TransactionTimelineOrdering = {
 const lookupModes = {
   transaction: "Transaction name",
   stream: "Stream name",
+  unfinished: "Unfinished transaction",
   contains: "Attribute contains",
   equals: "Attribute equals",
   expression: "Attribute expression",
@@ -2099,7 +2104,14 @@ export function showTransactionTimeline(
       const query = value.trim();
       let matches: string[];
       let incomplete = false;
-      if (mode === "expression") {
+      if (mode === "unfinished") {
+        await verifyRecording();
+        const result = await keys("unfinished", operation);
+        operation.throwIfAborted();
+        await verifyRecording();
+        incomplete = result.partial;
+        matches = unfinishedTransactionIds(result.keys);
+      } else if (mode === "expression") {
         await verifyRecording();
         const result = await matchExpressions([query], keys, operation, assertRecordingStat);
         await verifyRecording();
@@ -2245,7 +2257,7 @@ export function showTransactionTimeline(
   async function createFromSearchResults(mode: unknown, name: unknown, value: unknown, allTabs: boolean) {
     if (!tabs || !ordering || typeof mode !== "string" || !Object.hasOwn(lookupModes, mode) ||
         mode === "id" || mode === "start" || typeof name !== "string" || typeof value !== "string" ||
-        name.length > 1024 || !value.trim() || value.length > 4096) return;
+        name.length > 1024 || (mode !== "unfinished" && !value.trim()) || value.length > 4096) return;
     const search = { mode: mode as SearchMode, name, value };
     const operation = new AbortController();
     lookupRequest?.abort();
@@ -2348,7 +2360,7 @@ export function showTransactionTimeline(
     for (const peer of group) if (peer !== tab) peer.cancelSearch();
     render();
     try {
-      if (!query || ((mode === "contains" || mode === "equals") && !name.trim()))
+      if ((mode !== "unfinished" && !query) || ((mode === "contains" || mode === "equals") && !name.trim()))
         throw Error("Enter a search value and any required attribute name.");
       await verifyRecording();
       if (search.mode === "expression") search.value = bindSelectedExpression(value);
@@ -2414,7 +2426,7 @@ export function showTransactionTimeline(
       }
       operation.signal.throwIfAborted();
       lookupStatus = (mode === "start" ? "No transaction starts at or before that time." :
-        "No matching transaction found.") + suffix;
+        mode === "unfinished" ? "No unfinished transactions found." : "No matching transaction found.") + suffix;
     } catch (error) {
       if (operation.signal.aborted || lifetime.signal.aborted) return;
       lookupStatus = error instanceof Error ? error.message : String(error);
@@ -2904,11 +2916,16 @@ export function showTransactionTimeline(
           const attribute = lookup.elements.namedItem('attribute');
           const updateLookup = () => {
             const attributeMode = ['contains', 'equals'].includes(mode.value);
+            const unfinishedMode = mode.value === 'unfinished';
             document.querySelector('#lookup-attribute').hidden = !attributeMode;
             attribute.required = attributeMode;
+            const queryInput = lookup.elements.namedItem('query');
+            queryInput.disabled = unfinishedMode;
+            queryInput.required = !unfinishedMode;
+            queryInput.placeholder = unfinishedMode ? 'No value needed' : '';
             document.querySelector('#lookup-label').textContent =
               mode.value === 'start' ? 'Waveform tick' : mode.value === 'id' ? 'Native ID' :
-              mode.value === 'expression' ? 'Expression' : 'Value';
+              mode.value === 'expression' ? 'Expression' : unfinishedMode ? 'Filter' : 'Value';
             lookup.elements.namedItem('query').title = mode.value === 'expression'
               ? 'Use $R.$label or $R.$beginTime to insert a value from the selected transaction.' : '';
             const direct = ['id', 'start'].includes(mode.value);

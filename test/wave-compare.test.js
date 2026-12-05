@@ -32,6 +32,7 @@ const { readVerdiAssertionReport } = require("../dist/verdi-assertion-operations
 const { compareAssertionRecordings } = require("../dist/verification-assertion-compare");
 const { protocolNativeSelectionPairs, resolveProtocolSelection } = require("../dist/wave-transaction-selection");
 const { protocolTransactionKey } = require("../dist/shared/protocol-transaction-key");
+const { unfinishedTransactionIds } = require("../dist/wave-transaction-timeline");
 const { DecoderScheduler } = require("../dist/decoder-runtime/scheduler");
 const { decoderRegistry } = require("../dist/decoder-runtime/registry");
 const { decodeWaveWindow } = require("../dist/wave-decoder-service");
@@ -378,6 +379,15 @@ test("Nova atomic adapter uses waveform and transaction data from the same FSDB"
 const vcsAxiOutstanding = process.env.WAVE_TEST_VCS_AXI_OUTSTANDING;
 const vcsDenseAxi = process.env.WAVE_TEST_VCS_AXI_DENSE;
 const vcsSameTick = process.env.WAVE_TEST_VCS_TRANSACTION_SAME_TICK;
+test("unfinished transaction search keys select only open records", () => {
+  assert.deepEqual(unfinishedTransactionIds([
+    ["closed", ["integer", "0"]],
+    ["open", ["integer", "1"]],
+    ["finished", ["integer", "0"]],
+    ["missing", null],
+  ]), ["open"]);
+});
+
 test("transaction column layouts retain packed order and lossless radix choices", () => {
   const { formatTransactionAttribute, readTransactionColumnLayout } =
     require("../dist/wave-transaction-timeline");

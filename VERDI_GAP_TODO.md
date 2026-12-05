@@ -11893,6 +11893,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **关闭重开验收。** 通过 Workbench 命令保存 `.waveproj` 后检查 `transactionTrackLayouts[0].overviewMode` 为 `interval-occupancy`，关闭编辑器并重新打开同一工程后桌面按钮仍恢复 `Overview: interval occupancy`。VS Code、Verdi SDK 后端和扩展测试脚本均正常退出。证据见 `/tmp/ww-overview-desktop-1429/desktop.json` 和 `desktop.log`。
 - [ ] **剩余范围。** Verdi 原生 `.rc` 重存会丢弃 Workbench 扩展字段，跨原生 Verdi session 仍需按默认 `transaction-start` 处理并提示重新选择区间占用模式。
 
+### 长期对齐批次 1431
+
+- [x] **未结束事务查询入口。** 对照 `Verdi_Transaction_and_Protocol_Debug.pdf` 第 156 页的 `is_unfinish()` 过滤能力，事务时间轴的搜索器新增 `Unfinished transaction` 模式。该模式直接查询 FSDB `unfinished` 排序键，避免要求用户手写表达式，并保留原生记录 ID 和分段顺序。
+- [x] **搜索和虚拟流联动。** 未结束模式支持 Find next、Find previous、跨标签搜索和 Select search results for a virtual stream。查询不需要伪造属性值，后端返回的 `integer=1` 才会被选为未结束记录。
+- [x] **验证。** 新增纯查询键回归，类型检查、构建和完整 Node 回归通过。Node 共 1154 项，382 项通过，0 项失败，772 项按夹具条件跳过。
+- [ ] **剩余范围。** Verdi 交互仿真的未结束事务会随继续运行自动刷新，Workbench 离线时间轴仍需手动重新加载当前窗口。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
