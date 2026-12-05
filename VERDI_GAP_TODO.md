@@ -12151,3 +12151,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面入口。** `SDC I/O delays` 详情显示 source/network latency inclusion 语义，避免把已经包含的时钟网络延迟再次计入。
 - [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** 两种 inclusion 选项与多时钟、generated clock 和 STA slack 的组合仍需 PrimeTime/Verdi 逐路径核查。
+
+### 长期对齐批次 1465
+
+- [x] **PrimeTime inclusion 边界。** 在同一门级夹具中分别运行普通 input delay、`-source_latency_included` 和 `-network_latency_included`，PrimeTime X-2025.06 均接受，`report_port -verbose` 对 `data_i` 均显示 `1.00`，不把 inclusion 标记单独打印为数值字段。证据见 `/tmp/ww-sdc-inclusion-1465/plain.txt`、`source.txt`、`network.txt` 和对应日志。
+- [x] **Workbench 语义。** Workbench 继续结构化保留两个 inclusion 标记，供用户核查约束来源。该字段属于 SDC 声明语义，不能从 PrimeTime 端口数值报告反推。
+- [ ] **剩余范围。** inclusion 与 generated clock 网络传播、PrimeTime timing path slack 和 Verdi 原生约束窗口的逐路径差异仍需继续核查。
