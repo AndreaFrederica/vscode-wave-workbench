@@ -471,12 +471,15 @@ export function registerWaveCommands(
     const archivedFactoryCreation = (event: VerificationEvent) => {
       const factory = event.uvmFactory;
       const nativeTime = event.nativeTime;
-      if (!factory || factory.action !== "create" || !nativeTime || !factory.instance || !factoryArchivePasses.size)
+      const passValue = event.attributes?.["Execution Pass"];
+      const requestedPass = typeof passValue === "number" && Number.isSafeInteger(passValue) ? passValue : undefined;
+      const passes = requestedPass === undefined ? factoryArchivePasses : new Set([requestedPass]);
+      if (!factory || factory.action !== "create" || !nativeTime || !factory.instance || !passes.size)
         return [] as const;
       const physical = BigInt(nativeTime.start) * BigInt(nativeTime.scaleFs);
       const types = new Set([factory.originalType, factory.overrideType]);
       return factoryArchive.events.filter(candidate => {
-        if (!factoryArchivePasses.has(candidate.pass) || candidate.instancePath !== factory.instance ||
+        if (!passes.has(candidate.pass) || candidate.instancePath !== factory.instance ||
             BigInt(candidate.tick) * femtosecondsPerTick(candidate.scale) !== physical) return false;
         return types.has(candidate.type ?? "") || types.has(candidate.requestedType ?? "") ||
           types.has(candidate.resolvedType ?? "");
@@ -4624,6 +4627,8 @@ export function registerWaveCommands(
       const factory = mode === "uvm-factory";
       const sequences = mode === "uvm-sequences";
       const nativeTable = mode === "native-table";
+      let verifiedFactoryPasses: { pass: number; path: string }[] | undefined;
+      let readAllFactoryPasses = false;
       let file = recordingUri ?? (
         await vscode.window.showOpenDialog({
             title: factory ? "Open a UVM factory recording or log" :
@@ -4645,14 +4650,23 @@ export function registerWaveCommands(
           const hash = await waveformHash(binding.path).catch(() => undefined);
           return hash === binding.sha256 ? { pass, path: binding.path } : undefined;
         }))).filter((item): item is { pass: number; path: string } => item !== undefined);
+        verifiedFactoryPasses = verified;
         if (verified.length > 1) {
-          const selectedPass = await vscode.window.showQuickPick(verified.map(item => ({
-            label: "Pass " + item.pass + " · " + basename(item.path),
-            description: item.path,
-            item,
-          })), { title: "Select UVM factory execution pass", matchOnDescription: true });
+          const selectedPass = await vscode.window.showQuickPick([
+            ...verified.map(item => ({
+              label: "Pass " + item.pass + " · " + basename(item.path),
+              description: item.path,
+              item,
+            })),
+            { label: "All verified passes", description: verified.length + " FSDB recordings", all: true as const },
+          ], { title: "Select UVM factory execution pass", matchOnDescription: true });
           if (!selectedPass) return;
-          file = vscode.Uri.file(selectedPass.item.path);
+          if ("all" in selectedPass) {
+            readAllFactoryPasses = true;
+            file = vscode.Uri.file(verified[0].path);
+          } else {
+            file = vscode.Uri.file(selectedPass.item.path);
+          }
           if (resolve(file.fsPath) !== resolve(viewer.uri.fsPath)) {
             const next = await openWaveform(file.fsPath);
             if (!next) return;
@@ -4733,6 +4747,10 @@ export function registerWaveCommands(
         if (!selected || viewer.disposed) return;
         transactionQuery = { stream: selected.stream, start: String(view.start), end: String(view.end) };
       }
+      const eventRecordings = new WeakMap<VerificationEvent, Awaited<ReturnType<typeof readVerificationEvents>>>();
+      const passRecordings = new Map<number, Awaited<ReturnType<typeof readVerificationEvents>>>();
+      const factoryFiles = readAllFactoryPasses && verifiedFactoryPasses?.length
+        ? verifiedFactoryPasses : [{ pass: undefined, path: file.fsPath }];
       const controller = new AbortController();
       const recording = await vscode.window.withProgress(
         {
@@ -4745,19 +4763,40 @@ export function registerWaveCommands(
             controller.abort(),
           );
           try {
-            return await readVerificationEvents(
-              file.fsPath,
+            const recordings = await Promise.all(factoryFiles.map(async ({ path: input }) => readVerificationEvents(
+              input,
               { scale: viewer.meta.scale, backend: createVerificationBackend, transactionQuery,
                 ...(nativeTable && { kind: "transaction" as const }),
                 ...(assertions && { kind: "assertion" as const, recordingIdentity: assertionSnapshot?.identity }) },
               controller.signal,
-            );
+            )));
+            if (recordings.length === 1) return recordings[0];
+            const events = recordings.flatMap((source, index) => source.events.map(event => {
+              const pass = factoryFiles[index].pass;
+              if (pass !== undefined) passRecordings.set(pass, source);
+              const copy = pass === undefined ? event : {
+                ...event,
+                attributes: { ...(event.attributes ?? {}), "Execution Pass": pass },
+              };
+              eventRecordings.set(copy, source);
+              return copy;
+            }));
+            return { ...recordings[0], events,
+              truncated: recordings.some(source => source.truncated),
+              invalid: recordings.reduce((total, source) => total + source.invalid, 0),
+            };
           } finally {
             dispose.dispose();
           }
         },
       );
       const { events, truncated, invalid, coverage } = recording;
+      const recordingForEvent = (candidate: VerificationEvent) => {
+        const mapped = eventRecordings.get(candidate);
+        if (mapped) return mapped;
+        const pass = candidate.attributes?.["Execution Pass"];
+        return typeof pass === "number" ? passRecordings.get(pass) ?? recording : recording;
+      };
       if (viewer.disposed) return;
       if (nativeTable) {
         openNativeTimeline(viewer, recording);
@@ -5027,8 +5066,11 @@ export function registerWaveCommands(
         },
       ))?.event;
       if (!event || viewer.disposed) return;
-      await assertFsdbRecordingIdentity(recording.filename,
-        assertionSnapshot?.identity ?? (coverage && "recordingIdentity" in coverage ? coverage.recordingIdentity : undefined));
+      const selectedRecording = recordingForEvent(event);
+      const selectedCoverage = selectedRecording.coverage;
+      await assertFsdbRecordingIdentity(selectedRecording.filename,
+        assertionSnapshot?.identity ?? (selectedCoverage && "recordingIdentity" in selectedCoverage
+          ? selectedCoverage.recordingIdentity : undefined));
       const registryAction = event.attributes?.Action;
       if (factory && (registryAction === "REGISTERED" || registryAction === "REGISTERED OVERRIDE")) {
         const originalType = event.attributes?.["Original Type"];
@@ -5060,7 +5102,7 @@ export function registerWaveCommands(
         ], { title: "Factory type actions", matchOnDescription: true });
         if (!selected || viewer.disposed) return;
         if ("className" in selected) {
-          await openRecordedClass(viewer, recording.filename, event, { className: selected.className }, uvmStreams);
+          await openRecordedClass(viewer, selectedRecording.filename, event, { className: selected.className }, uvmStreams);
           return;
         }
         if (!candidates.length) {
@@ -5077,11 +5119,12 @@ export function registerWaveCommands(
         })), { title: "Override Instance Creation", matchOnDescription: true, matchOnDetail: true });
         if (!selectedCreation || viewer.disposed) return;
         if (selectedCreation.candidate.nativeTransaction)
-          await browseNativeTransaction(viewer, recording, selectedCreation.candidate, uvmStreams, transactionQuery);
+          await browseNativeTransaction(viewer, recordingForEvent(selectedCreation.candidate),
+            selectedCreation.candidate, uvmStreams, transactionQuery);
         return;
       }
       if (event.nativeTransaction) {
-        await browseNativeTransaction(viewer, recording, event, uvmStreams, transactionQuery);
+        await browseNativeTransaction(viewer, selectedRecording, event, uvmStreams, transactionQuery);
         return;
       }
       if (event.uvmFactorySnapshot) {
