@@ -28,11 +28,12 @@ import {
 import {
   activeUvmObjections, hasOrderedUvmObjectionLifecycle, uvmComponentCreationStream, uvmComponentObjectIdStream,
   compareUvmSequences, preferredRecordedUvmFactoryOverride, recordedUvmClassSourceLocations,
-  recordedUvmFactoryRelation, recordedUvmFactoryResolution, recordedUvmFactoryTypeOrigin, recordedUvmSequenceRows, relatedRecordedUvmFactory, uvmHistoryStream,
+  recordedUvmFactoryRelation, recordedUvmFactoryResolution, recordedUvmFactorySourceOrigin, recordedUvmFactoryTypeOrigin, recordedUvmSequenceRows, relatedRecordedUvmFactory, uvmHistoryStream,
   uvmSequenceSortColumns, type RecordedUvmCompilationUnit,
   uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
 } from "./verification-uvm-history";
 import { recordedUvmObjectMembers } from "./verification-uvm-wave";
+import { readUvmFactoryCreations } from "./uvm-factory-creation-recording";
 import { liveDebugType } from "./live-debug";
 import { diagnoseRegressionFailure, diagnoseRegressionGroup, failureTime, indexVerificationRegressionGroup, resolveRegressionSource, summarizeVerificationRegression, triageVerificationRegression, type Group } from "./verification-regression";
 import {
@@ -445,6 +446,18 @@ export function registerWaveCommands(
       const body = history.find(row => row.phase === "body");
       if (body) bodyThreads.set(event, body.thread);
     }
+    const factoryOrigins = new Map<string, "library" | "user">();
+    if (title.toLowerCase().includes("factory")) {
+      const archive = resolve(dirname(recordingFile), "creations.uvm-factory.json");
+      const history = await readUvmFactoryCreations(archive, AbortSignal.timeout(30000)).catch(() => undefined);
+      for (const event of history?.events ?? []) {
+        const source = event.callSite?.file ?? event.source.file;
+        const origin = recordedUvmFactorySourceOrigin(source);
+        const previous = factoryOrigins.get(event.type);
+        factoryOrigins.set(event.type, previous === "user" || origin === "user" ? "user" : "library");
+      }
+    }
+    const factoryTypeOrigin = (type: string) => factoryOrigins.get(type) ?? recordedUvmFactoryTypeOrigin(type);
     let order: ReturnType<typeof compareUvmSequences> | undefined;
     let sortedBy = "";
     const factoryView = title.toLowerCase().includes("factory");
@@ -460,7 +473,7 @@ export function registerWaveCommands(
       });
       const registered = snapshot.namedTypes.map((type, index) => synthetic(type, index + 1, {
         Action: "REGISTERED", "Original Type": type, "Override Type": "", Instance: "",
-        "Type Origin": recordedUvmFactoryTypeOrigin(type),
+        "Type Origin": factoryTypeOrigin(type),
       }));
       const overrides = snapshot.overrides.map((override, index) => synthetic(override.overrideType, index + 1 + registered.length, {
         Action: "REGISTERED OVERRIDE", "Original Type": override.originalType,

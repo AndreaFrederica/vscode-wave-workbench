@@ -11782,6 +11782,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 合成外部评估导入核对两份哈希，并在修改原始 FSDB 后拒绝重开。TypeScript 类型检查、构建和 Assertion 定向测试通过。
 - [ ] **剩余范围。** 缺少原生日志或旧版 manifest 时仍只能使用已有路径、时间和录波身份证据。
 
+### 长期对齐批次 1413
+
+- [x] **Factory 来源归档绑定。** Factory View 在同目录存在 `creations.uvm-factory.json` 时读取创建调用点，将 `callSite` 或返回源码路径映射为 library/user 来源。归档缺失时继续使用标准库前缀回退，已保存的源码指纹仍由原有历史读取器校验。
+- [x] **验证。** 标准 UVM 源路径和测试台源码路径的来源判定通过定向测试。TypeScript 类型检查和构建通过。
+- [ ] **剩余范围。** Factory 快照本身没有来源字段，归档缺失或调用点不可读时仍无法实现原生 Verdi 的完整 User Types 分类。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

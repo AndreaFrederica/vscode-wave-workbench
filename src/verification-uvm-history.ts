@@ -879,6 +879,10 @@ export function recordedUvmFactoryTypeOrigin(type: string): "library" | "user" {
   return /^(?:uvm|ovm|vmm)_/i.test(type) ? "library" : "user";
 }
 
+export function recordedUvmFactorySourceOrigin(source: string): "library" | "user" {
+  return /[\\/]((?:uvm|ovm|vmm)(?:[-_]\d[^\\/]*)?)[\\/]/i.test(source) ? "library" : "user";
+}
+
 export function recordedUvmFactory(label: string, attributes: Record<string, unknown>): RecordedUvmFactoryEvent | undefined {
   const action = label.startsWith("SET ") ? "set" : label.startsWith("CREATE ") ? "create" : undefined;
   const { original_type, override_type, instance } = attributes;
