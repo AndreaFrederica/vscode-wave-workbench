@@ -11847,7 +11847,7 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1423
 
 - [x] **Verdi session 元数据。** Workbench 导出的 `.rc` 在 `[pabWin]` 中保存 `waveWorkbenchOverviewMode`，重新导入时恢复 `transaction-start` 或 `interval-occupancy`。普通 Verdi 字段和原有时间、流、过滤、着色内容保持兼容。
-- [x] **验证。** `.rc` 写入、读取和非法模式校验通过，类型检查、构建及 Verdi transaction session 定向测试通过。
+- [x] **验证。** `.rc` 写入、读取和非法模式校验通过，类型检查、构建及 Verdi transaction session 定向测试通过。本机 Verdi T-2022.06-SP2 以 `-rcFile` 直接加载带扩展字段的 session 并正常退出，未报告未知字段错误。
 - [ ] **真实能力限制。** 该字段属于 Workbench 扩展元数据，尚未证明 Verdi T-2022.06-SP2 重存 `.rc` 时会保留它。原版 Verdi 默认概览布局仍需桌面对照。
 
 ### 长期对齐批次 1233
