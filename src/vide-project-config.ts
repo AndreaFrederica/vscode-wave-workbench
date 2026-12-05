@@ -385,7 +385,11 @@ export async function readVcsSourceInventory(
     }
     const command = await addGeneratedInput(path.join(path.dirname(rebuildFile), ".elabcomCmd"));
     gmakeMakefile = generatedGmakeMakefile(command);
-    if (gmakeMakefile) await addGeneratedInput(path.join(path.dirname(rebuildFile), gmakeMakefile));
+    if (gmakeMakefile) {
+      await addGeneratedInput(path.resolve(workingDirectory, gmakeMakefile));
+      if (!inputPaths.has(path.resolve(workingDirectory, gmakeMakefile)))
+        await addGeneratedInput(path.join(path.dirname(rebuildFile), gmakeMakefile));
+    }
     await addGeneratedInput(path.join(workingDirectory, "csrc", "vh", "sc_filelist"));
     await addGeneratedInput(path.join(workingDirectory, "csrc", "Makefile"));
     await addGeneratedInput(path.join(path.dirname(rebuildFile), "scsim.db.dir", "snps_setup.map"));

@@ -143,7 +143,7 @@ test("VCS-MX trace recovery keeps generated VHDL options as build evidence", asy
   await fs.mkdir(path.join(database, "scsim.db.dir"), { recursive: true });
   await fs.writeFile(path.join(database, "vcsmx_rebuild"), "#!/bin/sh -e\nvcs 'TB' '-o' 'simv'\n");
   await fs.writeFile(path.join(database, ".elabcomCmd"), "#!/bin/sh -f\ngmake -f Makefile.VCSMX_FOR_DVE_REBUILD\n");
-  await fs.writeFile(path.join(database, "Makefile.VCSMX_FOR_DVE_REBUILD"), "all:\n\t@true\n");
+  await fs.writeFile(path.join(root, "Makefile.VCSMX_FOR_DVE_REBUILD"), "all:\n\t@true\n");
   await fs.writeFile(path.join(database, "scsim.db.dir", "snps_setup.map"), "work /tmp/work\n");
   await fs.writeFile(path.join(root, "csrc", "Makefile"), "include vh/sc_filelist\n");
   await fs.writeFile(path.join(generated, "sc_filelist"), "vh/scscomm.o\n");
