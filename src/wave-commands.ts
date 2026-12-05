@@ -2953,6 +2953,7 @@ export function registerWaveCommands(
       const sdcLatencyResolution = result.constraints?.clockLatencyResolution ?? [];
       const sdcTransitions = result.constraints?.clockTransitions ?? [];
       const sdcCaseAnalyses = result.constraints?.caseAnalyses ?? [];
+      const sdcLoads = result.constraints?.loadConstraints ?? [];
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
           description:
@@ -3011,6 +3012,12 @@ export function registerWaveCommands(
             detail: sdcCaseAnalyses.map(({ value }) => value).join(" · "),
             caseAnalyses: sdcCaseAnalyses,
           }] : []),
+          ...(sdcLoads.length ? [{
+            label: "SDC load constraints",
+            description: String(sdcLoads.length),
+            detail: sdcLoads.map(({ value, check }) => value + (check ? " " + check : "")).join(" · "),
+            loadConstraints: sdcLoads,
+          }] : []),
           ...(importIssues.length ? [{
             label: "SDC import issues",
             description: String(importIssues.length),
@@ -3063,6 +3070,13 @@ export function registerWaveCommands(
           label: "Case analysis = " + value,
           detail: objects.join(" · "),
         })), { title: "SDC case analysis", matchOnDetail: true });
+        return;
+      }
+      if ("loadConstraints" in option) {
+        await vscode.window.showQuickPick(option.loadConstraints.map(({ value, objects, check, transition, subtractPinLoad }) => ({
+          label: "Load " + value,
+          detail: [objects.join(" · "), check, transition, subtractPinLoad ? "subtract pin load" : undefined].filter(Boolean).join(" · "),
+        })), { title: "SDC load constraints", matchOnDetail: true });
         return;
       }
       if (!("group" in option)) {

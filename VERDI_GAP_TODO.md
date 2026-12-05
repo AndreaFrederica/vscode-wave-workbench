@@ -12120,3 +12120,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 同一门级夹具接受 `set_case_analysis 0 [get_ports sel_i]`，`report_clock -attributes` 正常返回 `sys_a`。证据见 `/tmp/ww-sdc-case-analysis-1460/report.txt` 和 `pt.log`。
 - [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** Case analysis 对门级路径敏化、generated clock 选择和 Verdi 原生静态约束显示仍需继续核查。
+
+### 长期对齐批次 1461
+
+- [x] **Load 约束导入。** `set_load` 支持数值、对象集合、min/max、rise/fall 和 `-subtract_pin_load`，结果进入 `constraints.loadConstraints`。
+- [x] **桌面入口。** Clock Domains 新增 `SDC load constraints` 项，显示数值、对象、检查、边沿和 subtract pin load 选项。
+- [x] **PrimeTime X-2025.06 对照。** 同一门级端口使用 `set_load -max -fall 0.12`，`report_port -verbose` 返回 captured 的 fall load `0.1200`。证据见 `/tmp/ww-sdc-load-1461/report.txt` 和 `pt.log`。
+- [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** Load 叠加优先级、库单元 pin load、generated clock 端点传播和 Verdi 原生 load 数值显示仍需继续核查。

@@ -61,6 +61,13 @@ type CaseAnalysis = {
   value: "0" | "1";
   objects: string[];
 };
+type LoadConstraint = {
+  value: number;
+  objects: string[];
+  check?: "min" | "max";
+  transition?: Transition;
+  subtractPinLoad?: boolean;
+};
 type IoDelay = {
   kind: "input" | "output";
   delay: number;
@@ -238,6 +245,7 @@ export async function readClockSdc(
   const clockUncertainties: ClockUncertainty[] = [];
   const clockTransitions: ClockTransition[] = [];
   const caseAnalyses: CaseAnalysis[] = [];
+  const loadConstraints: LoadConstraint[] = [];
   const ioDelays: IoDelay[] = [];
   const ioDelayResolution: IoDelayResolution[] = [];
   const clockLatencies: ClockLatency[] = [];
@@ -902,6 +910,30 @@ export async function readClockSdc(
           const objectsBound = await objects(selected, command, true);
           if (!objectsBound.length) return "";
           caseAnalyses.push({ value, objects: objectsBound });
+        } else if (command === "set_load") {
+          const options = argumentsFor(args, ["-min", "-max", "-rise", "-fall", "-subtract_pin_load"], []);
+          if (options.positional.length !== 2)
+            throw Error("Expected one load value and one object collection");
+          if (options.has("-min") && options.has("-max"))
+            throw Error("Load cannot be both min and max");
+          if (options.has("-rise") && options.has("-fall"))
+            throw Error("Load cannot be both rise and fall");
+          const selected = selector(options.positional[1], "objects");
+          if (selected.kind === "clocks")
+            throw Error("Load requires design objects");
+          const objectsBound = await objects(selected, command, true);
+          if (!objectsBound.length) return "";
+          loadConstraints.push({
+            value: number(options.positional[0], "load", true),
+            objects: objectsBound,
+            ...(options.has("-min") !== options.has("-max") && {
+              check: options.has("-min") ? "min" : "max",
+            }),
+            ...(options.has("-rise") !== options.has("-fall") && {
+              transition: options.has("-rise") ? "rising" : "falling",
+            }),
+            ...(options.has("-subtract_pin_load") && { subtractPinLoad: true }),
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -1192,6 +1224,7 @@ export async function readClockSdc(
     ...(clockUncertainties.length && { clockUncertainties }),
     ...(clockTransitions.length && { clockTransitions }),
     ...(caseAnalyses.length && { caseAnalyses }),
+    ...(loadConstraints.length && { loadConstraints }),
     ...(ioDelays.length && { ioDelays }),
     ...(ioDelayResolution.length && { ioDelayResolution }),
     ...(clockLatencies.length && { clockLatencies }),
