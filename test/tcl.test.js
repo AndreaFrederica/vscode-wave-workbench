@@ -49,3 +49,35 @@ test("clock SDC parses Tcl variables without exposing waveform or host file comm
   assert.ok(result.issues.some(({ command, reason }) => command === "Tcl" && /invalid command name "source"/.test(reason)));
   assert.ok(result.issues.some(({ command, reason }) => command === "set_false_path" && /Unbound clock selector: missing/.test(reason)));
 });
+
+test("clock SDC expands hierarchical object collections across nested scopes", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-hierarchical-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "create_clock -name data_clock -period 4 [get_nets -hierarchical data]",
+    "set_false_path -through [get_cells -hierarchical u*]",
+  ].join("\n"));
+  const children = {
+    "": [{ fullname: "top", kind: "npiModule" }],
+    top: [
+      { fullname: "top.u0", kind: "npiModule" },
+      { fullname: "top.u1", kind: "npiModule" },
+      { fullname: "top.u1.inner", kind: "npiModule" },
+    ],
+  };
+  const design = {
+    kind: "verilator",
+    async children(fullname = "") { return children[fullname] ?? []; },
+    async resolve(fullname) {
+      if (["top.u0", "top.u1", "top.u1.inner"].includes(fullname))
+        return { fullname, kind: "npiModule" };
+    },
+    async signals(instance) { return instance === "top.u1.inner" ? ["data"] : instance.endsWith("u0") ? ["data"] : []; },
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.clocks[0].targets, ["top.u0.data", "top.u1.inner.data"]);
+  assert.deepEqual(result.falsePaths[0].through[0].values, ["top.u0", "top.u1"]);
+});

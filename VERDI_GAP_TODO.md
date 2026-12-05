@@ -12016,3 +12016,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Override Instance Creation 实测。** 选择 `domain_test → uvm_test_top` 后，下方独立 `Override Instance Creation` 表显示 `domain_test`、`uvm_test_top` 实例行。证据见 `/tmp/ww-verdi-runtime-factory-1446/factory.png` 和 `/tmp/ww-verdi-runtime-factory-1446c/selected.png`。
 - [x] **Workbench 对齐核对。** Workbench 已有注册覆盖到创建记录联动、覆盖类型声明、实例创建详情、物理时间和源码引用入口，可承载该原版交互的离线证据。
 - [ ] **剩余范围。** 原版运行态表格的 Time 列精确格式、右键 Class Browser 操作和多轮 runtime Factory 数据更新仍需继续核对。
+
+### 长期对齐批次 1447
+
+- [x] **SDC 递归集合选择。** `get_cells`、`get_nets` 和 `get_pins` 支持 `-hierarchical`。Workbench 从当前 SDC 作用域遍历 VCS KDB、Verilator 或其他设计会话提供的后代层次，按完整层次模式或叶对象名展开集合，并继续保留未绑定对象诊断。
+- [x] **层次范围一致性。** 递归集合只返回当前 SDC 作用域下的对象。带层次分隔符的模式匹配相对和绝对路径，不带分隔符的模式按叶对象名匹配，避免把父层路径误当作叶实例名。
+- [x] **验证。** 新增嵌套模块 SDC 回归，覆盖递归网表和单元集合。类型检查、构建和 `test/tcl.test.js` 四项均通过。
+- [ ] **剩余范围。** `-filter`、正则集合和物理派生时钟传播仍需结合真实 VCS/Verdi 结果继续核查。

@@ -13,6 +13,7 @@ type Selector =
       kind: "objects" | "pins" | "cells";
       values: string[];
       patterns?: Map<string, ObjectQuery>;
+      hierarchical?: boolean;
     };
 const scopeKinds = ["npiModule", "npiGenScope", "npiInterface"];
 type Clock = {
@@ -236,10 +237,64 @@ export async function readClockSdc(
           patterns.set(pattern, query);
     }
     if (!values.length) throw Error("Empty selector");
-    if (kind !== "clocks") return { kind: kind ?? fallback, values, patterns };
+    if (kind !== "clocks") return {
+      kind: kind ?? fallback,
+      values,
+      patterns,
+      hierarchical: inputs.some((input) => {
+        const collection = collections.get(input);
+        return collection?.kind !== "clocks" && collection?.hierarchical === true;
+      }),
+    };
     return { kind: kind ?? fallback, values };
   }
-  async function expandObjects(value: string, query: ObjectQuery) {
+  async function expandHierarchicalObjects(value: string, query: ObjectQuery) {
+    const pattern = value.replace(/^\//, "").replaceAll("/", ".");
+    const base = scope ?? "";
+    const scopes = await design.children(base, true);
+    const relative = (fullname: string) =>
+      base && fullname.startsWith(base + ".")
+        ? fullname.slice(base.length + 1)
+        : fullname;
+    const candidates = (fullname: string) => {
+      const name = relative(fullname);
+      const leaf = name.split(".").at(-1) ?? name;
+      return pattern.includes(".") ? [name, fullname] : [leaf];
+    };
+    const results: string[] = [];
+    if (query === "get_cells") {
+      for (const item of scopes) {
+        operation.throwIfAborted();
+        if (item.kind === "npiModule" && matches(candidates(item.fullname), [pattern]))
+          results.push(item.fullname);
+      }
+    } else {
+      for (const item of scopes) {
+        operation.throwIfAborted();
+        if (!scopeKinds.includes(item.kind)) continue;
+        if (query === "get_nets") {
+          const signals = await design.signals?.(item.fullname);
+          if (!signals) throw Error("Signal declarations unavailable for pattern: " + value);
+          for (const signal of signals) {
+            const fullname = item.fullname + "." + signal;
+            if (matches(candidates(fullname), [pattern])) results.push(fullname);
+          }
+        } else {
+          const scan = await design.scanPorts?.(item.fullname);
+          if (!scan?.ports || scan.truncated || (design.kind === "kdb" && scan.portsIncomplete))
+            throw Error("Incomplete port declarations for pattern: " + value);
+          for (const port of scan.ports) {
+            if (port.instance !== item.fullname) continue;
+            const fullname = item.fullname + "." + port.signal;
+            if (matches(candidates(fullname), [pattern])) results.push(fullname);
+          }
+        }
+      }
+    }
+    return results;
+  }
+  async function expandObjects(value: string, query: ObjectQuery, hierarchical = false) {
+    if (hierarchical) return expandHierarchicalObjects(value, query);
     const parts = value.replace(/^\//, "").split(/[/.]/);
     if (parts.some((part) => !part))
       throw Error("Invalid design object pattern: " + value);
@@ -331,9 +386,10 @@ export async function readClockSdc(
       (selection.kind === "cells" && !allowCells)
     )
       throw Error("Expected a design object collection");
+    const hierarchical = selection.hierarchical;
     const results = new Set<string>();
     for (const value of selection.values) {
-      if (/[*?]/.test(value)) {
+      if (hierarchical || /[*?]/.test(value)) {
         const query = selection.patterns?.get(value);
         if (!query) {
           issue(
@@ -343,7 +399,7 @@ export async function readClockSdc(
           continue;
         }
         try {
-          const expanded = await expandObjects(value, query);
+          const expanded = await expandObjects(value, query, hierarchical);
           if (!expanded.length)
             issue(command, "Unbound design object pattern: " + value);
           for (const path of expanded) results.add(path);
@@ -395,7 +451,7 @@ export async function readClockSdc(
             "get_cells",
           ].includes(command)
         ) {
-          const options = argumentsFor(args, ["-quiet"], []);
+          const options = argumentsFor(args, ["-quiet", "-hierarchical"], []);
           if (!options.positional.length)
             throw Error("Missing collection pattern");
           const token = "@clock-sdc-" + commands;
@@ -412,6 +468,7 @@ export async function readClockSdc(
                         ? "pins"
                         : "objects",
                   values,
+                  ...(options.has("-hierarchical") && { hierarchical: true }),
                   patterns: new Map(
                     values.map((value) => [value, command as ObjectQuery]),
                   ),
