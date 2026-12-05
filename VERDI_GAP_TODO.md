@@ -12089,3 +12089,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面显示。** `SDC I/O delays` 现在显示每个端点的最终 delay 和应用规则编号，而不是只列出原始声明。
 - [x] **验证。** 六项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1157 项测试、385 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** 多时钟参考之间的 I/O delay 优先级、generated clock 端口传播、Verdi 原生端点延迟显示和真实 timing slack 对照仍需继续核查。
+
+### 长期对齐批次 1457
+
+- [x] **真实 Workbench MCP 对照。** 使用 `/tmp/ww-sdc-gate-pins.SyL48j/vcs` 的 VCS KDB 和波形，Workbench 返回 input delay `1.0 + 0.5 = 1.5`、output delay `1.2`，端口和参考时钟均按门级层次绑定。结果见 `/tmp/ww-sdc-io-delay-1456/workbench.jsonl`。
+- [x] **真实 Verdi 对照。** 同一 KDB 通过 `schExtractClockDomain` 导入含 I/O delay 的 SDC，返回 `import=1`、`extract=1`、`report=1`。Verdi 短报表仍只列两个 User Specified 时钟域和寄存器，未输出 I/O delay 数值。证据见 `/tmp/ww-sdc-io-delay-1456/verdi.log` 和 `verdi/io-clock-summary.txt`。
+- [x] **PrimeTime 对照。** `report_port -verbose` 对同一门级设计返回 input delay 四项 `0.50/0.50/1.00/1.00`，output delay 四项 `1.20`。证据见 `/tmp/ww-sdc-io-delay-1456/ports.txt`。
+- [x] **验证。** 六项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1157 项测试、385 项通过、0 项失败、772 项跳过。
+- [ ] **真实能力限制。** Verdi T-2022.06-SP2 nAnalyzer 短报表没有端点 I/O delay 数值和 timing slack 字段。多时钟参考优先级、generated clock 端口传播和 slack 仍需 PrimeTime 逐路径核查。
