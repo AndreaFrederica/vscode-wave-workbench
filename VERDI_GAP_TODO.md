@@ -12007,4 +12007,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **runtime Factory View 边界。** 使用真实 VCS `simv` 通过 Verdi `-simBin -simType VCS -uvmDebug -i` 启动。仿真尚未执行时打开 Factory View，Verdi 弹出 `No recorder was dumped into Fsdb in interactive mode yet. Please run "0" at SimCmd`。证据见 `/tmp/ww-verdi-runtime-factory-1445/select.png`。
 - [x] **初始化行为。** 在 Verdi Console 执行 `run 0` 后，Console 显示创建并 flush `inter.fsdb`，Factory View 可继续保持打开。当前夹具未能在该自动化会话中推进到包含 UVM 创建记录的运行时停点，未把空窗格当作完整数据结果。证据见 `/tmp/ww-verdi-runtime-factory-1445c/run.png` 和 `/tmp/ww-verdi-runtime-factory-1445e/run5.png`。
 - [x] **Workbench 影响。** Workbench 离线 Factory 合并依赖已封存 FSDB 和 UVM 归档，运行态 Verdi 的 recorder 初始化要求已记录为明确能力边界。
+- [x] **原生运行入口核对。** Verdi 菜单 `Simulation → Invoke Simulator` 和快捷键 `Ctrl+Shift+R` 可见，配置中的 `InvokeCommand` 为 `elaborate; run until 0; fsdbInteractive`。本机启动后触发该入口未产生可核对的 UVM 创建停点，Console 仍只有加载 KDB 信息。
 - [ ] **剩余范围。** 需要可控的 VCS UCLI/SimCmd 运行脚本在 Verdi runtime session 中推进到 UVM 创建后停点，才能核对原版 Factory View 的实时创建行、Time 列和跨轮次更新。
