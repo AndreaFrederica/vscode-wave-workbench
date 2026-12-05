@@ -15,6 +15,7 @@ type Selector =
       patterns?: Map<string, ObjectQuery>;
       filters?: Map<string, string>;
       hierarchical?: boolean;
+      regexp?: boolean;
     };
 const scopeKinds = ["npiModule", "npiGenScope", "npiInterface"];
 type Clock = {
@@ -251,13 +252,22 @@ export async function readClockSdc(
         const collection = collections.get(input);
         return collection?.kind !== "clocks" && collection?.hierarchical === true;
       }),
+      regexp: inputs.some((input) => {
+        const collection = collections.get(input);
+        return collection?.kind !== "clocks" && collection?.regexp === true;
+      }),
     };
     return { kind: kind ?? fallback, values };
   }
-  async function expandHierarchicalObjects(value: string, query: ObjectQuery) {
+  async function expandHierarchicalObjects(
+    value: string,
+    query: ObjectQuery,
+    regexp = false,
+    recursive = true,
+  ) {
     const pattern = value.replace(/^\//, "").replaceAll("/", ".");
     const base = scope ?? "";
-    const scopes = await design.children(base, true);
+    const scopes = await design.children(base, recursive);
     const relative = (fullname: string) =>
       base && fullname.startsWith(base + ".")
         ? fullname.slice(base.length + 1)
@@ -265,13 +275,15 @@ export async function readClockSdc(
     const candidates = (fullname: string) => {
       const name = relative(fullname);
       const leaf = name.split(".").at(-1) ?? name;
-      return pattern.includes(".") ? [name, fullname] : [leaf];
+      return regexp ? [name, leaf, fullname] : pattern.includes(".") ? [name, fullname] : [leaf];
     };
+    const matchesObject = (names: string[]) =>
+      regexp ? names.some((name) => new RegExp(pattern).test(name)) : matches(names, [pattern]);
     const results: string[] = [];
     if (query === "get_cells") {
       for (const item of scopes) {
         operation.throwIfAborted();
-        if (item.kind === "npiModule" && matches(candidates(item.fullname), [pattern]))
+        if (item.kind === "npiModule" && matchesObject(candidates(item.fullname)))
           results.push(item.fullname);
       }
     } else {
@@ -283,7 +295,7 @@ export async function readClockSdc(
           if (!signals) throw Error("Signal declarations unavailable for pattern: " + value);
           for (const signal of signals) {
             const fullname = item.fullname + "." + signal;
-            if (matches(candidates(fullname), [pattern])) results.push(fullname);
+            if (matchesObject(candidates(fullname))) results.push(fullname);
           }
         } else {
           const scan = await design.scanPorts?.(item.fullname);
@@ -292,12 +304,15 @@ export async function readClockSdc(
           for (const port of scan.ports) {
             if (port.instance !== item.fullname) continue;
             const fullname = item.fullname + "." + port.signal;
-            if (matches(candidates(fullname), [pattern])) results.push(fullname);
+            if (matchesObject(candidates(fullname))) results.push(fullname);
           }
         }
       }
     }
     return results;
+  }
+  async function expandRegexpObjects(value: string, query: ObjectQuery, hierarchical: boolean) {
+    return expandHierarchicalObjects(value, query, true, hierarchical);
   }
   async function expandObjects(value: string, query: ObjectQuery, hierarchical = false) {
     if (hierarchical) return expandHierarchicalObjects(value, query);
@@ -431,9 +446,10 @@ export async function readClockSdc(
     )
       throw Error("Expected a design object collection");
     const hierarchical = selection.hierarchical;
+    const regexp = selection.regexp;
     const results = new Set<string>();
     for (const value of selection.values) {
-      if (hierarchical || /[*?]/.test(value)) {
+      if (hierarchical || regexp || /[*?]/.test(value)) {
         const query = selection.patterns?.get(value);
         const filter = selection.filters?.get(value);
         if (!query) {
@@ -444,7 +460,9 @@ export async function readClockSdc(
           continue;
         }
         try {
-          const expanded = await expandObjects(value, query, hierarchical);
+          const expanded = regexp
+            ? await expandRegexpObjects(value, query, hierarchical)
+            : await expandObjects(value, query, hierarchical);
           if (!expanded.length)
             issue(command, "Unbound design object pattern: " + value);
           for (const path of expanded)
@@ -498,7 +516,7 @@ export async function readClockSdc(
             "get_cells",
           ].includes(command)
         ) {
-          const options = argumentsFor(args, ["-quiet", "-hierarchical"], ["-filter"]);
+          const options = argumentsFor(args, ["-quiet", "-hierarchical", "-regexp"], ["-filter"]);
           if (!options.positional.length)
             throw Error("Missing collection pattern");
           const token = "@clock-sdc-" + commands;
@@ -516,6 +534,7 @@ export async function readClockSdc(
                         : "objects",
                   values,
                   ...(options.has("-hierarchical") && { hierarchical: true }),
+                  ...(options.has("-regexp") && { regexp: true }),
                   ...(options.one("-filter") && {
                     filters: new Map(values.map((value) => [value, options.one("-filter")!.value])),
                   }),

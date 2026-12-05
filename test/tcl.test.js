@@ -58,6 +58,8 @@ test("clock SDC expands hierarchical object collections across nested scopes", a
   fs.writeFileSync(filename, [
     "create_clock -name data_clock -period 4 [get_nets -hierarchical data]",
     "set_false_path -through [get_cells -hierarchical * -filter {ref_name == leaf}]",
+    "create_clock -name regex_clock -period 4 [get_nets -hierarchical -regexp {^u[01]\\.data$}]",
+    "set_false_path -through [get_cells -regexp {^u[01]$}]",
   ].join("\n"));
   const children = {
     "": [{ fullname: "top", kind: "npiModule" }],
@@ -69,15 +71,20 @@ test("clock SDC expands hierarchical object collections across nested scopes", a
   };
   const design = {
     kind: "verilator",
-    async children(fullname = "") { return children[fullname] ?? []; },
+    async children(fullname = "", all = false) {
+      const values = children[fullname] ?? [];
+      return all || fullname !== "top" ? values : values.slice(0, 2);
+    },
     async resolve(fullname) {
       if (["top.u0", "top.u1", "top.u1.inner"].includes(fullname))
         return { fullname, kind: "npiModule", module: fullname.endsWith("inner") ? "other" : "leaf" };
     },
-    async signals(instance) { return instance === "top.u1.inner" ? ["data"] : instance.endsWith("u0") ? ["data"] : []; },
+    async signals(instance) { return ["top.u0", "top.u1", "top.u1.inner"].includes(instance) ? ["data"] : []; },
   };
   const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
   assert.deepEqual(result.issues, []);
-  assert.deepEqual(result.clocks[0].targets, ["top.u0.data", "top.u1.inner.data"]);
+  assert.deepEqual(result.clocks[0].targets, ["top.u1.inner.data"]);
   assert.deepEqual(result.falsePaths[0].through[0].values, ["top.u0", "top.u1"]);
+  assert.deepEqual(result.clocks[1].targets, ["top.u0.data", "top.u1.data"]);
+  assert.deepEqual(result.falsePaths[1].through[0].values, ["top.u0", "top.u1"]);
 });
