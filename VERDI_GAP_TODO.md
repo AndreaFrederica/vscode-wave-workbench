@@ -11881,6 +11881,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实 VCS-MX/Verdi 验收。** 使用 `/tmp/ww-ncompare-vhdl-1295.xLeNsi/changed/logic.fsdb`、对应 VCS KDB 和 Verdi T-2022.06-SP2，`changeOrder` 1–4 分别返回 `X`、`-`、`X`、`-`。四次原版 `srcActiveTrace` 都返回 `leaf.vhd:20`，Behavior Trace 都标记 `multipleChanges`。证据见 `/tmp/ww-vhdl-active-1428/summary.json`、`changeorder.json` 和 `verdi.log`。
 - [ ] **原版能力限制。** Verdi T-2022.06-SP2 的 `srcActiveTrace` 只接受物理 tick，不能按 delta ordinal 选择源。Workbench 返回的值已按 `changeOrder` 选择，源位置仍是该物理 tick 的原版活动源，逐 delta 源归因和完整因果图仍待原版接口证据。
 
+### 长期对齐批次 1429
+
+- [x] **Behavior Trace 边界标记可见化。** VHDL 源追踪选择器现在保留 Verdi 导出的 `multipleChanges`、`notRecorded`、`outsideRecording` 和 `timeUnitMismatch` 标记，并在每条入口中显示对应状态和 tick。此前选择器只列出 `verified` 标记，原版已导出的边界证据会被隐藏。
+- [x] **验证。** 类型检查和构建通过，既有 VHDL Behavior Trace 解析、活动源和桌面源选择回归保持通过。真实 `/tmp/ww-vhdl-active-1428/summary.json` 中的同 tick `multipleChanges` 标记现在可进入选择器数据路径。
+- [ ] **剩余范围。** 这些状态仍不能提供逐 delta 源位置，源跳转继续使用物理 tick 和 Verdi 原生静态位置。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

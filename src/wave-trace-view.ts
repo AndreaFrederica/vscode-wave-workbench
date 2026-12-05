@@ -842,13 +842,20 @@ export function createWaveTraceView(
           const { signal } = row;
           if (!signal) return [];
           const description = { fanin: "Active fan-in", control: "Control", data: "Data path", activeValue: "Active value" }[group];
-          const markers = row.markers?.flatMap(marker => marker.status === "verified" ? [{
+          const status = {
+            verified: "verified",
+            multipleChanges: "multiple same-tick changes",
+            notRecorded: "not recorded",
+            outsideRecording: "outside recording",
+            timeUnitMismatch: "time-unit mismatch",
+          } as const;
+          const markers = row.markers?.map(marker => ({
             label: signal,
-            description: description + " · Verdi marker",
-            detail: "Tick " + marker.tick + " · value " + marker.value,
+            description: description + " · Verdi marker · " + (status[marker.status ?? "verified"] ?? "unknown"),
+            detail: "Tick " + marker.tick + (marker.value === undefined ? "" : " · value " + marker.value),
             signal,
             tick: marker.tick,
-          }] : []) ?? [];
+          })) ?? [];
           if (signal === staticTrace.signal) return markers;
           return [...markers, {
             label: signal,
