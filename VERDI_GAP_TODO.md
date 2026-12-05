@@ -11887,6 +11887,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 类型检查和构建通过，既有 VHDL Behavior Trace 解析、活动源和桌面源选择回归保持通过。真实 `/tmp/ww-vhdl-active-1428/summary.json` 中的同 tick `multipleChanges` 标记现在可进入选择器数据路径。
 - [ ] **剩余范围。** 这些状态仍不能提供逐 delta 源位置，源跳转继续使用物理 tick 和 Verdi 原生静态位置。
 
+### 长期对齐批次 1430
+
+- [x] **事务概览桌面持久化。** 在真实 VNC/Xvfb VS Code 会话中加载含 `$trans_root.source` 原生轨道和虚拟流的 FSDB 工程，时间轴初始显示 `Overview: transaction start`，切换后显示 `Overview: interval occupancy`。
+- [x] **关闭重开验收。** 通过 Workbench 命令保存 `.waveproj` 后检查 `transactionTrackLayouts[0].overviewMode` 为 `interval-occupancy`，关闭编辑器并重新打开同一工程后桌面按钮仍恢复 `Overview: interval occupancy`。VS Code、Verdi SDK 后端和扩展测试脚本均正常退出。证据见 `/tmp/ww-overview-desktop-1429/desktop.json` 和 `desktop.log`。
+- [ ] **剩余范围。** Verdi 原生 `.rc` 重存会丢弃 Workbench 扩展字段，跨原生 Verdi session 仍需按默认 `transaction-start` 处理并提示重新选择区间占用模式。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
