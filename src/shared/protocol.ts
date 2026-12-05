@@ -402,6 +402,7 @@ export interface BackendProtocol {
       idBatchApplied?: boolean;
       transactionDetailsComplete?: boolean;
       overview?: number[] | null;
+      overviewSemantics?: "transaction-start";
       offset?: number | null;
       orderKeys?: [id: string, value: [format: string, value: string] | null][] | null;
     };

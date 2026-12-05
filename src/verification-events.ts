@@ -978,6 +978,7 @@ async function readFsdbVerification(
     transactionStreams: transactions?.streams ?? [],
     ...(transactions?.relationNames && { transactionRelationNames: transactions.relationNames }),
     ...(transactions?.overview && { transactionOverview: transactions.overview }),
+    ...(transactions?.overview && { transactionOverviewSemantics: transactions.overviewSemantics ?? "transaction-start" as const }),
     ...(typeof transactions?.offset === "number" && { transactionOffset: transactions.offset }),
     ...(transactions?.orderKeys && { transactionOrderKeys: transactions.orderKeys }),
     coverage: {

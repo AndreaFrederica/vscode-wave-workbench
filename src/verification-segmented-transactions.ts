@@ -31,6 +31,7 @@ export async function readSegmentedTransactions(
     result.relationNames = [...new Set(segments.flatMap(segment => segment.catalog.relationNames ?? []))].sort();
     return result;
   }
+  if (query.overviewBins !== undefined) result.overviewSemantics = "transaction-start";
 
   const lookups = query.ids ?? (query.id === undefined ? undefined : [query.id]);
   const bySegment = new Map<number, string[]>();

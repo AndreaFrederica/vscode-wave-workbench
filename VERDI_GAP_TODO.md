@@ -11788,6 +11788,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 标准 UVM 源路径和测试台源码路径的来源判定通过定向测试。TypeScript 类型检查和构建通过。
 - [ ] **剩余范围。** Factory 快照本身没有来源字段，归档缺失或调用点不可读时仍无法实现原生 Verdi 的完整 User Types 分类。
 
+### 长期对齐批次 1414
+
+- [x] **事务概览语义显式化。** FSDB 事务概览结果新增 `overviewSemantics: "transaction-start"`。SDK、独立后端和分段读取统一标注当前概览按 `begin_time` 起点计数，MCP 结果同步暴露该字段。
+- [x] **验证。** 协议类型、独立 Rust 输出、分段合并和 TypeScript 构建通过，既有事务回归保持通过。
+- [ ] **剩余范围。** 本机 Verdi SDK 接口和手册核对尚未发现区间占用密度查询，重叠事务占用仍需专门原版 API 证据。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
