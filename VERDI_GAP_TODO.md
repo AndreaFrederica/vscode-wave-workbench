@@ -12059,3 +12059,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **对象绑定和桌面入口。** 端口集合复用普通、递归、过滤和正则展开，Clock Domains 新增 `SDC I/O delays` 项，显示方向、端口、参考时钟和限定条件。
 - [x] **验证。** 新增 input/output delay 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** 多条 I/O delay 的叠加优先级、set_clock_latency、真实 Verdi/STA 的端点延迟和 slack 对照仍需继续核查。
+
+### 长期对齐批次 1453
+
+- [x] **时钟延迟导入。** `set_clock_latency` 现在保留延迟数值、时钟集合、source、early/late、min/max 和 rise/fall 限定，并对矛盾选项和未绑定时钟生成诊断。
+- [x] **桌面入口。** Clock Domains 新增 `SDC clock latencies` 项，显示 source/clock、数值、时钟、检查和边沿限定。
+- [x] **验证。** 新增 source、late、rise 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** 多条时钟延迟的优先级、generated clock 传播组合、真实 Verdi/STA 延迟和 slack 对照仍需继续核查。

@@ -62,6 +62,14 @@ type IoDelay = {
   clockFall?: boolean;
   addDelay?: boolean;
 };
+type ClockLatency = {
+  delay: number;
+  clocks: string[];
+  source?: boolean;
+  check?: "min" | "max";
+  transition?: Transition;
+  earlyLate?: "early" | "late";
+};
 type Transition = "rising" | "falling";
 type PathSelector = Selector & { edge?: Transition };
 type FalsePath = {
@@ -207,6 +215,7 @@ export async function readClockSdc(
   const networkRules: NetworkRule[] = [];
   const clockUncertainties: ClockUncertainty[] = [];
   const ioDelays: IoDelay[] = [];
+  const clockLatencies: ClockLatency[] = [];
   const pathChanges: PathChange[] = [];
   const issues: { command: string; reason: string }[] = [];
   const issue = (command: string, reason: string) => {
@@ -806,6 +815,37 @@ export async function readClockSdc(
             ...(options.has("-clock_fall") && { clockFall: true }),
             ...(options.has("-add_delay") && { addDelay: true }),
           });
+        } else if (command === "set_clock_latency") {
+          const options = argumentsFor(
+            args,
+            ["-source", "-early", "-late", "-min", "-max", "-rise", "-fall"],
+            [],
+          );
+          if (options.positional.length !== 2)
+            throw Error("Expected one latency value and one clock collection");
+          if (options.has("-early") && options.has("-late"))
+            throw Error("Clock latency cannot be both early and late");
+          if (options.has("-min") && options.has("-max"))
+            throw Error("Clock latency cannot be both min and max");
+          if (options.has("-rise") && options.has("-fall"))
+            throw Error("Clock latency cannot be both rise and fall");
+          const selected = selector(options.positional[1], "clocks");
+          if (selected.kind !== "clocks")
+            throw Error("Clock latency requires a clock collection");
+          clockLatencies.push({
+            delay: number(options.positional[0], "clock latency", true),
+            clocks: selected.values,
+            ...(options.has("-source") && { source: true }),
+            ...(options.has("-min") !== options.has("-max") && {
+              check: options.has("-min") ? "min" : "max",
+            }),
+            ...(options.has("-rise") !== options.has("-fall") && {
+              transition: options.has("-rise") ? "rising" : "falling",
+            }),
+            ...(options.has("-early") !== options.has("-late") && {
+              earlyLate: options.has("-early") ? "early" : "late",
+            }),
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -985,6 +1025,10 @@ export async function readClockSdc(
       for (const pattern of patterns)
         if (!matches(knownClocks, [pattern]))
           issue("set_clock_groups", "Unbound clock selector: " + pattern);
+  for (const latency of clockLatencies)
+    for (const pattern of latency.clocks)
+      if (!matches(knownClocks, [pattern]))
+        issue("set_clock_latency", "Unbound clock selector: " + pattern);
   function checkClockSelectors(rule: FalsePath, command: string) {
     for (const selection of [rule.from, rule.to])
       if (selection?.kind === "clocks")
@@ -1040,6 +1084,7 @@ export async function readClockSdc(
     ...(networkRules.length && { networkRules }),
     ...(clockUncertainties.length && { clockUncertainties }),
     ...(ioDelays.length && { ioDelays }),
+    ...(clockLatencies.length && { clockLatencies }),
     issues,
   };
 }
