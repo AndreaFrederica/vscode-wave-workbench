@@ -11940,3 +11940,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Workbench 入口对齐。** Factory View 的创建筛选器改名为 `Show override instance creations`，Factory 事务详情将 `Override Instance` 和物理 `Time` 显式加入属性，关联浏览标题改为 `Override instance creations`。具备 VCS 调用栈时，详情还提供 `Show Reference of Override Setup` 或 `Show Reference of Instance Creation`。原有类型、实例、优先级推断和波形定位继续沿用录波证据。
 - [x] **验证。** TypeScript 类型检查通过。真实原版桌面截图和启动日志保存在 `/tmp/ww-verdi-factory-live3`，离线 Workbench 逻辑沿用已有 Factory FSDB 和 UVM 归档夹具。
 - [ ] **剩余范围。** Workbench 仍使用可筛选的记录列表承载两个原版表格，注册类型树的原生展开箭头、类浏览器来源文件和多条同优先级覆盖的原版 tie-break 仍需继续对照。
+
+### 长期对齐批次 1436
+
+- [x] **注册类型动作对齐。** 选择日志或 FSDB Factory View 的注册类型、注册覆盖后，Workbench 现在先提供原始类型声明、覆盖类型声明和 `Override Instance Creation` 三项动作。没有匹配创建记录时，类型源码仍可直接打开。
+- [x] **源码定位复用。** 类型声明动作复用已验证的 VCS 清单、录波构建指纹、include 解析和 `recordedUvmClassSourceLocations`，选择创建记录后继续进入事务详情和波形定位。
+- [x] **验证。** TypeScript 类型检查和构建通过，相关 Factory 解析与 UVM 源码定位回归保持通过。
+- [ ] **剩余范围。** 原版 Class Browser 的独立树窗格、Factory View 的原生节点展开状态和复杂优先级 tie-break 仍需继续对照。

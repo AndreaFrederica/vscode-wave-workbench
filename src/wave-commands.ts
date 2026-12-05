@@ -4985,6 +4985,20 @@ export function registerWaveCommands(
           };
           return recordedUvmFactoryRelation(set, candidate)?.scope !== "unsupported";
         });
+        const classChoices = [
+          { label: "Show Original Type declaration", description: String(originalType), className: String(originalType) },
+          ...(registryAction === "REGISTERED OVERRIDE" && overrideType ?
+            [{ label: "Show Override Type declaration", description: String(overrideType), className: String(overrideType) }] : []),
+        ];
+        const selected = await vscode.window.showQuickPick([
+          ...classChoices,
+          { label: "Override Instance Creation", description: candidates.length + " matching recorded creations", creation: true },
+        ], { title: "Factory type actions", matchOnDescription: true });
+        if (!selected || viewer.disposed) return;
+        if ("className" in selected) {
+          await openRecordedClass(viewer, recording.filename, event, { className: selected.className }, uvmStreams);
+          return;
+        }
         if (!candidates.length) {
           void vscode.window.showInformationMessage("No recorded factory creations match this registry entry.");
           return;
