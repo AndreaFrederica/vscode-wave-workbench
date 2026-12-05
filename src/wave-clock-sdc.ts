@@ -13,6 +13,7 @@ type Selector =
       kind: "objects" | "pins" | "cells";
       values: string[];
       patterns?: Map<string, ObjectQuery>;
+      filters?: Map<string, string>;
       hierarchical?: boolean;
     };
 const scopeKinds = ["npiModule", "npiGenScope", "npiInterface"];
@@ -224,6 +225,7 @@ export async function readClockSdc(
     const inputs = names(node);
     const values: string[] = [];
     const patterns = new Map<string, ObjectQuery>();
+    const filters = new Map<string, string>();
     let kind: Selector["kind"] | undefined;
     for (const input of inputs) {
       const collection = collections.get(input);
@@ -235,12 +237,16 @@ export async function readClockSdc(
       if (collection && collection.kind !== "clocks")
         for (const [pattern, query] of collection.patterns ?? [])
           patterns.set(pattern, query);
+      if (collection && collection.kind !== "clocks")
+        for (const [pattern, filter] of collection.filters ?? [])
+          filters.set(pattern, filter);
     }
     if (!values.length) throw Error("Empty selector");
     if (kind !== "clocks") return {
       kind: kind ?? fallback,
       values,
       patterns,
+      filters,
       hierarchical: inputs.some((input) => {
         const collection = collections.get(input);
         return collection?.kind !== "clocks" && collection?.hierarchical === true;
@@ -376,6 +382,44 @@ export async function readClockSdc(
     }
     return results;
   }
+  async function matchesFilter(path: string, expression: string) {
+    const split = (text: string, operator: string) =>
+      text.split(new RegExp("\\s+" + operator + "\\s+"));
+    const evaluate = async (text: string): Promise<boolean> => {
+      const clause = text.trim().replace(/^\((.*)\)$/, "$1");
+      const any = split(clause, "\\|\\|");
+      if (any.length > 1) return (await Promise.all(any.map(evaluate))).some(Boolean);
+      const all = split(clause, "&&");
+      if (all.length > 1) return (await Promise.all(all.map(evaluate))).every(Boolean);
+      if (clause.startsWith("!")) return !(await evaluate(clause.slice(1)));
+      const comparison = clause.match(/^([A-Za-z_][A-Za-z0-9_.]*)\s*(==|!=|=~|!~)\s*(.*)$/);
+      if (!comparison) throw Error("Unsupported collection filter: " + expression);
+      const [, attribute, operator, rawExpected] = comparison;
+      const expected = rawExpected.trim().replace(/^(?:\"(.*)\"|'(.*)'|\{(.*)\})$/, "$1$2$3");
+      const record = await design.resolve(path).catch((error) => {
+        if (!isMissingKdbDeclaration(error)) throw error;
+        return undefined;
+      });
+      const name = path.split(".").at(-1) ?? path;
+      const actual = attribute === "full_name" || attribute === "fullname"
+        ? path
+        : attribute === "name"
+          ? name
+          : attribute === "ref_name" || attribute === "reference_name" || attribute === "module"
+            ? record?.module
+            : attribute === "object_class"
+              ? record?.kind
+              : attribute === "is_hierarchical"
+                ? String(record ? scopeKinds.includes(record.kind) : false)
+                : undefined;
+      if (actual === undefined) return false;
+      if (operator === "==") return actual === expected;
+      if (operator === "!=") return actual !== expected;
+      const matched = matches([actual], [expected]);
+      return operator === "=~" ? matched : !matched;
+    };
+    return evaluate(expression);
+  }
   async function objects(
     selection: Selector,
     command: string,
@@ -391,6 +435,7 @@ export async function readClockSdc(
     for (const value of selection.values) {
       if (hierarchical || /[*?]/.test(value)) {
         const query = selection.patterns?.get(value);
+        const filter = selection.filters?.get(value);
         if (!query) {
           issue(
             command,
@@ -402,7 +447,8 @@ export async function readClockSdc(
           const expanded = await expandObjects(value, query, hierarchical);
           if (!expanded.length)
             issue(command, "Unbound design object pattern: " + value);
-          for (const path of expanded) results.add(path);
+          for (const path of expanded)
+            if (!filter || await matchesFilter(path, filter)) results.add(path);
         } catch (error) {
           operation.throwIfAborted();
           issue(
@@ -413,8 +459,9 @@ export async function readClockSdc(
         continue;
       }
       const path = await resolveObject(value, selection.kind === "cells");
-      if (path) results.add(path);
-      else issue(command, "Unbound design object: " + value);
+      const filter = selection.filters?.get(value);
+      if (!path) issue(command, "Unbound design object: " + value);
+      else if (!filter || await matchesFilter(path, filter)) results.add(path);
     }
     return [...results];
   }
@@ -451,7 +498,7 @@ export async function readClockSdc(
             "get_cells",
           ].includes(command)
         ) {
-          const options = argumentsFor(args, ["-quiet", "-hierarchical"], []);
+          const options = argumentsFor(args, ["-quiet", "-hierarchical"], ["-filter"]);
           if (!options.positional.length)
             throw Error("Missing collection pattern");
           const token = "@clock-sdc-" + commands;
@@ -469,6 +516,9 @@ export async function readClockSdc(
                         : "objects",
                   values,
                   ...(options.has("-hierarchical") && { hierarchical: true }),
+                  ...(options.one("-filter") && {
+                    filters: new Map(values.map((value) => [value, options.one("-filter")!.value])),
+                  }),
                   patterns: new Map(
                     values.map((value) => [value, command as ObjectQuery]),
                   ),

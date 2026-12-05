@@ -57,7 +57,7 @@ test("clock SDC expands hierarchical object collections across nested scopes", a
   const filename = path.join(directory, "constraints.sdc");
   fs.writeFileSync(filename, [
     "create_clock -name data_clock -period 4 [get_nets -hierarchical data]",
-    "set_false_path -through [get_cells -hierarchical u*]",
+    "set_false_path -through [get_cells -hierarchical * -filter {ref_name == leaf}]",
   ].join("\n"));
   const children = {
     "": [{ fullname: "top", kind: "npiModule" }],
@@ -72,7 +72,7 @@ test("clock SDC expands hierarchical object collections across nested scopes", a
     async children(fullname = "") { return children[fullname] ?? []; },
     async resolve(fullname) {
       if (["top.u0", "top.u1", "top.u1.inner"].includes(fullname))
-        return { fullname, kind: "npiModule" };
+        return { fullname, kind: "npiModule", module: fullname.endsWith("inner") ? "other" : "leaf" };
     },
     async signals(instance) { return instance === "top.u1.inner" ? ["data"] : instance.endsWith("u0") ? ["data"] : []; },
   };
