@@ -11907,6 +11907,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **集中回归。** 类型检查、构建和完整 Node 回归通过。Node 共 1154 项，382 项通过，0 项失败，772 项按夹具条件跳过。
 - [ ] **剩余范围。** 本批桌面 fixture 是已完成录波的重复读取，尚未在 VCS 交互仿真仍写入 FSDB 的过程中核对增量记录和未结束事务的自动刷新时序。
 
+### 长期对齐批次 1433
+
+- [x] **VCS 交互录波能力核查。** 新建 VCS T-2022.06-SP2 事务夹具，使用 `+fsdb+transaction`、`$fsdbDumpflush` 和 UCLI 在 1 ns 停止。此时 FSDB 文件已存在但目录头仍未封存。
+- [x] **读者边界实测。** 同一停止点调用 Verdi SDK 后端查询 `$trans_root.tb.bus` 返回 `FSDB transaction stream not found`，独立 Rust 后端返回 `FSDB window count exceeds budget`。继续仿真至结束后，Verdi SDK 读取同一 FSDB 得到 `First`（1–5 ns）和 `Second`（5–9 ns）。证据见 `/tmp/ww-live-refresh-1433/ucli-live.log`、`sdk-paused.json`、`independent-paused.json` 和 `sdk-final.json`。
+- [x] **Workbench 边界处理。** 时间轴刷新保留失败状态并允许录波封存后再次刷新。已完成 FSDB 的真实 VNC 刷新按钮验收见批次 1432。
+- [ ] **真实能力限制。** Verdi T-2022.06-SP2 NPI 和当前独立 FSDB 读者都不能读取该 VCS 运行中尚未完成目录的事务。需要仿真器提供可读的在线 Protocol Analyzer 服务或结束/封存录波后才能显示增量事务和未结束事务。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
