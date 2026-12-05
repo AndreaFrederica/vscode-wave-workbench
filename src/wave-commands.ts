@@ -4696,16 +4696,31 @@ export function registerWaveCommands(
         if (!isFsdb(file.fsPath)) {
           if (!factory) throw Error("Select an FSDB UVM recording.");
         } else {
-          const catalog = await readVerificationEvents(file.fsPath, {
-            backend: createVerificationBackend, transactionQuery: { streamsOnly: true },
-          }, AbortSignal.timeout(30000));
+          const catalogFiles = factory && readAllFactoryPasses && verifiedFactoryPasses?.length
+            ? verifiedFactoryPasses : [{ pass: undefined, path: file.fsPath }];
+          const streamPasses = new Map<string, Set<number>>();
+          const catalogs = await Promise.all(catalogFiles.map(async ({ pass, path: input }) => {
+            const catalog = await readVerificationEvents(input, {
+              backend: createVerificationBackend, transactionQuery: { streamsOnly: true },
+            }, AbortSignal.timeout(30000));
+            const streams = "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
+            if (pass !== undefined) {
+              for (const stream of streams) {
+                const passes = streamPasses.get(stream) ?? new Set<number>();
+                passes.add(pass);
+                streamPasses.set(stream, passes);
+              }
+            }
+            return streams;
+          }));
           if (viewer.disposed) return;
-          const streams = "transactionStreams" in catalog ? catalog.transactionStreams ?? [] : [];
+          const streams = [...new Set(catalogs.flat())];
           uvmStreams = streams;
           const items = streams.flatMap(stream => {
             const history = uvmHistoryStream(stream);
             return history && (!factory || history.kind === "factory") ? [{
-              label: history.kind + " · " + history.subject,
+              label: history.kind + " · " + history.subject +
+                (streamPasses.has(stream) ? " · passes " + [...streamPasses.get(stream)!].join(",") : ""),
               description: stream,
               stream,
             }] : [];
