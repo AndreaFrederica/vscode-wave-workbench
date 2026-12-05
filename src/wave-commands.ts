@@ -447,16 +447,39 @@ export function registerWaveCommands(
       if (body) bodyThreads.set(event, body.thread);
     }
     const factoryOrigins = new Map<string, "library" | "user">();
+    let factoryArchive: Awaited<ReturnType<typeof readUvmFactoryCreations>> | undefined;
     if (title.toLowerCase().includes("factory")) {
       const archive = resolve(dirname(recordingFile), "creations.uvm-factory.json");
-      const history = await readUvmFactoryCreations(archive, AbortSignal.timeout(30000)).catch(() => undefined);
-      for (const event of history?.events ?? []) {
+      factoryArchive = await readUvmFactoryCreations(archive, AbortSignal.timeout(30000)).catch(() => undefined);
+      for (const event of factoryArchive?.events ?? []) {
         const source = event.callSite?.file ?? event.source.file;
         const origin = recordedUvmFactorySourceOrigin(source);
         const previous = factoryOrigins.get(event.type);
         factoryOrigins.set(event.type, previous === "user" || origin === "user" ? "user" : "library");
       }
     }
+    const factoryArchiveBindings = [
+      ...(factoryArchive?.waveform ? [factoryArchive.waveform] : []),
+      ...[...(factoryArchive?.waveforms?.values() ?? [])],
+    ];
+    const factoryArchiveHash = factoryArchiveBindings.length && isFsdb(recordingFile)
+      ? await waveformHash(recordingFile).catch(() => undefined) : undefined;
+    const factoryArchiveBound = factoryArchiveHash !== undefined &&
+      factoryArchiveBindings.some(binding => binding.sha256 === factoryArchiveHash);
+    const archivedFactoryCreation = (event: VerificationEvent) => {
+      const factory = event.uvmFactory;
+      const nativeTime = event.nativeTime;
+      if (!factory || factory.action !== "create" || !nativeTime || !factory.instance || !factoryArchiveBound)
+        return [] as const;
+      const physical = BigInt(nativeTime.start) * BigInt(nativeTime.scaleFs);
+      const types = new Set([factory.originalType, factory.overrideType]);
+      return factoryArchive.events.filter(candidate => {
+        if (candidate.instancePath !== factory.instance ||
+            BigInt(candidate.tick) * femtosecondsPerTick(candidate.scale) !== physical) return false;
+        return types.has(candidate.type ?? "") || types.has(candidate.requestedType ?? "") ||
+          types.has(candidate.resolvedType ?? "");
+      });
+    };
     const factoryTypeOrigin = (type: string) => factoryOrigins.get(type) ?? recordedUvmFactoryTypeOrigin(type);
     let order: ReturnType<typeof compareUvmSequences> | undefined;
     let sortedBy = "";
@@ -501,6 +524,19 @@ export function registerWaveCommands(
         if (nativeTime) {
           const physicalTime = (tick: string) => String(BigInt(tick) * BigInt(nativeTime.scaleFs)) + " fs";
           attributes.set(event.uvmFactory.action === "create" ? "Time" : "Setup Time", physicalTime(nativeTime.start));
+        }
+        const archived = archivedFactoryCreation(event);
+        if (archived.length === 1) {
+          const creation = archived[0];
+          attributes.set("Creation Outcome", creation.outcome === "null" ? "null" : "created");
+          if (creation.type ?? creation.resolvedType)
+            attributes.set("Created Type", creation.type ?? creation.resolvedType!);
+          if (creation.requestedType)
+            attributes.set("Requested Type", creation.requestedType);
+          if (creation.id)
+            attributes.set("Object ID", creation.id);
+        } else if (archived.length > 1) {
+          attributes.set("Archive Matches", archived.length);
         }
         if (resolution) {
           attributes.set("Related Records", resolution.related);

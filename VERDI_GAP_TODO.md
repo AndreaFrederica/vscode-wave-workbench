@@ -11947,3 +11947,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **源码定位复用。** 类型声明动作复用已验证的 VCS 清单、录波构建指纹、include 解析和 `recordedUvmClassSourceLocations`，选择创建记录后继续进入事务详情和波形定位。
 - [x] **验证。** TypeScript 类型检查和构建通过，相关 Factory 解析与 UVM 源码定位回归保持通过。
 - [ ] **剩余范围。** 原版 Class Browser 的独立树窗格、Factory View 的原生节点展开状态和复杂优先级 tie-break 仍需继续对照。
+
+### 长期对齐批次 1437
+
+- [x] **Factory 创建结果补充。** Factory View 对已存在的 `FAC_TRACE` 创建记录读取同目录 `creations.uvm-factory.json`。只有归档中的 FSDB SHA-256 与当前录波匹配时，才显示 `Creation Outcome`、`Created Type`、`Requested Type` 和 `Object ID`。自定义 factory 的实际类型、空返回和请求类型因此进入同一条创建详情。
+- [x] **时间和实例绑定。** 归档记录按实例路径和物理 femtosecond 起点匹配，无法唯一匹配时只显示匹配数，不推断对象身份。实际自定义 factory 归档包含 33 条记录，其中 32 条成功、1 条空返回，当前 FSDB 绑定哈希匹配。
+- [x] **验证。** 真实 `/tmp/ww-custom-factory-1373.X67kzz/recording` 归档与 FSDB 的 SHA-256 匹配。TypeScript 类型检查和构建通过，既有 Factory 空返回、自定义 wrapper 和自定义 factory 回归保持通过。
+- [ ] **剩余范围。** 只有存在 `FAC_TRACE` 行且归档与当前 FSDB 绑定时才显示结果。无事务 Factory View、跨轮次多 FSDB 归档的专门选择以及原版 Factory View 的完整结果列仍需继续核对。
