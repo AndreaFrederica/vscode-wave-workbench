@@ -122,3 +122,12 @@ test("Verdi transaction text fields belong to the full stream path", () => {
   assert.equal(invalid.skippedText, true);
   assert.deepEqual(readVerdiTransactionSession(invalid.text).text.streams, []);
 });
+
+test("Workbench overview semantics survive Verdi session round trips", () => {
+  const track = ["native", "$trans_root.tb.traffic"];
+  const time = { start: "0", end: "25", cursor: "4" };
+  const file = writeVerdiTransactionSession("sample.fsdb", [track], time, "1ns", {}, undefined,
+    false, undefined, "interval-occupancy");
+  assert.match(file.text, /waveWorkbenchOverviewMode = interval-occupancy/);
+  assert.equal(readVerdiTransactionSession(file.text).overviewMode, "interval-occupancy");
+});

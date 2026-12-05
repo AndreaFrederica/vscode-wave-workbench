@@ -11844,6 +11844,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 分段 FSDB 工程读写测试覆盖 `interval-occupancy` 布局字段，类型检查、构建及定向项目测试通过。
 - [ ] **剩余范围。** Verdi `.rc` session 尚未保存 Workbench 的概览语义，原版 Verdi 默认概览布局仍需桌面对照。
 
+### 长期对齐批次 1423
+
+- [x] **Verdi session 元数据。** Workbench 导出的 `.rc` 在 `[pabWin]` 中保存 `waveWorkbenchOverviewMode`，重新导入时恢复 `transaction-start` 或 `interval-occupancy`。普通 Verdi 字段和原有时间、流、过滤、着色内容保持兼容。
+- [x] **验证。** `.rc` 写入、读取和非法模式校验通过，类型检查、构建及 Verdi transaction session 定向测试通过。
+- [ ] **真实能力限制。** 该字段属于 Workbench 扩展元数据，尚未证明 Verdi T-2022.06-SP2 重存 `.rc` 时会保留它。原版 Verdi 默认概览布局仍需桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

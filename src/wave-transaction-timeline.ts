@@ -1846,6 +1846,7 @@ export function showTransactionTimeline(
           for (const track of session.tracks)
             conditions.push({ track, ...session.conditions });
         }
+        if (session.overviewMode) overviewMode = session.overviewMode;
         const importedText: TransactionTrackText = { ...session.text, limit: textOptions.limit,
           ...(session.text.detail && session.text.streams.length > 0 && { useStreamFields: true }) };
         if (!(await applyTracks(refs, lifetime.signal, conditions, [], importedText))) return;
@@ -1952,7 +1953,7 @@ export function showTransactionTimeline(
         lifetime.signal.throwIfAborted();
         const { text, remappedColors, perTrackNames, expandedStreamNames, skippedText } =
           writeVerdiTransactionSession(file, refs, time, clock.scale, first, perTrack, showFullStreamNames(),
-            { names: textOptions.names, detail: textOptions.detail, streams: [...trackText.values()] });
+            { names: textOptions.names, detail: textOptions.detail, streams: [...trackText.values()] }, overviewMode);
         await code.workspace.fs.writeFile(uri, Buffer.from(text));
         const notes = ["Exported Verdi transaction session."];
         if (perTrack) notes.push('In Verdi, turn off "Apply Filter/Colorization for All Streams" before restoring.');

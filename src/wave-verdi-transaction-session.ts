@@ -4,7 +4,7 @@ import { closestVerdiTransactionColor, verdiTransactionColors as colors } from "
 import { isDeepStrictEqual } from "node:util";
 import { femtosecondsPerTick } from "./wave-time";
 import { parseDecimalRatio } from "./shared/wave-tick";
-import type { TransactionTrackColor, TransactionTrackConditions, TransactionTrackRef, TransactionTrackText } from "./wave-virtual-stream-project";
+import type { TransactionOverviewMode, TransactionTrackColor, TransactionTrackConditions, TransactionTrackRef, TransactionTrackText } from "./wave-virtual-stream-project";
 import { isHierarchyRowMode } from "./wave-virtual-stream-project";
 
 type Time = { start: string; end: string; cursor: string };
@@ -235,6 +235,10 @@ export function readVerdiTransactionSession(text: string) {
   if (!recording || !/\.fsdb$/i.test(recording) || recording.includes("\0"))
     throw Error("The Verdi session does not name an FSDB recording.");
   const tracks = [...streams].sort(([a], [b]) => a - b).map(([, ref]) => ref);
+  const overviewMode = fields.get("waveWorkbenchOverviewMode");
+  if (overviewMode !== undefined && overviewMode !== "transaction-start" && overviewMode !== "interval-occupancy")
+    throw Error("Invalid Workbench transaction overview mode.");
+  const parsedOverviewMode = overviewMode as TransactionOverviewMode | undefined;
   const textOptions: SessionTextOptions = {
     names: fields.get("pabDisplayAttrName") === "On",
     detail: fields.get("pabDetailTransactionInfo") === "On",
@@ -246,6 +250,7 @@ export function readVerdiTransactionSession(text: string) {
   return {
     recording,
     tracks,
+    ...(parsedOverviewMode && { overviewMode: parsedOverviewMode }),
     conditions: readCommonConditions(fields),
     perTrack: readPerTrackConditions(fields, tracks),
     fullStreamNames: fields.get("pabFullStreamName") === "On",
@@ -296,6 +301,7 @@ export function verdiTransactionTime(fields: Map<string, string>, scale: string,
 export function writeVerdiTransactionSession(
   recording: string, tracks: TransactionTrackRef[], time: Time, scale: string, conditions: CommonConditions = {},
   perTrack?: TransactionTrackConditions[], fullStreamNames = false, textOptions?: SessionTextOptions,
+  overviewMode?: TransactionOverviewMode,
 ) {
   if (perTrack?.some(entry => isHierarchyRowMode(entry.track?.[3]) && (entry.filter || entry.colors?.length)))
     throw Error("Save hierarchy row conditions in the waveform project. Verdi session row numbers depend on its hierarchy layout.");
@@ -319,6 +325,7 @@ export function writeVerdiTransactionSession(
     header, section,
     "viewport = 0 25 900 175",
     "fsdb = " + recording,
+    ...(overviewMode ? ["waveWorkbenchOverviewMode = " + overviewMode] : []),
     "SelectRow = -1",
     "SelectRadix = 0",
     "commonStreamRowHeight = 32",
