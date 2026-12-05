@@ -93,6 +93,8 @@ type IoDelay = {
   transition?: Transition;
   clockFall?: boolean;
   addDelay?: boolean;
+  sourceLatencyIncluded?: boolean;
+  networkLatencyIncluded?: boolean;
 };
 type IoDelayResolution = {
   kind: IoDelay["kind"];
@@ -100,6 +102,8 @@ type IoDelayResolution = {
   rules: number[];
   appliedRules: number[];
   totalDelay: number;
+  sourceLatencyIncluded?: boolean;
+  networkLatencyIncluded?: boolean;
 };
 type ClockLatency = {
   delay: number;
@@ -840,7 +844,7 @@ export async function readClockSdc(
         } else if (command === "set_input_delay" || command === "set_output_delay") {
           const options = argumentsFor(
             args,
-            ["-clock_fall", "-min", "-max", "-rise", "-fall", "-add_delay"],
+            ["-clock_fall", "-min", "-max", "-rise", "-fall", "-add_delay", "-source_latency_included", "-network_latency_included"],
             ["-clock"],
           );
           if (options.positional.length !== 2)
@@ -866,6 +870,8 @@ export async function readClockSdc(
             }),
             ...(options.has("-clock_fall") && { clockFall: true }),
             ...(options.has("-add_delay") && { addDelay: true }),
+            ...(options.has("-source_latency_included") && { sourceLatencyIncluded: true }),
+            ...(options.has("-network_latency_included") && { networkLatencyIncluded: true }),
           });
         } else if (command === "set_clock_latency") {
           const options = argumentsFor(
@@ -1213,6 +1219,8 @@ export async function readClockSdc(
         delay.check ?? "all",
         delay.transition ?? "all",
         delay.clockFall ?? false,
+        delay.sourceLatencyIncluded ?? false,
+        delay.networkLatencyIncluded ?? false,
       ]);
       const group = ioGroups.get(key) ?? { kind: delay.kind, port, rules: [] };
       group.rules.push({ rule: index + 1, delay });
@@ -1228,6 +1236,8 @@ export async function readClockSdc(
       rules: rules.map(({ rule }) => rule),
       appliedRules: applied.map(({ rule }) => rule),
       totalDelay: applied.reduce((sum, { delay }) => sum + delay.delay, 0),
+      ...(applied.at(-1)?.delay.sourceLatencyIncluded && { sourceLatencyIncluded: true }),
+      ...(applied.at(-1)?.delay.networkLatencyIncluded && { networkLatencyIncluded: true }),
     });
   }
   const clockLatencyResolution: ClockLatencyResolution[] = knownClocks.map((clock) => {

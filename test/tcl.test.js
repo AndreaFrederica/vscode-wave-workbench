@@ -108,7 +108,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_size_only [get_cells u0]",
     "set_critical_range 0.2 [get_ports q]",
     "set_input_delay -max 1.5 -clock [get_clocks sys] [get_ports data]",
-    "set_output_delay -min 0.75 -clock_fall -clock [get_clocks sys] [get_ports q]",
+    "set_output_delay -min 0.75 -clock_fall -network_latency_included -clock [get_clocks sys] [get_ports q]",
     "set_input_delay -max 0.5 -add_delay -clock [get_clocks sys] [get_ports data]",
   ].join("\n"));
   const design = {
@@ -148,12 +148,12 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
   assert.deepEqual(result.clockLatencyResolution, [{ clock: "sys", rules: [2, 1], appliedRules: [2, 1], selectedRule: 2 }]);
   assert.deepEqual(result.ioDelays, [
     { kind: "input", delay: 1.5, ports: ["top.data"], clock: ["sys"], check: "max" },
-    { kind: "output", delay: 0.75, ports: ["top.q"], clock: ["sys"], check: "min", clockFall: true },
+    { kind: "output", delay: 0.75, ports: ["top.q"], clock: ["sys"], check: "min", clockFall: true, networkLatencyIncluded: true },
     { kind: "input", delay: 0.5, ports: ["top.data"], clock: ["sys"], check: "max", addDelay: true },
   ]);
   assert.deepEqual(result.ioDelayResolution, [
     { kind: "input", port: "top.data", rules: [1, 3], appliedRules: [1, 3], totalDelay: 2 },
-    { kind: "output", port: "top.q", rules: [2], appliedRules: [2], totalDelay: 0.75 },
+    { kind: "output", port: "top.q", rules: [2], appliedRules: [2], totalDelay: 0.75, networkLatencyIncluded: true },
   ]);
 });
 

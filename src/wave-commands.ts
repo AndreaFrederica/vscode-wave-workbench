@@ -3061,11 +3061,13 @@ export function registerWaveCommands(
         return;
       }
       if ("ioDelays" in option) {
-        await vscode.window.showQuickPick(option.ioDelayResolution.map(({ kind, port, totalDelay, appliedRules }) => ({
+        await vscode.window.showQuickPick(option.ioDelayResolution.map(({ kind, port, totalDelay, appliedRules, sourceLatencyIncluded, networkLatencyIncluded }) => ({
           label: kind + " delay " + totalDelay,
           detail: [
             port,
             "rules " + appliedRules.join(","),
+            sourceLatencyIncluded ? "source latency included" : undefined,
+            networkLatencyIncluded ? "network latency included" : undefined,
           ].filter(Boolean).join(" · "),
         })), { title: "SDC I/O delays", matchOnDetail: true });
         return;

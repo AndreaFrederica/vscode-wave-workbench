@@ -12144,3 +12144,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime 边界核查。** PrimeTime X-2025.06 接受 `set_size_only [get_cells launch]`。本机 PrimeTime 对 `set_critical_range` 返回 `CMD-005 unknown command`，Workbench 保留该命令作为 SDC/综合侧约束证据，不把它宣称为 PrimeTime timing API。
 - [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
 - [ ] **真实能力限制。** `set_critical_range` 的综合工具语义、有效门级映射和 Verdi 原生显示仍需使用支持该命令的工具继续核查。
+
+### 长期对齐批次 1464
+
+- [x] **I/O latency inclusion 导入。** `set_input_delay` 和 `set_output_delay` 支持 `-source_latency_included`、`-network_latency_included`，并把两个字段纳入端点分组和最终详情。
+- [x] **桌面入口。** `SDC I/O delays` 详情显示 source/network latency inclusion 语义，避免把已经包含的时钟网络延迟再次计入。
+- [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** 两种 inclusion 选项与多时钟、generated clock 和 STA slack 的组合仍需 PrimeTime/Verdi 逐路径核查。
