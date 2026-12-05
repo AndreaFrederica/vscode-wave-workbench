@@ -1846,7 +1846,7 @@ export function showTransactionTimeline(
           for (const track of session.tracks)
             conditions.push({ track, ...session.conditions });
         }
-        if (session.overviewMode) overviewMode = session.overviewMode;
+        overviewMode = session.overviewMode ?? "transaction-start";
         const importedText: TransactionTrackText = { ...session.text, limit: textOptions.limit,
           ...(session.text.detail && session.text.streams.length > 0 && { useStreamFields: true }) };
         if (!(await applyTracks(refs, lifetime.signal, conditions, [], importedText))) return;
@@ -1860,6 +1860,8 @@ export function showTransactionTimeline(
         sessionFileStatus = imported?.rangeOutsideRecording ?
           "Imported Verdi tracks. The saved time range is outside this waveform." :
           "Imported Verdi transaction session.";
+        if (!session.overviewMode)
+          sessionFileStatus += " Verdi did not save a Workbench overview mode, so transaction-start is active.";
         if (perTrack?.skipped.length)
           sessionFileStatus += " Conditions for unresolved Verdi columns were skipped: " +
             perTrack.skipped.join(", ") + ".";
