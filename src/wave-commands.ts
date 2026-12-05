@@ -458,23 +458,25 @@ export function registerWaveCommands(
         factoryOrigins.set(event.type, previous === "user" || origin === "user" ? "user" : "library");
       }
     }
-    const factoryArchiveBindings = [
-      ...(factoryArchive?.waveform ? [factoryArchive.waveform] : []),
-      ...[...(factoryArchive?.waveforms?.values() ?? [])],
-    ];
-    const factoryArchiveHash = factoryArchiveBindings.length && isFsdb(recordingFile)
+    const factoryArchiveBindings: [number, { path: string; sha256: string }][] = [];
+    if (factoryArchive?.waveform) factoryArchiveBindings.push([1, factoryArchive.waveform]);
+    for (const binding of factoryArchive?.waveforms ?? []) factoryArchiveBindings.push(binding);
+    const factoryArchiveHash = factoryArchiveBindings.length > 0 && isFsdb(recordingFile)
       ? await waveformHash(recordingFile).catch(() => undefined) : undefined;
-    const factoryArchiveBound = factoryArchiveHash !== undefined &&
-      factoryArchiveBindings.some(binding => binding.sha256 === factoryArchiveHash);
+    const matchingFactoryPasses = factoryArchiveBindings
+      .filter(([, binding]) => binding.sha256 === factoryArchiveHash)
+      .map(([pass]) => pass);
+    const factoryArchivePasses = matchingFactoryPasses.length === 1
+      ? new Set(matchingFactoryPasses) : new Set<number>();
     const archivedFactoryCreation = (event: VerificationEvent) => {
       const factory = event.uvmFactory;
       const nativeTime = event.nativeTime;
-      if (!factory || factory.action !== "create" || !nativeTime || !factory.instance || !factoryArchiveBound)
+      if (!factory || factory.action !== "create" || !nativeTime || !factory.instance || !factoryArchivePasses.size)
         return [] as const;
       const physical = BigInt(nativeTime.start) * BigInt(nativeTime.scaleFs);
       const types = new Set([factory.originalType, factory.overrideType]);
       return factoryArchive.events.filter(candidate => {
-        if (candidate.instancePath !== factory.instance ||
+        if (!factoryArchivePasses.has(candidate.pass) || candidate.instancePath !== factory.instance ||
             BigInt(candidate.tick) * femtosecondsPerTick(candidate.scale) !== physical) return false;
         return types.has(candidate.type ?? "") || types.has(candidate.requestedType ?? "") ||
           types.has(candidate.resolvedType ?? "");

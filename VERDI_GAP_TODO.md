@@ -11954,3 +11954,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **时间和实例绑定。** 归档记录按实例路径和物理 femtosecond 起点匹配，无法唯一匹配时只显示匹配数，不推断对象身份。实际自定义 factory 归档包含 33 条记录，其中 32 条成功、1 条空返回，当前 FSDB 绑定哈希匹配。
 - [x] **验证。** 真实 `/tmp/ww-custom-factory-1373.X67kzz/recording` 归档与 FSDB 的 SHA-256 匹配。TypeScript 类型检查和构建通过，既有 Factory 空返回、自定义 wrapper 和自定义 factory 回归保持通过。
 - [ ] **剩余范围。** 只有存在 `FAC_TRACE` 行且归档与当前 FSDB 绑定时才显示结果。无事务 Factory View、跨轮次多 FSDB 归档的专门选择以及原版 Factory View 的完整结果列仍需继续核对。
+
+### 长期对齐批次 1438
+
+- [x] **多轮 Factory 归档选择。** Factory View 现在把当前 FSDB 的 SHA-256 映射到 `waveforms` 中唯一的执行 `pass`，只使用该轮的创建归档。旧版单录波归档继续按 pass 1 处理，重复哈希的多轮归档保持未绑定状态。
+- [x] **真实多轮核对。** `/tmp/ww-factory-replay-1367.EFqL00/recording` 中 `factory.fsdb` 映射 pass 1 并包含 23 条事件，`factory-pass-2.fsdb` 映射 pass 2 并包含 2 条事件。两份录波的同实例同时间结果不会互相混入。
+- [x] **验证。** TypeScript 检查、构建通过，归档哈希和 pass 选择脚本核对通过。完整回归待本批修改后执行。
+- [ ] **剩余范围。** 当前 Factory View 仍需用户分别打开各轮 FSDB。跨轮次统一时间轴、原生 Verdi 离线 Factory View 的多文件选择和完整优先级显示仍需继续对照。
