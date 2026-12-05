@@ -41,6 +41,10 @@ type GroupRule = {
   kind: "asynchronous" | "logicallyExclusive" | "physicallyExclusive";
   groups: string[][];
 };
+type NetworkRule = {
+  kind: "propagatedClock" | "idealNetwork";
+  selector: Selector;
+};
 type Transition = "rising" | "falling";
 type PathSelector = Selector & { edge?: Transition };
 type FalsePath = {
@@ -183,6 +187,7 @@ export async function readClockSdc(
   const groupRules: GroupRule[] = [];
   const falsePaths: FalsePath[] = [];
   const timingPaths: TimingPath[] = [];
+  const networkRules: NetworkRule[] = [];
   const pathChanges: PathChange[] = [];
   const issues: { command: string; reason: string }[] = [];
   const issue = (command: string, reason: string) => {
@@ -712,6 +717,22 @@ export async function readClockSdc(
                 if (!existing.targets.length) clocks.delete(existingName);
               }
           clocks.set(name, clock);
+        } else if (command === "set_propagated_clock" || command === "set_ideal_network") {
+          const options = argumentsFor(args, ["-quiet"], []);
+          if (options.positional.length !== 1)
+            throw Error("Expected one network collection");
+          const selected = selector(options.positional[0], command === "set_propagated_clock" ? "clocks" : "objects");
+          if (command === "set_propagated_clock" && selected.kind !== "clocks")
+            throw Error("set_propagated_clock requires a clock collection");
+          if (command === "set_ideal_network" && selected.kind === "clocks")
+            throw Error("set_ideal_network requires design objects");
+          const values = selected.kind === "clocks"
+            ? selected.values
+            : await objects(selected, command, true);
+          networkRules.push({
+            kind: command === "set_propagated_clock" ? "propagatedClock" : "idealNetwork",
+            selector: { kind: selected.kind, values },
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -943,6 +964,7 @@ export async function readClockSdc(
       timingPaths,
       ...(hasReset && { effectiveTimingPaths }),
     }),
+    ...(networkRules.length && { networkRules }),
     issues,
   };
 }

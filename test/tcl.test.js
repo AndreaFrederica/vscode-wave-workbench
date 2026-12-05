@@ -88,3 +88,28 @@ test("clock SDC expands hierarchical object collections across nested scopes", a
   assert.deepEqual(result.clocks[1].targets, ["top.u0.data", "top.u1.data"]);
   assert.deepEqual(result.falsePaths[1].through[0].values, ["top.u0", "top.u1"]);
 });
+
+test("clock SDC preserves propagated clocks and ideal network declarations", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-network-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "create_clock -name sys -period 4 [get_ports clk]",
+    "set_propagated_clock [get_clocks sys]",
+    "set_ideal_network [get_nets clk]",
+  ].join("\n"));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (fullname === "top.clk") return { fullname, kind: "npiPort" };
+    },
+    kind: "verilator",
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.networkRules.map(({ kind, selector }) => [kind, selector.kind, selector.values]), [
+    ["propagatedClock", "clocks", ["sys"]],
+    ["idealNetwork", "objects", ["top.clk"]],
+  ]);
+});
