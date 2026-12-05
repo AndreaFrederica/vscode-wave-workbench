@@ -2952,6 +2952,7 @@ export function registerWaveCommands(
       const sdcLatencies = result.constraints?.clockLatencies ?? [];
       const sdcLatencyResolution = result.constraints?.clockLatencyResolution ?? [];
       const sdcTransitions = result.constraints?.clockTransitions ?? [];
+      const sdcCaseAnalyses = result.constraints?.caseAnalyses ?? [];
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
           description:
@@ -3004,6 +3005,12 @@ export function registerWaveCommands(
             detail: sdcTransitions.map(({ value, transition }) => value + (transition ? " " + transition : "")).join(" · "),
             clockTransitions: sdcTransitions,
           }] : []),
+          ...(sdcCaseAnalyses.length ? [{
+            label: "SDC case analysis",
+            description: String(sdcCaseAnalyses.length),
+            detail: sdcCaseAnalyses.map(({ value }) => value).join(" · "),
+            caseAnalyses: sdcCaseAnalyses,
+          }] : []),
           ...(importIssues.length ? [{
             label: "SDC import issues",
             description: String(importIssues.length),
@@ -3049,6 +3056,13 @@ export function registerWaveCommands(
           label: "Clock transition " + value,
           detail: [clocks.join(" · "), transition].filter(Boolean).join(" · "),
         })), { title: "SDC clock transitions", matchOnDetail: true });
+        return;
+      }
+      if ("caseAnalyses" in option) {
+        await vscode.window.showQuickPick(option.caseAnalyses.map(({ value, objects }) => ({
+          label: "Case analysis = " + value,
+          detail: objects.join(" · "),
+        })), { title: "SDC case analysis", matchOnDetail: true });
         return;
       }
       if (!("group" in option)) {

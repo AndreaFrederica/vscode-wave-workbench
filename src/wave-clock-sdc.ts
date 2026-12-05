@@ -57,6 +57,10 @@ type ClockTransition = {
   clocks: string[];
   transition?: Transition;
 };
+type CaseAnalysis = {
+  value: "0" | "1";
+  objects: string[];
+};
 type IoDelay = {
   kind: "input" | "output";
   delay: number;
@@ -233,6 +237,7 @@ export async function readClockSdc(
   const networkRules: NetworkRule[] = [];
   const clockUncertainties: ClockUncertainty[] = [];
   const clockTransitions: ClockTransition[] = [];
+  const caseAnalyses: CaseAnalysis[] = [];
   const ioDelays: IoDelay[] = [];
   const ioDelayResolution: IoDelayResolution[] = [];
   const clockLatencies: ClockLatency[] = [];
@@ -884,6 +889,19 @@ export async function readClockSdc(
               transition: options.has("-rise") ? "rising" : "falling",
             }),
           });
+        } else if (command === "set_case_analysis") {
+          const options = argumentsFor(args, [], []);
+          if (options.positional.length !== 2)
+            throw Error("Expected a static 0/1 value and one object collection");
+          const value = options.positional[0].value;
+          if (value !== "0" && value !== "1")
+            throw Error("Case analysis value must be 0 or 1");
+          const selected = selector(options.positional[1], "objects");
+          if (selected.kind === "clocks")
+            throw Error("Case analysis requires design objects");
+          const objectsBound = await objects(selected, command, true);
+          if (!objectsBound.length) return "";
+          caseAnalyses.push({ value, objects: objectsBound });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -1173,6 +1191,7 @@ export async function readClockSdc(
     ...(networkRules.length && { networkRules }),
     ...(clockUncertainties.length && { clockUncertainties }),
     ...(clockTransitions.length && { clockTransitions }),
+    ...(caseAnalyses.length && { caseAnalyses }),
     ...(ioDelays.length && { ioDelays }),
     ...(ioDelayResolution.length && { ioDelayResolution }),
     ...(clockLatencies.length && { clockLatencies }),

@@ -12112,3 +12112,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 同一门级夹具接受普通和 fall-specific `set_clock_transition`，`report_clock -attributes` 保留 `sys_a` 时钟域。证据见 `/tmp/ww-sdc-clock-transition-1459/report.txt` 和 `pt.log`。
 - [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** generated clock 的物理 transition 传播、transition 与 uncertainty/slack 的 STA 组合，以及 Verdi 原生数值显示仍需继续核查。
+
+### 长期对齐批次 1460
+
+- [x] **Case analysis 导入。** `set_case_analysis` 支持静态 0/1 值和端口、网表、引脚、单元集合，结果进入 `constraints.caseAnalyses` 并保留每个对象的层次路径。
+- [x] **桌面入口。** Clock Domains 新增 `SDC case analysis` 项，可查看静态值和对象集合。静态约束作为证据保留，不被误当作运行时波形边沿。
+- [x] **PrimeTime X-2025.06 对照。** 同一门级夹具接受 `set_case_analysis 0 [get_ports sel_i]`，`report_clock -attributes` 正常返回 `sys_a`。证据见 `/tmp/ww-sdc-case-analysis-1460/report.txt` 和 `pt.log`。
+- [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** Case analysis 对门级路径敏化、generated clock 选择和 Verdi 原生静态约束显示仍需继续核查。
