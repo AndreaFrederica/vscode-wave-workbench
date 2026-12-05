@@ -6141,7 +6141,11 @@ test("external assertion evaluation imports matching reader logs and rejects con
   await writeFile(output, pathLine(evaluated));
   const pair = await importAssertionEvaluation(evaluated, log, operation());
   assert.equal(pair.original, source);
+  assert.match(pair.originalSha256, /^[a-f0-9]{64}$/);
+  assert.match(pair.evaluatedSha256, /^[a-f0-9]{64}$/);
   assert.deepEqual(await readAssertionEvaluation(evaluated), pair);
+  await writeFile(source, "changed");
+  await assert.rejects(readAssertionEvaluation(evaluated), /recording changed|contents changed/);
 });
 
 test("assertion comparison preserves original ticks and ambiguous same-start observations", async () => {

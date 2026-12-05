@@ -11776,6 +11776,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** UTF-16LE 清单恢复源码路径且不生成编码诊断。类型检查、构建和清单定向测试通过。
 - [ ] **剩余范围。** 其他厂商专用编码、转义和清单命名仍需真实工具输出核对。
 
+### 长期对齐批次 1412
+
+- [x] **外部 SVA 重求值内容指纹。** Assertion evaluation manifest 现在保存原始和重求值 FSDB 的 SHA-256。读取旧版 manifest 继续使用录波身份校验，带内容指纹的 manifest 在导入和重开时额外拒绝内容替换。
+- [x] **验证。** 合成外部评估导入核对两份哈希，并在修改原始 FSDB 后拒绝重开。TypeScript 类型检查、构建和 Assertion 定向测试通过。
+- [ ] **剩余范围。** 缺少原生日志或旧版 manifest 时仍只能使用已有路径、时间和录波身份证据。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

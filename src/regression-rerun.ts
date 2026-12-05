@@ -8,6 +8,7 @@ import { basename, delimiter, dirname, extname, isAbsolute, resolve } from "node
 import { isFsdb, isWaveform } from "./backend-selection";
 import { assertFsdbRecordingIdentity, inspectFsdbRecording, isVirtualFsdb } from "./fsdb-recording";
 import { readWaveProject, saveWaveProject } from "./project";
+import { fsdbContentHash } from "./rtl-execution";
 import { sourceWithin } from "./regression-source-changes";
 import {
   failureTime,
@@ -98,6 +99,8 @@ type AssertionEvaluation = {
   evaluated: string;
   originalIdentity: string;
   evaluatedIdentity: string;
+  originalSha256?: string;
+  evaluatedSha256?: string;
   importedFrom?: { evaluatorLog: string; inputLog: string; outputLog: string };
 };
 
@@ -120,12 +123,21 @@ export async function readAssertionEvaluation(waveform: string): Promise<Asserti
   if (data?.version !== 1 || data.evaluated !== waveform ||
       typeof data.original !== "string" || !isAbsolute(data.original) || !isFsdb(data.original) ||
       data.original === waveform || !data.evaluatedIdentity || typeof data.evaluatedIdentity !== "string" ||
-      !data.originalIdentity || typeof data.originalIdentity !== "string")
+      !data.originalIdentity || typeof data.originalIdentity !== "string" ||
+      (data.originalSha256 !== undefined && !/^[a-f0-9]{64}$/.test(data.originalSha256)) ||
+      (data.evaluatedSha256 !== undefined && !/^[a-f0-9]{64}$/.test(data.evaluatedSha256)))
     throw Error("Invalid assertion evaluation manifest.");
   await Promise.all([
     assertFsdbRecordingIdentity(waveform, data.evaluatedIdentity),
     assertFsdbRecordingIdentity(data.original, data.originalIdentity),
   ]);
+  if (data.originalSha256 !== undefined && data.evaluatedSha256 !== undefined) {
+    const [originalSha256, evaluatedSha256] = await Promise.all([
+      fsdbContentHash(data.original), fsdbContentHash(waveform),
+    ]);
+    if (originalSha256 !== data.originalSha256 || evaluatedSha256 !== data.evaluatedSha256)
+      throw Error("The assertion evaluation recording contents changed.");
+  }
   return data as AssertionEvaluation;
 }
 
@@ -194,9 +206,13 @@ export async function importAssertionEvaluation(
   if (!originalSnapshot || !evaluatedSnapshot || originalSnapshot.segmented || evaluatedSnapshot.segmented ||
       originalInfo.mtimeNs > input.mtimeNs || evaluatedInfo.mtimeNs > output.mtimeNs)
     throw Error("An FSDB was modified after the Verdi logs recorded it.");
+  const [originalSha256, evaluatedSha256] = await Promise.all([
+    fsdbContentHash(original), fsdbContentHash(waveform),
+  ]);
   const pair: AssertionEvaluation = {
     version: 1, original, evaluated: waveform, originalIdentity: originalSnapshot.identity,
     evaluatedIdentity: evaluatedSnapshot.identity, importedFrom: { evaluatorLog, inputLog, outputLog },
+    originalSha256, evaluatedSha256,
   };
   await Promise.all([
     assertFsdbRecordingIdentity(original, pair.originalIdentity),
@@ -248,8 +264,12 @@ export async function evaluateRecordedVerdiAssertions(
   if (exit.code !== 0 || !completed || !result || result.segmented)
     throw Error("Verdi assertEval did not complete. See " + log + (exit.error ? " · " + exit.error : ""));
   await assertFsdbRecordingIdentity(original, recording.identity);
+  const [originalSha256, evaluatedSha256] = await Promise.all([
+    fsdbContentHash(original), fsdbContentHash(evaluated),
+  ]);
   const manifest: AssertionEvaluation = {
     version: 1, original, evaluated, originalIdentity: recording.identity, evaluatedIdentity: result.identity,
+    originalSha256, evaluatedSha256,
   };
   await writeFile(assertionEvaluationManifest(evaluated), JSON.stringify(manifest, null, 2) + "\n",
     { flag: "wx", mode: 0o600 });
