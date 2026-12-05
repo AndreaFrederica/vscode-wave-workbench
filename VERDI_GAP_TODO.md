@@ -11868,6 +11868,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 合成 VCS 清单核对厂商转义的空格、井号和分号路径，类型检查、构建及 VCS 配置定向测试通过。
 - [ ] **剩余范围。** 未发现本机 VCS 其他专用清单编码或转义样本，其他仿真器清单格式仍需分别核对。
 
+### 长期对齐批次 1427
+
+- [x] **VCS-MX elaboration 选项归档。** `scscomm.c` 的 `VhdlOptions` 若包含 `-elaboration_options` 文件，Workbench 现在解析带引号路径，并在文件存在时把该文件加入输入指纹。VCS-MX 预览同时显示该选项文件，重建审计可核对生成选项的实际内容。
+- [x] **定向验收。** 合成带空格文件名的 VCS-MX `scscomm.c` 和 elaboration 选项文件，确认 manifest 恢复绝对路径、输入指纹和预览注释。`vide-project-config` 23 项测试、TypeScript 类型检查和构建通过。
+- [ ] **真实能力限制。** 已被 VCS 清理的临时 elaboration 文件无法恢复，VCS-MX 原始 `vhdlan` 命令和 library 映射仍需保留原始工件才能核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

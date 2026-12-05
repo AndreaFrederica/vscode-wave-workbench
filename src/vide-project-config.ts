@@ -31,6 +31,7 @@ export interface SimulationManifest {
   vcsMxVhdlWorkLibrary?: string;
   vcsMxVhdlEntity?: string;
   vcsMxVhdlElaborationOptions?: string;
+  vcsMxVhdlElaborationFile?: string;
   vcsMxGmakeMakefile?: string;
   externalSystemCalls?: string[];
   unverifiedVcsParameterPaths?: string[];
@@ -296,6 +297,15 @@ function generatedGmakeMakefile(text: string | undefined) {
   return text.match(/(?:^|\n)\s*gmake\s+-f\s+(?:'([^']+)'|"([^"]+)"|(\S+))/)?.slice(1).find(Boolean);
 }
 
+function generatedOptionValue(text: string | undefined, option: string) {
+  if (!text) return undefined;
+  const escaped = option.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = text.match(new RegExp(
+    `(?:^|\\s)${escaped}\\s+(?:'([^']*)'|"((?:\\\\.|[^"\\\\])*)"|(\\S+))`,
+  ));
+  return match?.slice(1).find(Boolean)?.replaceAll("\\\\", "\\").replaceAll('\\"', '"');
+}
+
 function decodeVcsSourceInventory(raw: Buffer) {
   if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe)
     return new TextDecoder("utf-16le", { fatal: true }).decode(raw.subarray(2));
@@ -371,6 +381,7 @@ export async function readVcsSourceInventory(
   let vhdlWorkLibrary: string | undefined;
   let vhdlEntity: string | undefined;
   let vhdlElaborationOptions: string | undefined;
+  let vhdlElaborationFile: string | undefined;
   let gmakeMakefile: string | undefined;
   if (path.basename(rebuildFile) === "vcsmx_rebuild") {
     const source = path.join(workingDirectory, "csrc", "vh", "scscomm.c");
@@ -380,6 +391,14 @@ export async function readVcsSourceInventory(
       vhdlWorkLibrary = generatedCString(metadataEntry.text, "worklibPath");
       vhdlEntity = generatedCString(metadataEntry.text, "entityName");
       vhdlElaborationOptions = generatedCString(metadataEntry.text, "ElaborationOptions");
+      const elaborationFile = generatedOptionValue(vhdlOptions, "-elaboration_options");
+      if (elaborationFile) {
+        const resolved = path.resolve(workingDirectory, elaborationFile);
+        if (await readVcsMetadata(resolved).then(({ fingerprint }) => fingerprint !== null)) {
+          vhdlElaborationFile = resolved;
+          await addGeneratedInput(resolved);
+        }
+      }
       inputs.push({ path: source, ...metadataEntry });
       inputPaths.add(source);
     }
@@ -406,6 +425,7 @@ export async function readVcsSourceInventory(
     vhdlWorkLibrary,
     vhdlEntity,
     vhdlElaborationOptions,
+    vhdlElaborationFile,
     gmakeMakefile,
     files:
       sources.length &&
@@ -554,6 +574,7 @@ export async function readSimulationFilelist(
   if (vcsInventory?.vhdlWorkLibrary) manifest.vcsMxVhdlWorkLibrary = vcsInventory.vhdlWorkLibrary;
   if (vcsInventory?.vhdlEntity) manifest.vcsMxVhdlEntity = vcsInventory.vhdlEntity;
   if (vcsInventory?.vhdlElaborationOptions) manifest.vcsMxVhdlElaborationOptions = vcsInventory.vhdlElaborationOptions;
+  if (vcsInventory?.vhdlElaborationFile) manifest.vcsMxVhdlElaborationFile = vcsInventory.vhdlElaborationFile;
   if (vcsInventory?.gmakeMakefile) manifest.vcsMxGmakeMakefile = vcsInventory.gmakeMakefile;
   for (const filename of vcsInventory?.invalidEncoding ?? [])
     diagnostics.add("Invalid UTF-8 VCS source inventory " + filename);
@@ -1133,6 +1154,7 @@ export function previewVideManifest(manifest: SimulationManifest) {
     ...(manifest.vcsMxVhdlWorkLibrary ? ["# VCS-MX VHDL work library " + comment(manifest.vcsMxVhdlWorkLibrary)] : []),
     ...(manifest.vcsMxVhdlEntity ? ["# VCS-MX VHDL entity " + comment(manifest.vcsMxVhdlEntity)] : []),
     ...(manifest.vcsMxVhdlElaborationOptions ? ["# VCS-MX elaboration options " + comment(manifest.vcsMxVhdlElaborationOptions)] : []),
+    ...(manifest.vcsMxVhdlElaborationFile ? ["# VCS-MX elaboration options file " + comment(manifest.vcsMxVhdlElaborationFile)] : []),
     ...(manifest.vcsMxGmakeMakefile ? ["# VCS-MX generated gmake dependency " + comment(manifest.vcsMxGmakeMakefile)] : []),
   ];
   return notes.join("\n") + "\n\n" + traceVideManifest(manifest);
