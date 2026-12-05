@@ -1054,7 +1054,6 @@ export async function readClockSdc(
         delay.check ?? "all",
         delay.transition ?? "all",
         delay.clockFall ?? false,
-        delay.clock?.join("\u0000") ?? "",
       ]);
       const group = ioGroups.get(key) ?? { kind: delay.kind, port, rules: [] };
       group.rules.push({ rule: index + 1, delay });

@@ -159,3 +159,26 @@ test("clock SDC rejects an early latency without source", async (t) => {
   assert.deepEqual(result.clockLatencies, undefined);
   assert.deepEqual(result.issues, [{ command: "set_clock_latency", reason: "Clock latency -early requires -source" }]);
 });
+
+test("clock SDC resolves a later I/O delay across reference clocks", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-multi-clock-delay-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "create_clock -name sys_a -period 4 [get_ports clk_a]",
+    "create_clock -name sys_b -period 6 [get_ports clk_b]",
+    "set_input_delay 1.0 -clock [get_clocks sys_a] [get_ports data]",
+    "set_input_delay 2.0 -clock [get_clocks sys_b] [get_ports data]",
+  ].join("\n"));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (["top.clk_a", "top.clk_b", "top.data"].includes(fullname)) return { fullname, kind: "npiPort" };
+    },
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.ioDelayResolution, [{
+    kind: "input", port: "top.data", rules: [1, 2], appliedRules: [2], totalDelay: 2,
+  }]);
+});
