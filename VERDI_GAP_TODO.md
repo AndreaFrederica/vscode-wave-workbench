@@ -12009,3 +12009,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Workbench 影响。** Workbench 离线 Factory 合并依赖已封存 FSDB 和 UVM 归档，运行态 Verdi 的 recorder 初始化要求已记录为明确能力边界。
 - [x] **原生运行入口核对。** Verdi 菜单 `Simulation → Invoke Simulator` 和快捷键 `Ctrl+Shift+R` 可见，配置中的 `InvokeCommand` 为 `elaborate; run until 0; fsdbInteractive`。本机启动后触发该入口未产生可核对的 UVM 创建停点，Console 仍只有加载 KDB 信息。
 - [ ] **剩余范围。** 需要可控的 VCS UCLI/SimCmd 运行脚本在 Verdi runtime session 中推进到 UVM 创建后停点，才能核对原版 Factory View 的实时创建行、Time 列和跨轮次更新。
+
+### 长期对齐批次 1446
+
+- [x] **runtime Factory View 完整夹具。** 复用 `/tmp/ww-uvm-verdi-active.gmXoU7/simv` 的已验证 `-simflow` 启动方式，带 `+UVM_VERDI_TRACE=UVM_AWARE+COMPWAVE` 和 phase/objection trace。运行到 13 ns 后，原版 Factory View 显示 `domain_test → uvm_test_top` 以及 `snps_uvm_reg_bank_group`、`snps_uvm_reg_map` 注册行。
+- [x] **Override Instance Creation 实测。** 选择 `domain_test → uvm_test_top` 后，下方独立 `Override Instance Creation` 表显示 `domain_test`、`uvm_test_top` 实例行。证据见 `/tmp/ww-verdi-runtime-factory-1446/factory.png` 和 `/tmp/ww-verdi-runtime-factory-1446c/selected.png`。
+- [x] **Workbench 对齐核对。** Workbench 已有注册覆盖到创建记录联动、覆盖类型声明、实例创建详情、物理时间和源码引用入口，可承载该原版交互的离线证据。
+- [ ] **剩余范围。** 原版运行态表格的 Time 列精确格式、右键 Class Browser 操作和多轮 runtime Factory 数据更新仍需继续核对。
