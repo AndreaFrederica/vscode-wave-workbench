@@ -11862,6 +11862,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **原版字段边界。** Verdi 重存后的 `.rc` 不包含 `waveWorkbenchOverviewMode`，说明原版会丢弃 Workbench 扩展字段。Workbench `.waveproj` 的 `overviewMode` 持久化继续作为跨 Workbench 会话的保存方式。
 - [ ] **剩余范围。** Verdi 原生 `.rc` 无法承载该自定义概览语义，导入重存文件后需要按默认 `transaction-start` 处理并提示用户重新选择区间占用模式。
 
+### 长期对齐批次 1426
+
+- [x] **VCS 厂商转义清单。** `src_files_*` 现在解码未加引号路径中的 `\\ `、`\\#`、`\\;` 和 `\\\\`，保留带空格、注释字符和反斜杠的实际源文件名。
+- [x] **验证。** 合成 VCS 清单核对厂商转义的空格、井号和分号路径，类型检查、构建及 VCS 配置定向测试通过。
+- [ ] **剩余范围。** 未发现本机 VCS 其他专用清单编码或转义样本，其他仿真器清单格式仍需分别核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

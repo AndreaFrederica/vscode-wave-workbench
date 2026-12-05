@@ -251,6 +251,23 @@ test("VCS source inventory combines language-specific debug lists and preserves 
   assert.ok(inventory.inputs.every(({ fingerprint }) => typeof fingerprint === "string"));
 });
 
+test("VCS source inventory decodes vendor escaped spaces and comment characters", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-inventory-escapes-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = path.join(root, "simv.daidir");
+  const debug = path.join(database, "debug_dump");
+  await fs.mkdir(debug, { recursive: true });
+  await fs.writeFile(path.join(database, "vcs_rebuild"), "rebuild\n");
+  await fs.writeFile(path.join(debug, "src_files_verilog"),
+    "rtl/vendor\\ path.sv\nrtl/vendor\\#header.svh\nrtl/vendor\\;include.svh ; generated comment\n");
+  const inventory = await readVcsSourceInventory(path.join(database, "vcs_rebuild"), root);
+  assert.deepEqual(inventory.files, [
+    path.join(root, "rtl/vendor path.sv"),
+    path.join(root, "rtl/vendor#header.svh"),
+    path.join(root, "rtl/vendor;include.svh"),
+  ].sort());
+});
+
 test("VCS source inventory reports invalid UTF-8 without using replacement paths", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "vide-vcs-inventory-encoding-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

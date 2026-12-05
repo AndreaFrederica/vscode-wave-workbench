@@ -278,7 +278,7 @@ function vcsSourceInventoryLines(text: string) {
         .replaceAll("\\\\", "\\");
       return value ? [value] : [];
     }
-    return [line];
+    return [line.replace(/\\([\\\s#;])/g, "$1")];
   });
 }
 
