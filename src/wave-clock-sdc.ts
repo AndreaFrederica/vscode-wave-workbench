@@ -52,6 +52,11 @@ type ClockUncertainty = {
   check?: "setup" | "hold";
   transition?: Transition;
 };
+type ClockTransition = {
+  value: number;
+  clocks: string[];
+  transition?: Transition;
+};
 type IoDelay = {
   kind: "input" | "output";
   delay: number;
@@ -227,6 +232,7 @@ export async function readClockSdc(
   const timingPaths: TimingPath[] = [];
   const networkRules: NetworkRule[] = [];
   const clockUncertainties: ClockUncertainty[] = [];
+  const clockTransitions: ClockTransition[] = [];
   const ioDelays: IoDelay[] = [];
   const ioDelayResolution: IoDelayResolution[] = [];
   const clockLatencies: ClockLatency[] = [];
@@ -862,6 +868,22 @@ export async function readClockSdc(
               earlyLate: options.has("-early") ? "early" : "late",
             }),
           });
+        } else if (command === "set_clock_transition") {
+          const options = argumentsFor(args, ["-rise", "-fall"], []);
+          if (options.positional.length !== 2)
+            throw Error("Expected one transition value and one clock collection");
+          if (options.has("-rise") && options.has("-fall"))
+            throw Error("Clock transition cannot be both rise and fall");
+          const selected = selector(options.positional[1], "clocks");
+          if (selected.kind !== "clocks")
+            throw Error("Clock transition requires a clock collection");
+          clockTransitions.push({
+            value: number(options.positional[0], "clock transition", true),
+            clocks: selected.values,
+            ...(options.has("-rise") !== options.has("-fall") && {
+              transition: options.has("-rise") ? "rising" : "falling",
+            }),
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -1045,6 +1067,10 @@ export async function readClockSdc(
     for (const pattern of latency.clocks)
       if (!matches(knownClocks, [pattern]))
         issue("set_clock_latency", "Unbound clock selector: " + pattern);
+  for (const transition of clockTransitions)
+    for (const pattern of transition.clocks)
+      if (!matches(knownClocks, [pattern]))
+        issue("set_clock_transition", "Unbound clock selector: " + pattern);
   const ioGroups = new Map<string, { kind: IoDelay["kind"]; port: string; rules: { rule: number; delay: IoDelay }[] }>();
   for (const [index, delay] of ioDelays.entries())
     for (const port of delay.ports) {
@@ -1146,6 +1172,7 @@ export async function readClockSdc(
     }),
     ...(networkRules.length && { networkRules }),
     ...(clockUncertainties.length && { clockUncertainties }),
+    ...(clockTransitions.length && { clockTransitions }),
     ...(ioDelays.length && { ioDelays }),
     ...(ioDelayResolution.length && { ioDelayResolution }),
     ...(clockLatencies.length && { clockLatencies }),

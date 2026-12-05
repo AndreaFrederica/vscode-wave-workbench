@@ -12104,3 +12104,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 同一 `data_i` 先绑定 `sys_a` 的 `1.0`，再绑定 `sys_b` 的 `2.0`，`report_port -verbose` 只保留 `sys_b` 的四项 `2.00`。证据见 `/tmp/ww-sdc-io-delay-1456/multi-ports.txt` 和 `multi.log`。
 - [x] **验证。** 新增多时钟 reference 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** generated clock 端口传播、多时钟 output delay 的真实组合、Verdi 原生端点延迟显示和 timing slack 仍需继续核查。
+
+### 长期对齐批次 1459
+
+- [x] **时钟转换约束导入。** `set_clock_transition` 现在保留数值、时钟集合和 rise/fall 限定，并对矛盾选项和未绑定时钟生成诊断。
+- [x] **桌面入口。** Clock Domains 新增 `SDC clock transitions` 项，显示转换数值、参考时钟和边沿限定。
+- [x] **PrimeTime X-2025.06 对照。** 同一门级夹具接受普通和 fall-specific `set_clock_transition`，`report_clock -attributes` 保留 `sys_a` 时钟域。证据见 `/tmp/ww-sdc-clock-transition-1459/report.txt` 和 `pt.log`。
+- [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** generated clock 的物理 transition 传播、transition 与 uncertainty/slack 的 STA 组合，以及 Verdi 原生数值显示仍需继续核查。

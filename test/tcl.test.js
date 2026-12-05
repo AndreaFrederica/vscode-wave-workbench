@@ -101,6 +101,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_clock_uncertainty -setup 0.25 -from [get_clocks sys] -to [get_clocks sys]",
     "set_clock_latency 0.2 [get_clocks sys]",
     "set_clock_latency -source -late -rise 0.4 [get_clocks sys]",
+    "set_clock_transition -fall 0.08 [get_clocks sys]",
     "set_input_delay -max 1.5 -clock [get_clocks sys] [get_ports data]",
     "set_output_delay -min 0.75 -clock_fall -clock [get_clocks sys] [get_ports q]",
     "set_input_delay -max 0.5 -add_delay -clock [get_clocks sys] [get_ports data]",
@@ -128,6 +129,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     { delay: 0.2, clocks: ["sys"] },
     { delay: 0.4, clocks: ["sys"], source: true, transition: "rising", earlyLate: "late" },
   ]);
+  assert.deepEqual(result.clockTransitions, [{ value: 0.08, clocks: ["sys"], transition: "falling" }]);
   assert.deepEqual(result.clockLatencyResolution, [{ clock: "sys", rules: [2, 1], appliedRules: [2, 1], selectedRule: 2 }]);
   assert.deepEqual(result.ioDelays, [
     { kind: "input", delay: 1.5, ports: ["top.data"], clock: ["sys"], check: "max" },
