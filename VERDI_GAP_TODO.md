@@ -11794,6 +11794,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 协议类型、独立 Rust 输出、分段合并和 TypeScript 构建通过，既有事务回归保持通过。
 - [ ] **剩余范围。** 本机 Verdi SDK 接口和手册核对尚未发现区间占用密度查询，重叠事务占用仍需专门原版 API 证据。
 
+### 长期对齐批次 1415
+
+- [x] **VCS-MX VHDL 日志恢复。** 当 `vcsmx_rebuild` 缺少 `debug_dump/src_files_vhdl` 时，Workbench 读取同一编译目录的 `sim.log`，恢复 `Parsing design file` 中的 VHDL 输入并把日志加入输入指纹。已有 debug 清单优先保留原生路径。
+- [x] **验证。** 合成 VCS-MX 工程在没有 VHDL debug 清单时恢复三份 VHDL 源和日志指纹。类型检查、构建及 VCS 配置定向测试通过。
+- [ ] **剩余范围。** 原始 `vhdlan` 选项、库映射和完整 gmake 依赖仍需从 VCS-MX 工件继续核对。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

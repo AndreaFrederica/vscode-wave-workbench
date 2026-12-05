@@ -289,6 +289,7 @@ export async function readVcsSourceInventory(
   rebuildFile: string,
   workingDirectory: string,
 ) {
+  type InventoryEntry = { path: string; fingerprint: string | null; text?: string; invalidEncoding?: boolean; parsedVhdl?: string[] };
   const directory = path.join(path.dirname(rebuildFile), "debug_dump");
   const names = (await readdir(directory, { withFileTypes: true }).catch(error => {
     if (error.code === "ENOENT" || error.code === "EACCES") return [];
@@ -297,7 +298,7 @@ export async function readVcsSourceInventory(
     .filter(entry => entry.isFile() && /^src_files_[A-Za-z0-9_]+$/.test(entry.name))
     .map(entry => entry.name)
     .sort();
-  const metadata = await Promise.all(names.map(async name => {
+  const metadata: InventoryEntry[] = await Promise.all(names.map(async name => {
     const filename = path.join(directory, name);
     const info = await readVcsMetadata(filename);
     if (info.text === undefined) return { path: filename, ...info };
@@ -325,10 +326,19 @@ export async function readVcsSourceInventory(
     }
   }));
   const inputs = metadata.filter(entry => entry.fingerprint !== null);
+  if (path.basename(rebuildFile) === "vcsmx_rebuild" && !names.includes("src_files_vhdl")) {
+    const log = path.join(workingDirectory, "sim.log");
+    const logMetadata = await readVcsMetadata(log);
+    if (logMetadata.text !== undefined && logMetadata.fingerprint !== null) {
+      const parsed = [...logMetadata.text.matchAll(/^Parsing design file ['"]([^'"]+)['"]\s*$/gm)]
+        .map(match => match[1]).filter(source => /\.(?:vhd|vhdl)$/i.test(source));
+      if (parsed.length) inputs.push({ path: log, ...logMetadata, parsedVhdl: parsed });
+    }
+  }
   const invalidEncoding = inputs.filter(entry => ("invalidEncoding" in entry && entry.invalidEncoding) || entry.text?.includes("\uFFFD"))
     .map(entry => entry.path);
   const sources = inputs.filter(entry => entry.text !== undefined)
-    .flatMap(entry => vcsSourceInventoryLines(entry.text!));
+    .flatMap(entry => [...vcsSourceInventoryLines(entry.text!), ...(entry.parsedVhdl ?? [])]);
   return {
     input: inputs[0] && { path: inputs[0].path, fingerprint: inputs[0].fingerprint },
     inputs: inputs.map(({ path: filename, fingerprint }) => ({ path: filename, fingerprint })),
