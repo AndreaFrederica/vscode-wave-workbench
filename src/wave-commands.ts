@@ -2948,6 +2948,7 @@ export function registerWaveCommands(
       const uncertaintyMatches = (selection: (typeof sdcUncertainties)[number]["from"], names: string[]) =>
         !selection || selection.kind !== "clocks" || selection.values.some((value) => names.includes(value));
       const sdcIoDelays = result.constraints?.ioDelays ?? [];
+      const sdcIoDelayResolution = result.constraints?.ioDelayResolution ?? [];
       const sdcLatencies = result.constraints?.clockLatencies ?? [];
       const sdcLatencyResolution = result.constraints?.clockLatencyResolution ?? [];
       const groups = result.sourceGroups.map((group) => ({
@@ -2981,9 +2982,10 @@ export function registerWaveCommands(
           }] : []),
           ...(sdcIoDelays.length ? [{
             label: "SDC I/O delays",
-            description: String(sdcIoDelays.length),
-            detail: sdcIoDelays.map(({ kind }) => kind + " delay").join(" · "),
+            description: String(sdcIoDelayResolution.length),
+            detail: sdcIoDelayResolution.map(({ kind, totalDelay }) => kind + " delay " + totalDelay).join(" · "),
             ioDelays: sdcIoDelays,
+            ioDelayResolution: sdcIoDelayResolution,
           }] : []),
           ...(sdcLatencies.length ? [{
             label: "SDC clock latencies",
@@ -3017,15 +3019,11 @@ export function registerWaveCommands(
         return;
       }
       if ("ioDelays" in option) {
-        await vscode.window.showQuickPick(option.ioDelays.map(({ kind, delay, ports, clock, check, transition, clockFall, addDelay }) => ({
-          label: kind + " delay " + delay,
+        await vscode.window.showQuickPick(option.ioDelayResolution.map(({ kind, port, totalDelay, appliedRules }) => ({
+          label: kind + " delay " + totalDelay,
           detail: [
-            ports.join(" · "),
-            clock?.join(" · "),
-            check,
-            transition,
-            clockFall ? "clock fall" : undefined,
-            addDelay ? "add delay" : undefined,
+            port,
+            "rules " + appliedRules.join(","),
           ].filter(Boolean).join(" · "),
         })), { title: "SDC I/O delays", matchOnDetail: true });
         return;

@@ -12081,3 +12081,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Verdi T-2022.06-SP2 对照。** 对同一 VCS KDB 运行 `schExtractClockDomain`，带 latency 的 SDC 返回 `import=1`、`extract=1`、`report=1`，短报表保留两个 User Specified 时钟域，但不输出 latency 数值或 slack。证据见 `/tmp/ww-sdc-latency-1455/verdi-xvfb.log`、`verdi/clock-summary.txt`。
 - [x] **验证。** 六项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1157 项测试、385 项通过、0 项失败、772 项跳过。
 - [ ] **真实能力限制。** Verdi nAnalyzer 的 `schShowClockDomain -dumpShortText` 在该版本只输出域和寄存器信息，无法作为 latency/slack 数值来源。Workbench 保留 SDC 规则和 PrimeTime 对照结果，实际 STA 延迟传播、优先级和 slack 仍需继续使用 PrimeTime 或其他 STA 报告核查。
+
+### 长期对齐批次 1456
+
+- [x] **I/O delay 叠加解析。** Workbench 新增 `constraints.ioDelayResolution`，按方向、端口、检查类型、边沿、clock_fall 和参考时钟分组。普通声明替换同组旧值，`-add_delay` 继续累加，并返回 applied rule 编号和最终 delay。
+- [x] **PrimeTime X-2025.06 对照。** 同一门级夹具使用 `set_input_delay 1.0` 加 `-add_delay 0.5`，`report_port -verbose` 返回 input delay `0.50/0.50/1.00/1.00`。`set_output_delay 1.2` 在 `captured` 上返回四项 `1.20`，参考时钟为 `sys_b`。证据见 `/tmp/ww-sdc-io-delay-1456/ports.txt` 和 `pt-port.log`。
+- [x] **桌面显示。** `SDC I/O delays` 现在显示每个端点的最终 delay 和应用规则编号，而不是只列出原始声明。
+- [x] **验证。** 六项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1157 项测试、385 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** 多时钟参考之间的 I/O delay 优先级、generated clock 端口传播、Verdi 原生端点延迟显示和真实 timing slack 对照仍需继续核查。

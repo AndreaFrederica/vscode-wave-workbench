@@ -62,6 +62,13 @@ type IoDelay = {
   clockFall?: boolean;
   addDelay?: boolean;
 };
+type IoDelayResolution = {
+  kind: IoDelay["kind"];
+  port: string;
+  rules: number[];
+  appliedRules: number[];
+  totalDelay: number;
+};
 type ClockLatency = {
   delay: number;
   clocks: string[];
@@ -221,6 +228,7 @@ export async function readClockSdc(
   const networkRules: NetworkRule[] = [];
   const clockUncertainties: ClockUncertainty[] = [];
   const ioDelays: IoDelay[] = [];
+  const ioDelayResolution: IoDelayResolution[] = [];
   const clockLatencies: ClockLatency[] = [];
   const pathChanges: PathChange[] = [];
   const issues: { command: string; reason: string }[] = [];
@@ -1037,6 +1045,33 @@ export async function readClockSdc(
     for (const pattern of latency.clocks)
       if (!matches(knownClocks, [pattern]))
         issue("set_clock_latency", "Unbound clock selector: " + pattern);
+  const ioGroups = new Map<string, { kind: IoDelay["kind"]; port: string; rules: { rule: number; delay: IoDelay }[] }>();
+  for (const [index, delay] of ioDelays.entries())
+    for (const port of delay.ports) {
+      const key = JSON.stringify([
+        delay.kind,
+        port,
+        delay.check ?? "all",
+        delay.transition ?? "all",
+        delay.clockFall ?? false,
+        delay.clock?.join("\u0000") ?? "",
+      ]);
+      const group = ioGroups.get(key) ?? { kind: delay.kind, port, rules: [] };
+      group.rules.push({ rule: index + 1, delay });
+      ioGroups.set(key, group);
+    }
+  for (const { kind, port, rules } of ioGroups.values()) {
+    let applied: { rule: number; delay: IoDelay }[] = [];
+    for (const item of rules)
+      applied = item.delay.addDelay ? [...applied, item] : [item];
+    ioDelayResolution.push({
+      kind,
+      port,
+      rules: rules.map(({ rule }) => rule),
+      appliedRules: applied.map(({ rule }) => rule),
+      totalDelay: applied.reduce((sum, { delay }) => sum + delay.delay, 0),
+    });
+  }
   const clockLatencyResolution: ClockLatencyResolution[] = knownClocks.map((clock) => {
     const rules = clockLatencies
       .map((latency, index) => ({ latency, rule: index + 1 }))
@@ -1113,6 +1148,7 @@ export async function readClockSdc(
     ...(networkRules.length && { networkRules }),
     ...(clockUncertainties.length && { clockUncertainties }),
     ...(ioDelays.length && { ioDelays }),
+    ...(ioDelayResolution.length && { ioDelayResolution }),
     ...(clockLatencies.length && { clockLatencies }),
     ...(clockLatencies.length && { clockLatencyResolution }),
     issues,
