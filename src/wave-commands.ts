@@ -2955,6 +2955,8 @@ export function registerWaveCommands(
       const sdcCaseAnalyses = result.constraints?.caseAnalyses ?? [];
       const sdcLoads = result.constraints?.loadConstraints ?? [];
       const sdcDrivingCells = result.constraints?.drivingCellConstraints ?? [];
+      const sdcSizeOnly = result.constraints?.sizeOnlyConstraints ?? [];
+      const sdcCriticalRanges = result.constraints?.criticalRangeConstraints ?? [];
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
           description:
@@ -3025,6 +3027,18 @@ export function registerWaveCommands(
             detail: sdcDrivingCells.map(({ libCell, pin }) => [libCell, pin].filter(Boolean).join("/") || "none").join(" · "),
             drivingCellConstraints: sdcDrivingCells,
           }] : []),
+          ...(sdcSizeOnly.length ? [{
+            label: "SDC size-only constraints",
+            description: String(sdcSizeOnly.length),
+            detail: sdcSizeOnly.map(({ objects }) => objects.join(" · ")).join(" · "),
+            sizeOnlyConstraints: sdcSizeOnly,
+          }] : []),
+          ...(sdcCriticalRanges.length ? [{
+            label: "SDC critical ranges",
+            description: String(sdcCriticalRanges.length),
+            detail: sdcCriticalRanges.map(({ value }) => String(value)).join(" · "),
+            criticalRangeConstraints: sdcCriticalRanges,
+          }] : []),
           ...(importIssues.length ? [{
             label: "SDC import issues",
             description: String(importIssues.length),
@@ -3091,6 +3105,20 @@ export function registerWaveCommands(
           label: none ? "Remove driving cell" : "Driving cell " + [libCell, pin].filter(Boolean).join("/"),
           detail: [objects.join(" · "), library, check, transition, inputTransitionRise, inputTransitionFall, noDesignRule ? "no design rule" : undefined, dontScale ? "dont scale" : undefined, multiplyBy ? "×" + multiplyBy : undefined].filter(Boolean).join(" · "),
         })), { title: "SDC driving cells", matchOnDetail: true });
+        return;
+      }
+      if ("sizeOnlyConstraints" in option) {
+        await vscode.window.showQuickPick(option.sizeOnlyConstraints.map(({ objects }) => ({
+          label: "Size-only",
+          detail: objects.join(" · "),
+        })), { title: "SDC size-only constraints", matchOnDetail: true });
+        return;
+      }
+      if ("criticalRangeConstraints" in option) {
+        await vscode.window.showQuickPick(option.criticalRangeConstraints.map(({ value, objects }) => ({
+          label: "Critical range " + value,
+          detail: objects.join(" · "),
+        })), { title: "SDC critical ranges", matchOnDetail: true });
         return;
       }
       if (!("group" in option)) {

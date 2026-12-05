@@ -82,6 +82,8 @@ type DrivingCellConstraint = {
   multiplyBy?: number;
   none?: boolean;
 };
+type SizeOnlyConstraint = { objects: string[] };
+type CriticalRangeConstraint = { value: number; objects: string[] };
 type IoDelay = {
   kind: "input" | "output";
   delay: number;
@@ -261,6 +263,8 @@ export async function readClockSdc(
   const caseAnalyses: CaseAnalysis[] = [];
   const loadConstraints: LoadConstraint[] = [];
   const drivingCellConstraints: DrivingCellConstraint[] = [];
+  const sizeOnlyConstraints: SizeOnlyConstraint[] = [];
+  const criticalRangeConstraints: CriticalRangeConstraint[] = [];
   const ioDelays: IoDelay[] = [];
   const ioDelayResolution: IoDelayResolution[] = [];
   const clockLatencies: ClockLatency[] = [];
@@ -990,6 +994,29 @@ export async function readClockSdc(
             }),
             ...(options.has("-none") && { none: true }),
           });
+        } else if (command === "set_size_only") {
+          const options = argumentsFor(args, [], []);
+          if (options.positional.length !== 1)
+            throw Error("Expected one size-only object collection");
+          const selected = selector(options.positional[0], "objects");
+          if (selected.kind === "clocks")
+            throw Error("Size-only requires design objects");
+          const objectsBound = await objects(selected, command, true);
+          if (!objectsBound.length) return "";
+          sizeOnlyConstraints.push({ objects: objectsBound });
+        } else if (command === "set_critical_range") {
+          const options = argumentsFor(args, [], []);
+          if (options.positional.length !== 2)
+            throw Error("Expected one critical-range value and one object collection");
+          const selected = selector(options.positional[1], "objects");
+          if (selected.kind === "clocks")
+            throw Error("Critical range requires design objects");
+          const objectsBound = await objects(selected, command, true);
+          if (!objectsBound.length) return "";
+          criticalRangeConstraints.push({
+            value: number(options.positional[0], "critical range", true),
+            objects: objectsBound,
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -1282,6 +1309,8 @@ export async function readClockSdc(
     ...(caseAnalyses.length && { caseAnalyses }),
     ...(loadConstraints.length && { loadConstraints }),
     ...(drivingCellConstraints.length && { drivingCellConstraints }),
+    ...(sizeOnlyConstraints.length && { sizeOnlyConstraints }),
+    ...(criticalRangeConstraints.length && { criticalRangeConstraints }),
     ...(ioDelays.length && { ioDelays }),
     ...(ioDelayResolution.length && { ioDelayResolution }),
     ...(clockLatencies.length && { clockLatencies }),

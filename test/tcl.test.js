@@ -105,6 +105,8 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_case_analysis 0 [get_ports data]",
     "set_load -max -fall 0.12 -subtract_pin_load [get_ports q]",
     "set_driving_cell -lib_cell NAND2_X1 -pin A -max -rise -input_transition_rise 0.03 [get_ports data]",
+    "set_size_only [get_cells u0]",
+    "set_critical_range 0.2 [get_ports q]",
     "set_input_delay -max 1.5 -clock [get_clocks sys] [get_ports data]",
     "set_output_delay -min 0.75 -clock_fall -clock [get_clocks sys] [get_ports q]",
     "set_input_delay -max 0.5 -add_delay -clock [get_clocks sys] [get_ports data]",
@@ -113,6 +115,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     async children() { return [{ fullname: "top" }]; },
     async resolve(fullname) {
       if (["top.clk", "top.data", "top.q"].includes(fullname)) return { fullname, kind: "npiPort" };
+      if (fullname === "top.u0") return { fullname, kind: "npiModule" };
     },
     kind: "verilator",
   };
@@ -140,6 +143,8 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
   assert.deepEqual(result.drivingCellConstraints, [{
     objects: ["top.data"], libCell: "NAND2_X1", pin: "A", check: "max", transition: "rising", inputTransitionRise: 0.03,
   }]);
+  assert.deepEqual(result.sizeOnlyConstraints, [{ objects: ["top.u0"] }]);
+  assert.deepEqual(result.criticalRangeConstraints, [{ value: 0.2, objects: ["top.q"] }]);
   assert.deepEqual(result.clockLatencyResolution, [{ clock: "sys", rules: [2, 1], appliedRules: [2, 1], selectedRule: 2 }]);
   assert.deepEqual(result.ioDelays, [
     { kind: "input", delay: 1.5, ports: ["top.data"], clock: ["sys"], check: "max" },

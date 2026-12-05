@@ -12136,3 +12136,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 同一门级设计接受 `set_driving_cell`，`report_port -verbose` 保留指定 `AN2/A` 驱动字段。LSI 库中该临时端口模型没有完整驱动单元匹配，PrimeTime 同时给出 PTE-041 警告，证据见 `/tmp/ww-sdc-driving-cell-1462/report.txt` 和 `pt-an2.log`。
 - [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
 - [ ] **真实能力限制。** 库单元 pin 的有效性、library 映射、驱动转换传播和 Verdi 原生 driving-cell 数值显示仍需使用匹配的标准时序库继续核查。
+
+### 长期对齐批次 1463
+
+- [x] **STA 元数据导入。** `set_size_only` 和 `set_critical_range` 现在绑定设计对象并进入 `constraints.sizeOnlyConstraints`、`constraints.criticalRangeConstraints`。
+- [x] **桌面入口。** Clock Domains 新增 `SDC size-only constraints` 和 `SDC critical ranges` 项，显示对象和值。
+- [x] **PrimeTime 边界核查。** PrimeTime X-2025.06 接受 `set_size_only [get_cells launch]`。本机 PrimeTime 对 `set_critical_range` 返回 `CMD-005 unknown command`，Workbench 保留该命令作为 SDC/综合侧约束证据，不把它宣称为 PrimeTime timing API。
+- [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
+- [ ] **真实能力限制。** `set_critical_range` 的综合工具语义、有效门级映射和 Verdi 原生显示仍需使用支持该命令的工具继续核查。
