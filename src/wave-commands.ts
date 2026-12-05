@@ -2954,6 +2954,7 @@ export function registerWaveCommands(
       const sdcTransitions = result.constraints?.clockTransitions ?? [];
       const sdcCaseAnalyses = result.constraints?.caseAnalyses ?? [];
       const sdcLoads = result.constraints?.loadConstraints ?? [];
+      const sdcDrivingCells = result.constraints?.drivingCellConstraints ?? [];
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
           description:
@@ -3018,6 +3019,12 @@ export function registerWaveCommands(
             detail: sdcLoads.map(({ value, check }) => value + (check ? " " + check : "")).join(" · "),
             loadConstraints: sdcLoads,
           }] : []),
+          ...(sdcDrivingCells.length ? [{
+            label: "SDC driving cells",
+            description: String(sdcDrivingCells.length),
+            detail: sdcDrivingCells.map(({ libCell, pin }) => [libCell, pin].filter(Boolean).join("/") || "none").join(" · "),
+            drivingCellConstraints: sdcDrivingCells,
+          }] : []),
           ...(importIssues.length ? [{
             label: "SDC import issues",
             description: String(importIssues.length),
@@ -3077,6 +3084,13 @@ export function registerWaveCommands(
           label: "Load " + value,
           detail: [objects.join(" · "), check, transition, subtractPinLoad ? "subtract pin load" : undefined].filter(Boolean).join(" · "),
         })), { title: "SDC load constraints", matchOnDetail: true });
+        return;
+      }
+      if ("drivingCellConstraints" in option) {
+        await vscode.window.showQuickPick(option.drivingCellConstraints.map(({ objects, libCell, pin, library, check, transition, inputTransitionRise, inputTransitionFall, noDesignRule, dontScale, multiplyBy, none }) => ({
+          label: none ? "Remove driving cell" : "Driving cell " + [libCell, pin].filter(Boolean).join("/"),
+          detail: [objects.join(" · "), library, check, transition, inputTransitionRise, inputTransitionFall, noDesignRule ? "no design rule" : undefined, dontScale ? "dont scale" : undefined, multiplyBy ? "×" + multiplyBy : undefined].filter(Boolean).join(" · "),
+        })), { title: "SDC driving cells", matchOnDetail: true });
         return;
       }
       if (!("group" in option)) {

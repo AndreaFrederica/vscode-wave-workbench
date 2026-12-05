@@ -12128,3 +12128,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 同一门级端口使用 `set_load -max -fall 0.12`，`report_port -verbose` 返回 captured 的 fall load `0.1200`。证据见 `/tmp/ww-sdc-load-1461/report.txt` 和 `pt.log`。
 - [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** Load 叠加优先级、库单元 pin load、generated clock 端点传播和 Verdi 原生 load 数值显示仍需继续核查。
+
+### 长期对齐批次 1462
+
+- [x] **Driving cell 导入。** `set_driving_cell` 支持 lib cell、pin、library、min/max、rise/fall、输入转换时间、倍率和设计规则选项，结果进入 `constraints.drivingCellConstraints`。
+- [x] **桌面入口。** Clock Domains 新增 `SDC driving cells` 项，显示端口、库单元、pin、检查、转换和 no-design-rule 等字段。
+- [x] **PrimeTime X-2025.06 对照。** 同一门级设计接受 `set_driving_cell`，`report_port -verbose` 保留指定 `AN2/A` 驱动字段。LSI 库中该临时端口模型没有完整驱动单元匹配，PrimeTime 同时给出 PTE-041 警告，证据见 `/tmp/ww-sdc-driving-cell-1462/report.txt` 和 `pt-an2.log`。
+- [x] **验证。** 七项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1158 项测试、386 项通过、0 项失败、772 项跳过。
+- [ ] **真实能力限制。** 库单元 pin 的有效性、library 映射、驱动转换传播和 Verdi 原生 driving-cell 数值显示仍需使用匹配的标准时序库继续核查。

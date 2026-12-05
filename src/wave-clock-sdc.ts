@@ -68,6 +68,20 @@ type LoadConstraint = {
   transition?: Transition;
   subtractPinLoad?: boolean;
 };
+type DrivingCellConstraint = {
+  objects: string[];
+  libCell?: string;
+  pin?: string;
+  library?: string;
+  check?: "min" | "max";
+  transition?: Transition;
+  inputTransitionRise?: number;
+  inputTransitionFall?: number;
+  noDesignRule?: boolean;
+  dontScale?: boolean;
+  multiplyBy?: number;
+  none?: boolean;
+};
 type IoDelay = {
   kind: "input" | "output";
   delay: number;
@@ -246,6 +260,7 @@ export async function readClockSdc(
   const clockTransitions: ClockTransition[] = [];
   const caseAnalyses: CaseAnalysis[] = [];
   const loadConstraints: LoadConstraint[] = [];
+  const drivingCellConstraints: DrivingCellConstraint[] = [];
   const ioDelays: IoDelay[] = [];
   const ioDelayResolution: IoDelayResolution[] = [];
   const clockLatencies: ClockLatency[] = [];
@@ -934,6 +949,47 @@ export async function readClockSdc(
             }),
             ...(options.has("-subtract_pin_load") && { subtractPinLoad: true }),
           });
+        } else if (command === "set_driving_cell") {
+          const options = argumentsFor(
+            args,
+            ["-min", "-max", "-rise", "-fall", "-no_design_rule", "-dont_scale", "-none"],
+            ["-lib_cell", "-pin", "-library", "-input_transition_rise", "-input_transition_fall", "-multiply_by"],
+          );
+          if (options.positional.length !== 1)
+            throw Error("Expected one driving-cell object collection");
+          if (options.has("-min") && options.has("-max"))
+            throw Error("Driving cell cannot be both min and max");
+          if (options.has("-rise") && options.has("-fall"))
+            throw Error("Driving cell cannot be both rise and fall");
+          const selected = selector(options.positional[0], "objects");
+          if (selected.kind === "clocks")
+            throw Error("Driving cell requires design objects");
+          const objectsBound = await objects(selected, command, true);
+          if (!objectsBound.length) return "";
+          drivingCellConstraints.push({
+            objects: objectsBound,
+            ...(options.one("-lib_cell") && { libCell: options.one("-lib_cell")!.value }),
+            ...(options.one("-pin") && { pin: options.one("-pin")!.value }),
+            ...(options.one("-library") && { library: options.one("-library")!.value }),
+            ...(options.has("-min") !== options.has("-max") && {
+              check: options.has("-min") ? "min" : "max",
+            }),
+            ...(options.has("-rise") !== options.has("-fall") && {
+              transition: options.has("-rise") ? "rising" : "falling",
+            }),
+            ...(options.one("-input_transition_rise") && {
+              inputTransitionRise: number(options.one("-input_transition_rise"), "input transition rise", true),
+            }),
+            ...(options.one("-input_transition_fall") && {
+              inputTransitionFall: number(options.one("-input_transition_fall"), "input transition fall", true),
+            }),
+            ...(options.has("-no_design_rule") && { noDesignRule: true }),
+            ...(options.has("-dont_scale") && { dontScale: true }),
+            ...(options.one("-multiply_by") && {
+              multiplyBy: number(options.one("-multiply_by"), "driving-cell multiplier", true),
+            }),
+            ...(options.has("-none") && { none: true }),
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -1225,6 +1281,7 @@ export async function readClockSdc(
     ...(clockTransitions.length && { clockTransitions }),
     ...(caseAnalyses.length && { caseAnalyses }),
     ...(loadConstraints.length && { loadConstraints }),
+    ...(drivingCellConstraints.length && { drivingCellConstraints }),
     ...(ioDelays.length && { ioDelays }),
     ...(ioDelayResolution.length && { ioDelayResolution }),
     ...(clockLatencies.length && { clockLatencies }),
