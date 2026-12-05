@@ -11806,6 +11806,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 合成工程同时提供新旧日志时只恢复 `vhdlan.log` 的 VHDL 源。配置测试、类型检查和构建通过。
 - [ ] **剩余范围。** 原始 `vhdlan` 选项、库映射和完整 gmake 依赖仍需从 VCS-MX 工件继续核对。
 
+### 长期对齐批次 1417
+
+- [x] **VCS-MX 生成选项证据。** `csrc/vh/scscomm.c` 中的 `VhdlOptions` 现在加入 VCS-MX 输入指纹，并以 manifest 注释保留生成后的统一仿真选项，便于诊断和重建审计。
+- [x] **验证。** 合成 `scscomm.c` 核对选项内容、输入指纹和 manifest 输出。TypeScript 类型检查、构建及 VCS-MX 定向测试通过。
+- [ ] **剩余范围。** 该字段属于生成后的 VHDL 仿真设置，仍不能替代缺失的原始 `vhdlan` 命令和库映射。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

@@ -27,6 +27,7 @@ export interface SimulationManifest {
   defaultTimescale?: string;
   vcsPli?: { table: string; library?: string; calls?: string[] }[];
   vcsTraceLibrary?: string;
+  vcsMxVhdlOptions?: string;
   externalSystemCalls?: string[];
   unverifiedVcsParameterPaths?: string[];
   unsupported: string[];
@@ -339,6 +340,16 @@ export async function readVcsSourceInventory(
       }
     }
   }
+  let vhdlOptions: string | undefined;
+  if (path.basename(rebuildFile) === "vcsmx_rebuild") {
+    const source = path.join(workingDirectory, "csrc", "vh", "scscomm.c");
+    const metadataEntry = await readVcsMetadata(source);
+    const match = metadataEntry.text?.match(/VhdlOptions\s*,\s*"((?:\\.|[^"\\])*)"/);
+    if (match && metadataEntry.fingerprint !== null) {
+      vhdlOptions = match[1].replaceAll("\\\\", "\\").replaceAll('\\"', '"');
+      inputs.push({ path: source, ...metadataEntry });
+    }
+  }
   const invalidEncoding = inputs.filter(entry => ("invalidEncoding" in entry && entry.invalidEncoding) || entry.text?.includes("\uFFFD"))
     .map(entry => entry.path);
   const sources = inputs.filter(entry => entry.text !== undefined)
@@ -347,6 +358,7 @@ export async function readVcsSourceInventory(
     input: inputs[0] && { path: inputs[0].path, fingerprint: inputs[0].fingerprint },
     inputs: inputs.map(({ path: filename, fingerprint }) => ({ path: filename, fingerprint })),
     invalidEncoding,
+    vhdlOptions,
     files:
       sources.length &&
       sources.length <= 16384 &&
@@ -490,6 +502,7 @@ export async function readSimulationFilelist(
   const active = new Set<string>();
   const sourceHashes = new Map<string, string | undefined>();
   const diagnostics = new Set<string>();
+  if (vcsInventory?.vhdlOptions) manifest.vcsMxVhdlOptions = vcsInventory.vhdlOptions;
   for (const filename of vcsInventory?.invalidEncoding ?? [])
     diagnostics.add("Invalid UTF-8 VCS source inventory " + filename);
   const parameterOptions: { flag: "-G" | "-pvalue+"; value: string }[] = [];
@@ -1064,6 +1077,7 @@ export function previewVideManifest(manifest: SimulationManifest) {
       ({ table, library }) =>
         "# VCS PLI " + comment([table, library].filter(Boolean).join(" · ")),
     ),
+    ...(manifest.vcsMxVhdlOptions ? ["# VCS-MX generated VHDL options " + comment(manifest.vcsMxVhdlOptions)] : []),
   ];
   return notes.join("\n") + "\n\n" + traceVideManifest(manifest);
 }
