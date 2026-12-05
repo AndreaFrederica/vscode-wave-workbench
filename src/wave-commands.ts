@@ -28,7 +28,7 @@ import {
 import {
   activeUvmObjections, hasOrderedUvmObjectionLifecycle, uvmComponentCreationStream, uvmComponentObjectIdStream,
   compareUvmSequences, preferredRecordedUvmFactoryOverride, recordedUvmClassSourceLocations,
-  recordedUvmFactoryRelation, recordedUvmFactoryResolution, recordedUvmSequenceRows, relatedRecordedUvmFactory, uvmHistoryStream,
+  recordedUvmFactoryRelation, recordedUvmFactoryResolution, recordedUvmFactoryTypeOrigin, recordedUvmSequenceRows, relatedRecordedUvmFactory, uvmHistoryStream,
   uvmSequenceSortColumns, type RecordedUvmCompilationUnit,
   uvmObjectionStreams, uvmPhaseBreakpoint, uvmPhaseIdentity, verdiActiveUvmObjectionRows,
 } from "./verification-uvm-history";
@@ -460,10 +460,11 @@ export function registerWaveCommands(
       });
       const registered = snapshot.namedTypes.map((type, index) => synthetic(type, index + 1, {
         Action: "REGISTERED", "Original Type": type, "Override Type": "", Instance: "",
+        "Type Origin": recordedUvmFactoryTypeOrigin(type),
       }));
       const overrides = snapshot.overrides.map((override, index) => synthetic(override.overrideType, index + 1 + registered.length, {
         Action: "REGISTERED OVERRIDE", "Original Type": override.originalType,
-        "Override Type": override.overrideType, Instance: override.instance || "<global>",
+        "Override Type": override.overrideType, Instance: override.instance || "<global>", "Type Origin": "user",
       }));
       return [event, ...registered, ...overrides];
     }) : events;
@@ -477,6 +478,7 @@ export function registerWaveCommands(
         attributes.set("Original Type", event.uvmFactory.originalType);
         attributes.set("Override Type", event.uvmFactory.overrideType);
         attributes.set("Instance", event.uvmFactory.instance || "<global>");
+        attributes.set("Type Origin", "user");
         if (resolution) {
           attributes.set("Related Records", resolution.related);
           attributes.set("Override Scope", resolution.scopes.join(", ") || "none");
@@ -491,6 +493,7 @@ export function registerWaveCommands(
         attributes.set("Registered Types", snapshot.registeredTypeCount ?? snapshot.namedTypes.length);
         attributes.set("Instance Overrides", snapshot.overrides.filter(override => override.instance !== undefined).length);
         attributes.set("Type Overrides", snapshot.overrides.filter(override => override.instance === undefined).length);
+        attributes.set("Type Origin", "snapshot");
       }
       if (sequence) {
         if (event.message) attributes.set("Name", event.message);
@@ -619,7 +622,7 @@ export function registerWaveCommands(
         const overrideRecord = action === "REGISTERED OVERRIDE" || action === "SET" ||
           action === "CREATE" && originalType !== overrideType;
         const typeVisible = factoryType === "all" || factoryType === "user"
-          ? action !== "FACTORY SNAPSHOT"
+          ? row.attributes.get("Type Origin") === "user"
           : overrideRecord;
         return (!visible || visible.has(row.event)) &&
           (!factoryView || typeVisible) &&

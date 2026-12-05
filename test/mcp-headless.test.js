@@ -11175,7 +11175,9 @@ test("native UVM factory history confines override matches to the recorded insta
 });
 
 test("UVM factory instance matching supports POSIX character classes and ranges", () => {
-  const { recordedUvmFactoryRelation, recordedUvmFactoryResolution, relatedRecordedUvmFactory } = require("../dist/verification-uvm-history");
+  const { recordedUvmFactoryRelation, recordedUvmFactoryResolution, recordedUvmFactoryTypeOrigin, relatedRecordedUvmFactory } = require("../dist/verification-uvm-history");
+  assert.equal(recordedUvmFactoryTypeOrigin("uvm_sequence_item"), "library");
+  assert.equal(recordedUvmFactoryTypeOrigin("payload"), "user");
   const event = (action, instance) => ({ path: "factory", record: action === "set" ? 1 : 2,
     attributes: {}, uvmFactory: { action, originalType: "payload", overrideType: "general_payload", instance },
     nativeTime: { start: "1", scaleFs: "1" }, nativeTransaction: { id: String(action === "set" ? 1 : 2), segment: { index: 1, path: "factory.fsdb", nativeId: String(action === "set" ? 1 : 2) } } });

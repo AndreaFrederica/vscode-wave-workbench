@@ -11764,6 +11764,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** 合成非法字节清单核对诊断、有效源恢复和输入指纹保留。TypeScript 类型检查、构建及清单定向测试通过。
 - [ ] **剩余范围。** 其他厂商专用编码和清单转义规则仍需真实工具输出核对。
 
+### 长期对齐批次 1410
+
+- [x] **Factory User Types 来源字段。** 注册快照中的 `uvm_`、`ovm_` 和 `vmm_` 标准类标为 library，其余注册类、覆盖类和 FAC_TRACE 记录标为 user。`User Types Only` 现在依据结构化 `Type Origin` 过滤，并在详情中显示来源类别。
+- [x] **验证。** 类型来源函数覆盖标准库前缀和测试台类名。TypeScript 类型检查、构建和 Factory 定向测试通过。
+- [ ] **剩余范围。** 前缀识别仍是离线回退规则，真实 Verdi 可用的注册来源文件和其他 UVM 版本分类方式仍需对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。
