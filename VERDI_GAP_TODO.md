@@ -11914,6 +11914,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Workbench 边界处理。** 时间轴刷新保留失败状态并允许录波封存后再次刷新。已完成 FSDB 的真实 VNC 刷新按钮验收见批次 1432。
 - [ ] **真实能力限制。** Verdi T-2022.06-SP2 NPI 和当前独立 FSDB 读者都不能读取该 VCS 运行中尚未完成目录的事务。需要仿真器提供可读的在线 Protocol Analyzer 服务或结束/封存录波后才能显示增量事务和未结束事务。
 
+### 长期对齐批次 1434
+
+- [x] **Factory View 默认筛选对齐。** 对照 `UVMDebugUserGuide.pdf` 第 59 页，离线 Factory View 的 `View By` 初始值从 `All Types` 改为 `User Types Only`。用户仍可在同一选择器中切换 `All Types` 和 `Override Types Only`。
+- [x] **字段语义保持。** 注册类型继续按来源归类，录波中的设置和创建记录继续保留覆盖关系、实例范围、优先级摘要和波形跳转。未提供来源证据的类型不会被猜测为用户类。
+- [x] **验证。** TypeScript 类型检查、构建和完整 Node 回归通过。Node 共 1154 项，382 项通过，0 项失败，772 项按夹具条件跳过。已有真实 VCS UVM factory 桌面夹具和 FSDB 证据位于 `/tmp/ww-factory-reference-1370.6nofvu`。
+- [ ] **剩余范围。** 原生 Verdi Factory View 的注册树展开、Override Instance Creation 独立窗格、类浏览器来源和多条同优先级覆盖的原版 tie-break 仍需继续桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

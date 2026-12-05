@@ -589,7 +589,7 @@ export function registerWaveCommands(
     };
     const filters = new Map<string, Attribute>();
     let factoryAction: "set" | "create" | undefined;
-    let factoryType: "all" | "user" | "override" = "all";
+    let factoryType: "all" | "user" | "override" = factoryView ? "user" : "all";
     const filter = { label: "Filter history by attribute" };
     const clear = { label: "Clear history filters" };
     const allFactory = { label: "Show all factory records" };
