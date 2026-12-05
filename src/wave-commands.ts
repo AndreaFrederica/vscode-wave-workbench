@@ -1951,8 +1951,8 @@ export function registerWaveCommands(
           assertCurrent();
           return sources;
         },
-        saveTracks(refs, conditions, collapsed, text) {
-          saveTrackLayout(viewer, filename, refs, conditions, collapsed, text, [...nativeRows.values()]);
+        saveTracks(refs, conditions, collapsed, text, overviewMode) {
+          saveTrackLayout(viewer, filename, refs, conditions, collapsed, text, [...nativeRows.values()], overviewMode);
         },
         async createVirtualStream(definition, column, signal) {
           const baseline = transactionRestorations.get(viewer);
@@ -2023,6 +2023,7 @@ export function registerWaveCommands(
   function saveTrackLayout(
     viewer: Viewer, filename: string, tracks: TransactionTrackRef[], conditions?: TransactionTrackConditions[],
     collapsed?: TransactionTrackRef[], text?: TransactionTrackText | null, nativeRows: VerdiTransactionRows[] = [],
+    overviewMode?: import("./wave-virtual-stream-project").TransactionOverviewMode,
   ) {
     const document = viewer.document;
     const previous = trackLayout(viewer, filename);
@@ -2043,11 +2044,13 @@ export function registerWaveCommands(
         JSON.stringify(previous?.conditions ?? []) === JSON.stringify(savedConditions ?? []) &&
         JSON.stringify(previous?.collapsed ?? []) === JSON.stringify(savedCollapsed ?? []) &&
         JSON.stringify(previous?.text ?? null) === JSON.stringify(savedText ?? null) &&
+        previous?.overviewMode === overviewMode &&
         JSON.stringify(previous?.verdiRows ?? []) === JSON.stringify(savedNativeRows)) return;
     const remaining = (document.transactionTrackLayouts ?? []).filter(layout => layout !== previous);
     if (tracks.length || savedConditions?.length || savedText) remaining.push({
       recording: resolve(filename) === resolve(viewer.uri.fsPath) ? undefined : filename,
       tracks,
+      ...(overviewMode && { overviewMode }),
       ...(savedConditions?.length && { conditions: savedConditions }),
       ...(savedCollapsed?.length && { collapsed: savedCollapsed }),
       ...(savedText && { text: savedText }),

@@ -11838,6 +11838,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **验证。** TypeScript 类型检查、构建和完整 Node 回归通过，后端两种语义的真实 Verdi/独立录波结果见批次 1420。
 - [ ] **剩余范围。** 该时间轴切换当前保存在会话内，尚未写入 `.waveproj` 或 Verdi session。原版 Verdi UI 的默认密度和交互布局仍待桌面对照。
 
+### 长期对齐批次 1422
+
+- [x] **工程持久化。** 事务轨道布局新增可选 `overviewMode`，保存 `.waveproj` 时记录当前语义，重开工程通过 `restoreTracks` 恢复。旧布局缺少该字段时继续采用 `transaction-start`。
+- [x] **验证。** 分段 FSDB 工程读写测试覆盖 `interval-occupancy` 布局字段，类型检查、构建及定向项目测试通过。
+- [ ] **剩余范围。** Verdi `.rc` session 尚未保存 Workbench 的概览语义，原版 Verdi 默认概览布局仍需桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

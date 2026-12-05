@@ -6482,7 +6482,7 @@ test("wave projects preserve segment-qualified selections and reject changed mem
   assert.equal(await fsdbContentHash(member), await waveformHash(member));
   const sha256 = await fsdbContentHash(manifest);
   const stream = { name: "Selected", recording: manifest, expressions: [], selectedResults: { ids: ["2:0"], sha256 } };
-  const layout = { recording: manifest, tracks: [["virtual", "Selected"]] };
+  const layout = { recording: manifest, tracks: [["virtual", "Selected"]], overviewMode: "interval-occupancy" };
   const track = { recording: manifest, sha256, stream: "tb.sequences",
     executions: [{ id: "2:0", name: "sequence", startFs: "1000", endFs: "2000" }] };
   await saveWaveProject(path.join(capture, "review.waveproj"), member, { chosen: [], uvmSequenceTracks: [track] },

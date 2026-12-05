@@ -12,7 +12,7 @@ import { validTransactionId } from "./shared/fsdb-reference";
 import { assertFsdbRecordingIdentity } from "./fsdb-recording";
 import type {
   TransactionHierarchyMode, TransactionRowMode, TransactionScope, TransactionTrackColor, TransactionTrackConditions, TransactionTrackLayout,
-  TransactionTrackRef, TransactionTrackText,
+  TransactionTrackRef, TransactionTrackText, TransactionOverviewMode,
   VirtualStreamDefinition,
 } from "./wave-virtual-stream-project";
 import { isHierarchyRowMode, isVerdiHierarchyMode, separatesTransactionMessages } from "./wave-virtual-stream-project";
@@ -60,7 +60,7 @@ type TrackWindow = TrackGeometry & {
   related?: TrackInterval[];
   labels?: TrackLabel[];
 };
-export type TransactionOverviewMode = "transaction-start" | "interval-occupancy";
+export type { TransactionOverviewMode } from "./wave-virtual-stream-project";
 type TableSort = { column: string; descending: boolean };
 const defaultColumns = [
   { key: "transaction", label: "Transaction" },
@@ -210,7 +210,8 @@ type TransactionTimelineTabs = {
   }>;
   readTracks(refs: TransactionTrackRef[], signal: AbortSignal): Promise<TransactionTrackSource[]>;
   saveTracks(refs: TransactionTrackRef[], conditions?: TransactionTrackConditions[],
-    collapsed?: TransactionTrackRef[], text?: TransactionTrackText | null): void;
+    collapsed?: TransactionTrackRef[], text?: TransactionTrackText | null,
+    overviewMode?: TransactionOverviewMode): void;
   createVirtualStream(definition: VirtualStreamDefinition, column: vscode.ViewColumn | undefined, signal: AbortSignal): Promise<void>;
   reopenVirtualStreams(column: vscode.ViewColumn | undefined, signal: AbortSignal): Promise<void>;
   removeVirtualStream(name: string): void;
@@ -1193,7 +1194,7 @@ export function showTransactionTimeline(
     const collapsed = conditions && refs.filter(ref => ref[2] === undefined && collapsedStreams.has(streamKey(ref)));
     const { names, detail, limit } = textOptions;
     const text = names || detail || limit || trackText.size ? { ...textOptions, streams: [...trackText.values()] } : null;
-    tabs.saveTracks(refs, conditions, collapsed, conditions && text);
+    tabs.saveTracks(refs, conditions, collapsed, conditions && text, overviewMode);
   }
 
   async function configureTrackText(id: string) {
@@ -1257,6 +1258,7 @@ export function showTransactionTimeline(
   async function applyTracks(
     refs: TransactionTrackRef[], signal: AbortSignal, conditions?: TransactionTrackConditions[],
     collapsed?: TransactionTrackRef[], text?: TransactionTrackText | null,
+    savedOverviewMode?: TransactionOverviewMode,
   ) {
     if (!tabs || !time) return;
     trackConfiguration?.abort();
@@ -1299,6 +1301,7 @@ export function showTransactionTimeline(
       throw error;
     }
     if (combined.aborted) return;
+    if (savedOverviewMode) overviewMode = savedOverviewMode;
     trackFilterRequest?.abort();
     trackFilterStatus = "";
     tracks.clear();
@@ -2230,7 +2233,7 @@ export function showTransactionTimeline(
   const tab: TransactionTimelineTab = {
     filename: file, recording, scope: tabs?.scope ?? "", virtual: virtual?.definition.name,
     restoreTracks: !virtual && !tabs?.nativeScope && clock ?
-      (layout, signal) => applyTracks(layout.tracks, signal, layout.conditions ?? [], layout.collapsed ?? [], layout.text ?? null) : undefined,
+      (layout, signal) => applyTracks(layout.tracks, signal, layout.conditions ?? [], layout.collapsed ?? [], layout.text ?? null, layout.overviewMode) : undefined,
     dispose() { panel.dispose(); },
     reveal() { if (!lifetime.signal.aborted) panel.reveal(); },
     cancelSearch, match: matchTransactions, selectMatch,
@@ -3134,6 +3137,7 @@ export function showTransactionTimeline(
       }
       if (action === "toggle-overview-mode" && clock && time && !choosingTracks && !sessionFileBusy) {
         overviewMode = overviewMode === "transaction-start" ? "interval-occupancy" : "transaction-start";
+        saveCurrentTracks();
         loadTrack(time);
         render();
         return;

@@ -70,6 +70,7 @@ export const isHierarchyRowMode = (mode: unknown): mode is TransactionHierarchyM
 export const separatesTransactionMessages = (mode?: TransactionRowMode) =>
   mode === "messages" || mode === "hierarchy-messages" || mode === "verdi-hierarchy-messages";
 export type TransactionTrackRef = ["native" | "virtual", string, number?, TransactionRowMode?];
+export type TransactionOverviewMode = "transaction-start" | "interval-occupancy";
 export type TransactionTrackColor = { expression: string; color: string; name?: string; enabled?: boolean };
 export type TransactionTrackConditions = {
   track?: TransactionTrackRef;
@@ -92,6 +93,7 @@ export type VerdiTransactionRows = {
 export type TransactionTrackLayout = {
   recording?: string;
   tracks: TransactionTrackRef[];
+  overviewMode?: TransactionOverviewMode;
   conditions?: TransactionTrackConditions[];
   collapsed?: TransactionTrackRef[];
   text?: TransactionTrackText;
@@ -112,6 +114,7 @@ export function readTrackLayouts(
         (layout.conditions !== undefined && !Array.isArray(layout.conditions)) ||
         (layout.collapsed !== undefined && !Array.isArray(layout.collapsed)) ||
         (layout.verdiRows !== undefined && !Array.isArray(layout.verdiRows)) ||
+        (layout.overviewMode !== undefined && layout.overviewMode !== "transaction-start" && layout.overviewMode !== "interval-occupancy") ||
         (!layout.tracks.length && !layout.conditions?.length && layout.text === undefined))
       throw Error("Invalid FSDB transaction track layout.");
     const recording = layout.recording === undefined ? undefined : resolveRecording(layout.recording);
@@ -204,7 +207,7 @@ export function readTrackLayouts(
       nativeKeys.add(key);
       return { stream: entry.stream, mode: entry.mode, waveformSha256: entry.waveformSha256, rows: entry.rows };
     });
-    return { recording, tracks, ...(conditions?.length && { conditions }), ...(collapsed?.length && { collapsed }),
+    return { recording, tracks, ...(layout.overviewMode && { overviewMode: layout.overviewMode }), ...(conditions?.length && { conditions }), ...(collapsed?.length && { collapsed }),
       ...(text && { text }), ...(verdiRows?.length && { verdiRows }) };
   });
 }
