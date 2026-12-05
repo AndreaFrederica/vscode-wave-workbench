@@ -584,9 +584,11 @@ export function registerWaveCommands(
       }
       const nativeSpan = nativeTime && nativeTime.start + " → " +
         (nativeTime.end ?? "Open") + " × " + nativeTime.scaleFs + " fs";
+      const executionPass = event.attributes?.["Execution Pass"];
+      const executionLabel = typeof executionPass === "number" ? "Pass " + executionPass + " · " : "";
       return {
         label: (depth ? "│ ".repeat(Math.min(depth - 1, 12)) + "↳ " : "") +
-          (event.tick ?? "Untimed") + " · " + (event.message || subject || event.kind),
+          executionLabel + (event.tick ?? "Untimed") + " · " + (event.message || subject || event.kind),
         description: sequence ? [
           sequence.kind, sequence.className + " @" + sequence.objectId,
           sequence.sequencer, "Transaction " + event.nativeTransaction?.id,
@@ -607,11 +609,15 @@ export function registerWaveCommands(
       };
     });
     let rows = makeRows();
-    const sortFactoryRows = (column: "Action" | "Original Type" | "Override Type" | "Override Instance" | "Priority" | "Related Records" | "Time", descending: boolean) => {
+    const sortFactoryRows = (column: "Action" | "Original Type" | "Override Type" | "Override Instance" | "Execution Pass" | "Priority" | "Related Records" | "Time", descending: boolean) => {
       const value = (event: VerificationEvent): string | bigint | undefined => {
         const factory = event.uvmFactory;
         if (column === "Time")
           return event.nativeTime ? BigInt(event.nativeTime.start) * BigInt(event.nativeTime.scaleFs) : undefined;
+        if (column === "Execution Pass") {
+          const pass = event.attributes?.["Execution Pass"];
+          return typeof pass === "number" ? BigInt(pass) : undefined;
+        }
         if (!factory) {
           const key = column === "Action" ? "Action" : column === "Original Type" ? "Original Type" :
             column === "Override Type" ? "Override Type" : column === "Override Instance" ? "Override Instance" : undefined;
@@ -760,14 +766,14 @@ export function registerWaveCommands(
       }
       if (choice === sortFactory) {
         const selectedColumn = await vscode.window.showQuickPick([
-          "Action", "Original Type", "Override Type", "Override Instance", "Priority", "Related Records", "Time",
+          "Action", "Original Type", "Override Type", "Override Instance", "Execution Pass", "Priority", "Related Records", "Time",
         ], { title: "Sort factory records" });
         if (!selectedColumn || viewer.disposed) continue;
         const direction = await vscode.window.showQuickPick(["Ascending", "Descending"], {
           title: "Sort by " + selectedColumn,
         });
         if (direction === undefined || viewer.disposed) continue;
-        sortFactoryRows(selectedColumn as "Action" | "Original Type" | "Override Type" | "Override Instance" | "Priority" | "Related Records" | "Time",
+        sortFactoryRows(selectedColumn as "Action" | "Original Type" | "Override Type" | "Override Instance" | "Execution Pass" | "Priority" | "Related Records" | "Time",
           direction === "Descending");
         continue;
       }
