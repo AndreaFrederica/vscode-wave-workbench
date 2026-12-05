@@ -60,6 +60,7 @@ type TrackWindow = TrackGeometry & {
   related?: TrackInterval[];
   labels?: TrackLabel[];
 };
+export type TransactionOverviewMode = "transaction-start" | "interval-occupancy";
 type TableSort = { column: string; descending: boolean };
 const defaultColumns = [
   { key: "transaction", label: "Transaction" },
@@ -240,10 +241,10 @@ export type TransactionTimelineClock = {
   current(): TimelineTime;
   subscribe(change: () => void): { dispose(): void };
   apply(change: TimeRange | { cursor: string }): Promise<unknown>;
-  readWindow?(range: TimeRange, signal: AbortSignal): Promise<{
+  readWindow?(range: TimeRange, signal: AbortSignal, overviewMode?: TransactionOverviewMode): Promise<{
     events: VerificationEvent[];
     partial: boolean;
-    overview?: { counts: number[]; partial: boolean };
+    overview?: { counts: number[]; partial: boolean; semantics?: TransactionOverviewMode };
   }>;
   readPage?(range: TimeRange, offset: number, limit: number, signal: AbortSignal):
     Promise<{ events: VerificationEvent[]; more: boolean }>;
@@ -337,7 +338,7 @@ export function virtualStreamClock(
       }
       return { ...result, ...trackBins(range, counts) };
     },
-    async readWindow(range, signal) {
+    async readWindow(range, signal, overviewMode = "transaction-start") {
       const lower = BigInt(range.start);
       const upper = BigInt(range.end);
       const inView = visible(lower, upper);
@@ -345,11 +346,20 @@ export function virtualStreamClock(
         const span = upper - lower;
         const size = span < 128n ? span : 128n;
         const counts = Array<number>(Number(size)).fill(0);
-        for (const { start } of inView) {
-          const offset = start > lower ? start - lower : 0n;
-          counts[Number(offset * size / span)]++;
+        for (const { start, end: rawEnd } of inView) {
+          const end = rawEnd === undefined ? upper : rawEnd;
+          const first = start > lower ? start : lower;
+          const firstBin = Number((first - lower) * size / span);
+          if (overviewMode === "transaction-start") {
+            counts[Math.min(firstBin, counts.length - 1)]++;
+            continue;
+          }
+          const finish = end > upper ? upper : end;
+          const lastBin = finish <= first ? firstBin :
+            Number(((finish - 1n) - lower) * size / span);
+          for (let bin = firstBin; bin <= Math.min(lastBin, counts.length - 1); bin++) counts[bin]++;
         }
-        return { events: [], partial: partialTiming, overview: { counts, partial: partialTiming } };
+        return { events: [], partial: partialTiming, overview: { counts, partial: partialTiming, semantics: overviewMode } };
       }
       const events = inView.length ? await details(inView.map(({ id }) => id), signal) : [];
       return { events, partial: partialTiming || events.length !== inView.length };
@@ -1001,6 +1011,7 @@ export function showTransactionTimeline(
   let outsideMessage = "";
   let request: AbortController | undefined;
   let time = clock?.current();
+  let overviewMode: TransactionOverviewMode = "transaction-start";
   let syncRange = false;
   let syncCursor = false;
   const mainTrack: TransactionTrack = {
@@ -1098,7 +1109,7 @@ export function showTransactionTimeline(
       try {
         await verifyRecording();
         const read = track.filter?.clock.readWindow ?? track.readWindow;
-        const result = read ? await read(range, operation.signal) : {
+        const result = read ? await read(range, operation.signal, overviewMode) : {
           events: events.filter(event => {
             const start = parseWaveTick(event.tick);
             const end = parseWaveTick(event.endTick);
@@ -1133,7 +1144,8 @@ export function showTransactionTimeline(
           setTrack(track, {
             ...drawn, highlights,
             status: total + " transactions in view · " +
-              (result.overview?.partial ? "partial overview coverage" : "density overview") + colorStatus,
+              (result.overview?.partial ? "partial overview coverage" :
+                result.overview?.semantics === "interval-occupancy" ? "interval occupancy overview" : "density overview") + colorStatus,
           });
           return;
         }
@@ -2727,6 +2739,7 @@ export function showTransactionTimeline(
         <button type="submit">Apply text options</button>
       </form>` : ""}
       ${tabs ? '<button type="button" data-action="choose-tracks">Choose stream tracks</button>' : ""}
+      ${clock ? `<button type="button" data-action="toggle-overview-mode" title="${overviewMode === "transaction-start" ? "Count transactions by their start time" : "Count transactions across every overlapping time bin"}">Overview: ${overviewMode === "transaction-start" ? "transaction start" : "interval occupancy"}</button>` : ""}
       ${tabs ? '<button type="button" data-action="import-verdi-session">Import Verdi session</button><button type="button" data-action="export-verdi-session">Export Verdi session</button>' : ""}
       <span id="verdi-session-status" role="status">${escape(sessionFileStatus)}</span>
       ${shownTracks.map((track, index) => {
@@ -3117,6 +3130,12 @@ export function showTransactionTimeline(
       }
       if (action === "choose-tracks") {
         await chooseTracks();
+        return;
+      }
+      if (action === "toggle-overview-mode" && clock && time && !choosingTracks && !sessionFileBusy) {
+        overviewMode = overviewMode === "transaction-start" ? "interval-occupancy" : "transaction-start";
+        loadTrack(time);
+        render();
         return;
       }
       if (action === "configure-track-text" && typeof id === "string") {

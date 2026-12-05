@@ -11831,6 +11831,13 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **真实验收。** 本机 Verdi T-2022.06-SP2 和独立读者对同一 `relations.fsdb` 的四个 bin 分别返回起点 `[80,80,80,80]`、区间占用 `[80,160,240,320]`。Rust 单测 14 项通过、主程序测试 6 项通过，类型检查和构建通过。
 - [ ] **剩余范围。** 原版 Verdi UI 是否把事务覆盖显示为持续占用仍需桌面专门对照，当前 Workbench 时间轴默认继续使用起点密度，显式查询可使用区间占用语义。
 
+### 长期对齐批次 1421
+
+- [x] **时间轴语义切换。** 事务时间轴新增 `Overview: transaction start` 和 `Overview: interval occupancy` 切换。切换会重新读取当前窗口，状态栏明确显示所用概览语义。
+- [x] **轨道和虚拟流联动。** 原生 FSDB 轨道将选择的 `overviewMode` 传给后端，虚拟流在本地按同一半开区间规则计算 bin 占用。轨道过滤和关系高亮继续复用已有窗口加载流程。
+- [x] **验证。** TypeScript 类型检查、构建和完整 Node 回归通过，后端两种语义的真实 Verdi/独立录波结果见批次 1420。
+- [ ] **剩余范围。** 该时间轴切换当前保存在会话内，尚未写入 `.waveproj` 或 Verdi session。原版 Verdi UI 的默认密度和交互布局仍待桌面对照。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

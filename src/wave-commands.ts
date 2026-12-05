@@ -76,7 +76,7 @@ import { showTransactionRelations, transactionClassName, transactionLinkIndex } 
 import { onTransactionSelected, resolveProtocolSelection, selectTransaction, transactionRecording, type ProtocolSelection, type TransactionSelection } from "./wave-transaction-selection";
 import {
   prepareVirtualStream, showTransactionTimeline, virtualStreamClock, virtualStreamScope,
-  type TransactionTimelineClock, type TransactionTimelineOrdering, type TransactionTimelineTab,
+  type TransactionOverviewMode, type TransactionTimelineClock, type TransactionTimelineOrdering, type TransactionTimelineTab,
   type TransactionTrackSource,
 } from "./wave-transaction-timeline";
 import type {
@@ -1487,7 +1487,7 @@ export function registerWaveCommands(
           return editWaveView(viewer, args, AbortSignal.timeout(30000));
         },
         ...(partial || scope?.start !== undefined ? {
-          async readWindow(range, signal) {
+          async readWindow(range, signal, overviewMode: TransactionOverviewMode = "transaction-start") {
             const operation = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
             const result = await readTimelineEvents({
               backend: createVerificationBackend,
@@ -1501,12 +1501,13 @@ export function registerWaveCommands(
                 backend: createVerificationBackend,
                 kind: "transaction",
                 scale,
-                transactionQuery: { ...range, stream: scope?.stream, overviewBins: 128 },
+                transactionQuery: { ...range, stream: scope?.stream, overviewBins: 128, overviewMode },
               }, operation);
               if ("transactionOverview" in density && density.transactionOverview?.length)
                 overview = {
                   counts: density.transactionOverview,
                   partial: density.truncated || density.invalid > 0 || density.coverage?.finalized === false,
+                  semantics: density.transactionOverviewSemantics,
                 };
             }
             return {
