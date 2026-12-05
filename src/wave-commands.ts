@@ -935,6 +935,13 @@ export function registerWaveCommands(
           { label: "Show Override Type declaration", description: current.uvmFactory.overrideType,
             recordedClass: { className: current.uvmFactory.overrideType } },
         );
+        const reference = callStacks?.begin?.[0];
+        if (reference) items.push({
+          label: current.uvmFactory.action === "set"
+            ? "Show Reference of Override Setup" : "Show Reference of Instance Creation",
+          description: reference.file + ":" + reference.line,
+          frame: reference,
+        });
         const preferred = current.uvmFactory.action === "create"
           ? preferredRecordedUvmFactoryOverride(current, details.events)?.candidate : undefined;
         for (const event of details.events) {

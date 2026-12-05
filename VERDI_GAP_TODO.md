@@ -11937,6 +11937,6 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 ### 长期对齐批次 1435
 
 - [x] **原版 Factory View 桌面对照。** 使用 Verdi T-2022.06-SP2 在 Xvfb 中加载真实 VCS UVM 运行和 Factory FSDB。原生窗口由 `Tools → UVM/OVM/VMM Debug → Factory View` 打开，包含属性筛选、注册类型表和独立的 `Override Instance Creation` 表。默认 `View By` 为 `User Types Only`。
-- [x] **Workbench 入口对齐。** Factory View 的创建筛选器改名为 `Show override instance creations`，Factory 事务详情将 `Override Instance` 和物理 `Time` 显式加入属性，关联浏览标题改为 `Override instance creations`。原有类型、实例、优先级推断和波形定位继续沿用录波证据。
+- [x] **Workbench 入口对齐。** Factory View 的创建筛选器改名为 `Show override instance creations`，Factory 事务详情将 `Override Instance` 和物理 `Time` 显式加入属性，关联浏览标题改为 `Override instance creations`。具备 VCS 调用栈时，详情还提供 `Show Reference of Override Setup` 或 `Show Reference of Instance Creation`。原有类型、实例、优先级推断和波形定位继续沿用录波证据。
 - [x] **验证。** TypeScript 类型检查通过。真实原版桌面截图和启动日志保存在 `/tmp/ww-verdi-factory-live3`，离线 Workbench 逻辑沿用已有 Factory FSDB 和 UVM 归档夹具。
 - [ ] **剩余范围。** Workbench 仍使用可筛选的记录列表承载两个原版表格，注册类型树的原生展开箭头、类浏览器来源文件和多条同优先级覆盖的原版 tie-break 仍需继续对照。
