@@ -634,12 +634,21 @@ export function registerWaveCommands(
       rows.sort((left, right) => {
         const a = value(left.event);
         const b = value(right.event);
-        if (a === undefined) return b === undefined ? 0 : 1;
-        if (b === undefined) return -1;
-        const result = typeof a === "bigint" && typeof b === "bigint"
-          ? a < b ? -1 : a > b ? 1 : 0
-          : String(a).localeCompare(String(b));
-        return (descending ? -result : result) || left.event.record - right.event.record;
+        const pass = (event: VerificationEvent) => {
+          const value = event.attributes?.["Execution Pass"];
+          return typeof value === "number" ? value : undefined;
+        };
+        const result = a === undefined ? b === undefined ? 0 : 1
+          : b === undefined ? -1
+          : typeof a === "bigint" && typeof b === "bigint"
+            ? a < b ? -1 : a > b ? 1 : 0
+            : String(a).localeCompare(String(b));
+        const leftPass = pass(left.event);
+        const rightPass = pass(right.event);
+        const passResult = leftPass === undefined ? rightPass === undefined ? 0 : 1
+          : rightPass === undefined ? -1 : leftPass - rightPass;
+        return (descending ? -result : result) || (descending ? -passResult : passResult) ||
+          left.event.record - right.event.record;
       });
       sortedBy = column + " · " + (descending ? "descending" : "ascending");
     };
