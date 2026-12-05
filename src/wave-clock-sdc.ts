@@ -73,6 +73,7 @@ type ClockLatency = {
 type ClockLatencyResolution = {
   clock: string;
   rules: number[];
+  appliedRules: number[];
   selectedRule?: number;
 };
 type Transition = "rising" | "falling";
@@ -830,6 +831,8 @@ export async function readClockSdc(
             throw Error("Expected one latency value and one clock collection");
           if (options.has("-early") && options.has("-late"))
             throw Error("Clock latency cannot be both early and late");
+          if (options.has("-early") && !options.has("-source"))
+            throw Error("Clock latency -early requires -source");
           if (options.has("-min") && options.has("-max"))
             throw Error("Clock latency cannot be both min and max");
           if (options.has("-rise") && options.has("-fall"))
@@ -1048,7 +1051,12 @@ export async function readClockSdc(
         return specificity(right.latency) - specificity(left.latency) || right.rule - left.rule;
       })
       .map(({ rule }) => rule);
-    return { clock, rules, ...(rules.length && { selectedRule: rules[0] }) };
+    return {
+      clock,
+      rules,
+      appliedRules: rules,
+      ...(rules.length && { selectedRule: rules[0] }),
+    };
   });
   function checkClockSelectors(rule: FalsePath, command: string) {
     for (const selection of [rule.from, rule.to])

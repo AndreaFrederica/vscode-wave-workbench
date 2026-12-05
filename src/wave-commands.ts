@@ -2989,7 +2989,7 @@ export function registerWaveCommands(
             label: "SDC clock latencies",
             description: String(sdcLatencies.length),
             detail: sdcLatencies.map(({ delay, source }, index) => {
-              const selected = sdcLatencyResolution.some((row) => row.selectedRule === index + 1);
+              const selected = sdcLatencyResolution.some((row) => row.appliedRules.includes(index + 1));
               return (source ? "source " : "clock ") + delay + (selected ? " · selected" : "");
             }).join(" · "),
             clockLatencies: sdcLatencies,
@@ -3034,7 +3034,7 @@ export function registerWaveCommands(
         await vscode.window.showQuickPick(option.clockLatencies.map(({ delay, clocks, source, check, transition, earlyLate }, index) => ({
           label: (source ? "Source" : "Clock") + " latency " + delay,
           detail: [clocks.join(" · "), check, transition, earlyLate,
-            option.clockLatencyResolution.some((row) => row.selectedRule === index + 1) ? "selected" : undefined,
+            option.clockLatencyResolution.some((row) => row.appliedRules.includes(index + 1)) ? "applied" : undefined,
           ].filter(Boolean).join(" · "),
         })), { title: "SDC clock latencies", matchOnDetail: true });
         return;

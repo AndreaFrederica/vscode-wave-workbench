@@ -12073,3 +12073,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面规则可见性。** `SDC clock latencies` 详情会标出被选中的规则，便于核查相同 generated clock 上的通用和具体延迟声明。
 - [x] **验证。** 新增通用和具体 clock latency 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** 延迟规则与 generated clock 实际传播、PrimeTime/Verdi 的优先级差异以及 slack 计算仍需真实工具逐路径对照。
+
+### 长期对齐批次 1455
+
+- [x] **PrimeTime X-2025.06 对照。** 在 `/tmp/ww-sdc-latency-1455` 的同一门级夹具中，普通 `set_clock_latency 0.2` 与 source/late/rise `0.4` 共同形成 launch clock network delay `0.60`，报告的最大路径 slack 为 `-3.49`。PrimeTime 对没有 `-source` 的 `-early` 返回 `CMD-003`。
+- [x] **Workbench 语义修正。** `clockLatencyResolution.appliedRules` 保留同一时钟上可叠加的所有规则，`selectedRule` 只作为最具体规则的导航提示。解析器现在拒绝没有 `-source` 的 `-early`，与 PrimeTime 的实际诊断一致。
+- [x] **Verdi T-2022.06-SP2 对照。** 对同一 VCS KDB 运行 `schExtractClockDomain`，带 latency 的 SDC 返回 `import=1`、`extract=1`、`report=1`，短报表保留两个 User Specified 时钟域，但不输出 latency 数值或 slack。证据见 `/tmp/ww-sdc-latency-1455/verdi-xvfb.log`、`verdi/clock-summary.txt`。
+- [x] **验证。** 六项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1157 项测试、385 项通过、0 项失败、772 项跳过。
+- [ ] **真实能力限制。** Verdi nAnalyzer 的 `schShowClockDomain -dumpShortText` 在该版本只输出域和寄存器信息，无法作为 latency/slack 数值来源。Workbench 保留 SDC 规则和 PrimeTime 对照结果，实际 STA 延迟传播、优先级和 slack 仍需继续使用 PrimeTime 或其他 STA 报告核查。

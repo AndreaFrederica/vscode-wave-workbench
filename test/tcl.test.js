@@ -127,9 +127,29 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     { delay: 0.2, clocks: ["sys"] },
     { delay: 0.4, clocks: ["sys"], source: true, transition: "rising", earlyLate: "late" },
   ]);
-  assert.deepEqual(result.clockLatencyResolution, [{ clock: "sys", rules: [2, 1], selectedRule: 2 }]);
+  assert.deepEqual(result.clockLatencyResolution, [{ clock: "sys", rules: [2, 1], appliedRules: [2, 1], selectedRule: 2 }]);
   assert.deepEqual(result.ioDelays, [
     { kind: "input", delay: 1.5, ports: ["top.data"], clock: ["sys"], check: "max" },
     { kind: "output", delay: 0.75, ports: ["top.q"], clock: ["sys"], check: "min", clockFall: true },
   ]);
+});
+
+test("clock SDC rejects an early latency without source", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-latency-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "create_clock -name sys -period 4 [get_ports clk]",
+    "set_clock_latency -early 0.1 [get_clocks sys]",
+  ].join("\n"));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (fullname === "top.clk") return { fullname, kind: "npiPort" };
+    },
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.clockLatencies, undefined);
+  assert.deepEqual(result.issues, [{ command: "set_clock_latency", reason: "Clock latency -early requires -source" }]);
 });
