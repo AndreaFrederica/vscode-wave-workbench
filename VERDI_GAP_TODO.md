@@ -12157,3 +12157,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime inclusion 边界。** 在同一门级夹具中分别运行普通 input delay、`-source_latency_included` 和 `-network_latency_included`，PrimeTime X-2025.06 均接受，`report_port -verbose` 对 `data_i` 均显示 `1.00`，不把 inclusion 标记单独打印为数值字段。证据见 `/tmp/ww-sdc-inclusion-1465/plain.txt`、`source.txt`、`network.txt` 和对应日志。
 - [x] **Workbench 语义。** Workbench 继续结构化保留两个 inclusion 标记，供用户核查约束来源。该字段属于 SDC 声明语义，不能从 PrimeTime 端口数值报告反推。
 - [ ] **剩余范围。** inclusion 与 generated clock 网络传播、PrimeTime timing path slack 和 Verdi 原生约束窗口的逐路径差异仍需继续核查。
+
+### 长期对齐批次 1466
+
+- [x] **Factory 手册动作核对。** 对照 `UVMDebugUserGuide.pdf` 第 56、58–59 页，确认 Factory View 类动作包括 Original/Override Class Browser、Original/Override Declaration 和 Override Setup Reference，Override Instance Creation 包括 Instance Creation Reference 和 Override Instance Definition。精确文本保存在 `/tmp/ww-verdi-runtime-factory-1466/manual-rightclick.txt`。
+- [x] **runtime 入口复核。** 隔离 Xvfb 会话再次确认 `Tools → UVM/OVM/VMM Debug → Factory View` 菜单路径，已有 runtime Factory 表和选中 Override Instance Creation 证据继续有效。
+- [x] **能力边界记录。** 本批自动化右键坐标命中了 OneSearch 工具窗，因此没有把该截图当作 Factory 右键菜单证据。Workbench 当前已有源码 declaration/reference 动作，原生 Class Browser 树的实际右键联动仍待专门坐标和窗口定位。
+- [ ] **剩余范围。** 原版 Factory View 右键 Class Browser 动作、Time 列精确格式和多轮 runtime 数据更新仍需继续核查。
