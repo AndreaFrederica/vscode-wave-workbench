@@ -12170,3 +12170,9 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **原版 Factory View 右键取证。** 在隔离 Xvfb/VCS UVM runtime 会话中打开 `Tools → UVM/OVM/VMM Debug → Factory View`，对 `domain_test` 原生 Factory 行执行右键，菜单实际显示 `Show Original type in Class Browser`、`Show Override type in Class Browser`、`Show Declaration of Original Type`、`Show Declaration of Override Type` 和 `Show Reference of Override Setup`。截图见 `/tmp/ww-uvm-verdi-active.gmXoU7/factory-rightclick2/factory-rightclick.png`。
 - [x] **手册动作与运行时菜单对应。** 右键菜单与 `UVMDebugUserGuide.pdf` 第 56、58–59 页的 Factory 动作一致。该证据补齐了上一批因坐标误取 OneSearch 而未完成的原生菜单核查。
 - [ ] **剩余范围。** 当前 fixture 的 Factory 表宽度不足以同时显示 Override Instance Creation 的 Time 列，仍需扩大该面板或使用可控多轮 runtime 数据核查时间格式和刷新行为。
+
+### 长期对齐批次 1468
+
+- [x] **原版 Time 列定位。** 在稳定的 Verdi T-2022.06-SP2 runtime 会话中扩大 Factory View，并将 `Override Instance Creation` 表横向滚动到右侧，原生表头显示 `Override Instance` 和 `Time`。截图见 `/tmp/ww-verdi-runtime-factory-1467/factory-wide-scroll.png`，操作记录见 `/tmp/ww-verdi-runtime-factory-1467/time-column.txt`。
+- [x] **Workbench 对应能力。** Workbench Factory 记录已经保留 `Time` 属性并支持按物理 femtosecond 排序，时间展示使用录波 timescale 转换后的物理值。
+- [ ] **真实值格式边界。** 本次 fixture 在仿真结束后没有填充 Override Instance Creation 行，因此只确认原生列存在和位置，尚未宣称原版 populated Time 值的显示格式。多轮 runtime 数据更新和带创建行的原版时间值仍需继续核查。
