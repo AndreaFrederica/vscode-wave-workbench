@@ -52,6 +52,16 @@ type ClockUncertainty = {
   check?: "setup" | "hold";
   transition?: Transition;
 };
+type IoDelay = {
+  kind: "input" | "output";
+  delay: number;
+  ports: string[];
+  clock?: string[];
+  check?: "min" | "max";
+  transition?: Transition;
+  clockFall?: boolean;
+  addDelay?: boolean;
+};
 type Transition = "rising" | "falling";
 type PathSelector = Selector & { edge?: Transition };
 type FalsePath = {
@@ -196,6 +206,7 @@ export async function readClockSdc(
   const timingPaths: TimingPath[] = [];
   const networkRules: NetworkRule[] = [];
   const clockUncertainties: ClockUncertainty[] = [];
+  const ioDelays: IoDelay[] = [];
   const pathChanges: PathChange[] = [];
   const issues: { command: string; reason: string }[] = [];
   const issue = (command: string, reason: string) => {
@@ -765,6 +776,36 @@ export async function readClockSdc(
               transition: options.has("-rise") ? "rising" : "falling",
             }),
           });
+        } else if (command === "set_input_delay" || command === "set_output_delay") {
+          const options = argumentsFor(
+            args,
+            ["-clock_fall", "-min", "-max", "-rise", "-fall", "-add_delay"],
+            ["-clock"],
+          );
+          if (options.positional.length !== 2)
+            throw Error("Expected one delay value and one port collection");
+          const clock = options.one("-clock") && selector(options.one("-clock")!, "clocks");
+          if (clock && clock.kind !== "clocks")
+            throw Error("I/O delay clock must be a clock collection");
+          const portSelection = selector(options.positional[1], "objects");
+          if (portSelection.kind === "clocks" || portSelection.kind === "cells")
+            throw Error("I/O delay target must be a port collection");
+          const ports = await objects(portSelection, command);
+          if (!ports.length) return "";
+          ioDelays.push({
+            kind: command === "set_input_delay" ? "input" : "output",
+            delay: number(options.positional[0], "I/O delay", true),
+            ports,
+            ...(clock && { clock: clock.values }),
+            ...(options.has("-min") !== options.has("-max") && {
+              check: options.has("-min") ? "min" : "max",
+            }),
+            ...(options.has("-rise") !== options.has("-fall") && {
+              transition: options.has("-rise") ? "rising" : "falling",
+            }),
+            ...(options.has("-clock_fall") && { clockFall: true }),
+            ...(options.has("-add_delay") && { addDelay: true }),
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -998,6 +1039,7 @@ export async function readClockSdc(
     }),
     ...(networkRules.length && { networkRules }),
     ...(clockUncertainties.length && { clockUncertainties }),
+    ...(ioDelays.length && { ioDelays }),
     issues,
   };
 }

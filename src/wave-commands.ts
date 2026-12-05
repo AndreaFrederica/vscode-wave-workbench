@@ -2947,6 +2947,7 @@ export function registerWaveCommands(
       const sdcUncertainties = result.constraints?.clockUncertainties ?? [];
       const uncertaintyMatches = (selection: (typeof sdcUncertainties)[number]["from"], names: string[]) =>
         !selection || selection.kind !== "clocks" || selection.values.some((value) => names.includes(value));
+      const sdcIoDelays = result.constraints?.ioDelays ?? [];
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
           description:
@@ -2976,6 +2977,12 @@ export function registerWaveCommands(
             detail: networkRules.map(({ kind }) => kind === "propagatedClock" ? "propagated clock" : "ideal network").join(" · "),
             networkRules,
           }] : []),
+          ...(sdcIoDelays.length ? [{
+            label: "SDC I/O delays",
+            description: String(sdcIoDelays.length),
+            detail: sdcIoDelays.map(({ kind }) => kind + " delay").join(" · "),
+            ioDelays: sdcIoDelays,
+          }] : []),
           ...(importIssues.length ? [{
             label: "SDC import issues",
             description: String(importIssues.length),
@@ -2995,6 +3002,20 @@ export function registerWaveCommands(
           label: kind === "propagatedClock" ? "Propagated clock" : "Ideal network",
           detail: selector.values.join(" · "),
         })), { title: "SDC network constraints", matchOnDetail: true });
+        return;
+      }
+      if ("ioDelays" in option) {
+        await vscode.window.showQuickPick(option.ioDelays.map(({ kind, delay, ports, clock, check, transition, clockFall, addDelay }) => ({
+          label: kind + " delay " + delay,
+          detail: [
+            ports.join(" · "),
+            clock?.join(" · "),
+            check,
+            transition,
+            clockFall ? "clock fall" : undefined,
+            addDelay ? "add delay" : undefined,
+          ].filter(Boolean).join(" · "),
+        })), { title: "SDC I/O delays", matchOnDetail: true });
         return;
       }
       if (!("group" in option)) {

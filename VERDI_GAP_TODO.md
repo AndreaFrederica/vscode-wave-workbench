@@ -12052,3 +12052,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面时钟域详情。** Clock Domains 的域详情显示匹配的 SDC uncertainty 数值和检查限定，MCP 的 `constraints.clockUncertainties` 保留完整结构化记录。
 - [x] **验证。** 新增 setup uncertainty 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** `set_input_delay`、`set_output_delay`、`set_clock_latency`、多时钟不确定度优先级，以及真实 Verdi/STA slack 对照仍需继续核查。
+
+### 长期对齐批次 1452
+
+- [x] **I/O 延迟导入。** `set_input_delay` 和 `set_output_delay` 现在保留延迟数值、端口集合、参考时钟、min/max、rise/fall、`-clock_fall` 和 `-add_delay`。
+- [x] **对象绑定和桌面入口。** 端口集合复用普通、递归、过滤和正则展开，Clock Domains 新增 `SDC I/O delays` 项，显示方向、端口、参考时钟和限定条件。
+- [x] **验证。** 新增 input/output delay 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** 多条 I/O delay 的叠加优先级、set_clock_latency、真实 Verdi/STA 的端点延迟和 slack 对照仍需继续核查。

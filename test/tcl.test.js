@@ -99,11 +99,13 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_propagated_clock [get_clocks sys]",
     "set_ideal_network [get_nets clk]",
     "set_clock_uncertainty -setup 0.25 -from [get_clocks sys] -to [get_clocks sys]",
+    "set_input_delay -max 1.5 -clock [get_clocks sys] [get_ports data]",
+    "set_output_delay -min 0.75 -clock_fall -clock [get_clocks sys] [get_ports q]",
   ].join("\n"));
   const design = {
     async children() { return [{ fullname: "top" }]; },
     async resolve(fullname) {
-      if (fullname === "top.clk") return { fullname, kind: "npiPort" };
+      if (["top.clk", "top.data", "top.q"].includes(fullname)) return { fullname, kind: "npiPort" };
     },
     kind: "verilator",
   };
@@ -119,4 +121,8 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     to: { kind: "clocks", values: ["sys"] },
     check: "setup",
   }]);
+  assert.deepEqual(result.ioDelays, [
+    { kind: "input", delay: 1.5, ports: ["top.data"], clock: ["sys"], check: "max" },
+    { kind: "output", delay: 0.75, ports: ["top.q"], clock: ["sys"], check: "min", clockFall: true },
+  ]);
 });
