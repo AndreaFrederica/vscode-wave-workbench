@@ -2944,6 +2944,9 @@ export function registerWaveCommands(
       const domainsById = new Map(result.domains.map((domain) => [domain.id, domain]));
       const sdcClocks = new Map<string, (NonNullable<typeof result.constraints>["clocks"])[number]>();
       for (const clock of result.constraints?.clocks ?? []) sdcClocks.set(clock.name, clock);
+      const sdcUncertainties = result.constraints?.clockUncertainties ?? [];
+      const uncertaintyMatches = (selection: (typeof sdcUncertainties)[number]["from"], names: string[]) =>
+        !selection || selection.kind !== "clocks" || selection.values.some((value) => names.includes(value));
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
           description:
@@ -2953,7 +2956,13 @@ export function registerWaveCommands(
             const clock = sdcClocks.get(name);
             if (!clock?.generated || clock.period === undefined || !clock.waveform) return name;
             return name + " (SDC period " + clock.period + ", edges " + clock.waveform.join(" ") + ")";
-          }), ...group.parentClockGroups].join(" · "),
+          }), ...group.parentClockGroups,
+            ...sdcUncertainties
+              .filter(({ from, to }) => uncertaintyMatches(from, group.sdcClockNames ?? []) ||
+                uncertaintyMatches(to, group.sdcClockNames ?? []))
+              .map(({ value, check, transition }) => "SDC uncertainty " + value +
+                (check ? " " + check : "") + (transition ? " " + transition : "")),
+          ].join(" · "),
           group,
         }));
       const importIssues = result.constraints?.issues ?? [];

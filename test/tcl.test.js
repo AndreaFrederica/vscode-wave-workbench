@@ -98,6 +98,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "create_clock -name sys -period 4 [get_ports clk]",
     "set_propagated_clock [get_clocks sys]",
     "set_ideal_network [get_nets clk]",
+    "set_clock_uncertainty -setup 0.25 -from [get_clocks sys] -to [get_clocks sys]",
   ].join("\n"));
   const design = {
     async children() { return [{ fullname: "top" }]; },
@@ -112,4 +113,10 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     ["propagatedClock", "clocks", ["sys"]],
     ["idealNetwork", "objects", ["top.clk"]],
   ]);
+  assert.deepEqual(result.clockUncertainties, [{
+    value: 0.25,
+    from: { kind: "clocks", values: ["sys"] },
+    to: { kind: "clocks", values: ["sys"] },
+    check: "setup",
+  }]);
 });

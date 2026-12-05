@@ -12045,3 +12045,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面入口。** Clock Domains 选择器新增 `SDC network constraints` 项，可查看每条 propagated clock 或 ideal network 的对象范围。
 - [x] **验证。** 新增 propagated clock 和 ideal network 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
 - [ ] **真实能力限制。** 当前批次验证了 SDC 约束的导入和结构绑定，尚未取得 Verdi T-2022.06-SP2 对相同物理网络属性的逐项 GUI 或 Tcl 导出结果。Liberty 延迟、实际传播波形和 slack 仍需真实 STA 对照。
+
+### 长期对齐批次 1451
+
+- [x] **时钟不确定度导入。** `set_clock_uncertainty` 现在保留数值、源和捕获时钟集合、setup/hold 选项以及 rise/fall 限定。时钟选择器继续执行已有的绑定和未绑定诊断。
+- [x] **桌面时钟域详情。** Clock Domains 的域详情显示匹配的 SDC uncertainty 数值和检查限定，MCP 的 `constraints.clockUncertainties` 保留完整结构化记录。
+- [x] **验证。** 新增 setup uncertainty 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** `set_input_delay`、`set_output_delay`、`set_clock_latency`、多时钟不确定度优先级，以及真实 Verdi/STA slack 对照仍需继续核查。

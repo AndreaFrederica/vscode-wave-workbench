@@ -45,6 +45,13 @@ type NetworkRule = {
   kind: "propagatedClock" | "idealNetwork";
   selector: Selector;
 };
+type ClockUncertainty = {
+  value: number;
+  from?: PathSelector;
+  to?: PathSelector;
+  check?: "setup" | "hold";
+  transition?: Transition;
+};
 type Transition = "rising" | "falling";
 type PathSelector = Selector & { edge?: Transition };
 type FalsePath = {
@@ -188,6 +195,7 @@ export async function readClockSdc(
   const falsePaths: FalsePath[] = [];
   const timingPaths: TimingPath[] = [];
   const networkRules: NetworkRule[] = [];
+  const clockUncertainties: ClockUncertainty[] = [];
   const pathChanges: PathChange[] = [];
   const issues: { command: string; reason: string }[] = [];
   const issue = (command: string, reason: string) => {
@@ -733,6 +741,30 @@ export async function readClockSdc(
             kind: command === "set_propagated_clock" ? "propagatedClock" : "idealNetwork",
             selector: { kind: selected.kind, values },
           });
+        } else if (command === "set_clock_uncertainty") {
+          const endpoints = ["-from", "-rise_from", "-fall_from", "-to", "-rise_to", "-fall_to"];
+          const options = argumentsFor(args, ["-setup", "-hold", "-rise", "-fall"], endpoints);
+          if (options.positional.length !== 1)
+            throw Error("Expected one clock uncertainty value");
+          const starts = options.ordered.filter(([option]) => option.endsWith("from"));
+          const ends = options.ordered.filter(([option]) => option.endsWith("to"));
+          if (starts.length > 1 || ends.length > 1)
+            throw Error("Use only one start and one end option per clock uncertainty");
+          const from = await crossingSelector(starts[0], command);
+          const to = await crossingSelector(ends[0], command);
+          if ((from && from.kind !== "clocks") || (to && to.kind !== "clocks"))
+            throw Error("Clock uncertainty endpoints must be clock collections");
+          clockUncertainties.push({
+            value: number(options.positional[0], "clock uncertainty", true),
+            from,
+            to,
+            ...(options.has("-setup") !== options.has("-hold") && {
+              check: options.has("-setup") ? "setup" : "hold",
+            }),
+            ...(options.has("-rise") !== options.has("-fall") && {
+              transition: options.has("-rise") ? "rising" : "falling",
+            }),
+          });
         } else if (command === "set_clock_groups") {
           const options = argumentsFor(
             args,
@@ -965,6 +997,7 @@ export async function readClockSdc(
       ...(hasReset && { effectiveTimingPaths }),
     }),
     ...(networkRules.length && { networkRules }),
+    ...(clockUncertainties.length && { clockUncertainties }),
     issues,
   };
 }
