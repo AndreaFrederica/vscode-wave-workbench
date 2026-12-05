@@ -33,6 +33,7 @@ export type VhdlTracePosition = { tick: string; changeOrder?: number };
 export type VhdlActiveTrace = {
   cursorTick: string;
   waveformTick?: string;
+  changeOrder?: number;
   value?: string;
   source?: Pick<Site, "instance" | "reportedFile" | "file" | "line">;
   issue?: string;
@@ -62,10 +63,27 @@ export type VhdlBehaviorTrace = {
 
 type ActiveRequest = VhdlActiveTrace & { timeFs?: string };
 
+export function selectVhdlSameTickValue(values: readonly string[], changeOrder: number) {
+  if (!Number.isSafeInteger(changeOrder) || changeOrder < 1) return undefined;
+  let previous: string | undefined;
+  let order = 0;
+  for (const value of values) {
+    if (value === previous) continue;
+    previous = value;
+    if (++order === changeOrder) return value;
+  }
+  return undefined;
+}
+
 function parseActiveTrace(text: string, request: ActiveRequest): VhdlActiveTrace {
   const [cursorTick, unit, result, ...location] = text.trimEnd().split("\n").map(value =>
     Buffer.from(value, "hex").toString("utf8"));
-  const evidence = { cursorTick: request.cursorTick, waveformTick: request.waveformTick, value: request.value };
+  const evidence = {
+    cursorTick: request.cursorTick,
+    waveformTick: request.waveformTick,
+    changeOrder: request.changeOrder,
+    value: request.value,
+  };
   let matched = false;
   try {
     matched = unit === "1fs" && timeFs(cursorTick, 1n) === request.timeFs;

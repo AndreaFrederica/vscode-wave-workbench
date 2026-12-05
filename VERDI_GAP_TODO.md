@@ -11874,6 +11874,12 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **定向验收。** 合成带空格文件名的 VCS-MX `scscomm.c` 和 elaboration 选项文件，确认 manifest 恢复绝对路径、输入指纹和预览注释。`vide-project-config` 23 项测试、TypeScript 类型检查和构建通过。
 - [ ] **真实能力限制。** 已被 VCS 清理的临时 elaboration 文件无法恢复，VCS-MX 原始 `vhdlan` 命令和 library 映射仍需保留原始工件才能核对。
 
+### 长期对齐批次 1428
+
+- [x] **VHDL 同 tick Active Driver 选择。** `wave_trace_context` 现在接受已有的 `changeOrder`，从有序 FSDB 记录中选择指定的同 tick 值，再调用 Verdi `srcActiveTrace` 定位该 tick 的活动源。此前遇到同 tick 多次变化会直接返回不支持。
+- [x] **定向验收。** 新增同 tick 值选择回归，覆盖首个、中间和末个变化以及越界选择。TypeScript 类型检查、构建和 VHDL trace 定向测试 3 项通过。
+- [ ] **原版能力限制。** Verdi T-2022.06-SP2 的 `srcActiveTrace` 只接受物理 tick，不能按 delta ordinal 选择源。Workbench 返回的值已按 `changeOrder` 选择，源位置仍是该物理 tick 的原版活动源，逐 delta 源归因和完整因果图仍待原版接口证据。
+
 ### 长期对齐批次 1233
 
 - [x] **X/Z 十六进制实测。** 临时 VCS 夹具用 `vpiHexStrVal="x5"` 延时写入 8 位 watched target，execution log 在提交 tick 保留 `xxxx0101`，确认 nibble X 展开和离线回放一致。

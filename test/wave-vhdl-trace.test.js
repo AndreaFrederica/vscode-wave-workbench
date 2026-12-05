@@ -47,3 +47,11 @@ test("Verdi Behavior Trace markers bind to saved signal positions and retain fil
   assert.match(mismatched.markerIssue, /differ from the displayed signal list/);
   assert.deepEqual(mismatched.groups.control, [{ reportedPath: endpoint }]);
 });
+
+test("VHDL active tracing selects the requested ordered same-tick value", () => {
+  const { selectVhdlSameTickValue } = require("../dist/wave-vhdl-trace");
+  assert.equal(selectVhdlSameTickValue(["0", "1", "1", "0"], 1), "0");
+  assert.equal(selectVhdlSameTickValue(["0", "1", "1", "0"], 2), "1");
+  assert.equal(selectVhdlSameTickValue(["0", "1", "1", "0"], 3), "0");
+  assert.equal(selectVhdlSameTickValue(["0", "1"], 3), undefined);
+});

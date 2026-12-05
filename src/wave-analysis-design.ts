@@ -10,7 +10,7 @@ import { kdbModuleSchematic, kdbSchematicRoots } from "./kdb-schematic";
 import { type TraceProjectSelection } from "./project";
 import { splitHdlPath } from "./hdl-path";
 import { findSignal, readSignalsAt } from "./signal-lookup";
-import { queryVhdlTrace, type VhdlTracePosition } from "./wave-vhdl-trace";
+import { queryVhdlTrace, selectVhdlSameTickValue, type VhdlTracePosition } from "./wave-vhdl-trace";
 import { digitalValue, readSignalEventRecords } from "./wave-compare";
 import { femtosecondsPerTick } from "./wave-time";
 import { VerilatorDesign } from "./verilator";
@@ -314,8 +314,9 @@ export function createAnalysisDesign<V extends AnalysisView>(
       const tick = BigInt(cursorTick);
       if (tick < BigInt(viewer.meta.start) || tick > BigInt(viewer.meta.end))
         return unsupported("The active trace tick is outside the waveform.");
-      if (position.changeOrder !== undefined)
-        return unsupported("Verdi active source trace has no same-tick event selector.");
+      if (position.changeOrder !== undefined &&
+          (!Number.isSafeInteger(position.changeOrder) || position.changeOrder < 1))
+        return unsupported("The VHDL active trace change selector must be a positive ordinal.");
       const descriptor = declarations[index]!;
       const ordered = viewer.meta.supportsOrderedHistory === true;
       let last: { tick: bigint; value: string } | undefined;
@@ -324,19 +325,26 @@ export function createAnalysisDesign<V extends AnalysisView>(
         if (value !== undefined) last = { tick: observed, value };
       }
       if (!last) return unsupported("The VHDL signal has no recorded value at the cursor.");
-      if (ordered) {
+      let selectedValue = last.value;
+      if (position.changeOrder !== undefined) {
+        if (!ordered)
+          return unsupported("The VHDL recording has no ordered same-tick history.");
+        const values: string[] = [];
         let previous: string | undefined;
-        let changes = 0;
         for await (const [observed, raw] of readSignalEventRecords(
           viewer, descriptor, last.tick, last.tick, operation, true,
         )) {
           const value = digitalValue(raw, descriptor);
-          if (observed === last.tick && value !== previous && ++changes > 1)
-            return unsupported("The last recorded tick has multiple VHDL changes.");
+          if (observed !== last.tick || value === undefined || value === previous) continue;
           previous = value;
+          values.push(value);
         }
+        const selected = selectVhdlSameTickValue(values, position.changeOrder);
+        if (selected === undefined)
+          return unsupported("The selected VHDL same-tick change is unavailable.");
+        selectedValue = selected;
       }
-      return { cursorTick, waveformTick: String(last.tick), value: last.value,
+      return { cursorTick, waveformTick: String(last.tick), changeOrder: position.changeOrder, value: selectedValue,
         timeFs: String(tick * femtosecondsPerTick(viewer.meta.scale)) };
     }));
     const reports = await queryVhdlTrace(design.path, targets, direction,
