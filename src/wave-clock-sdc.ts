@@ -70,6 +70,11 @@ type ClockLatency = {
   transition?: Transition;
   earlyLate?: "early" | "late";
 };
+type ClockLatencyResolution = {
+  clock: string;
+  rules: number[];
+  selectedRule?: number;
+};
 type Transition = "rising" | "falling";
 type PathSelector = Selector & { edge?: Transition };
 type FalsePath = {
@@ -1029,6 +1034,22 @@ export async function readClockSdc(
     for (const pattern of latency.clocks)
       if (!matches(knownClocks, [pattern]))
         issue("set_clock_latency", "Unbound clock selector: " + pattern);
+  const clockLatencyResolution: ClockLatencyResolution[] = knownClocks.map((clock) => {
+    const rules = clockLatencies
+      .map((latency, index) => ({ latency, rule: index + 1 }))
+      .filter(({ latency }) => matches([clock], latency.clocks))
+      .sort((left, right) => {
+        const specificity = (latency: ClockLatency) =>
+          Number(latency.clocks.includes(clock)) +
+          Number(latency.source !== undefined) +
+          Number(latency.check !== undefined) +
+          Number(latency.transition !== undefined) +
+          Number(latency.earlyLate !== undefined);
+        return specificity(right.latency) - specificity(left.latency) || right.rule - left.rule;
+      })
+      .map(({ rule }) => rule);
+    return { clock, rules, ...(rules.length && { selectedRule: rules[0] }) };
+  });
   function checkClockSelectors(rule: FalsePath, command: string) {
     for (const selection of [rule.from, rule.to])
       if (selection?.kind === "clocks")
@@ -1085,6 +1106,7 @@ export async function readClockSdc(
     ...(clockUncertainties.length && { clockUncertainties }),
     ...(ioDelays.length && { ioDelays }),
     ...(clockLatencies.length && { clockLatencies }),
+    ...(clockLatencies.length && { clockLatencyResolution }),
     issues,
   };
 }

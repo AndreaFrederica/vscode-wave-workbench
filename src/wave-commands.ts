@@ -2949,6 +2949,7 @@ export function registerWaveCommands(
         !selection || selection.kind !== "clocks" || selection.values.some((value) => names.includes(value));
       const sdcIoDelays = result.constraints?.ioDelays ?? [];
       const sdcLatencies = result.constraints?.clockLatencies ?? [];
+      const sdcLatencyResolution = result.constraints?.clockLatencyResolution ?? [];
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
           description:
@@ -2987,8 +2988,12 @@ export function registerWaveCommands(
           ...(sdcLatencies.length ? [{
             label: "SDC clock latencies",
             description: String(sdcLatencies.length),
-            detail: sdcLatencies.map(({ delay, source }) => (source ? "source " : "clock ") + delay).join(" · "),
+            detail: sdcLatencies.map(({ delay, source }, index) => {
+              const selected = sdcLatencyResolution.some((row) => row.selectedRule === index + 1);
+              return (source ? "source " : "clock ") + delay + (selected ? " · selected" : "");
+            }).join(" · "),
             clockLatencies: sdcLatencies,
+            clockLatencyResolution: sdcLatencyResolution,
           }] : []),
           ...(importIssues.length ? [{
             label: "SDC import issues",
@@ -3026,9 +3031,11 @@ export function registerWaveCommands(
         return;
       }
       if ("clockLatencies" in option) {
-        await vscode.window.showQuickPick(option.clockLatencies.map(({ delay, clocks, source, check, transition, earlyLate }) => ({
+        await vscode.window.showQuickPick(option.clockLatencies.map(({ delay, clocks, source, check, transition, earlyLate }, index) => ({
           label: (source ? "Source" : "Clock") + " latency " + delay,
-          detail: [clocks.join(" · "), check, transition, earlyLate].filter(Boolean).join(" · "),
+          detail: [clocks.join(" · "), check, transition, earlyLate,
+            option.clockLatencyResolution.some((row) => row.selectedRule === index + 1) ? "selected" : undefined,
+          ].filter(Boolean).join(" · "),
         })), { title: "SDC clock latencies", matchOnDetail: true });
         return;
       }

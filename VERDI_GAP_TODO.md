@@ -12066,3 +12066,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面入口。** Clock Domains 新增 `SDC clock latencies` 项，显示 source/clock、数值、时钟、检查和边沿限定。
 - [x] **验证。** 新增 source、late、rise 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
 - [ ] **剩余范围。** 多条时钟延迟的优先级、generated clock 传播组合、真实 Verdi/STA 延迟和 slack 对照仍需继续核查。
+
+### 长期对齐批次 1454
+
+- [x] **时钟延迟规则解析。** 多条 `set_clock_latency` 现在生成 `constraints.clockLatencyResolution`，按精确时钟匹配、source/check/edge/early-late 限定和后声明顺序排序，并保留选中规则编号。
+- [x] **桌面规则可见性。** `SDC clock latencies` 详情会标出被选中的规则，便于核查相同 generated clock 上的通用和具体延迟声明。
+- [x] **验证。** 新增通用和具体 clock latency 定向回归。类型检查、构建和完整 Node 回归通过，结果为 1156 项测试、384 项通过、0 项失败、772 项跳过。
+- [ ] **剩余范围。** 延迟规则与 generated clock 实际传播、PrimeTime/Verdi 的优先级差异以及 slack 计算仍需真实工具逐路径对照。
