@@ -152,8 +152,8 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     { kind: "input", delay: 0.5, ports: ["top.data"], clock: ["sys"], check: "max", addDelay: true },
   ]);
   assert.deepEqual(result.ioDelayResolution, [
-    { kind: "input", port: "top.data", rules: [1, 3], appliedRules: [1, 3], totalDelay: 2 },
-    { kind: "output", port: "top.q", rules: [2], appliedRules: [2], totalDelay: 0.75, networkLatencyIncluded: true },
+    { kind: "input", port: "top.data", clock: "sys", rules: [1, 3], appliedRules: [1, 3], selectedRule: 1, totalDelay: 1.5 },
+    { kind: "output", port: "top.q", clock: "sys", rules: [2], appliedRules: [2], selectedRule: 2, totalDelay: 0.75, networkLatencyIncluded: true },
   ]);
 });
 
@@ -196,8 +196,34 @@ test("clock SDC resolves a later I/O delay across reference clocks", async (t) =
   };
   const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
   assert.deepEqual(result.ioDelayResolution, [{
-    kind: "input", port: "top.data", rules: [1, 2], appliedRules: [2], totalDelay: 2,
+    kind: "input", port: "top.data", clock: "sys_b", rules: [2], appliedRules: [2], selectedRule: 2, totalDelay: 2,
   }]);
+});
+
+test("clock SDC chooses PrimeTime max and min values for same-clock add delay", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-io-add-select-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "create_clock -name sys -period 4 [get_ports clk]",
+    "set_input_delay 1.0 -max -clock sys [get_ports data]",
+    "set_input_delay 0.5 -max -add_delay -clock sys [get_ports data]",
+    "set_input_delay 0.25 -max -add_delay -clock sys [get_ports data]",
+    "set_input_delay 0.8 -min -clock sys [get_ports data]",
+    "set_input_delay 1.1 -min -add_delay -clock sys [get_ports data]",
+  ].join("\n"));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (["top.clk", "top.data"].includes(fullname)) return { fullname, kind: "npiPort" };
+    },
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.ioDelayResolution, [
+    { kind: "input", port: "top.data", clock: "sys", rules: [1, 2, 3], appliedRules: [1, 2, 3], selectedRule: 1, totalDelay: 1 },
+    { kind: "input", port: "top.data", clock: "sys", rules: [4, 5], appliedRules: [4, 5], selectedRule: 4, totalDelay: 0.8 },
+  ]);
 });
 
 test("clock SDC enforces generated-clock add and rate option rules", async (t) => {

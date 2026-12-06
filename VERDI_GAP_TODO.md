@@ -12092,7 +12092,7 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 ### 长期对齐批次 1457
 
-- [x] **真实 Workbench MCP 对照。** 使用 `/tmp/ww-sdc-gate-pins.SyL48j/vcs` 的 VCS KDB 和波形，Workbench 返回 input delay `1.0 + 0.5 = 1.5`、output delay `1.2`，端口和参考时钟均按门级层次绑定。结果见 `/tmp/ww-sdc-io-delay-1456/workbench.jsonl`。
+- [x] **真实 Workbench MCP 对照。** 使用 `/tmp/ww-sdc-gate-pins.SyL48j/vcs` 的 VCS KDB 和波形，Workbench 当时返回 input delay `1.0 + 0.5 = 1.5`、output delay `1.2`，端口和参考时钟均按门级层次绑定。1477 批次依据 PrimeTime 手册修正了同一时钟同一维度的 `-add_delay` 选择语义，最终值应取 max/min 保留值而不是算术相加。结果见 `/tmp/ww-sdc-io-delay-1456/workbench.jsonl`。
 - [x] **真实 Verdi 对照。** 同一 KDB 通过 `schExtractClockDomain` 导入含 I/O delay 的 SDC，返回 `import=1`、`extract=1`、`report=1`。Verdi 短报表仍只列两个 User Specified 时钟域和寄存器，未输出 I/O delay 数值。证据见 `/tmp/ww-sdc-io-delay-1456/verdi.log` 和 `verdi/io-clock-summary.txt`。
 - [x] **PrimeTime 对照。** `report_port -verbose` 对同一门级设计返回 input delay 四项 `0.50/0.50/1.00/1.00`，output delay 四项 `1.20`。证据见 `/tmp/ww-sdc-io-delay-1456/ports.txt`。
 - [x] **验证。** 六项 SDC 定向测试、类型检查、构建和完整 Node 回归通过，结果为 1157 项测试、385 项通过、0 项失败、772 项跳过。
@@ -12231,3 +12231,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面入口。** `SDC driving cells` 现在显示最终库单元、对象、检查、边沿和规则历史，避免只看到原始声明而无法判断生效项。
 - [x] **验证。** 新增通用规则加 max-rise 覆盖回归。类型检查、构建和 11 项 SDC 定向测试通过。集中 `npm test` 通过 1162 项测试，其中 390 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** 匹配库单元的实际 drive 数值、SMS 场景专用 input transition、删除驱动信息的工具专用命令以及 Verdi 原生 driving-cell 展示仍需继续核查。
+
+### 长期对齐批次 1477
+
+- [x] **I/O delay 叠加修正。** PrimeTime 手册确认同一端口、同一参考时钟和同一 clock edge 的 `-add_delay` 不做算术求和。max delay 保留较大值，min delay 保留较小值，不同参考时钟或 clock edge 保留独立约束。Workbench 现在按参考时钟分组，保存规则历史、最终选择规则和正确的 max/min 值。
+- [x] **PrimeTime 对照。** 手册明确说明 `-add_delay` 会保留不同 clocks/edges 的路径，同一 clock/edge 的 max 取较大值、min 取较小值。实际门级组合报告见 `/tmp/ww-sdc-io-1477/man.log`、`/tmp/ww-sdc-io-1477/report.txt` 和 `pt.log`。
+- [x] **历史证据更正。** 1456 批次曾把 `1.0` 与 `0.5` 的同维度 input delay 误记为总和 `1.5`。本批已在清单中标注并修正 Workbench 语义，避免继续使用该错误结论。
+- [x] **验证。** 新增同参考时钟 max/min `-add_delay` 选择回归，修正多时钟 resolution 断言。类型检查、构建和 12 项 SDC 定向测试通过。
+- [ ] **剩余范围。** `-reference_pin`、level-sensitive input delay、SMS 场景专用 delay 和 generated clock 端点的真实 timing path slack 仍需继续核查。

@@ -127,8 +127,10 @@ type IoDelay = {
 type IoDelayResolution = {
   kind: IoDelay["kind"];
   port: string;
+  clock?: string;
   rules: number[];
   appliedRules: number[];
+  selectedRule?: number;
   totalDelay: number;
   sourceLatencyIncluded?: boolean;
   networkLatencyIncluded?: boolean;
@@ -1293,36 +1295,59 @@ export async function readClockSdc(
     for (const pattern of transition.clocks)
       if (!matches(knownClocks, [pattern]))
         issue("set_clock_transition", "Unbound clock selector: " + pattern);
-  const ioGroups = new Map<string, { kind: IoDelay["kind"]; port: string; rules: { rule: number; delay: IoDelay }[] }>();
+  const ioGroups = new Map<string, {
+    kind: IoDelay["kind"];
+    port: string;
+    clock?: string;
+    dimensionKey: string;
+    rules: number[];
+    appliedRules: number[];
+    selectedRule: number;
+    selectedDelay: IoDelay;
+    totalDelay: number;
+  }>();
   for (const [index, delay] of ioDelays.entries())
-    for (const port of delay.ports) {
-      const key = JSON.stringify([
-        delay.kind,
-        port,
-        delay.check ?? "all",
-        delay.transition ?? "all",
-        delay.clockFall ?? false,
-        delay.sourceLatencyIncluded ?? false,
-        delay.networkLatencyIncluded ?? false,
-      ]);
-      const group = ioGroups.get(key) ?? { kind: delay.kind, port, rules: [] };
-      group.rules.push({ rule: index + 1, delay });
-      ioGroups.set(key, group);
-    }
-  for (const { kind, port, rules } of ioGroups.values()) {
-    let applied: { rule: number; delay: IoDelay }[] = [];
-    for (const item of rules)
-      applied = item.delay.addDelay ? [...applied, item] : [item];
+    for (const port of delay.ports)
+      for (const clock of delay.clock?.length ? delay.clock : [undefined]) {
+        const dimensionKey = JSON.stringify([
+          delay.kind,
+          port,
+          delay.check ?? "all",
+          delay.transition ?? "all",
+          delay.clockFall ?? false,
+          delay.sourceLatencyIncluded ?? false,
+          delay.networkLatencyIncluded ?? false,
+        ]);
+        if (!delay.addDelay)
+          for (const [key, group] of ioGroups)
+            if (group.dimensionKey === dimensionKey) ioGroups.delete(key);
+        const key = JSON.stringify([dimensionKey, clock]);
+        const group = ioGroups.get(key);
+        if (!group || !delay.addDelay) {
+          ioGroups.set(key, {
+            kind: delay.kind, port, clock, dimensionKey,
+            rules: [index + 1], appliedRules: [index + 1], selectedRule: index + 1,
+            selectedDelay: delay, totalDelay: delay.delay,
+          });
+        } else {
+          const preferNew = delay.check === "min"
+            ? delay.delay < group.totalDelay
+            : delay.delay > group.totalDelay;
+          group.rules.push(index + 1);
+          group.appliedRules.push(index + 1);
+          if (preferNew) {
+            group.selectedRule = index + 1;
+            group.selectedDelay = delay;
+            group.totalDelay = delay.delay;
+          }
+        }
+      }
+  for (const { kind, port, clock, rules, appliedRules, selectedRule, selectedDelay, totalDelay } of ioGroups.values())
     ioDelayResolution.push({
-      kind,
-      port,
-      rules: rules.map(({ rule }) => rule),
-      appliedRules: applied.map(({ rule }) => rule),
-      totalDelay: applied.reduce((sum, { delay }) => sum + delay.delay, 0),
-      ...(applied.at(-1)?.delay.sourceLatencyIncluded && { sourceLatencyIncluded: true }),
-      ...(applied.at(-1)?.delay.networkLatencyIncluded && { networkLatencyIncluded: true }),
+      kind, port, ...(clock && { clock }), rules, appliedRules, selectedRule, totalDelay,
+      ...(selectedDelay.sourceLatencyIncluded && { sourceLatencyIncluded: true }),
+      ...(selectedDelay.networkLatencyIncluded && { networkLatencyIncluded: true }),
     });
-  }
   const loadCells = new Map<string, {
     object: string;
     check: "min" | "max";

@@ -2995,7 +2995,7 @@ export function registerWaveCommands(
           ...(sdcIoDelays.length ? [{
             label: "SDC I/O delays",
             description: String(sdcIoDelayResolution.length),
-            detail: sdcIoDelayResolution.map(({ kind, totalDelay }) => kind + " delay " + totalDelay).join(" · "),
+            detail: sdcIoDelayResolution.map(({ kind, clock, totalDelay }) => kind + " delay " + totalDelay + (clock ? " @ " + clock : "")).join(" · "),
             ioDelays: sdcIoDelays,
             ioDelayResolution: sdcIoDelayResolution,
           }] : []),
@@ -3069,11 +3069,13 @@ export function registerWaveCommands(
         return;
       }
       if ("ioDelays" in option) {
-        await vscode.window.showQuickPick(option.ioDelayResolution.map(({ kind, port, totalDelay, appliedRules, sourceLatencyIncluded, networkLatencyIncluded }) => ({
+        await vscode.window.showQuickPick(option.ioDelayResolution.map(({ kind, port, clock, totalDelay, appliedRules, selectedRule, sourceLatencyIncluded, networkLatencyIncluded }) => ({
           label: kind + " delay " + totalDelay,
           detail: [
             port,
+            clock ? "clock " + clock : undefined,
             "rules " + appliedRules.join(","),
+            selectedRule ? "selected " + selectedRule : undefined,
             sourceLatencyIncluded ? "source latency included" : undefined,
             networkLatencyIncluded ? "network latency included" : undefined,
           ].filter(Boolean).join(" · "),
