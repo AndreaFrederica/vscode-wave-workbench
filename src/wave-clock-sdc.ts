@@ -34,6 +34,8 @@ type Clock = {
     edges?: number[];
     edgeShift?: number[];
     dutyCycle?: number;
+    pllOutput?: string;
+    pllFeedback?: string;
     resolvedMaster?: string;
   };
 };
@@ -652,6 +654,8 @@ export async function readClockSdc(
                   "-edges",
                   "-edge_shift",
                   "-duty_cycle",
+                  "-pll_output",
+                  "-pll_feedback",
                 ],
               )
             : argumentsFor(args, ["-add"], ["-name", "-period", "-waveform"]);
@@ -711,6 +715,16 @@ export async function readClockSdc(
               (masters.kind !== "clocks" || masters.values.length !== 1)
             )
               throw Error("Expected one master clock name");
+            const pllPin = async (option: string) => {
+              const node = options.one(option);
+              if (!node) return;
+              const bound = await objects(selector(node, "objects"), command, true);
+              if (bound.length !== 1)
+                throw Error("Expected one " + option + " object");
+              return bound[0];
+            };
+            const pllOutput = await pllPin("-pll_output");
+            const pllFeedback = await pllPin("-pll_feedback");
             const edgeList = options.one("-edges");
             const edges =
               edgeList &&
@@ -774,6 +788,8 @@ export async function readClockSdc(
               ...(edges && { edges }),
               ...(edgeShift && { edgeShift }),
               ...(dutyCycle !== undefined && { dutyCycle }),
+              ...(pllOutput && { pllOutput }),
+              ...(pllFeedback && { pllFeedback }),
             };
           } else {
             const period = number(options.one("-period"), "-period");

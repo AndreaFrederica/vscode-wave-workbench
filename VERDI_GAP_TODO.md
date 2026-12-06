@@ -12183,3 +12183,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 本机 PrimeTime 对 `-add` 缺少名称或主时钟的写法要求显式命名和主时钟，对同时指定 `-divide_by`、`-multiply_by` 返回 `CMD-001`。现有 generated-edge 证据见 `/tmp/ww-sdc-generated-edges.54ECFN/primetime-edges.log` 和 `/tmp/ww-sdc-generated-edges.54ECFN/chain-add.pt`。
 - [x] **验证。** 新增 generated-clock 选项定向回归，覆盖合法同目标多时钟和三类非法写法。类型检查、构建和 `node --test test/tcl.test.js` 通过，结果为 8 项通过、0 项失败。集中 `npm test` 通过 1159 项测试，其中 387 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** `-combinational` 的物理延迟传播、`-pll_output`/`-pll_feedback` 和真实 timing path slack 仍需由支持这些对象的 STA/Verdi 流程继续核查。
+
+### 长期对齐批次 1470
+
+- [x] **PLL generated-clock 元数据导入。** `create_generated_clock` 现在接受并绑定单个 `-pll_output`、`-pll_feedback` 对象，返回结构化 pin 路径，并在 Clock Domains 详情中显示 PLL output/feedback。
+- [x] **PrimeTime X-2025.06 对照。** 在 `/tmp/ww-sdc-pll-options-1470/pll.v` 的 PLL pin 夹具中，PrimeTime 接受 `-source [get_pins pll/I]`、`-pll_output [get_pins pll/O]` 和 `-pll_feedback [get_pins pll/I]`，报告 `pllclk` 周期 8、波形 `{0 4}`。证据见 `/tmp/ww-sdc-pll-options-1470/pt4.log`。
+- [x] **验证。** 类型检查、构建和 8 项 SDC 定向测试通过，包含 pin 绑定和路径保存。
+- [ ] **剩余范围。** PLL 反馈路径的真实延迟闭合、`-sms_scenarios`/`-comment` 以及 generated clock 对 timing path slack 的影响仍需继续核查。
