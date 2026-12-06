@@ -12237,5 +12237,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **I/O delay 叠加修正。** PrimeTime 手册确认同一端口、同一参考时钟和同一 clock edge 的 `-add_delay` 不做算术求和。max delay 保留较大值，min delay 保留较小值，不同参考时钟或 clock edge 保留独立约束。Workbench 现在按参考时钟分组，保存规则历史、最终选择规则和正确的 max/min 值。
 - [x] **PrimeTime 对照。** 手册明确说明 `-add_delay` 会保留不同 clocks/edges 的路径，同一 clock/edge 的 max 取较大值、min 取较小值。实际门级组合报告见 `/tmp/ww-sdc-io-1477/man.log`、`/tmp/ww-sdc-io-1477/report.txt` 和 `pt.log`。
 - [x] **历史证据更正。** 1456 批次曾把 `1.0` 与 `0.5` 的同维度 input delay 误记为总和 `1.5`。本批已在清单中标注并修正 Workbench 语义，避免继续使用该错误结论。
-- [x] **验证。** 新增同参考时钟 max/min `-add_delay` 选择回归，修正多时钟 resolution 断言。类型检查、构建和 12 项 SDC 定向测试通过。
+- [x] **验证。** 新增同参考时钟 max/min `-add_delay` 选择回归，修正多时钟 resolution 断言。类型检查、构建和 12 项 SDC 定向测试通过。集中 `npm test` 通过 1163 项测试，其中 391 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** `-reference_pin`、level-sensitive input delay、SMS 场景专用 delay 和 generated clock 端点的真实 timing path slack 仍需继续核查。
