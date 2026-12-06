@@ -199,3 +199,46 @@ test("clock SDC resolves a later I/O delay across reference clocks", async (t) =
     kind: "input", port: "top.data", rules: [1, 2], appliedRules: [2], totalDelay: 2,
   }]);
 });
+
+test("clock SDC enforces generated-clock add and rate option rules", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-generated-options-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (["top.clk", "top.generated"].includes(fullname)) return { fullname, kind: "npiPort" };
+    },
+    kind: "verilator",
+  };
+  const valid = path.join(directory, "valid.sdc");
+  fs.writeFileSync(valid, [
+    "create_clock -name sys -period 4 [get_ports clk]",
+    "create_generated_clock -name first -source [get_ports clk] -divide_by 2 [get_ports generated]",
+    "create_generated_clock -name second -source [get_ports clk] -divide_by 2 -add -master_clock sys [get_ports generated]",
+  ].join("\n"));
+  const validResult = await readClockSdc(valid, design, undefined, new AbortController().signal);
+  assert.deepEqual(validResult.issues, []);
+  assert.deepEqual(validResult.clocks.map(({ name, targets }) => [name, targets]), [
+    ["sys", ["top.clk"]], ["first", ["top.generated"]], ["second", ["top.generated"]],
+  ]);
+  for (const [name, script, reason] of [
+    ["missing-name", [
+      "create_clock -name sys -period 4 [get_ports clk]",
+      "create_generated_clock -source [get_ports clk] -divide_by 2 -add -master_clock sys [get_ports generated]",
+    ], "The -add option requires -name for a generated clock"],
+    ["missing-master", [
+      "create_clock -name sys -period 4 [get_ports clk]",
+      "create_generated_clock -name second -source [get_ports clk] -divide_by 2 -add [get_ports generated]",
+    ], "The -add option requires -master_clock for a generated clock"],
+    ["mixed-rate", [
+      "create_clock -name sys -period 4 [get_ports clk]",
+      "create_generated_clock -name second -source [get_ports clk] -divide_by 2 -multiply_by 3 [get_ports generated]",
+    ], "Cannot specify -multiply_by with -edges or -divide_by"],
+  ]) {
+    const filename = path.join(directory, name + ".sdc");
+    fs.writeFileSync(filename, script.join("\n"));
+    const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+    assert.ok(result.issues.some(({ command, reason: actual }) => command === "create_generated_clock" && actual === reason));
+  }
+});

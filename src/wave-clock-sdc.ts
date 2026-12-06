@@ -657,6 +657,10 @@ export async function readClockSdc(
             : argumentsFor(args, ["-add"], ["-name", "-period", "-waveform"]);
           if (options.positional.length > 1)
             throw Error("Expected one clock target collection");
+          if (generated && options.has("-add") && !options.has("-name"))
+            throw Error("The -add option requires -name for a generated clock");
+          if (generated && options.has("-add") && !options.has("-master_clock"))
+            throw Error("The -add option requires -master_clock for a generated clock");
           const target =
             options.positional[0] && selector(options.positional[0], "objects");
           const targets = target ? await objects(target, command) : [];
@@ -685,6 +689,8 @@ export async function readClockSdc(
             const multiplyBy = options.has("-multiply_by")
               ? number(options.one("-multiply_by"), "-multiply_by")
               : 1;
+            if (options.has("-divide_by") && options.has("-multiply_by"))
+              throw Error("Cannot specify -multiply_by with -edges or -divide_by");
             if (
               ![divideBy, multiplyBy].every(
                 (factor) => Number.isSafeInteger(factor) && factor > 0,

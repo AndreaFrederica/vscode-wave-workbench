@@ -12176,3 +12176,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **原版 Time 列定位。** 在稳定的 Verdi T-2022.06-SP2 runtime 会话中扩大 Factory View，并将 `Override Instance Creation` 表横向滚动到右侧，原生表头显示 `Override Instance` 和 `Time`。截图见 `/tmp/ww-verdi-runtime-factory-1467/factory-wide-scroll.png`，操作记录见 `/tmp/ww-verdi-runtime-factory-1467/time-column.txt`。
 - [x] **Workbench 对应能力。** Workbench Factory 记录已经保留 `Time` 属性并支持按物理 femtosecond 排序，时间展示使用录波 timescale 转换后的物理值。
 - [ ] **真实值格式边界。** 本次 fixture 在仿真结束后没有填充 Override Instance Creation 行，因此只确认原生列存在和位置，尚未宣称原版 populated Time 值的显示格式。多轮 runtime 数据更新和带创建行的原版时间值仍需继续核查。
+
+### 长期对齐批次 1469
+
+- [x] **generated clock 选项校准。** `create_generated_clock -add` 现在要求显式 `-name` 和 `-master_clock`，并保留同一目标上的多个命名时钟。解析器同时拒绝 `-divide_by` 与 `-multiply_by` 的非法组合。
+- [x] **PrimeTime X-2025.06 对照。** 本机 PrimeTime 对 `-add` 缺少名称或主时钟的写法要求显式命名和主时钟，对同时指定 `-divide_by`、`-multiply_by` 返回 `CMD-001`。现有 generated-edge 证据见 `/tmp/ww-sdc-generated-edges.54ECFN/primetime-edges.log` 和 `/tmp/ww-sdc-generated-edges.54ECFN/chain-add.pt`。
+- [x] **验证。** 新增 generated-clock 选项定向回归，覆盖合法同目标多时钟和三类非法写法。类型检查、构建和 `node --test test/tcl.test.js` 通过，结果为 8 项通过、0 项失败。
+- [ ] **剩余范围。** `-combinational` 的物理延迟传播、`-pll_output`/`-pll_feedback` 和真实 timing path slack 仍需由支持这些对象的 STA/Verdi 流程继续核查。
