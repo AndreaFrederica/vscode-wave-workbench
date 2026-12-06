@@ -178,6 +178,33 @@ test("clock SDC rejects an early latency without source", async (t) => {
   assert.deepEqual(result.issues, [{ command: "set_clock_latency", reason: "Clock latency -early requires -source" }]);
 });
 
+test("clock SDC imports simple uncertainty and rejects mixed forms", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-uncertainty-simple-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (["top.clk", "top.pin"].includes(fullname)) return { fullname, kind: "npiPort" };
+    },
+  };
+  const simple = path.join(directory, "simple.sdc");
+  fs.writeFileSync(simple, [
+    "set_clock_uncertainty -setup 0.4 [get_clocks sys]",
+    "set_clock_uncertainty -hold 0.2 [get_ports clk]",
+  ].join("\n"));
+  const simpleResult = await readClockSdc(simple, design, undefined, new AbortController().signal);
+  assert.deepEqual(simpleResult.issues, []);
+  assert.deepEqual(simpleResult.clockUncertainties, [
+    { value: 0.4, objects: ["sys"], check: "setup" },
+    { value: 0.2, objects: ["top.clk"], check: "hold" },
+  ]);
+  const mixed = path.join(directory, "mixed.sdc");
+  fs.writeFileSync(mixed, "set_clock_uncertainty 0.4 -from [get_clocks sys] -to [get_clocks sys] [get_ports pin]\n");
+  const mixedResult = await readClockSdc(mixed, design, undefined, new AbortController().signal);
+  assert.deepEqual(mixedResult.issues, [{ command: "set_clock_uncertainty", reason: "Simple uncertainty cannot be combined with -from or -to" }]);
+});
+
 test("clock SDC resolves a later I/O delay across reference clocks", async (t) => {
   const { readClockSdc } = require("../dist/wave-clock-sdc");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-multi-clock-delay-"));

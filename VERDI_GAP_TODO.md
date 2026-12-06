@@ -12247,3 +12247,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime 边界核对。** PrimeTime X-2025.06 接受 reference pin 和 level-sensitive 组合，证据见 `/tmp/ww-sdc-io-1478/pt2.log`。本机尝试 SMS 场景时因没有有效场景集合返回 `CMD-012`，Workbench 只保留声明元数据，不宣称场景筛选已实测。
 - [x] **验证。** 类型检查、构建和 12 项 SDC 定向测试通过。集中 `npm test` 通过 1163 项测试，其中 391 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** SMS 场景专用 delay、`-reference_pin` 的真实路径传播和 generated clock 端点 timing slack 仍需继续核查。
+
+### 长期对齐批次 1479
+
+- [x] **Clock uncertainty simple 形式。** `set_clock_uncertainty` 现在支持 PrimeTime 的 simple uncertainty 对象列表，可绑定 clocks、ports、pins，并保留 setup/hold、rise/fall 和 SMS 场景字段。与 `-from/-to` interclock 形式混用时生成明确诊断。
+- [x] **PrimeTime 手册优先级。** 手册确认 interclock uncertainty 优先于 port/pin simple uncertainty，再优先于 clock simple uncertainty。Workbench 已保留两种结构化形式，后续 resolution 将按该优先级继续实现。证据见 `/tmp/ww-sdc-uncertainty-1479/man.log`。
+- [x] **PrimeTime 真实命令。** 门级夹具接受 `-setup` clock、`-hold` port 和 interclock uncertainty 组合，无命令错误。证据见 `/tmp/ww-sdc-uncertainty-1479/pt.log`。
+- [x] **验证。** 类型检查、构建和 13 项 SDC 定向测试通过，覆盖 simple uncertainty、interclock uncertainty 和混用边界。
+- [ ] **剩余范围。** 按 interclock、port/pin、clock 优先级计算最终 uncertainty、SMS 场景筛选以及与 timing slack 的真实组合仍需继续核查。

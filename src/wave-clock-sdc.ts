@@ -52,10 +52,12 @@ type NetworkRule = {
 };
 type ClockUncertainty = {
   value: number;
+  objects?: string[];
   from?: PathSelector;
   to?: PathSelector;
   check?: "setup" | "hold";
   transition?: Transition;
+  smsScenarios?: string[];
 };
 type ClockTransition = {
   value: number;
@@ -895,27 +897,41 @@ export async function readClockSdc(
           });
         } else if (command === "set_clock_uncertainty") {
           const endpoints = ["-from", "-rise_from", "-fall_from", "-to", "-rise_to", "-fall_to"];
-          const options = argumentsFor(args, ["-setup", "-hold", "-rise", "-fall"], endpoints);
-          if (options.positional.length !== 1)
-            throw Error("Expected one clock uncertainty value");
+          const options = argumentsFor(args, ["-setup", "-hold", "-rise", "-fall"], [...endpoints, "-sms_scenarios"]);
+          if (options.positional.length < 1 || options.positional.length > 2)
+            throw Error("Expected an uncertainty value and optional object collection");
           const starts = options.ordered.filter(([option]) => option.endsWith("from"));
           const ends = options.ordered.filter(([option]) => option.endsWith("to"));
           if (starts.length > 1 || ends.length > 1)
             throw Error("Use only one start and one end option per clock uncertainty");
+          if (options.positional.length === 2 && (starts.length || ends.length))
+            throw Error("Simple uncertainty cannot be combined with -from or -to");
           const from = await crossingSelector(starts[0], command);
           const to = await crossingSelector(ends[0], command);
           if ((from && from.kind !== "clocks") || (to && to.kind !== "clocks"))
             throw Error("Clock uncertainty endpoints must be clock collections");
+          const simple = options.positional[1] && selector(options.positional[1], "objects");
+          const simpleObjects = simple && (simple.kind === "clocks"
+            ? simple.values
+            : await objects(simple, command, true));
+          if (!simple && !from && !to)
+            throw Error("Clock uncertainty requires an object collection or -from/-to");
+          if (simpleObjects && !simpleObjects.length) return "";
+          const scenarios = options.one("-sms_scenarios");
+          const scenarioSelection = scenarios && collections.get(scenarios.value);
+          if (scenarioSelection && scenarioSelection.kind !== "smsScenarios")
+            throw Error("Clock uncertainty -sms_scenarios requires get_sms_scenarios");
           clockUncertainties.push({
             value: number(options.positional[0], "clock uncertainty", true),
-            from,
-            to,
+            ...(simpleObjects ? { objects: simpleObjects } : { from, to }),
             ...(options.has("-setup") !== options.has("-hold") && {
               check: options.has("-setup") ? "setup" : "hold",
             }),
             ...(options.has("-rise") !== options.has("-fall") && {
               transition: options.has("-rise") ? "rising" : "falling",
             }),
+            ...((scenarioSelection?.values ?? (scenarios ? names(scenarios) : undefined))?.length ?
+              { smsScenarios: scenarioSelection?.values ?? names(scenarios!) } : {}),
           });
         } else if (command === "set_input_delay" || command === "set_output_delay") {
           const options = argumentsFor(

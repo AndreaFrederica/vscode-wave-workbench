@@ -2976,8 +2976,11 @@ export function registerWaveCommands(
             ...sdcUncertainties
               .filter(({ from, to }) => uncertaintyMatches(from, group.sdcClockNames ?? []) ||
                 uncertaintyMatches(to, group.sdcClockNames ?? []))
-              .map(({ value, check, transition }) => "SDC uncertainty " + value +
-                (check ? " " + check : "") + (transition ? " " + transition : "")),
+              .map(({ value, objects, from, to, check, transition, smsScenarios }) => "SDC uncertainty " + value +
+                (objects ? " @ " + objects.join(",") : "") +
+                (from || to ? " " + [from?.values.join(","), to?.values.join(",")].filter(Boolean).join(" → ") : "") +
+                (check ? " " + check : "") + (transition ? " " + transition : "") +
+                (smsScenarios?.length ? " SMS " + smsScenarios.join(",") : "")),
           ].join(" · "),
           group,
         }));
