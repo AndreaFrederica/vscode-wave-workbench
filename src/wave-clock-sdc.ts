@@ -102,9 +102,6 @@ type DrivingCellConstraint = {
   inputTransitionRise?: number;
   inputTransitionFall?: number;
   noDesignRule?: boolean;
-  dontScale?: boolean;
-  multiplyBy?: number;
-  none?: boolean;
 };
 type SizeOnlyConstraint = { objects: string[] };
 type CriticalRangeConstraint = { value: number; objects: string[] };
@@ -1030,11 +1027,13 @@ export async function readClockSdc(
         } else if (command === "set_driving_cell") {
           const options = argumentsFor(
             args,
-            ["-min", "-max", "-rise", "-fall", "-clock_fall", "-no_design_rule", "-dont_scale", "-none"],
+            ["-min", "-max", "-rise", "-fall", "-clock_fall", "-no_design_rule"],
             ["-lib_cell", "-pin", "-from_pin", "-library", "-input_transition_rise", "-input_transition_fall", "-clock", "-sms_scenarios"],
           );
           if (options.positional.length !== 1)
             throw Error("Expected one driving-cell object collection");
+          if (!options.one("-lib_cell"))
+            throw Error("Driving cell requires -lib_cell");
           if (options.has("-min") && options.has("-max"))
             throw Error("Driving cell cannot be both min and max");
           if (options.has("-rise") && options.has("-fall"))
@@ -1075,11 +1074,6 @@ export async function readClockSdc(
               inputTransitionFall: number(options.one("-input_transition_fall"), "input transition fall", true),
             }),
             ...(options.has("-no_design_rule") && { noDesignRule: true }),
-            ...(options.has("-dont_scale") && { dontScale: true }),
-            ...(options.one("-multiply_by") && {
-              multiplyBy: number(options.one("-multiply_by"), "driving-cell multiplier", true),
-            }),
-            ...(options.has("-none") && { none: true }),
           });
         } else if (command === "set_size_only") {
           const options = argumentsFor(args, [], []);

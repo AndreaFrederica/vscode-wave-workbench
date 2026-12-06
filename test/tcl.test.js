@@ -279,3 +279,22 @@ test("clock SDC resolves load constraints per check and transition", async (t) =
   const invalid = await readClockSdc(filename, design, undefined, new AbortController().signal);
   assert.deepEqual(invalid.issues, [{ command: "set_load", reason: "Load -allow_negative_cap requires -subtract_pin_load" }]);
 });
+
+test("clock SDC rejects non-PrimeTime driving-cell removal options", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-driving-options-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (fullname === "top.data") return { fullname, kind: "npiPort" };
+    },
+    kind: "verilator",
+  };
+  for (const option of ["-none", "-dont_scale", "-multiply_by 2"]) {
+    const filename = path.join(directory, option.replace(/[^a-z]+/g, "_") + ".sdc");
+    fs.writeFileSync(filename, "set_driving_cell -lib_cell AN2 " + option + " [get_ports data]\n");
+    const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+    assert.ok(result.issues.some(({ command, reason }) => command === "set_driving_cell" && /Unsupported option/.test(reason)));
+  }
+});

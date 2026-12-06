@@ -3109,9 +3109,9 @@ export function registerWaveCommands(
         return;
       }
       if ("drivingCellConstraints" in option) {
-        await vscode.window.showQuickPick(option.drivingCellConstraints.map(({ objects, libCell, pin, fromPin, library, clock, clockFall, smsScenarios, check, transition, inputTransitionRise, inputTransitionFall, noDesignRule, dontScale, multiplyBy, none }) => ({
-          label: none ? "Remove driving cell" : "Driving cell " + [libCell, pin].filter(Boolean).join("/"),
-          detail: [objects.join(" · "), library, fromPin ? "from " + fromPin : undefined, clock ? "clock " + clock : undefined, clockFall ? "clock fall" : undefined, smsScenarios?.join(","), check, transition, inputTransitionRise, inputTransitionFall, noDesignRule ? "no design rule" : undefined, dontScale ? "dont scale" : undefined, multiplyBy ? "×" + multiplyBy : undefined].filter(Boolean).join(" · "),
+        await vscode.window.showQuickPick(option.drivingCellConstraints.map(({ objects, libCell, pin, fromPin, library, clock, clockFall, smsScenarios, check, transition, inputTransitionRise, inputTransitionFall, noDesignRule }) => ({
+          label: "Driving cell " + [libCell, pin].filter(Boolean).join("/"),
+          detail: [objects.join(" · "), library, fromPin ? "from " + fromPin : undefined, clock ? "clock " + clock : undefined, clockFall ? "clock fall" : undefined, smsScenarios?.join(","), check, transition, inputTransitionRise, inputTransitionFall, noDesignRule ? "no design rule" : undefined].filter(Boolean).join(" · "),
         })), { title: "SDC driving cells", matchOnDetail: true });
         return;
       }
