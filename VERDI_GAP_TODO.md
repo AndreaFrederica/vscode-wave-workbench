@@ -12188,5 +12188,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **PLL generated-clock 元数据导入。** `create_generated_clock` 现在接受并绑定单个 `-pll_output`、`-pll_feedback` 对象，返回结构化 pin 路径，并在 Clock Domains 详情中显示 PLL output/feedback。
 - [x] **PrimeTime X-2025.06 对照。** 在 `/tmp/ww-sdc-pll-options-1470/pll.v` 的 PLL pin 夹具中，PrimeTime 接受 `-source [get_pins pll/I]`、`-pll_output [get_pins pll/O]` 和 `-pll_feedback [get_pins pll/I]`，报告 `pllclk` 周期 8、波形 `{0 4}`。证据见 `/tmp/ww-sdc-pll-options-1470/pt4.log`。
-- [x] **验证。** 类型检查、构建和 8 项 SDC 定向测试通过，包含 pin 绑定和路径保存。
+- [x] **验证。** 类型检查、构建和 8 项 SDC 定向测试通过，包含 pin 绑定和路径保存。集中 `npm test` 通过 1159 项测试，其中 387 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** PLL 反馈路径的真实延迟闭合、`-sms_scenarios`/`-comment` 以及 generated clock 对 timing path slack 的影响仍需继续核查。
