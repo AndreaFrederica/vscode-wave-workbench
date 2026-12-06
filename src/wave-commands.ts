@@ -2954,6 +2954,7 @@ export function registerWaveCommands(
       const sdcTransitions = result.constraints?.clockTransitions ?? [];
       const sdcCaseAnalyses = result.constraints?.caseAnalyses ?? [];
       const sdcLoads = result.constraints?.loadConstraints ?? [];
+      const sdcLoadResolution = result.constraints?.loadResolution ?? [];
       const sdcDrivingCells = result.constraints?.drivingCellConstraints ?? [];
       const sdcSizeOnly = result.constraints?.sizeOnlyConstraints ?? [];
       const sdcCriticalRanges = result.constraints?.criticalRangeConstraints ?? [];
@@ -3021,9 +3022,10 @@ export function registerWaveCommands(
           }] : []),
           ...(sdcLoads.length ? [{
             label: "SDC load constraints",
-            description: String(sdcLoads.length),
-            detail: sdcLoads.map(({ value, check }) => value + (check ? " " + check : "")).join(" · "),
+            description: String(sdcLoadResolution.length),
+            detail: sdcLoadResolution.map(({ object, check, transition, value }) => object + " " + check + " " + transition + "=" + value).join(" · "),
             loadConstraints: sdcLoads,
+            loadResolution: sdcLoadResolution,
           }] : []),
           ...(sdcDrivingCells.length ? [{
             label: "SDC driving cells",
@@ -3100,9 +3102,9 @@ export function registerWaveCommands(
         return;
       }
       if ("loadConstraints" in option) {
-        await vscode.window.showQuickPick(option.loadConstraints.map(({ value, objects, check, transition, subtractPinLoad }) => ({
+        await vscode.window.showQuickPick(option.loadResolution.map(({ object, check, transition, value, appliedRule, rules, subtractPinLoad }) => ({
           label: "Load " + value,
-          detail: [objects.join(" · "), check, transition, subtractPinLoad ? "subtract pin load" : undefined].filter(Boolean).join(" · "),
+          detail: [object, check, transition, "rule " + appliedRule, "history " + rules.join(","), subtractPinLoad ? "subtract pin load" : undefined].filter(Boolean).join(" · "),
         })), { title: "SDC load constraints", matchOnDetail: true });
         return;
       }

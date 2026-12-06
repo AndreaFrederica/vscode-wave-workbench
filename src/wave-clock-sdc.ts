@@ -73,6 +73,15 @@ type LoadConstraint = {
   transition?: Transition;
   subtractPinLoad?: boolean;
 };
+type LoadResolution = {
+  object: string;
+  check: "min" | "max";
+  transition: Transition;
+  rules: number[];
+  appliedRule: number;
+  value: number;
+  subtractPinLoad?: boolean;
+};
 type DrivingCellConstraint = {
   objects: string[];
   libCell?: string;
@@ -271,6 +280,7 @@ export async function readClockSdc(
   const clockTransitions: ClockTransition[] = [];
   const caseAnalyses: CaseAnalysis[] = [];
   const loadConstraints: LoadConstraint[] = [];
+  const loadResolution: LoadResolution[] = [];
   const drivingCellConstraints: DrivingCellConstraint[] = [];
   const sizeOnlyConstraints: SizeOnlyConstraint[] = [];
   const criticalRangeConstraints: CriticalRangeConstraint[] = [];
@@ -1283,6 +1293,33 @@ export async function readClockSdc(
       ...(applied.at(-1)?.delay.networkLatencyIncluded && { networkLatencyIncluded: true }),
     });
   }
+  const loadCells = new Map<string, {
+    object: string;
+    check: "min" | "max";
+    transition: Transition;
+    rules: number[];
+    appliedRule: number;
+    value: number;
+    subtractPinLoad?: boolean;
+  }>();
+  for (const [index, load] of loadConstraints.entries()) {
+    const checks: ("min" | "max")[] = load.check ? [load.check] : ["min", "max"];
+    const transitions: Transition[] = load.transition ? [load.transition] : ["rising", "falling"];
+    for (const object of load.objects)
+      for (const check of checks)
+        for (const transition of transitions) {
+          const key = JSON.stringify([object, check, transition]);
+          const previous = loadCells.get(key);
+          loadCells.set(key, {
+            object, check, transition,
+            rules: [...(previous?.rules ?? []), index + 1],
+            appliedRule: index + 1,
+            value: load.value,
+            ...(load.subtractPinLoad && { subtractPinLoad: true }),
+          });
+        }
+  }
+  loadResolution.push(...loadCells.values());
   const clockLatencyResolution: ClockLatencyResolution[] = knownClocks.map((clock) => {
     const rules = clockLatencies
       .map((latency, index) => ({ latency, rule: index + 1 }))
@@ -1361,6 +1398,7 @@ export async function readClockSdc(
     ...(clockTransitions.length && { clockTransitions }),
     ...(caseAnalyses.length && { caseAnalyses }),
     ...(loadConstraints.length && { loadConstraints }),
+    ...(loadResolution.length && { loadResolution }),
     ...(drivingCellConstraints.length && { drivingCellConstraints }),
     ...(sizeOnlyConstraints.length && { sizeOnlyConstraints }),
     ...(criticalRangeConstraints.length && { criticalRangeConstraints }),

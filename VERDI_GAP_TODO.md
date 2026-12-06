@@ -12197,3 +12197,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **手册边界核对。** PrimeTime 手册记录 `-sms_scenarios` 只对指定 SMS 场景生效并要求相应 waveform，`-comment` 用于保留约束注释。当前本机没有可复用的 SMS 场景数据库，因此只实现声明和可见性保存。
 - [x] **验证。** 类型检查、构建和 `node --test test/tcl.test.js` 通过，结果为 8 项通过、0 项失败，覆盖 `get_sms_scenarios` 列表和 comment 保留。集中 `npm test` 通过 1159 项测试，其中 387 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** 支持 SMS 场景实际筛选、场景专用 waveform 以及 generated clock 对 timing path slack 的真实影响仍需有 SMS/STA 场景的工具对照。
+
+### 长期对齐批次 1472
+
+- [x] **Load 规则解析。** 新增 `constraints.loadResolution`，将每条 `set_load` 展开到对象、min/max 和 rising/falling 四个有效维度。后声明规则只覆盖对应维度，保留规则历史、最终应用规则、数值和 `-subtract_pin_load`。
+- [x] **PrimeTime X-2025.06 对照。** 本机手册确认 `set_load` 默认写入 pin capacitance，未指定 min/max 或 rise/fall 时覆盖相应全部维度。门级夹具中 `0.10`、max-rise `0.20`、max-fall `0.30`、min `0.40` 的报告保留 min/max 结果 `0.4000/0.3000`。证据见 `/tmp/ww-sdc-load-1472/man.log` 和 `/tmp/ww-sdc-load-1472/report.txt`。
+- [x] **桌面入口和验证。** `SDC load constraints` 现在显示最终对象、检查、边沿、规则历史和应用规则。类型检查、构建和 9 项 SDC 定向测试通过。
+- [ ] **剩余范围。** 库 pin load、wire load、allow-negative-cap、层次 net 传播和 Verdi 原生 load 数值仍需使用匹配库和网表继续核查。
