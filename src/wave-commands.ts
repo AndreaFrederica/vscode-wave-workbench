@@ -2953,6 +2953,7 @@ export function registerWaveCommands(
       const sdcLatencies = result.constraints?.clockLatencies ?? [];
       const sdcLatencyResolution = result.constraints?.clockLatencyResolution ?? [];
       const sdcTransitions = result.constraints?.clockTransitions ?? [];
+      const sdcTransitionResolution = result.constraints?.clockTransitionResolution ?? [];
       const sdcCaseAnalyses = result.constraints?.caseAnalyses ?? [];
       const sdcLoads = result.constraints?.loadConstraints ?? [];
       const sdcLoadResolution = result.constraints?.loadResolution ?? [];
@@ -3022,8 +3023,9 @@ export function registerWaveCommands(
           ...(sdcTransitions.length ? [{
             label: "SDC clock transitions",
             description: String(sdcTransitions.length),
-            detail: sdcTransitions.map(({ value, transition }) => value + (transition ? " " + transition : "")).join(" · "),
+            detail: sdcTransitionResolution.map(({ clock, check, transition, value }) => clock + " " + check + " " + transition + "=" + value).join(" · "),
             clockTransitions: sdcTransitions,
+            clockTransitionResolution: sdcTransitionResolution,
           }] : []),
           ...(sdcCaseAnalyses.length ? [{
             label: "SDC case analysis",
@@ -3112,9 +3114,9 @@ export function registerWaveCommands(
         return;
       }
       if ("clockTransitions" in option) {
-        await vscode.window.showQuickPick(option.clockTransitions.map(({ value, clocks, transition }) => ({
+        await vscode.window.showQuickPick(option.clockTransitionResolution.map(({ clock, check, transition, value, appliedRule, rules }) => ({
           label: "Clock transition " + value,
-          detail: [clocks.join(" · "), transition].filter(Boolean).join(" · "),
+          detail: [clock, check, transition, "rule " + appliedRule, "history " + rules.join(",")].filter(Boolean).join(" · "),
         })), { title: "SDC clock transitions", matchOnDetail: true });
         return;
       }

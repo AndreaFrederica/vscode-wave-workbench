@@ -12262,3 +12262,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **桌面入口。** Clock Domains 新增 `SDC clock uncertainty` 详情，显示目标、来源、对象、优先级、应用规则和历史规则。
 - [x] **验证。** 类型检查、构建和 13 项 SDC 定向测试通过，覆盖 simple/interclock 混合优先级和非法混用边界。集中 `npm test` 通过 1164 项测试，其中 392 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** port/pin 到实际捕获时钟的 fanout 映射、SMS 场景筛选和 uncertainty 对 timing slack 的真实组合仍需继续核查。
+
+### 长期对齐批次 1481
+
+- [x] **Clock transition 最终规则。** 新增 `constraints.clockTransitionResolution`，按 clock、min/max 和 rising/falling 展开 transition。重复声明保留历史并由最后声明规则生效。
+- [x] **PrimeTime 手册边界。** PrimeTime `set_clock_transition` 支持 `-rise`、`-fall`、`-min`、`-max`，只作用于 ideal clock，propagated clock 上的值会被忽略。手册证据见 `/tmp/ww-sdc-transition-1481/man.log`。
+- [x] **桌面和验证。** Clock Domains 的 `SDC clock transitions` 显示最终 clock、检查、边沿、规则历史和应用规则。类型检查、构建和 13 项 SDC 定向测试通过。
+- [ ] **剩余范围。** ideal-clock fanout 的实际寄存器传播、propagated clock 忽略行为和 transition 对 timing slack 的组合仍需继续核查。

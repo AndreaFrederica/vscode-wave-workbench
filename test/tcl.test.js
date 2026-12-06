@@ -101,7 +101,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_clock_uncertainty -setup 0.25 -from [get_clocks sys] -to [get_clocks sys]",
     "set_clock_latency 0.2 [get_clocks sys]",
     "set_clock_latency -source -late -rise 0.4 [get_clocks sys]",
-    "set_clock_transition -fall 0.08 [get_clocks sys]",
+    "set_clock_transition -fall -max 0.08 [get_clocks sys]",
     "set_case_analysis 0 [get_ports data]",
     "set_load -max -fall 0.12 -subtract_pin_load [get_ports q]",
     "set_driving_cell -lib_cell NAND2_X1 -pin A -from_pin B -library lsi_10k -max -rise -clock sys -clock_fall -sms_scenarios [get_sms_scenarios fast] -input_transition_rise 0.03 [get_ports data]",
@@ -135,7 +135,10 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     { delay: 0.2, clocks: ["sys"] },
     { delay: 0.4, clocks: ["sys"], source: true, transition: "rising", earlyLate: "late" },
   ]);
-  assert.deepEqual(result.clockTransitions, [{ value: 0.08, clocks: ["sys"], transition: "falling" }]);
+  assert.deepEqual(result.clockTransitions, [{ value: 0.08, clocks: ["sys"], transition: "falling", check: "max" }]);
+  assert.deepEqual(result.clockTransitionResolution, [
+    { clock: "sys", check: "max", transition: "falling", rules: [1], appliedRule: 1, value: 0.08 },
+  ]);
   assert.deepEqual(result.caseAnalyses, [{ value: "0", objects: ["top.data"] }]);
   assert.deepEqual(result.loadConstraints, [{
     value: 0.12, objects: ["top.q"], check: "max", transition: "falling", subtractPinLoad: true,

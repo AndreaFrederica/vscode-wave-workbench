@@ -75,7 +75,16 @@ type ClockUncertaintyResolution = {
 type ClockTransition = {
   value: number;
   clocks: string[];
+  check?: "min" | "max";
   transition?: Transition;
+};
+type ClockTransitionResolution = {
+  clock: string;
+  check: "min" | "max";
+  transition: Transition;
+  rules: number[];
+  appliedRule: number;
+  value: number;
 };
 type CaseAnalysis = {
   value: "0" | "1";
@@ -316,6 +325,7 @@ export async function readClockSdc(
   const clockUncertainties: ClockUncertainty[] = [];
   const clockUncertaintyResolution: ClockUncertaintyResolution[] = [];
   const clockTransitions: ClockTransition[] = [];
+  const clockTransitionResolution: ClockTransitionResolution[] = [];
   const caseAnalyses: CaseAnalysis[] = [];
   const loadConstraints: LoadConstraint[] = [];
   const loadResolution: LoadResolution[] = [];
@@ -1029,17 +1039,22 @@ export async function readClockSdc(
             }),
           });
         } else if (command === "set_clock_transition") {
-          const options = argumentsFor(args, ["-rise", "-fall"], []);
+          const options = argumentsFor(args, ["-rise", "-fall", "-min", "-max"], []);
           if (options.positional.length !== 2)
             throw Error("Expected one transition value and one clock collection");
           if (options.has("-rise") && options.has("-fall"))
             throw Error("Clock transition cannot be both rise and fall");
+          if (options.has("-min") && options.has("-max"))
+            throw Error("Clock transition cannot be both min and max");
           const selected = selector(options.positional[1], "clocks");
           if (selected.kind !== "clocks")
             throw Error("Clock transition requires a clock collection");
           clockTransitions.push({
             value: number(options.positional[0], "clock transition", true),
             clocks: selected.values,
+            ...(options.has("-min") !== options.has("-max") && {
+              check: options.has("-min") ? "min" : "max",
+            }),
             ...(options.has("-rise") !== options.has("-fall") && {
               transition: options.has("-rise") ? "rising" : "falling",
             }),
@@ -1476,6 +1491,25 @@ export async function readClockSdc(
       ...(rules.length && { selectedRule: rules[0] }),
     };
   });
+  const transitionCells = new Map<string, ClockTransitionResolution>();
+  for (const [index, transition] of clockTransitions.entries()) {
+    const checks: ("min" | "max")[] = transition.check ? [transition.check] : ["min", "max"];
+    const edges: Transition[] = transition.transition ? [transition.transition] : ["rising", "falling"];
+    for (const clockPattern of transition.clocks)
+      for (const clock of knownClocks.filter((name) => matches([name], [clockPattern])))
+        for (const check of checks)
+          for (const edge of edges) {
+            const key = JSON.stringify([clock, check, edge]);
+            const previous = transitionCells.get(key);
+            transitionCells.set(key, {
+              clock, check, transition: edge,
+              rules: [...(previous?.rules ?? []), index + 1],
+              appliedRule: index + 1,
+              value: transition.value,
+            });
+          }
+  }
+  clockTransitionResolution.push(...transitionCells.values());
   const uncertaintyGroups = new Map<string, {
     targetClock?: string;
     from?: string;
@@ -1583,6 +1617,7 @@ export async function readClockSdc(
     ...(clockUncertainties.length && { clockUncertainties }),
     ...(clockUncertaintyResolution.length && { clockUncertaintyResolution }),
     ...(clockTransitions.length && { clockTransitions }),
+    ...(clockTransitionResolution.length && { clockTransitionResolution }),
     ...(caseAnalyses.length && { caseAnalyses }),
     ...(loadConstraints.length && { loadConstraints }),
     ...(loadResolution.length && { loadResolution }),
