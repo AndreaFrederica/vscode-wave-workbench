@@ -12195,5 +12195,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **generated clock 场景和注释导入。** `create_generated_clock` 现在接受 `-sms_scenarios` 和 `-comment`，保存场景名称、注释以及已有 PLL pin 元数据。SDC Tcl bridge 注册 `get_sms_scenarios`，Clock Domains 详情显示 SMS 场景和注释。
 - [x] **手册边界核对。** PrimeTime 手册记录 `-sms_scenarios` 只对指定 SMS 场景生效并要求相应 waveform，`-comment` 用于保留约束注释。当前本机没有可复用的 SMS 场景数据库，因此只实现声明和可见性保存。
-- [x] **验证。** 类型检查、构建和 `node --test test/tcl.test.js` 通过，结果为 8 项通过、0 项失败，覆盖 `get_sms_scenarios` 列表和 comment 保留。
+- [x] **验证。** 类型检查、构建和 `node --test test/tcl.test.js` 通过，结果为 8 项通过、0 项失败，覆盖 `get_sms_scenarios` 列表和 comment 保留。集中 `npm test` 通过 1159 项测试，其中 387 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** 支持 SMS 场景实际筛选、场景专用 waveform 以及 generated clock 对 timing path slack 的真实影响仍需有 SMS/STA 场景的工具对照。
