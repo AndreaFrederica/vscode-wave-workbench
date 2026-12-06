@@ -12239,3 +12239,11 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **历史证据更正。** 1456 批次曾把 `1.0` 与 `0.5` 的同维度 input delay 误记为总和 `1.5`。本批已在清单中标注并修正 Workbench 语义，避免继续使用该错误结论。
 - [x] **验证。** 新增同参考时钟 max/min `-add_delay` 选择回归，修正多时钟 resolution 断言。类型检查、构建和 12 项 SDC 定向测试通过。集中 `npm test` 通过 1163 项测试，其中 391 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** `-reference_pin`、level-sensitive input delay、SMS 场景专用 delay 和 generated clock 端点的真实 timing path slack 仍需继续核查。
+
+### 长期对齐批次 1478
+
+- [x] **I/O delay 元数据导入。** `set_input_delay` 和 `set_output_delay` 现在支持 `-reference_pin`、`-level_sensitive` 和 `-sms_scenarios`，这些字段进入 resolution 分组，避免不同参考 pin、level-sensitive 状态或场景被错误合并。
+- [x] **桌面入口。** `SDC I/O delays` 详情显示参考 pin、level-sensitive 和 SMS 场景字段，并保留最终选择规则。
+- [x] **PrimeTime 边界核对。** PrimeTime X-2025.06 接受 reference pin 和 level-sensitive 组合，证据见 `/tmp/ww-sdc-io-1478/pt2.log`。本机尝试 SMS 场景时因没有有效场景集合返回 `CMD-012`，Workbench 只保留声明元数据，不宣称场景筛选已实测。
+- [x] **验证。** 类型检查、构建和 12 项 SDC 定向测试通过。
+- [ ] **剩余范围。** SMS 场景专用 delay、`-reference_pin` 的真实路径传播和 generated clock 端点 timing slack 仍需继续核查。

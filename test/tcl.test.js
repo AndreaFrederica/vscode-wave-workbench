@@ -107,7 +107,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_driving_cell -lib_cell NAND2_X1 -pin A -from_pin B -library lsi_10k -max -rise -clock sys -clock_fall -sms_scenarios [get_sms_scenarios fast] -input_transition_rise 0.03 [get_ports data]",
     "set_size_only [get_cells u0]",
     "set_critical_range 0.2 [get_ports q]",
-    "set_input_delay -max 1.5 -clock [get_clocks sys] [get_ports data]",
+    "set_input_delay -max 1.5 -clock [get_clocks sys] -reference_pin [get_ports clk] -level_sensitive -sms_scenarios [get_sms_scenarios fast] [get_ports data]",
     "set_output_delay -min 0.75 -clock_fall -network_latency_included -clock [get_clocks sys] [get_ports q]",
     "set_input_delay -max 0.5 -add_delay -clock [get_clocks sys] [get_ports data]",
   ].join("\n"));
@@ -147,13 +147,14 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
   assert.deepEqual(result.criticalRangeConstraints, [{ value: 0.2, objects: ["top.q"] }]);
   assert.deepEqual(result.clockLatencyResolution, [{ clock: "sys", rules: [2, 1], appliedRules: [2, 1], selectedRule: 2 }]);
   assert.deepEqual(result.ioDelays, [
-    { kind: "input", delay: 1.5, ports: ["top.data"], clock: ["sys"], check: "max" },
+    { kind: "input", delay: 1.5, ports: ["top.data"], clock: ["sys"], referencePin: "top.clk", levelSensitive: true, smsScenarios: ["fast"], check: "max" },
     { kind: "output", delay: 0.75, ports: ["top.q"], clock: ["sys"], check: "min", clockFall: true, networkLatencyIncluded: true },
     { kind: "input", delay: 0.5, ports: ["top.data"], clock: ["sys"], check: "max", addDelay: true },
   ]);
   assert.deepEqual(result.ioDelayResolution, [
-    { kind: "input", port: "top.data", clock: "sys", rules: [1, 3], appliedRules: [1, 3], selectedRule: 1, totalDelay: 1.5 },
+    { kind: "input", port: "top.data", clock: "sys", referencePin: "top.clk", levelSensitive: true, smsScenarios: ["fast"], rules: [1], appliedRules: [1], selectedRule: 1, totalDelay: 1.5 },
     { kind: "output", port: "top.q", clock: "sys", rules: [2], appliedRules: [2], selectedRule: 2, totalDelay: 0.75, networkLatencyIncluded: true },
+    { kind: "input", port: "top.data", clock: "sys", rules: [3], appliedRules: [3], selectedRule: 3, totalDelay: 0.5 },
   ]);
 });
 

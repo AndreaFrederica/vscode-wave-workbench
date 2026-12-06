@@ -3069,11 +3069,14 @@ export function registerWaveCommands(
         return;
       }
       if ("ioDelays" in option) {
-        await vscode.window.showQuickPick(option.ioDelayResolution.map(({ kind, port, clock, totalDelay, appliedRules, selectedRule, sourceLatencyIncluded, networkLatencyIncluded }) => ({
+        await vscode.window.showQuickPick(option.ioDelayResolution.map(({ kind, port, clock, referencePin, levelSensitive, smsScenarios, totalDelay, appliedRules, selectedRule, sourceLatencyIncluded, networkLatencyIncluded }) => ({
           label: kind + " delay " + totalDelay,
           detail: [
             port,
             clock ? "clock " + clock : undefined,
+            referencePin ? "reference " + referencePin : undefined,
+            levelSensitive ? "level sensitive" : undefined,
+            smsScenarios?.join(","),
             "rules " + appliedRules.join(","),
             selectedRule ? "selected " + selectedRule : undefined,
             sourceLatencyIncluded ? "source latency included" : undefined,

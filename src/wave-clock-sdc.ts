@@ -117,6 +117,9 @@ type IoDelay = {
   delay: number;
   ports: string[];
   clock?: string[];
+  referencePin?: string;
+  levelSensitive?: boolean;
+  smsScenarios?: string[];
   check?: "min" | "max";
   transition?: Transition;
   clockFall?: boolean;
@@ -128,6 +131,9 @@ type IoDelayResolution = {
   kind: IoDelay["kind"];
   port: string;
   clock?: string;
+  referencePin?: string;
+  levelSensitive?: boolean;
+  smsScenarios?: string[];
   rules: number[];
   appliedRules: number[];
   selectedRule?: number;
@@ -914,8 +920,8 @@ export async function readClockSdc(
         } else if (command === "set_input_delay" || command === "set_output_delay") {
           const options = argumentsFor(
             args,
-            ["-clock_fall", "-min", "-max", "-rise", "-fall", "-add_delay", "-source_latency_included", "-network_latency_included"],
-            ["-clock"],
+            ["-clock_fall", "-level_sensitive", "-min", "-max", "-rise", "-fall", "-add_delay", "-source_latency_included", "-network_latency_included"],
+            ["-clock", "-reference_pin", "-sms_scenarios"],
           );
           if (options.positional.length !== 2)
             throw Error("Expected one delay value and one port collection");
@@ -927,11 +933,24 @@ export async function readClockSdc(
             throw Error("I/O delay target must be a port collection");
           const ports = await objects(portSelection, command);
           if (!ports.length) return "";
+          const reference = options.one("-reference_pin");
+          const referenceSelection = reference && selector(reference, "objects");
+          const referenceObjects = referenceSelection && await objects(referenceSelection, command, true);
+          if (referenceObjects && referenceObjects.length !== 1)
+            throw Error("I/O delay reference pin requires one object");
+          const scenarios = options.one("-sms_scenarios");
+          const scenarioSelection = scenarios && collections.get(scenarios.value);
+          if (scenarioSelection && scenarioSelection.kind !== "smsScenarios")
+            throw Error("I/O delay -sms_scenarios requires get_sms_scenarios");
           ioDelays.push({
             kind: command === "set_input_delay" ? "input" : "output",
             delay: number(options.positional[0], "I/O delay", true),
             ports,
             ...(clock && { clock: clock.values }),
+            ...(referenceObjects?.[0] && { referencePin: referenceObjects[0] }),
+            ...(options.has("-level_sensitive") && { levelSensitive: true }),
+            ...((scenarioSelection?.values ?? (scenarios ? names(scenarios) : undefined))?.length ?
+              { smsScenarios: scenarioSelection?.values ?? names(scenarios!) } : {}),
             ...(options.has("-min") !== options.has("-max") && {
               check: options.has("-min") ? "min" : "max",
             }),
@@ -1315,6 +1334,9 @@ export async function readClockSdc(
           delay.check ?? "all",
           delay.transition ?? "all",
           delay.clockFall ?? false,
+          delay.referencePin ?? "",
+          delay.levelSensitive ?? false,
+          delay.smsScenarios ?? [],
           delay.sourceLatencyIncluded ?? false,
           delay.networkLatencyIncluded ?? false,
         ]);
@@ -1345,6 +1367,9 @@ export async function readClockSdc(
   for (const { kind, port, clock, rules, appliedRules, selectedRule, selectedDelay, totalDelay } of ioGroups.values())
     ioDelayResolution.push({
       kind, port, ...(clock && { clock }), rules, appliedRules, selectedRule, totalDelay,
+      ...(selectedDelay.referencePin && { referencePin: selectedDelay.referencePin }),
+      ...(selectedDelay.levelSensitive && { levelSensitive: true }),
+      ...(selectedDelay.smsScenarios?.length && { smsScenarios: selectedDelay.smsScenarios }),
       ...(selectedDelay.sourceLatencyIncluded && { sourceLatencyIncluded: true }),
       ...(selectedDelay.networkLatencyIncluded && { networkLatencyIncluded: true }),
     });
