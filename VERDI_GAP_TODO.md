@@ -12211,3 +12211,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime 手册对照。** PrimeTime X-2025.06 手册确认默认是 pin load，`-wire_load` 只适用于端口或网络对应的 wire capacitance，`-allow_negative_cap` 只允许与 `-subtract_pin_load` 一起使用。原有门级报告仍显示最终 min/max 值，证据见 `/tmp/ww-sdc-load-1472/man.log` 和 `/tmp/ww-sdc-load-1472/report.txt`。
 - [x] **验证。** 类型检查、构建和 9 项 SDC 定向测试通过，覆盖 pin/wire load、subtract pin load 以及非法 allow-negative-cap。
 - [ ] **剩余范围。** 层次 net 的实际 wire capacitance、库 pin load 传播和 Verdi 原生 load 数值仍需匹配标准库与真实网表继续核查。
+
+### 长期对齐批次 1474
+
+- [x] **Driving-cell 参数导入。** `set_driving_cell` 现在保留 PrimeTime 手册中的 `-from_pin`、`-clock`、`-clock_fall` 和 `-sms_scenarios` 元数据，同时继续保留 library、input transition、min/max、rise/fall 和 design-rule 选项。Clock Domains 详情显示这些字段。
+- [x] **PrimeTime X-2025.06 对照。** 在门级夹具中加入 `sys_a` 时钟后，PrimeTime 接受 `AN2`、`-library lsi_10k`、`-pin A`、`-from_pin B`、双输入转换、`-clock sys_a`、`-clock_fall` 和 `-no_design_rule`，无该命令错误。证据见 `/tmp/ww-sdc-driving-1474/pt2.log`。
+- [x] **验证。** 类型检查、构建和 9 项 SDC 定向测试通过，现有 driving-cell 断言扩展覆盖 library/from_pin/clock/SMS 字段。
+- [ ] **剩余范围。** 匹配库单元的实际 drive 数值、`-none` 删除语义、SMS 场景专用 input transition 和 Verdi 原生 driving-cell 展示仍需继续核查。

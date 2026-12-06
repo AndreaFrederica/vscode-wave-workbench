@@ -92,7 +92,11 @@ type DrivingCellConstraint = {
   objects: string[];
   libCell?: string;
   pin?: string;
+  fromPin?: string;
   library?: string;
+  clock?: string;
+  clockFall?: boolean;
+  smsScenarios?: string[];
   check?: "min" | "max";
   transition?: Transition;
   inputTransitionRise?: number;
@@ -1026,8 +1030,8 @@ export async function readClockSdc(
         } else if (command === "set_driving_cell") {
           const options = argumentsFor(
             args,
-            ["-min", "-max", "-rise", "-fall", "-no_design_rule", "-dont_scale", "-none"],
-            ["-lib_cell", "-pin", "-library", "-input_transition_rise", "-input_transition_fall", "-multiply_by"],
+            ["-min", "-max", "-rise", "-fall", "-clock_fall", "-no_design_rule", "-dont_scale", "-none"],
+            ["-lib_cell", "-pin", "-from_pin", "-library", "-input_transition_rise", "-input_transition_fall", "-clock", "-sms_scenarios"],
           );
           if (options.positional.length !== 1)
             throw Error("Expected one driving-cell object collection");
@@ -1040,11 +1044,24 @@ export async function readClockSdc(
             throw Error("Driving cell requires design objects");
           const objectsBound = await objects(selected, command, true);
           if (!objectsBound.length) return "";
+          const clock = options.one("-clock");
+          const clockSelection = clock && selector(clock, "clocks");
+          if (clockSelection && (clockSelection.kind !== "clocks" || clockSelection.values.length !== 1))
+            throw Error("Driving cell clock requires one clock collection");
+          const scenarios = options.one("-sms_scenarios");
+          const scenarioSelection = scenarios && collections.get(scenarios.value);
+          if (scenarioSelection && scenarioSelection.kind !== "smsScenarios")
+            throw Error("Driving cell -sms_scenarios requires get_sms_scenarios");
           drivingCellConstraints.push({
             objects: objectsBound,
             ...(options.one("-lib_cell") && { libCell: options.one("-lib_cell")!.value }),
             ...(options.one("-pin") && { pin: options.one("-pin")!.value }),
+            ...(options.one("-from_pin") && { fromPin: options.one("-from_pin")!.value }),
             ...(options.one("-library") && { library: options.one("-library")!.value }),
+            ...(clockSelection && { clock: clockSelection.values[0] }),
+            ...(options.has("-clock_fall") && { clockFall: true }),
+            ...((scenarioSelection?.values ?? (scenarios ? names(scenarios) : undefined))?.length ?
+              { smsScenarios: scenarioSelection?.values ?? names(scenarios!) } : {}),
             ...(options.has("-min") !== options.has("-max") && {
               check: options.has("-min") ? "min" : "max",
             }),

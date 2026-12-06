@@ -104,7 +104,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_clock_transition -fall 0.08 [get_clocks sys]",
     "set_case_analysis 0 [get_ports data]",
     "set_load -max -fall 0.12 -subtract_pin_load [get_ports q]",
-    "set_driving_cell -lib_cell NAND2_X1 -pin A -max -rise -input_transition_rise 0.03 [get_ports data]",
+    "set_driving_cell -lib_cell NAND2_X1 -pin A -from_pin B -library lsi_10k -max -rise -clock sys -clock_fall -sms_scenarios [get_sms_scenarios fast] -input_transition_rise 0.03 [get_ports data]",
     "set_size_only [get_cells u0]",
     "set_critical_range 0.2 [get_ports q]",
     "set_input_delay -max 1.5 -clock [get_clocks sys] [get_ports data]",
@@ -141,7 +141,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     value: 0.12, objects: ["top.q"], check: "max", transition: "falling", subtractPinLoad: true,
   }]);
   assert.deepEqual(result.drivingCellConstraints, [{
-    objects: ["top.data"], libCell: "NAND2_X1", pin: "A", check: "max", transition: "rising", inputTransitionRise: 0.03,
+    objects: ["top.data"], libCell: "NAND2_X1", pin: "A", fromPin: "B", library: "lsi_10k", clock: "sys", clockFall: true, smsScenarios: ["fast"], check: "max", transition: "rising", inputTransitionRise: 0.03,
   }]);
   assert.deepEqual(result.sizeOnlyConstraints, [{ objects: ["top.u0"] }]);
   assert.deepEqual(result.criticalRangeConstraints, [{ value: 0.2, objects: ["top.q"] }]);
