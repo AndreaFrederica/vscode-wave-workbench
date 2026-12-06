@@ -12275,5 +12275,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **Case analysis 语义扩展。** `set_case_analysis` 现在支持 `0/1`、`static`、`rising`、`falling` 及 `-comment`。同一 port/pin 后声明覆盖前声明，新增 `constraints.caseAnalysisResolution` 保留规则历史和应用规则。
 - [x] **PrimeTime 手册对照。** PrimeTime 手册确认直接 port/pin 设置优先于传播值，同一对象后声明优先，0/static/1 的传播优先级为 0、static、1。Workbench 保存直接声明，传播 fanout 仍明确标为未解析边界。证据见 `/tmp/ww-sdc-case-1482/man.log`。
 - [x] **PrimeTime 真实命令。** 门级夹具接受 static/comment/rising/falling 组合，无命令错误。证据见 `/tmp/ww-sdc-case-1482/pt.log`。
-- [x] **验证。** 类型检查、构建和 14 项 SDC 定向测试通过，覆盖 transition 值和后声明覆盖。
+- [x] **验证。** 类型检查、构建和 14 项 SDC 定向测试通过，覆盖 transition 值和后声明覆盖。集中 `npm test` 通过 1165 项测试，其中 393 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** propagated fanout 的实际敏化、跨层次 pin 传播和 case analysis 对 timing slack 的真实影响仍需继续核查。
