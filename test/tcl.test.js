@@ -298,3 +298,29 @@ test("clock SDC rejects non-PrimeTime driving-cell removal options", async (t) =
     assert.ok(result.issues.some(({ command, reason }) => command === "set_driving_cell" && /Unsupported option/.test(reason)));
   }
 });
+
+test("clock SDC resolves driving-cell overrides per check and transition", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-driving-resolution-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "set_driving_cell -lib_cell BUF -pin Y [get_ports data]",
+    "set_driving_cell -lib_cell NAND2 -pin A -max -rise [get_ports data]",
+  ].join("\n"));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (fullname === "top.data") return { fullname, kind: "npiPort" };
+    },
+    kind: "verilator",
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.drivingCellResolution, [
+    { object: "top.data", check: "min", transition: "rising", rules: [1], appliedRule: 1, libCell: "BUF", pin: "Y" },
+    { object: "top.data", check: "min", transition: "falling", rules: [1], appliedRule: 1, libCell: "BUF", pin: "Y" },
+    { object: "top.data", check: "max", transition: "rising", rules: [1, 2], appliedRule: 2, libCell: "NAND2", pin: "A" },
+    { object: "top.data", check: "max", transition: "falling", rules: [1], appliedRule: 1, libCell: "BUF", pin: "Y" },
+  ]);
+});

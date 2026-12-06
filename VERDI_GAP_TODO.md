@@ -12224,3 +12224,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **错误选项修正。** PrimeTime X-2025.06 实测 `set_driving_cell -none`、`-dont_scale` 和 `-multiply_by` 均返回 `CMD-010`/相关参数错误。Workbench 已删除这些非 PrimeTime 选项的解析和删除式 UI，缺少 `-lib_cell` 也会生成明确诊断。
 - [x] **验证。** 新增三类非法选项回归。类型检查、构建和 10 项 SDC 定向测试通过，覆盖新增 driving-cell 元数据及错误边界。集中 `npm test` 通过 1161 项测试，其中 389 项通过、0 项失败、772 项按夹具配置跳过。证据见 `/tmp/ww-sdc-driving-1475/pt.log` 和 `/tmp/ww-sdc-driving-1475/invalid.log`。
 - [ ] **剩余范围。** 匹配库单元的实际 drive 数值、SMS 场景专用 input transition、删除驱动信息的工具专用命令以及 Verdi 原生 driving-cell 展示仍需继续核查。
+
+### 长期对齐批次 1476
+
+- [x] **Driving-cell 最终规则解析。** 新增 `constraints.drivingCellResolution`，按对象、min/max 和 rising/falling 展开 driving-cell 规则，后声明只覆盖对应维度，同时保留规则历史、应用规则和完整库/pin/clock/SMS 元数据。
+- [x] **桌面入口。** `SDC driving cells` 现在显示最终库单元、对象、检查、边沿和规则历史，避免只看到原始声明而无法判断生效项。
+- [x] **验证。** 新增通用规则加 max-rise 覆盖回归。类型检查、构建和 11 项 SDC 定向测试通过。
+- [ ] **剩余范围。** 匹配库单元的实际 drive 数值、SMS 场景专用 input transition、删除驱动信息的工具专用命令以及 Verdi 原生 driving-cell 展示仍需继续核查。

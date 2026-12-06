@@ -2956,6 +2956,7 @@ export function registerWaveCommands(
       const sdcLoads = result.constraints?.loadConstraints ?? [];
       const sdcLoadResolution = result.constraints?.loadResolution ?? [];
       const sdcDrivingCells = result.constraints?.drivingCellConstraints ?? [];
+      const sdcDrivingCellResolution = result.constraints?.drivingCellResolution ?? [];
       const sdcSizeOnly = result.constraints?.sizeOnlyConstraints ?? [];
       const sdcCriticalRanges = result.constraints?.criticalRangeConstraints ?? [];
       const groups = result.sourceGroups.map((group) => ({
@@ -3029,9 +3030,10 @@ export function registerWaveCommands(
           }] : []),
           ...(sdcDrivingCells.length ? [{
             label: "SDC driving cells",
-            description: String(sdcDrivingCells.length),
-            detail: sdcDrivingCells.map(({ libCell, pin }) => [libCell, pin].filter(Boolean).join("/") || "none").join(" · "),
+            description: String(sdcDrivingCellResolution.length),
+            detail: sdcDrivingCellResolution.map(({ object, libCell, pin, check, transition }) => [object, libCell, pin, check, transition].filter(Boolean).join(" ")).join(" · "),
             drivingCellConstraints: sdcDrivingCells,
+            drivingCellResolution: sdcDrivingCellResolution,
           }] : []),
           ...(sdcSizeOnly.length ? [{
             label: "SDC size-only constraints",
@@ -3109,9 +3111,9 @@ export function registerWaveCommands(
         return;
       }
       if ("drivingCellConstraints" in option) {
-        await vscode.window.showQuickPick(option.drivingCellConstraints.map(({ objects, libCell, pin, fromPin, library, clock, clockFall, smsScenarios, check, transition, inputTransitionRise, inputTransitionFall, noDesignRule }) => ({
+        await vscode.window.showQuickPick(option.drivingCellResolution.map(({ object, libCell, pin, fromPin, library, clock, clockFall, smsScenarios, check, transition, inputTransitionRise, inputTransitionFall, noDesignRule, appliedRule, rules }) => ({
           label: "Driving cell " + [libCell, pin].filter(Boolean).join("/"),
-          detail: [objects.join(" · "), library, fromPin ? "from " + fromPin : undefined, clock ? "clock " + clock : undefined, clockFall ? "clock fall" : undefined, smsScenarios?.join(","), check, transition, inputTransitionRise, inputTransitionFall, noDesignRule ? "no design rule" : undefined].filter(Boolean).join(" · "),
+          detail: [object, library, fromPin ? "from " + fromPin : undefined, clock ? "clock " + clock : undefined, clockFall ? "clock fall" : undefined, smsScenarios?.join(","), check, transition, inputTransitionRise, inputTransitionFall, noDesignRule ? "no design rule" : undefined, "rule " + appliedRule, "history " + rules.join(",")].filter(Boolean).join(" · "),
         })), { title: "SDC driving cells", matchOnDetail: true });
         return;
       }
