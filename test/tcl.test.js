@@ -192,12 +192,18 @@ test("clock SDC imports simple uncertainty and rejects mixed forms", async (t) =
   fs.writeFileSync(simple, [
     "set_clock_uncertainty -setup 0.4 [get_clocks sys]",
     "set_clock_uncertainty -hold 0.2 [get_ports clk]",
+    "set_clock_uncertainty -setup 0.7 -from [get_clocks sys] -to [get_clocks sys]",
   ].join("\n"));
   const simpleResult = await readClockSdc(simple, design, undefined, new AbortController().signal);
   assert.deepEqual(simpleResult.issues, []);
   assert.deepEqual(simpleResult.clockUncertainties, [
-    { value: 0.4, objects: ["sys"], check: "setup" },
-    { value: 0.2, objects: ["top.clk"], check: "hold" },
+    { value: 0.4, objects: ["sys"], simpleKind: "clock", check: "setup" },
+    { value: 0.2, objects: ["top.clk"], simpleKind: "object", check: "hold" },
+    { value: 0.7, from: { kind: "clocks", values: ["sys"] }, to: { kind: "clocks", values: ["sys"] }, check: "setup" },
+  ]);
+  assert.deepEqual(simpleResult.clockUncertaintyResolution, [
+    { object: "top.clk", rules: [2], appliedRule: 2, value: 0.2, priority: "port/pin", check: "hold" },
+    { targetClock: "sys", from: "sys", to: "sys", rules: [3], appliedRule: 3, value: 0.7, priority: "interclock", check: "setup" },
   ]);
   const mixed = path.join(directory, "mixed.sdc");
   fs.writeFileSync(mixed, "set_clock_uncertainty 0.4 -from [get_clocks sys] -to [get_clocks sys] [get_ports pin]\n");

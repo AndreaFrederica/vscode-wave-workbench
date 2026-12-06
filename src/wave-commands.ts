@@ -2945,6 +2945,7 @@ export function registerWaveCommands(
       const sdcClocks = new Map<string, (NonNullable<typeof result.constraints>["clocks"])[number]>();
       for (const clock of result.constraints?.clocks ?? []) sdcClocks.set(clock.name, clock);
       const sdcUncertainties = result.constraints?.clockUncertainties ?? [];
+      const sdcUncertaintyResolution = result.constraints?.clockUncertaintyResolution ?? [];
       const uncertaintyMatches = (selection: (typeof sdcUncertainties)[number]["from"], names: string[]) =>
         !selection || selection.kind !== "clocks" || selection.values.some((value) => names.includes(value));
       const sdcIoDelays = result.constraints?.ioDelays ?? [];
@@ -2994,6 +2995,12 @@ export function registerWaveCommands(
             description: String(networkRules.length),
             detail: networkRules.map(({ kind }) => kind === "propagatedClock" ? "propagated clock" : "ideal network").join(" · "),
             networkRules,
+          }] : []),
+          ...(sdcUncertaintyResolution.length ? [{
+            label: "SDC clock uncertainty",
+            description: String(sdcUncertaintyResolution.length),
+            detail: sdcUncertaintyResolution.map(({ value, targetClock, object, priority }) => [targetClock ?? object ?? "interclock", value, priority].join(" ")).join(" · "),
+            clockUncertaintyResolution: sdcUncertaintyResolution,
           }] : []),
           ...(sdcIoDelays.length ? [{
             label: "SDC I/O delays",
@@ -3069,6 +3076,13 @@ export function registerWaveCommands(
           label: kind === "propagatedClock" ? "Propagated clock" : "Ideal network",
           detail: selector.values.join(" · "),
         })), { title: "SDC network constraints", matchOnDetail: true });
+        return;
+      }
+      if ("clockUncertaintyResolution" in option) {
+        await vscode.window.showQuickPick(option.clockUncertaintyResolution.map(({ value, targetClock, from, to, object, priority, appliedRule, rules, check, transition }) => ({
+          label: "Uncertainty " + value,
+          detail: [targetClock ? "clock " + targetClock : object ? "object " + object : [from, to].filter(Boolean).join(" → "), priority, check, transition, "rule " + appliedRule, "history " + rules.join(",")].filter(Boolean).join(" · "),
+        })), { title: "SDC clock uncertainty", matchOnDetail: true });
         return;
       }
       if ("ioDelays" in option) {

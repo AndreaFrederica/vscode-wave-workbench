@@ -53,11 +53,24 @@ type NetworkRule = {
 type ClockUncertainty = {
   value: number;
   objects?: string[];
+  simpleKind?: "clock" | "object";
   from?: PathSelector;
   to?: PathSelector;
   check?: "setup" | "hold";
   transition?: Transition;
   smsScenarios?: string[];
+};
+type ClockUncertaintyResolution = {
+  targetClock?: string;
+  from?: string;
+  to?: string;
+  object?: string;
+  rules: number[];
+  appliedRule: number;
+  value: number;
+  priority: "interclock" | "port/pin" | "clock";
+  check?: "setup" | "hold";
+  transition?: Transition;
 };
 type ClockTransition = {
   value: number;
@@ -301,6 +314,7 @@ export async function readClockSdc(
   const timingPaths: TimingPath[] = [];
   const networkRules: NetworkRule[] = [];
   const clockUncertainties: ClockUncertainty[] = [];
+  const clockUncertaintyResolution: ClockUncertaintyResolution[] = [];
   const clockTransitions: ClockTransition[] = [];
   const caseAnalyses: CaseAnalysis[] = [];
   const loadConstraints: LoadConstraint[] = [];
@@ -923,7 +937,10 @@ export async function readClockSdc(
             throw Error("Clock uncertainty -sms_scenarios requires get_sms_scenarios");
           clockUncertainties.push({
             value: number(options.positional[0], "clock uncertainty", true),
-            ...(simpleObjects ? { objects: simpleObjects } : { from, to }),
+            ...(simpleObjects ? {
+              objects: simpleObjects,
+              simpleKind: simple?.kind === "clocks" ? "clock" : "object",
+            } : { from, to }),
             ...(options.has("-setup") !== options.has("-hold") && {
               check: options.has("-setup") ? "setup" : "hold",
             }),
@@ -1459,6 +1476,57 @@ export async function readClockSdc(
       ...(rules.length && { selectedRule: rules[0] }),
     };
   });
+  const uncertaintyGroups = new Map<string, {
+    targetClock?: string;
+    from?: string;
+    to?: string;
+    object?: string;
+    rules: number[];
+    appliedRule: number;
+    value: number;
+    priority: ClockUncertaintyResolution["priority"];
+    check?: "setup" | "hold";
+    transition?: Transition;
+  }>();
+  const priorityRank = { clock: 1, "port/pin": 2, interclock: 3 };
+  for (const [index, uncertainty] of clockUncertainties.entries()) {
+    const priority: ClockUncertaintyResolution["priority"] = uncertainty.from && uncertainty.to
+      ? "interclock" : uncertainty.simpleKind === "clock" ? "clock" : "port/pin";
+    const targets: { targetClock?: string; from?: string; to?: string; object?: string }[] = uncertainty.from && uncertainty.to
+      ? uncertainty.to.values.map((to) => ({ targetClock: to, from: uncertainty.from!.values.join(","), to }))
+      : (uncertainty.objects ?? []).map((object) => uncertainty.simpleKind === "clock"
+        ? { targetClock: object } : { object });
+    for (const target of targets) {
+      const key = JSON.stringify([target.targetClock, target.from, target.to, target.object,
+        uncertainty.check ?? "all", uncertainty.transition ?? "all"]);
+      const existing = uncertaintyGroups.get(key);
+      if (!existing) {
+        uncertaintyGroups.set(key, {
+          ...target, rules: [index + 1], appliedRule: index + 1, value: uncertainty.value,
+          priority,
+          ...(uncertainty.check && { check: uncertainty.check }),
+          ...(uncertainty.transition && { transition: uncertainty.transition }),
+        });
+      } else {
+        existing.rules.push(index + 1);
+        if (priorityRank[priority] > priorityRank[existing.priority] ||
+            priorityRank[priority] === priorityRank[existing.priority]) {
+          existing.appliedRule = index + 1;
+          existing.value = uncertainty.value;
+          existing.priority = priority;
+        }
+      }
+    }
+  }
+  const interclockTargets = new Set([...uncertaintyGroups.values()]
+    .filter((group) => group.priority === "interclock" && group.targetClock)
+    .map((group) => JSON.stringify([group.targetClock, group.check ?? "all", group.transition ?? "all"])));
+  for (const group of uncertaintyGroups.values()) {
+    if (group.priority === "clock" && group.targetClock &&
+        interclockTargets.has(JSON.stringify([group.targetClock, group.check ?? "all", group.transition ?? "all"])))
+      continue;
+    clockUncertaintyResolution.push(group);
+  }
   function checkClockSelectors(rule: FalsePath, command: string) {
     for (const selection of [rule.from, rule.to])
       if (selection?.kind === "clocks")
@@ -1513,6 +1581,7 @@ export async function readClockSdc(
     }),
     ...(networkRules.length && { networkRules }),
     ...(clockUncertainties.length && { clockUncertainties }),
+    ...(clockUncertaintyResolution.length && { clockUncertaintyResolution }),
     ...(clockTransitions.length && { clockTransitions }),
     ...(caseAnalyses.length && { caseAnalyses }),
     ...(loadConstraints.length && { loadConstraints }),

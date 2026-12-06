@@ -12255,3 +12255,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime 真实命令。** 门级夹具接受 `-setup` clock、`-hold` port 和 interclock uncertainty 组合，无命令错误。证据见 `/tmp/ww-sdc-uncertainty-1479/pt.log`。
 - [x] **验证。** 类型检查、构建和 13 项 SDC 定向测试通过，覆盖 simple uncertainty、interclock uncertainty 和混用边界。集中 `npm test` 通过 1164 项测试，其中 392 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** 按 interclock、port/pin、clock 优先级计算最终 uncertainty、SMS 场景筛选以及与 timing slack 的真实组合仍需继续核查。
+
+### 长期对齐批次 1480
+
+- [x] **Uncertainty 最终规则。** 新增 `constraints.clockUncertaintyResolution`，按目标时钟、检查和边沿保留有效候选。interclock 规则优先于 port/pin simple 规则，port/pin 优先于 clock simple 规则，同层级保留最后声明规则。不同 interclock source 仍分别保留。
+- [x] **桌面入口。** Clock Domains 新增 `SDC clock uncertainty` 详情，显示目标、来源、对象、优先级、应用规则和历史规则。
+- [x] **验证。** 类型检查、构建和 13 项 SDC 定向测试通过，覆盖 simple/interclock 混合优先级和非法混用边界。
+- [ ] **剩余范围。** port/pin 到实际捕获时钟的 fanout 映射、SMS 场景筛选和 uncertainty 对 timing slack 的真实组合仍需继续核查。
