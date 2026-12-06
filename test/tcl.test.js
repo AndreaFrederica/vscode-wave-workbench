@@ -102,7 +102,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     "set_clock_latency 0.2 [get_clocks sys]",
     "set_clock_latency -source -late -rise 0.4 [get_clocks sys]",
     "set_clock_transition -fall -max 0.08 [get_clocks sys]",
-    "set_case_analysis 0 [get_ports data]",
+    "set_case_analysis static -comment {mode setup} [get_ports data]",
     "set_load -max -fall 0.12 -subtract_pin_load [get_ports q]",
     "set_driving_cell -lib_cell NAND2_X1 -pin A -from_pin B -library lsi_10k -max -rise -clock sys -clock_fall -sms_scenarios [get_sms_scenarios fast] -input_transition_rise 0.03 [get_ports data]",
     "set_size_only [get_cells u0]",
@@ -139,7 +139,8 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
   assert.deepEqual(result.clockTransitionResolution, [
     { clock: "sys", check: "max", transition: "falling", rules: [1], appliedRule: 1, value: 0.08 },
   ]);
-  assert.deepEqual(result.caseAnalyses, [{ value: "0", objects: ["top.data"] }]);
+  assert.deepEqual(result.caseAnalyses, [{ value: "static", objects: ["top.data"], comment: "mode setup" }]);
+  assert.deepEqual(result.caseAnalysisResolution, [{ value: "static", objects: ["top.data"], comment: "mode setup", object: "top.data", rules: [1], appliedRule: 1 }]);
   assert.deepEqual(result.loadConstraints, [{
     value: 0.12, objects: ["top.q"], check: "max", transition: "falling", subtractPinLoad: true,
   }]);
@@ -179,6 +180,28 @@ test("clock SDC rejects an early latency without source", async (t) => {
   const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
   assert.deepEqual(result.clockLatencies, undefined);
   assert.deepEqual(result.issues, [{ command: "set_clock_latency", reason: "Clock latency -early requires -source" }]);
+});
+
+test("clock SDC resolves case analysis transition values by latest declaration", async (t) => {
+  const { readClockSdc } = require("../dist/wave-clock-sdc");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "clock-sdc-case-resolution-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const filename = path.join(directory, "constraints.sdc");
+  fs.writeFileSync(filename, [
+    "set_case_analysis rising [get_ports sel]",
+    "set_case_analysis falling [get_ports sel]",
+  ].join("\n"));
+  const design = {
+    async children() { return [{ fullname: "top" }]; },
+    async resolve(fullname) {
+      if (fullname === "top.sel") return { fullname, kind: "npiPort" };
+    },
+  };
+  const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.caseAnalysisResolution, [{
+    value: "falling", objects: ["top.sel"], object: "top.sel", rules: [1, 2], appliedRule: 2,
+  }]);
 });
 
 test("clock SDC imports simple uncertainty and rejects mixed forms", async (t) => {

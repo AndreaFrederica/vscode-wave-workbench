@@ -87,8 +87,14 @@ type ClockTransitionResolution = {
   value: number;
 };
 type CaseAnalysis = {
-  value: "0" | "1";
+  value: "0" | "1" | "static" | "rising" | "falling";
   objects: string[];
+  comment?: string;
+};
+type CaseAnalysisResolution = CaseAnalysis & {
+  object: string;
+  rules: number[];
+  appliedRule: number;
 };
 type LoadConstraint = {
   value: number;
@@ -327,6 +333,7 @@ export async function readClockSdc(
   const clockTransitions: ClockTransition[] = [];
   const clockTransitionResolution: ClockTransitionResolution[] = [];
   const caseAnalyses: CaseAnalysis[] = [];
+  const caseAnalysisResolution: CaseAnalysisResolution[] = [];
   const loadConstraints: LoadConstraint[] = [];
   const loadResolution: LoadResolution[] = [];
   const drivingCellConstraints: DrivingCellConstraint[] = [];
@@ -1060,18 +1067,20 @@ export async function readClockSdc(
             }),
           });
         } else if (command === "set_case_analysis") {
-          const options = argumentsFor(args, [], []);
+          const options = argumentsFor(args, [], ["-comment"]);
           if (options.positional.length !== 2)
             throw Error("Expected a static 0/1 value and one object collection");
           const value = options.positional[0].value;
-          if (value !== "0" && value !== "1")
-            throw Error("Case analysis value must be 0 or 1");
+          const normalized = ({ zero: "0", one: "1", static: "static", rise: "rising", rising: "rising", fall: "falling", falling: "falling" } as const)[value];
+          if (!normalized)
+            throw Error("Case analysis value must be 0, 1, static, rising, or falling");
           const selected = selector(options.positional[1], "objects");
           if (selected.kind === "clocks")
             throw Error("Case analysis requires design objects");
           const objectsBound = await objects(selected, command, true);
           if (!objectsBound.length) return "";
-          caseAnalyses.push({ value, objects: objectsBound });
+          caseAnalyses.push({ value: normalized, objects: objectsBound,
+            ...(options.one("-comment") && { comment: options.one("-comment")!.value }) });
         } else if (command === "set_load") {
           const options = argumentsFor(args, ["-min", "-max", "-rise", "-fall", "-pin_load", "-wire_load", "-subtract_pin_load", "-allow_negative_cap"], []);
           if (options.positional.length !== 2)
@@ -1561,6 +1570,17 @@ export async function readClockSdc(
       continue;
     clockUncertaintyResolution.push(group);
   }
+  const caseCells = new Map<string, CaseAnalysisResolution>();
+  for (const [index, analysis] of caseAnalyses.entries())
+    for (const object of analysis.objects) {
+      const previous = caseCells.get(object);
+      caseCells.set(object, {
+        ...analysis, object,
+        rules: [...(previous?.rules ?? []), index + 1],
+        appliedRule: index + 1,
+      });
+    }
+  caseAnalysisResolution.push(...caseCells.values());
   function checkClockSelectors(rule: FalsePath, command: string) {
     for (const selection of [rule.from, rule.to])
       if (selection?.kind === "clocks")
@@ -1619,6 +1639,7 @@ export async function readClockSdc(
     ...(clockTransitions.length && { clockTransitions }),
     ...(clockTransitionResolution.length && { clockTransitionResolution }),
     ...(caseAnalyses.length && { caseAnalyses }),
+    ...(caseAnalysisResolution.length && { caseAnalysisResolution }),
     ...(loadConstraints.length && { loadConstraints }),
     ...(loadResolution.length && { loadResolution }),
     ...(drivingCellConstraints.length && { drivingCellConstraints }),

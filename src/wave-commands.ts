@@ -2955,6 +2955,7 @@ export function registerWaveCommands(
       const sdcTransitions = result.constraints?.clockTransitions ?? [];
       const sdcTransitionResolution = result.constraints?.clockTransitionResolution ?? [];
       const sdcCaseAnalyses = result.constraints?.caseAnalyses ?? [];
+      const sdcCaseAnalysisResolution = result.constraints?.caseAnalysisResolution ?? [];
       const sdcLoads = result.constraints?.loadConstraints ?? [];
       const sdcLoadResolution = result.constraints?.loadResolution ?? [];
       const sdcDrivingCells = result.constraints?.drivingCellConstraints ?? [];
@@ -3030,8 +3031,9 @@ export function registerWaveCommands(
           ...(sdcCaseAnalyses.length ? [{
             label: "SDC case analysis",
             description: String(sdcCaseAnalyses.length),
-            detail: sdcCaseAnalyses.map(({ value }) => value).join(" · "),
+            detail: sdcCaseAnalysisResolution.map(({ object, value }) => object + "=" + value).join(" · "),
             caseAnalyses: sdcCaseAnalyses,
+            caseAnalysisResolution: sdcCaseAnalysisResolution,
           }] : []),
           ...(sdcLoads.length ? [{
             label: "SDC load constraints",
@@ -3121,9 +3123,9 @@ export function registerWaveCommands(
         return;
       }
       if ("caseAnalyses" in option) {
-        await vscode.window.showQuickPick(option.caseAnalyses.map(({ value, objects }) => ({
+        await vscode.window.showQuickPick(option.caseAnalysisResolution.map(({ value, object, appliedRule, rules, comment }) => ({
           label: "Case analysis = " + value,
-          detail: objects.join(" · "),
+          detail: [object, comment, "rule " + appliedRule, "history " + rules.join(",")].filter(Boolean).join(" · "),
         })), { title: "SDC case analysis", matchOnDetail: true });
         return;
       }
