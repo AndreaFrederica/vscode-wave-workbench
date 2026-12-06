@@ -12229,5 +12229,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **Driving-cell 最终规则解析。** 新增 `constraints.drivingCellResolution`，按对象、min/max 和 rising/falling 展开 driving-cell 规则，后声明只覆盖对应维度，同时保留规则历史、应用规则和完整库/pin/clock/SMS 元数据。
 - [x] **桌面入口。** `SDC driving cells` 现在显示最终库单元、对象、检查、边沿和规则历史，避免只看到原始声明而无法判断生效项。
-- [x] **验证。** 新增通用规则加 max-rise 覆盖回归。类型检查、构建和 11 项 SDC 定向测试通过。
+- [x] **验证。** 新增通用规则加 max-rise 覆盖回归。类型检查、构建和 11 项 SDC 定向测试通过。集中 `npm test` 通过 1162 项测试，其中 390 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** 匹配库单元的实际 drive 数值、SMS 场景专用 input transition、删除驱动信息的工具专用命令以及 Verdi 原生 driving-cell 展示仍需继续核查。
