@@ -85,7 +85,7 @@ set names {waveTool waveFindSignals waveGetEvents waveMeasureAnalog waveDecode w
 if {[lindex $argv 0] eq "sdc"} {
     # SDC may use Tcl lists, variables and loops. Keep SDC files isolated from
     # the waveform interpreter's host file and viewer aliases.
-    foreach name {create_clock create_generated_clock set_clock_groups set_false_path reset_path get_clocks get_ports get_pins get_nets get_cells all_inputs all_outputs set_ideal_network set_clock_uncertainty set_max_delay set_min_delay set_input_delay set_output_delay set_load set_driving_cell set_size_only set_critical_range set_multicycle_path set_case_analysis set_clock_latency set_clock_transition set_propagated_clock remove_from_collection} {
+    foreach name {create_clock create_generated_clock set_clock_groups set_false_path reset_path get_clocks get_ports get_pins get_nets get_cells get_sms_scenarios all_inputs all_outputs set_ideal_network set_clock_uncertainty set_max_delay set_min_delay set_input_delay set_output_delay set_load set_driving_cell set_size_only set_critical_range set_multicycle_path set_case_analysis set_clock_latency set_clock_transition set_propagated_clock remove_from_collection} {
         interp alias wave $name {} rpc $name
     }
 } elseif {[lindex $argv 0] eq "ncompare"} {

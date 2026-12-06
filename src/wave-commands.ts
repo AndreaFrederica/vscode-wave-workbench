@@ -2967,7 +2967,9 @@ export function registerWaveCommands(
             if (!clock?.generated || clock.period === undefined || !clock.waveform) return name;
             return name + " (SDC period " + clock.period + ", edges " + clock.waveform.join(" ") +
               (clock.generated.pllOutput ? ", PLL output " + clock.generated.pllOutput : "") +
-              (clock.generated.pllFeedback ? ", PLL feedback " + clock.generated.pllFeedback : "") + ")";
+              (clock.generated.pllFeedback ? ", PLL feedback " + clock.generated.pllFeedback : "") +
+              (clock.generated.smsScenarios ? ", SMS " + clock.generated.smsScenarios.join(", ") : "") +
+              (clock.generated.comment ? ", " + clock.generated.comment : "") + ")";
           }), ...group.parentClockGroups,
             ...sdcUncertainties
               .filter(({ from, to }) => uncertaintyMatches(from, group.sdcClockNames ?? []) ||

@@ -216,7 +216,7 @@ test("clock SDC enforces generated-clock add and rate option rules", async (t) =
   fs.writeFileSync(valid, [
     "create_clock -name sys -period 4 [get_ports clk]",
     "create_generated_clock -name first -source [get_ports clk] -divide_by 2 [get_ports generated]",
-    "create_generated_clock -name second -source [get_pins pll/I] -divide_by 2 -add -master_clock sys -pll_output [get_pins pll/O] -pll_feedback [get_pins pll/I] [get_ports generated]",
+    "create_generated_clock -name second -source [get_pins pll/I] -divide_by 2 -add -master_clock sys -pll_output [get_pins pll/O] -pll_feedback [get_pins pll/I] -sms_scenarios [get_sms_scenarios {slow fast}] -comment {PLL feedback clock} [get_ports generated]",
   ].join("\n"));
   const validResult = await readClockSdc(valid, design, undefined, new AbortController().signal);
   assert.deepEqual(validResult.issues, []);
@@ -225,7 +225,8 @@ test("clock SDC enforces generated-clock add and rate option rules", async (t) =
   ]);
   assert.deepEqual(validResult.clocks[2].generated, {
     source: "top.pll.I", master: "sys", divideBy: 2, multiplyBy: 1, inverted: false,
-    combinational: false, pllOutput: "top.pll.O", pllFeedback: "top.pll.I",
+    combinational: false, pllOutput: "top.pll.O", pllFeedback: "top.pll.I", smsScenarios: ["slow", "fast"],
+    comment: "PLL feedback clock",
   });
   for (const [name, script, reason] of [
     ["missing-name", [

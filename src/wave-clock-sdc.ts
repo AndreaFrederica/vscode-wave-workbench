@@ -9,6 +9,7 @@ import type { analyzeClockDomains } from "./wave-clock-domains";
 type ObjectQuery = "get_ports" | "get_pins" | "get_nets" | "get_cells";
 type Selector =
   | { kind: "clocks"; values: string[] }
+  | { kind: "smsScenarios"; values: string[] }
   | {
       kind: "objects" | "pins" | "cells";
       values: string[];
@@ -36,6 +37,8 @@ type Clock = {
     dutyCycle?: number;
     pllOutput?: string;
     pllFeedback?: string;
+    smsScenarios?: string[];
+    comment?: string;
     resolvedMaster?: string;
   };
 };
@@ -326,14 +329,15 @@ export async function readClockSdc(
         throw Error("Mixed clock and object collections");
       kind = nextKind;
       values.push(...(collection?.values ?? [input]));
-      if (collection && collection.kind !== "clocks")
+      if (collection && collection.kind !== "clocks" && collection.kind !== "smsScenarios")
         for (const [pattern, query] of collection.patterns ?? [])
           patterns.set(pattern, query);
-      if (collection && collection.kind !== "clocks")
+      if (collection && collection.kind !== "clocks" && collection.kind !== "smsScenarios")
         for (const [pattern, filter] of collection.filters ?? [])
           filters.set(pattern, filter);
     }
     if (!values.length) throw Error("Empty selector");
+    if (kind === "smsScenarios") return { kind, values };
     if (kind !== "clocks") return {
       kind: kind ?? fallback,
       values,
@@ -341,11 +345,11 @@ export async function readClockSdc(
       filters,
       hierarchical: inputs.some((input) => {
         const collection = collections.get(input);
-        return collection?.kind !== "clocks" && collection?.hierarchical === true;
+        return collection?.kind !== "clocks" && collection?.kind !== "smsScenarios" && collection?.hierarchical === true;
       }),
       regexp: inputs.some((input) => {
         const collection = collections.get(input);
-        return collection?.kind !== "clocks" && collection?.regexp === true;
+        return collection?.kind !== "clocks" && collection?.kind !== "smsScenarios" && collection?.regexp === true;
       }),
     };
     return { kind: kind ?? fallback, values };
@@ -532,7 +536,7 @@ export async function readClockSdc(
     allowCells = false,
   ) {
     if (
-      selection.kind === "clocks" ||
+      selection.kind === "clocks" || selection.kind === "smsScenarios" ||
       (selection.kind === "cells" && !allowCells)
     )
       throw Error("Expected a design object collection");
@@ -598,6 +602,14 @@ export async function readClockSdc(
       operation.throwIfAborted();
       if (++commands > 4096) throw Error("SDC command limit reached");
       try {
+        if (command === "get_sms_scenarios") {
+          const options = argumentsFor(args, ["-quiet"], []);
+          if (!options.positional.length)
+            throw Error("Missing SMS scenario collection pattern");
+          const token = "@clock-sdc-" + commands;
+          collections.set(token, { kind: "smsScenarios", values: options.positional.flatMap(names) });
+          return token;
+        }
         if (
           [
             "get_clocks",
@@ -656,6 +668,8 @@ export async function readClockSdc(
                   "-duty_cycle",
                   "-pll_output",
                   "-pll_feedback",
+                  "-sms_scenarios",
+                  "-comment",
                 ],
               )
             : argumentsFor(args, ["-add"], ["-name", "-period", "-waveform"]);
@@ -725,6 +739,11 @@ export async function readClockSdc(
             };
             const pllOutput = await pllPin("-pll_output");
             const pllFeedback = await pllPin("-pll_feedback");
+            const scenarios = options.one("-sms_scenarios");
+            const scenarioCollection = scenarios && collections.get(scenarios.value);
+            if (scenarioCollection && scenarioCollection.kind !== "smsScenarios")
+              throw Error("-sms_scenarios requires get_sms_scenarios");
+            const smsScenarios = scenarioCollection?.values ?? (scenarios ? names(scenarios) : undefined);
             const edgeList = options.one("-edges");
             const edges =
               edgeList &&
@@ -790,6 +809,8 @@ export async function readClockSdc(
               ...(dutyCycle !== undefined && { dutyCycle }),
               ...(pllOutput && { pllOutput }),
               ...(pllFeedback && { pllFeedback }),
+              ...(smsScenarios?.length ? { smsScenarios } : {}),
+              ...(options.one("-comment") ? { comment: options.one("-comment")!.value } : {}),
             };
           } else {
             const period = number(options.one("-period"), "-period");

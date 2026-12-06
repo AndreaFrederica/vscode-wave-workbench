@@ -12190,3 +12190,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 在 `/tmp/ww-sdc-pll-options-1470/pll.v` 的 PLL pin 夹具中，PrimeTime 接受 `-source [get_pins pll/I]`、`-pll_output [get_pins pll/O]` 和 `-pll_feedback [get_pins pll/I]`，报告 `pllclk` 周期 8、波形 `{0 4}`。证据见 `/tmp/ww-sdc-pll-options-1470/pt4.log`。
 - [x] **验证。** 类型检查、构建和 8 项 SDC 定向测试通过，包含 pin 绑定和路径保存。集中 `npm test` 通过 1159 项测试，其中 387 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** PLL 反馈路径的真实延迟闭合、`-sms_scenarios`/`-comment` 以及 generated clock 对 timing path slack 的影响仍需继续核查。
+
+### 长期对齐批次 1471
+
+- [x] **generated clock 场景和注释导入。** `create_generated_clock` 现在接受 `-sms_scenarios` 和 `-comment`，保存场景名称、注释以及已有 PLL pin 元数据。SDC Tcl bridge 注册 `get_sms_scenarios`，Clock Domains 详情显示 SMS 场景和注释。
+- [x] **手册边界核对。** PrimeTime 手册记录 `-sms_scenarios` 只对指定 SMS 场景生效并要求相应 waveform，`-comment` 用于保留约束注释。当前本机没有可复用的 SMS 场景数据库，因此只实现声明和可见性保存。
+- [x] **验证。** 类型检查、构建和 `node --test test/tcl.test.js` 通过，结果为 8 项通过、0 项失败，覆盖 `get_sms_scenarios` 列表和 comment 保留。
+- [ ] **剩余范围。** 支持 SMS 场景实际筛选、场景专用 waveform 以及 generated clock 对 timing path slack 的真实影响仍需有 SMS/STA 场景的工具对照。
