@@ -12216,5 +12216,5 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 
 - [x] **Driving-cell 参数导入。** `set_driving_cell` 现在保留 PrimeTime 手册中的 `-from_pin`、`-clock`、`-clock_fall` 和 `-sms_scenarios` 元数据，同时继续保留 library、input transition、min/max、rise/fall 和 design-rule 选项。Clock Domains 详情显示这些字段。
 - [x] **PrimeTime X-2025.06 对照。** 在门级夹具中加入 `sys_a` 时钟后，PrimeTime 接受 `AN2`、`-library lsi_10k`、`-pin A`、`-from_pin B`、双输入转换、`-clock sys_a`、`-clock_fall` 和 `-no_design_rule`，无该命令错误。证据见 `/tmp/ww-sdc-driving-1474/pt2.log`。
-- [x] **验证。** 类型检查、构建和 9 项 SDC 定向测试通过，现有 driving-cell 断言扩展覆盖 library/from_pin/clock/SMS 字段。
+- [x] **验证。** 类型检查、构建和 9 项 SDC 定向测试通过，现有 driving-cell 断言扩展覆盖 library/from_pin/clock/SMS 字段。集中 `npm test` 通过 1160 项测试，其中 388 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** 匹配库单元的实际 drive 数值、`-none` 删除语义、SMS 场景专用 input transition 和 Verdi 原生 driving-cell 展示仍需继续核查。
