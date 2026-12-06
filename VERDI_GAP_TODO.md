@@ -12204,3 +12204,10 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime X-2025.06 对照。** 本机手册确认 `set_load` 默认写入 pin capacitance，未指定 min/max 或 rise/fall 时覆盖相应全部维度。门级夹具中 `0.10`、max-rise `0.20`、max-fall `0.30`、min `0.40` 的报告保留 min/max 结果 `0.4000/0.3000`。证据见 `/tmp/ww-sdc-load-1472/man.log` 和 `/tmp/ww-sdc-load-1472/report.txt`。
 - [x] **桌面入口和验证。** `SDC load constraints` 现在显示最终对象、检查、边沿、规则历史和应用规则。类型检查、构建和 9 项 SDC 定向测试通过。集中 `npm test` 通过 1160 项测试，其中 388 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** 库 pin load、wire load、allow-negative-cap、层次 net 传播和 Verdi 原生 load 数值仍需使用匹配库和网表继续核查。
+
+### 长期对齐批次 1473
+
+- [x] **Load 选项语义。** `set_load` 现在保留并解析 `-pin_load`、`-wire_load` 和 `-allow_negative_cap`。`-allow_negative_cap` 没有 `-subtract_pin_load` 时生成明确诊断，最终 load 详情显示 pin/wire 类型和负电容选项。
+- [x] **PrimeTime 手册对照。** PrimeTime X-2025.06 手册确认默认是 pin load，`-wire_load` 只适用于端口或网络对应的 wire capacitance，`-allow_negative_cap` 只允许与 `-subtract_pin_load` 一起使用。原有门级报告仍显示最终 min/max 值，证据见 `/tmp/ww-sdc-load-1472/man.log` 和 `/tmp/ww-sdc-load-1472/report.txt`。
+- [x] **验证。** 类型检查、构建和 9 项 SDC 定向测试通过，覆盖 pin/wire load、subtract pin load 以及非法 allow-negative-cap。
+- [ ] **剩余范围。** 层次 net 的实际 wire capacitance、库 pin load 传播和 Verdi 原生 load 数值仍需匹配标准库与真实网表继续核查。

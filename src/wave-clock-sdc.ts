@@ -71,7 +71,10 @@ type LoadConstraint = {
   objects: string[];
   check?: "min" | "max";
   transition?: Transition;
+  pinLoad?: boolean;
+  wireLoad?: boolean;
   subtractPinLoad?: boolean;
+  allowNegativeCap?: boolean;
 };
 type LoadResolution = {
   object: string;
@@ -80,7 +83,10 @@ type LoadResolution = {
   rules: number[];
   appliedRule: number;
   value: number;
+  pinLoad?: boolean;
+  wireLoad?: boolean;
   subtractPinLoad?: boolean;
+  allowNegativeCap?: boolean;
 };
 type DrivingCellConstraint = {
   objects: string[];
@@ -989,13 +995,15 @@ export async function readClockSdc(
           if (!objectsBound.length) return "";
           caseAnalyses.push({ value, objects: objectsBound });
         } else if (command === "set_load") {
-          const options = argumentsFor(args, ["-min", "-max", "-rise", "-fall", "-subtract_pin_load"], []);
+          const options = argumentsFor(args, ["-min", "-max", "-rise", "-fall", "-pin_load", "-wire_load", "-subtract_pin_load", "-allow_negative_cap"], []);
           if (options.positional.length !== 2)
             throw Error("Expected one load value and one object collection");
           if (options.has("-min") && options.has("-max"))
             throw Error("Load cannot be both min and max");
           if (options.has("-rise") && options.has("-fall"))
             throw Error("Load cannot be both rise and fall");
+          if (options.has("-allow_negative_cap") && !options.has("-subtract_pin_load"))
+            throw Error("Load -allow_negative_cap requires -subtract_pin_load");
           const selected = selector(options.positional[1], "objects");
           if (selected.kind === "clocks")
             throw Error("Load requires design objects");
@@ -1010,7 +1018,10 @@ export async function readClockSdc(
             ...(options.has("-rise") !== options.has("-fall") && {
               transition: options.has("-rise") ? "rising" : "falling",
             }),
+            ...(options.has("-pin_load") && { pinLoad: true }),
+            ...(options.has("-wire_load") && { wireLoad: true }),
             ...(options.has("-subtract_pin_load") && { subtractPinLoad: true }),
+            ...(options.has("-allow_negative_cap") && { allowNegativeCap: true }),
           });
         } else if (command === "set_driving_cell") {
           const options = argumentsFor(
@@ -1315,7 +1326,10 @@ export async function readClockSdc(
             rules: [...(previous?.rules ?? []), index + 1],
             appliedRule: index + 1,
             value: load.value,
+            ...(load.pinLoad && { pinLoad: true }),
+            ...(load.wireLoad && { wireLoad: true }),
             ...(load.subtractPinLoad && { subtractPinLoad: true }),
+            ...(load.allowNegativeCap && { allowNegativeCap: true }),
           });
         }
   }

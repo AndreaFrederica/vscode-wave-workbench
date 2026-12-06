@@ -3102,9 +3102,9 @@ export function registerWaveCommands(
         return;
       }
       if ("loadConstraints" in option) {
-        await vscode.window.showQuickPick(option.loadResolution.map(({ object, check, transition, value, appliedRule, rules, subtractPinLoad }) => ({
+        await vscode.window.showQuickPick(option.loadResolution.map(({ object, check, transition, value, appliedRule, rules, pinLoad, wireLoad, subtractPinLoad, allowNegativeCap }) => ({
           label: "Load " + value,
-          detail: [object, check, transition, "rule " + appliedRule, "history " + rules.join(","), subtractPinLoad ? "subtract pin load" : undefined].filter(Boolean).join(" · "),
+          detail: [object, check, transition, wireLoad ? "wire load" : "pin load", "rule " + appliedRule, "history " + rules.join(","), subtractPinLoad ? "subtract pin load" : undefined, allowNegativeCap ? "allow negative cap" : undefined].filter(Boolean).join(" · "),
         })), { title: "SDC load constraints", matchOnDetail: true });
         return;
       }

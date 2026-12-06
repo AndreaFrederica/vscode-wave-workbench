@@ -256,9 +256,9 @@ test("clock SDC resolves load constraints per check and transition", async (t) =
   const filename = path.join(directory, "constraints.sdc");
   fs.writeFileSync(filename, [
     "set_load 0.1 [get_ports q]",
-    "set_load -max -rise 0.2 [get_ports q]",
-    "set_load -max -fall 0.3 [get_ports q]",
-    "set_load -min 0.4 -subtract_pin_load [get_ports q]",
+    "set_load -max -rise -pin_load 0.2 [get_ports q]",
+    "set_load -max -fall -wire_load 0.3 [get_ports q]",
+    "set_load -min 0.4 -subtract_pin_load -allow_negative_cap [get_ports q]",
   ].join("\n"));
   const design = {
     async children() { return [{ fullname: "top" }]; },
@@ -270,9 +270,12 @@ test("clock SDC resolves load constraints per check and transition", async (t) =
   const result = await readClockSdc(filename, design, undefined, new AbortController().signal);
   assert.deepEqual(result.issues, []);
   assert.deepEqual(result.loadResolution, [
-    { object: "top.q", check: "min", transition: "rising", rules: [1, 4], appliedRule: 4, value: 0.4, subtractPinLoad: true },
-    { object: "top.q", check: "min", transition: "falling", rules: [1, 4], appliedRule: 4, value: 0.4, subtractPinLoad: true },
-    { object: "top.q", check: "max", transition: "rising", rules: [1, 2], appliedRule: 2, value: 0.2 },
-    { object: "top.q", check: "max", transition: "falling", rules: [1, 3], appliedRule: 3, value: 0.3 },
+    { object: "top.q", check: "min", transition: "rising", rules: [1, 4], appliedRule: 4, value: 0.4, subtractPinLoad: true, allowNegativeCap: true },
+    { object: "top.q", check: "min", transition: "falling", rules: [1, 4], appliedRule: 4, value: 0.4, subtractPinLoad: true, allowNegativeCap: true },
+    { object: "top.q", check: "max", transition: "rising", rules: [1, 2], appliedRule: 2, value: 0.2, pinLoad: true },
+    { object: "top.q", check: "max", transition: "falling", rules: [1, 3], appliedRule: 3, value: 0.3, wireLoad: true },
   ]);
+  fs.writeFileSync(filename, "set_load -allow_negative_cap 0.1 [get_ports q]\n");
+  const invalid = await readClockSdc(filename, design, undefined, new AbortController().signal);
+  assert.deepEqual(invalid.issues, [{ command: "set_load", reason: "Load -allow_negative_cap requires -subtract_pin_load" }]);
 });
