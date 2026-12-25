@@ -2961,6 +2961,7 @@ export function registerWaveCommands(
       const sdcDrivingCells = result.constraints?.drivingCellConstraints ?? [];
       const sdcDrivingCellResolution = result.constraints?.drivingCellResolution ?? [];
       const sdcSizeOnly = result.constraints?.sizeOnlyConstraints ?? [];
+      const sdcSizeOnlyResolution = result.constraints?.sizeOnlyResolution ?? [];
       const sdcCriticalRanges = result.constraints?.criticalRangeConstraints ?? [];
       const groups = result.sourceGroups.map((group) => ({
           label: group.source + " · " + group.edge,
@@ -3052,8 +3053,9 @@ export function registerWaveCommands(
           ...(sdcSizeOnly.length ? [{
             label: "SDC size-only constraints",
             description: String(sdcSizeOnly.length),
-            detail: sdcSizeOnly.map(({ objects }) => objects.join(" · ")).join(" · "),
+            detail: sdcSizeOnlyResolution.map(({ object, value }) => object + "=" + value).join(" · "),
             sizeOnlyConstraints: sdcSizeOnly,
+            sizeOnlyResolution: sdcSizeOnlyResolution,
           }] : []),
           ...(sdcCriticalRanges.length ? [{
             label: "SDC critical ranges",
@@ -3144,9 +3146,9 @@ export function registerWaveCommands(
         return;
       }
       if ("sizeOnlyConstraints" in option) {
-        await vscode.window.showQuickPick(option.sizeOnlyConstraints.map(({ objects }) => ({
-          label: "Size-only",
-          detail: objects.join(" · "),
+        await vscode.window.showQuickPick(option.sizeOnlyResolution.map(({ object, value, appliedRule, rules }) => ({
+          label: "Size-only " + value,
+          detail: [object, "rule " + appliedRule, "history " + rules.join(",")].join(" · "),
         })), { title: "SDC size-only constraints", matchOnDetail: true });
         return;
       }

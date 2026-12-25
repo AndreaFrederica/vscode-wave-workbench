@@ -140,7 +140,8 @@ type DrivingCellResolution = Omit<DrivingCellConstraint, "objects" | "check" | "
   rules: number[];
   appliedRule: number;
 };
-type SizeOnlyConstraint = { objects: string[] };
+type SizeOnlyConstraint = { objects: string[]; value?: boolean };
+type SizeOnlyResolution = { object: string; rules: number[]; appliedRule: number; value: boolean };
 type CriticalRangeConstraint = { value: number; objects: string[] };
 type IoDelay = {
   kind: "input" | "output";
@@ -339,6 +340,7 @@ export async function readClockSdc(
   const drivingCellConstraints: DrivingCellConstraint[] = [];
   const drivingCellResolution: DrivingCellResolution[] = [];
   const sizeOnlyConstraints: SizeOnlyConstraint[] = [];
+  const sizeOnlyResolution: SizeOnlyResolution[] = [];
   const criticalRangeConstraints: CriticalRangeConstraint[] = [];
   const ioDelays: IoDelay[] = [];
   const ioDelayResolution: IoDelayResolution[] = [];
@@ -1163,14 +1165,17 @@ export async function readClockSdc(
           });
         } else if (command === "set_size_only") {
           const options = argumentsFor(args, [], []);
-          if (options.positional.length !== 1)
-            throw Error("Expected one size-only object collection");
+          if (options.positional.length < 1 || options.positional.length > 2)
+            throw Error("Expected a size-only object collection and optional Boolean value");
           const selected = selector(options.positional[0], "objects");
-          if (selected.kind === "clocks")
-            throw Error("Size-only requires design objects");
+          if (selected.kind !== "cells")
+            throw Error("Size-only requires a cell collection");
+          const value = options.positional[1]?.value;
+          if (value !== undefined && value !== "true" && value !== "false")
+            throw Error("Size-only value must be true or false");
           const objectsBound = await objects(selected, command, true);
           if (!objectsBound.length) return "";
-          sizeOnlyConstraints.push({ objects: objectsBound });
+          sizeOnlyConstraints.push({ objects: objectsBound, ...(value === undefined ? {} : { value: value === "true" }) });
         } else if (command === "set_critical_range") {
           const options = argumentsFor(args, [], []);
           if (options.positional.length !== 2)
@@ -1581,6 +1586,18 @@ export async function readClockSdc(
       });
     }
   caseAnalysisResolution.push(...caseCells.values());
+  const sizeCells = new Map<string, SizeOnlyResolution>();
+  for (const [index, sizeOnly] of sizeOnlyConstraints.entries())
+    for (const object of sizeOnly.objects) {
+      const previous = sizeCells.get(object);
+      sizeCells.set(object, {
+        object,
+        rules: [...(previous?.rules ?? []), index + 1],
+        appliedRule: index + 1,
+        value: sizeOnly.value ?? true,
+      });
+    }
+  sizeOnlyResolution.push(...sizeCells.values());
   function checkClockSelectors(rule: FalsePath, command: string) {
     for (const selection of [rule.from, rule.to])
       if (selection?.kind === "clocks")
@@ -1645,6 +1662,7 @@ export async function readClockSdc(
     ...(drivingCellConstraints.length && { drivingCellConstraints }),
     ...(drivingCellResolution.length && { drivingCellResolution }),
     ...(sizeOnlyConstraints.length && { sizeOnlyConstraints }),
+    ...(sizeOnlyResolution.length && { sizeOnlyResolution }),
     ...(criticalRangeConstraints.length && { criticalRangeConstraints }),
     ...(ioDelays.length && { ioDelays }),
     ...(ioDelayResolution.length && { ioDelayResolution }),

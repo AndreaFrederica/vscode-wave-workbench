@@ -148,6 +148,7 @@ test("clock SDC preserves propagated clocks and ideal network declarations", asy
     objects: ["top.data"], libCell: "NAND2_X1", pin: "A", fromPin: "B", library: "lsi_10k", clock: "sys", clockFall: true, smsScenarios: ["fast"], check: "max", transition: "rising", inputTransitionRise: 0.03,
   }]);
   assert.deepEqual(result.sizeOnlyConstraints, [{ objects: ["top.u0"] }]);
+  assert.deepEqual(result.sizeOnlyResolution, [{ object: "top.u0", rules: [1], appliedRule: 1, value: true }]);
   assert.deepEqual(result.criticalRangeConstraints, [{ value: 0.2, objects: ["top.q"] }]);
   assert.deepEqual(result.clockLatencyResolution, [{ clock: "sys", rules: [2, 1], appliedRules: [2, 1], selectedRule: 2 }]);
   assert.deepEqual(result.ioDelays, [
