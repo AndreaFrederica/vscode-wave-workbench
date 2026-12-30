@@ -65,6 +65,7 @@
 - [x] 用四路和三路生成树核对按实例选择分支、打包结构体字段与枚举。用 APU 的整字输出核对同 tick 地址切换时的两个存储器候选。 [核验样本](RTL_TRACE_AUDIT.md#生成树实例参数和存储器读)
 - [x] 用 UCLI 的 27 组读数核对 VCS 启动参数、NPI 和独立 KDB。覆盖旧波形、源码变化、构建库变化、位宽冲突、空生成分支和打包枚举数组。 [实例取值](RTL_TRACE_AUDIT.md#生成树实例参数和存储器读)
 - [x] 用 `mem[38][9]` 和 `idata[2]` 对照 VCS 在线、封存回放与 FSDB 离线的字下标、镜像内容及回调顺序。用缺样和后续字节写入验证来源边界，在桌面从时间图右键跳转到 `overlap.hex` 第 7 行。 [初值来源](RTL_TRACE_AUDIT.md#从动态地址到镜像文件)
+- [x] 对在线动态地址读建立补采清单。`idata[2]` 在地址 35、36、37、38 的同槽候选保留字下标，下一次 `wave_trace_signal` 返回缺少的 VCS 监视路径。MCP 和 Tcl 计划一致，已加入 `x_memory_image_tb.sv` 回归。
 - [x] 使用早期执行记录及新 VPI 取值各复跑一次 `apu_en_o` 长任务，逐个核对图中端点、报告链接和未决证据。 [两种录制方式](RTL_TRACE_AUDIT.md#同一信号的两种录制方式)
 - [x] 运行 Linux x64 桌面、QEMU Linux ARM64、Wine Windows x64 的适用冒烟。原生桌面验收见下方 [RTL Trace](#rtl-trace)。
 
