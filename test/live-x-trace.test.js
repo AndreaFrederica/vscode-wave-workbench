@@ -325,8 +325,11 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
       while ((await call("wave_live_status")).state === "running") await delay(20);
       const packed = await call("wave_trace_signal", args("ready", "4", {
         liveSessionId: sparse.liveSessionId, historyStart: "0", followContinuations: 0,
+        vcsWatch: {},
       }));
-      assert.deepEqual(packed.vcsWatchPlan.signals, [clock, `${top}.ready`, `${top}.packet`]);
+      assert.deepEqual([...packed.vcsWatchPlan.signals].sort(), [
+        clock, `${top}.ready`, `${top}.data`, `${top}.fault`, `${top}.packet`,
+      ].sort());
     });
   });
   await t.test("VCS instance parameters distinguish empty loops and packed enum arrays", async () => {
