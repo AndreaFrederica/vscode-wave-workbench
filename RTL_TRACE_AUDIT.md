@@ -6,6 +6,10 @@
 
 使用 Wave Workbench `858e430` 和配套修改版 VIDE `e906df06` 之上的本地工作树。下列轮次在本机的 `opentitan-pre-bus/build/wave-trace-acceptance-20261227/live-x/README.md` 建有索引。命令和样例见 [快速复现](RTL_TRACE_QUICKSTART.md#从上游生成-vcs-采样清单) 及 [VCS 探针用例](test/fixtures/trace/README.md#live-x-sources-and-driver-history)。
 
+### 2026-12-31 修改版 VIDE 重建复验
+
+一次真实 VCS 回归曾误用了旧的 `target/release/vide`，因此生成块作用域、嵌套成员采样和实例参数测试出现错误。重新执行 `cargo build --release --offline` 后，使用 `/home/user005/project/vide/target/release/vide` 重跑同一套 `live-x` 回归，在线、在线附回放和 FSDB 离线结果恢复一致。Trace 专项测试共 28 项，28 项通过，失败 0 项，覆盖命名 generate 启动回调、嵌套 FSDB 成员、空 generate 分支、实例参数、动态 memory 地址、暂停争用、延时门和位级强制。该记录同时确认 Workbench 对旧 VIDE 不接受的 `external_system_calls` manifest 字段会自动回退到兼容 manifest，当前修改版 VIDE 仍保留该字段支持。
+
 ### 静态规划和重新采样
 
 在波形工具栏选择「追踪 → 从上游生成 VCS 采样清单…」。MCP 和 Tcl 使用 `wave_trace_signal`、`mode: "static"`、`includeLoads: false` 和 `vcsWatch: {}`。设置 `vcsWatch.signals` 可先保留时钟。生成的 `vcs-signals.json` 可作为 `wave_live_start` 的 `signals`。启动后按变化时刻查询 `mode: "live"`，可用 `wave_present_trace` 打开原理图。

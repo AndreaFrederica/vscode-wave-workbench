@@ -23,6 +23,7 @@
 
 ### 2026-12-31 从静态上游到在线变化
 
+- [x] 重建并固定使用当前修改版 VIDE release binary 后重跑真实 VCS Trace 专项回归。`WAVE_WORKBENCH_VIDE_PATH=/home/user005/project/vide/target/release/vide` 下 28/28 通过，覆盖命名 generate 启动回调、嵌套 FSDB 成员、实例参数、动态 memory 地址和暂停争用。旧二进制造成的作用域差异已排除，兼容 manifest 回退也已复核。 [修改版 VIDE 重建复验](RTL_TRACE_AUDIT.md#2026-12-31-修改版-vide-重建复验)
 - [x] 用修改版 VIDE 追踪 `apu_en_o`，复核 37,331 次续查、150,746 条端点路径及 124,367 处 tick 0 证据缺口。 [自动遍历和时间图校验](RTL_TRACE_AUDIT.md#自动遍历和时间图校验)
 - [x] 从 Driver 规划 3,302 路 VCS 采样，核对两版 VPI、两条 FSDB 路径及拆分成员。复核 4,096 路边界和 300 输入宽赋值。 [静态规划和重新采样](RTL_TRACE_AUDIT.md#静态规划和重新采样)
 - [x] 在前台选 `ready` 导出，逐项比对菜单、MCP 和 Tcl 的清单，按清单启动 VCS，查询 tick 1 并打开原理图。 [使用方法](RTL_TRACE_QUICKSTART.md#从上游生成-vcs-采样清单)
